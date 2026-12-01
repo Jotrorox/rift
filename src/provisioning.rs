@@ -280,8 +280,8 @@ pub(crate) fn materialize(
     checked_path(parent)?;
     fs::create_dir(stage)?;
     let result = (|| {
-        // Write ownership before copying; recovery can recognize a partial tree.
-        fs::write(stage.join(MARKER), serde_json::to_vec_pretty(marker)?)?;
+        // Write ownership atomically before copying; recovery can recognize a partial tree.
+        write_marker(stage, marker)?;
         // Later layers override earlier ones, like CloudNet template priorities.
         for layer in &configs {
             copy_tree(layer, stage, true)?;
@@ -1068,6 +1068,18 @@ fn copy_file(source: &Path, destination: &Path) -> io::Result<()> {
         fs::set_permissions(destination, permissions)?;
     }
     Ok(())
+}
+
+fn write_marker(stage: &Path, marker: &Value) -> io::Result<()> {
+    // Publish the marker by rename so a crash mid-write never leaves a zero-byte
+    // or partial `.rift-instance.json` for `rollback_plan` to reject.
+    let bytes = serde_json::to_vec_pretty(marker)?;
+    let temporary = stage.join(format!("{MARKER}.tmp"));
+    let mut file = fs::File::create(&temporary)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, stage.join(MARKER))
 }
 
 fn read_marker(directory: &Path) -> io::Result<Value> {
@@ -2054,5 +2066,26 @@ rift.config.service_groups.lobby={{template='lobby',storage='disposable',port_ra
             fs::read_to_string(external.join("precious")).unwrap(),
             "keep"
         );
+    }
+
+    #[test]
+    fn ownership_marker_writes_atomically_and_recovers_interrupted_staging() {
+        let fixture = Fixture::new("disposable");
+        let plan = plan(&fixture.config, "games-1").unwrap();
+        let stage = plan.stage.as_ref().unwrap();
+        fs::create_dir_all(stage).unwrap();
+        // A kill before the marker rename leaves only the temporary file.
+        fs::write(stage.join(format!("{MARKER}.tmp")), b"").unwrap();
+        rollback_plan(&plan).unwrap();
+        assert!(!stage.exists());
+
+        // Writing the marker publishes complete JSON and leaves no temporary file.
+        fs::create_dir_all(stage).unwrap();
+        let expected = plan.marker.as_ref().unwrap();
+        write_marker(stage, expected).unwrap();
+        assert!(!stage.join(format!("{MARKER}.tmp")).exists());
+        assert_eq!(&read_marker(stage).unwrap(), expected);
+        rollback_plan(&plan).unwrap();
+        assert!(!stage.exists());
     }
 }
