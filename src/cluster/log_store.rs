@@ -279,7 +279,7 @@ impl LogStore {
         let _ = self
             .inner
             .bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
                 Some(bytes.saturating_sub(removed))
             });
         Ok(())

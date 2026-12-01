@@ -73,7 +73,7 @@ impl Active {
         metrics
             .active
             .0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < maximum as u64).then_some(n + 1)
             })
             .ok()?;

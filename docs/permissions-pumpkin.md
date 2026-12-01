@@ -20,7 +20,7 @@ backend's permission checks to Rift. It runs the
 > only its `PLUGIN_API_VERSION`; any other mismatch is undefined behavior.
 
 The adapter pins Pumpkin `ae36c3a56059a82147cf52ffd55bf6e256f81107` (plugin
-API version 5) and Rift's toolchain (`rust-toolchain.toml`, 1.98.1).
+API version 5) and Rift's toolchain (`rust-toolchain.toml`, 1.100.0).
 
 1. Build the adapter on its own. It is not part of the root workspace,
    because Pumpkin is a large git dependency:
@@ -37,7 +37,7 @@ API version 5) and Rift's toolchain (`rust-toolchain.toml`, 1.98.1).
    ```sh
    git clone https://github.com/Pumpkin-MC/Pumpkin && cd Pumpkin
    git checkout ae36c3a56059a82147cf52ffd55bf6e256f81107
-   cargo +1.98.1 build --release --locked
+   cargo +1.100.0 build --release --locked
    ```
 
 3. Copy the library into the server's `plugins/` directory.
