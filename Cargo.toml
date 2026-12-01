@@ -66,7 +66,7 @@ serde_json.workspace = true
 serde = { workspace = true, features = ["rc"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 # `backup`: cluster snapshots and backups use SQLite's online backup API.
-rusqlite = { version = "0.42", features = ["backup", "bundled"] }
+rusqlite = { version = "0.43", features = ["backup", "bundled"] }
 # database.backend = "postgres": the instance database on a PostgreSQL server.
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 futures-util = { version = "0.3", default-features = false }
@@ -91,9 +91,9 @@ tokio-rustls = { version = "0.26", default-features = false }
 rcgen.workspace = true
 http = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
-wasmtime = { version = "50.0.3", optional = true, default-features = false, features = ["cranelift", "component-model", "parallel-compilation", "runtime", "std"] }
-wasmtime-wasi = { version = "50.0.3", optional = true, default-features = false, features = ["p2"] }
-wasmtime-wasi-http = { version = "50.0.3", optional = true, default-features = false, features = ["default-send-request", "p2"] }
+wasmtime = { version = "51.0.0", optional = true, default-features = false, features = ["cranelift", "component-model", "parallel-compilation", "runtime", "std"] }
+wasmtime-wasi = { version = "51.0.0", optional = true, default-features = false, features = ["p2"] }
+wasmtime-wasi-http = { version = "51.0.0", optional = true, default-features = false, features = ["default-send-request", "p2"] }
 # Clustering (docs/clustering.md): Raft, and the tokio runtime openraft runs on.
 openraft = { version = "0.10.0", default-features = false, features = ["tokio-rt", "serde"] }
 openraft-rt-tokio = "0.10.0"
