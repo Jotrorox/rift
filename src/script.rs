@@ -23,10 +23,13 @@ pub(crate) const MAX_CONCURRENT_STATUS: usize = 2;
 /// How long a callback may wait for a free worker before it is refused. Short
 /// bursts queue instead of failing; sustained overload still fails fast.
 pub(crate) const SLOT_WAIT: Duration = Duration::from_millis(25);
-/// Wall deadline for one callback. Unit tests allow 500 ms instead: they check
-/// behaviour, not speed, and a debug-build VM on a shared CI machine can be
-/// stalled past 50 ms. Tests of the deadline itself use this constant.
-pub(crate) const EXECUTION_TIMEOUT: Duration = if cfg!(test) {
+/// Wall deadline for one callback. Debug and test builds allow 500 ms instead:
+/// integration tests spawn the debug binary (where `cfg!(test)` is false) and
+/// on macOS aarch64 the first Lua `error()` in a debug binary pays a cold DWARF
+/// unwind scan across an oversized `__eh_frame`, which can exceed 50 ms on a
+/// shared CI runner. Release builds keep 50 ms, and tests of the deadline
+/// itself use this constant.
+pub(crate) const EXECUTION_TIMEOUT: Duration = if cfg!(any(test, debug_assertions)) {
     Duration::from_millis(500)
 } else {
     Duration::from_millis(50)
