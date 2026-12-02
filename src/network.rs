@@ -261,10 +261,9 @@ impl Network<'_> {
                         }
                     }
                     SessionEvent::Suggestions(request) => {
-                        let servers = self.joinable(session, current);
                         timeout(
                             Duration::from_secs(5),
-                            session.answer_suggestions(&request, || servers),
+                            self.answer_suggestions(session, current, &request),
                         ).await??;
                     }
                     SessionEvent::BungeeCord(request) => {
@@ -742,6 +741,179 @@ impl Network<'_> {
             .collect()
     }
 
+    /// Destinations `/server <name>` suggests for this player. Players who
+    /// may transfer others see every configured destination, including their
+    /// current server; everyone else sees [`Self::joinable`].
+    pub fn server_targets<C: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        session: &Session<C, TcpStream>,
+        current: &str,
+    ) -> Vec<String> {
+        let uuid = expected_uuid(session);
+        if !self.snapshot.may_transfer_others(uuid) {
+            return self.joinable(session, current);
+        }
+        let config = &self.snapshot.config;
+        config
+            .backends
+            .keys()
+            .chain(config.service_groups.keys())
+            .cloned()
+            .collect()
+    }
+
+    /// Online player names `/server <name> <player>` suggests for this player:
+    /// visible players when they may transfer others, none otherwise.
+    pub fn transfer_players<C: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        session: &Session<C, TcpStream>,
+    ) -> Vec<String> {
+        use rift::config::AccessSubject;
+        let uuid = expected_uuid(session);
+        if !self.snapshot.may_transfer_others(uuid) {
+            return Vec::new();
+        }
+        let own = uuid.map(|uuid| *uuid.as_bytes()).unwrap_or_default();
+        let holds = |node: &str| self.snapshot.subject(uuid).holds(node);
+        self.snapshot
+            .extensions
+            .players()
+            .names_for(rift::players::Viewer::Player {
+                uuid: own,
+                holds: &holds,
+            })
+    }
+
+    /// Answer a command suggestion request for `/server`, `/hub` or an
+    /// extension command.
+    pub async fn answer_suggestions<C: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        session: &mut Session<C, TcpStream>,
+        current: &str,
+        request: &rift::session::SuggestionRequest,
+    ) -> io::Result<()> {
+        let input = request.text.strip_prefix('/').unwrap_or(&request.text);
+        let (servers, server_targets, players) = match input.split_once(' ') {
+            Some(("server", args)) if !args.contains(' ') => (
+                Vec::new(),
+                self.server_targets(session, current),
+                Vec::new(),
+            ),
+            Some(("server", args))
+                if args
+                    .split_once(' ')
+                    .is_some_and(|(first, rest)| !first.is_empty() && !rest.contains(' ')) =>
+            {
+                (Vec::new(), Vec::new(), self.transfer_players(session))
+            }
+            Some(("server" | "hub", _)) | None => (Vec::new(), Vec::new(), Vec::new()),
+            Some(_) => (self.joinable(session, current), Vec::new(), Vec::new()),
+        };
+        session
+            .answer_suggestions_with(request, || servers, || server_targets, || players)
+            .await
+    }
+
+    async fn transfer_other(
+        &self,
+        actor: Option<rift_permissions::Uuid>,
+        target: &str,
+        player: &str,
+    ) -> rift::text::Text {
+        use rift::config::AccessSubject;
+        let players = self.snapshot.extensions.players();
+        let info = match players.get(player) {
+            Ok(Some(info)) => info,
+            Ok(None) | Err(_) => {
+                return catalog::notice_with(
+                    Notice::ServerPlayerNotFound,
+                    &Args::new().text("player", player),
+                );
+            }
+        };
+        let Ok(target_uuid) = rift_permissions::Uuid::parse(&info.uuid) else {
+            return catalog::notice_with(
+                Notice::ServerPlayerNotFound,
+                &Args::new().text("player", player),
+            );
+        };
+        let visible = {
+            let own = actor.map(|uuid| *uuid.as_bytes()).unwrap_or_default();
+            let holds = |node: &str| self.snapshot.subject(actor).holds(node);
+            let viewer = rift::players::Viewer::Player {
+                uuid: own,
+                holds: &holds,
+            };
+            viewer.sees(target_uuid.as_bytes(), info.visible_to.as_deref())
+        };
+        if !visible {
+            return catalog::notice_with(
+                Notice::ServerPlayerNotFound,
+                &Args::new().text("player", player),
+            );
+        }
+        let config = &self.snapshot.config;
+        if !config.is_destination(target) {
+            return catalog::notice_with(
+                Notice::ServerPlayerUnavailable,
+                &Args::new()
+                    .text("player", info.name.as_str())
+                    .text("server", target),
+            );
+        }
+        let expanded = self.snapshot.candidates(&[target.to_owned()]);
+        if info.server == target
+            || (!expanded.is_empty() && expanded.iter().all(|server| server == &info.server))
+        {
+            return catalog::notice_with(
+                Notice::ServerPlayerAlreadyOn,
+                &Args::new()
+                    .text("player", info.name.as_str())
+                    .text("server", target),
+            );
+        }
+        let protocol = rift::protocol::ProtocolVersion::new(info.protocol).ok();
+        let switchable = protocol.is_some_and(rift::protocol::ProtocolVersion::supports_switching);
+        let admitted = self.snapshot.admits(target, &info.name, Some(target_uuid))
+            && expanded.iter().any(|server| {
+                server != &info.server
+                    && self.snapshot.admits(server, &info.name, Some(target_uuid))
+                    && !self.snapshot.control.draining(config, server)
+                    && self.snapshot.reachable(server)
+                    && protocol.is_some_and(|version| {
+                        rift::backend_version::serves(config, server, version)
+                    })
+            });
+        if !switchable || !admitted {
+            return catalog::notice_with(
+                Notice::ServerPlayerUnavailable,
+                &Args::new()
+                    .text("player", info.name.as_str())
+                    .text("server", target),
+            );
+        }
+        match players
+            .deliver(
+                &info.uuid,
+                rift::extensions::PlayerAction::CommandTransfer(target.to_owned()),
+            )
+            .await
+        {
+            Ok(true) => catalog::notice_with(
+                Notice::ServerTransferSent,
+                &Args::new()
+                    .text("player", info.name.as_str())
+                    .text("server", target),
+            ),
+            Ok(false) | Err(_) => catalog::notice_with(
+                Notice::ServerTransferFailed,
+                &Args::new()
+                    .text("player", info.name.as_str())
+                    .text("server", target),
+            ),
+        }
+    }
+
     pub async fn command<C: AsyncRead + AsyncWrite + Unpin>(
         &self,
         session: &mut Session<C, TcpStream>,
@@ -801,10 +973,47 @@ impl Network<'_> {
             }
         } else {
             match words.as_slice() {
-                ["server", ..] if !self.snapshot.may_use_server_command(uuid) => (
+                ["server", _, _] if !self.snapshot.may_transfer_others(uuid) => (
                     Vec::new(),
                     Some(catalog::notice(Notice::CommandNoPermission)),
                 ),
+                ["server", target, player]
+                    if player.eq_ignore_ascii_case(&identity.name)
+                        || uuid.is_some_and(|own| {
+                            rift_permissions::Uuid::parse(player).ok() == Some(own)
+                        }) =>
+                {
+                    if *target == current {
+                        (
+                            Vec::new(),
+                            Some(catalog::notice_with(
+                                Notice::ServerAlreadyOn,
+                                &Args::new().text("current", current),
+                            )),
+                        )
+                    } else if !config.is_destination(target) || !admits(target) {
+                        (Vec::new(), Some(catalog::notice(Notice::ServerUnavailable)))
+                    } else {
+                        (vec![(*target).to_owned()], None)
+                    }
+                }
+                ["server", target, player] => (
+                    Vec::new(),
+                    Some(self.transfer_other(uuid, target, player).await),
+                ),
+                ["server"] | ["server", _] if !self.snapshot.may_use_server_command(uuid) => (
+                    Vec::new(),
+                    Some(catalog::notice(Notice::CommandNoPermission)),
+                ),
+                ["server", ..]
+                    if !self.snapshot.may_use_server_command(uuid)
+                        && !self.snapshot.may_transfer_others(uuid) =>
+                {
+                    (
+                        Vec::new(),
+                        Some(catalog::notice(Notice::CommandNoPermission)),
+                    )
+                }
                 ["server"] => {
                     let servers: Vec<_> = config
                         .backends

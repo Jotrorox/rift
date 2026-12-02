@@ -289,6 +289,11 @@ as a backend's ban screen.
 | `server.already_on` | `<current>` | You are already on \<current\>. |
 | `server.unavailable` | – | Server unavailable or you do not have access to it. |
 | `server.usage` | – | Usage: /server [name] or /hub |
+| `server.transfer_sent` | `<player>`, `<server>` | Sending \<player\> to \<server\>. |
+| `server.player_not_found` | `<player>` | Player \<player\> is not online. |
+| `server.player_already_on` | `<player>`, `<server>` | \<player\> is already on \<server\>. |
+| `server.player_unavailable` | `<player>`, `<server>` | \<server\> is unavailable or \<player\> does not have access to it. |
+| `server.transfer_failed` | `<player>`, `<server>` | Unable to send \<player\> to \<server\>. |
 | `hub.already` | – | You are already in a hub. |
 | `command.failed` | – | Extension command failed. |
 | `command.no_permission` | – | You do not have permission to use this command. |

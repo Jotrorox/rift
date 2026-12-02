@@ -1095,3 +1095,401 @@ async fn a_denied_signed_chat_message_logs_the_player_in_to_their_server_again()
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn server_command_transfers_other_players_with_permission_and_access_checks() {
+    use rift::{
+        extensions::PlayerAction,
+        protocol::{Codec, Handshake, NextState, Packet, ProtocolVersion, Reader, write_string},
+    };
+    use rift_permissions::{Actor, Change, Node, SubjectRef, Uuid};
+    use tokio::{io::DuplexStream, net::TcpListener};
+
+    async fn read<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Packet {
+        Reader::default()
+            .read(stream, Codec::default())
+            .await
+            .unwrap()
+            .expect("packet")
+    }
+
+    fn contains_text(packet: &Packet, expected: &str) -> bool {
+        packet
+            .data
+            .windows(expected.len())
+            .any(|window| window == expected.as_bytes())
+    }
+
+    timeout(Duration::from_secs(5), async {
+        let lobby = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let survival = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vip = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let classic = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!(
+            "return {{
+                listeners={{public='127.0.0.1:0'}},
+                backends={{
+                    lobby='{}',
+                    survival='{}',
+                    vip='{}',
+                    classic={{address='{}', version='1.12.2', translation={{'older'}}}},
+                }},
+                routes={{public='lobby'}},
+                network={{
+                    server_permission='rift.command.server',
+                    access={{
+                        vip={{permission='rift.server.vip'}},
+                    }},
+                }},
+            }}",
+            lobby.local_addr().unwrap(),
+            survival.local_addr().unwrap(),
+            vip.local_addr().unwrap(),
+            classic.local_addr().unwrap(),
+        );
+        let config = Config::from_lua(&source, "server-others.lua").unwrap();
+        let snapshot = Arc::new(Snapshot::new(config, None).unwrap());
+        let authority = snapshot.extensions.permissions();
+        let apply = |change| authority.apply(Actor::Cli, change).unwrap();
+        let admin_bytes = [1u8; 16];
+        let bob_bytes = [2u8; 16];
+        let ghost_bytes = [3u8; 16];
+        let admin_uuid = Uuid::from_bytes(admin_bytes);
+        let bob_uuid = Uuid::from_bytes(bob_bytes);
+        let ghost_uuid = Uuid::from_bytes(ghost_bytes);
+
+        let players = snapshot.extensions.players();
+        let (_bob_handle, mut bob_actions) = players.register(2, &bob_bytes, "Bob", 774, "lobby");
+        apply(Change::SetNode {
+            subject: SubjectRef::User(ghost_uuid),
+            node: Node::meta("rift.visible-to", "vanish.see").unwrap(),
+        });
+        let (_ghost_handle, mut ghost_actions) =
+            players.register(3, &ghost_bytes, "Hidden", 774, "lobby");
+
+        let metrics = Metrics::default();
+        let network = Network {
+            snapshot: &snapshot,
+            addresses: &[],
+            metrics: &metrics,
+        };
+        let (mut client, input) = tokio::io::duplex(65536);
+        let codec = Codec::default();
+        let handshake = Handshake {
+            protocol: 774,
+            address: "play.test".into(),
+            port: 25565,
+            next_state: NextState::Login,
+        };
+        codec.write(&mut client, &handshake.packet()).await.unwrap();
+        let mut session: Session<DuplexStream, TcpStream> = Session::accept(input).await.unwrap();
+        session.enable_network().unwrap();
+        let mut login = Vec::new();
+        write_string("Admin", &mut login);
+        login.extend(admin_bytes);
+        codec
+            .write(&mut client, &Packet::new(0, login))
+            .await
+            .unwrap();
+        session.read_login_start().await.unwrap();
+        let mut event = Connection::new("public", "127.0.0.1:1234".parse().unwrap());
+        network
+            .connect_initial(
+                &mut session,
+                &["lobby".into()],
+                &mut (Instant::now() + Duration::from_secs(1)),
+                &mut event,
+            )
+            .await
+            .unwrap();
+        let (mut backend, _) = lobby.accept().await.unwrap();
+        read(&mut backend).await;
+        read(&mut backend).await;
+        let mut success = admin_bytes.to_vec();
+        write_string("Admin", &mut success);
+        success.push(0);
+        codec
+            .write(&mut backend, &Packet::new(2, success))
+            .await
+            .unwrap();
+        session.forward().await.unwrap();
+        read(&mut client).await;
+        codec.write(&mut client, &Packet::empty(3)).await.unwrap();
+        session.forward().await.unwrap();
+        read(&mut backend).await;
+        codec.write(&mut backend, &Packet::empty(3)).await.unwrap();
+        session.forward().await.unwrap();
+        read(&mut client).await;
+        codec.write(&mut client, &Packet::empty(3)).await.unwrap();
+        session.forward().await.unwrap();
+        read(&mut backend).await;
+        let mut join = vec![0, 0, 0, 1, 0, 1];
+        write_string("minecraft:overworld", &mut join);
+        join.extend([20, 8, 8, 0, 1, 0, 0]);
+        write_string("minecraft:overworld", &mut join);
+        join.extend([0; 8]);
+        join.extend([0, 255, 0, 0, 0, 0, 63, 0]);
+        codec
+            .write(&mut backend, &Packet::new(0x30, join))
+            .await
+            .unwrap();
+        session.forward().await.unwrap();
+        read(&mut client).await;
+        let (_admin_handle, _admin_actions) =
+            players.register(1, &admin_bytes, "Admin", 774, "lobby");
+        assert!(session.can_switch());
+
+        // Without rift.command.server.others, transferring another player is
+        // refused and yields no player suggestions.
+        assert!(network.transfer_players(&session).is_empty());
+        assert!(network.server_targets(&session, "lobby").is_empty());
+        assert!(
+            network
+                .command(&mut session, "lobby", "server survival Bob", &mut event)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let reply = read(&mut client).await;
+        assert!(
+            contains_text(&reply, "You do not have permission to use this command."),
+            "{reply:?}"
+        );
+        assert!(bob_actions.try_recv().is_err());
+
+        // Holding rift.command.server.others alone allows `/server <server> <player>`
+        // even when `network.server_permission` denies self-`/server`.
+        apply(Change::SetNode {
+            subject: SubjectRef::User(admin_uuid),
+            node: Node::permission(rift::config::SERVER_OTHERS_PERMISSION, true).unwrap(),
+        });
+        assert!(
+            network
+                .command(&mut session, "lobby", "server survival", &mut event)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let reply = read(&mut client).await;
+        assert!(
+            contains_text(&reply, "You do not have permission to use this command."),
+            "{reply:?}"
+        );
+
+        // Completions include all destinations (including current server) and
+        // visible online players only.
+        let mut targets = network.server_targets(&session, "lobby");
+        targets.sort();
+        assert_eq!(targets, ["classic", "lobby", "survival", "vip"]);
+        let mut suggested_players = network.transfer_players(&session);
+        suggested_players.sort();
+        assert_eq!(suggested_players, ["Admin", "Bob"]);
+
+        // Transferring an online player queues CommandTransfer and confirms.
+        assert!(
+            network
+                .command(&mut session, "lobby", "server survival bob", &mut event)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let reply = read(&mut client).await;
+        assert!(
+            contains_text(&reply, "Sending Bob to survival."),
+            "{reply:?}"
+        );
+        assert_eq!(
+            bob_actions.try_recv().unwrap(),
+            PlayerAction::CommandTransfer("survival".into())
+        );
+
+        // Offline and hidden players are reported as not online.
+        for name in ["Nobody", "Hidden"] {
+            assert!(
+                network
+                    .command(
+                        &mut session,
+                        "lobby",
+                        &format!("server survival {name}"),
+                        &mut event,
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let reply = read(&mut client).await;
+            assert!(
+                contains_text(&reply, &format!("Player {name} is not online.")),
+                "{name}: {reply:?}"
+            );
+        }
+        assert!(ghost_actions.try_recv().is_err());
+
+        // Granting visibility lets the admin see and transfer Hidden.
+        apply(Change::SetNode {
+            subject: SubjectRef::User(admin_uuid),
+            node: Node::permission("vanish.see", true).unwrap(),
+        });
+        let mut suggested_players = network.transfer_players(&session);
+        suggested_players.sort();
+        assert_eq!(suggested_players, ["Admin", "Bob", "Hidden"]);
+        assert!(
+            network
+                .command(&mut session, "lobby", "server survival Hidden", &mut event)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let reply = read(&mut client).await;
+        assert!(
+            contains_text(&reply, "Sending Hidden to survival."),
+            "{reply:?}"
+        );
+        assert_eq!(
+            ghost_actions.try_recv().unwrap(),
+            PlayerAction::CommandTransfer("survival".into())
+        );
+
+        // Target already on the server.
+        assert!(
+            network
+                .command(&mut session, "lobby", "server lobby Bob", &mut event)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let reply = read(&mut client).await;
+        assert!(
+            contains_text(&reply, "Bob is already on lobby."),
+            "{reply:?}"
+        );
+        assert!(bob_actions.try_recv().is_err());
+
+        // Target lacks network.access for `vip`: refused until granted.
+        assert!(
+            network
+                .command(&mut session, "lobby", "server vip Bob", &mut event)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let reply = read(&mut client).await;
+        assert!(
+            contains_text(
+                &reply,
+                "vip is unavailable or Bob does not have access to it."
+            ),
+            "{reply:?}"
+        );
+        assert!(bob_actions.try_recv().is_err());
+
+        apply(Change::SetNode {
+            subject: SubjectRef::User(bob_uuid),
+            node: Node::permission("rift.server.vip", true).unwrap(),
+        });
+        assert!(
+            network
+                .command(&mut session, "lobby", "server vip Bob", &mut event)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let reply = read(&mut client).await;
+        assert!(contains_text(&reply, "Sending Bob to vip."), "{reply:?}");
+        assert_eq!(
+            bob_actions.try_recv().unwrap(),
+            PlayerAction::CommandTransfer("vip".into())
+        );
+
+        // Unknown server and incompatible target version are rejected cleanly.
+        for server in ["missing", "classic"] {
+            assert!(
+                network
+                    .command(
+                        &mut session,
+                        "lobby",
+                        &format!("server {server} Bob"),
+                        &mut event,
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let reply = read(&mut client).await;
+            assert!(
+                contains_text(
+                    &reply,
+                    &format!("{server} is unavailable or Bob does not have access to it.")
+                ),
+                "{server}: {reply:?}"
+            );
+            assert!(bob_actions.try_recv().is_err());
+        }
+
+        // Draining backend is rejected cleanly.
+        let mut draining_cfg = snapshot.config.clone();
+        draining_cfg.draining.insert("survival".into());
+        let draining_snapshot = Arc::new(Snapshot::new(draining_cfg, Some(&snapshot)).unwrap());
+        let draining_network = Network {
+            snapshot: &draining_snapshot,
+            addresses: &[],
+            metrics: &metrics,
+        };
+        assert!(
+            draining_network
+                .command(&mut session, "lobby", "server survival Bob", &mut event)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let reply = read(&mut client).await;
+        assert!(
+            contains_text(
+                &reply,
+                "survival is unavailable or Bob does not have access to it."
+            ),
+            "{reply:?}"
+        );
+        assert!(bob_actions.try_recv().is_err());
+
+        // Targeting self uses the self-switch path.
+        assert!(
+            network
+                .command(&mut session, "lobby", "server lobby Admin", &mut event)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let reply = read(&mut client).await;
+        assert!(
+            contains_text(&reply, "You are already on lobby."),
+            "{reply:?}"
+        );
+
+        // Wildcards grant rift.command.server.others as expected.
+        let mut wildcard_cfg = snapshot.config.clone();
+        wildcard_cfg.backends.insert(
+            "extra".into(),
+            rift::routing::Backend::parse("127.0.0.1:25569")
+                .unwrap()
+                .with_version(ProtocolVersion::new(774).unwrap()),
+        );
+        let snapshot2 = Snapshot::new(wildcard_cfg, Some(&snapshot)).unwrap();
+        let other = Uuid::from_bytes([9; 16]);
+        assert!(!snapshot2.may_transfer_others(Some(other)));
+        snapshot2
+            .extensions
+            .permissions()
+            .apply(
+                Actor::Cli,
+                Change::SetNode {
+                    subject: SubjectRef::User(other),
+                    node: Node::permission("rift.*", true).unwrap(),
+                },
+            )
+            .unwrap();
+        assert!(snapshot2.may_transfer_others(Some(other)));
+    })
+    .await
+    .unwrap();
+}

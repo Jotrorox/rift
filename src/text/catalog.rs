@@ -180,6 +180,16 @@ notices! {
         "Server unavailable or you do not have access to it.",
     ServerUsage => "server.usage" []
         "Usage: /server [name] or /hub",
+    ServerTransferSent => "server.transfer_sent" ["player", "server"]
+        "Sending <player> to <server>.",
+    ServerPlayerNotFound => "server.player_not_found" ["player"]
+        "Player <player> is not online.",
+    ServerPlayerAlreadyOn => "server.player_already_on" ["player", "server"]
+        "<player> is already on <server>.",
+    ServerPlayerUnavailable => "server.player_unavailable" ["player", "server"]
+        "<server> is unavailable or <player> does not have access to it.",
+    ServerTransferFailed => "server.transfer_failed" ["player", "server"]
+        "Unable to send <player> to <server>.",
     HubAlready => "hub.already" []
         "You are already in a hub.",
     CommandFailed => "command.failed" []

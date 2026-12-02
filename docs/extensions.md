@@ -335,7 +335,9 @@ rift.command("ban", {
   `suggest` show no suggestions.
 
 `/server <name>` completes from the destinations the player may join, without
-any of this.
+any of this; players holding `rift.command.server.others` also complete every
+configured destination and visible online player names for
+`/server <name> <player>`.
 
 ## Decisions answered over the message bus
 

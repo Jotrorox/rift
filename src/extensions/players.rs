@@ -69,6 +69,9 @@ pub enum PlayerAction {
     },
     Kick(Text),
     Transfer(String),
+    /// A transfer requested by `/server <server> <player>`; runs
+    /// `before_transfer` with reason `"command"`.
+    CommandTransfer(String),
     /// A BungeeCord plugin message for the player's backend. The session drops
     /// it if the player has left `server` before the message can be sent.
     Forward {
