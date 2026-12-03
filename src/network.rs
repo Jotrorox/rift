@@ -18,6 +18,15 @@ pub struct Network<'a> {
     pub metrics: &'a Metrics,
 }
 
+/// Whether an attachment honours the player's access rules and group dev
+/// mode, or was forced by a holder of
+/// [`rift::config::SERVER_OTHERS_PERMISSION`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Checked,
+    Forced,
+}
+
 /// The UUID a backend will know the player by: the backend-confirmed one
 /// after the first login, the Mojang one after online authentication, and
 /// otherwise the offline UUID a backend computes from the name.
@@ -76,7 +85,14 @@ impl Network<'_> {
     ) -> io::Result<String> {
         session.detach_backend();
         match self
-            .attach(session, current, &[current.to_owned()], event, None)
+            .attach(
+                session,
+                current,
+                &[current.to_owned()],
+                event,
+                None,
+                Admission::Checked,
+            )
             .await
         {
             Err(error)
@@ -589,8 +605,38 @@ impl Network<'_> {
         event: &mut Connection,
         reason: &str,
     ) -> io::Result<String> {
-        self.attach(session, current, candidates, event, Some(reason))
-            .await
+        self.attach(
+            session,
+            current,
+            candidates,
+            event,
+            Some(reason),
+            Admission::Checked,
+        )
+        .await
+    }
+
+    /// A transfer forced with `/server <server> <player>` by a holder of
+    /// [`rift::config::SERVER_OTHERS_PERMISSION`]: the player's
+    /// `network.access` rules and the group's dev mode do not apply, while
+    /// reachability, the player's Minecraft version and `before_transfer`
+    /// (with reason `"command"`) still do.
+    pub async fn force_switch<C: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        session: &mut Session<C, TcpStream>,
+        current: &str,
+        candidates: &[String],
+        event: &mut Connection,
+    ) -> io::Result<String> {
+        self.attach(
+            session,
+            current,
+            candidates,
+            event,
+            Some("command"),
+            Admission::Forced,
+        )
+        .await
     }
 
     /// [`Self::switch_for`], or without a `reason` a new login to `current`
@@ -602,6 +648,7 @@ impl Network<'_> {
         candidates: &[String],
         event: &mut Connection,
         reason: Option<&str>,
+        admission: Admission,
     ) -> io::Result<String> {
         if !session.can_switch() {
             return Err(io::Error::new(
@@ -619,7 +666,8 @@ impl Network<'_> {
             .iter()
             .filter(|server| {
                 (reason.is_none() || server.as_str() != current)
-                    && self.snapshot.admits(server, &identity.name, uuid)
+                    && (admission == Admission::Forced
+                        || self.snapshot.admits(server, &identity.name, uuid))
                     && self.snapshot.reachable(server)
             })
             .collect();
@@ -872,19 +920,20 @@ impl Network<'_> {
                     .text("server", target),
             );
         }
+        // A holder of rift.command.server.others may send the player anywhere:
+        // the player's access rules and the group's dev mode do not apply
+        // (the player's session uses `force_switch`), but the server must be
+        // able to take them.
         let protocol = rift::protocol::ProtocolVersion::new(info.protocol).ok();
         let switchable = protocol.is_some_and(rift::protocol::ProtocolVersion::supports_switching);
-        let admitted = self.snapshot.admits(target, &info.name, Some(target_uuid))
-            && expanded.iter().any(|server| {
-                server != &info.server
-                    && self.snapshot.admits(server, &info.name, Some(target_uuid))
-                    && !self.snapshot.control.draining(config, server)
-                    && self.snapshot.reachable(server)
-                    && protocol.is_some_and(|version| {
-                        rift::backend_version::serves(config, server, version)
-                    })
-            });
-        if !switchable || !admitted {
+        let available = expanded.iter().any(|server| {
+            server != &info.server
+                && !self.snapshot.control.draining(config, server)
+                && self.snapshot.reachable(server)
+                && protocol
+                    .is_some_and(|version| rift::backend_version::serves(config, server, version))
+        });
+        if !switchable || !available {
             return catalog::notice_with(
                 Notice::ServerPlayerUnavailable,
                 &Args::new()
@@ -944,6 +993,9 @@ impl Network<'_> {
             None
         };
         use rift::extensions::Action;
+        // `/server <server> <self>` by a holder of rift.command.server.others
+        // is forced like a transfer of anyone else.
+        let mut admission = Admission::Checked;
         let (candidates, message) = if let Some(action) = extension_action {
             match action {
                 Action::Server(target) => (vec![target], None),
@@ -991,9 +1043,10 @@ impl Network<'_> {
                                 &Args::new().text("current", current),
                             )),
                         )
-                    } else if !config.is_destination(target) || !admits(target) {
+                    } else if !config.is_destination(target) {
                         (Vec::new(), Some(catalog::notice(Notice::ServerUnavailable)))
                     } else {
+                        admission = Admission::Forced;
                         (vec![(*target).to_owned()], None)
                     }
                 }
@@ -1053,10 +1106,17 @@ impl Network<'_> {
             session.send_text(&message).await?;
             return Ok(None);
         }
-        match self
-            .switch_for(session, current, &candidates, event, "command")
-            .await
-        {
+        let result = match admission {
+            Admission::Checked => {
+                self.switch_for(session, current, &candidates, event, "command")
+                    .await
+            }
+            Admission::Forced => {
+                self.force_switch(session, current, &candidates, event)
+                    .await
+            }
+        };
+        match result {
             Ok(target) => Ok(Some(target)),
             Err(error)
                 if !session.switch_in_progress()

@@ -1097,7 +1097,7 @@ async fn a_denied_signed_chat_message_logs_the_player_in_to_their_server_again()
 }
 
 #[tokio::test]
-async fn server_command_transfers_other_players_with_permission_and_access_checks() {
+async fn server_command_transfers_other_players_anywhere_with_permission() {
     use rift::{
         extensions::PlayerAction,
         protocol::{Codec, Handshake, NextState, Packet, ProtocolVersion, Reader, write_string},
@@ -1155,7 +1155,6 @@ async fn server_command_transfers_other_players_with_permission_and_access_check
         let bob_bytes = [2u8; 16];
         let ghost_bytes = [3u8; 16];
         let admin_uuid = Uuid::from_bytes(admin_bytes);
-        let bob_uuid = Uuid::from_bytes(bob_bytes);
         let ghost_uuid = Uuid::from_bytes(ghost_bytes);
 
         let players = snapshot.extensions.players();
@@ -1365,28 +1364,9 @@ async fn server_command_transfers_other_players_with_permission_and_access_check
         );
         assert!(bob_actions.try_recv().is_err());
 
-        // Target lacks network.access for `vip`: refused until granted.
-        assert!(
-            network
-                .command(&mut session, "lobby", "server vip Bob", &mut event)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        let reply = read(&mut client).await;
-        assert!(
-            contains_text(
-                &reply,
-                "vip is unavailable or Bob does not have access to it."
-            ),
-            "{reply:?}"
-        );
-        assert!(bob_actions.try_recv().is_err());
-
-        apply(Change::SetNode {
-            subject: SubjectRef::User(bob_uuid),
-            node: Node::permission("rift.server.vip", true).unwrap(),
-        });
+        // Bob lacks network.access for `vip`, but a holder of
+        // rift.command.server.others may send him there anyway.
+        assert!(!snapshot.admits("vip", "Bob", Some(Uuid::from_bytes(bob_bytes))));
         assert!(
             network
                 .command(&mut session, "lobby", "server vip Bob", &mut event)
@@ -1417,10 +1397,7 @@ async fn server_command_transfers_other_players_with_permission_and_access_check
             );
             let reply = read(&mut client).await;
             assert!(
-                contains_text(
-                    &reply,
-                    &format!("{server} is unavailable or Bob does not have access to it.")
-                ),
+                contains_text(&reply, &format!("{server} cannot take Bob right now.")),
                 "{server}: {reply:?}"
             );
             assert!(bob_actions.try_recv().is_err());
@@ -1444,10 +1421,7 @@ async fn server_command_transfers_other_players_with_permission_and_access_check
         );
         let reply = read(&mut client).await;
         assert!(
-            contains_text(
-                &reply,
-                "survival is unavailable or Bob does not have access to it."
-            ),
+            contains_text(&reply, "survival cannot take Bob right now."),
             "{reply:?}"
         );
         assert!(bob_actions.try_recv().is_err());
@@ -1465,6 +1439,45 @@ async fn server_command_transfers_other_players_with_permission_and_access_check
             contains_text(&reply, "You are already on lobby."),
             "{reply:?}"
         );
+
+        // Admin lacks network.access for `vip` too: an ordinary switch never
+        // connects there, while `/server vip Admin` is forced past the access
+        // rule and reaches vip (whose backend then rejects the login).
+        assert!(!snapshot.admits("vip", "Admin", Some(admin_uuid)));
+        let vip_target = ["vip".to_owned()];
+        let error = network
+            .switch_for(&mut session, "lobby", &vip_target, &mut event, "command")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        assert!(
+            timeout(Duration::from_millis(10), vip.accept())
+                .await
+                .is_err()
+        );
+        let rejection = async {
+            let (mut target, _) = vip.accept().await.unwrap();
+            read(&mut target).await;
+            read(&mut target).await;
+            let rejection = rift::protocol::disconnect(
+                Some(ProtocolVersion::new(774).unwrap()),
+                State::Login,
+                "Not whitelisted",
+            )
+            .unwrap();
+            codec.write(&mut target, &rejection).await.unwrap();
+        };
+        let (switched, ()) = tokio::join!(
+            network.command(&mut session, "lobby", "server vip Admin", &mut event),
+            rejection
+        );
+        assert!(switched.unwrap().is_none());
+        let reply = read(&mut client).await;
+        assert!(
+            contains_text(&reply, "Unable to switch servers: "),
+            "{reply:?}"
+        );
+        assert!(session.can_switch());
 
         // Wildcards grant rift.command.server.others as expected.
         let mut wildcard_cfg = snapshot.config.clone();

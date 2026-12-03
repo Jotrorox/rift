@@ -187,7 +187,7 @@ notices! {
     ServerPlayerAlreadyOn => "server.player_already_on" ["player", "server"]
         "<player> is already on <server>.",
     ServerPlayerUnavailable => "server.player_unavailable" ["player", "server"]
-        "<server> is unavailable or <player> does not have access to it.",
+        "<server> cannot take <player> right now.",
     ServerTransferFailed => "server.transfer_failed" ["player", "server"]
         "Unable to send <player> to <server>.",
     HubAlready => "hub.already" []

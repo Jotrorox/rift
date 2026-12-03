@@ -1232,12 +1232,15 @@ pub async fn handle(
                             }
                             action @ (PlayerAction::Transfer(_) | PlayerAction::CommandTransfer(_)) => {
                                 if !session.can_switch() { continue; }
-                                let (target, reason) = match action {
-                                    PlayerAction::Transfer(target) => (target, "extension"),
-                                    PlayerAction::CommandTransfer(target) => (target, "command"),
+                                // A `/server <server> <player>` transfer was checked by
+                                // its sender's rift.command.server.others and ignores
+                                // this player's access rules and group dev mode.
+                                let switched = match action {
+                                    PlayerAction::Transfer(target) => network.switch_for(&mut session, &current_backend, &[target], event, "extension").await,
+                                    PlayerAction::CommandTransfer(target) => network.force_switch(&mut session, &current_backend, &[target], event).await,
                                     _ => unreachable!(),
                                 };
-                                let result = match network.switch_for(&mut session, &current_backend, &[target], event, reason).await {
+                                let result = match switched {
                                     Ok(target) => Ok(Some(target)),
                                     // Denials and unavailable targets leave the player where they are.
                                     Err(_) if !session.switch_in_progress() && session.backend().is_some() && session.can_switch() => Ok(None),
