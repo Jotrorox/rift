@@ -1853,6 +1853,30 @@ impl<C: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin> Sessi
         request: &SuggestionRequest,
         servers: impl FnOnce() -> Vec<String>,
     ) -> io::Result<()> {
+        self.answer_suggestions_inner(request, servers, None::<fn() -> Vec<String>>, Vec::new)
+            .await
+    }
+
+    /// [`Self::answer_suggestions`] with separate completions for `/server`'s
+    /// destination and optional player argument.
+    pub async fn answer_suggestions_with(
+        &mut self,
+        request: &SuggestionRequest,
+        servers: impl FnOnce() -> Vec<String>,
+        server_targets: impl FnOnce() -> Vec<String>,
+        players: impl FnOnce() -> Vec<String>,
+    ) -> io::Result<()> {
+        self.answer_suggestions_inner(request, servers, Some(server_targets), players)
+            .await
+    }
+
+    async fn answer_suggestions_inner(
+        &mut self,
+        request: &SuggestionRequest,
+        servers: impl FnOnce() -> Vec<String>,
+        server_targets: Option<impl FnOnce() -> Vec<String>>,
+        players: impl FnOnce() -> Vec<String>,
+    ) -> io::Result<()> {
         let text = request.text.as_str();
         let input = text.strip_prefix('/').unwrap_or(text);
         let (name, args) = input
@@ -1860,7 +1884,20 @@ impl<C: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin> Sessi
             .ok_or_else(|| protocol::invalid("suggestion request without arguments"))?;
         let word = args.rsplit(' ').next().unwrap_or_default();
         let matches = match name {
-            "server" if !args.contains(' ') => crate::extensions::complete_names(servers(), word),
+            "server" if !args.contains(' ') => {
+                let targets = match server_targets {
+                    Some(targets) => targets(),
+                    None => servers(),
+                };
+                crate::extensions::complete_names(targets, word)
+            }
+            "server"
+                if args
+                    .split_once(' ')
+                    .is_some_and(|(first, rest)| !first.is_empty() && !rest.contains(' ')) =>
+            {
+                crate::extensions::complete_names(players(), word)
+            }
             "server" | "hub" => Vec::new(),
             _ => match &self.extension {
                 Some(extension) => {

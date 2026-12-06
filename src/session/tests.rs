@@ -1012,6 +1012,93 @@ async fn proxy_suggestions_are_answered_rate_limited_and_permission_filtered() {
 }
 
 #[tokio::test]
+async fn server_command_completes_destination_and_optional_player_argument() {
+    let (mut session, mut client, mut backend) = session().await;
+    session.enable_network().unwrap();
+    let codec = Codec::default();
+    play(&mut session, &mut client, &mut backend, codec).await;
+
+    let request = |id: i32, text: &str| {
+        let mut data = Vec::new();
+        write_varint(id, &mut data);
+        write_string(text, &mut data);
+        Packet::new(0x0e, data)
+    };
+    let response = |id: i32, start: i32, length: i32, matches: &[&str]| {
+        let mut data = Vec::new();
+        write_varint(id, &mut data);
+        write_varint(start, &mut data);
+        write_varint(length, &mut data);
+        write_varint(matches.len() as i32, &mut data);
+        for text in matches {
+            write_string(text, &mut data);
+            data.push(0);
+        }
+        Packet::new(0x0f, data)
+    };
+
+    // First argument uses server_targets (including current server for admins).
+    codec
+        .write(&mut client, &request(1, "/server "))
+        .await
+        .unwrap();
+    let SessionEvent::Suggestions(first) = session.forward().await.unwrap() else {
+        panic!("suggestion request reached the backend");
+    };
+    session
+        .answer_suggestions_with(
+            &first,
+            || vec!["survival".into()],
+            || vec!["lobby".into(), "survival".into()],
+            || vec!["Alice".into(), "Bob".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        receive(&mut client, codec).await,
+        response(1, 8, 0, &["lobby", "survival"])
+    );
+
+    // Second argument completes player names with the right UTF-16 range.
+    codec
+        .write(&mut client, &request(2, "/server survival b"))
+        .await
+        .unwrap();
+    let SessionEvent::Suggestions(second) = session.forward().await.unwrap() else {
+        panic!("suggestion request reached the backend");
+    };
+    session
+        .answer_suggestions_with(&second, Vec::new, Vec::new, || {
+            vec!["Alice".into(), "Bob".into()]
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        receive(&mut client, codec).await,
+        response(2, 17, 1, &["Bob"])
+    );
+
+    // Third argument yields no suggestions.
+    codec
+        .write(&mut client, &request(3, "/server survival Bob "))
+        .await
+        .unwrap();
+    let SessionEvent::Suggestions(third) = session.forward().await.unwrap() else {
+        panic!("suggestion request reached the backend");
+    };
+    session
+        .answer_suggestions_with(
+            &third,
+            || vec!["survival".into()],
+            || vec!["lobby".into()],
+            || vec!["Alice".into(), "Bob".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(receive(&mut client, codec).await, response(3, 21, 0, &[]));
+}
+
+#[tokio::test]
 async fn initial_retry_is_disabled_after_backend_login_plugin_exchange() {
     let (mut session, mut client, mut backend) = session().await;
     let request = Packet::new(4, vec![1, 0]);

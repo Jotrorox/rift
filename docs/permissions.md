@@ -260,6 +260,14 @@ Rift decides a rule in this order:
 - **`server_permission`** must resolve to `true` for a player to list or join
   servers with `/server`. Others are told they lack permission and get no
   suggestions. It does not affect `/hub`, fallbacks or transfers.
+- **`rift.command.server.others`** lets a player transfer another online player
+  with `/server <name> <player>` (covered by `rift.command.server.*`,
+  `rift.command.*`, `rift.*` and `*`). Such a transfer can send the player to
+  any server: the player's access rules and group dev mode do not apply (this
+  includes `/server <name> <own name>`). The server must still be up, not
+  draining and able to take the player's Minecraft version, and
+  `before_transfer` hooks still run with reason `"command"`. Tab completion
+  suggests every configured destination and visible online players.
 - **Names.** Group names and nodes are lowercased; nodes cannot end in a
   wildcard.
 

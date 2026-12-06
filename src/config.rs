@@ -184,6 +184,10 @@ pub struct Network {
     pub server_permission: Option<String>,
 }
 
+/// Built-in permission node required to transfer another player with
+/// `/server <server> <player>`.
+pub const SERVER_OTHERS_PERMISSION: &str = "rift.command.server.others";
+
 /// `network.on_kick`: where a player a backend kicked goes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OnKick {
@@ -1932,6 +1936,11 @@ impl Config {
             .server_permission
             .as_deref()
             .is_none_or(|node| subject.holds(node))
+    }
+
+    /// Whether a player may transfer another player with `/server <server> <player>`.
+    pub fn can_transfer_others(&self, subject: &dyn AccessSubject) -> bool {
+        subject.holds(SERVER_OTHERS_PERMISSION)
     }
 
     /// The client versions translated for backend `name`: its own setting,

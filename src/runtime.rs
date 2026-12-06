@@ -326,6 +326,11 @@ impl Snapshot {
         self.config.can_use_server_command(&self.subject(uuid))
     }
 
+    /// Whether the player may transfer another player with `/server <server> <player>`.
+    pub fn may_transfer_others(&self, uuid: Option<Uuid>) -> bool {
+        self.config.can_transfer_others(&self.subject(uuid))
+    }
+
     /// A group in dev mode admits only players granted its dev permission.
     pub fn dev_admits(&self, backend: &str, uuid: Option<Uuid>) -> bool {
         let group = match self.config.instances.get(backend) {
@@ -1225,9 +1230,17 @@ pub async fn handle(
                             PlayerAction::EndMenus { owner, run } => {
                                 timeout(HANDSHAKE_TIMEOUT, session.end_menus_of(&owner, run)).await??;
                             }
-                            PlayerAction::Transfer(target) => {
+                            action @ (PlayerAction::Transfer(_) | PlayerAction::CommandTransfer(_)) => {
                                 if !session.can_switch() { continue; }
-                                let result = match network.switch_for(&mut session, &current_backend, &[target], event, "extension").await {
+                                // A `/server <server> <player>` transfer was checked by
+                                // its sender's rift.command.server.others and ignores
+                                // this player's access rules and group dev mode.
+                                let switched = match action {
+                                    PlayerAction::Transfer(target) => network.switch_for(&mut session, &current_backend, &[target], event, "extension").await,
+                                    PlayerAction::CommandTransfer(target) => network.force_switch(&mut session, &current_backend, &[target], event).await,
+                                    _ => unreachable!(),
+                                };
+                                let result = match switched {
                                     Ok(target) => Ok(Some(target)),
                                     // Denials and unavailable targets leave the player where they are.
                                     Err(_) if !session.switch_in_progress() && session.backend().is_some() && session.can_switch() => Ok(None),
@@ -1592,10 +1605,9 @@ pub async fn handle(
                             addresses: &live_snapshot.addresses,
                             metrics: &metrics,
                         };
-                        let servers = network.joinable(&session, &current_backend);
                         timeout(
                             HANDSHAKE_TIMEOUT,
-                            session.answer_suggestions(&request, || servers),
+                            network.answer_suggestions(&mut session, &current_backend, &request),
                         )
                         .await??;
                     }

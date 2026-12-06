@@ -332,7 +332,9 @@ After a stop:
 In dev mode:
 
 - The permission applies to routing, `/server`, queues, fallbacks and
-  transfers alike.
+  transfers alike. The exception is a player sent with
+  `/server <instance or group> <player>` by someone holding
+  [`rift.command.server.others`](permissions.md), which ignores dev mode.
 - The scaler neither creates nor removes instances and their files while you
   work on them. Manual creation, removal, start and stop still work.
 - Players already connected stay when you switch modes.
