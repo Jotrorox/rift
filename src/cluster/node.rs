@@ -57,7 +57,6 @@ use crate::config::ClusterConfig;
 use bytes::Bytes;
 use openraft::{
     Instant as _, RaftMetrics, ReadPolicy, ServerState, async_runtime::WatchReceiver as _,
-    raft::AppendEntriesResponse,
 };
 use serde::Serialize;
 use std::{
@@ -1669,7 +1668,7 @@ impl Cluster {
                     .append_entries(rpc)
                     .await
                     .map_err(|error| error.to_string())?;
-                RaftResponse::Append(AppendEntriesResponse::from(result))
+                RaftResponse::Append(result.into())
             }
             RaftRequest::Vote(rpc) => {
                 let raft = self.raft().ok_or("not in a cluster yet")?;

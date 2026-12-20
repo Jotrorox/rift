@@ -787,10 +787,16 @@ async fn unvalidated_peers_get_a_retry_before_any_handshake() {
     .unwrap();
     let types = types.lock().unwrap().clone();
     assert_eq!(types.first(), Some(&3), "server packet types: {types:?}");
-    assert_eq!(types.iter().filter(|&&kind| kind == 3).count(), 1);
+    // A client that resends its first Initial before the Retry arrives gets
+    // one Retry per tokenless Initial; once it echoes the token, none.
+    let handshake = types.iter().position(|&kind| kind == 0);
     assert!(
-        types.contains(&0),
-        "the handshake continues after the Retry"
+        handshake.is_some(),
+        "the handshake continues after the Retry: {types:?}"
+    );
+    assert!(
+        !types[handshake.unwrap()..].contains(&3),
+        "no Retry after the handshake starts: {types:?}"
     );
     drop(client);
     forward.abort();
