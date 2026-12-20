@@ -25,6 +25,13 @@ and are listed under **SDKs**.
   not exist yet starts such a peer instead of failing to read the file. See
   [clustering](docs/clustering.md#4-start-and-add-the-other-peers).
 
+### Security
+
+- WebAssembly plugins run on wasmtime 51.0.2, which fixes RUSTSEC-2026-0691,
+  RUSTSEC-2026-0692 and RUSTSEC-2026-0693. JSON is parsed with serde_json
+  1.0.157, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659, and serde moves off the yanked 1.0.229.
+
 ## [0.2.0] - 2026-11-23
 
 The second release. It moves plugins to the `rift:plugin@0.3.0` contract
