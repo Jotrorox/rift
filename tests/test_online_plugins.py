@@ -28,7 +28,7 @@ class PluginManifestTests(unittest.TestCase):
         self.assertEqual(plugins.STACKS, ("baseline", "essentials", "protocol"))
         self.assertEqual(plugins.selection("baseline")["expected_plugins"], {})
         self.assertEqual(plugins.selection("essentials")["expected_plugins"], {
-            "LuckPerms": "5.5.85", "Essentials": "2.22.0", "EssentialsChat": "2.22.0"})
+            "LuckPerms": "5.5.96", "Essentials": "2.22.0", "EssentialsChat": "2.22.0"})
         self.assertEqual(plugins.selection("protocol")["expected_plugins"], {
             "ViaVersion": "5.12.0", "ViaBackwards": "5.12.0"})
         self.assertIn("translation is not covered", plugins.selection("protocol")["description"])
