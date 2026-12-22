@@ -1,0 +1,37 @@
+// Counters, and the metrics endpoint that prints them.
+use fmt
+use http
+use os.socket
+use os.socket.tcp
+
+pub static var CONNECTIONS: u64 = 0
+pub static var ACTIVE: u64 = 0
+pub static var PLAYERS: u64 = 0
+pub static var SWITCHES: u64 = 0
+pub static var UP: u64 = 0
+pub static var DOWN: u64 = 0
+
+pub async fn serve(var l: socket.TcpListener) {
+    loop {
+        match await socket.accept(&mut l) {
+            Ok(s) => {
+                var conn = s
+                await answer(&mut conn)
+                conn.close()
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+async fn answer(conn: &mut tcp.TcpStream) {
+    var buf: [u8; ..1024] = []
+    let req = await http.read_request(conn, &mut buf)
+    var page: [u8; ..1024] = []
+    let text = fmt.text(n = 900, "rift_connections_total {}\nrift_connections_active {}\nrift_players_active {}\nrift_switches_total {}\nrift_bytes_total{{direction=\"client_to_backend\"}} {}\nrift_bytes_total{{direction=\"backend_to_client\"}} {}\n", CONNECTIONS, ACTIVE, PLAYERS, SWITCHES, UP, DOWN)
+    page.extend(text.bytes())
+    match req.method {
+        http.Method.Get => await http.respond(conn, 200, "text/plain; version=0.0.4", &page),
+        _ => await http.respond(conn, 405, "text/plain", "GET only\n"),
+    }
+}

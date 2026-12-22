@@ -1,0 +1,16 @@
+# A minimal Minecraft proxy in Gyr: README.md.
+[project]
+name = "rift-gyr"
+
+[target]
+host = "native"
+
+[memory]
+# Every player's task lives here. The space is reserved, and used as it fills.
+stacks = { sessions = "64 MB" }
+
+[deps]
+lua = { lib = "lua" }
+
+[std]
+features = { net = ["tls"] }

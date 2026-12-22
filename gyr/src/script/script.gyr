@@ -1,0 +1,360 @@
+// The Lua side: rift.lua is the configuration and its hooks. One task owns
+// the VM. A session puts its question in a slot, wakes that task and waits.
+use config
+use exec.event
+use fmt
+use lua
+use lua.HostValue
+use os.env
+use os.file
+use os.socket
+use os.stdio
+use stats
+use str
+
+pub enum Ask { Route, Login }
+
+pub struct Question {
+    pub ask: Ask,
+    pub listener: usize,
+    pub protocol: i32,
+    pub host: [u8; ..255],
+    pub ip: [u8; ..47],
+    pub name: [u8; ..16],
+    pub uuid: [u8; ..36],
+}
+
+// Route: the backend, or config.NONE for the configured one. Login: refused
+// when text is not empty. failed: the hook raised an error or returned
+// something else.
+pub struct Answer { pub backend: usize, pub text: [u8; ..200], pub failed: bool }
+
+const SLOTS: usize = 64
+const FREE: u8 = 0
+const ASKED: u8 = 1
+const ANSWERED: u8 = 2
+struct Slot { state: u8, turn: u64, who: u32, q: Question, a: Answer }
+const NO_QUESTION: Question = Question { ask: Ask.Route, listener: 0, protocol: 0, host: [], ip: [], name: [], uuid: [] }
+const NO_ANSWER: Answer = Answer { backend: config.NONE, text: [], failed: false }
+static var ASKS: [Slot; SLOTS] = [Slot { state: FREE, turn: 0, who: 0, q: NO_QUESTION, a: NO_ANSWER }; SLOTS]
+static var TURN: u64 = 0
+static var OWNER: u32 = 0
+static var WAITING: u32 = 0          // sessions that found every slot taken
+
+pub static var READY: u8 = 0         // 1: configured, 2: the file is no good
+static var STARTER: u32 = 0
+
+fn free_slot() -> usize {
+    for i in 0..SLOTS { if ASKS[i].state == FREE { return i } }
+    SLOTS
+}
+
+// Never cancelled: a session waits for its answer before anything else.
+pub async fn ask(q: Question) -> Answer {
+    var i = free_slot()
+    while i == SLOTS {
+        WAITING |= event.me()
+        await event.pending()
+        i = free_slot()
+    }
+    TURN += 1
+    ASKS[i] = Slot { state: ASKED, turn: TURN, who: event.me(), q: q, a: NO_ANSWER }
+    event.wake_set(OWNER)
+    while ASKS[i].state != ANSWERED { await event.pending() }
+    let a = ASKS[i].a
+    ASKS[i].state = FREE
+    event.wake_set(WAITING)
+    WAITING = 0
+    a
+}
+
+pub async fn configured() -> bool {
+    STARTER = event.me()
+    while READY == 0 { await event.pending() }
+    READY == 1
+}
+
+fn complain(what: &[u8], e: &lua.Error) {
+    fmt.eprintln("rift: error: {}: line {}: {}", what, e.line, &e.message)
+}
+
+// Runs step to its end, answering the functions the proxy gives the script.
+fn finish(m: &mut lua.VM, first: Result<lua.Step, lua.Error>, out: &mut [u8; >..]) -> Result<usize, lua.Error> {
+    var step = first?
+    loop {
+        match step {
+            lua.Step.Done(n) => return Ok(n),
+            lua.Step.Host(req) => {
+                step = match req.id {
+                    1 => lua.resume_values(m, &[HostValue.Integer(stats.PLAYERS as i64)], out)?,
+                    _ => lua.raise_values(m, "unknown function", out)?,
+                }
+            }
+        }
+    }
+}
+
+fn text_of(m: &lua.VM, v: HostValue, out: &mut [u8]) -> Option<usize> {
+    match v {
+        HostValue.Ref(_) => {}
+        _ => return None,
+    }
+    let s = match lua.value_bytes(m, v) { Ok(s) => s, Err(_) => return None }
+    if s.len() > out.len() { return None }
+    for i in 0..s.len() { out[i] = s[i] }
+    Some(s.len())
+}
+
+fn is_nil(v: HostValue) -> bool { match v { HostValue.Nil => true, _ => false } }
+fn is_function(m: &lua.VM, v: HostValue) -> bool {
+    match lua.value_type(m, v) { Ok(t) => t[0] == b'f', Err(_) => false }
+}
+fn is_table(m: &lua.VM, v: HostValue) -> bool {
+    match lua.value_type(m, v) { Ok(t) => t[0] == b't' && t[1] == b'a', Err(_) => false }
+}
+
+fn bad(what: &[u8]) -> bool {
+    fmt.eprintln("rift: error: configuration: {}", what)
+    false
+}
+
+// Reads the table the file returned into config.
+fn read_config(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    if !is_table(m, t) { return Ok(bad("the file must return a table")) }
+    var k: [u8; 255] = [0; 255]
+    var v: [u8; 255] = [0; 255]
+
+    let backends = lua.get_field(m, t, "backends")?
+    if !is_table(m, backends) { return Ok(bad("backends must be a table")) }
+    var at = HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, backends, at)? {
+        at = key
+        let (n, l) = match (text_of(m, key, &mut k), text_of(m, value, &mut v)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return Ok(bad("backends must map names to addresses")),
+        }
+        if n == 0 || n > 32 || config.NBACKENDS == config.MAX_BACKENDS { return Ok(bad("too many backends, or a name over 32 bytes")) }
+        let b = &mut config.BACKENDS[config.NBACKENDS]
+        b.addr = match config.address(&v[0..l]) { Some(a) => a, None => return Ok(bad("a backend's address must be HOST:PORT")) }
+        b.name = []
+        b.name.extend(&k[0..n])
+        config.NBACKENDS += 1
+    }
+
+    let routes = lua.get_field(m, t, "routes")?
+    if !is_table(m, routes) { return Ok(bad("routes must be a table")) }
+    let listeners = lua.get_field(m, t, "listeners")?
+    if !is_table(m, listeners) { return Ok(bad("listeners must be a table")) }
+    at = HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, listeners, at)? {
+        at = key
+        let (n, l) = match (text_of(m, key, &mut k), text_of(m, value, &mut v)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return Ok(bad("listeners must map names to addresses")),
+        }
+        if n == 0 || n > 32 || config.NLISTENERS == config.MAX_LISTENERS { return Ok(bad("too many listeners, or a name over 32 bytes")) }
+        let i = config.NLISTENERS
+        config.LISTENERS[i].addr = match config.address(&v[0..l]) { Some(a) => a, None => return Ok(bad("a listener's address must be HOST:PORT")) }
+        config.LISTENERS[i].name = []
+        config.LISTENERS[i].name.extend(&k[0..n])
+        config.NLISTENERS += 1
+        let r = lua.get_field(m, routes, &k[0..n])?
+        if let Some(l) = text_of(m, r, &mut v) {
+            config.LISTENERS[i].route = match config.backend(&v[0..l]) { Some(b) => b, None => return Ok(bad("a route names an unknown backend")) }
+        } else if is_table(m, r) {
+            var h = HostValue.Nil
+            while let Some((host, to)) = lua.table_next(m, r, h)? {
+                h = host
+                let (n, l) = match (text_of(m, host, &mut k), text_of(m, to, &mut v)) {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => return Ok(bad("a route table must map hostnames to backends")),
+                }
+                if config.NHOSTS == config.MAX_HOSTS { return Ok(bad("too many hostnames")) }
+                config.HOSTS[config.NHOSTS].listener = i
+                config.HOSTS[config.NHOSTS].name = []
+                config.HOSTS[config.NHOSTS].name.extend(&k[0..n])
+                config.HOSTS[config.NHOSTS].backend = match config.backend(&v[0..l]) { Some(b) => b, None => return Ok(bad("a route names an unknown backend")) }
+                config.NHOSTS += 1
+            }
+        } else if !is_nil(r) {
+            return Ok(bad("a route must be a backend's name or a table of hostnames"))
+        }
+    }
+    if config.NLISTENERS == 0 || config.NBACKENDS == 0 { return Ok(bad("there must be a listener and a backend")) }
+
+    let metrics = lua.get_field(m, t, "metrics")?
+    if let Some(l) = text_of(m, metrics, &mut v) {
+        config.METRICS = config.address(&v[0..l])
+        if config.METRICS.is_none() { return Ok(bad("metrics must be HOST:PORT")) }
+    }
+    let auth = lua.get_field(m, t, "authentication")?
+    if is_table(m, auth) {
+        config.ONLINE = match lua.get_field(m, auth, "online_mode")? { HostValue.Bool(b) => b, _ => false }
+    }
+    let forwarding = lua.get_field(m, t, "forwarding")?
+    if is_table(m, forwarding) {
+        let mode = lua.get_field(m, forwarding, "mode")?
+        let l = text_of(m, mode, &mut v).unwrap_or(0)
+        if l != 8 || v[0] != b'v' { return Ok(bad("forwarding.mode must be \"velocity\"")) }
+        let variable = lua.get_field(m, forwarding, "secret_env")?
+        var name: [u8; ..255] = []
+        match text_of(m, variable, &mut v) {
+            Some(n) => name.extend(&v[0..n]),
+            None => name.extend("RIFT_FORWARDING_SECRET"),
+        }
+        var secret: [u8; 1024] = [0; 1024]
+        match env.get(&name, &mut secret) {
+            Some(n) => if n > 0 && n <= 1024 { config.SECRET.extend(&secret[0..n]) },
+            None => {}
+        }
+        if config.SECRET.len() == 0 { return Ok(bad("the forwarding secret's environment variable is empty or over 1024 bytes")) }
+    }
+    if config.ONLINE && config.SECRET.len() == 0 { return Ok(bad("online_mode needs forwarding, or backends would trust any name")) }
+    config.FALLBACK = match lua.get_field(m, t, "fallback")? { HostValue.Bool(b) => b, _ => false }
+    let on_route = lua.get_field(m, t, "on_route")?
+    let on_login = lua.get_field(m, t, "on_login")?
+    config.ON_ROUTE = is_function(m, on_route)
+    config.ON_LOGIN = is_function(m, on_login)
+    Ok(true)
+}
+
+// Says which of the file's settings the proxy does not have.
+fn unknown_settings(m: &mut lua.VM, t: HostValue) -> Result<(), lua.Error> {
+    let known: [&[u8]; 10] = ["backends", "listeners", "routes", "metrics", "authentication", "forwarding", "fallback", "on_route", "on_login", "translation"]
+    var at = HostValue.Nil
+    var k: [u8; 64] = [0; 64]
+    while let Some((key, _)) = lua.table_next(m, t, at)? {
+        at = key
+        let n = text_of(m, key, &mut k).unwrap_or(0)
+        var found = false
+        for i in 0..known.len() { if str.eq(known[i], &k[0..n]) { found = true } }
+        if !found { fmt.eprintln("rift: warning: this proxy ignores the setting '{}'", &k[0..n]) }
+    }
+    Ok(())
+}
+
+fn put(m: &mut lua.VM, t: HostValue, name: &[u8], value: &[u8]) -> Result<(), lua.Error> {
+    let s = lua.new_string(m, value)?
+    lua.set_field(m, t, name, s)
+}
+
+fn answer(m: &mut lua.VM, conf: HostValue, q: &Question, out: &mut [u8; >..]) -> Result<Answer, lua.Error> {
+    var a = NO_ANSWER
+    let t = lua.new_table(m)?
+    put(m, t, "listener", &config.LISTENERS[q.listener].name)?
+    put(m, t, "host", &q.host)?
+    put(m, t, "peer_ip", &q.ip)?
+    lua.set_field(m, t, "protocol", HostValue.Integer(q.protocol as i64))?
+    let hook = match q.ask {
+        Ask.Route => lua.get_field(m, conf, "on_route")?,
+        Ask.Login => {
+            put(m, t, "name", &q.name)?
+            put(m, t, "uuid", &q.uuid)?
+            lua.get_field(m, conf, "on_login")?
+        }
+    }
+    let step = lua.call_value(m, hook, &[t], out)
+    let n = finish(m, step, out)?
+    if n == 0 { return Ok(a) }
+    let r = lua.result_value(m, 0)?
+    if is_nil(r) { return Ok(a) }
+    var v: [u8; 200] = [0; 200]
+    let l = match text_of(m, r, &mut v) {
+        Some(l) => l,
+        None => {
+            fmt.eprintln("rift: error: a hook must return a string or nil")
+            a.failed = true
+            return Ok(a)
+        }
+    }
+    match q.ask {
+        Ask.Route => match config.backend(&v[0..l]) {
+            Some(b) => { a.backend = b }
+            None => {
+                fmt.eprintln("rift: error: on_route returned an unknown backend")
+                a.failed = true
+            }
+        },
+        Ask.Login => a.text.extend(&v[0..l]),
+    }
+    Ok(a)
+}
+
+fn print_out(out: &[u8]) { if out.len() > 0 { stdio.out(out) } }
+
+fn load(m: &mut lua.VM, path: &[u8], out: &mut [u8; >..]) -> Result<Option<HostValue>, lua.Error> {
+    var source: [u8; >..] = []
+    if file.read_to(path, &mut source).is_err() {
+        let _ = bad("the file cannot be read")
+        return Ok(None)
+    }
+    let api = lua.new_table(m)?
+    lua.set_field(m, api, "players", HostValue.Native(1))?
+    lua.set_global_value(m, "rift", api)?
+    let step = lua.exec_values(m, &source, out)
+    let n = finish(m, step, out)?
+    if n == 0 {
+        let _ = bad("the file must return a table")
+        return Ok(None)
+    }
+    let conf = lua.result_value(m, 0)?
+    if !read_config(m, conf)? { return Ok(None) }
+    unknown_settings(m, conf)?
+    Ok(Some(conf))
+}
+
+// Answers slot i, and prints what the hook printed.
+fn reply(m: &mut lua.VM, conf: HostValue, i: usize) {
+    var out: [u8; >..] = []
+    ASKS[i].a = match answer(m, conf, &ASKS[i].q, &mut out) {
+        Ok(a) => a,
+        Err(e) => {
+            complain("a hook failed", &e)
+            Answer { backend: config.NONE, text: [], failed: true }
+        }
+    }
+    print_out(&out)
+}
+
+fn started(how: u8) {
+    READY = how
+    event.wake_set(STARTER)
+}
+
+pub async fn run(path: [u8; ..1024]) {
+    var vm = lua.create()
+    var out: [u8; >..] = []
+    lua.init(&mut vm, &lua.DEFAULT_LIMITS).unwrap()
+    let loaded = load(&mut vm, &path, &mut out)
+    print_out(&out)
+    let conf = match loaded {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            started(2)
+            return
+        }
+        Err(e) => {
+            complain("configuration", &e)
+            started(2)
+            return
+        }
+    }
+    OWNER = event.me()
+    started(1)
+    loop {
+        // The oldest question first.
+        var i = SLOTS
+        for k in 0..SLOTS {
+            if ASKS[k].state == ASKED && (i == SLOTS || ASKS[k].turn < ASKS[i].turn) { i = k }
+        }
+        if i == SLOTS {
+            await event.pending()
+            continue
+        }
+        let mark = lua.value_mark(&vm)
+        reply(&mut vm, conf, i)
+        let _ = lua.release_values(&mut vm, mark)
+        ASKS[i].state = ANSWERED
+        event.wake_set(ASKS[i].who)
+    }
+}

@@ -1,0 +1,105 @@
+// A minimal Minecraft proxy: README.md.
+//
+//     rift-gyr LISTEN BACKEND [--translation off]
+//     rift-gyr --config rift.lua
+use config
+use exec.event
+use exec.full.with_timeout
+use fmt
+use hal.timer
+use os
+use os.env
+use os.socket
+use os.stdio
+use script
+use session
+use stats
+use str
+
+fn usage() -> never {
+    stdio.err("usage: rift-gyr LISTEN BACKEND [--translation off]\n       rift-gyr --config FILE.lua\n")
+    os.exit(2)
+}
+
+fn argument(i: usize, out: &mut [u8; ..1024]) -> bool {
+    var buf: [u8; 1024] = [0; 1024]
+    out.clear()
+    match env.arg(i, &mut buf) {
+        Some(n) => {
+            if n > 1024 { return false }
+            out.extend(&buf[0..n])
+            true
+        }
+        None => false,
+    }
+}
+
+#[pool(8)]
+async fn accept(var l: socket.TcpListener, which: usize) -> never {
+    loop {
+        match await socket.accept(&mut l) {
+            Ok(s) => match spawn session.run(s, which) {
+                Ok(_) => {}
+                Err(busy) => {
+                    // No room for another player's task.
+                    busy.sock.close()
+                }
+            },
+            Err(e) => {
+                fmt.eprintln("rift: warning: accept failed: {}", os.strerror(e))
+                await timer.after(100.ms())
+            }
+        }
+    }
+}
+
+fn listen(addr: socket.SocketAddr) -> socket.TcpListener {
+    match socket.listen(addr) {
+        Ok(l) => l,
+        Err(e) => {
+            fmt.eprintln("rift: error: cannot listen on {}: {}", addr, os.strerror(e))
+            os.exit(1)
+        }
+    }
+}
+
+async fn main() {
+    var a: [u8; ..1024] = []
+    if !argument(1, &mut a) { usage() }
+    if str.eq(&a, "--config") {
+        if !argument(2, &mut a) || env.count() != 3 { usage() }
+        spawn script.run(a)
+        if !await script.configured() { os.exit(1) }
+    } else {
+        let at = match config.address(&a) { Some(x) => x, None => usage() }
+        if !argument(2, &mut a) { usage() }
+        let to = match config.address(&a) { Some(x) => x, None => usage() }
+        if argument(3, &mut a) {
+            if !str.eq(&a, "--translation") || !argument(4, &mut a) || !str.eq(&a, "off") || env.count() != 5 { usage() }
+        }
+        config.LISTENERS[0].addr = at
+        config.LISTENERS[0].name.extend("default")
+        config.LISTENERS[0].route = 0
+        config.NLISTENERS = 1
+        config.BACKENDS[0].addr = to
+        config.BACKENDS[0].name.extend("default")
+        config.NBACKENDS = 1
+    }
+    if let Some(m) = config.METRICS {
+        let l = listen(m)
+        fmt.eprintln("rift: metrics on {}", socket.local_addr(&l).unwrap())
+        spawn stats.serve(l)
+    }
+    for i in 0..config.NLISTENERS {
+        let l = listen(config.LISTENERS[i].addr)
+        let on = socket.local_addr(&l).unwrap()
+        let r = config.LISTENERS[i].route
+        if r == config.NONE {
+            fmt.eprintln("rift: listening on {} -> by hostname", on)
+        } else {
+            fmt.eprintln("rift: listening on {} -> {}", on, config.BACKENDS[r].addr)
+        }
+        spawn accept(l, i).unwrap()
+    }
+    loop { await event.pending() }
+}

@@ -1,0 +1,69 @@
+// What the proxy runs with, filled in once before it listens: from the two
+// addresses of the command line, or by the Lua file (script.gyr).
+use os.socket
+use str
+
+pub const MAX_LISTENERS: usize = 8
+pub const MAX_BACKENDS: usize = 32
+pub const MAX_HOSTS: usize = 64
+pub const NONE: usize = 65535
+
+pub struct Listener { pub name: [u8; ..32], pub addr: socket.SocketAddr, pub route: usize }
+pub struct Backend { pub name: [u8; ..32], pub addr: socket.SocketAddr }
+pub struct Host { pub listener: usize, pub name: [u8; ..255], pub backend: usize }
+
+const NOWHERE: socket.SocketAddr = socket.SocketAddr { ip: socket.IpAddr.V4([0; 4]), port: 0 }
+
+pub static var LISTENERS: [Listener; MAX_LISTENERS] = [Listener { name: [], addr: NOWHERE, route: NONE }; MAX_LISTENERS]
+pub static var NLISTENERS: usize = 0
+pub static var BACKENDS: [Backend; MAX_BACKENDS] = [Backend { name: [], addr: NOWHERE }; MAX_BACKENDS]
+pub static var NBACKENDS: usize = 0
+pub static var HOSTS: [Host; MAX_HOSTS] = [Host { listener: 0, name: [], backend: 0 }; MAX_HOSTS]
+pub static var NHOSTS: usize = 0
+pub static var METRICS: Option<socket.SocketAddr> = None
+pub static var ONLINE: bool = false
+pub static var SECRET: [u8; ..1024] = []         // Velocity modern forwarding, when not empty
+pub static var FALLBACK: bool = false            // move players when their backend is lost
+pub static var ON_ROUTE: bool = false
+pub static var ON_LOGIN: bool = false
+
+// "127.0.0.1:25565", "localhost:25565" or "[::1]:25565".
+pub fn address(s: &[u8]) -> Option<socket.SocketAddr> {
+    var colon = s.len()
+    for i in 0..s.len() { if s[i] == b':' { colon = i } }
+    if colon == s.len() { return None }
+    let port = match str.parse_u32(&s[colon + 1..s.len()]) { Some(n) => n, None => return None }
+    if port > 65535 { return None }
+    var host = &s[0..colon]
+    if host.len() > 2 && host[0] == b'[' && host[host.len() - 1] == b']' { host = &host[1..host.len() - 1] }
+    if host.len() == 0 { return None }
+    var found: [socket.IpAddr; 1] = [socket.IpAddr.V4([0; 4])]
+    match socket.resolve(host, &mut found) {
+        Ok(n) => if n == 0 { return None },
+        Err(_) => return None,
+    }
+    Some(socket.SocketAddr { ip: found[0], port: port as u16 })
+}
+
+pub fn backend(name: &[u8]) -> Option<usize> {
+    for i in 0..NBACKENDS { if str.eq(&BACKENDS[i].name, name) { return Some(i) } }
+    None
+}
+
+fn lower(c: u8) -> u8 { if c >= b'A' && c <= b'Z' { c + 32 } else { c } }
+
+fn same_host(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower(a[i]) != lower(b[i]) { return false } }
+    true
+}
+
+// The backend for a hostname on a listener: its own route, or the
+// listener's.
+pub fn route(listener: usize, host: &[u8]) -> Option<usize> {
+    for i in 0..NHOSTS {
+        if HOSTS[i].listener == listener && same_host(&HOSTS[i].name, host) { return Some(HOSTS[i].backend) }
+    }
+    let r = LISTENERS[listener].route
+    if r == NONE { None } else { Some(r) }
+}
