@@ -6,7 +6,7 @@ beside the Rust proxy, not a replacement.
 
 It does:
 
-- Minecraft 1.8 to 26.2 wire traffic, with compression, without translation
+- Minecraft 1.8 to 26.3 wire traffic, with compression, without translation
 - status, login, configuration and play; routes by listener and hostname
 - `/server` to list and change backends (1.20.2 and later), and an optional
   move to another backend when a player's own is lost
