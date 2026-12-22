@@ -26,7 +26,8 @@ pub affine struct Link {
     dec: Cipher,
 }
 
-pub enum Fault { Closed, Invalid, Stopped }
+// End: the peer has sent all it will. Closed: the connection is no more.
+pub enum Fault { End, Closed, Invalid, Stopped }
 
 static var DEFLATER: flate.Deflater<32768> = flate.Deflater.new()
 
@@ -88,7 +89,7 @@ pub async fn fill(l: &mut Link) -> Result<(), Fault> {
         Ok(n) => n,
         Err(_) => return Err(Fault.Closed),
     }
-    if n == 0 { return Err(Fault.Closed) }
+    if n == 0 { return Err(Fault.End) }
     if l.dec.on {
         aes128.cfb8_decrypt(&l.dec.key, &mut l.dec.iv, &mut mem.values_mut(&mut l.rx)[l.end..l.end + n])
     }

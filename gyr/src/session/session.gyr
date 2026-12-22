@@ -244,6 +244,7 @@ enum End { Open, ClientGone, BackendGone, Broken, Switch }
 struct Ctl {
     end: End,
     stop: bool,                  // pass the frame in hand on and return
+    left: bool,                  // the client has sent all it will
     dead: bool,                  // drop both pumps where they are
     want: [u8; ..32],
 }
@@ -344,9 +345,20 @@ async fn up(p: &mut Player, c: &mut Link, b: &mut Link, ctl: &mut Ctl) {
             event.wake_set(event.me())
             return
         }
-        select {
-            r = link.fill(c) => if r.is_err() { return finish(ctl, End.ClientGone) },
-            _ = stopped(ctl) => return,
+        let got = select {
+            r = link.fill(c) => r,
+            _ = stopped(ctl) => Err(Fault.Stopped),
+        }
+        match got {
+            Ok(_) => {}
+            Err(Fault.Stopped) => return,
+            Err(Fault.End) => {
+                // It may still read what the backend has to say.
+                ctl.left = true
+                let _ = tcp.shutdown(&b.sock)
+                return
+            }
+            Err(_) => return finish(ctl, End.ClientGone),
         }
     }
 }
@@ -582,7 +594,7 @@ async fn play(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &m
     }
     if p.protocol < 764 { p.phase = Phase.Play }
     loop {
-        var ctl = Ctl { end: End.Open, stop: false, dead: false, want: [] }
+        var ctl = Ctl { end: End.Open, stop: false, left: false, dead: false, want: [] }
         let stuck_midway = select {
             _ = pumps(p, c, &mut b, &mut ctl) => false,
             _ = dead(&ctl) => false,
@@ -615,6 +627,7 @@ async fn play(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &m
                 }
             }
             End.BackendGone => {
+                if ctl.left { break }
                 var moved = false
                 if config.FALLBACK && p.protocol >= 764 && in_play(p) {
                     for i in 0..config.NBACKENDS {
@@ -670,7 +683,7 @@ async fn hand_over(p: &mut Player, c: &mut Link, b: &mut Link, body: &mut mem.Bu
             Ok(Ok(_)) => {}
             _ => return false,
         }
-        var unused = Ctl { end: End.Open, stop: false, dead: false, want: [] }
+        var unused = Ctl { end: End.Open, stop: false, left: false, dead: false, want: [] }
         let _ = inspect(p, mem.values(body), &mut unused)
         if !in_play(p) { break }
     }
