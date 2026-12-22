@@ -76,9 +76,7 @@ fn room(l: &mut Link) -> bool {
     }
     if cap > MAX_FRAME + 3 { return false }
     let more = if cap == 0 { FIRST } else { cap }
-    if mem.try_reserve(&mut l.rx, more).is_err() { return false }
-    for _ in 0..more { let _ = mem.try_push(&mut l.rx, 0) }
-    true
+    mem.try_extend_zeroed(&mut l.rx, more).is_ok()
 }
 
 // Reads what has come, waiting for at least a byte.

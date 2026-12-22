@@ -104,9 +104,5 @@ pub fn put_text(out: &mut [u8; >..], text: &[u8], nbt: bool) {
 }
 
 pub fn append(b: &mut mem.Buffer<u8>, s: &[u8]) -> bool {
-    if mem.try_reserve(b, s.len()).is_err() { return false }
-    for i in 0..s.len() {
-        if mem.try_push(b, s[i]).is_err() { return false }
-    }
-    true
+    mem.try_extend(b, s).is_ok()
 }
