@@ -1,4 +1,5 @@
 // Counters, and the metrics endpoint that prints them.
+use exec.full.with_timeout
 use fmt
 use http
 use os.socket
@@ -16,7 +17,8 @@ pub async fn serve(var l: socket.TcpListener) {
         match await socket.accept(&mut l) {
             Ok(s) => {
                 var conn = s
-                await answer(&mut conn)
+                // One at a time, so a silent client must not hold the rest up.
+                let _ = await with_timeout(2.s(), answer(&mut conn))
                 conn.close()
             }
             Err(_) => {}
