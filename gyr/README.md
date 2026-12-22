@@ -70,11 +70,11 @@ tests/bench.py --binary gyr/rift-gyr --scenarios rift lua
 Gyr also ships a standalone host for Rift's `hello-rs` component. It drives
 scripted logins, commands, timers and bus messages, printing the calls between
 the guest and host. It runs separately from the proxy. With the Rust
-`wasm32-wasip2` target installed, set `GYR_ROOT` to the Gyr checkout and
+`wasm32-wasip2` target installed on stable, set `GYR_ROOT` to the Gyr checkout and
 run these commands from the Rift repository root.
 
 ```sh
-cargo build --locked --release --target wasm32-wasip2 --manifest-path examples/plugins/hello-rs/Cargo.toml
+cargo +stable build --locked --release --target wasm32-wasip2 --manifest-path examples/plugins/hello-rs/Cargo.toml
 gyr build "$GYR_ROOT/examples/wasm_plugin" -o "$GYR_ROOT/build/wasm_plugin"
 "$GYR_ROOT/build/wasm_plugin" examples/plugins/hello-rs/target/wasm32-wasip2/release/hello_rs.wasm wit/rift-plugin.wit
 ```
