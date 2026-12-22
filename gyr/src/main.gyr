@@ -2,6 +2,7 @@
 //
 //     rift-gyr LISTEN BACKEND [--translation off]
 //     rift-gyr --config rift.lua
+use auth
 use config
 use exec.event
 use exec.full.with_timeout
@@ -70,6 +71,7 @@ async fn main() {
         if !argument(2, &mut a) || env.count() != 3 { usage() }
         spawn script.run(a)
         if !await script.configured() { os.exit(1) }
+        if config.ONLINE && !auth.prepare() { os.exit(1) }
     } else {
         let at = match config.address(&a) { Some(x) => x, None => usage() }
         if !argument(2, &mut a) { usage() }

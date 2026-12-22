@@ -11,7 +11,9 @@ import argparse
 import contextlib
 import hashlib
 import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -21,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
@@ -192,13 +195,13 @@ class Player:
 
 
 @contextlib.contextmanager
-def proxy(binary, config):
+def proxy(binary, config, **env):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "rift.lua"
         path.write_text(config)
         log = open(Path(directory) / "log", "w+")
         process = subprocess.Popen([binary, "--config", str(path)], stdout=log, stderr=log,
-                                   env=os.environ | {"RIFT_FORWARDING_SECRET": SECRET.decode()})
+                                   env=os.environ | {"RIFT_FORWARDING_SECRET": SECRET.decode()} | env)
         text = lambda: (Path(directory) / "log").read_text()
         try:
             deadline = time.monotonic() + 10
@@ -360,10 +363,186 @@ def check_forwarding(binary):
     print("ok: Velocity forwarding, signed, to the first server and the next")
 
 
+class Cfb8:
+    """AES-128 in CFB8, written out so that it shares nothing with the proxy's."""
+
+    def __init__(self, key, decrypt):
+        self.sbox = self.make_sbox()
+        words = [list(key[i:i + 4]) for i in range(0, 16, 4)]
+        rcon = 1
+        for i in range(4, 44):
+            word = words[i - 1]
+            if i % 4 == 0:
+                word = [self.sbox[b] for b in word[1:] + word[:1]]
+                word[0] ^= rcon
+                rcon = self.double(rcon)
+            words.append([a ^ b for a, b in zip(words[i - 4], word)])
+        self.keys = [sum(words[i:i + 4], []) for i in range(0, 44, 4)]
+        self.register, self.decrypt = bytes(key), decrypt
+
+    @staticmethod
+    def double(x):
+        return (x << 1) ^ (0x11B if x & 0x80 else 0)
+
+    @classmethod
+    def make_sbox(cls):
+        power, log, x = [0] * 255, [0] * 256, 1
+        for i in range(255):
+            power[i], log[x] = x, i
+            x ^= cls.double(x)
+        sbox = [0x63] * 256
+        for i in range(1, 256):
+            b = power[(255 - log[i]) % 255]
+            sbox[i] = 0x63 ^ b
+            for shift in range(1, 5):
+                sbox[i] ^= ((b << shift) | (b >> (8 - shift))) & 0xFF
+        return sbox
+
+    def block(self, data):
+        state = [a ^ b for a, b in zip(data, self.keys[0])]
+        for turn in range(1, 11):
+            state = [self.sbox[state[(i + 4 * (i % 4)) % 16]] for i in range(16)]
+            if turn < 10:
+                mixed = []
+                for c in range(0, 16, 4):
+                    a = state[c:c + 4]
+                    t = a[0] ^ a[1] ^ a[2] ^ a[3]
+                    mixed += [a[i] ^ t ^ self.double(a[i] ^ a[(i + 1) % 4]) for i in range(4)]
+                state = mixed
+            state = [a ^ b for a, b in zip(state, self.keys[turn])]
+        return state
+
+    def __call__(self, data):
+        out = bytearray()
+        for byte in data:
+            result = byte ^ self.block(self.register)[0]
+            out.append(result)
+            self.register = self.register[1:] + bytes([byte if self.decrypt else result])
+        return bytes(out)
+
+
+class Encrypted:
+    """A socket and its reader, encrypted as a Minecraft client's."""
+
+    def __init__(self, sock, reader, key):
+        self.sock, self.reader = sock, reader
+        self.encrypt, self.decrypt = Cfb8(key, False), Cfb8(key, True)
+
+    def sendall(self, data):
+        self.sock.sendall(self.encrypt(data))
+
+    def read(self, count):
+        return self.decrypt(self.reader.read(count))
+
+    def settimeout(self, seconds):
+        self.sock.settimeout(seconds)
+
+    def close(self):
+        self.reader.close()
+        self.sock.close()
+
+
+def rsa_encrypt(public_key, data):
+    """By OpenSSL, which also checks that it can read the key."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "key.der"
+        path.write_bytes(public_key)
+        return subprocess.run(["openssl", "pkeyutl", "-encrypt", "-pubin", "-keyform", "DER",
+                               "-inkey", str(path)], input=data, capture_output=True, check=True).stdout
+
+
+def online_login(port, name, protocol, spoil=None):
+    """What the encrypted client is told first: (packet ID, body), and the client."""
+    client = Client(port, 2, protocol)
+    client.send(0, login_start(name, uuid.uuid4(), protocol))
+    packet_id, body = client.receive()
+    assert packet_id == 1, (packet_id, body)
+    data = io.BytesIO(body)
+    server_id, key, token = (data.read(read_varint(data)) for _ in range(3))
+    assert server_id == b"" and len(token) == 16
+    assert data.read() == (b"\1" if protocol >= 766 else b"")
+    secret = os.urandom(16)
+    sent = bytes(16) if spoil == "token" else token
+    answer = [varint(256) + rsa_encrypt(key, secret), varint(256) + rsa_encrypt(key, sent)]
+    client.send(1, (b"\1" if protocol in (759, 760) else b"").join(answer))
+    if spoil == "token":
+        return client.receive(), client
+    client.socket = client.reader = Encrypted(client.socket, client.reader, secret)
+    digest = int.from_bytes(hashlib.sha1(secret + key).digest(), "big", signed=True)
+    client.server_hash = f"{digest:x}"
+    return client.receive(), client
+
+
+def check_online(binary):
+    asked = []
+    profile = {"id": "07" * 16, "name": "Notch", "properties": [
+        {"name": "textures", "value": "dGV4" * 500, "signature": "c2ln" * 171}, {"name": "plain", "value": "é"}]}
+
+    class Session(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(parse_qs(urlsplit(self.path).query))
+            name = asked[-1]["username"][0]
+            self.send_response(200 if name in ("Notch", "Liar") else 204 if name == "Cracked" else 503)
+            data = json.dumps(profile).encode() if name in ("Notch", "Liar") else b""
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Session)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    lobby, games = Backend("lobby", 256, forwarding=True), Backend("games", -1, forwarding=True)
+    extra = 'forwarding = { mode = "velocity" }, authentication = { online_mode = true },'
+    url = f"http://127.0.0.1:{server.server_port}/session/minecraft/hasJoined"
+    with proxy(binary, configuration(lobby, games, extra=extra), RIFT_TEST_SESSION_URL=url) as (port, _):
+        for protocol in (393, 754, 759, 760, 761, *MODERN):
+            (packet_id, body), client = online_login(port, "Notch", protocol)
+            assert packet_id == 3, (protocol, packet_id, body)
+            assert asked[-1] == {"username": ["Notch"], "serverId": [client.server_hash]}
+            client.socket.close()
+        properties = varint(2)
+        for item in profile["properties"]:
+            properties += string(item["name"]) + string(item["value"])
+            properties += b"\1" + string(item["signature"]) if "signature" in item else b"\0"
+        expected = string("127.0.0.1") + b"\7" * 16 + string("Notch") + properties
+        assert [data[1:] for data in lobby.forwarded] == [expected] * (5 + len(MODERN))
+        assert [data[0] for data in lobby.forwarded][:5] == [1, 1, 1, 1, 4]
+        # On to play and to another server, encrypted all along.
+        (packet_id, body), client = online_login(port, "Notch", 774)
+        client.threshold = read_varint(io.BytesIO(body))
+        assert client.receive()[0] == 2
+        player = Player.__new__(Player)
+        player.protocol, player.ids, player.client = 774, PROTOCOLS[774], client
+        client.send(3)
+        player.configure()
+        assert player.where() == "lobby"
+        player.echo(BIG[:5000])
+        player.command("server games")
+        player.moved()
+        assert player.where() == "games"
+        player.echo(BIG[:5000])
+        client.socket.close()
+        for name, why in (("Cracked", b"could not be verified"), ("Liar", b"could not be verified"),
+                          ("Outage", b"cannot be reached")):
+            (packet_id, body), client = online_login(port, name, 774)
+            assert packet_id == 0 and why in body, (name, packet_id, body)
+            client.socket.close()
+        count = len(asked)
+        (packet_id, body), client = online_login(port, "Notch", 774, spoil="token")
+        assert packet_id == 0 and b"could not be verified" in body and len(asked) == count
+        client.socket.close()
+    server.shutdown()
+    lobby.close()
+    games.close()
+    print("ok: online mode: encryption, the session server, the forwarded profile, refusals")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     binary = str(parser.parse_args().binary.resolve())
-    for check in (check_switch, check_fallback, check_hooks, check_forwarding):
+    for check in (check_switch, check_fallback, check_hooks, check_forwarding, check_online):
         check(binary)
     print("PASS")
