@@ -1,0 +1,45 @@
+// Login is negotiated at the endpoints. Converting a profile via every
+// intermediate release would discard signed properties and session IDs
+// when a field is absent in an intermediate format.
+use auth
+use link.Fault
+use os.sys
+use wire
+
+fn strict(v: i32) -> bool { v == 766 || v == 767 }
+
+pub fn write_profile(source: i32, to: i32, src: &[u8], fields: &wire.LoginProfile,
+    online: bool, props: &[u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    out.push(2)
+    if to < 735 { wire.put_string(out, &auth.dashed(&fields.id)) } else { out.extend(&fields.id) }
+    wire.put_string(out, &fields.name)
+    if to < 759 { return Ok(()) }
+    if online {
+        if props.len() > 0 { out.extend(props) } else { out.push(0) }
+    } else if source >= 759 {
+        out.extend(&src[fields.properties..fields.suffix])
+    } else {
+        out.push(0)
+    }
+    if strict(to) {
+        out.push(if strict(source) { src[fields.suffix] } else if source > 767 { 1 } else { 0 })
+    } else if to >= 776 {
+        if source >= 776 { out.extend(&src[fields.suffix..src.len()]) } else {
+            var id: [u8; 16] = [0; 16]
+            if sys.try_random(&mut id).is_err() { return Err(Fault.Invalid) }
+            id[6] = (id[6] & 15) | 64
+            id[8] = (id[8] & 63) | 128
+            out.extend(&id)
+        }
+    }
+    Ok(())
+}
+
+fn login_packet(client: i32, backend: i32, down: bool, packet: &[u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    if down && packet.len() > 0 && packet[0] == 2 {
+        let fields = match wire.login_profile(backend, packet, "") { Some(p) => p, None => return Err(Fault.Invalid) }
+        return write_profile(backend, client, packet, &fields, false, "", out)
+    }
+    out.extend(packet)
+    Ok(())
+}

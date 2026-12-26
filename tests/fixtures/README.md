@@ -1,20 +1,58 @@
-These reference zlib streams were generated with Python's standard-library zlib,
-independently of Rift's encoder. Regenerate them from the repository root:
+# Integration fixtures
 
-```python
-from pathlib import Path
-import zlib
-out = Path('tests/fixtures')
-payload = (b'Minecraft compression fixture: ' + bytes(range(256))) * 400
-out.joinpath('stored.zlib').write_bytes(zlib.compress(bytes(range(256)), 0))
-for name, strategy in [('fixed', zlib.Z_FIXED), ('dynamic', zlib.Z_DEFAULT_STRATEGY)]:
-    encoder = zlib.compressobj(9, zlib.DEFLATED, 15, 8, strategy)
-    out.joinpath(name + '.zlib').write_bytes(encoder.compress(payload) + encoder.flush())
-# Literal frequencies halve per symbol, so Huffman codes reach 15 bits.
-ruler = bytes((i & -i).bit_length() - 1 for i in range(1, 16385))
-encoder = zlib.compressobj(9, zlib.DEFLATED, 15, 9, zlib.Z_HUFFMAN_ONLY)
-out.joinpath('long_codes.zlib').write_bytes(encoder.compress(ruler) + encoder.flush())
+## Packet layouts
+
+[protocols.xz](protocols.xz) contains the inputs to the independent
+[packet decoder](../protodef.py). The [manifest](../minecraft_data.json)
+pins 40 PrismarineJS minecraft-data schemas by revision, path and SHA-256.
+The decoder checks the digest of each original JSON file before applying
+the documented stream codec corrections.
+
+The [two additional layouts](../schema_patches.py) build on 26.1.2.
+For 26.1.2, 26.2 and 26.3 the fixture includes the configuration and play
+packet IDs and six registry mappings from the official data reports.
+Every observed packet must have a known layout and consume its entire body.
+An unverified layout fails the test if it appears.
+
+The matrix and real-world checks use the local fixture. To regenerate it
+with Java 25, run the following command at the repository root.
+
+```sh
+python3 tests/refresh_protocols.py
 ```
 
-`luckperms-export.json` is a hand-written `/lp export` file (LuckPerms 5) for the
-importer tests in `src/permissions/tests.rs`.
+Set `RIFT_JAVA_25` to an absolute executable path if needed. The script
+fetches checksummed inputs, runs the data generator in a temporary directory
+and writes the compressed fixture. To use existing reports, pass
+`--reports DIR_26_1_2 DIR_26_2 DIR_26_3`. Each directory must contain
+`packets.json` and `registries.json`. Use `--schemas DIR` to select the
+minecraft-data cache and `--output PATH` to compare a separate build.
+
+## World registries
+
+[The translation matrix](../translate_matrix.py) uses
+[translate_registries.xz](translate_registries.xz) for the vanilla registry
+payloads of protocols 735 through 777. The source is Rift's synchronized
+registry reports in `crates/rift-translation/data/registries` at commit
+`69bbf7dca1f869c75c4e822313f49437b6e32110`. Those reports came from sessions
+with the vanilla versions pinned in [servers.json](../servers.json).
+Running the matrix needs only Python and the proxy.
+
+The XZ stream contains records in protocol order. Each starts with the
+unsigned 16-bit protocol and unsigned 16-bit payload count. Each payload has
+an unsigned 32-bit byte length followed by its bytes. All three integers are
+big-endian. Payloads omit packet IDs, frame lengths and transport compression.
+
+| Protocol | Payloads |
+|---|---|
+| 735–736 | Named NBT dimension list from Join Game |
+| 751–763 | Named NBT registry codec from Join Game |
+| 764–765 | Anonymous NBT registry codec from configuration |
+| 766–777 | One configuration Registry Data body per registry, with all elements present |
+
+When adding versions, preserve the reports' registry and entry order, sparse
+IDs and exact NBT numeric types. The proxy uses its own registry data.
+
+## Permissions
+
+[Permission fixtures](permissions/README.md) cover group resolution and imports.

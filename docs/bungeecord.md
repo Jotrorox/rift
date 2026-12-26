@@ -1,252 +1,145 @@
-# BungeeCord compatibility
+# BungeeCord plugin messaging
 
-Existing Bukkit/Paper plugins can request server transfers, query players,
-forward plugin messages to other servers, and message or kick players through
-the BungeeCord plugin channel. Plugins written for Rift can use the typed
-[network API](network-java.md) instead, which needs no carrier player and
-answers every request.
+A backend plugin can use a connected player to query the network, transfer players,
+send messages or forward binary data to another backend. Rift answers requests
+over that player's backend connection. The bridge is independent of login
+forwarding and works without a separate messaging listener.
 
 ## Enable the bridge
 
+Set `network.bungeecord = true` in the Lua configuration. The default is
+`false`. A minimal local setup looks like this.
+
 ```lua
-rift.config.network = {
-    bungeecord = true,
-    access = {
-        survival = { deny = { "RestrictedPlayer" } },
+return {
+    listeners = { public = "127.0.0.1:25565" },
+    backends = {
+        lobby = "127.0.0.1:25566",
+        survival = "127.0.0.1:25567",
+    },
+    routes = { public = "lobby" },
+    network = {
+        bungeecord = true,
+        hubs = { "lobby" },
+        access = { survival = { deny = { "RestrictedPlayer" } } },
     },
 }
 ```
 
-Add `bungeecord = true` to an existing `network` table when one is already
-configured. The default is `false`.
+Only enable the bridge for trusted backends. Every plugin able to speak on
+this channel can request player addresses, look up permissions, transfer or
+disconnect players, and send data to other servers.
 
-- The bridge uses the player's Minecraft connection and requires neither
-  Rift's QUIC messaging listener nor its custom messaging protocol.
-- It can transfer players without enabling network command destinations
-  through `initial` or `hubs`.
-- Changing the option during reload affects new client connections; existing
-  sessions retain the setting they accepted at login.
-- Rift supports `BungeeCord` on legacy connections and `bungeecord:main` on
-  modern connections, accepting either spelling for incoming messages.
-  Replies and backend channel registration use the name appropriate to the
-  connection's Minecraft version.
-- Bukkit/Paper plugins should keep using the `BungeeCord` API channel; the
-  server maps that name for modern clients.
-- Rift registers its channel with each backend after entering play, including
-  after a transfer.
+Rift filters both reserved channel names in messages from clients, including
+during configuration, even with the bridge disabled. Other channels pass
+through. With the bridge disabled, backend messages on the reserved channels
+also pass through. With it enabled, Rift registers the channel with each
+backend, including after a [server switch](network-protocol.md#server-switching).
 
-> [!NOTE]
-> Whatever the setting, Rift drops every message a client sends on the
-> `BungeeCord` or `bungeecord:main` channel. Backend plugins treat that
-> channel as the proxy's voice, so a client's message never reaches a
-> backend.
+## Wire format
 
-## Supported requests
-
-The first string in every request and response is the subchannel. The table
-lists the remaining fields in wire order.
-
-- All string fields use Java `DataOutput.writeUTF` / `DataInput.readUTF`,
-  including their unsigned 16-bit byte length and modified UTF-8 encoding.
-  They are not Minecraft VarInt-prefixed strings.
-- Integer fields are signed big-endian 32-bit values, except the unsigned
-  16-bit `ServerIP` port.
-
-| Subchannel | Request fields | Response fields | Notes |
-| --- | --- | --- | --- |
-| `Connect` | Server name | None | Transfers the carrier player |
-| `ConnectOther` | Player name, server name | None | Transfers the named player |
-| `IP` | None | Carrier IP address, integer port | The socket peer address known to Rift |
-| `IPOther` | Player name | Player name, IP address, integer port | As `IP` |
-| `PlayerCount` | Server name or `ALL` | Server name or `ALL`, integer player count | Without players a [visibility rule](permissions.md#visibility) hides |
-| `PlayerList` | Server name or `ALL` | Server name or `ALL`, comma-and-space-separated player names | Without hidden players |
-| `GetServers` | None | Comma-and-space-separated configured server names | |
-| `GetServer` | None | Carrier's current server name | |
-| `GetPlayerServer` | Player name | Player name, current server name | The Velocity extension to the original BungeeCord queries |
-| `UUID` | None | Carrier UUID as 32 hexadecimal digits without hyphens | |
-| `UUIDOther` | Player name | Player name, UUID as 32 hexadecimal digits without hyphens | |
-| `ServerIP` | Server name | Server name, configured IP address or hostname, unsigned short port | Hostnames without a DNS lookup, IPv6 addresses without brackets |
-| `Forward` | Server name, `ALL` or `ONLINE`; subchannel, unsigned short length, data | None | The subchannel, length and data reach the target servers |
-| `ForwardToPlayer` | Player name; subchannel, unsigned short length, data | None | The subchannel, length and data reach the player's server |
-| `Message` | Player name or `ALL`, text | None | Sends a chat message |
-| `MessageRaw` | Player name or `ALL`, JSON text component | None | Sends a chat message |
-| `KickPlayer` | Player name, text | None | Disconnects the player |
-| `KickPlayerRaw` | Player name, JSON text component | None | Disconnects the player |
-
-### Lookups and replies
-
-- Player and server lookups ignore ASCII case; responses use the configured
-  server name or the player's canonical name. `ALL` must be uppercase.
-- Name lists are sorted. Empty servers have count zero and an empty
-  player-list string.
-- Missing players or servers produce no reply.
-- Player queries use identities registered at backend login success, which
-  can precede entering the world.
-- UUID queries use the identity established at login: the verified profile in
-  online mode and the offline UUID otherwise.
-- Responses return to the requesting backend over the carrier player's
-  connection; they are not sent to the Minecraft client.
-
-### Transfers
-
-- Transfers use Rift's existing access and capacity checks, extension hooks,
-  and backend replacement flow. Transfer hooks receive the reason
-  `bungeecord`.
-- A `ConnectOther` request checks the target player's access, even when its
-  carrier has permission to enter that server.
-- Unknown, inaccessible, draining or unavailable destinations leave the
-  player attached to the current backend.
-- Transfer requests have no success or failure reply, as in BungeeCord;
-  plugins can query player location to confirm the result. The reported
-  backend changes only after the destination becomes ready.
-
-## Rift requests
-
-Rift adds two requests to the same channel, with the same envelope and string
-encoding. BungeeCord and Velocity ignore unknown subchannels, so a plugin
-that sends them keeps working behind those proxies; it just gets no reply
-there.
-
-| Subchannel | Request fields | Response fields |
+| Protocol | Channel | Registration channel |
 | --- | --- | --- |
-| `RiftServers` | Server name, service group name or `ALL` | Target, integer entry count, then per running server: name, service group, state, integer players, integer player limit |
-| `RiftInGroup` | Player name, permission group | Player name, permission group, boolean membership |
+| 47–340 | `BungeeCord` | `REGISTER` |
+| 393 and later | `bungeecord:main` | `minecraft:register` |
 
-### `RiftServers`
+A Bukkit or Paper plugin uses `BungeeCord` in its messaging API. Rift accepts
+either spelling in a backend request. Replies use the spelling for that
+connection's Minecraft version.
 
-`RiftServers` lists only servers that are up, sorted by name, so a lobby
-selector can show them without a separate query per server.
+The Minecraft custom payload starts with a VarInt-length channel identifier.
+The inner plugin message starts with a subchannel name. Every string inside
+the message, including the subchannel, uses Java `writeUTF` and `readUTF`
+with an unsigned two-byte encoded length and modified UTF-8. Integers are
+big-endian 32-bit values. Shorts are unsigned and big-endian. A boolean is
+one byte.
 
-| Target | Selects |
+The inner payload may contain up to 32,767 bytes. Rift ignores unknown
+subchannels, malformed requests, trailing bytes, bad raw components and
+oversized replies. A missing player or server produces no reply. An action
+has no reply even on success.
+
+## Queries
+
+Each reply starts with the request's subchannel followed by the fields below.
+Names are case insensitive for ASCII letters. Replies use canonical player
+and backend names. The special selectors `ALL` and `ONLINE` are uppercase.
+
+| Subchannel | Request fields | Reply fields |
+| --- | --- | --- |
+| `GetServer` | — | Carrier's backend |
+| `GetServers` | — | Sorted configured backend names |
+| `GetPlayerServer` | Player | Player, backend |
+| `ServerIP` | Backend | Backend, configured hostname or IP, short port |
+| `PlayerCount` | Backend or `ALL` | Backend or `ALL`, integer count |
+| `PlayerList` | Backend or `ALL` | Backend or `ALL`, sorted player names |
+| `UUID` | — | Carrier's UUID |
+| `UUIDOther` | Player | Player, UUID |
+| `IP` | — | Carrier's address, integer port |
+| `IPOther` | Player | Player, address, integer port |
+
+Lists are a single string with a comma and space between names. An empty
+list is a zero-length string. Player lists and counts exclude players hidden
+from the public by permission rules. If the names would exceed the plugin
+message limit, `PlayerList` returns no reply. `PlayerCount` still reports the
+full count. Player lookups include joined players reported by cluster peers.
+UUIDs use 32 lowercase hexadecimal digits.
+`ServerIP` preserves hostnames and omits brackets around IPv6 addresses.
+
+## Actions
+
+| Subchannel | Request fields | Effect |
+| --- | --- | --- |
+| `Connect` | Backend | Move the carrier |
+| `ConnectOther` | Player, backend | Move the named player |
+| `Message` | Player or `ALL`, text | Send a literal system message |
+| `MessageRaw` | Player or `ALL`, JSON component | Send a formatted system message |
+| `KickPlayer` | Player, text | Disconnect with a literal reason |
+| `KickPlayerRaw` | Player, JSON component | Disconnect with a formatted reason |
+| `Forward` | Backend, `ALL` or `ONLINE`, subchannel, short length, bytes | Deliver a plugin message through one player per destination |
+| `ForwardToPlayer` | Player, subchannel, short length, bytes | Deliver a plugin message through the named player |
+
+A transfer is subject to the target player's access and the destination's
+availability. Use `GetPlayerServer` to check where a player is attached after
+the request. Transfers do not require `network.initial` or `network.hubs`.
+
+`Forward` with `ALL` or `ONLINE` skips the sender's backend. A named backend
+can include the sender's backend. Rift picks the longest connected local
+carrier for each destination, then checks the remote player directory for
+destinations without a local carrier. Backends without connected players
+receive nothing. The subchannel, length and data are delivered byte for byte.
+
+Literal text keeps section signs and other formatting characters as sent.
+For raw components, clients through protocol 764 receive JSON and newer
+clients receive network NBT. Delivery uses bounded player queues. A full
+queue, a closed session or an encoded packet larger than 32,800 bytes can
+prevent delivery.
+
+## Rift queries
+
+`RiftServers` accepts a backend, a managed service group or `ALL`. The reply
+contains the canonical selector, an integer entry count and that many records
+sorted by backend name. A known selector with no running instances gets a
+count of zero. Managed instances must be running. Other backends are listed
+unless a health check marks them unavailable.
+
+| Record field | Encoding |
 | --- | --- |
-| `ALL` | Every configured server |
-| A service group name | That group's instances; zero entries without running instances |
-| A server name | That server |
-| Unknown | No reply |
+| Backend name | String |
+| Service group | String, empty for an ungrouped backend |
+| State | `running` or `draining` |
+| Visible players | Integer |
+| Capacity | Integer from the backend or queue limit, then the managed instance capacity, or zero when unknown |
 
-Lookups ignore ASCII case except for uppercase `ALL`, as with `PlayerCount`;
-the response repeats the configured name.
-
-A managed server is up while its process is `running`; Rift leaves it out
-while it is stopped, starting, stopping or failed. An unmanaged backend is up
-unless health checks mark it down. Without `health_check` it always counts as
-up.
-
-| Entry field | Value |
-| --- | --- |
-| Service group | The group the server is an instance of, or an empty string |
-| State | `draining` for a server that is draining, through the `draining` setting, the administrator `drain` command or the server's own report on [`rift.server.state`](messaging-subjects.md#server-state). Otherwise the label the server reported there, such as `LOBBY` or `INGAME`, and `running` when it reported none |
-| Players | Matches `PlayerCount` for that server |
-| Player limit | The server's `extensions.queues` capacity, which Rift enforces, then the per-instance capacity of its service group's queue, then the group's `scaling.capacity_per_instance`, the occupancy automatic scaling plans for. Zero means Rift knows no limit; the backend's own `max-players` still applies |
-
-Draining servers keep their players but accept no new ones.
-
-A lobby selector can list a group's servers:
-
-```java
-ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-try (DataOutputStream out = new DataOutputStream(bytes)) {
-    out.writeUTF("RiftServers");
-    out.writeUTF("lobby");
-}
-player.sendPluginMessage(plugin, "BungeeCord", bytes.toByteArray());
-```
-
-and read the reply in its plugin-message listener:
-
-```java
-DataInputStream in = new DataInputStream(new ByteArrayInputStream(message));
-if (in.readUTF().equals("RiftServers")) {
-    String target = in.readUTF();
-    int count = in.readInt();
-    for (int i = 0; i < count; i++) {
-        String name = in.readUTF();
-        String group = in.readUTF();
-        String state = in.readUTF();
-        int players = in.readInt();
-        int maxPlayers = in.readInt();
-        // Show the server; "draining" servers accept no new players.
-    }
-}
-```
-
-### `RiftInGroup`
-
-`RiftInGroup` answers whether a player is in a group of the
-[permission store](permissions.md). The store always exists, with or without
-extensions.
-
-- Rift answers from the player's compiled subject in the contexts it knows
-  for them: their server, dimension and game mode, and custom contexts
-  reported by the backend or Lua providers.
-- A player is in the groups they inherit directly, every group those inherit,
-  and `default`, unless a negated `inherit` node blocks it.
-- Memberships limited to other contexts, expired ones, and groups that no
-  longer exist do not count.
-- The player name ignores ASCII case and the response uses the canonical
-  name; the group name ignores ASCII case and is repeated as sent.
-- The boolean is a single byte (`DataInput.readBoolean`).
-- Missing players produce no reply.
-
-## Forwarding, messages and kicks
-
-As in BungeeCord, none of these requests has a reply.
-
-`Forward` and `ForwardToPlayer` deliver a message to other servers' plugins,
-for example cross-server chat. The data after the target must be a subchannel
-string, an unsigned 16-bit byte length, and exactly that many bytes; Rift
-delivers those fields unchanged as a `BungeeCord` plugin message.
-
-| Target | Receives the message |
-| --- | --- |
-| `ALL` or `ONLINE` | Every server with players except the sender's own, as in Velocity |
-| A named server | That server, including the sender's own |
-| `ForwardToPlayer` | The named player's current server |
-
-- A plugin message needs a player connection, so each target server receives
-  the message through one player connected there, the one connected longest
-  first.
-- Servers without players are skipped; nothing is queued for later players.
-- Forwarded messages travel only from proxy to backend and are never sent to
-  the Minecraft client.
-
-Messages and kicks:
-
-- `Message` sends text to one player, or to every player for uppercase `ALL`.
-  Legacy `§` formatting codes in the text work as in BungeeCord.
-- `KickPlayer` disconnects one player with a text reason; `ALL` is a player
-  name there.
-- `MessageRaw` and `KickPlayerRaw` take a JSON text component instead. Rift
-  checks only that it is a JSON string, list or object without `null` list
-  entries; invalid components are dropped. Rift sends it as JSON to clients
-  before 1.20.3 and converts it to NBT for 1.20.3 and newer, as the server
-  does.
-- Hover and click events may use either the 1.21.5+ spelling (`click_event`,
-  `hover_event`) or the older one; Rift rewrites them into the form the
-  player's client reads (see [rich text](players-api.md#rich-text)).
-
-These requests enter the target player's queue of pending proxy actions, the
-same bounded queue that `rift.players` uses, and the player's own session
-sends them.
-
-- A full queue or an absent player drops the request.
-- A `Forward` whose carrier has moved to another server before delivery is
-  dropped as well.
-- Players count once they are in a world, so a player still logging in can
-  neither carry nor receive them.
-
-## Limits
-
-| Limit | Value |
-| --- | --- |
-| Messages and responses | 32,767 bytes; a response that would exceed the limit is omitted |
-| Unknown or malformed compatibility messages | Consumed without a reply |
-| Configured server names | Must be unique when compared without ASCII case while compatibility is enabled |
+`RiftInGroup` accepts a player name and a permission group. It returns the
+canonical player name, the supplied group name and a boolean membership
+result. Rift evaluates inherited group membership using the current player
+and server contexts available to the proxy.
 
 ## Backend plugin example
 
-Register the plugin's incoming and outgoing `BungeeCord` channel during
-plugin startup. A standard Java payload can then request a transfer:
+Register the incoming and outgoing `BungeeCord` channels in your plugin.
+To send the carrier to survival, build the request using Java's data streams.
 
 ```java
 ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -257,56 +150,37 @@ try (DataOutputStream out = new DataOutputStream(bytes)) {
 player.sendPluginMessage(plugin, "BungeeCord", bytes.toByteArray());
 ```
 
-For queries, decode the response in the plugin-message listener with
-`DataInputStream`: read the subchannel first, then the fields from the table.
-A connected player is required to carry messages in both directions.
-
-Cross-server chat forwards its own payload to every other server with
-players:
+For a query, read the subchannel first in your plugin message listener.
 
 ```java
-byte[] chat = message.getBytes(StandardCharsets.UTF_8);
-ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-try (DataOutputStream out = new DataOutputStream(bytes)) {
-    out.writeUTF("Forward");
-    out.writeUTF("ALL");
-    out.writeUTF("MyChat");
-    out.writeShort(chat.length);
-    out.write(chat);
+try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(message))) {
+    if (in.readUTF().equals("PlayerCount")) {
+        String server = in.readUTF();
+        int players = in.readInt();
+        getLogger().info(server + " has " + players + " visible players");
+    }
 }
-player.sendPluginMessage(plugin, "BungeeCord", bytes.toByteArray());
 ```
 
-The receiving servers' listeners read `"MyChat"` with `readUTF`, then
-`readUnsignedShort` and that many bytes.
+## Verification
 
-## Trust and testing
-
-> [!WARNING]
-> Enable compatibility only when the configured backend servers and their
-> plugins are trusted: a backend can query online players and their
-> permission group memberships, transfer, message or kick any player, and
-> send plugin messages to every other server.
-
-Client messages on either compatibility channel never reach backend plugins,
-including messages that impersonate a proxy response. Other plugin channels
-pass through. With the bridge disabled, what a backend sends on the
-compatibility channels also passes through unchanged.
-
-Run the independent socket acceptance test after building Rift:
+The [bridge](../src/network/bungee.gyr) uses the shared
+[modified UTF-8 codec](../src/wire/mutf.gyr). Run the loopback tests after
+building the proxy. The tests use scripted peers and require no server
+downloads.
 
 ```sh
-cargo build --locked --release
-python3 tests/bungeecord_wire.py --binary target/release/rift
+make build
+python3 tests/bungeecord_wire.py --binary ./rift
+python3 tests/network_gyr.py --binary ./rift
 ```
 
-It covers the requests on this page, channel aliases, backend registration,
-malformed messages, client spoofing, access rejection, ordinary channel
-passthrough, disabled defaults, and compressed and uncompressed backend
-connections. Protocol codec tests additionally cover the packet mappings for
-each supported Minecraft protocol.
+The [federation test](../tests/network_gyr_cluster.py) starts three local
+proxies with temporary QUIC identities. It exercises player suggestions,
+address and UUID queries, transfers, binary forwards, messages and kicks
+across peers. In a virtual environment, run the following commands.
 
-Wire and plugin API references:
-[Paper plugin messaging](https://docs.papermc.io/paper/dev/plugin-messaging/)
-and
-[Velocity's BungeeCord responder](https://github.com/PaperMC/Velocity/blob/dev/3.0.0/proxy/src/main/java/com/velocitypowered/proxy/connection/backend/BungeeCordMessageResponder.java).
+```sh
+python3 -m pip install -r tests/requirements-quic.txt
+python3 tests/network_gyr_cluster.py --binary ./rift
+```

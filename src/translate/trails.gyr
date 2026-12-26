@@ -1,0 +1,186 @@
+// Adjacent 1.20/1.20.1 (763) and 1.20.2 (764) play packet tables. Keep
+// the packet's 763 number as its semantic ID for the layout dispatch.
+use link.Fault
+use wire
+
+fn trails_output_id(source: i32, id: i32) -> i32 {
+    if source == 763 {
+        if id <= 2 { return id }
+        if id == 3 { return 1 } // Spawn Player became Add Entity.
+        if id <= 0x0c { return id - 1 }
+        if id <= 0x32 { return id + 1 }
+        if id <= 0x62 { return id + 2 }
+        if id <= 0x6a { return id + 3 }
+        if id >= 0x6c && id <= 0x6e { return id + 2 }
+    } else {
+        if id <= 2 { return id }
+        if id <= 0x0b { return id + 1 }
+        if id >= 0x0e && id <= 0x33 { return id - 1 }
+        if id >= 0x35 && id <= 0x64 { return id - 2 }
+        if id >= 0x66 && id <= 0x6d { return id - 3 }
+        if id >= 0x6e && id <= 0x70 { return id - 2 }
+    }
+    -1
+}
+
+fn trails_input_id(source: i32, id: i32) -> i32 {
+    if id < 7 { return id }
+    if source == 763 {
+        if id <= 0x09 { return id + 1 }
+        if id <= 0x1a { return id + 2 }
+        if id <= 0x32 { return id + 3 }
+    } else {
+        if id >= 8 && id <= 0x0a { return id - 1 }
+        if id >= 0x0c && id <= 0x1c { return id - 2 }
+        if id >= 0x1e && id <= 0x35 { return id - 3 }
+    }
+    -1
+}
+
+fn trails_effect(source: i32, id: i32) -> i32 {
+    if source == 763 {
+        if id > 0 && id <= 33 { return id - 1 }
+    } else if id >= 0 && id < 33 { return id + 1 }
+    -1
+}
+
+fn trails_sound(source: i32, id: i32) -> i32 {
+    if id < 0 { return -1 }
+    if id < 1258 { return id }
+    if source == 763 {
+        if id < 1402 { return id + 6 }
+        if id < 1474 { return id + 11 }
+    } else {
+        if id < 1263 { return 569 + id - 1258 } // Sponge → grass.
+        if id == 1263 { return 183 } // Absorb → bucket fill.
+        if id < 1408 { return id - 6 }
+        if id < 1413 { return 569 + id - 1408 }
+        if id < 1485 { return id - 11 }
+    }
+    -1
+}
+
+fn trails_beacon(r: &mut Reader) {
+    for _i in 0..2 {
+        let start = r.at
+        if flag(r) {
+            let effect = trails_effect(r.source, vint(r))
+            if effect < 0 { replace(r, start, &[0]) } else { replace_id(r, start + 1, effect) }
+        }
+    }
+}
+
+fn trails_objective(r: &mut Reader) -> bool {
+    let slot = if r.source == 763 { byte(r) as i8 as i32 } else { vint(r) }
+    let key = r.at
+    let _ = string(r)
+    if !done(r) { r.bad = true; return false }
+    if r.target == 763 && (slot < 0 || slot > 18) { return false }
+    r.out.push(if r.target == 763 { 0x51 } else { 0x53 })
+    if r.target == 763 { r.out.push(slot as u8) } else { wire.put_varint(r.out, slot) }
+    r.mark = key
+    true
+}
+
+fn trails_control(t: &mut State, down: bool, id: i32, body: &[u8]) -> Result<(), Fault> {
+    if down {
+        if id == 0x0d && body.len() == 0 || id == 0x34 && body.len() == 8 { return Ok(()) }
+        if id == 0x0c {
+            var p = wire.reader()
+            let n = wire.varint(body, &mut p)
+            if !p.bad && n >= 0 && p.at == body.len() {
+                // A 763 client has no chunk-batch flow control. Acknowledge
+                // the server's batch with a target of 64 chunks per tick.
+                return respond(t, &[7, 0x42, 0x80, 0, 0])
+            }
+        }
+    } else {
+        if id == 7 && body.len() == 4 { return Ok(()) }
+        if id == 0x1d && body.len() == 8 {
+            var pong: [u8; ..9] = [0x34]
+            pong.extend(body)
+            return respond(t, &pong)
+        }
+    }
+    Err(Fault.Invalid)
+}
+
+fn trails(t: &mut State, source: i32, to: i32, down: bool, phase: u8, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if phase == LOGIN { out.extend(packet); return Ok(()) }
+    if phase == CONFIG {
+        if source == 764 && id == 2 {
+            if body.len() != 0 { return Err(Fault.Invalid) }
+            return Ok(())
+        }
+        if down && source == 764 && id == 5 { return trails_registry(t, packet, out) }
+        if trails_config(t, packet, down, out)? { return Ok(()) }
+        return Err(Fault.Invalid)
+    }
+    if id < 0 { return Err(Fault.Invalid) }
+    let mapped = if down { trails_output_id(source, id) } else { trails_input_id(source, id) }
+    if mapped < 0 {
+        if source == 764 { return trails_control(t, down, id, body) }
+        if down && id == 0x6b { return Ok(()) }
+        return Err(Fault.Invalid)
+    }
+    let old = if source == 763 { id } else { mapped }
+    // Most packets only shift ID. Copy movement without decoding its payload.
+    let parse = if down {
+        match old {
+            0x01 | 0x03 | 0x08 | 0x0a | 0x12 | 0x14 | 0x17 | 0x1e | 0x1f |
+                0x24 | 0x25 | 0x26 | 0x28 | 0x2a | 0x3e | 0x3f | 0x41 | 0x43 |
+                0x51 | 0x52 | 0x55 | 0x61 | 0x62 | 0x66 | 0x69 | 0x6a | 0x6c |
+                0x6d | 0x6e => true,
+            _ => false,
+        }
+    } else { old == 0x0b || old == 0x27 || old == 0x2b }
+    if !parse {
+        wire.put_varint(out, mapped)
+        out.extend(body)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    if !down {
+        wire.put_varint(out, mapped)
+        if old == 0x27 { trails_beacon(&mut r) } else { trails_client_item(&mut r, old) }
+    } else if old == 0x28 {
+        return trails_join(t, &mut r, cuts)
+    } else if old == 0x51 {
+        if !trails_objective(&mut r) && !r.bad { return Ok(()) }
+    } else if old == 0x01 || old == 0x03 {
+        trails_spawn(t, &mut r, old, cuts)
+    } else {
+        if old == 0x1f && to == 763 {
+            if body.len() != 5 { return Err(Fault.Invalid) }
+            if body[0] > 11 { return Ok(()) }
+        }
+        if old == 0x24 && to == 764 {
+            out.push(0x0d)
+            cuts.push(out.len())
+        }
+        wire.put_varint(out, mapped)
+        match old {
+            0x17 => trails_payload(&mut r, true),
+            0x1e => {
+                // A packed ChunkPos puts Z first on the network.
+                if body.len() != 8 { return Err(Fault.Invalid) }
+                out.extend(&body[4..8])
+                out.extend(&body[0..4])
+                return Ok(())
+            }
+            0x1f => skip(&mut r, 5),
+            0x41 => trails_respawn(t, &mut r),
+            0x6e => trails_tags(t, &mut r),
+            0x08 | 0x0a | 0x24 | 0x25 | 0x43 | 0x66 => trails_blocks(&mut r, old),
+            0x12 | 0x14 | 0x2a | 0x55 | 0x69 | 0x6d => trails_server_item(&mut r, old),
+            _ => trails_entities(t, &mut r, old),
+        }
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    if down && old == 0x24 && to == 764 {
+        cuts.push(out.len())
+        out.extend(&[0x0c, 1])
+    }
+    Ok(())
+}

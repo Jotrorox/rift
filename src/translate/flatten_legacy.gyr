@@ -1,0 +1,191 @@
+// The 1.12.2 to 1.13 boundary. Source-only packets which become several
+// messages or a different operation choose their own output packet ID.
+use link.Fault
+use str
+use wire
+
+fn flatten_named_short(p: usize) -> usize {
+    ((FLATTEN_NAMES[p] as usize) << 8) | FLATTEN_NAMES[p + 1] as usize
+}
+
+fn flatten_name(table: FlattenRange, id: i32) -> &[u8] {
+    if id < 0 || id as usize >= table.n { return "" }
+    let p = table.base + table.n * 4 + flatten_named_short(table.base + 2 * id as usize)
+    let n = flatten_named_short(p)
+    &FLATTEN_NAMES[p + 2..p + 2 + n]
+}
+
+fn flatten_lookup(table: FlattenRange, name: &[u8]) -> i32 {
+    if name.len() == 0 { return -1 }
+    var lo: usize = 0
+    var hi = table.n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let index = flatten_named_short(table.base + 2 * (table.n + mid)) as i32
+        let value = flatten_name(table, index)
+        if flatten_equal(name, value) { return index }
+        if str.less(value, name) { lo = mid + 1 } else { hi = mid }
+    }
+    -1
+}
+
+fn flatten_vanilla(r: &mut Reader, cuts: &mut [usize; >..], id: u8, span: FlattenRange) {
+    flatten_next(r, cuts, id)
+    r.out.extend(&FLATTEN_NAMES[span.base..span.base + span.n])
+}
+
+fn flatten_legacy_world(t: &mut State, r: &mut Reader, joined: bool, cuts: &mut [usize; >..]) {
+    if joined {
+        t.player = int32(r)
+        skip(r, 1)
+    }
+    let dimension = int32(r)
+    skip(r, 2)
+    let _ = string(r, 16)
+    if joined { let _ = flag(r) }
+    if !done(r) { r.bad = true; return }
+    if joined {
+        flatten_forget(t)
+        t.slots[0] = 0
+        t.slots[5] = 0
+        t.slots[7] = 0
+        t.slots[11] = 0
+    } else {
+        if r.source == 340 && t.cached != 0 { discard(t) }
+        t.tracked.clear()
+        t.saved.clear()
+        t.slots[2] = 0
+    }
+    t.slots[9] = 0
+    t.slots[10] = 0
+    t.sky = dimension != -1 && dimension != 1
+    if r.target == 340 {
+        r.out.push(if joined { 35 } else { 53 })
+    } else if joined {
+        r.out.push(37)
+        flatten_vanilla(r, cuts, 84, FLATTEN_RECIPES)
+        flatten_vanilla(r, cuts, 85, FLATTEN_INITIAL_TAGS)
+        flatten_vanilla(r, cuts, 17, FLATTEN_COMMANDS)
+    } else { r.out.push(56) }
+}
+
+fn flatten_legacy(t: &mut State, r: &mut Reader, id: u8, down: bool, start: usize, cuts: &mut [usize; >..]) -> Result<bool, Fault> {
+    if down {
+        match id {
+            7 => flatten_named_stats(r),
+            9 => flatten_tile_update(t, r, cuts)?,
+            10 => flatten_block_event(t, r, cuts)?,
+            11 => flatten_single(t, r, cuts)?,
+            15 => flatten_multiple(t, r, cuts)?,
+            16 => flatten_matches(t, r)?,
+            17 | 29 | 85 => { r.at = r.end; r.mark = r.at }
+            25 => flatten_payload(r, true)?,
+            30 => flatten_explode(t, r, cuts)?,
+            32 => {
+                let event = byte(r)
+                skip(r, 4)
+                if event == 9 && r.target == 340 { flatten_sting(t, r) } else { r.out.push(if r.target == 340 { 30 } else { 32 }) }
+            }
+            31 => {
+                let x = int32(r)
+                let z = int32(r)
+                if r.source == 340 && t.cached != 0 { flatten_unload(t, x, z) }
+                if r.target == 340 { flatten_forget_tiles(t, x, z) }
+                r.out.push(if r.target == 340 { 29 } else { 31 })
+            }
+            34 => flatten_column(t, r, cuts)?,
+            37 | 56 => flatten_legacy_world(t, r, id == 37, cuts),
+            45 | 52 | 84 => flatten_legacy_recipes(t, r, id, true)?,
+            48 => flatten_tab(t, r)?,
+            49 => flatten_look(t, r),
+            50 => {
+                if r.target == 340 { let _ = flatten_coords(t, r, true) } else { r.at = r.end }
+                r.out.push(if r.target == 340 { 47 } else { 50 })
+            }
+            69 | 71 => flatten_score(r, id),
+            76 => flatten_stop(r),
+            83 => flatten_effect(r, id, start),
+            _ => return Ok(false),
+        }
+    } else {
+        match id {
+            0 => {
+                let tx = vint(r)
+                if r.source == 340 && tx < 0 && tx >= t.slots[0] { flatten_omit(r, start) } else { r.out.push(0) }
+            }
+            1 | 12 => { r.at = r.end; r.mark = r.at }
+            5 => flatten_complete(t, r)?,
+            10 => flatten_payload(r, false)?,
+            11 | 21 | 28 | 31 | 32 | 34 | 35 | 37 => flatten_plugin_request(r, id),
+            16 | 17 => {
+                if r.source != 340 { return Ok(false) }
+                let _ = flatten_coords(t, r, false)
+                if id == 17 { skip(r, 8) }
+                let _ = flag(r)
+                r.out.push(id)
+            }
+            22 | 27 => flatten_legacy_recipes(t, r, id, false)?,
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+static FLATTEN_STATS: [&flash [u8]; 8] = [
+    "stat.mineBlock.minecraft.", "stat.craftItem.minecraft.", "stat.useItem.minecraft.",
+    "stat.breakItem.minecraft.", "stat.pickup.minecraft.", "stat.drop.minecraft.",
+    "stat.killEntity.", "stat.entityKilledBy.",
+]
+
+fn flatten_stat_table(kind: i32) -> FlattenRange {
+    if kind == 0 { FLATTEN_LEGACY_BLOCK } else if kind < 6 { FLATTEN_LEGACY_ITEM } else if kind < 8 { FLATTEN_LEGACY_ENTITY } else { FLATTEN_LEGACY_CUSTOM }
+}
+
+fn flatten_named_stats(r: &mut Reader) {
+    r.out.push(7)
+    let p = r.at
+    let size = count(r)
+    let pos = reserve(r, p)
+    var kept: usize = 0
+    for _i in 0..size {
+        if r.source == 340 {
+            let name = string(r)
+            let value = vint(r)
+            if r.bad { return }
+            var kind: i32 = 8
+            var id = flatten_lookup(FLATTEN_LEGACY_CUSTOM, name)
+            if id < 0 {
+                for j in 0..8 {
+                    if let Some(key) = str.strip_prefix(name, FLATTEN_STATS[j]) {
+                        kind = j as i32
+                        let raw = flatten_lookup(flatten_stat_table(kind), key)
+                        id = flatten_map(340, flatten_stat_kind(kind), raw)
+                        break
+                    }
+                }
+            }
+            if id < 0 { continue }
+            wire.put_varint(r.out, kind)
+            wire.put_varint(r.out, id)
+            wire.put_varint(r.out, value)
+        } else {
+            let kind = vint(r)
+            let raw = vint(r)
+            let value = vint(r)
+            if r.bad || kind < 0 || kind > 8 { r.bad = true; return }
+            let id = if kind == 8 { raw } else { flatten_map(393, flatten_stat_kind(kind), raw) }
+            let name = flatten_name(flatten_stat_table(kind), id)
+            if name.len() == 0 { continue }
+            if kind == 8 { wire.put_string(r.out, name) } else {
+                let prefix = FLATTEN_STATS[kind as usize]
+                wire.put_varint(r.out, (name.len() + prefix.len()) as i32)
+                r.out.extend(prefix)
+                r.out.extend(name)
+            }
+            wire.put_varint(r.out, value)
+        }
+        kept += 1
+    }
+    r.mark = r.at
+    finish_count(r, pos, kept)
+}

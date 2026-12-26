@@ -1,0 +1,69 @@
+// Timers are owned by one configuration generation. A repeating timer
+// skips missed ticks and cannot build up an unbounded queue of callbacks.
+use config
+use lua
+use lua.HostValue
+use os.clock
+
+const MAX_TIMERS: usize = 64
+struct Timer { id: i64, due: u64, interval: u64 }
+const EMPTY_TIMER: Timer = Timer { id: 0, due: 0, interval: 0 }
+
+fn drop_timer(m: &mut lua.VM, rt: &mut Runtime, i: usize) -> Result<(), lua.Error> {
+    lua.table_set(m, rt.functions, HostValue.Integer(i as i64 + 1), HostValue.Nil)?
+    rt.timers[i] = EMPTY_TIMER
+    rt.ntimers -= 1
+    if !rt.loading { config.TIMERS = rt.ntimers }
+    Ok(())
+}
+
+fn timer_call(m: &mut lua.VM, rt: &mut Runtime, id: u32, a: HostValue, b: HostValue) -> Result<HostValue, lua.Error> {
+    let n = match a { HostValue.Integer(n) => n, _ => return Err(error("timer requires an integer")) }
+    if id == CANCEL {
+        for i in 0..MAX_TIMERS {
+            if n > 0 && rt.timers[i].id == n {
+                drop_timer(m, rt, i)?
+                return Ok(HostValue.Bool(true))
+            }
+        }
+        return Ok(HostValue.Bool(false))
+    }
+    if n < 1 || n > 86400000 || (id == EVERY && n < 10) { return Err(error("timer out of range (1 ms to one day, 10 ms minimum for repeats)")) }
+    if !is_function(m, b) { return Err(error("expected a timer callback")) }
+    for i in 0..MAX_TIMERS {
+        if rt.timers[i].id != 0 { continue }
+        lua.table_set(m, rt.functions, HostValue.Integer(i as i64 + 1), b)?
+        rt.serial += 1
+        let delay = n as u64 * 1000
+        rt.timers[i] = Timer { id: rt.serial, due: clock.monotonic_us() + delay, interval: if id == EVERY { delay } else { 0 } }
+        rt.ntimers += 1
+        if !rt.loading { config.TIMERS = rt.ntimers }
+        return Ok(HostValue.Integer(rt.serial))
+    }
+    Err(error("too many active timers"))
+}
+
+fn next_deadline(rt: &Runtime) -> Option<u64> {
+    if rt.ntimers == 0 { return None }
+    var next: u64 = 0
+    for i in 0..MAX_TIMERS {
+        let t = &rt.timers[i]
+        if t.id != 0 && (next == 0 || t.due < next) { next = t.due }
+    }
+    Some(next)
+}
+
+fn tick(m: &mut lua.VM, rt: &mut Runtime) -> Result<Invocation, lua.Error> {
+    if rt.ntimers == 0 { return Ok(Invocation.Pass) }
+    let now = clock.monotonic_us()
+    var next = MAX_TIMERS
+    for i in 0..MAX_TIMERS {
+        let t = &rt.timers[i]
+        if t.id != 0 && t.due <= now && (next == MAX_TIMERS || t.due < rt.timers[next].due) { next = i }
+    }
+    if next == MAX_TIMERS { return Ok(Invocation.Pass) }
+    let timer = rt.timers[next]
+    let callback = lua.table_get(m, rt.functions, HostValue.Integer(next as i64 + 1))?
+    if timer.interval == 0 { drop_timer(m, rt, next)? } else { rt.timers[next].due = now + timer.interval }
+    Ok(Invocation.Single(Reply.Timer, callback, HostValue.Integer(timer.id)))
+}

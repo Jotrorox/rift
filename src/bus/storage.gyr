@@ -1,0 +1,166 @@
+// A single checkpoint holds the retained records, pull cursors and pending
+// acknowledgements. Commit it before exposing any accepted change. The lock
+// lives on a separate inode because publishing a checkpoint replaces the file.
+use bytes
+use math.crc32c
+use os.file
+use os.path as paths
+use os.sys
+use str
+
+const MAGIC: [u8] = "RBS1"
+const MAX_CHECKPOINT: usize = 6 * 1024 * 1024
+static var STORAGE_FAILED: bool = false
+
+fn checkpoint(out: &mut [u8; >..]) {
+    out.extend(&MAGIC)
+    out.push(LIVE.retained.len() as u8)
+    for i in 0..LIVE.retained.len() {
+        let s = &LOG[i]
+        put_string(out, &LIVE.retained[i].name)
+        put_id(out, s.first)
+        put_id(out, s.next)
+        for sequence in s.first..s.next {
+            let item = &s.records[sequence as usize % RECORDS]
+            put_id(out, item.time)
+            word(out, item.size as u32)
+            record_body(i, item, out)
+        }
+        out.push(s.consumers.len() as u8)
+        for j in 0..s.consumers.len() {
+            let c = &s.consumers[j]
+            put_string(out, &c.owner)
+            put_string(out, &c.name)
+            put_string(out, &c.filter)
+            put_id(out, c.start)
+            word(out, c.wait)
+            word(out, c.limit)
+            put_id(out, c.cursor)
+            out.push(c.pending.len() as u8)
+            for k in 0..c.pending.len() {
+                put_id(out, c.pending[k].sequence)
+                word(out, c.pending[k].count)
+            }
+        }
+    }
+    let crc = crc32c.of(out)
+    word(out, crc)
+}
+
+fn persist() -> bool {
+    if LIVE.storage.len() == 0 { return true }
+    var buf: [u8; >..] = []
+    checkpoint(&mut buf)
+    if buf.len() > MAX_CHECKPOINT || file.write_atomic_mode(&LIVE.storage, &buf, 0x180).is_err() { return false }
+    let parent = paths.dirname(&LIVE.storage)
+    let name: &[u8] = if parent.len() == 0 { "." } else { parent }
+    let dir = match file.open_with(name, sys.O_RDONLY | sys.O_DIRECTORY, 0) { Ok(d) => d, Err(_) => return false }
+    let flushed = file.sync(&dir).is_ok()
+    file.close(dir).is_ok() && flushed
+}
+
+fn read_consumer(rule: &Retention, s: &mut Journal, r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let owner = read_string(r)?
+    let name = read_string(r)?
+    let filter = read_string(r)?
+    if !valid_name(owner) || !valid_name(name) || !valid_subject(filter, true) ||
+        consumer(s, owner, name).is_some() { return Err(bytes.Error.Tag) }
+    var c = NO_CONSUMER
+    c.owner.extend(owner)
+    c.name.extend(name)
+    c.filter.extend(filter)
+    c.start = r.read_u64be()?
+    c.wait = r.read_u32be()?
+    c.limit = r.read_u32be()?
+    c.cursor = r.read_u64be()?
+    let n = r.read_u8()? as usize
+    if !valid_consumer(&c, rule) || c.cursor < s.first || c.cursor < c.start ||
+        c.cursor > s.next.max(c.start) || n > c.limit as usize { return Err(bytes.Error.Tag) }
+    var last: u64 = 0
+    for _ in 0..n {
+        let seq = r.read_u64be()?
+        let count = r.read_u32be()?
+        if seq <= last || seq < s.first || seq < c.start || seq >= c.cursor || seq >= s.next ||
+            count == 0 || !covers(&c.filter, &s.records[seq as usize % RECORDS].subject) { return Err(bytes.Error.Tag) }
+        // A process-local monotonic deadline cannot survive a restart.
+        c.pending.push(Delivery { sequence: seq, due: 0, count: count })
+        last = seq
+    }
+    s.consumers.push(c)
+    Ok(())
+}
+
+fn decode(settings: &Settings, data: &[u8]) -> Result<(), bytes.Error> {
+    var r = bytes.reader(data)
+    if !str.eq(r.read_bytes(4)?, &MAGIC) || r.read_u8()? as usize != settings.retained.len() { return Err(bytes.Error.Tag) }
+    var seen: [bool; STORES] = [false; STORES]
+    for _ in 0..settings.retained.len() {
+        let index = match lookup(settings, read_string(&mut r)?) { Some(j) => j, None => return Err(bytes.Error.Tag) }
+        if seen[index] { return Err(bytes.Error.Tag) }
+        seen[index] = true
+        let rule = &settings.retained[index]
+        let s = &mut LOG[index]
+        s.first = r.read_u64be()?
+        s.next = s.first
+        let end = r.read_u64be()?
+        if s.first == 0 || s.first > end || end > MAX_SEQUENCE || end - s.first > rule.records as u64 { return Err(bytes.Error.Tag) }
+        while s.next < end {
+            let time = r.read_u64be()?
+            let size = r.read_u32be()? as usize
+            let subject = read_string(&mut r)?
+            let reply = read_string(&mut r)?
+            if size > rule.payload || size + s.size > rule.size || !valid_subject(subject, false) ||
+                !authorized(&rule.subjects, subject) || builtin(subject) ||
+                (reply.len() > 0 && !valid_subject(reply, false)) { return Err(bytes.Error.Tag) }
+            append_record(index, subject, reply, time, r.read_bytes(size)?)
+        }
+        let count = r.read_u8()? as usize
+        if count > rule.consumers { return Err(bytes.Error.Tag) }
+        for _ in 0..count { read_consumer(rule, s, &mut r)? }
+    }
+    if r.is_done() { Ok(()) } else { Err(bytes.Error.Tag) }
+}
+
+fn regular_file(name: &[u8], flags: i32) -> Option<file.File> {
+    match file.lstat(name) {
+        Ok(meta) => if meta.kind != file.Kind.File { return None },
+        Err(e) => if e.code != sys.ENOENT { return None },
+    }
+    let f = match file.open_with(name, flags | sys.O_NONBLOCK, 0x180) { Ok(v) => v, Err(_) => return None }
+    if let Ok(meta) = file.fstat(&f) {
+        if meta.kind == file.Kind.File { return Some(f) }
+    }
+    let _ = file.close(f)
+    None
+}
+
+fn restore(settings: &Settings) -> bool {
+    for i in 0..settings.retained.len() {
+        let s = &mut LOG[i]
+        s.first = 1
+        s.next = 1
+        s.size = 0
+        s.written = 0
+        s.consumers.clear()
+    }
+    if settings.storage.len() == 0 { return true }
+    let name = &settings.storage
+    if let Err(e) = file.lstat(name) { return e.code == sys.ENOENT }
+    var f = match regular_file(name, sys.O_RDONLY) { Some(v) => v, None => return false }
+    var data: [u8; >..] = []
+    let size = file.size(&f).unwrap_or(0) as usize
+    let valid = size >= 9 && size <= MAX_CHECKPOINT && file.read_to_end(&mut f, &mut data).unwrap_or(0) == size
+    let _ = file.close(f)
+    if !valid || bytes.get_u32be(&data, size - 4) != crc32c.of(&data[0..size - 4]) { return false }
+    decode(settings, &data[0..size - 4]).is_ok()
+}
+
+fn acquire_storage() -> Option<file.File> {
+    var name: [u8; >..] = []
+    name.extend(&LIVE.storage)
+    name.extend(".lock")
+    let lock = match regular_file(&name, sys.O_CREAT | sys.O_RDWR) { Some(f) => f, None => return None }
+    if file.try_lock(&lock).unwrap_or(false) && restore(&LIVE) && persist() { return Some(lock) }
+    let _ = file.close(lock)
+    None
+}

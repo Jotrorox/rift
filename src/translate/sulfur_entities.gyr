@@ -1,0 +1,169 @@
+use link.Fault
+use wire
+
+// 26.2 reserves zero for unassigned entities. Use a negative ID outside
+// vanilla's allocation range and map it back on client actions.
+const ZERO_ENTITY: i32 = -536870912
+
+fn sulfur_input(t: &mut State, source: i32, to: i32, sent: i32, body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if sent > 68 { return Err(Fault.Invalid) }
+    let id = if source != 777 || sent < 46 || sent >= 64 { sent } else if sent == 46 { 63 } else { sent - 1 }
+    let target_id = if to != 777 || id < 46 || id >= 64 { id } else if id == 63 { 46 } else { id + 1 }
+    if id == 62 && (source == 775 || to == 775) {
+        var c = wire.reader()
+        let raw = wire.varint(body, &mut c)
+        if c.bad || c.at != body.len() { return Err(Fault.Invalid) }
+        if source == 775 {
+            if raw == 0 { return Err(Fault.Invalid) }
+            out.push(target_id as u8)
+            wire.put_varint(out, (raw as i64 + 1) as i32)
+        } else if raw != 0 {
+            let target = (raw as i64 - 1) as i32
+            out.push(target_id as u8)
+            wire.put_varint(out, if target == ZERO_ENTITY { 0 } else { target })
+        }
+        return Ok(())
+    }
+    let entity = to == 775 && (id == 1 || id == 25 || id == 26 || id == 37 || id == 42 || id == 55)
+    let extra = (source == 777 || to == 777) && (id == 0 || id == 13 || id >= 30 && id <= 32 || id == 41 || id == 61 || id == 63)
+    if !entity && !extra && id != 18 && id != 56 {
+        wire.put_varint(out, target_id)
+        out.extend(body)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    if extra {
+        poplar_input(t, &mut r, id, cuts)?
+        if !done(&r) { return Err(Fault.Invalid) }
+        return Ok(())
+    }
+    wire.put_varint(out, target_id)
+    if entity {
+        if id == 25 { let _ = vint(&mut r) }
+        let start = r.at
+        if vint(&mut r) == ZERO_ENTITY { replace_id(&mut r, start, 0) }
+        r.at = r.end
+    } else { server_packet(&mut r, id - 1) }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn sulfur_entity(r: &mut Reader, plus_one: bool = false) -> i32 {
+    let pos = r.at
+    let id = vint(r)
+    let offset: i32 = if plus_one { 1 } else { 0 }
+    if r.source == 775 && id == offset { replace_id(r, pos, ZERO_ENTITY + offset) }
+    id
+}
+
+fn fixed_entity(r: &mut Reader) -> i32 {
+    let start = r.at
+    let id = int32(r)
+    if !r.bad && r.source == 775 && id == 0 { replace(r, start, &[224, 0, 0, 0]) }
+    id
+}
+
+fn sulfur_reference(id: i32) -> bool {
+    match id {
+        2 | 5 | 25 | 28 | 34 | 35 | 41 | 42 | 53 | 54 | 55 | 56 | 68 | 71 | 78 | 83 | 93 | 100 | 101 | 107 | 124 | 125 | 132 | 135 => true,
+        _ => false,
+    }
+}
+
+fn sulfur_links(r: &mut Reader, id: i32) {
+    match id {
+        25 => {
+            let _ = sulfur_entity(r)
+            let _ = vint(r)
+            let _ = sulfur_entity(r, true)
+            let _ = sulfur_entity(r, true)
+        }
+        34 | 100 => { let _ = fixed_entity(r) }
+        41 => {
+            let _ = vint(r)
+            let _ = vint(r)
+            let _ = fixed_entity(r)
+        }
+        71 => {
+            let _ = vint(r)
+            skip(r, 24)
+            if flag(r) { let _ = sulfur_entity(r) }
+        }
+        107 => {
+            let _ = sulfur_entity(r)
+            for _i in 0..count(r) {
+                let _ = sulfur_entity(r)
+                if r.bad { return }
+            }
+        }
+        124 => {
+            let _ = sulfur_entity(r)
+            let _ = sulfur_entity(r)
+        }
+        _ => { let _ = sulfur_entity(r) }
+    }
+    r.at = r.end
+}
+
+fn sulfur_spawn(t: &mut State, r: &mut Reader) {
+    let entity = sulfur_entity(r)
+    skip(r, 16)
+    let raw = registry_id(r, Registry.Entity)
+    if r.bad { return }
+    let id = if r.source == 777 { shift(&POPLAR_ENTITY_TYPE_DOWN, raw) } else { raw }
+    skip(r, 24)
+    let speed = byte(r)
+    if speed != 0 {
+        skip(r, 5)
+        if speed & 4 != 0 { let _ = vint(r) }
+    }
+    skip(r, 3)
+    if id == 51 { let _ = registry_id(r, Registry.BlockState) } else { let _ = vint(r) }
+    if !done(r) { return }
+    untrack(t, entity)
+    if r.source == 777 && raw == 33 {
+        if !track(t, entity, 3) { r.bad = true }
+    } else if (r.source == 775 || r.target == 775) && (id == 80 || id == 117 || r.source >= 776 && id == 130) {
+        if !track(t, entity, if id == 130 { 2 } else { 1 }) { r.bad = true }
+    }
+}
+
+fn sulfur_metadata(t: &State, r: &mut Reader) {
+    let entity = sulfur_entity(r)
+    let class = metadata_class(t, entity)
+    while !r.bad {
+        let start = r.at
+        let index = byte(r)
+        if index == 255 || r.bad { return }
+        let kind = vint(r)
+        if class != 0 && class != 3 && index >= 16 {
+            if r.source == 775 && index == 16 {
+                r.bytes[start] = 18
+            } else if r.source >= 776 && index == 18 {
+                r.bytes[start] = 16
+            } else {
+                // Older slimes have no baby, age-lock, fuse or bucket flags.
+                if kind == 8 { let _ = flag(r) } else if kind == 1 { let _ = vint(r) } else { r.bad = true }
+                replace(r, start, &[])
+                continue
+            }
+        }
+        sulfur_metadata_value(r, kind)
+        if r.source == 777 && (kind == 43 || class == 3 && index >= 8) { replace(r, start, &[]) }
+    }
+}
+
+fn sulfur_metadata_value(r: &mut Reader, kind: i32) {
+    match kind {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 => metadata_value(r, kind),
+        16 | 17 | 18 => metadata_value(r, kind + 1),
+        33 => metadata_value(r, 29),
+        34 => painting(r),
+        39 => skip(r, 12),
+        40 => skip(r, 16),
+        41 => profile(r),
+        43 => if r.source == 777 { let _ = vint(r) } else { r.bad = true },
+        _ => if kind >= 19 && kind <= 38 || kind == 42 { let _ = vint(r) } else { r.bad = true },
+    }
+}

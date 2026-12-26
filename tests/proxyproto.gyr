@@ -1,0 +1,35 @@
+use os.socket
+use proxyproto
+use session
+use str
+
+#[test]
+fn trust_networks_match_numeric_addresses_only() {
+    let v4 = proxyproto.network("192.0.2.128/25").unwrap()
+    assert(proxyproto.contains(&v4, proxyproto.parse_ip("192.0.2.255").unwrap()))
+    assert(proxyproto.contains(&v4, proxyproto.parse_ip("::ffff:192.0.2.129").unwrap()))
+    assert(!proxyproto.contains(&v4, proxyproto.parse_ip("192.0.2.127").unwrap()))
+    let v6 = proxyproto.network("2001:db8::/32").unwrap()
+    assert(proxyproto.contains(&v6, proxyproto.parse_ip("2001:db8:0::1").unwrap()))
+    assert(!proxyproto.contains(&v6, proxyproto.parse_ip("2001:db7::1").unwrap()))
+    assert(!proxyproto.contains(&v6, socket.localhost(123).ip))
+    assert(proxyproto.network("2001:db8::1/32").is_none())
+    assert(proxyproto.network("localhost").is_none())
+    assert(proxyproto.network("10.0.0.0/33").is_none())
+    assert(proxyproto.network("10.00.0.1").is_none())
+    assert(proxyproto.network("::1::").is_none())
+}
+
+#[test]
+fn forwarded_addresses_include_original_port() {
+    let peer = socket.localhost(4321)
+    let a = proxyproto.v1("PROXY TCP4 203.0.113.5 127.0.0.1 65535 25565", peer).unwrap()
+    assert(a.port == 65535 && str.eq(&proxyproto.display(a.ip), "203.0.113.5"))
+    assert(proxyproto.v1("PROXY UNKNOWN", peer).unwrap().port == 4321)
+    assert(proxyproto.v1("PROXY TCP6 127.0.0.1 ::1 100 25565", peer).is_none())
+    let bytes: [u8; 12] = [192, 0, 2, 1, 0, 0, 0, 0, 1, 2, 0, 0]
+    let b = proxyproto.v2(0x21, 0x11, &bytes, peer).unwrap()
+    assert(b.port == 258 && str.eq(&proxyproto.display(b.ip), "192.0.2.1"))
+    assert(proxyproto.v2(0x21, 0x21, &bytes, peer).is_none())
+    assert(proxyproto.v2(0x20, 0, "", peer).unwrap().port == 4321)
+}

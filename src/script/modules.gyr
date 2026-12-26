@@ -1,0 +1,242 @@
+// Configuration files and folder plugins use the same in-memory Lua VM.
+// File access is restricted to this loader and ends after validation.
+use config
+use fmt
+use lua
+use lua.HostValue
+use os.file
+use os.path
+use presentation
+use str
+use str.utf8
+
+// Use metadata from the opened descriptor. An editor can atomically replace
+// the path at any time, including between reading it and publishing the VM.
+fn read_source(name: &[u8], source: &mut [u8; >..]) -> Option<file.Stamp> {
+    let st = match file.stat(name) { Ok(st) => st, Err(_) => return None }
+    if st.kind != file.Kind.File || st.size > config.MAX_SOURCE as u64 { return None }
+    var f = match file.open(name) { Ok(f) => f, Err(_) => return None }
+    let before = file.mtime(&f)
+    var bytes: [u8; 8192] = [0; 8192]
+    let ok = loop {
+        let n = match file.read(&mut f, &mut bytes) { Ok(n) => n, Err(_) => break false }
+        if n == 0 { break true }
+        if source.len() + n > config.MAX_SOURCE { break false }
+        source.extend(&bytes[0..n])
+    }
+    let after = file.mtime(&f)
+    let size = file.size(&f)
+    let _ = file.close(f)
+    if !ok { return None }
+    match (before, after, size) {
+        (Ok(a), Ok(b), Ok(n)) => if a == b && n == source.len() as u64 { Some(file.Stamp { mtime: a, size: n }) } else { None },
+        _ => None,
+    }
+}
+
+fn valid_module(name: &[u8], plugin: bool) -> bool {
+    if name.len() == 0 || name.len() > 128 { return false }
+    var part = false
+    for c in name {
+        if c == b'.' && !plugin && part { part = false; continue }
+        if !str.is_alnum(c) && c != b'-' && c != b'_' { return false }
+        part = true
+    }
+    part
+}
+
+fn module_path(rt: &Runtime, name: &[u8], plugin: bool, found: &mut [u8; >..]) -> bool {
+    var base: [u8; >..] = []
+    if path.canonicalize(&mut base, &config.BASE_DIR).is_err() || base.len() == 0 { return false }
+    let tries: usize = if plugin { 1 } else { (1 + rt.nplugins) * 2 }
+    for i in 0..tries {
+        var p: [u8; >..] = []
+        p.extend(&config.BASE_DIR)
+        if plugin {
+            p.extend("plugins/")
+            p.extend(name)
+            p.extend("/init.lua")
+        } else {
+            if i >= 2 {
+                p.extend("plugins/")
+                p.extend(&rt.plugins[i / 2 - 1])
+                p.push(b'/')
+            }
+            p.extend("lua/")
+            for c in name { p.push(if c == b'.' { b'/' } else { c }) }
+            if i % 2 == 0 { p.extend(".lua") } else { p.extend("/init.lua") }
+        }
+        var actual: [u8; >..] = []
+        if path.canonicalize(&mut actual, &p).is_err() { continue }
+        if !config.inside(&base, &actual) { return false }
+        found.extend(&actual)
+        return true
+    }
+    false
+}
+
+struct Import { key: HostValue, table: HostValue }
+enum Module { Cached(HostValue), Enter(Import, HostValue) }
+
+// Capture Lua's own text compiler before taking load, package, debug and
+// the file/IO entry points out of the sandbox. Nested imports are handled
+// by the same iterative request loop as player lookups, with a depth cap.
+fn resolve(m: &mut lua.VM, rt: &mut Runtime, plugin: bool, stack: &[Import], out: &mut [u8; >..]) -> Result<Module, lua.Error> {
+    let key = lua.arg_value(m, 0)?
+    let table = if plugin { rt.bundles } else { rt.loaded }
+    let cached = lua.table_get(m, table, key)?
+    if !is_nil(cached) {
+        let reload = match cached { HostValue.Bool(b) => !b && !plugin, _ => false }
+        if !reload { return Ok(Module.Cached(cached)) }
+    }
+    if !rt.loading { return Err(error("new imports are only available during configuration")) }
+    if stack.len() == 16 || rt.files == 64 { return Err(error("too many imports or import depth exceeds 16")) }
+    for frame in stack {
+        if lua.same_value(m, frame.table, table)? && lua.same_value(m, frame.key, key)? {
+            return Err(error("circular module or plugin import"))
+        }
+    }
+    let raw = lua.value_bytes(m, key)?
+    if !valid_module(raw, plugin) { return Err(error("invalid module or plugin name")) }
+    var name: [u8; ..128] = []
+    name.extend(raw)
+    var source: [u8; >..] = []
+    var resolved: [u8; >..] = []
+    if !module_path(rt, &name, plugin, &mut resolved) || read_source(&resolved, &mut source).is_none() {
+        let msg = fmt.text(n = 240, "cannot load {} '{}'", if plugin { "plugin" } else { "module" }, &name)
+        return Err(error(msg.bytes()))
+    }
+    if !utf8.valid(&source) { return Err(error("Lua modules must be UTF-8")) }
+    rt.files += 1
+    rt.bytes += source.len()
+    if rt.bytes > 1048576 { return Err(error("imported Lua exceeds 1 MiB")) }
+    if plugin {
+        if rt.nplugins == config.MAX_PLUGINS { return Err(error("too many plugins")) }
+        rt.plugins[rt.nplugins] = name
+        rt.nplugins += 1
+    }
+    let code = lua.new_string(m, &source)?
+    let n = match lua.call_value(m, rt.compiler, &[code, key], out)? {
+        lua.Step.Done(n) => n,
+        _ => return Err(error("Lua compiler yielded unexpectedly")),
+    }
+    if n == 0 { return Err(error("Lua compiler did not return a function")) }
+    let chunk = lua.result_value(m, 0)?
+    if !is_function(m, chunk) {
+        let msg = if n > 1 { lua.result_value(m, 1)? } else { HostValue.Nil }
+        let detail = lua.value_bytes(m, msg).unwrap_or("invalid Lua module")
+        let reason = fmt.text(n = 256, "{}: {}", &name, detail)
+        return Err(error(reason.bytes()))
+    }
+    Ok(Module.Enter(Import { key: key, table: table }, chunk))
+}
+
+fn finish(m: &mut lua.VM, rt: &mut Runtime, first: lua.Step, out: &mut [u8; >..]) -> Result<usize, lua.Error> {
+    var step = first
+    var stack: [Import; ..16] = []
+    var calls: usize = 0
+    loop {
+        match step {
+            lua.Step.Done(n) => {
+                if stack.len() == 0 { return Ok(n) }
+                let frame = stack.pop().unwrap()
+                var v = if n == 0 { HostValue.Nil } else { lua.result_value(m, 0)? }
+                if is_nil(v) { v = HostValue.Bool(true) }
+                lua.table_set(m, frame.table, frame.key, v)?
+                step = lua.resume_values(m, &[v], out)?
+            }
+            lua.Step.Host(req) => {
+                calls += 1
+                if calls > 1024 {
+                    step = lua.raise_values(m, "too many host calls in a callback", out)?
+                } else if req.id == REQUIRE || req.id == PLUGIN {
+                    if req.count != 1 {
+                        step = lua.raise_values(m, "expected one module or plugin name", out)?
+                        continue
+                    }
+                    match resolve(m, rt, req.id == PLUGIN, &stack, out) {
+                        Ok(Module.Cached(v)) => { step = lua.resume_values(m, &[v], out)? }
+                        Ok(Module.Enter(frame, chunk)) => {
+                            stack.push(frame)
+                            step = lua.call_value(m, chunk, &[frame.key], out)?
+                        }
+                        Err(e) => { step = lua.raise_values(m, &e.message, out)? }
+                    }
+                } else {
+                    step = match host(m, rt, req, out) {
+                        Ok(s) => s,
+                        // A bad argument is a Lua error. Complete a pending
+                        // request even if the host rejected it before resume.
+                        Err(e) => match lua.raise_values(m, &e.message, out) {
+                            Ok(s) => s,
+                            Err(_) => return Err(e),
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn merge(m: &mut lua.VM, dest: HostValue, source: HostValue) -> Result<(), lua.Error> {
+    if !is_table(m, source) { return Err(error("expected a configuration table")) }
+    if lua.same_value(m, dest, source)? { return Ok(()) }
+    var at = HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, source, at)? {
+        at = key
+        lua.table_set(m, dest, key, value)?
+    }
+    Ok(())
+}
+
+fn load(m: &mut lua.VM, rt: &mut Runtime, source: &[u8], out: &mut [u8; >..]) -> Result<bool, lua.Error> {
+    if !utf8.valid(source) { return Ok(bad("the configuration must be UTF-8")) }
+    var limits = lua.DEFAULT_LIMITS
+    limits.steps = 2000000
+    limits.string_bytes = 8388608
+    limits.objects = 65536
+    limits.entries = 262144
+    limits.nodes = 262144
+    limits.bindings = 65536
+    lua.init(m, &limits)?
+    rt.compiler = lua.global_value(m, "load")?
+    rt.api = lua.new_table(m)?
+    rt.root = lua.new_table(m)?
+    rt.loaded = lua.new_table(m)?
+    rt.bundles = lua.new_table(m)?
+    rt.handlers = lua.new_table(m)?
+    rt.commands = lua.new_table(m)?
+    rt.http = lua.new_table(m)?
+    rt.suggesters = lua.new_table(m)?
+    rt.functions = lua.new_table(m)?
+    let mark = lua.value_mark(m)
+    var hidden = str.fields("load loadfile dofile debug package io os")
+    while let Some(name) = hidden.next() { lua.set_global_value(m, name, HostValue.Nil)? }
+    var sections = str.fields("listeners backends routes limits managed_servers service_groups templates")
+    while let Some(name) = sections.next() {
+        let empty = lua.new_table(m)?
+        lua.set_field(m, rt.root, name, empty)?
+    }
+    lua.set_field(m, rt.api, "config", rt.root)?
+    lua.set_global_value(m, "rift", rt.api)?
+    lua.set_global_value(m, "require", HostValue.Native(REQUIRE))?
+    lua.set_field(m, rt.loaded, "rift", rt.api)?
+    lua.set_field(m, rt.loaded, "rift.config", rt.root)?
+    bind(m, rt, out)?
+    presentation.bind(m, rt.api)?
+    let step = lua.exec_values(m, source, out)?
+    let n = finish(m, rt, step, out)?
+    if n > 1 { return Ok(bad("expected one configuration table")) }
+    if n == 1 {
+        let t = lua.result_value(m, 0)?
+        if !is_nil(t) { merge(m, rt.root, t)? }
+    }
+    if !lua.same_value(m, rt.root, lua.get_field(m, rt.api, "config")?)? {
+        return Ok(bad("assign fields of rift.config instead of replacing it"))
+    }
+    if !read_config(m, rt)? { return Ok(false) }
+    lua.release_values(m, mark)?
+    rt.loading = false
+    lua.set_step_limit(m, 150000)
+    Ok(true)
+}

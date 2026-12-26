@@ -1,0 +1,292 @@
+// Switching before Minecraft introduced the configuration phase. A fresh
+// Join Game installs the destination registry and entity id. A Respawn to
+// the same world then tells the client to unload the previous world.
+use exec.full.with_timeout
+use ids
+use link
+use mem
+use os.sys
+use players
+use policy
+use presentation
+use str.utf8
+use translate
+use wire
+
+fn copy_bytes(packet: &[u8], r: &mut wire.Reader, out: &mut [u8; >..], n: usize) {
+    let (a, b) = wire.take(packet, r, n)
+    out.extend(&packet[a..b])
+}
+
+fn classic_world(protocol: i32, packet: &[u8], r: &mut wire.Reader, join: &mut [u8; >..], respawn: &mut [u8; >..]) -> bool {
+    let mode = wire.u8_(packet, r) & 7 // the hardcore flag does not travel in Respawn
+    let at = r.at
+    let width: usize = if protocol < 108 { 1 } else { 4 }
+    let (a, b) = wire.take(packet, r, width)
+    if r.bad { return false }
+    if width == 1 {
+        let sign: u8 = if packet[a] & 128 != 0 { 255 } else { 0 }
+        for _i in 0..3 { respawn.push(sign) }
+    }
+    respawn.extend(&packet[a..b])
+    // A client ignores a respawn into the dimension it already occupies.
+    // Enter an alternate dimension in Join Game, then respawn into the
+    // real one, even for an overworld -> overworld transfer.
+    var other: u8 = 255
+    for i in a..b { if packet[i] != 0 { other = 0 } }
+    join.extend(&packet[0..at])
+    for _i in 0..width { join.push(other) }
+    join.extend(&packet[r.at..packet.len()])
+    if protocol < 477 { respawn.push(wire.u8_(packet, r)) } // difficulty
+    if protocol >= 573 { copy_bytes(packet, r, respawn, 8) } // seed hash
+    let _ = wire.u8_(packet, r) // player limit
+    respawn.push(mode)
+    let (s, e) = text_field(packet, r, 16)
+    wire.put_string(respawn, &packet[s..e])
+    if protocol >= 477 { let _ = wire.varint(packet, r) }
+    let _ = boolean(packet, r) // reduced debug info
+    if protocol >= 573 { let _ = boolean(packet, r) } // respawn screen
+    !r.bad && r.at == packet.len()
+}
+
+fn registry_world(protocol: i32, packet: &[u8], r: &mut wire.Reader, join: &mut [u8; >..], respawn: &mut [u8; >..]) -> bool {
+    if protocol >= 751 { let _ = boolean(packet, r) }
+    let (modes, end_modes) = wire.take(packet, r, 2)
+    let count = wire.varint(packet, r)
+    if r.bad || count < 0 || count as usize > wire.left(packet, r) { return false }
+    for _i in 0..count as usize {
+        let _ = text_field(packet, r, 32767)
+        if r.bad { return false }
+    }
+    presentation.skip_named_compound(packet, r) // dimension codec
+    let dimension = r.at
+    if protocol >= 751 && protocol <= 758 {
+        presentation.skip_named_compound(packet, r)
+    } else {
+        let _ = text_field(packet, r, 32767)
+    }
+    let _ = text_field(packet, r, 32767) // world
+    let _ = wire.take(packet, r, 8) // seed hash
+    if r.bad { return false }
+    respawn.extend(&packet[dimension..r.at])
+    if protocol < 751 {
+        respawn.push(packet[modes] & 7) // hardcore is part of Join Game only
+        respawn.push(packet[modes + 1])
+    } else {
+        respawn.extend(&packet[modes..end_modes])
+    }
+    if protocol >= 751 { let _ = wire.varint(packet, r) } else { let _ = wire.u8_(packet, r) }
+    let _ = wire.varint(packet, r) // view distance
+    if protocol >= 757 { let _ = wire.varint(packet, r) } // simulation distance
+    let _ = boolean(packet, r)
+    let _ = boolean(packet, r)
+    respawn.push(if boolean(packet, r) { 1 } else { 0 }) // debug world
+    respawn.push(if boolean(packet, r) { 1 } else { 0 }) // flat
+    respawn.push(0) // reset player metadata
+    if protocol >= 759 {
+        let death = r.at
+        if boolean(packet, r) {
+            let _ = text_field(packet, r, 32767)
+            let _ = wire.take(packet, r, 8)
+        }
+        respawn.extend(&packet[death..r.at])
+    }
+    if protocol >= 763 { wire.put_varint(respawn, wire.varint(packet, r)) } // portal cooldown
+    if r.bad || r.at != packet.len() { return false }
+    join.extend(packet)
+    true
+}
+
+// Both outputs include their packet id. Discard both if validation fails.
+pub fn world(protocol: i32, packet: &[u8], join: &mut [u8; >..], respawn: &mut [u8; >..]) -> bool {
+    var r = wire.reader()
+    let expected = play(protocol).join
+    if protocol >= 764 || expected < 0 || wire.varint(packet, &mut r) != expected { return false }
+    let _ = wire.take(packet, &mut r, 4) // entity id
+    if r.bad { return false }
+    wire.put_varint(respawn, play(protocol).respawn)
+    if protocol < 735 { classic_world(protocol, packet, &mut r, join, respawn) } else { registry_world(protocol, packet, &mut r, join, respawn) }
+}
+
+// A Join can produce several play frames. Stage the complete batch in
+// the destination's scratch buffer until the old world has been fenced.
+fn stage_frame(dst: &mut mem.Buffer<u8>, packet: &[u8]) -> bool {
+    if packet.len() == 0 || packet.len() > link.MAX_PACKET { return false }
+    var prefix: [u8; ..5] = []
+    link.small_varint(&mut prefix, packet.len() as i32)
+    wire.append(dst, &prefix) && wire.append(dst, packet)
+}
+
+pub fn prepare_world(t: &mut translate.Route, body: &mut mem.Buffer<u8>) -> bool {
+    // Keep the translator's two buffers first, as in the play relay.
+    var converted: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    var join: [u8; >..] = []
+    var respawn: [u8; >..] = []
+    if t.client == t.backend {
+        if !world(t.client, mem.values(body), &mut join, &mut respawn) { return false }
+    } else {
+        if translate.convert(t, mem.values(body), true, translate.PLAY, &mut converted, &mut cuts).is_err() { return false }
+        let end = if cuts.len() == 0 { converted.len() } else { cuts[0] }
+        if end > converted.len() || !world(t.client, &converted[0..end], &mut join, &mut respawn) { return false }
+    }
+    mem.clear(body)
+    if !stage_frame(body, &join) || !stage_frame(body, &respawn) { return false }
+    if translate.take_announcements(t, &mut converted, &mut cuts).is_err() { return false }
+    // Only the translated batch already includes the Join staged above.
+    let first: usize = if t.client == t.backend { 0 } else { 1 }
+    for i in first..cuts.len() + 1 {
+        let start = if i == 0 { 0 } else { cuts[i - 1] }
+        let end = if i == cuts.len() { converted.len() } else { cuts[i] }
+        if start > end || end > converted.len() { return false }
+        if start < end && !stage_frame(body, &converted[start..end]) { return false }
+    }
+    true
+}
+
+// A backend can send a bridge request before announcing its world. It is
+// not the active destination yet, so suppress the request without acting.
+pub async fn read_join(t: &mut translate.Route, b: &mut link.Link, body: &mut mem.Buffer<u8>) -> bool {
+    for _i in 0..128 {
+        if (await link.next(b, body)).is_err() { return false }
+        var r = wire.reader()
+        let id = wire.varint(mem.values(body), &mut r)
+        if r.bad || id < 0 { return false }
+        if t.backend == 47 && id == 0x46 {
+            b.threshold = match play_threshold(mem.values(body), &mut r) { Some(value) => value, None => return false }
+            continue
+        }
+        if id == ids.find(t.backend).unwrap().system_chat {
+            if translate.hold_announcement(t, mem.values(body)).is_err() { return false }
+            continue
+        }
+        if policy.bungee() && reserved_payload(mem.values(body), play(t.backend).to_client) { continue }
+        return true
+    }
+    false
+}
+
+fn queue_world(protocol: i32, slot: usize, c: &mut link.Link, data: &[u8]) -> Result<(), link.Fault> {
+    var r = wire.reader()
+    let (a, b) = wire.string(data, &mut r, link.MAX_PACKET)
+    let (d, e) = wire.string(data, &mut r, link.MAX_PACKET)
+    if r.bad || b == a || e == d { return Err(link.Fault.Invalid) }
+    presentation.clear_tab(slot, protocol, c)?
+    reset_bosses(slot, protocol, c)?
+    let title: [u8; 2] = [legacy(protocol).title as u8, if protocol >= 755 { 1 } else if protocol >= 315 { 5 } else { 4 }]
+    link.queue(c, &title)?
+    link.queue(c, &data[a..b])?
+    link.queue(c, &data[d..e])?
+    observe_world(protocol, slot, &data[d..e], false)
+    while r.at < data.len() {
+        let (start, end) = wire.string(data, &mut r, link.MAX_PACKET)
+        if r.bad || start == end { return Err(link.Fault.Invalid) }
+        link.queue(c, &data[start..end])?
+    }
+    Ok(())
+}
+
+// Old clients can only send preferences in play. A destination that has
+// a configuration phase may need them before it sends Finish, and the
+// client can still change its locale while the transfer is pending.
+pub fn preferences(t: &mut translate.Route, b: &mut link.Link, settings: &[u8], brand: &[u8], phase: u8) -> Result<(), link.Fault> {
+    let info = match ids.find(t.client) { Some(p) => p, None => return Err(link.Fault.Invalid) }
+    var packet: [u8; >..<] = []
+    for i in 0..2 {
+        let data = if i == 0 { settings } else { brand }
+        if data.len() == 0 { continue }
+        packet.clear()
+        wire.put_varint(&mut packet, if i == 0 { info.settings } else { play(t.client).to_server })
+        packet.extend(data)
+        translate.queue(t, b, &packet, false, phase)?
+    }
+    Ok(())
+}
+
+fn replay(t: &mut translate.Route, b: &mut link.Link, settings: &[u8], brand: &[u8], bungee: bool) -> Result<(), link.Fault> {
+    preferences(t, b, settings, brand, translate.PLAY)?
+    if bungee {
+        var out: [u8; >..] = []
+        register(t.backend, &mut out)
+        link.queue(b, &out)?
+    }
+    Ok(())
+}
+
+// The keepalive echo fences old-world traffic. While waiting, only a new
+// client setting or brand can carry across to the destination.
+fn drain(protocol: i32, slot: usize, packet: &[u8], challenge: &[u8],
+    settings: &mut [u8; ..512], brand: &mut [u8; ..512]) -> Result<bool, link.Fault> {
+    var r = wire.reader()
+    let id = wire.varint(packet, &mut r)
+    if r.bad { return Err(link.Fault.Invalid) }
+    let body = &packet[r.at..packet.len()]
+    if id == legacy(protocol).echo { return Ok(equal(body, challenge)) }
+    if body.len() <= 512 {
+        if id == ids.find(protocol).unwrap().settings {
+            settings.clear()
+            settings.extend(body)
+            let (a, b) = wire.string(packet, &mut r, 32)
+            if !r.bad && slot < players.limit() && utf8.valid(&packet[a..b]) {
+                let loc = &mut players.SLOTS[slot].locale
+                loc.clear()
+                loc.extend(&packet[a..b])
+            }
+        } else if let Incoming.Brand = inspect(protocol, packet, false) {
+            brand.clear()
+            brand.extend(body)
+        }
+    }
+    Ok(false)
+}
+
+fn challenge(protocol: i32) -> [u8; ..9] {
+    var random: [u8; 8] = [0; 8]
+    var packet: [u8; ..9] = []
+    if sys.try_random(&mut random).is_err() { return packet }
+    packet.push(legacy(protocol).keepalive as u8)
+    if protocol >= 340 {
+        packet.extend(&random)
+    } else {
+        var n: u32 = 0
+        for i in 0..4 { n = (n << 8) | random[i] as u32 }
+        var encoded: [u8; ..5] = []
+        link.small_varint(&mut encoded, n as i32)
+        packet.extend(&encoded)
+    }
+    packet
+}
+
+async fn wait_echo(protocol: i32, slot: usize, c: &mut link.Link, body: &mut mem.Buffer<u8>,
+    settings: &mut [u8; ..512], brand: &mut [u8; ..512]) -> bool {
+    let ping = challenge(protocol)
+    if ping.len() == 0 || (await link.send(c, &ping)).is_err() { return false }
+    var total: usize = 0
+    for _i in 0..1024 {
+        if (await link.next(c, body)).is_err() { return false }
+        total += mem.len(body)
+        if total > link.MAX_PACKET { return false }
+        match drain(protocol, slot, mem.values(body), &ping[1..ping.len()], settings, brand) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+pub async fn handover(t: &mut translate.Route, slot: usize, c: &mut link.Link, b: &mut link.Link,
+    body: &mem.Buffer<u8>, settings: &mut [u8; ..512], brand: &mut [u8; ..512], bungee: bool, barrier: bool) -> bool {
+    let protocol = t.client
+    if protocol >= 764 || play(protocol).respawn < 0 { return false }
+    if close_bundle(slot, c).is_err() { return false }
+    if barrier {
+        var pending = mem.empty<u8>()
+        let result = await with_timeout(10.s(), wait_echo(protocol, slot, c, &mut pending, settings, brand))
+        let _ = mem.release(pending)
+        if !result.unwrap_or(false) { return false }
+    }
+    if replay(t, b, settings, brand, bungee).is_err() { return false }
+    if queue_world(protocol, slot, c, mem.values(body)).is_err() { return false }
+    (await link.flush(b)).is_ok() && (await link.flush(c)).is_ok()
+}

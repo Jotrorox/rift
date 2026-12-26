@@ -1,0 +1,19 @@
+use stats
+use str
+
+#[test]
+fn admission_histogram_includes_boundaries_and_retains_microseconds() {
+    stats.record_login(1000)
+    stats.record_login(1001)
+    stats.record_login(120000000)
+    stats.record_login(120000001)
+    var out: [u8; >..] = []
+    stats.render(&mut out)
+    assert(str.contains(&out, "# TYPE rift_login_duration_seconds histogram\n"))
+    assert(str.contains(&out, "rift_login_duration_seconds_bucket{le=\"0.001\"} 1\n"))
+    assert(str.contains(&out, "rift_login_duration_seconds_bucket{le=\"0.005\"} 2\n"))
+    assert(str.contains(&out, "rift_login_duration_seconds_bucket{le=\"120\"} 3\n"))
+    assert(str.contains(&out, "rift_login_duration_seconds_bucket{le=\"+Inf\"} 4\n"))
+    assert(str.contains(&out, "rift_login_duration_seconds_count 4\n"))
+    assert(str.contains(&out, "rift_login_duration_seconds_sum 240.002002\n"))
+}

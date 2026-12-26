@@ -1,117 +1,199 @@
-# Admin CLI
+# Operating Rift
 
-`rift admin` runs operator commands against a running Rift: status, reloads,
-maintenance, transfers, managed servers, plugins and permissions. It talks to
-the `admin` endpoint, a loopback socket that is off until you configure it.
+Use `rift admin` on the proxy host to inspect a running proxy, move a player,
+drain a backend or publish a configuration. The [dashboard and HTTP API](http.md)
+use the same commands and permission checks. Each listener has its own token.
 
-## Enable the endpoint
+## Run the local example
 
-1. Add `admin` to the configuration, through `rift.config`,
-   `rift.setup({ ... })` or a legacy returned Lua configuration table:
+The [example](../examples/admin.lua) starts a loopback Minecraft listener and three
+operator services. Both tokens must be in the environment when you run `check`
+or start Rift. Start the proxy in the background to keep the same shell for the CLI.
 
-   ```lua
-   admin = {
-       listen = "127.0.0.1:9091",
-       token_env = "RIFT_ADMIN_TOKEN",
-       permissions = { "status", "servers", "maintenance", "drain", "transfer", "reload", "shutdown", "plugins", "logs", "perms" },
-   },
-   ```
+```sh
+export RIFT_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export RIFT_WEB_TOKEN="$(openssl rand -hex 32)"
+./rift check examples/admin.lua
+./rift --config examples/admin.lua &
+# Wait for the listener addresses to appear.
+./rift admin status
+./rift admin drain games on
+./rift admin drain games off
+./rift admin shutdown
+```
 
-2. Set the token for the server and for the administrator, then start Rift:
+With the proxy running, open <http://127.0.0.1:8080/> and enter the value of
+`RIFT_WEB_TOKEN`. The [public status page](http.md#public-status) is at
+<http://127.0.0.1:9090/>. You can explore all three services before starting any
+Minecraft servers. Joining a game needs a live backend.
 
-   ```sh
-   export RIFT_ADMIN_TOKEN="$(openssl rand -hex 32)"
-   ./rift check
-   ./rift
-   # In a separate shell with the same secret:
-   ./rift admin status
-   ```
+To enable only the CLI, add this field inside the table returned by your Lua file.
 
-- `listen` accepts only loopback addresses. The endpoint speaks JSON lines
-  over TCP and requires the token on every request.
-- The token is a random secret of 32–1024 bytes without control characters.
-  The server reads it from the variable named by `token_env` and verifies it
-  at startup. `rift check` validates only the configuration shape;
-  `rift check --strict` verifies the secret beforehand.
-- The CLI always reads `RIFT_ADMIN_TOKEN`, even if the server uses a different
-  `token_env` variable.
-- There is one credential and one permission set, not a multi-user identity
-  store. Changing the credential or the permissions needs a restart.
-- Keep secrets out of Lua files, command arguments and committed Compose
-  files. Under systemd, use
-  [`/etc/rift/admin.env`](deployment.md#run-under-systemd).
+```lua
+admin = {
+    listen = "127.0.0.1:9091",
+    token_env = "RIFT_ADMIN_TOKEN",
+    permissions = { "read", "maintenance", "drain", "transfer", "reload" },
+},
+```
 
-The CLI connects to `127.0.0.1:9091` by default. Use
-`rift admin --address 127.0.0.1:9092 status` for another loopback port, and
-run the local CLI through SSH for remote administration.
+Omit `admin`, set it to `false` or use `enabled = false` to disable this listener.
+An empty table uses the address and variable above with **all** permissions.
+The listener and CLI require loopback. For a different port or token variable,
+pass the options before the command.
 
-This endpoint is separate from the optional `web`
-[dashboard and HTTP API](http.md) and its bearer token. Both can run together
-on distinct ports.
+```sh
+./rift admin --address 127.0.0.1:9092 --token-env RIFT_LOCAL_TOKEN players
+```
 
-## Permissions
+The CLI normally prints a JSON result on standard output. `metrics` prints
+Prometheus text and `plugins http` prints the extension's text or JSON
+response. Errors go to standard error. Exit status 0 indicates
+success, 1 indicates a rejected or failed request, and 2 indicates invalid local
+arguments or a missing credential. A timeout can occur after an action has
+started. Check the current state before retrying.
 
-`permissions` lists what the endpoint allows: `status`, `servers`,
-`maintenance`, `drain`, `transfer`, `reload`, `shutdown`, `plugins`, `logs`,
-`perms` and `cluster`. Remove the operations a credential must not perform,
-or use `{ "status" }` for a read-only endpoint. `cluster` allows membership
-changes, leadership transfers and backups of a [cluster](clustering.md);
-reading the cluster's status needs only `status`.
+## Commands and permissions
 
-## Commands
+Prefix each command with `rift admin`. The same table lists the permission names
+accepted by `admin.permissions`, `web.permissions` and named web operators.
+An explicit list grants only its entries. Use `{ "read" }` for observation.
 
-Prefix each command with `rift admin`.
-
-| Command | Needs | What it does |
+| Permission | Commands | Effect |
 | --- | --- | --- |
-| `status` | `status` | Reports connected players with their login names and connection IDs, backend state, maintenance state and managed server state |
-| `reload` | `reload` | [Reloads the configuration](operations.md#reload-the-configuration) after validating it |
-| `maintenance on\|off` | `maintenance` | Turns [maintenance mode](operations.md#maintenance-mode) on or off |
-| `drain <backend> on\|off` | `drain` | Blocks or allows [new attachments](operations.md#drain-a-backend) to a backend |
-| `transfer <connection-id> <backend>` | `transfer` | [Moves an online player](operations.md#transfer-a-player) to another backend |
-| `shutdown` | `shutdown` | [Stops Rift gracefully](upgrading.md#shut-down-gracefully) |
-| `shutdown all` | `shutdown` | Also stops managed servers with [`keep_running`](upgrading.md#servers-that-keep-running) |
-| `servers` | `servers` | Lists [managed servers](managed-servers.md) with state, players, `reservations` and `last_error` |
-| `start <backend>` | `servers` | Starts a managed server |
-| `stop <backend>` | `servers` | [Stops a managed server](operations.md#stop-a-managed-backend-for-maintenance) |
-| `groups` | `servers` | Lists [service groups](service-groups.md) |
-| `create <group>` | `servers` | Allocates a port and registers a stopped backend in the group |
-| `remove <instance>` | `servers` | Removes an instance after child cleanup; refuses while it has players or pending attachments |
-| `move <server> <node> [--keep-source] [--no-copy]` | `servers` | [Moves a persistent instance or a named server](nodes.md#move-a-persistent-instance-to-another-node) and its folder to another node; returns when the move has finished |
-| `move <server> --cancel` | `servers` | [Cancels a running move](nodes.md#interrupted-and-cancelled-moves) before its commit; the server stays on its old node |
-| `backup <instance>` | `servers` | Takes a [backup](backups.md) snapshot of a persistent instance on a node now |
-| `backups [instance]` | `servers` | Lists the backed-up instances, or one instance's snapshots |
-| `backups forget <instance> <snapshot>\|all` | `servers` | Deletes snapshots and the files only they used |
-| `restore <instance> [snapshot] [--node <node>]` | `servers` | [Restores an instance](backups.md#restore-an-instance) from its newest or a given snapshot, in place or onto another node; returns when it has finished |
-| `group start <group>`, `group stop <group>` | `servers` | Starts or stops a [whole group](service-groups.md#start-stop-and-dev-mode-for-a-whole-group) |
-| `group mode <group> active\|dev` | `servers` | Sets the group's mode |
-| `nodes` | `servers` | Lists [node agents](nodes.md) |
-| `node cordon <node>`, `node drain <node>`, `node uncordon <node>` | `servers` | [Takes a node out of service](nodes.md#take-a-node-out-of-service) or returns it |
-| `node plan [--spread <percent>]` | `servers` | [Suggests moves](nodes.md#even-out-the-nodes) that even out memory across nodes; moves nothing |
-| `templates` | `servers` | Lists templates and git template sources with their cache and sync state |
-| `download <template> [refresh]` | `servers` | Downloads a template's [server software](templates.md#download-server-software-automatically) ahead of time; `refresh` replaces the cached jar |
-| `sync <template-source>` | `servers` | Pulls new commits of a [git template source](templates.md#template-folders-from-git) |
-| `warm [template]` | `servers` | Has every [node](nodes.md#warm-the-node-caches) download its groups' templates and server software now, or only those of one template |
-| `plugins list`, `plugins status <name>` | `status` | Shows [plugins](plugin-operations.md) with state, restarts, calls and last error |
-| `plugins logs <name>` | `logs` | Shows a plugin's last 200 log lines |
-| `plugins restart <name>` | `plugins` | Stops a persistent plugin and starts a fresh instance with its current configuration; recorded in the operator audit log with the plugin name |
-| `plugins run <command> [arguments]` | `plugins` | Runs a persistent plugin's [command](plugin-events.md#commands) that is registered with `console`, and prints its message |
-| `perms <command>` | `perms` | Runs the [`/perms` grammar](permissions-commands.md) with console rights, plus `log`, `compiled`, `doctor` and `backends` |
-| `cluster`, `cluster status [--leader]` | `status` | Shows this [cluster](clustering.md#operating-a-cluster) peer's view of members, roles, leader, term, indexes, lag and each peer's players; `--leader` fetches the leader's view, which knows every peer's lag |
-| `cluster add <name> <host:port> [--witness]` | `cluster` | Adds a peer as a learner; see [membership commands](clustering.md#rift-admin-cluster) |
-| `cluster promote <name>`, `cluster demote <name> [--force]` | `cluster` | Makes a caught-up learner a voter, or a voter a learner |
-| `cluster remove <name> [--force]`, `cluster replace <name> [--force]` | `cluster` | Removes a peer, or re-adds one that lost its Raft file under a new id |
-| `cluster leave <name>` | `cluster` | [Drains a peer](clustering.md#rolling-restarts): it hands leadership away, sends its players to other peers and exits |
-| `cluster transfer-leader [<name>]` | `cluster` | Moves leadership to another voter |
-| `cluster backup <file>` | `cluster` | Writes a [backup](clustering.md#backup-and-recovery) of the cluster's state on the proxy host |
+| `read` | `status`, `players`, `metrics`, `metrics json` | Inspect listeners, routes, backend health, players and counters |
+| `read` or `plugins` | `plugins` | List Lua plugins, Wasm components, commands, HTTP routes and callback counts |
+| `plugins` | `plugins restart COMPONENT` | Restart one unchanged Wasm component, including recovery after a trap |
+| `execute` | `plugins run COMMAND [arguments]` | Invoke a registered command that accepts operator calls |
+| `http` | `plugins http GET ID /PATH`, `plugins http POST ID /PATH [FILE]` | Call a registered HTTP extension on the authenticated admin listener |
+| `read` or `servers` | `servers`, `groups` | List managed processes and service groups |
+| `maintenance` | `maintenance on`, `maintenance off` | Pause or resume new player logins on this proxy |
+| `drain` | `drain SERVER on`, `drain SERVER off` | Stop or resume new attachments to a backend |
+| `transfer` | `transfer PLAYER SERVER` | Queue a move to an available backend |
+| `console` | `message PLAYER TEXT`, `broadcast TEXT`, `kick PLAYER REASON` | Send a message, broadcast locally or disconnect a player |
+| `servers` | `start SERVER`, `stop SERVER`, `restart SERVER` | Control a configured managed process |
+| `servers` | `create GROUP`, `remove INSTANCE`, `group start GROUP`, `group stop GROUP` | Manage instances and pause or resume a service group |
+| `backups` | `backup SERVER`, `backups [SERVER]`, `restore SERVER [ID]` | Back up or restore a stopped, persistent managed server and inspect snapshots |
+| `logs` | `logs SERVER` | Read recent process output |
+| `console` | `console SERVER COMMAND` | Send a single line of up to 511 bytes to a managed server |
+| `perms` | `perms`, `perms listgroups`, `perms COMMAND` | Inspect and edit the permission store with console rights |
+| `bus` | `bus`, `bus subscriptions`, `bus streams`, `bus publish SUBJECT PAYLOAD` | Inspect the message bus and publish messages |
+| `cluster` | `cluster`, `cluster players`, `cluster state`, `cluster COMMAND` | Inspect peers and operate on the cluster |
+| `reload` | `reload` | Validate and load the configuration and Lua plugins from disk |
+| `config` | `config`, `history`, `config validate`, `config save`, `config rollback` | Read, validate or replace the Lua configuration |
+| `audit` | `audit` | Read recent operator events |
+| `shutdown` | `shutdown` | Acknowledge the request and begin graceful shutdown |
 
-- `start`, `stop` and `plugins restart` return once Rift accepts the request.
-  Poll `servers` to verify completion; a failed start appears in the server's
-  `last_error` field.
-- The server commands never accept arbitrary process commands and never modify
-  ordinary unmanaged backends.
-- For `perms`, import and export paths are resolved where the CLI runs, and
-  the proxy reads or writes the file. The same holds for `cluster backup`.
-- On a cluster follower, `move`, `backup`, `backups forget`, `restore` and
-  `warm` run on the leader for you, as do starts, stops, `create` and
-  `remove`; `maintenance` and `drain` change only the peer you ask.
+Player targets accept a name, a dashed UUID or a connection ID prefixed with
+`#`. Quote connection IDs in a shell, for example `./rift admin transfer '#4' games`.
+Names take precedence over bare numeric IDs. Messages and kick reasons have a
+2,048-byte limit. Commands fit on one UTF-8 line of at most 8,192 bytes.
+
+A successful player action or managed process command indicates acceptance.
+Check `players` or `servers` to see the result. Draining lets existing players
+stay connected. To take a managed server down, drain it, wait for players and
+pending reservations to leave, then stop it. After starting it again, verify
+its state before ending the drain.
+
+Local maintenance and drain commands change in-memory state. A successful
+configuration reload reapplies the Lua `maintenance` and `draining` settings.
+Cluster-wide controls, where configured, use the `cluster` command and grant.
+
+## Call a plugin
+
+`rift admin plugins` lists the commands that accept operator calls under
+`console_commands` and registered [HTTP extensions](http.md#plugin-extensions)
+under `http`. If a plugin exposes an `ops` command and a `reports` route,
+you can use the following commands.
+
+```sh
+rift admin plugins run ops current
+rift admin plugins http GET reports '/daily?format=short'
+rift admin plugins http POST reports /submit report.json
+```
+
+In the dashboard, open **Plugins** and enter the command and its arguments
+in **Plugin command**. Omit the leading slash. The command and arguments
+share a limit of 1,024 UTF-8 bytes. The plugin receives the authenticated
+operator name. A command registered only for players returns HTTP 404.
+
+The CLI's `plugins http` form calls the extension URL directly. Use a path
+starting with `/` and quote it in the shell when it includes a query.
+For POST, the optional file must be a regular UTF-8 file of at most 32 KiB.
+Omit it to send an empty body.
+
+Grant `execute` for all commands that allow operator calls and `http` for
+all registered HTTP extensions. Each grant stands alone. The `read`,
+`plugins` and managed-server `console` grants do not authorize either type
+of invocation. Use dedicated accounts for integrations and review the
+capabilities of installed [plugins](plugins.md) before granting access.
+
+## Back up a managed server
+
+Set `backups = { directory = "backups", keep = 7 }` in the root Lua table
+before startup. Keep that directory outside the server directories. A prepared
+server needs a successful initial start so Rift can record its ownership.
+
+1. Drain the server, wait for its reservations to reach zero, and run
+   `./rift admin stop lobby`. Check `./rift admin servers` for `stopped`.
+2. Run `./rift admin backup lobby`. Poll `./rift admin backups lobby` until
+   `job` is `idle`. Check `last_error` and the newest entry in `snapshots`.
+3. If you need to restore, keep the server stopped. Run
+   `./rift admin restore lobby ID` with the selected snapshot ID. Omitting
+   the ID or using `latest` selects the newest snapshot. Restoring replaces
+   the current server files, so preserve any newer work you need first.
+4. Check the job result again, then run `./rift admin start lobby`.
+   Verify startup before resuming admission with `./rift admin drain lobby off`.
+
+The dashboard's **Backups** page lists snapshots, shows progress and asks for
+confirmation before a restore. The `backups` grant controls jobs and catalog
+access. Starting and stopping processes also needs `servers`.
+
+## Edit or restore a configuration
+
+For changes made directly on the host, run `./rift admin reload`. If validation
+fails the running configuration remains active. Direct file edits bypass
+operator revision history. The dashboard and CLI editor retain prior sources.
+
+1. Run `./rift admin config`. Its `source` is the current file on disk and
+   `revision` is the SHA-256 digest of those exact bytes. Save a working copy
+   separately from the active file.
+2. Run `./rift admin config validate draft.lua`. This evaluates the candidate
+   with the proxy's loader without publishing it.
+3. Run `./rift admin config save draft.lua CURRENT_REVISION` with the full
+   64-character digest from step 1. Rift checks the current file, archives it,
+   validates the draft and applies the replacement. If another edit has won
+   the race, fetch the current source, merge your changes and validate again.
+4. To undo a change, select a revision from `./rift admin history`, read the
+   latest digest using `./rift admin config`, and run
+   `./rift admin config rollback ARCHIVED_REVISION CURRENT_REVISION`.
+   A restore goes through the same checks as a save.
+
+Local draft files must be regular UTF-8 files of at most 256 KiB. The proxy
+process needs write access beside the configuration file. A successful save
+replaces that file with owner-only permissions on Unix. The numeric
+`generation` in `status` counts successful loads during this process. It is
+independent of the file digest.
+
+**Treat the `config` grant as full administrative access.** It allows reading
+and editing Lua, operator grants and managed process declarations. Restrict
+`perms`, `cluster`, `console`, `bus`, `backups`, `logs` and `audit` to trusted operators
+according to their responsibilities.
+
+## Records on disk
+
+Enabling `admin` or `web` creates a private directory beside the configuration.
+For `rift.lua` the directory is `rift.lua.records/`. Keep its contents private
+and include them in your backup policy. The directory holds up to 16 distinct
+previous Lua sources named by digest. Rift checks the digest before displaying
+or restoring an archived source. The archive covers the main file only. Keep
+separate backups of plugins, permission data, managed servers and certificates.
+
+`audit.jsonl` records the timestamp, actor, action, a short target when
+applicable and the HTTP result for recognized operator commands, plugin
+requests, configuration edits and source views. Plugin events identify
+the command or route ID. The log omits tokens, command arguments, HTTP
+paths and queries, message bodies, console input and Lua source.
+The log rolls to `audit.previous.jsonl` at 1 MiB. The API returns
+complete records from the last 64 KiB of the current file. Permission edits
+also appear in the permission store's own change log under `operator:NAME`.

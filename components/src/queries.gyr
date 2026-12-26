@@ -1,0 +1,84 @@
+use component_io as ipc
+use wasm
+use wasm.wasi
+
+fn ping(w: &mut wasi.Writer, input: wasi.Slot, r: &mut ipc.Reader) -> Result<(), wasm.Error> {
+    wasi.set_text(w, wasi.at_field(w, input, "listener")?, ipc.read(&IN, r))?
+    wasi.set_signed(w, wasi.at_field(w, input, "protocol")?, ipc.read_number(&IN, r) as i32 as i64)?
+    wasi.set_text(w, wasi.at_field(w, input, "hostname")?, ipc.read(&IN, r))?
+    wasi.set_text(w, wasi.at_field(w, input, "peer-ip")?, ipc.read(&IN, r))?
+    option(w, wasi.at_field(w, input, "backend")?, ipc.read(&IN, r))?
+    wasi.set_bool(w, wasi.at_field(w, input, "maintenance")?, ipc.byte(&IN, r) != 0)?
+    wasi.set_unsigned(w, wasi.at_field(w, input, "online")?, ipc.read_wide(&IN, r))?
+    wasi.set_unsigned(w, wasi.at_field(w, input, "max-players")?, ipc.read_wide(&IN, r))
+}
+
+fn status(value: wasi.Value) -> Result<(), wasm.Error> {
+    let patch = match wasi.payload(value)? {
+        Some(patch) => patch,
+        None => { ipc.put(&mut OUT, ipc.CONTINUE); return Ok(()) }
+    }
+    ipc.put(&mut OUT, ipc.OVERRIDE)
+    optional_text(wasi.field(patch, "motd")?)?
+    optional_text(wasi.field(patch, "version")?)?
+    let fields: [&[u8]; 3] = ["protocol", "online", "max-players"]
+    for i, name in &fields {
+        let v = wasi.field(patch, name)?
+        if let Some(n) = wasi.payload(v)? {
+            ipc.put(&mut OUT, 1)
+            ipc.number(&mut OUT, if i == 0 { wasi.signed(n)? as u32 } else { wasi.unsigned(n)? as u32 })
+        } else { ipc.put(&mut OUT, 0) }
+    }
+    if let Some(sample) = wasi.payload(wasi.field(patch, "sample")?)? {
+        let n = wasi.count(sample)?
+        if n > 32 { return Err(wasm.Error.Limit) }
+        ipc.put(&mut OUT, 1)
+        ipc.put(&mut OUT, n as u8)
+        for i in 0..n { text_field(wasi.item(sample, i)?)? }
+    } else { ipc.put(&mut OUT, 0) }
+    ipc.bytes(&mut OUT, optional(wasi.field(patch, "favicon")?)?)
+    Ok(())
+}
+
+fn choices(list: wasi.Value) -> Result<(), wasm.Error> {
+    let n = wasi.count(list)?.min(32)
+    ipc.put(&mut OUT, ipc.CHOICES)
+    ipc.put(&mut OUT, n as u8)
+    for i in 0..n {
+        let word = wasi.text(wasi.field(wasi.item(list, i)?, "text")?)?
+        ipc.bytes(&mut OUT, word)
+    }
+    Ok(())
+}
+
+// The parent prepares a small JSON object containing the authenticated
+// actor and extension ID. There are deliberately no client headers.
+fn http_request(w: &mut wasi.Writer, input: wasi.Slot, r: &mut ipc.Reader) -> Result<(), wasm.Error> {
+    let _ = ipc.read(&IN, r)
+    let _ = ipc.read(&IN, r)
+    let fields: [&[u8]; 5] = ["method", "path", "query", "body", "context-json"]
+    for field in &fields { wasi.set_text(w, wasi.at_field(w, input, field)?, ipc.read(&IN, r))? }
+    Ok(())
+}
+
+fn http_response(value: wasi.Value) -> Result<(), wasm.Error> {
+    let response = match wasi.payload(value)? {
+        Some(v) => v,
+        None => { ipc.put(&mut OUT, ipc.CONTINUE); return Ok(()) }
+    }
+    let status = wasi.unsigned(wasi.field(response, "status")?)?
+    let mime = wasi.text(wasi.field(response, "content-type")?)?
+    let body = wasi.text(wasi.field(response, "body")?)?
+    ipc.put(&mut OUT, ipc.RESPONSE)
+    if body.len() > 32768 || mime.len() > 64 {
+        // Report the bad response without losing the guest instance.
+        ipc.number(&mut OUT, 0)
+        ipc.bytes(&mut OUT, "")
+        ipc.bytes(&mut OUT, "")
+        return Ok(())
+    }
+    ipc.number(&mut OUT, status as u32)
+    ipc.bytes(&mut OUT, mime)
+    ipc.bytes(&mut OUT, body)
+    Ok(())
+}

@@ -1,0 +1,417 @@
+// The plugin envelope starts with a Minecraft identifier. Everything inside
+// it is Java DataInput / DataOutput, with unsigned short byte lengths and
+// modified UTF-8. Never treat a player-originated packet as a request.
+use cluster
+use collections.vec
+use config
+use control
+use ids
+use managed
+use os.socket
+use permissions
+use players
+use policy
+use presentation
+use str
+use str.utf8
+use wire
+
+const MAX_PAYLOAD: usize = 32767
+
+fn short(d: &[u8], r: &mut wire.Reader) -> usize {
+    let high = wire.u8_(d, r) as usize
+    (high << 8) | wire.u8_(d, r) as usize
+}
+
+fn put_short(out: &mut [u8; >..], value: usize) {
+    out.push((value >> 8) as u8)
+    out.push(value as u8)
+}
+
+fn put_int(out: &mut [u8; >..], value: usize) {
+    put_short(out, value >> 16)
+    put_short(out, value)
+}
+
+fn utf(out: &mut [u8; >..], s: &[u8]) -> bool {
+    utf8.valid(s) && wire.mutf(out, s) && out.len() <= MAX_PAYLOAD
+}
+
+fn named_player(name: &[u8]) -> Option<usize> {
+    if name.len() > 16 { return None }
+    let slot = match players.find(name) { Some(i) => i, None => return None }
+    if players.SLOTS[slot].joined { Some(slot) } else { None }
+}
+
+fn remote_player(name: &[u8]) -> Option<cluster.Remote> {
+    if name.len() == 0 || name.len() > 16 { return None }
+    for i in 0..cluster.count() {
+        if let Some(p) = cluster.remote(i) {
+            if str.eq_ignore_case(name, &p.name) { return Some(p) }
+        }
+    }
+    None
+}
+
+fn server(name: &[u8]) -> Option<usize> {
+    if let Some(i) = config.backend(name) { return Some(i) }
+    for i in 0..config.NBACKENDS {
+        if str.eq_ignore_case(name, &config.BACKENDS[i].name) { return Some(i) }
+    }
+    None
+}
+
+fn sorted_servers(list: &mut [usize; >..]) {
+    for i in 0..config.NBACKENDS { list.push(i) }
+    vec.sort(list, fn(a: usize, b: usize) -> bool { str.less(&config.BACKENDS[a].name, &config.BACKENDS[b].name) })
+}
+
+fn servers(out: &mut [u8; >..]) -> bool {
+    var list: [usize; >..] = []
+    var names: [u8; >..] = []
+    sorted_servers(&mut list)
+    for k, i in list {
+        if k != 0 { names.extend(", ") }
+        names.extend(&config.BACKENDS[i].name)
+    }
+    utf(out, &names)
+}
+
+fn address(index: usize, out: &mut [u8; >..]) -> bool {
+    let backend = &config.BACKENDS[index]
+    if !utf(out, &backend.name) { return false }
+    if config.BACKEND_HOSTS[index].len() != 0 {
+        if !utf(out, &config.BACKEND_HOSTS[index]) { return false }
+    } else {
+        let addr = socket.display_socket_addr(&backend.addr)
+        let host = match config.host_part(addr.bytes()) { Some(s) => s, None => return false }
+        if !utf(out, host) { return false }
+    }
+    put_short(out, backend.addr.port as usize)
+    true
+}
+
+fn public(slot: usize) -> bool {
+    let p = &players.SLOTS[slot]
+    p.joined && p.backend < config.NBACKENDS && permissions.visible("", "", &p.name, &config.BACKENDS[p.backend].name)
+}
+
+fn player_list(target: &[u8], count: bool, out: &mut [u8; >..]) -> bool {
+    var to = config.NONE
+    if equal(target, "ALL") {
+        if !utf(out, "ALL") { return false }
+    } else {
+        to = match server(target) { Some(i) => i, None => return false }
+        if !utf(out, &config.BACKENDS[to].name) { return false }
+    }
+    var list: [[u8; ..16]; >..] = []
+    // Counting across cluster peers never needs a copy of the directory.
+    // For a list, stop as soon as the encoded reply cannot fit in a plugin
+    // message. Include both the string length prefix and the separators.
+    var total: usize = 0
+    var size = out.len() + 2
+    fn include(name: [u8; ..16]) -> bool {
+        total += 1
+        if count { return true }
+        size += name.len() + (if total == 1 { 0 } else { 2 })
+        if size > MAX_PAYLOAD { return false }
+        list.push(name)
+        true
+    }
+    for i in 0..players.limit() {
+        let p = &players.SLOTS[i]
+        if (to == config.NONE || p.backend == to) && public(i) && !include(p.name) { return false }
+    }
+    for i in 0..cluster.count() {
+        if let Some(p) = cluster.remote(i) {
+            if to != config.NONE && !str.eq_ignore_case(&p.backend, &config.BACKENDS[to].name) { continue }
+            if permissions.visible("", "", &p.name, &p.backend) && !include(p.name) { return false }
+        }
+    }
+    if count {
+        put_int(out, total)
+        return true
+    }
+    vec.sort(&mut list, fn(a: [u8; ..16], b: [u8; ..16]) -> bool { str.less(&a, &b) })
+    var names: [u8; >..] = []
+    for k, name in list {
+        if k > 0 { names.extend(", ") }
+        names.extend(&name)
+    }
+    utf(out, &names)
+}
+
+fn rift_servers(target: &[u8], out: &mut [u8; >..]) -> bool {
+    var to = config.NONE
+    var group: [u8; ..32] = []
+    if equal(target, "ALL") {
+        if !utf(out, "ALL") { return false }
+    } else {
+        for i in 0..config.NBACKENDS {
+            let name = managed.group_name(i)
+            if name.len() > 0 && str.eq_ignore_case(&name, target) { group = name; break }
+        }
+        if group.len() != 0 {
+            if !utf(out, &group) { return false }
+        } else {
+            to = match server(target) { Some(i) => i, None => return false }
+            if !utf(out, &config.BACKENDS[to].name) { return false }
+        }
+    }
+    var counts: [usize; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+    for i in 0..players.limit() { if public(i) { counts[players.SLOTS[i].backend] += 1 } }
+    for i in 0..cluster.count() {
+        if let Some(p) = cluster.remote(i) {
+            if let Some(k) = server(&p.backend) {
+                if permissions.visible("", "", &p.name, &p.backend) { counts[k] += 1 }
+            }
+        }
+    }
+    var list: [usize; >..] = []
+    var entries: [u8; >..] = []
+    var count: usize = 0
+    sorted_servers(&mut list)
+    for i in list {
+        if to != config.NONE && i != to { continue }
+        let name = managed.group_name(i)
+        if group.len() != 0 && !equal(&name, &group) { continue }
+        if managed.owns(i) || managed.delegated(i) {
+            if !managed.running(i) { continue }
+        } else if !control.HEALTHY[i] { continue }
+        if !utf(&mut entries, &config.BACKENDS[i].name) || !utf(&mut entries, &name) { return false }
+        if !utf(&mut entries, if control.CORDON[i] { "draining" } else { "running" }) { return false }
+        put_int(&mut entries, counts[i])
+        let maximum = policy.capacity(i)
+        put_int(&mut entries, if maximum == 0 { managed.capacity(i) } else { maximum })
+        count += 1
+    }
+    put_int(out, count)
+    out.extend(&entries)
+    true
+}
+
+fn identity(ip: bool, peer: &[u8], port: u16, uuid: &[u8; 16], out: &mut [u8; >..]) -> bool {
+    if ip {
+        if peer.len() == 0 || !utf(out, peer) { return false }
+        put_int(out, port as usize)
+    } else {
+        let hex = "0123456789abcdef"
+        put_short(out, 32)
+        for b in uuid {
+            out.push(hex[(b >> 4) as usize])
+            out.push(hex[(b & 15) as usize])
+        }
+    }
+    true
+}
+
+fn local_identity(slot: usize, ip: bool, out: &mut [u8; >..]) -> bool {
+    let p = &players.SLOTS[slot]
+    identity(ip, &p.peer, p.port, &p.uuid, out)
+}
+
+fn envelope(protocol: i32, data: &[u8], out: &mut [u8; >..]) {
+    wire.put_varint(out, play(protocol).to_server)
+    wire.put_string(out, channel(protocol))
+    out.extend(data)
+}
+
+fn relay_remote(p: &cluster.Remote, data: &[u8]) {
+    if play(p.protocol).to_server < 0 { return }
+    var packet: [u8; >..] = []
+    envelope(p.protocol, data, &mut packet)
+    let _ = cluster.action("backend", &p.name, &packet)
+}
+
+fn relay_to(slot: usize, data: &[u8]) {
+    var packet: [u8; >..] = []
+    envelope(players.SLOTS[slot].protocol, data, &mut packet)
+    let _ = players.packet(slot, true, &packet)
+}
+
+// Forward payloads include the original subchannel and its byte length.
+// Validate both before enqueueing anything. Keep the payload byte-exact.
+fn relay(current: usize, direct: bool, target: &[u8], data: &[u8]) {
+    var r = wire.reader()
+    var name: [u8; >..] = []
+    if !wire.read_mutf(data, &mut r, &mut name) { return }
+    let size = short(data, &mut r)
+    if r.bad || size != wire.left(data, &r) { return }
+    if direct {
+        if let Some(slot) = named_player(target) { relay_to(slot, data) } else if let Some(p) = remote_player(target) { relay_remote(&p, data) }
+        return
+    }
+    let all = equal(target, "ALL") || equal(target, "ONLINE")
+    let to = if all { config.NONE } else { match server(target) { Some(i) => i, None => return } }
+    // One carrier per connected server. Slot indices may have been reused,
+    // so choose by monotonic session id.
+    var carrier: [usize; config.MAX_BACKENDS] = [players.MAX; config.MAX_BACKENDS]
+    for i in 0..players.limit() {
+        let p = &players.SLOTS[i]
+        let k = p.backend
+        if !p.joined || k >= config.NBACKENDS || (if all { k == current } else { k != to }) { continue }
+        if carrier[k] == players.MAX || p.id < players.SLOTS[carrier[k]].id { carrier[k] = i }
+    }
+    for i in 0..config.NBACKENDS { if carrier[i] != players.MAX { relay_to(carrier[i], data) } }
+    for i in 0..cluster.count() {
+        if let Some(p) = cluster.remote(i) {
+            let k = match server(&p.backend) { Some(k) => k, None => continue }
+            if carrier[k] != players.MAX || (if all { k == current } else { k != to }) { continue }
+            relay_remote(&p, data)
+            carrier[k] = 0 // mark this backend as sent
+        }
+    }
+}
+
+fn message_packet(protocol: i32, kick: bool, json: &[u8], nbt: &[u8], packet: &mut [u8; >..]) -> bool {
+    let mapping = match ids.find(protocol) { Some(v) => v, None => return false }
+    wire.put_varint(packet, if kick { mapping.disconnect } else { mapping.system_chat })
+    packet.extend(if protocol >= 765 { nbt } else { json })
+    if !kick {
+        packet.push(if protocol <= 759 { 1 } else { 0 })
+        if protocol >= 735 && protocol < 759 { for _i in 0..16 { packet.push(0) } }
+    }
+    true
+}
+
+fn deliver(slot: usize, kick: bool, json: &[u8], nbt: &[u8]) {
+    var packet: [u8; >..] = []
+    if !message_packet(players.SLOTS[slot].protocol, kick, json, nbt, &mut packet) { return }
+    if kick { let _ = players.kick_packet(slot, &packet) } else { let _ = players.packet(slot, false, &packet) }
+}
+
+fn deliver_remote(p: &cluster.Remote, kick: bool, json: &[u8], nbt: &[u8]) {
+    var packet: [u8; >..] = []
+    if !message_packet(p.protocol, kick, json, nbt, &mut packet) { return }
+    let _ = cluster.action(if kick { "disconnect" } else { "packet" }, &p.name, &packet)
+}
+
+// Encode at most twice, even for Message ALL. Literal messages must not
+// expand configuration markup, and malformed raw components are ignored.
+fn message(target: &[u8], text: &[u8], kick: bool, raw: bool) {
+    var json: [u8; >..] = []
+    var nbt: [u8; >..] = []
+    if raw {
+        if !presentation.put_json(&mut nbt, text, true) { return }
+        wire.put_string(&mut json, text)
+    } else {
+        nbt.push(8)
+        if !utf(&mut nbt, text) { return }
+        wire.put_text(&mut json, text, false)
+    }
+    if !kick && equal(target, "ALL") {
+        for i in 0..players.limit() {
+            if players.SLOTS[i].joined { deliver(i, false, &json, &nbt) }
+        }
+        // A short literal can fan out at the destination peer. Preserve raw
+        // components and longer messages as recipient-version packet bytes.
+        if cluster.count() > 0 && !raw && text.len() <= 2042 {
+            var tagged: [u8; >..] = []
+            tagged.extend("plain:")
+            tagged.extend(text)
+            let _ = cluster.action("message", "ALL", &tagged)
+        } else {
+            for i in 0..cluster.count() {
+                if let Some(p) = cluster.remote(i) { deliver_remote(&p, false, &json, &nbt) }
+            }
+        }
+    } else if let Some(i) = named_player(target) {
+        deliver(i, kick, &json, &nbt)
+    } else if let Some(p) = remote_player(target) {
+        deliver_remote(&p, kick, &json, &nbt)
+    }
+}
+
+fn transfer(slot: usize, target: &[u8]) {
+    if let Some(i) = server(target) {
+        if i != players.SLOTS[slot].backend && control.available(i) { let _ = players.move_to(slot, i) }
+    }
+}
+
+// Returns true only for a complete query with an answer. Effects happen
+// after end-of-input checks so a malformed transfer can never move a player.
+fn request(slot: usize, data: &[u8], out: &mut [u8; >..]) -> bool {
+    let here = players.SLOTS[slot].backend
+    var r = wire.reader()
+    var op: [u8; >..] = []
+    var target: [u8; >..] = []
+    var argument: [u8; >..] = []
+    if !wire.read_mutf(data, &mut r, &mut op) || op.len() > 32 || !utf(out, &op) { return false }
+    if r.at == data.len() {
+        if equal(&op, "GetServer") { return utf(out, &config.BACKENDS[here].name) }
+        if equal(&op, "GetServers") { return servers(out) }
+        if equal(&op, "IP") || equal(&op, "UUID") { return local_identity(slot, equal(&op, "IP"), out) }
+        return false
+    }
+    if !wire.read_mutf(data, &mut r, &mut target) { return false }
+    if equal(&op, "Forward") || equal(&op, "ForwardToPlayer") {
+        relay(here, equal(&op, "ForwardToPlayer"), &target, &data[r.at..data.len()])
+        return false
+    }
+    if r.at == data.len() {
+        if equal(&op, "Connect") {
+            transfer(slot, &target)
+            return false
+        }
+        if equal(&op, "PlayerCount") || equal(&op, "PlayerList") {
+            return player_list(&target, equal(&op, "PlayerCount"), out)
+        }
+        if equal(&op, "ServerIP") {
+            if let Some(i) = server(&target) { return address(i, out) }
+            return false
+        }
+        if equal(&op, "RiftServers") { return rift_servers(&target, out) }
+        if equal(&op, "UUIDOther") || equal(&op, "IPOther") || equal(&op, "GetPlayerServer") {
+            if let Some(i) = named_player(&target) {
+                let p = &players.SLOTS[i]
+                if !utf(out, &p.name) { return false }
+                if equal(&op, "GetPlayerServer") { return utf(out, &config.BACKENDS[p.backend].name) }
+                return local_identity(i, equal(&op, "IPOther"), out)
+            }
+            if let Some(p) = remote_player(&target) {
+                if !utf(out, &p.name) { return false }
+                if equal(&op, "GetPlayerServer") { return utf(out, &p.backend) }
+                return identity(equal(&op, "IPOther"), &p.ip, p.port, &p.uuid, out)
+            }
+            return false
+        }
+        return false
+    }
+    if !wire.read_mutf(data, &mut r, &mut argument) || r.at != data.len() { return false }
+    if equal(&op, "ConnectOther") {
+        if let Some(i) = named_player(&target) { transfer(i, &argument) } else if target.len() <= 16 {
+            if let Some(i) = server(&argument) {
+                let _ = cluster.action("transfer", &target, &config.BACKENDS[i].name)
+            }
+        }
+    } else if equal(&op, "RiftInGroup") {
+        var member = false
+        if let Some(i) = named_player(&target) {
+            let p = &players.SLOTS[i]
+            if !utf(out, &p.name) || !utf(out, &argument) { return false }
+            member = permissions.in_group(&p.name, &argument, &config.BACKENDS[p.backend].name)
+        } else if let Some(p) = remote_player(&target) {
+            if !utf(out, &p.name) || !utf(out, &argument) { return false }
+            member = permissions.in_group(&p.name, &argument, &p.backend)
+        } else { return false }
+        out.push(if member { 1 } else { 0 })
+        return true
+    } else if equal(&op, "Message") || equal(&op, "MessageRaw") {
+        message(&target, &argument, false, equal(&op, "MessageRaw"))
+    } else if equal(&op, "KickPlayer") || equal(&op, "KickPlayerRaw") {
+        message(&target, &argument, true, equal(&op, "KickPlayerRaw"))
+    }
+    false
+}
+
+fn bridge(protocol: i32, slot: usize, packet: &[u8], r: &mut wire.Reader, out: &mut [u8; >..]) -> Action {
+    let (a, b) = wire.string(packet, r, 32767)
+    if r.bad { return Action.Drop }
+    if !bungee_channel(&packet[a..b]) { return Action.Forward }
+    if slot >= players.limit() || !players.SLOTS[slot].joined || players.SLOTS[slot].backend >= config.NBACKENDS { return Action.Drop }
+    let data = &packet[r.at..packet.len()]
+    var response: [u8; >..] = []
+    if data.len() > MAX_PAYLOAD || !request(slot, data, &mut response) || response.len() > MAX_PAYLOAD { return Action.Drop }
+    envelope(protocol, &response, out)
+    Action.Reply
+}

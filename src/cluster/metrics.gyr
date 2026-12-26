@@ -1,0 +1,43 @@
+use fmt
+
+fn reserved_total() -> usize {
+    var count: usize = 0
+    for i in 1..TARGETS { count += OCCUPIED[i] }
+    count
+}
+
+fn waiting_total() -> usize {
+    var count: usize = 0
+    for i in 1..TARGETS { count += WAITING[i] }
+    count
+}
+
+pub fn metrics(out: &mut [u8; >..]) {
+    var connected: usize = 0
+    var connections: u64 = 0
+    var sent: u64 = 0
+    var received: u64 = 0
+    var lost: u64 = 0
+    for i in 0..LIVE.members.len() {
+        let l = &LINKS[i]
+        if l.inbound && l.outbound { connected += 1 }
+        connections += l.connected
+        sent += l.sent
+        received += l.received
+        lost += l.lost
+    }
+    fmt.push(out, "rift_cluster_peers {}\nrift_cluster_peers_connected {}\n", LIVE.members.len(), connected)
+    fmt.push(out, "rift_cluster_connections_total {}\nrift_cluster_players_remote {}\n", connections, count())
+    fmt.push(out, "rift_cluster_sent_total {}\nrift_cluster_received_total {}\n", sent, received)
+    fmt.push(out, "rift_cluster_lost_total {}\nrift_cluster_state_keys {}\n", lost, STATE.len())
+    fmt.push(out, "rift_cluster_raft_enabled {}\n", if LIVE.store.len() != 0 { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_raft_has_leader {}\n", if LEADER != 0 { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_raft_is_leader {}\n", if LEADER != 0 && LEADER == LIVE.id { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_raft_term {}\nrift_cluster_raft_applied {}\n", TERM, APPLIED)
+    fmt.push(out, "rift_cluster_raft_compacted {}\n", COMPACTED)
+    fmt.push(out, "rift_cluster_raft_ready {}\n", if recent_quorum() { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_queue_ready {}\n", if LIVE.queues && owner_ready() { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_claims_ready {}\n", if LIVE.claims && owner_ready() { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_claims_active {}\n", if LIVE.claims { SEATS.len() } else { 0 })
+    fmt.push(out, "rift_cluster_queue_waiting {}\nrift_cluster_queue_reserved {}\n", waiting_total(), reserved_total())
+}

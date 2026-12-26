@@ -1,0 +1,81 @@
+use wire
+
+fn armored_firework_colors(r: &mut Reader, f: Field) {
+    if f.kind == 11 {
+        let start = f.value + 4
+        wire.put_varint(r.out, ((f.stop - start) / 4) as i32)
+        r.out.extend(&r.bytes[start..f.stop])
+    } else if armored_list_count(r, f, 3) >= 0 {
+        wire.put_varint(r.out, armored_list_count(r, f, 3))
+        r.out.extend(&r.bytes[f.value + 5..f.stop])
+    } else { wire.put_varint(r.out, 0) }
+}
+
+fn armored_star_up(r: &mut Reader, parts: &[Field]) {
+    let shape = armored_numeric(r, field(r, parts, "Type"))
+    wire.put_varint(r.out, if shape >= 0 && shape <= 4 { shape } else { 0 })
+    armored_firework_colors(r, field(r, parts, "Colors"))
+    armored_firework_colors(r, field(r, parts, "FadeColors"))
+    r.out.push(if field_flag(r, field(r, parts, "Trail"), false) { 1 } else { 0 })
+    r.out.push(if field_flag(r, field(r, parts, "Flicker"), false) { 1 } else { 0 })
+}
+
+fn armored_firework_up(r: &mut Reader, f: Field, b: &mut ArmoredBuilder, star: bool) -> bool {
+    var parts: Fields = []
+    children(r, f, &mut parts)
+    if star {
+        if armored_add(r, b, 44) { armored_star_up(r, &parts) }
+        return true
+    }
+    let list = field(r, &parts, "Explosions")
+    let n = if list.kind == 0 { 0 } else { armored_list_count(r, list, 10) }
+    if n < 0 || n > 256 { return false }
+    if !armored_add(r, b, 45) { return true }
+    wire.put_varint(r.out, armored_numeric(r, field(r, &parts, "Flight")) as u8 as i32)
+    wire.put_varint(r.out, n)
+    if n == 0 { return true }
+    let at = r.at
+    let end = r.end
+    r.at = list.value + 5
+    r.end = list.stop
+    for _i in 0..n as usize {
+        parts.clear()
+        fields(r, &mut parts)
+        if r.bad { break }
+        armored_star_up(r, &parts)
+    }
+    r.at = at
+    r.end = end
+    true
+}
+
+fn armored_firework_down(r: &mut Reader, star: bool) {
+    var n: usize = 1
+    tag_name(r.out, 10, if star { "Explosion" } else { "Fireworks" })
+    if !star {
+        tag_name(r.out, 1, "Flight")
+        r.out.push(vint(r) as u8)
+        n = count(r, 256)
+        if n > 0 { tag_name(r.out, 9, "Explosions"); r.out.push(10); put_bits(r.out, n as u32) }
+    }
+    for _i in 0..n {
+        tag_name(r.out, 1, "Type")
+        r.out.push(vint(r) as u8)
+        for j in 0..2 {
+            let size = count(r)
+            let start = r.at
+            skip(r, size * 4)
+            if r.bad { return }
+            if size > 0 {
+                tag_name(r.out, 11, if j == 0 { "Colors" } else { "FadeColors" })
+                put_bits(r.out, size as u32)
+                r.out.extend(&r.bytes[start..r.at])
+            }
+        }
+        if flag(r) { put_flag(r.out, "Trail", true) }
+        if flag(r) { put_flag(r.out, "Flicker", true) }
+        r.out.push(0)
+        if r.bad { return }
+    }
+    if !star { r.out.push(0) }
+}

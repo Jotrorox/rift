@@ -1,0 +1,98 @@
+// The first 134 bytes of saved contain 67 optional per-connection
+// holder IDs, as ID + 1 in network byte order. The dimension type table
+// follows these bytes. Vanilla ordering is used until a registry arrives.
+use wire
+
+const ARMORED_HOLDERS: usize = 134
+
+fn armored_holder_offset(k: usize) -> usize {
+    if k == 0 { 0 } else if k == 1 { 16 } else { 26 }
+}
+
+fn armored_init_holders(t: &mut State) {
+    if t.saved.len() == 0 {
+        for _i in 0..ARMORED_HOLDERS { t.saved.push(0) }
+    }
+}
+
+fn armored_holder_reset(t: &mut State, k: usize) {
+    if k != 0 && k != 1 && k != 7 { return }
+    armored_init_holders(t)
+    let begin = armored_holder_offset(k)
+    let end: usize = if k == 0 { 16 } else if k == 1 { 26 } else { 67 }
+    for i in begin * 2..end * 2 { t.saved[i] = 0xff }
+}
+
+fn armored_holder_note(t: &mut State, k: usize, index: usize, id: usize) {
+    if k != 0 && k != 1 && k != 7 || id >= 65534 { return }
+    let at = (armored_holder_offset(k) + index) * 2
+    t.saved[at] = ((id + 1) >> 8) as u8
+    t.saved[at + 1] = (id + 1) as u8
+}
+
+fn armored_holder_id(r: &Reader, k: usize, index: usize) -> i32 {
+    let pos = (armored_holder_offset(k) + index) * 2
+    if r.enchantments.len() < pos + 2 { return index as i32 }
+    let value = ((r.enchantments[pos] as i32) << 8) | r.enchantments[pos + 1] as i32
+    if value == 0 { index as i32 } else if value == 65535 { -1 } else { value - 1 }
+}
+
+fn armored_holder_index(r: &Reader, k: usize, id: i32) -> i32 {
+    if id < 0 { return -1 }
+    let n: usize = if k == 0 { 16 } else if k == 1 { 10 } else { 41 }
+    for i in 0..n {
+        if armored_holder_id(r, k, i) == id { return i as i32 }
+    }
+    -1
+}
+
+fn armored_banner_registry(t: &mut State, r: &mut Reader) {
+    armored_holder_reset(t, 7)
+    let base = armored_registry_base(7)
+    for i in 0..count(r, 65536) {
+        let name = string(r)
+        let (index, _offset) = trials_lookup(base, name)
+        if index >= 0 { armored_holder_note(t, 7, index as usize, i) }
+        if flag(r) { nbt(r) }
+        if r.bad { return }
+    }
+}
+
+fn armored_trim_up(r: &mut Reader, f: Field, b: &mut ArmoredBuilder, hidden: i32) -> bool {
+    var parts: Fields = []
+    children(r, f, &mut parts)
+    let (a, _p) = trials_lookup(armored_registry_base(1), field_text(r, field(r, &parts, "material")))
+    let (c, _q) = trials_lookup(armored_registry_base(0), field_text(r, field(r, &parts, "pattern")))
+    if a < 0 || c < 0 { return false }
+    let material = armored_holder_id(r, 1, a as usize)
+    let pattern = armored_holder_id(r, 0, c as usize)
+    if material < 0 || pattern < 0 { return false }
+    if armored_add(r, b, 35) {
+        wire.put_varint(r.out, material + 1)
+        wire.put_varint(r.out, pattern + 1)
+        r.out.push(if hidden & 128 != 0 { 0 } else { 1 })
+    }
+    true
+}
+
+fn armored_holder_name(k: usize, index: usize) -> &[u8] {
+    var pos = armored_registry_base(k)
+    for _i in 0..index { pos = trials_record(pos).stop }
+    trials_name(trials_record(pos))
+}
+
+fn armored_trim_down(r: &mut Reader, hidden: &mut i32) -> bool {
+    let a = vint(r)
+    if a <= 0 { return false }
+    let c = vint(r)
+    if c <= 0 { return false }
+    let material = armored_holder_index(r, 1, a - 1)
+    let pattern = armored_holder_index(r, 0, c - 1)
+    if material < 0 || pattern < 0 { return false }
+    tag_name(r.out, 10, "Trim")
+    name_field(r.out, "material", armored_holder_name(1, material as usize))
+    name_field(r.out, "pattern", armored_holder_name(0, pattern as usize))
+    r.out.push(0)
+    if !flag(r) { hidden |= 128 }
+    true
+}

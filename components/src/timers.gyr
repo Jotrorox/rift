@@ -1,0 +1,58 @@
+use os.clock
+use wasm
+use wasm.rift
+use wasm.wasi
+
+struct Timer { id: u64, due: u64, period: u64 }
+const MAX: usize = 64
+const EMPTY: Timer = Timer { id: 0, due: 0, period: 0 }
+static var TIMERS: [Timer; MAX] = [EMPTY; MAX]
+static var SERIAL: u64 = 0
+
+fn schedule(op: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
+    let n = wasi.unsigned(wasi.item(args, 0)?)?
+    if op == rift.TIMERS_CANCEL {
+        for i in 0..MAX {
+            if n > 0 && TIMERS[i].id == n {
+                TIMERS[i] = EMPTY
+                return wasi.set_bool(w, reply, true)
+            }
+        }
+        return wasi.set_bool(w, reply, false)
+    }
+    for i in 0..MAX {
+        if TIMERS[i].id != 0 { continue }
+        SERIAL += 1
+        let ms = if op == rift.TIMERS_EVERY { n.max(10) } else { n.max(1) }
+        TIMERS[i] = Timer { id: SERIAL, due: clock.monotonic_us() + ms * 1000, period: if op == rift.TIMERS_EVERY { ms * 1000 } else { 0 } }
+        return wasi.set_unsigned(w, reply, SERIAL)
+    }
+    Err(wasm.Error.Limit)
+}
+
+fn nearest() -> usize {
+    var next = MAX
+    for i in 0..MAX {
+        if TIMERS[i].id != 0 && (next == MAX || TIMERS[i].due < TIMERS[next].due) { next = i }
+    }
+    next
+}
+
+// Zero means idle. Missed intervals collapse into a single callback.
+fn delay(p: &rift.Plugin) -> u32 {
+    if !rift.enabled(p, "timer") { return 0 }
+    let i = nearest()
+    if i == MAX { return 0 }
+    let now = clock.monotonic_us()
+    if TIMERS[i].due <= now { return 1 }
+    ((TIMERS[i].due - now + 999) / 1000) as u32
+}
+
+fn tick() -> Option<u64> {
+    let i = nearest()
+    let now = clock.monotonic_us()
+    if i == MAX || TIMERS[i].due > now { return None }
+    let t = TIMERS[i]
+    if t.period == 0 { TIMERS[i] = EMPTY } else { TIMERS[i].due = now + t.period }
+    Some(t.id)
+}

@@ -1,146 +1,187 @@
-# Monitoring and logs
+# Monitoring Rift
 
-Rift serves Prometheus metrics, writes a JSON line for each failed connection
-and keeps a plain-text log on stderr. Use this page to set up monitoring and
-to find out why a connection failed.
+Use [readiness](http.md#public-status) to decide whether to send new
+players to a proxy. Use metrics to see what changed, then check the
+[admin CLI](admin.md), [dashboard](http.md) and process log for details.
 
-## Metrics
+## Collect metrics
 
-Set a metrics listener in `rift.lua`:
-
-```lua
-metrics = "127.0.0.1:9090",
-```
-
-Rift serves Prometheus metrics at `GET /metrics` on that listener;
-`curl --fail http://127.0.0.1:9090/metrics` should succeed.
-
-> [!WARNING]
-> The metrics listener has no authentication. Use loopback or a trusted
-> monitoring network.
-
-Watch these alongside the process or service status:
-
-| Need | What to inspect |
-| --- | --- |
-| Player load | `rift_players_online`, `rift_backend_players_online`, `rift_connections_active` |
-| Backend availability | `rift_backend_up{backend="name"}`, admin `status`, probe failures |
-| Maintenance | `rift_maintenance_mode`, `rift_backend_draining{backend="name"}` |
-| Login performance | `rift_login_duration_seconds` histogram together with login/connection errors |
-| Connection failures | `rift_connection_errors_total`, `rift_backend_connect_failures_total`, structured events |
-| Capacity/access pressure | `rift_connections_rate_limited_total`, `rift_logins_rate_limited_total`, `rift_connections_access_rejected_total`, `rift_connections_proxy_rejected_total` |
-| Memory | `rift_process_resident_memory_bytes` and `rift_process_resident_memory_available` on Linux |
-| Changes | `rift_reloads_total`, `rift_reload_failures_total`, `rift_player_transfers_total`, `rift_player_transfer_failures_total` |
-| [Cluster](clustering.md#metrics) health | `rift_cluster_is_leader`, `rift_cluster_peer_up`, `rift_cluster_replication_lag`, `rift_cluster_diverged`, `rift_cluster_config_reload_failed` |
-
-- **Backend health** is TCP reachability, not a successful Minecraft login.
-  Backends stay eligible before the first probe and always report up when
-  probing is disabled.
-- **Draining** is separate: a reachable backend can intentionally refuse new
-  attachments.
-- **Counters** survive reloads and reset when the process restarts.
-- **Login duration** measures TCP acceptance through first settled play,
-  including routing and handshake. Unsuccessful logins do not contribute to
-  the histogram.
-- **Memory** is the Linux process RSS, not a container memory limit or an
-  estimate of memory per player. Rift omits the resident-byte gauge when
-  availability is zero.
-
-### In a cluster
-
-Every peer of a [cluster](clustering.md) serves its own metrics; scrape each
-one. The series above count the peer's own connections and players; add them up
-across peers for the network. A peer also serves `rift_cluster_*` series: Raft term, leadership and lease, commit and applied index, log
-size, divergence, each peer's reachability, replication lag (on the leader),
-proposal latency and outcomes, bus forwarding and drops, and each peer's
-configuration state. [Clustering](clustering.md#metrics) lists them with
-alerting suggestions, and [log lines](clustering.md#log-lines) lists the
-`rift: cluster: ...` lines worth watching, such as
-`lost contact with the leader`, `this replica diverged` and
-`leaving: transferred N players to other peers and disconnected M`.
-
-## Connection events
-
-Connection failures produce JSON lines on stderr. Startup, reload and shutdown
-messages remain plain text (see [log levels](#log-levels)).
-
-| Event | Meaning |
-| --- | --- |
-| `connection_failed` | A connection ended with an error |
-| `connection_rejected` | Rift refused a connection, for example for a rate limit, capacity or an untrusted proxy |
-| `backend_attempt_failed` | One backend attempt failed. A fallback can still succeed, so this alone does not mean the player disconnected |
-| `admin_command` | The result of an [admin command](admin.md), without credentials |
-
-Each connection event has `connection_id`, `backend`, `backend_address`,
-`stage`, `failure`, `error_kind`, `duration_ms` and a readable `message`.
-Backend fields are null if the failure occurred before route selection. Use
-`connection_id` to join related events within one process.
-
-For a systemd service:
+The authenticated interfaces require the `read` grant. They work without
+opening a separate metrics listener.
 
 ```sh
-sudo journalctl -u rift --since '10 minutes ago' -o cat --no-pager \
-  | jq -R 'fromjson? | select(.event == "connection_failed" or .event == "connection_rejected")'
+rift admin metrics
+rift admin metrics json
+rift admin metrics json | jq '.samples[] | select(.labels.backend == "lobby")'
 ```
 
-Rift writes at most 20 `connection_rejected` lines per second, so a flood of
-rejected connections cannot fill the log. The next line written carries
-`suppressed`, the number left out. The rejection counters in the metrics count
-every one.
+The first command prints Prometheus text. The JSON form includes a Unix
+timestamp and a list of samples with a numeric value and a label object.
+The sum of successful login durations includes fractional seconds.
+The same formats are available at `GET /api/metrics` and
+`GET /api/metrics.json` on the [authenticated HTTP API](http.md#http-api).
+The dashboard's **Metrics** view filters by metric or label. For example,
+enter `backend=lobby` to see just that backend.
 
-## Find the cause of a failure
+For a local Prometheus collector, add these fields to the table returned
+by the Lua configuration. Use different ports for the two services.
+Adding or moving a listener requires a restart.
 
-| Error/stage | Operator action |
+```lua
+metrics = "127.0.0.1:9092",
+status = { listen = "127.0.0.1:9090", ui = false },
+```
+
+```sh
+curl --fail http://127.0.0.1:9092/metrics
+curl --fail http://127.0.0.1:9090/status
+curl --fail http://127.0.0.1:9090/ready
+```
+
+These listeners have **no authentication**. Keep the metrics address on
+loopback or a trusted monitoring network. Metric labels reveal backend names.
+The public status listener exposes aggregate counts and flags. Setting
+`status.metrics = true` also exposes `/metrics` there.
+
+A minimal scrape job for a collector running on the same host is shown below.
+
+```yaml
+scrape_configs:
+  - job_name: rift
+    scrape_interval: 15s
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:9092"]
+```
+
+## Interpret the results
+
+A successful scrape proves the metrics service answered. Check `/ready`
+separately. It returns HTTP 503 while startup, maintenance, shutdown,
+permission synchronization, capacity or destination availability prevents
+general admission. Keep a proxy in maintenance out of rotation without
+treating the expected 503 as a crash.
+
+Process counters ending in `_total` reset on restart. Use rates or increases
+over an interval. Flags are 1 when set and 0 otherwise. Scrape each proxy
+separately and retain an instance label.
+
+| Question | Metrics | Interpretation |
+| --- | --- | --- |
+| Did the change go live? | `rift_uptime_seconds`, `rift_config_revision`, `rift_reloads_total`, `rift_reload_failures_total` | Compare the revision and uptime before and after deployment. A dry-run validation leaves reload counters unchanged. |
+| Is admission paused? | `rift_maintenance`, `rift_draining` | Maintenance blocks new logins. Draining here means the proxy is shutting down. |
+| Are connections filling up? | `rift_connections_active`, `rift_connection_limit`, `rift_connections_total`, `rift_connections_completed_total` | Active connections include pings and logins in progress. Completed connections include rejected sockets. |
+| Why are attempts failing? | `rift_connections_rejected_total`, `rift_rate_limited_total`, `rift_logins_total`, `rift_login_failures_total`, `rift_authentication_failures_total` | Login attempts can end before a player joins. Rate limits cover both connection and login limits. Failure categories can overlap. |
+| How full is this proxy? | `rift_players_active`, `rift_players_reserved`, `rift_player_limit` | Reserved slots include joined players and pending admissions. Compare reservations to the limit. |
+| Are players waiting? | `rift_players_queued`, `rift_queue_expirations_total`, `rift_capacity_rejections_total` | Players in a transfer queue can remain active on their previous server. A refused reservation can lead to another backend attempt. |
+| Is backend selection working? | `rift_backend_failures_total`, `rift_switches_total`, `rift_recoveries_total`, `rift_translated_sessions_total` | One failed backend attempt can be followed by a successful fallback. Recoveries also count as switches. |
+| How much translation state is live? | `rift_translation_stages`, `rift_translation_buffer_bytes` | Number of active conversion steps, including pending transfers, and bytes of retained packet storage in 4 KiB pages. Both return to zero when all translated sessions close. |
+| Are players receiving the same terrain? | `rift_terrain_cached_columns`, `rift_terrain_cache_hits_total` | Up to 64 recently decompressed columns and the cumulative number of times Rift skipped decompression. Uncompressed backends never record a hit. |
+| Is the server list busy? | `rift_status_requests_total`, `rift_status_cache_hits_total`, `rift_status_cache_misses_total` | These measure Minecraft status traffic. Cache misses are recorded when caching is enabled. |
+| Do large frames leave buffers allocated? | `rift_packet_buffer_bytes_released_total` | Cumulative bytes of oversized packet capacity returned when relays become idle. A partially received frame keeps its input buffer. |
+| How much data is moving? | `rift_bytes_total` | The `direction` label is `client_to_backend` or `backend_to_client`. |
+| Are hooks failing? | `rift_plugin_callbacks_total`, `rift_plugin_failures_total` | Check `rift admin plugins` for component state and per-worker counts. |
+
+### Login latency and timeouts
+
+`rift_login_duration_seconds` measures time from the start of a client session
+until Rift admits the player to the first backend. It includes the handshake,
+authentication, any queue wait and retries. Later world loading, transfers,
+failed logins and status pings do not add samples. The histogram uses
+cumulative upper bounds from one millisecond to two minutes and a final
+`+Inf` bucket. This query gives the 95th percentile in seconds across proxies.
+
+```promql
+histogram_quantile(0.95, sum by (le) (rate(rift_login_duration_seconds_bucket[5m])))
+```
+
+Check `rift_backend_timeouts_total` alongside latency. A failed attempt can
+time out on one server and still lead to a successful login on another.
+The `phase` label identifies the expired deadline during initial admission
+or transfer preparation.
+
+| Phase | Operation |
 | --- | --- |
-| Config filename, field or backend reference | Fix the named item and run `rift check` again |
-| Listener bind failure | Check the IP belongs to this host and the port is free |
-| `dns` / `dns_error` | Resolve the configured backend name from the Rift host/container |
-| `connect` / `connect_error` | Check backend listener, firewall and backend address/port |
-| `connect` / `no_eligible_backend` | Check probes, fallback configuration and draining state |
-| `handshake` / `handshake_error` | Check client protocol, accidental health probes and connection deadlines |
-| `on_route` / script error or overload | Inspect the named script; simplify/bound the hook or reduce arrival rate |
-| `status_hook_failed` | Inspect the named `on_status` script and its returned fields; pings are still answered with the default |
-| Session/login failure | Check supported versions, authentication-service access, matching Velocity secrets on every Paper backend and the backend's own log |
-| `proxy_untrusted` / `proxy_header` | Add the load balancer to `proxy_protocol.trusted_proxies`, enable PROXY protocol on it, or block direct access to the listener |
-| Rate-limit/capacity rejection (`rate_limited`, `login_rate_limited`, `capacity_exhausted`, `address_capacity_exhausted`) | Check legitimate player traffic and NAT concentration before changing [limits](hardening.md) |
-| Admin permission/authentication failure | Check the CLI secret and the configured operation permission |
+| `connect` | Open the backend connection |
+| `login` | Complete the backend login exchange |
+| `configuration` | Prepare a world when crossing the configuration protocol boundary |
+| `join` | Wait for the replacement world's Join Game packet for a legacy client |
 
-## Log levels
+```promql
+sum by (phase) (increase(rift_backend_timeouts_total[10m]))
+```
 
-Rift writes its log to stderr, one line per message, each starting with
-`rift: `. The level is part of the text:
+### Backends and managed servers
 
-| Level | Line | Meaning |
+Use the `backend` label to separate destinations. A TCP health check only
+tests reachability. Enable probes for external backends with the following
+root field. Without probes, health starts and stays true until a different
+service supplies state. After a reload, allow the thresholds to settle.
+
+```lua
+health = {
+    interval_ms = 5000,
+    timeout_ms = 1000,
+    unhealthy_threshold = 2,
+    healthy_threshold = 1,
+},
+```
+
+- Compare `rift_backend_healthy` with `rift_backend_draining`. An intentional
+  drain can make a healthy backend unavailable. Use `rift admin status` for
+  effective availability, including service group and supervisor policy.
+- Compare `rift_backend_players` with `rift_backend_capacity`. Zero capacity
+  means there is no configured admission cap for that destination.
+  `rift_backend_waiting` counts waiting players once per queue or group.
+- `rift_managed_running` and `rift_managed_reservations` describe each
+  registered process. `rift_managed_starting` and `rift_managed_failed`
+  count processes in those states. An idle server that starts on demand
+  may be stopped by design. Check `rift admin servers`, `rift admin logs NAME`
+  and `rift admin backups NAME` before restarting it.
+
+### Permissions, messages and peers
+
+| Service | Watch | Follow up |
 | --- | --- | --- |
-| `error` | `rift: error: ...` | Work was lost or a guarantee no longer holds: an audit record that could not be written, a plugin that failed, a panic |
-| `warn` | `rift: warning: ...` | Something was refused, dropped or retried and Rift carried on |
-| `info` | `rift: ...` | Lifecycle: listeners, reloads, nodes, servers, shutdown |
-| `debug` | `rift: debug: ...` | Detail for tracing one problem, including plugins' `debug` and `trace` lines |
+| [Permissions](permissions.md) | `rift_permissions_ready`, `rift_permissions_replicated`, `rift_permissions_revision`, `rift_permissions_save_failures_total`, `rift_permissions_import_failures_total` | Check `rift admin perms` for synchronization, destination rules and recent edits. |
+| [Messaging](messaging.md) | `rift_bus_queued`, `rift_bus_queue_bytes`, `rift_bus_pending_acks`, `rift_bus_slow_consumers_total`, `rift_bus_dropped_total`, `rift_bus_storage_failed` | Inspect `rift admin bus`, `rift admin bus subscriptions` and `rift admin bus streams`. Check disk space and permissions if storage has failed. |
+| [Cluster](clustering.md) | `rift_cluster_peers_connected`, `rift_cluster_peers`, `rift_cluster_lost_total`, `rift_cluster_raft_enabled`, `rift_cluster_raft_has_leader`, `rift_cluster_raft_ready`, `rift_cluster_raft_applied` | Inspect `rift admin cluster` on each peer. Only expect quorum when replicated state is enabled. |
+| [Replicated queues](queues.md) | `rift_cluster_queue_ready`, `rift_cluster_queue_waiting`, `rift_cluster_queue_reserved` | Check that the local peer is registered and the cluster has quorum. Replicas report shared totals, so summing them can double-count players. |
 
-Two environment variables, read once at startup, control it. Any other value
-stops Rift at startup.
+## Example queries
 
-| Variable | Values | Default |
-| --- | --- | --- |
-| `RIFT_LOG_LEVEL` | `error`, `warn`, `info`, `debug`: the least severe level still written | `info` |
-| `RIFT_LOG_FORMAT` | `plain`, or `journal` to put the syslog priority (`<3>`, `<4>`, `<6>`, `<7>`) in front of each line | `plain` |
+These PromQL expressions show the share of local slots reserved, failed
+reloads in the last ten minutes, and unhealthy backends outside a planned
+drain. Adjust time windows and thresholds to your own traffic.
 
-- Under systemd, add both to the unit with `Environment=` lines or to
-  `/etc/rift/admin.env`.
-- With `RIFT_LOG_FORMAT=journal`, the journal stores the priority instead of
-  showing it, so `journalctl -u rift -p warning` lists warnings and errors
-  only, and errors are highlighted.
-- Plugin log lines (`rift: plugin <name>: ...`) follow the same filter by
-  their own level. A plugin's [log tail](plugin-operations.md) keeps
-  every line regardless.
-- The JSON connection events and the output of commands such as `rift check`
-  and `rift admin` are not filtered.
+```promql
+100 * rift_players_reserved / rift_player_limit
+```
 
-## Panics
+```promql
+increase(rift_reload_failures_total[10m]) > 0
+```
 
-A panic in one of Rift's tasks is logged as a single
-`rift: error: panic in thread <name> at <file>:<line>: <message>` line. The
-task that panicked is gone, but the process keeps running: connections still
-drain and managed servers keep their supervisor. Treat the line as a bug to
-report and plan a restart. Set `RUST_BACKTRACE=1` to have the backtrace follow
-it line by line.
+```promql
+(rift_backend_healthy == 0) and (rift_backend_draining == 0)
+```
+
+## Logs and audit records
+
+Capture the proxy's standard error for listener addresses, configuration
+errors, revision changes, backend health transitions, Lua failures and
+managed process events. Capture standard output too if your Lua code writes
+there. On a host using a systemd unit named `rift`, inspect recent messages
+with `journalctl -u rift --since '10 minutes ago' --no-pager`.
+
+- For a failed deploy, compare `rift admin status` with the last
+  `reloaded configuration, revision` line and inspect any configuration
+  error. A rejected file can remain on disk while the older revision runs.
+- For a login problem, compare admission limits, maintenance, rate limiting,
+  [authentication](authentication.md), destination permissions and backend
+  logs. A TCP probe can succeed even if Minecraft login or forwarding fails.
+- For operator activity, use `rift admin audit` or **Audit log** in the
+  dashboard. The [private records directory](admin.md#records-on-disk)
+  keeps JSON lines with the actor, action, target, time and HTTP status.
+  An accepted asynchronous action can still fail later. Verify the resulting
+  state in the relevant service.

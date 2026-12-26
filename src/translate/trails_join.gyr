@@ -1,0 +1,251 @@
+// The same world information straddles the configuration boundary in
+// different orders. Keep the original byte ranges, including custom keys,
+// optional death coordinates and the entire 64-bit seed.
+use link.Fault
+use wire
+
+struct TrailsWorld {
+    player: i32,
+    mode: usize,
+    worlds: usize,
+    worlds_end: usize,
+    world: usize,
+    world_end: usize,
+    settings: usize,
+    settings_end: usize,
+    tail: usize,
+}
+
+fn trails_modes(r: &mut Reader) -> usize {
+    let pos = r.at
+    let game = byte(r)
+    let previous = byte(r)
+    if game > 3 || previous > 3 && previous != 255 { r.bad = true }
+    pos
+}
+
+fn trails_location(r: &mut Reader) {
+    let _ = string(r)
+    let _ = string(r)
+    skip(r, 8)
+}
+
+fn trails_settings(r: &mut Reader) {
+    for _i in 0..3 {
+        if vint(r) < 0 { r.bad = true }
+    }
+    let _ = flag(r)
+    let _ = flag(r)
+}
+
+fn trails_death(r: &mut Reader) {
+    if flag(r) {
+        let _ = string(r)
+        skip(r, 8)
+    }
+    if vint(r) < 0 { r.bad = true }
+}
+
+fn trails_world(r: &mut Reader) -> TrailsWorld {
+    let older = r.source == 763
+    let player = int32(r)
+    let _ = flag(r)
+    var mode: usize = 0
+    if older { mode = trails_modes(r) }
+    let worlds = r.at
+    for _i in 0..count(r, 65536) {
+        let _ = string(r)
+        if r.bad { break }
+    }
+    let worlds_end = r.at
+    var settings: usize = 0
+    var settings_end: usize = 0
+    if older {
+        if r.at >= r.end || r.bytes[r.at] != 10 { r.bad = true }
+        nbt(r, true)
+    } else {
+        settings = r.at
+        trails_settings(r)
+        settings_end = r.at
+        let _ = flag(r) // Limited crafting.
+    }
+    let world = r.at
+    trails_location(r)
+    let world_end = r.at
+    if older {
+        settings = r.at
+        trails_settings(r)
+        settings_end = r.at
+    } else {
+        mode = trails_modes(r)
+    }
+    let tail = r.at
+    let _ = flag(r) // Debug.
+    let _ = flag(r) // Flat.
+    trails_death(r)
+    TrailsWorld { player: player, mode: mode, worlds: worlds, worlds_end: worlds_end,
+        world: world, world_end: world_end, settings: settings, settings_end: settings_end, tail: tail }
+}
+
+fn trails_join(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let j = trails_world(r)
+    if !done(r) { return Err(Fault.Invalid) }
+    let up = r.source == 763
+    if !up && t.cached == 0 { return Err(Fault.Invalid) }
+    r.out.push(if up { 0x29 } else { 0x28 })
+    r.out.extend(&r.bytes[0..5])
+    if !up { r.out.extend(&r.bytes[j.mode..j.mode + 2]) }
+    r.out.extend(&r.bytes[j.worlds..j.worlds_end])
+    if up {
+        r.out.extend(&r.bytes[j.settings..j.settings_end])
+        r.out.push(0)
+    } else {
+        restore(t, r.out)
+    }
+    r.out.extend(&r.bytes[j.world..j.world_end])
+    if up { r.out.extend(&r.bytes[j.mode..j.mode + 2]) } else {
+        r.out.extend(&r.bytes[j.settings..j.settings_end])
+    }
+    r.out.extend(&r.bytes[j.tail..r.end])
+    // A pre-configuration client needs an explicit world reset when a
+    // running backend completes another configuration and joins again.
+    if !up && t.registries != 0 {
+        cuts.push(r.out.len())
+        r.out.push(0x41)
+        r.out.extend(&r.bytes[j.world..j.world_end])
+        r.out.extend(&r.bytes[j.mode..j.tail + 2])
+        r.out.push(0)
+        r.out.extend(&r.bytes[j.tail + 2..r.end])
+    }
+    t.registries = 1
+    t.player = j.player
+    t.tracked.clear()
+    Ok(())
+}
+
+fn trails_respawn(t: &mut State, r: &mut Reader) {
+    trails_location(r)
+    let _ = trails_modes(r)
+    let _ = flag(r)
+    let _ = flag(r)
+    let before = r.at
+    var keep: u8 = 0
+    if r.source == 763 { keep = byte(r) }
+    let death = r.at
+    trails_death(r)
+    let end = r.at
+    if r.source == 764 { keep = byte(r) }
+    if !done(r) { r.bad = true; return }
+    flush_to(r, before)
+    if r.target == 763 { r.out.push(keep) }
+    r.out.extend(&r.bytes[death..end])
+    if r.target == 764 { r.out.push(keep) }
+    r.mark = r.at
+    t.tracked.clear()
+}
+
+// Change only trim_pattern.value[*].element.decal. A datapack can put
+// a field named decal at any other level and it must survive untouched.
+fn trails_patterns(r: &mut Reader, reg: Field) {
+    if reg.kind != 10 { r.bad = true; return }
+    var table: Fields = []
+    children(r, reg, &mut table)
+    let list = field(r, &table, "value")
+    let n = list_length(r, list)
+    if r.bad { return }
+    for _i in 0..n {
+        var entry: Fields = []
+        fields(r, &mut entry)
+        let element = field(r, &entry, "element")
+        if r.bad || element.kind != 10 { r.bad = true; return }
+        var data: Fields = []
+        children(r, element, &mut data)
+        let decal = field(r, &data, "decal")
+        if r.bad { return }
+        if r.target == 764 && decal.kind == 0 {
+            flush_to(r, element.stop - 1)
+            put_flag(r.out, "decal", false)
+        } else if r.target == 763 && decal.kind != 0 {
+            flush_to(r, decal.start)
+            r.mark = decal.stop
+        }
+    }
+    if r.at != list.stop { r.bad = true }
+}
+
+static TRAILS_DAMAGE: [&flash [u8]; 8] = [
+    "arrow", "trident", "mob_projectile", "fireball", "wither_skull", "explosion", "player_explosion", "bad_respawn_point",
+]
+
+fn trails_damage(r: &mut Reader, root: Field, damage: &mut [u16; 8]) {
+    if root.kind != 10 { r.bad = true; return }
+    var table: Fields = []
+    children(r, root, &mut table)
+    let list = field(r, &table, "value")
+    let n = list_length(r, list)
+    if r.bad { return }
+    for _i in 0..n {
+        var entry: Fields = []
+        fields(r, &mut entry)
+        if r.bad { return }
+        let name = trails_key(field_text(r, field(r, &entry, "name")))
+        let id = field(r, &entry, "id")
+        if id.kind != 3 || name.len() == 0 { r.bad = true; return }
+        let value = field_bits(r, id)
+        if value > 65534 { continue }
+        for j in 0..TRAILS_DAMAGE.len() {
+            if wire.equal(name, TRAILS_DAMAGE[j]) { damage[j] = value as u16 + 1 }
+        }
+    }
+    if r.at != list.stop { r.bad = true }
+}
+
+fn trails_codec(r: &mut Reader, damage: &mut [u16; 8]) {
+    if byte(r) != 10 { r.bad = true; return }
+    if r.source == 763 { let _ = nbt_string(r) }
+    r.mark = r.at
+    r.out.push(10)
+    if r.target == 763 { r.out.extend(&[0, 0]) }
+    var roots: Fields = []
+    fields(r, &mut roots)
+    if r.bad { return }
+    let end = r.at
+    for i in 0..roots.len() {
+        let name = field_key(r, roots[i])
+        if wire.equal(name, "minecraft:trim_pattern") || wire.equal(name, "trim_pattern") {
+            trails_patterns(r, roots[i])
+        } else if r.target == 764 && wire.equal(trails_key(name), "damage_type") {
+            trails_damage(r, roots[i], damage)
+        }
+    }
+    r.at = end
+    flush_to(r, end)
+}
+
+// Accept full packets. Extract the inline codec on the way to a modern
+// client. In the reverse direction, publish a complete validated copy only
+// after the whole configuration packet has been parsed.
+pub fn trails_registry(t: &mut State, packet: &[u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    var p = wire.reader()
+    let id = wire.varint(packet, &mut p)
+    if p.bad { return Err(Fault.Invalid) }
+    var data: [u8; >..] = []
+    data.extend(&packet[p.at..packet.len()])
+    var converted: [u8; >..] = []
+    var r = reader(&mut data, t.backend, t.client, &mut converted)
+    if t.backend == 763 && t.client == 764 && id == 0x28 {
+        let j = trails_world(&mut r)
+        if !done(&r) { return Err(Fault.Invalid) }
+        r.at = j.worlds_end
+        r.end = j.world
+        converted.push(5)
+    } else if t.backend != 764 || t.client != 763 || id != 5 { return Err(Fault.Invalid) }
+    var damage: [u16; 8] = [0; 8]
+    trails_codec(&mut r, &mut damage)
+    if !done(&r) { return Err(Fault.Invalid) }
+    if t.client == 763 { store_registry(t, &converted)? } else {
+        for i in 0..damage.len() { t.registry_indices[i] = damage[i] }
+        out.extend(&converted)
+    }
+    Ok(())
+}

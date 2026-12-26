@@ -1,0 +1,128 @@
+// In the 1.17-backend direction the retained bytes start with up to 256
+// pending 32-bit ping IDs, followed by the most recent map decorations.
+// The action numbers in that queue are consecutive modulo 65536.
+use link
+use link.Fault
+use wire
+
+fn caves_transaction(t: &mut State, r: &mut Reader, down: bool, cuts: &mut [usize; >..], buffer: &mut [u8; >..<]) -> Result<(), Fault> {
+    if r.source == 754 && r.bytes.len() == 4 && r.bytes[3] > 1 { return Err(Fault.Invalid) }
+    if r.bytes.len() != 4 { return Err(Fault.Invalid) }
+    if t.backend == 754 {
+        // An accepted transaction needs no response. A rejection locks
+        // the menu until acknowledged, so preserve the actual round trip.
+        if down && r.bytes[3] == 0 {
+            r.out.extend(&[48, 82])
+            r.out.extend(&r.bytes[0..3])
+        } else if !down && r.bytes[0] == 82 {
+            r.out.push(7)
+            r.out.extend(&r.bytes[1..4])
+            r.out.push(1)
+        }
+        return Ok(())
+    }
+    let pending = t.slots[4] as usize
+    let maps = pending * 4
+    restore(t, buffer)
+    if maps > buffer.len() { return Err(Fault.Invalid) }
+    if down {
+        let next = (t.serial + 32768) & 65535
+        var start: usize = 0
+        if pending >= 256 {
+            // Retire the oldest pending ID before assigning another one.
+            respond(t, &[29, buffer[0], buffer[1], buffer[2], buffer[3]])?
+            start = 4
+        } else { t.slots[4] += 1 }
+        store(t, &buffer[start..maps])?
+        extend_store(t, r.bytes)?
+        extend_store(t, &buffer[maps..buffer.len()])?
+        t.serial = (t.serial + 1) & 65535
+        r.out.extend(&[17, 0, (next >> 8) as u8, next as u8, 0])
+    } else if r.bytes[0] == 0 {
+        let action = ((r.bytes[1] as i32) << 8) | r.bytes[2] as i32
+        let first = t.serial + 32768 - pending as i32
+        let index = ((action - first) & 65535) as usize
+        if index < pending {
+            for i in 0..index + 1 {
+                if i > 0 { cuts.push(r.out.len()) }
+                r.out.push(29)
+                r.out.extend(&buffer[i * 4..i * 4 + 4])
+            }
+            t.slots[4] -= (index + 1) as i32
+            store(t, &buffer[(index + 1) * 4..buffer.len()])?
+        }
+    }
+    Ok(())
+}
+
+fn caves_map(t: &mut State, r: &mut Reader, dest: i32, cache: &mut [u8; >..<]) -> Result<(), Fault> {
+    let id = vint(r)
+    let scale = byte(r)
+    if r.source == 754 { let _ = flag(r) }
+    let locked = byte(r)
+    let present = r.source == 754 || flag(r)
+    let icons = r.at
+    if present {
+        for _i in 0..count(r) {
+            let kind = vint(r)
+            if kind < 0 || kind > 26 { return Err(Fault.Invalid) }
+            skip(r, 3)
+            if flag(r) { let _ = string(r, 262144) }
+            if r.bad { return Err(Fault.Invalid) }
+        }
+    }
+    let patch = r.at
+    if byte(r) != 0 {
+        skip(r, 3)
+        let n = count(r, 16384)
+        skip(r, n)
+    }
+    if !done(r) || locked > 1 { return Err(Fault.Invalid) }
+    wire.put_varint(r.out, dest)
+    wire.put_varint(r.out, id)
+    r.out.push(scale)
+    if r.source == 754 {
+        r.out.extend(&[locked, 1])
+        r.out.extend(&r.bytes[icons..patch])
+    } else {
+        r.out.extend(&[1, locked])
+        // A 1.17 patch without an icon list leaves existing icons alone.
+        // 1.16 replaces the list every time, so repeat the cached list.
+        restore(t, cache)
+        let start = t.slots[4] as usize * 4
+        if start > cache.len() { return Err(Fault.Invalid) }
+        let n = patch - icons
+        if present {
+            let raw = &r.bytes[icons..patch]
+            r.out.extend(raw)
+            store(t, &cache[0..start])?
+            if start + n + 8 <= link.MAX_PACKET {
+                let header = [(id >> 24) as u8, (id >> 16) as u8, (id >> 8) as u8, id as u8,
+                    (n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, n as u8]
+                extend_store(t, &header)?
+                extend_store(t, raw)?
+            }
+        }
+        var previous = reader(cache, r.source, r.target, r.out)
+        previous.at = start
+        var kept: usize = 0
+        var found = false
+        while previous.at < previous.end {
+            let record = previous.at
+            let map = int32(&mut previous)
+            let size = int32(&mut previous) as usize
+            skip(&mut previous, size)
+            if previous.bad { return Err(Fault.Invalid) }
+            if map == id {
+                if !present { r.out.extend(&previous.bytes[record + 8..previous.at]) }
+                found = true
+            } else if present && kept < 63 && t.cached + size + 8 <= link.MAX_PACKET {
+                extend_store(t, &previous.bytes[record..previous.at])?
+                kept += 1
+            }
+        }
+        if !present && !found { r.out.push(0) }
+    }
+    r.out.extend(&r.bytes[patch..r.at])
+    Ok(())
+}

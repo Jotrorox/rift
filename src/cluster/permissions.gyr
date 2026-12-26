@@ -1,0 +1,54 @@
+use permissions
+use raft
+
+const PERMISSION_LIMIT: usize = 524288
+static var PERMISSION_PROPOSAL: [u8; ..PERMISSION_LIMIT] = []
+static var PERMISSION_PENDING: u64 = 0
+static var PERMISSION_BASE: u64 = 0
+static var PERMISSION_TERM: u64 = 0
+static var PERMISSION_IMAGE: [u8; ..PERMISSION_LIMIT] = []
+
+pub fn permissions_enabled() -> bool { LIVE.permissions }
+
+// Only a validated bank from the current leader may be proposed. It stays
+// invisible to readers until the owner's applied index reaches the proposal.
+pub fn propose_permissions(base_revision: u64, image: &[u8]) -> bool {
+    if !LIVE.permissions || !recent_quorum() || LEADER == 0 || LEADER != LIVE.id || PERMISSION_PENDING != 0 ||
+        PERMISSION_PROPOSAL.len() > 0 || image.len() == 0 || image.len() > PERMISSION_LIMIT ||
+        base_revision != permissions.revision() { return false }
+    PERMISSION_BASE = base_revision
+    PERMISSION_TERM = TERM
+    PERMISSION_PROPOSAL.extend(image)
+    true
+}
+
+pub fn access_ready() -> bool { !LIVE.permissions || recent_quorum() }
+
+fn next_access() {
+    if PERMISSION_TERM != TERM || LEADER != LIVE.id {
+        PERMISSION_PROPOSAL.clear()
+        PERMISSION_PENDING = 0
+    }
+    if APPLIED >= PERMISSION_PENDING { PERMISSION_PENDING = 0 }
+}
+
+fn submit_access(node: &mut raft.Node) {
+    if !LIVE.permissions || PERMISSION_PROPOSAL.len() == 0 { return }
+    if PERMISSION_TERM == raft.term(node) && LIVE.id == raft.leader(node) &&
+        PERMISSION_BASE == permissions.revision() && recent_quorum() {
+        var entry: [u8; >..] = []
+        entry.push(ACCESS)
+        put_number(&mut entry, PERMISSION_BASE)
+        entry.extend(&PERMISSION_PROPOSAL)
+        PERMISSION_PENDING = raft.propose(node, &entry).unwrap_or(0)
+    }
+    PERMISSION_PROPOSAL.clear()
+}
+
+fn restore_permissions(image: &[u8]) -> bool {
+    if !LIVE.permissions || image.len() == 0 || image.len() > PERMISSION_LIMIT ||
+        !permissions.install_replica(image) { return false }
+    PERMISSION_IMAGE.clear()
+    PERMISSION_IMAGE.extend(image)
+    true
+}

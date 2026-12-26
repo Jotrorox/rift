@@ -1,0 +1,245 @@
+// rift-messaging/1 over QUIC. The connection task owns polling, including
+// while an operation is waiting on its subscription. The transport detaches
+// outstanding streams on close, so each worker can release its own handle.
+use bytes
+use config
+use fmt
+use hal.timer
+use mem
+use os.clock
+use os.file
+use os.socket
+use quic
+use str
+use time
+
+const ALPN: [u8] = "rift-messaging/1"
+const OK: [u8; 5] = [0, 0, 0, 1, 2]
+const RX_LIMIT: usize = 16777216
+const FRAME_LIMIT: usize = PAYLOAD + 65536
+static var RESERVED: usize = 0
+static var ACTIVE: usize = 0
+static var AUTH_FAILURES: u64 = 0
+static var PER_PRINCIPAL: [usize; IDENTITIES] = [0; IDENTITIES]
+struct Source { active: bool, key: [u8; 9] }
+static var SOURCES: [Source; CONNECTIONS] = [Source { active: false, key: [0; 9] }; CONNECTIONS]
+
+fn admit(addr: socket.SocketAddr) -> Option<usize> {
+    if ACTIVE >= LIVE.clients { return None }
+    var key: [u8; 9] = [0; 9]
+    match addr.ip {
+        socket.IpAddr.V4(b) => {
+            key[0] = 4
+            for i in 0..4 { key[i + 1] = b[i] }
+        }
+        socket.IpAddr.V6(b) => {
+            key[0] = 6
+            for i in 0..8 { key[i + 1] = b[i] }
+        }
+    }
+    var count: usize = 0
+    var slot = CONNECTIONS
+    for i in 0..LIVE.clients {
+        if !SOURCES[i].active { slot = i } else if str.eq(&key, &SOURCES[i].key) { count += 1 }
+    }
+    if count >= LIVE.per_addr || slot == CONNECTIONS { return None }
+    SOURCES[slot] = Source { active: true, key: key }
+    ACTIVE += 1
+    Some(slot)
+}
+
+fn departed(slot: usize) {
+    ACTIVE -= 1
+    SOURCES[slot].active = false
+}
+
+fn authorized_token(frame: &[u8]) -> Option<usize> {
+    if frame.len() < 7 || frame[4] != 1 || bytes.get_u32be(frame, 0) as usize != frame.len() - 4 ||
+        bytes.get_u16be(frame, 5) as usize != frame.len() - 7 { return None }
+    authenticate(&frame[7..frame.len()])
+}
+
+async fn login(s: &mut quic.Stream, timeout: Duration) -> Option<usize> {
+    if quic.id(s) != 0 { return None }
+    var frame: [u8; 1031] = [0; 1031]
+    let n = match await quic.read_message(s, &mut frame, timeout) { Ok(k) => k, Err(_) => return None }
+    let principal = match authorized_token(&frame[0..n]) { Some(p) => p, None => return None }
+    if PER_PRINCIPAL[principal] >= LIVE.per_user { return None }
+    PER_PRINCIPAL[principal] += 1
+    if (await quic.reply(s, &OK, timeout)).is_err() {
+        PER_PRINCIPAL[principal] -= 1
+        return None
+    }
+    Some(principal)
+}
+
+async fn session(c: &quic.Connection) {
+    if (await quic.ready(c)).is_err() { return }
+    let timeout = time.from_millis(LIVE.handshake_ms as u64).unwrap()
+    let auth = match await quic.next(c, timeout) { Ok(v) => v, Err(_) => return }
+    var first = auth
+    let result = await login(&mut first, timeout)
+    quic.close_stream(first)
+    let principal = match result {
+        Some(i) => i,
+        None => {
+            AUTH_FAILURES += 1
+            let _ = quic.disconnect(c, "authentication failed")
+            return
+        }
+    }
+    loop {
+        match await quic.next(c, 30.s()) {
+            Ok(s) => {
+                if let Err(busy) = spawn operation(s, principal) { quic.close_stream(busy.stream) }
+            }
+            Err(quic.Error.Timeout) => {}
+            Err(_) => break,
+        }
+    }
+    PER_PRINCIPAL[principal] -= 1
+}
+
+#[pool(dynamic, stack = messaging)]
+async fn connection(conn: quic.Connection, slot: usize) {
+    await session(&conn)
+    quic.close(conn)
+    departed(slot)
+}
+
+async fn serve(listener: &mut quic.Listener) {
+    loop {
+        match quic.accept(listener) {
+            Ok(c) => match admit(quic.remote(&c)) {
+                Some(slot) => if let Err(busy) = spawn connection(c, slot) {
+                    quic.close(busy.conn)
+                    departed(slot)
+                },
+                None => quic.close(c),
+            },
+            Err(quic.Error.Again) => await timer.after(2.ms()),
+            Err(_) => await timer.after(100.ms()),
+        }
+    }
+}
+
+async fn listen(var listener: quic.Listener, storage: Option<file.File>) {
+    await serve(&mut listener)
+    quic.close_listener(listener)
+    if let Some(lock) = storage { let _ = file.close(lock) }
+}
+
+pub fn start() -> bool {
+    if LIVE.listen.len() == 0 { return true }
+    let addr = match config.address(&LIVE.listen) { Some(a) => a, None => return bad("cannot resolve listen address") }
+    var options = quic.DEFAULT_OPTIONS
+    options.streams = LIVE.streams
+    options.backlog = LIVE.clients
+    options.handshake_ms = LIVE.handshake_ms as u32
+    options.idle_ms = 60000
+    options.keepalive_ms = 15000
+    options.retry = quic.Retry.Above(8)
+    let l = match quic.listen(addr, &LIVE.certificate, &LIVE.key, "", &ALPN, options) {
+        Ok(v) => v,
+        Err(_) => return bad("cannot open QUIC listener"),
+    }
+    let storage = if LIVE.storage.len() > 0 {
+        match acquire_storage() {
+            Some(lock) => Some(lock),
+            None => {
+                quic.close_listener(l)
+                return bad("cannot lock, restore or write messaging storage_path")
+            }
+        }
+    } else { None }
+    fmt.eprintln("rift: messaging on {} (QUIC)", quic.local_addr(&l))
+    if let Err(busy) = spawn listen(l, storage) {
+        quic.close_listener(busy.listener)
+        if let Some(lock) = busy.storage { let _ = file.close(lock) }
+        return bad("cannot start QUIC listener")
+    }
+    true
+}
+
+fn deadline() -> u64 { clock.monotonic_us() + LIVE.io_ms as u64 * 1000 }
+
+async fn send(s: &mut quic.Stream, data: &[u8], end: u64) -> bool {
+    var at: usize = 0
+    while at < data.len() {
+        if clock.monotonic_us() >= end { return false }
+        match quic.write(s, &data[at..data.len()]) {
+            Ok(n) => { at += n }
+            Err(quic.Error.Again) => await timer.after(1.ms()),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+async fn read_exact(s: &mut quic.Stream, dst: &mut [u8], end: u64) -> bool {
+    var at: usize = 0
+    while at < dst.len() {
+        if clock.monotonic_us() >= end { return false }
+        match quic.read(s, &mut dst[at..dst.len()]) {
+            Ok(0) => return false,
+            Ok(n) => { at += n }
+            Err(quic.Error.Again) => await timer.after(1.ms()),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+async fn error_frame(s: &mut quic.Stream, code: u16, message: &[u8]) {
+    var frame: [u8; 256] = [0; 256]
+    let n = message.len().min(frame.len() - 9)
+    bytes.set_u32be(&mut frame, 0, (n + 5) as u32)
+    frame[4] = 3
+    bytes.set_u16be(&mut frame, 5, code)
+    bytes.set_u16be(&mut frame, 7, n as u16)
+    for i in 0..n { frame[i + 9] = message[i] }
+    let _ = await send(s, &frame[0..9 + n], deadline())
+}
+
+async fn execute_frame(s: &mut quic.Stream, principal: usize, n: usize, end: u64) -> ResultCode {
+    var body = mem.empty<u8>()
+    if mem.try_extend_zeroed(&mut body, n).is_err() { let _ = mem.release(body); return ResultCode.Full }
+    let result = if await read_exact(s, mem.values_mut(&mut body), end) {
+        await execute(s, principal, mem.values(&body))
+    } else { ResultCode.Done }
+    let _ = mem.release(body)
+    result
+}
+
+async fn dispatch(s: &mut quic.Stream, principal: usize) -> ResultCode {
+    var size: [u8; 4] = [0; 4]
+    loop {
+        let until = deadline()
+        if !await read_exact(s, &mut size, until) { return ResultCode.Done }
+        let n = bytes.get_u32be(&size, 0) as usize
+        if n == 0 || n > FRAME_LIMIT { return ResultCode.Invalid }
+        if n > RX_LIMIT - RESERVED { return ResultCode.Full }
+        RESERVED += n
+        let result = await execute_frame(s, principal, n, until)
+        RESERVED -= n
+        match result {
+            ResultCode.More => {}
+            _ => return result,
+        }
+    }
+}
+
+#[pool(dynamic, stack = subscriptions)]
+async fn operation(var stream: quic.Stream, principal: usize) {
+    match await dispatch(&mut stream, principal) {
+        ResultCode.More | ResultCode.Done => {}
+        ResultCode.Denied => await error_frame(&mut stream, 1, "permission denied"),
+        ResultCode.Invalid => await error_frame(&mut stream, 2, "invalid message or operation"),
+        ResultCode.Full => await error_frame(&mut stream, 2, "broker capacity reached"),
+        ResultCode.Empty => await error_frame(&mut stream, 2, "no responders available"),
+        ResultCode.Timeout => await error_frame(&mut stream, 2, "request timed out"),
+        ResultCode.Slow => await error_frame(&mut stream, 2, "slow consumer"),
+    }
+    let _ = quic.finish(&mut stream)
+    quic.close_stream(stream)
+}

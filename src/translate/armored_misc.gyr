@@ -1,0 +1,113 @@
+// Less common item components whose old representation lived at the
+// root of a stack tag, or in one named compound.
+use str
+use wire
+
+static ARMORED_BUCKET_FIELDS: [&[u8]; 10] = [
+    "NoAI", "Silent", "NoGravity", "Glowing", "Invulnerable",
+    "Health", "Age", "Variant", "HuntingCooldown", "BucketVariantTag",
+]
+
+fn armored_bucket_up(r: &mut Reader, tag: &mut Fields, b: &mut ArmoredBuilder) {
+    var started = false
+    for key in ARMORED_BUCKET_FIELDS {
+        let f = armored_take(r, tag, key)
+        if f.kind == 0 { continue }
+        if !started {
+            if !armored_add(r, b, 38) { return }
+            r.out.push(10)
+            started = true
+        }
+        r.out.extend(&r.bytes[f.start..f.stop])
+    }
+    if started { r.out.push(0) }
+}
+
+fn armored_compass_up(r: &mut Reader, tag: &mut Fields, b: &mut ArmoredBuilder) {
+    let pos = field(r, tag, "LodestonePos")
+    let world = field(r, tag, "LodestoneDimension")
+    if pos.kind != 10 || world.kind != 8 { return }
+    var parts: Fields = []
+    children(r, pos, &mut parts)
+    let x = field_bits(r, field(r, &parts, "X"))
+    let y = field_bits(r, field(r, &parts, "Y"))
+    let z = field_bits(r, field(r, &parts, "Z"))
+    let tracked = field_flag(r, field(r, tag, "LodestoneTracked"), true)
+    if armored_add(r, b, 43) {
+        r.out.push(1)
+        armored_write_string(r, world)
+        let bits = ((x as u64) << 38) | (((z & 0x3ffffff) as u64) << 12) | (y & 4095) as u64
+        armored_u64(r.out, bits)
+        r.out.push(if tracked { 1 } else { 0 })
+    }
+    let _ = armored_take(r, tag, "LodestonePos")
+    let _ = armored_take(r, tag, "LodestoneDimension")
+    let _ = armored_take(r, tag, "LodestoneTracked")
+}
+
+fn armored_compass_down(r: &mut Reader) -> bool {
+    if !flag(r) { return false }
+    tag_name(r.out, 8, "LodestoneDimension")
+    armored_read_string(r)
+    let bits = (((int32(r) as u32) as u64) << 32) | (int32(r) as u32) as u64
+    tag_name(r.out, 10, "LodestonePos")
+    tag_name(r.out, 3, "X")
+    put_bits(r.out, ((bits as i64) >> 38) as u32)
+    tag_name(r.out, 3, "Y")
+    put_bits(r.out, (((bits << 52) as i64) >> 52) as u32)
+    tag_name(r.out, 3, "Z")
+    put_bits(r.out, (((bits << 26) as i64) >> 38) as u32)
+    r.out.push(0)
+    put_flag(r.out, "LodestoneTracked", flag(r))
+    true
+}
+
+static ARMORED_BOOLEAN_PROPERTIES: [&[u8]; 47] = [
+    "attached", "bottom", "conditional", "disarmed", "drag", "enabled", "extended", "eye",
+    "falling", "hanging", "has_bottle_0", "has_bottle_1", "has_bottle_2", "has_record", "has_book",
+    "inverted", "in_wall", "lit", "locked", "occupied", "open", "persistent", "powered", "short",
+    "signal_fire", "snowy", "triggered", "unstable", "waterlogged", "berries", "bloom", "shrieking",
+    "can_summon", "up", "down", "north", "east", "south", "west", "slot_0_occupied",
+    "slot_1_occupied", "slot_2_occupied", "slot_3_occupied", "slot_4_occupied", "slot_5_occupied",
+    "cracked", "crafting",
+]
+
+fn armored_boolean_property(name: &[u8]) -> bool {
+    for key in ARMORED_BOOLEAN_PROPERTIES { if armored_equal(key, name) { return true } }
+    false
+}
+
+fn armored_state_up(r: &mut Reader, f: Field, b: &mut ArmoredBuilder) -> bool {
+    var parts: Fields = []
+    children(r, f, &mut parts)
+    for part in &parts {
+        if part.kind != 8 && part.kind > 3 { return false }
+    }
+    if !armored_add(r, b, 52) { return true }
+    wire.put_varint(r.out, parts.len() as i32)
+    for part in &parts {
+        let key = field_key(r, part)
+        wire.put_string(r.out, key)
+        if part.kind == 8 { armored_write_string(r, part) } else if part.kind == 1 && armored_boolean_property(key) {
+            wire.put_string(r.out, if armored_numeric(r, part) != 0 { "true" } else { "false" })
+        } else {
+            let at = r.out.len()
+            r.out.push(0)
+            str.push_i32(r.out, armored_numeric(r, part))
+            r.out[at] = (r.out.len() - at - 1) as u8
+        }
+        if r.bad { return false }
+    }
+    true
+}
+
+fn armored_state_down(r: &mut Reader) {
+    tag_name(r.out, 10, "BlockStateTag")
+    for _i in 0..count(r, 4096) {
+        r.out.push(8)
+        armored_read_string(r)
+        armored_read_string(r)
+        if r.bad { return }
+    }
+    r.out.push(0)
+}

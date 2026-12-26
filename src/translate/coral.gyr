@@ -1,0 +1,171 @@
+// 1.13.1 added five dead coral plants to the flattened item and block
+// registries. A 1.13 client gets the corresponding dead coral fans.
+use str
+use wire
+
+fn coral_id(source: i32, target: i32, id: i32, block: bool) -> i32 {
+    let first: i32 = if block { 561 } else { 443 }
+    let size: i32 = if block { 593 } else { 785 }
+    if id < 0 || id >= (if source == 393 { size } else { size + 5 }) { return -1 }
+    if id < first { return id }
+    if source == 393 { return id + 5 }
+    if target != 393 { return id }
+    if id >= first + 5 { return id - 5 }
+    if block { return id + 15 }
+    if id == 447 { 448 } else { id + 6 }
+}
+
+// The same release added the TNT unstable property and made existing
+// coral and conduits waterloggable. Default to stable TNT and wet coral.
+fn coral_state(source: i32, target: i32, id: i32) -> i32 {
+    if id < 0 || id >= (if source == 393 { 8582 } else { 8599 }) { return -1 }
+    if id < 1126 { return id }
+    if source == 393 {
+        if id < 8459 { return id + 1 }
+        if id < 8464 { return 8470 + 2 * (id - 8459) }
+        if id <= 8573 { return id + 16 }
+        return id + 17
+    }
+    if target != 393 || id == 1126 { return id }
+    if id < 8460 { return id - 1 }
+    if id < 8470 { return id + 84 }
+    if id < 8480 { return 8459 + (id - 8470) / 2 }
+    if id <= 8589 { return id - 16 }
+    id - 17
+}
+
+static CORAL_TAGS: [Tag; 2] = [
+    Tag { registry: "minecraft:block", key: "minecraft:coral_plants", entries: &[566, 567, 568, 569, 570] },
+    Tag { registry: "minecraft:block", key: "minecraft:underwater_bonemeals", entries: &[97, 566, 567, 568, 569, 570, 586, 587, 588, 589, 590, 576, 577, 578, 579, 580] },
+]
+
+fn coral_tags(r: &mut Reader) {
+    if r.source == 393 { tag_list(r, "minecraft:block", &CORAL_TAGS) } else { tag_list(r, "minecraft:block", &[]) }
+    tag_list(r, "minecraft:item", &[])
+    tag_list(r, "minecraft:fluid", &[])
+}
+
+fn coral_object(t: &mut State, r: &mut Reader) {
+    let entity = vint(r)
+    skip(r, 16)
+    let kind = byte(r)
+    skip(r, 26)
+    let start = r.at
+    let data = int32(r)
+    if kind == 70 { number(r, start, coral_state(r.source, r.target, data)) }
+    skip(r, 6)
+    if r.bad { return }
+    untrack(t, entity)
+    if kind == 10 || kind == 60 || kind == 91 || kind == 94 {
+        if !track(t, entity, if kind == 10 { 2 } else { 1 }) { r.bad = true }
+    }
+}
+
+fn number(r: &mut Reader, at: usize, n: i32) {
+    if n < 0 || r.bad {
+        r.bad = true
+        return
+    }
+    for i in 0..4 { r.bytes[at + i] = (n >> ((3 - i) * 8) as i32) as u8 }
+}
+
+fn smoke(r: &mut Reader, position: usize, value: i32) -> i32 {
+    if r.source == 393 {
+        return match value {
+            1 => 2,
+            7 => 3,
+            0 | 3 | 6 => 4,
+            2 | 5 | 8 => 5,
+            _ => 1,
+        }
+    }
+    if value == 0 || value == 1 {
+        // The legacy grid has no vertical cells. Move the smoke's origin
+        // down or up by one, keeping X and Z in the packed position.
+        let a = position + 3
+        let bits = ((r.bytes[a] as u16) << 8) | r.bytes[a + 1] as u16
+        let raw = ((bits >> 2) & 4095) as i32
+        let y = if raw >= 2048 { raw - 4096 } else { raw }
+        let moved = if value == 1 { y + 1 } else { y - 1 }
+        if moved >= -2048 && moved < 2048 {
+            let placed = (bits & 49155) | (((moved as u16) & 4095) << 2)
+            r.bytes[a] = (placed >> 8) as u8
+            r.bytes[a + 1] = placed as u8
+        }
+    }
+    match value {
+        2 => 1,
+        3 => 7,
+        4 => 3,
+        5 => 5,
+        _ => 4,
+    }
+}
+
+fn coral_level_event(r: &mut Reader) {
+    let event = int32(r)
+    let position = r.at
+    skip(r, 8)
+    let start = r.at
+    let value = int32(r)
+    let _ = flag(r)
+    if r.bad { return }
+    let data = match event {
+        1010 => coral_id(r.source, r.target, value, false),
+        2000 => smoke(r, position, value),
+        2001 => coral_state(r.source, r.target, value),
+        _ => return,
+    }
+    number(r, start, data)
+}
+
+fn boss(r: &mut Reader) {
+    skip(r, 16)
+    let op = vint(r)
+    if op == 0 || op == 3 { let _ = string(r, 262144) }
+    if op == 0 || op == 2 { skip(r, 4) }
+    if op == 0 || op == 4 {
+        let _ = vint(r)
+        let _ = vint(r)
+    }
+    if op < 0 || op > 5 { r.bad = true }
+    if op == 0 || op == 5 {
+        let p = r.at
+        let flags = byte(r)
+        if r.bad { return }
+        // Music and fog shared a single bit in 1.13.
+        if r.source == 393 && flags & 2 != 0 { r.bytes[p] = flags | 4 }
+        if r.target == 393 && flags & 4 != 0 { r.bytes[p] = (flags & 251) | 2 }
+    }
+}
+
+fn suggestion(t: &mut State, r: &mut Reader, down: bool) {
+    let transaction = vint(r)
+    let has_slash = id_index(&t.no_slash, transaction) == t.no_slash.len()
+    forget_id(&mut t.no_slash, transaction)
+    let start = r.at
+    if !down {
+        let text = string(r, 32500)
+        if str.starts_with(text, "/") {
+            flush_to(r, start)
+            wire.put_string(r.out, &text[1..text.len()])
+            r.mark = r.at
+        } else {
+            if t.no_slash.len() == 8 {
+                for i in 1..8 { t.no_slash[i - 1] = t.no_slash[i] }
+                let _ = t.no_slash.pop()
+            }
+            t.no_slash.push(transaction)
+        }
+        return
+    }
+    let offset = vint(r)
+    if offset < 0 { r.bad = true }
+    if has_slash && offset < 2147483647 { replace_id(r, start, offset + 1) }
+    let _ = vint(r)
+    for _i in 0..count(r) {
+        let _ = string(r)
+        if flag(r) { let _ = string(r, 262144) }
+        if r.bad { return }
+    }
+}

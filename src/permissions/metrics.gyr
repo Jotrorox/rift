@@ -1,0 +1,34 @@
+use fmt
+
+static var MUTATIONS: u64 = 0
+static var SAVES: u64 = 0
+static var SAVE_FAILURES: u64 = 0
+static var IMPORTS: u64 = 0
+static var IMPORT_FAILURES: u64 = 0
+
+// Keep the number of series fixed. No usernames, nodes or file paths.
+pub fn metrics(out: &mut [u8; >..]) {
+    let s = current()
+    let at = now()
+    var expired: usize = 0
+    var temporary: usize = 0
+    for i in 0..s.nodes.len() {
+        let end = s.nodes[i].exp
+        if end == 0 { continue }
+        if end <= at { expired += 1 } else { temporary += 1 }
+    }
+    fmt.push(out, "rift_permissions_revision {}\n", s.revision)
+    fmt.push(out, "rift_permissions_ready {}\n", if ready() { 1 } else { 0 })
+    fmt.push(out, "rift_permissions_replicated {}\n", if s.replicated { 1 } else { 0 })
+    fmt.push(out, "rift_permissions_groups {}\n", s.groups.len())
+    fmt.push(out, "rift_permissions_users {}\n", s.users.len())
+    fmt.push(out, "rift_permissions_tracks {}\n", s.tracks.len())
+    fmt.push(out, "rift_permissions_nodes {}\n", s.nodes.len())
+    fmt.push(out, "rift_permissions_nodes_expired {}\n", expired)
+    fmt.push(out, "rift_permissions_nodes_temporary {}\n", temporary)
+    fmt.push(out, "rift_permissions_mutations_total {}\n", MUTATIONS)
+    fmt.push(out, "rift_permissions_saves_total {}\n", SAVES)
+    fmt.push(out, "rift_permissions_save_failures_total {}\n", SAVE_FAILURES)
+    fmt.push(out, "rift_permissions_imports_total {}\n", IMPORTS)
+    fmt.push(out, "rift_permissions_import_failures_total {}\n", IMPORT_FAILURES)
+}

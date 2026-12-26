@@ -1,0 +1,259 @@
+// One side of a session: its socket, the bytes read and not yet used, the
+// bytes to send, its compression threshold and its encryption.
+use crypto.aes128
+use encoding.flate
+use mem
+use os.socket.tcp
+use wire
+
+pub const MAX_FRAME: usize = 2097151     // what three bytes of length can say
+pub const MAX_PACKET: usize = 8388608
+pub static var FIRST: usize = 32768               // read at once
+
+struct Cipher { on: bool, key: aes128.Soft, iv: [u8; 16] }
+
+pub affine struct Link {
+    pub sock: tcp.TcpStream,
+    rx: mem.Buffer<u8>,          // filled to its capacity; start..end is unread
+    start: usize,
+    end: usize,
+    pub tx: mem.Buffer<u8>,      // framed and encrypted, to be flushed
+    pub threshold: i32,          // -1: no compression
+    enc: Cipher,
+    dec: Cipher,
+}
+
+// End: the peer has sent all it will. Closed: the connection is no more.
+pub enum Fault { End, Closed, Invalid, Stopped }
+
+static var DEFLATER: flate.Deflater<32768> = flate.Deflater.new()
+
+fn clear() -> Cipher {
+    let none: [u8; 16] = [0; 16]
+    Cipher { on: false, key: aes128.new(&none), iv: none }
+}
+
+pub fn of(sock: tcp.TcpStream) -> Link {
+    let _ = tcp.set_nodelay(&sock, true)
+    Link {
+        sock: sock, rx: mem.empty<u8>(), start: 0, end: 0,
+        tx: mem.empty<u8>(), threshold: -1, enc: clear(), dec: clear(),
+    }
+}
+
+pub fn close(l: Link) {
+    let Link { sock, rx, tx, .. } = l
+    sock.close()
+    let _ = mem.release(rx)
+    let _ = mem.release(tx)
+}
+
+pub fn encrypt(l: &mut Link, secret: &[u8; 16]) {
+    l.enc = Cipher { on: true, key: aes128.new(secret), iv: copy16(secret) }
+    l.dec = Cipher { on: true, key: aes128.new(secret), iv: copy16(secret) }
+    // Nothing the client sent may precede its encryption response's answer,
+    // so there is nothing buffered that would still need decrypting.
+}
+
+pub fn buffered(l: &Link) -> usize { l.end - l.start }
+
+// A jumbo frame can require several MiB in each connection. Keep normal
+// buffers hot and give oversized mappings back as soon as the relay idles.
+const RETAIN: usize = 524288
+pub static var TRIMMED: u64 = 0
+
+fn collect(discard: &mut mem.Rows<u8>, buffer: &mut mem.Buffer<u8>, limit: usize) -> u64 {
+    let n = mem.capacity(buffer)
+    if n <= limit || mem.add_row(discard).is_err() { return 0 }
+    let i = mem.count(discard) - 1
+    mem.swap_row(discard, i, buffer)
+    n as u64
+}
+
+fn unused(l: &mut Link, discard: &mut mem.Rows<u8>) -> u64 {
+    var freed: u64 = 0
+    if l.start == l.end {
+        l.start = 0
+        l.end = 0
+        freed += collect(discard, &mut l.rx, FIRST.max(RETAIN))
+    }
+    if mem.len(&l.tx) == 0 { freed += collect(discard, &mut l.tx, RETAIN) }
+    freed
+}
+
+pub fn idle(client: &mut Link, backend: &mut Link, packet: &mut mem.Buffer<u8>) {
+    var discard = mem.rows<u8>()
+    var n = collect(&mut discard, packet, RETAIN)
+    n += unused(client, &mut discard)
+    n += unused(backend, &mut discard)
+    if mem.release_rows(discard).is_ok() { TRIMMED += n }
+}
+
+fn room(l: &mut Link) -> bool {
+    if l.start == l.end {
+        l.start = 0
+        l.end = 0
+    }
+    let cap = mem.len(&l.rx)
+    if l.end < cap { return true }
+    if l.start > 0 {
+        let v = mem.values_mut(&mut l.rx)
+        for i in l.start..l.end { v[i - l.start] = v[i] }
+        l.end -= l.start
+        l.start = 0
+        return true
+    }
+    if cap > MAX_FRAME + 3 { return false }
+    let more = if cap == 0 { FIRST } else { cap }
+    mem.try_extend_zeroed(&mut l.rx, more).is_ok()
+}
+
+// Reads what has come, waiting for at least a byte.
+pub async fn fill(l: &mut Link) -> Result<(), Fault> {
+    if !room(l) { return Err(Fault.Invalid) }
+    let cap = mem.len(&l.rx)
+    let n = match await l.sock.read(&mut mem.values_mut(&mut l.rx)[l.end..cap]) {
+        Ok(n) => n,
+        Err(_) => return Err(Fault.Closed),
+    }
+    if n == 0 { return Err(Fault.End) }
+    if l.dec.on {
+        aes128.cfb8_decrypt(&l.dec.key, &mut l.dec.iv, &mut mem.values_mut(&mut l.rx)[l.end..l.end + n])
+    }
+    l.end += n
+    Ok(())
+}
+
+// The frame at the front: (where its body starts, the body's length), None
+// while its length is not all there.
+pub fn front(l: &Link) -> Result<Option<(usize, usize)>, Fault> {
+    let v = mem.values(&l.rx)
+    var n: usize = 0
+    for i in 0..3 {
+        if l.start + i >= l.end { return Ok(None) }
+        let b = v[l.start + i]
+        n |= ((b & 127) as usize) << (7 * i)
+        if b & 128 == 0 {
+            if n == 0 { return Err(Fault.Invalid) }
+            return Ok(Some((l.start + i + 1, n)))
+        }
+    }
+    Err(Fault.Invalid)
+}
+
+// Copy a plain packet directly into the reusable session buffer. Only
+// compressed input needs a temporary growable array for zlib.
+fn unpack(frame: &[u8], threshold: i32, out: &mut mem.Buffer<u8>, limit: usize, terrain: i32) -> Result<(), Fault> {
+    mem.clear(out)
+    if threshold < 0 {
+        if frame.len() > limit || !wire.append(out, frame) { return Err(Fault.Invalid) }
+        return Ok(())
+    }
+    var r = wire.reader()
+    let size = wire.varint(frame, &mut r)
+    if r.bad || size < 0 || size as usize > limit { return Err(Fault.Invalid) }
+    let data = &frame[r.at..frame.len()]
+    if size == 0 {
+        if data.len() == 0 || data.len() > limit || !wire.append(out, data) { return Err(Fault.Invalid) }
+        return Ok(())
+    }
+    let cacheable = terrain >= 0 && size >= 16384 && size as usize <= PLAIN && data.len() <= PACKED
+    if cacheable && cached_column(data, size as usize, terrain as u8, out)? { return Ok(()) }
+    var packet: [u8; >..] = []
+    match flate.zlib_decompress(data, &mut packet, size as usize) {
+        Ok(n) => if n != size as usize { return Err(Fault.Invalid) },
+        Err(_) => return Err(Fault.Invalid),
+    }
+    if cacheable && packet[0] == terrain as u8 { save_column(data, &packet) }
+    if wire.append(out, &packet) { Ok(()) } else { Err(Fault.Invalid) }
+}
+
+fn encrypt_tail(l: &mut Link, at: usize) {
+    if !l.enc.on { return }
+    let end = mem.len(&l.tx)
+    aes128.cfb8_encrypt(&l.enc.key, &mut l.enc.iv, &mut mem.values_mut(&mut l.tx)[at..end])
+}
+
+// Reserve space for the whole frame before appending. A failed allocation
+// must not leave a partial header or advance the stream cipher.
+fn frame(l: &mut Link, packet: &[u8], marker: bool) -> Result<(), Fault> {
+    let n = packet.len() + (if marker { 1 } else { 0 })
+    if n > MAX_FRAME { return Err(Fault.Invalid) }
+    var header: [u8; ..5] = []
+    small_varint(&mut header, n as i32)
+    if marker { header.push(0) }
+    let at = mem.len(&l.tx)
+    if mem.try_reserve(&mut l.tx, header.len() + packet.len()).is_err() { return Err(Fault.Invalid) }
+    if !wire.append(&mut l.tx, &header) || !wire.append(&mut l.tx, packet) { return Err(Fault.Invalid) }
+    encrypt_tail(l, at)
+    Ok(())
+}
+
+pub fn queue(l: &mut Link, packet: &[u8]) -> Result<(), Fault> {
+    if packet.len() == 0 || packet.len() > MAX_PACKET { return Err(Fault.Invalid) }
+    if l.threshold < 0 { return frame(l, packet, false) }
+    if packet.len() < l.threshold as usize { return frame(l, packet, true) }
+    var compressed: [u8; >..] = []
+    wire.put_varint(&mut compressed, packet.len() as i32)
+    flate.zlib_compress(&mut DEFLATER, packet, &mut compressed, 1)
+    frame(l, &compressed, false)
+}
+
+pub async fn flush(l: &mut Link) -> Result<(), Fault> {
+    if mem.len(&l.tx) == 0 { return Ok(()) }
+    let sent = await l.sock.write(mem.values(&l.tx))
+    mem.clear(&mut l.tx)
+    if sent.is_ok() { Ok(()) } else { Err(Fault.Closed) }
+}
+
+pub async fn send(l: &mut Link, packet: &[u8]) -> Result<(), Fault> {
+    queue(l, packet)?
+    await flush(l)
+}
+
+// Copies the packet at the front into body and moves past it: false while
+// it is not all there.
+pub fn pop(l: &mut Link, body: &mut mem.Buffer<u8>, limit: usize = MAX_PACKET, terrain: i32 = -1) -> Result<bool, Fault> {
+    let (at, n) = match front(l)? {
+        Some(f) => f,
+        None => return Ok(false),
+    }
+    if l.threshold < 0 && n > limit { return Err(Fault.Invalid) }
+    if at + n > l.end { return Ok(false) }
+    unpack(&mem.values(&l.rx)[at..at + n], l.threshold, body, limit, terrain)?
+    l.start = at + n
+    Ok(true)
+}
+
+// Wait for one complete packet. A partial read is retained on this link.
+pub async fn next(l: &mut Link, body: &mut mem.Buffer<u8>, limit: usize = MAX_PACKET) -> Result<(), Fault> {
+    while !pop(l, body, limit)? { (await fill(l))? }
+    Ok(())
+}
+
+pub fn start_of(l: &Link) -> usize { l.start }
+
+pub fn small_varint(out: &mut [u8; ..5], value: i32) {
+    var v = value as u32
+    while v >= 128 {
+        out.push((v as u8) | 128)
+        v = v >> 7
+    }
+    out.push(v as u8)
+}
+
+fn copy16(s: &[u8; 16]) -> [u8; 16] {
+    var out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = s[i] }
+    out
+}
+
+// Reuse an inspected frame when the two sides negotiated the same
+// compression threshold. Only the destination stream's encryption changes.
+pub fn relay(to: &mut Link, source: &Link, start: usize, packet: &[u8]) -> Result<(), Fault> {
+    if to.threshold != source.threshold { return queue(to, packet) }
+    let at = mem.len(&to.tx)
+    if !wire.append(&mut to.tx, &mem.values(&source.rx)[start..source.start]) { return Err(Fault.Invalid) }
+    encrypt_tail(to, at)
+    Ok(())
+}

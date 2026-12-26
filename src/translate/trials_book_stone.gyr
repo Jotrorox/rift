@@ -1,0 +1,78 @@
+// The old backend orders stonecutter buttons by the result's translation
+// key. Preserve that order for the new client, which uses the wire order.
+use presentation.catalog
+use str
+use wire
+
+fn trials_block_item(id: i32) -> bool {
+    // Intersection of the 1.21.3 block and item registries, in item IDs.
+    id <= 670 || id >= 672 && id <= 783 || id == 814 || id == 815 || id == 876 ||
+        id >= 908 && id <= 931 || id == 947 || id >= 1003 && id <= 1019 ||
+        id == 1021 || id == 1037 || id == 1044 || id == 1045 || id == 1138 ||
+        id >= 1145 && id <= 1151 || id >= 1175 && id <= 1190 || id == 1235 ||
+        id >= 1247 && id <= 1258 || id >= 1261 && id <= 1263 || id == 1265 ||
+        id == 1266 || id >= 1268 && id <= 1309 || id >= 1354 && id <= 1370 || id == 1373
+}
+
+fn trials_stone_item(book: &[u8], row: usize) -> i32 {
+    var q = wire.reader()
+    q.at = trials_word(book, row + 40) + 1
+    let _ = wire.varint(book, &mut q)
+    wire.varint(book, &mut q)
+}
+
+fn trials_stone_before(book: &[u8], a: usize, b: usize) -> bool {
+    let first = trials_stone_item(book, a)
+    let second = trials_stone_item(book, b)
+    if first == second { return a < b }
+    let block = trials_block_item(first)
+    if block != trials_block_item(second) { return block }
+    let name = catalog.item_name(768, first).unwrap_or("")
+    let other = catalog.item_name(768, second).unwrap_or("")
+    str.cmp(name, other) == str.Ordering.Less
+}
+
+fn trials_stone_heap(book: &mut [u8], begin: usize, n: usize) {
+    var root = begin
+    let row = trials_word(book, root * TRIALS_ROW + 44)
+    while root * 2 + 1 < n {
+        var index = root * 2 + 1
+        var child = trials_word(book, index * TRIALS_ROW + 44)
+        if index + 1 < n {
+            let neighbor = trials_word(book, (index + 1) * TRIALS_ROW + 44)
+            if trials_stone_before(book, child, neighbor) { index += 1; child = neighbor }
+        }
+        if !trials_stone_before(book, row, child) { break }
+        trials_set_word(book, root * TRIALS_ROW + 44, child)
+        root = index
+    }
+    trials_set_word(book, root * TRIALS_ROW + 44, row)
+}
+
+fn trials_stonecutter(r: &mut Reader, out: &mut [u8; >..], n: usize) {
+    wire.put_varint(out, n as i32)
+    if n == 0 { return }
+    for i in (0..n / 2).rev() { trials_stone_heap(r.out, i, n) }
+    for i in (1..n).rev() {
+        let top = trials_word(r.out, 44)
+        let last = trials_word(r.out, i * TRIALS_ROW + 44)
+        trials_set_word(r.out, 44, last)
+        trials_set_word(r.out, i * TRIALS_ROW + 44, top)
+        trials_stone_heap(r.out, 0, i)
+    }
+    for i in 0..n {
+        let row = trials_word(r.out, i * TRIALS_ROW + 44)
+        let result = trials_word(r.out, row + 40)
+        let end = trials_word(r.out, row + 8)
+        let stop = trials_word(r.out, row + 12)
+        var q = wire.reader()
+        q.at = end
+        let _ = wire.varint(r.out, &mut q) // Group
+        let _ = wire.varint(r.out, &mut q) // Category
+        let _ = wire.u8_(r.out, &mut q)
+        let size = wire.varint(r.out, &mut q)
+        if q.bad || size != 1 || q.at > stop || result + 3 > end { r.bad = true; return }
+        out.extend(&r.out[q.at..stop])
+        out.extend(&r.out[result..end - 3]) // Omit station slot (item #1255).
+    }
+}

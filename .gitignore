@@ -10,3 +10,16 @@ __pycache__/
 /testing/
 .DS_Store
 .idea/
+
+# Gyr project
+/.gyr/
+/rift
+/rift.exe
+/build/
+
+# Local configuration and operator history
+/rift.lua
+*.lua.records/
+/rift-component
+/rift-component.exe
+/.venv/

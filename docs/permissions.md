@@ -1,478 +1,303 @@
 # Permissions
 
-Rift keeps one permission store for the whole network, with the model LuckPerms
-users know: users, groups, weighted inheritance, negated nodes, wildcards,
-temporary nodes, contexts, prefixes, suffixes, meta and tracks. The proxy owns
-and resolves the data; [backends](#backends) hold replicas and answer
-`hasPermission` from memory.
+One permission store serves login, backend access, queues, player lists, Lua,
+in-game commands and the operator API. You can define rules in Lua and change
+individual grants at runtime. A store starts with an empty `default` group.
 
-On the proxy the store answers extension commands, `ctx.has_permission`,
-[`rift.permissions`](permissions-lua.md), the `RiftInGroup`
-[BungeeCord request](bungeecord.md#rift-requests), the [dashboard](#dashboard),
-the [HTTP API](permissions-http.md) and
-[`/perms`](permissions-commands.md).
+## Try it locally
 
-## Create a group and add a player
-
-Run these on the proxy host. `rift admin perms` has console rights and needs
-the [admin CLI](admin.md) permission `perms`.
+The [example](../examples/permissions.lua) has a public lobby and a workshop
+for builders. These checks work without starting the Minecraft backends.
 
 ```sh
-rift admin perms group vip create 10 VIP
-rift admin perms group vip permission set essentials.fly
-rift admin perms user Alice parent add vip
-rift admin perms check Alice essentials.fly
+export RIFT_ADMIN_TOKEN="$(openssl rand -hex 32)"
+./rift check examples/permissions.lua
+./rift --config examples/permissions.lua &
+# Wait for the admin listener to start.
+./rift admin perms user Alice promote ranks
+./rift admin perms check Alice workshop.enter
+./rift admin perms trace Alice build.place server=workshop
+./rift admin perms check Alice build.delete server=workshop
+./rift admin perms meta Alice
 ```
 
-A player is a name (anyone who has joined once) or a UUID. To let Alice use
-`/perms` in game, grant her `rift.perms.*`; see
-[Permission commands](permissions-commands.md).
+Promotion gives Alice the builder group. She can enter the workshop and place
+blocks there. The exact denial on `build.delete` wins over `build.*`.
+A second promotion makes her a helper. She retains builder permissions through
+inheritance and can use `/perms check` in game.
 
-## The model
+The example binds to loopback and keeps edits in memory. For a persistent
+installation, set `permissions.file` and use authenticated player UUIDs for
+privileged grants. An offline-mode UUID is derived from the supplied name.
 
-| Term | Meaning |
-| --- | --- |
-| User | Keyed by UUID (32 lowercase hex digits; the dashed form is accepted on input). Has nodes, an optional explicit primary group and the name they last joined with |
-| Group | A name (1 to 64 bytes of `[a-z0-9_.-]`), a weight (higher wins, default 0), an optional display name and nodes |
-| Node | A typed entry on a user or group; see [Node kinds](#node-kinds) |
-| Context | `key=value` pairs on a node that must all be active for it to apply. No contexts means global |
-| Temporary node | A node with an expiry (Unix seconds). It applies while the time is before the expiry, exactly, at every check |
-| Source | Where a node came from: `store` (edited at runtime), `config` (mirrored from `extensions.groups`), `import` (LuckPerms import) or `plugin:<name>` |
-| Track | An ordered list of groups (`default → vip → mod → admin`) |
-| Registered permission | A node a backend declares, with a description and a default (`true`, `false`, `op`, `op:<level>`, `not_op`). It never changes how a node with an explicit value resolves |
+## Configure the store
 
-The `default` group always exists, may be empty and cannot be deleted. Every
-user inherits it implicitly and last; a negated `inherit` node is the only way
-to opt a user out.
-
-### Node kinds
-
-| Kind | Payload | Meaning |
-| --- | --- | --- |
-| `permission` | pattern, `true`/`false` | Grant or deny `a.b`, `a.*` or `*` |
-| `inherit` | group, `true`/`false` | Inherit a group; `false` blocks it on every path |
-| `prefix`, `suffix` | priority, text | Chat decoration; the highest priority wins. Also shown in the [network tab list](server-list.md) |
-| `meta` | key, value | Arbitrary key/value data such as `homes = "5"` |
-| `weight` | integer | Groups only; the same as the group's weight |
-| `display_name` | text | Groups only |
-
-- Patterns are dot-separated segments of `[a-z0-9_:-]`, at most 256 bytes,
-  with `*` only as a whole trailing segment. Input is lowercased as Bukkit
-  does, and Pumpkin's `plugin:node` fits as written.
-- One node exists per subject, kind, key and contexts; setting a node replaces
-  the one in that slot.
-
-### Context keys
-
-Rift and the backend adapters fill `server`, `group`, `world`, `dimension` and
-`gamemode`. Any other key is custom (`region=spawn`).
-
-- `server` is the backend's name, which for an instance of a
-  [service group](service-groups.md) is the instance (`lobby-2`).
-- `group` is the backend's service group, absent on backends outside groups.
-  A grant meant for every lobby uses `group=lobby`.
-
-### Tracks
-
-Promoting moves a user's `inherit` node to the next group on the track in the
-contexts given; demoting moves it back. Leaving or arriving at `default`
-touches no node, because that edge is implicit.
-
-## How a check is decided
-
-The [protocol](permissions-protocol.md#compiled-subject) specifies both stages
-exactly.
-
-1. **Compile** (proxy only). Walk inheritance from the user, keeping each
-   edge's contexts, and flatten everything into ranked entries. The user's own
-   nodes rank 0; groups rank 1, 2, 3, … by weight descending, then by depth (a
-   direct parent before a grandparent), then by name, with `default` last.
-2. **Check** (anywhere). Among the entries whose contexts are active, the most
-   specific pattern wins: the exact node, then the longest `prefix.*`, then
-   `*`.
-3. **Break ties.** More context pairs win, then the lower rank, then `false`.
-
-A check answers `true`, `false` or undefined. Commands and
-`ctx.has_permission` treat undefined as `false`; `rift.permissions.check`
-returns `nil` for it, so a script can tell "denied" from "never set".
-
-### Contexts on the proxy
-
-Proxy-side checks use the contexts Rift knows for an online player:
-
-| Context | Where the proxy gets it |
-| --- | --- |
-| `server`, `group` | The backend the player is on, and its service group when it is an instance of one. Both follow the player on every switch |
-| `dimension`, `gamemode` | The play packets Rift relays from that backend, on every supported version (1.8.9–26.3) |
-| `world` | Never: a Bukkit world name (`world_nether`) does not cross the wire. Nodes that require `world` apply on the backends, whose adapters fill it |
-| Keys in `permissions.contexts.external` | Reports from the player's backend. A report replaces the backend's earlier one and is accepted only while the player is on that backend, or while the proxy forwards their connection to it |
-| Other custom keys | Lua [context providers](permissions-lua.md#context-providers) |
-
-`dimension` and `gamemode`:
-
-- Join Game and Respawn name both; the game-mode Game Event updates `gamemode`
-  in place.
-- `dimension` is the world's namespaced key: `minecraft:overworld`,
-  `minecraft:the_nether` and `minecraft:the_end` for the vanilla worlds,
-  exactly as the backend adapters report them. Before 1.16 the packets carry
-  only those three, as dimension IDs.
-- `gamemode` is `survival`, `creative`, `adventure` or `spectator`.
-- A packet Rift cannot read is relayed unchanged and leaves the values as they
-  were; a Join Game it cannot read clears them.
-
-Every server switch clears reported and provided contexts and restarts the
-proxy's own from the new `server`; the new backend's Join Game fills
-`dimension` and `gamemode` again. Offline players have no contexts, so only
-global nodes apply to them.
-
-A backend computes the reserved contexts from its own player state, which is
-more precise: it knows `world`, and a custom Paper world with a vanilla
-environment reports that environment's dimension (`minecraft:the_nether`)
-where the proxy sees the world's own key. Grants scoped to the three vanilla
-dimensions and to game modes resolve the same on both sides.
-
-The `/perms` entries in a player's command tree follow a context change with
-the backend's next command tree.
-
-## Storage and revisions
-
-- **Database.** Everything lives in the instance database, in tables prefixed
-  `perm_`: the `instance_database` file (`rift.sqlite3` beside the
-  configuration by default) or a [PostgreSQL or MariaDB database](database.md). Each part
-  records its schema version in `rift_schema`. Without a configuration file
-  (a bare `rift <listen> <backend>`), the store is in memory.
-- **Integrity.** For a file, startup runs `PRAGMA integrity_check` and refuses
-  to start on a damaged one.
-- **Revisions.** Every write is one transaction that also appends one row to
-  `perm_change`. The row's number is the new revision; it is stored, so it
-  keeps increasing across restarts. A write that changes nothing creates no
-  row.
-- **Audit.** Each row lists its effects as before/after pairs and who made
-  them: `uuid:<player>`, `operator:<name>`, `lua:<callback>` (for example
-  `lua:command.rank` or `lua:join`), `backend:<name>`, `cli`, `import` or
-  `system`.
-- **Propagation.** After each commit the proxy recompiles the online players
-  the change affects and tells subscribers, which is how backends learn about
-  it.
-- **Expiry.** Expired nodes stop applying the moment they expire. Every
-  `permissions.sweep_interval_ms` the proxy deletes them in one revision, with
-  actor `system`, so subscribers and `on_change` handlers see the removal.
-
-## Configuration
+Add a `permissions` field to the table returned by your Lua configuration.
+This example assumes there is a backend named `workshop`.
 
 ```lua
-rift.config.permissions = {
-    -- Defaults shown. They keep a compiled subject under 64 KiB.
-    limits = {
-        groups = 1024,           -- groups in the store
-        group_nodes = 256,       -- nodes per group
-        user_nodes = 512,        -- nodes per user
-        parents = 16,            -- inherit nodes per user or group
-        contexts = 32,           -- context pairs per node
-        tracks = 64,
-        compiled_entries = 4096, -- entries of one compiled subject
-    },
-    -- Custom context keys backends may report for their players.
-    contexts = { external = { "region" } },
-    sweep_interval_ms = 60000,   -- 1000 to 86400000
-}
-```
-
-Every field is optional and can change on reload. A write past a limit fails
-without changing anything. A user whose inheritance compiles to more than
-`compiled_entries` entries resolves everything as undefined, and the proxy
-logs why.
-
-### Groups as configuration
-
-Extensions can keep groups in Lua:
-
-```lua
-rift.config.extensions = {
+permissions = {
+    file = "permissions.json",
     groups = {
-        default = { permissions = { ["network.queue"] = true, ["chat.color"] = false } },
-        staff = {
-            inherits = { "default" },
-            weight = 10,
-            prefix = "&9[Staff] ",                 -- priority = weight
-            suffix = { priority = 5, text = " ✦" },
-            meta = { homes = 5 },
-            permissions = { ["network.*"] = true, ["chat.color"] = true },
+        default = { permissions = { ["chat.read"] = true } },
+        builder = {
+            weight = 10, display_name = "Builder",
+            prefix = "[Builder] ",
+            suffix = { text = " ★", priority = 5 },
+            permissions = {
+                ["build.*"] = { value = true, contexts = { server = "workshop" } },
+                ["build.delete"] = false,
+            },
+            meta = { queue_priority = 5, color = "green" },
+        },
+        helper = { weight = 20, inherits = { "builder" } },
+    },
+    users = {
+        ["00112233-4455-6677-8899-aabbccddeeff"] = {
+            inherits = { "helper" },
+            primary_group = "helper",
+            nodes = {
+                { kind = "permission", key = "chat.slow.bypass", value = true,
+                  expires_at = 2000000000, contexts = { server = "workshop" } },
+                { kind = "inherit", group = "builder", value = false,
+                  contexts = { server = "lobby" } },
+            },
         },
     },
-}
-```
-
-| Field | Value |
-| --- | --- |
-| `permissions` | Patterns mapped to `true` or `false` |
-| `inherits` | Parent groups. They need not be defined here; a missing parent grants nothing until it exists |
-| `prefix`, `suffix` | Text, with the group's weight as priority, or `{ priority = n, text = "..." }` |
-| `meta` | Strings or integers |
-
-On every committed reload Rift makes the store's `config` nodes equal this
-table, in one revision when anything differs and none when nothing does.
-
-- Rift creates missing groups and never touches other nodes, so the dashboard
-  and Lua can add to configured groups. The change log shows which side wrote
-  what.
-- Removing a group from the table removes its configured nodes; the group
-  itself and its runtime nodes stay.
-- The table must fit `permissions.limits`, which `rift check` verifies.
-
-### Server access
-
-`network.access` restricts who may join a backend or a
-[service group](service-groups.md); a group's rule applies to every instance
-(`lobby-1`, `lobby-2`). `network.server_permission` gates the `/server`
-command itself.
-
-```lua
-rift.config.network = {
-    hubs = { "lobby" },
-    server_permission = "rift.command.server", -- omit to let everyone use /server
+    tracks = { ranks = { "default", "builder", "helper" } },
     access = {
-        vip = { groups = { "vip", "staff" } },
-        build = { permission = "rift.server.build", deny = { "Griefer" } },
-        staff = { groups = { "staff" }, allow = { "Owner" } },
+        workshop = {
+            groups = { "builder" },
+            permission = "workshop.enter",
+            allow = { "Guest" },
+            deny = { "Suspended" },
+        },
     },
-}
+},
 ```
 
-Rift decides a rule in this order:
+Group and user definitions accept `permissions`, `inherits`, `prefix`,
+`suffix`, `meta` and `nodes`. Use `nodes` for several variants of one key.
+Each entry has a `kind` and optional `contexts` and `expires_at` (Unix seconds).
+A permission uses `key` and a boolean `value`. An inheritance edge uses
+`group` and a boolean `value`. Metadata uses `key` and a string or integer
+`value`. Prefixes and suffixes use `text` and an optional integer `priority`
+which defaults to the group's weight or zero for a user.
 
-1. A name in `deny` is always refused.
-2. A rule without `allow`, `groups` or `permission` is public.
-3. Otherwise the player must match one: be named in `allow`, be in one of
-   `groups` (directly, inherited or through the implicit `default`), or have
-   `permission` resolve to `true`.
+Names and permission keys are case-insensitive. UUIDs accept either 32 hex
+digits or the usual dashed form. In a local store, a name-only grant binds to the
+player's UUID. A later name change follows that UUID. If the UUID and the
+unbound name already have conflicting grants, login fails until an operator
+resolves the conflict.
 
-- **Contexts.** Groups and nodes are checked in the
-  [contexts the proxy knows](#contexts-on-the-proxy) at that moment. A grant
-  scoped to `server=lobby` counts while the player is on lobby; at login only
-  global grants apply.
-- **Scope.** Rules apply to the initial server, `/server`, `/hub`, fallbacks
-  and recovery, and transfers from extensions, BungeeCord and the admin API.
-  `/server` lists and suggests only the destinations a player may join.
-- **Wildcards instead of server globs.** Guard each backend with its own node
-  (`rift.server.build`, `rift.server.vip`) and grant `rift.server.*` to a
-  group that may go everywhere.
-- **`server_permission`** must resolve to `true` for a player to list or join
-  servers with `/server`. Others are told they lack permission and get no
-  suggestions. It does not affect `/hub`, fallbacks or transfers.
-- **`rift.command.server.others`** lets a player transfer another online player
-  with `/server <name> <player>` (covered by `rift.command.server.*`,
-  `rift.command.*`, `rift.*` and `*`). Such a transfer can send the player to
-  any server: the player's access rules and group dev mode do not apply (this
-  includes `/server <name> <own name>`). The server must still be up, not
-  draining and able to take the player's Minecraft version, and
-  `before_transfer` hooks still run with reason `"command"`. Tab completion
-  suggests every configured destination and visible online players.
-- **Names.** Group names and nodes are lowercased; nodes cannot end in a
-  wildcard.
+### Resolution
 
-[Queues](queues.md) read two more things from the store:
+A check returns true, false or undefined. Rules expire exactly at their
+`expires_at` second. Every required context pair must be present. Inherited
+rules combine contexts along the path and take the earliest expiry.
+Contradictory contexts make a path unusable. Cycles do not duplicate grants.
+A negative inheritance edge blocks paths to that group whose contexts include
+the block's requirements. Every player also inherits `default` unless blocked.
 
-| Key | Kind | Effect |
-| --- | --- | --- |
-| `queue_priority`, or `queue_priority.<destination>` | meta | Orders a player's ticket |
-| `rift.queue.bypass`, or `rift.queue.bypass.<destination>` | permission | Lets the player enter a full destination |
+Rift compares applicable permission rules in this order.
 
-## Visibility
+1. An exact key wins, then the longest matching `something.*`, then `*`.
+   `build.*` matches `build.place` and `build.region.copy`. It misses `build`.
+2. More required context pairs win.
+3. Direct user rules come first. Groups follow by descending weight, then
+   shortest inheritance path, then alphabetical name. `default` comes last.
+4. A denial wins a remaining tie.
 
-A player whose meta key `rift.visible-to` is set is shown only to viewers who
-hold the permission node in its value. A vanish plugin sets the key and Rift
-does the rest:
+Membership contributes an exact `group.NAME` permission. Use `in_group` for
+a membership test independent of explicit permission grants. Prefix and suffix
+selection compares priority first, then subject rank, then context count.
+Metadata uses rank then context count. The primary group is the configured
+group if it exists, else the heaviest direct global membership or `default`.
+Setting a primary group alone grants no membership.
+
+### Live contexts and access
+
+Rift supplies `server` for the current backend, `group` for its managed
+service group, and `dimension` and `gamemode` when reported by the backend.
+A switch or disconnect clears world information. Explicit command contexts
+replace live contexts. Use `global` alone to request an empty set. Custom
+contexts and `world` can be supplied explicitly or evaluated by a consumer of
+the compiled subject. A custom context array means **all** listed values.
+`server`, `group`, `world`, `dimension` and `gamemode` each take a single value.
+
+An access rule is keyed by the destination and checks the **current** server's
+contexts. Initial login has no current backend. Put an entry grant on the
+user globally or on the source server. A matching `deny` name or UUID always
+refuses entry. A match in `allow`, any listed permission group, or the named
+`permission` is sufficient. Omitting all three positive selectors leaves the
+destination public. Setting `allow = {}` alone closes it. Network access
+rules apply independently.
+
+The queue reads `queue_priority.DESTINATION` and falls back to
+`queue_priority`. The `rift.queue.bypass` and `rift.queue.bypass.DESTINATION`
+grants allow bypass. To hide a player from public listings, set their
+`rift.visible-to` metadata to a permission name such as `staff.see`.
+That player and viewers with the grant can still see the player.
+
+## Commands
+
+Use `rift admin perms …` from the [operator CLI](admin.md), `perms …` in the
+dashboard or `/perms …` in game. The following lines omit that prefix.
+Replace `USER` with a name or UUID. The `user USER` operations for permissions,
+parents, metadata and clearing also accept `group GROUP`.
+
+```text
+check USER KEY [key=value ...]
+trace USER KEY [key=value ...]
+meta USER [key=value ...]
+compiled USER
+user USER info
+user USER permission set KEY [true|false] [key=value ...]
+user USER permission settemp KEY true|false DURATION [key=value ...]
+user USER permission unset KEY [key=value ...]
+user USER parent add|deny|remove|set GROUP [key=value ...]
+user USER parent addtemp GROUP DURATION [key=value ...]
+user USER parent switchprimarygroup GROUP
+user USER meta set KEY VALUE [key=value ...]
+user USER meta settemp KEY VALUE DURATION [key=value ...]
+user USER meta unset KEY [key=value ...]
+user USER meta setprefix|setsuffix PRIORITY "TEXT" [key=value ...]
+user USER meta settempprefix|settempsuffix PRIORITY "TEXT" DURATION [key=value ...]
+user USER meta removeprefix|removesuffix PRIORITY [key=value ...]
+user USER clear [key=value ...]
+
+group GROUP create [WEIGHT [DISPLAY NAME]]
+group GROUP setweight WEIGHT
+group GROUP setdisplayname DISPLAY NAME
+group GROUP listmembers [key=value ...]
+group GROUP delete
+track TRACK create [GROUP ...]
+track TRACK append|remove GROUP
+track TRACK insert GROUP POSITION
+track TRACK clear|delete|info
+user USER promote|demote TRACK [key=value ...]
+
+listgroups
+listtracks
+search KEY
+log [--since REVISION] [--actor NAME] [--limit N]
+doctor
+sweep
+```
+
+Use double quotes for text containing spaces. Durations accept seconds or
+compound values like `1d2h30m`. Writes also accept `--duration 15m` or
+`--expiry UNIX_SECONDS`. The `info` and `clear` actions also work after
+`permission`, `parent` and `meta`. With no context arguments, `clear` affects
+all contexts. Use `clear global` for global entries only. `parent set`
+replaces memberships with the same contexts. A track's insert position
+starts at one. Promotions move one direct membership on the selected track
+and context set. Multiple matching memberships require manual cleanup.
+
+Players need the verb-specific grant, for example `rift.perms.check`,
+`rift.perms.group.create` or `rift.perms.user.permission.set`. A player
+granting a positive permission or parent must also hold it in the target
+contexts or have `rift.perms.escalate`. Treat broad edit grants and
+`rift.perms.*` as administrative access. File import and export are restricted
+to operators. The CLI and web API use the separate operator capability
+`perms`.
+
+## Persistence and interchange
+
+A relative `file` path resolves beside the Lua config. Create its parent
+directory first. A missing file starts empty. Validation never creates a
+file. Runtime writes replace the file atomically with owner-only permissions.
+Rift locks a sibling `.lock` file and verifies that the store still matches
+the last version it loaded. A concurrent writer gets a busy or stale-store
+error. Leave the lock file in place, run `rift admin reload` to read any
+external edits, then retry the command. An invalid file, malformed import,
+failed write or failed reload leaves the running store unchanged.
+
+Use one live proxy per local store. Sharing a disk does not refresh another
+process's in-memory decisions. In-memory edits without a `file` survive
+configuration reloads and disappear on restart.
+
+Lua definitions own their configured entries. Commands can add new grants
+to configured subjects. Remove a configured entry in Lua before modifying
+that entry with commands. Keep backups of both the Lua config and the store.
+The last 128 changes include the revision, time, actor and command.
+`doctor` reports expired nodes and missing groups. `sweep` deletes expired
+runtime and imported nodes. Expiry itself requires no sweep.
+
+Deleting a group removes its definition. Existing memberships, track entries
+and access references remain inactive until a group of that name exists
+again. Use `doctor` to find those references before reusing a group name.
+
+Rift can exchange LuckPerms 5 JSON, optionally gzip-compressed. Place files
+beside the configuration and use plain filenames.
 
 ```sh
-/perms user Staff meta set rift.visible-to vanish.see          # hidden everywhere
-/perms user Staff meta settemp rift.visible-to vanish.see 30m  # for 30 minutes
-/perms user Staff meta set rift.visible-to vanish.see server=lobby-1
-/perms group mod meta set rift.visible-to vanish.mod           # a vanish level
-/perms group admin permission set vanish.see                   # who sees them
+./rift admin perms import luckperms.json.gz
+./rift admin perms import revised.json --replace
+./rift admin perms export snapshot.json.gz
 ```
 
-The rule is meta, not a permission node, so staff holding `*` are not all
-hidden. Like every node it is known at login, scoped by contexts, expirable,
-audited and replicated to backends. A value that is not a valid node still
-hides the player: nobody holds it.
+Import expands alternative contexts and shorthand such as `kit.{a,b}`.
+It skips expired entries and rejects unsupported patterns such as regular
+expressions. `--replace` first removes the prior imported layer. Exports
+require a new file, report skipped users without UUIDs and reject custom
+multi-value requirements that LuckPerms cannot represent faithfully.
 
-Every reader of "who is online" names who is looking:
+## Replicate permissions with Raft
 
-| Viewer | Sees | Used by |
-| --- | --- | --- |
-| player | unrestricted players, themselves, and players whose node they hold (in the viewer's current contexts) | the [network tab list](server-list.md), the `{online}` and `{server_online}` placeholders, player-name completion of extension and plugin commands |
-| public | unrestricted players only | the server-list player count, the status server's counts and its badge |
-| backend | unrestricted players only | BungeeCord `PlayerCount`, `PlayerList` and the `RiftServers` counts |
-| system | everyone | capacity, queues, scaling and idle shutdown, Prometheus metrics, `/api/status`, kick and transfer by name, `GetPlayerServer`, `rift.players.*` and the plugin API |
+On a [cluster](clustering.md) with `storage_path`, set
+`cluster.permissions = true` on every peer and omit `permissions.file`.
+Keep the same Lua permission definitions and access rules on all peers.
+Their fingerprint forms part of the cluster identity. Changing that baseline
+on reload is rejected. Use runtime commands for changes after bootstrap.
 
-System readers must see hidden players, or idle shutdown could stop the server
-a hidden administrator stands on. Plugins see everyone too, with the rule
-beside each player (`visible_to`; see [the plugin API](plugins.md#host-api)).
+Configure users by UUID. The leader can also resolve an online player's
+name on that proxy. Login aliases remain local and each replica rebinds
+connected players after installing committed grants. Imports are parsed
+once on the leader. Absolute deadlines are replicated with the data, so
+keep peer clocks synchronized.
 
-Rift resolves the rule onto the player:
+1. Use `rift admin cluster` to find the leader.
+2. Submit one edit on that proxy. A queued reply reports the proposed
+   revision. The previous revision stays active until a majority commits.
+3. Use `rift admin perms log --limit 1` to verify the revision, actor and
+   command before the next write. After a leadership change, check the
+   committed log before retrying an unconfirmed proposal.
 
-- at login, before any tab list or count includes them;
-- when they join a world, before the join event is published;
-- on every server switch, so per-server rules apply;
-- whenever their permissions change.
+Each proposal contains the complete permissions image, including the audit
+tail, up to 512 KiB. A peer restores its image from its Raft log or checkpoint.
+After losing contact with a current majority, the proxy refuses new logins,
+permission checks and edits until it is synchronized again. Operators can
+still inspect the local snapshot, revision, log and diagnostics.
 
-Each change is published on `rift.events.players` as a `visibility` event.
-Sessions rebuild their tab list when any online player's permissions change,
-so a viewer who gains or loses the node sees the difference at once. An
-expiring rule or `see` node takes effect when the sweeper deletes it, within
-`sweep_interval_ms`.
+## Read the live store
 
-> [!WARNING]
-> A dimension or game-mode change does not resolve the rule again. Scope
-> rules by `server` or `group`, not by `dimension` or `gamemode`.
-
-Rift hides players from what it builds itself. A backend lists its own players
-in their tab list and in its own player count; a Paper plugin reads the same
-key through RiftPerms and hides the player locally (see
-[RiftPerms](permissions-java.md#visibility-on-paper)). The example
-[`vanish-lua`](../examples/plugins/vanish-lua/init.lua) plugin implements
-`/vanish`, `/vanish here` and `/vanish <minutes>` in 40 lines.
-
-## Backends
-
-Backends keep replicas through the
-[permission protocol](permissions-protocol.md) on the
-[messaging bus](messaging.md). Give each one a principal with the `backend`
-preset; its name must be `server.<backend>`:
+Lua callbacks can load `local p = require("rift.permissions")` or use
+`rift.permissions`. The optional server defaults to the callback's server.
 
 ```lua
-rift.config.messaging = {
-    listen = "0.0.0.0:7443",
-    certificate = "messaging-cert.pem",
-    private_key = "messaging-key.pem",
-    principals = {
-        { name = "server.survival-1", token_env = "RIFT_SURVIVAL_1_TOKEN", preset = "backend" },
-        { name = "server.lobby", token_env = "RIFT_LOBBY_TOKEN", preset = "backend" },
-    },
-}
+p.check(player, "build.place", server) -- true, false or nil
+p.has(player, "build.place", server)   -- false when undefined
+p.in_group(player, "builder", server)
+p.meta(player, "prefix", server)      -- empty string when absent
 ```
 
-- The proxy publishes each player's compiled subject before it forwards their
-  connection to a backend, and again after every change that affects them. The
-  replica usually holds it before the player logs in.
-- The backend must know the player by the proxy's UUID. Pumpkin does only with
-  [Velocity modern forwarding](permissions-pumpkin.md#velocity-modern-forwarding),
-  and otherwise fetches the snapshot at login.
-- With a principal that may receive these snapshots, the proxy reads the login
-  name before connecting even without network features.
-- Every committed change is also appended to the retained stream
-  `rift.perms.changes`, file-backed beside the instance database
-  (`rift.perms-changes/`).
+The [HTTP API](http.md) exposes the full JSON snapshot at `GET /api/perms`
+and accepts commands at `POST /api/command`. With explicit publish grants,
+[messaging](messaging.md) clients can request `rift.perms.revision` with
+`{}` or `rift.perms.subject.get` with `{"uuid":"name-or-uuid"}`. Compiled
+subjects retain ranks, contexts and expiry times.
 
-### `rift dev`
+Prometheus metrics under `rift_permissions_` report readiness, replication,
+revision, aggregate store sizes, temporary and expired nodes, mutations,
+file saves, imports and failures. These series contain no player labels.
+Use `rift_permissions_ready` to distinguish a synchronized replica from one
+whose last committed revision is only available for inspection.
 
-`rift dev` starts a proxy for plugin development in one command:
-
-```sh
-rift dev --server paper --backend 127.0.0.1:25566
-```
-
-| Part | Setup |
-| --- | --- |
-| Permission store | In memory; nothing is saved |
-| Bus | `127.0.0.1:7443`, with a self-signed certificate written to `./rift-dev/ca.pem` |
-| Backend | `dev` at `127.0.0.1:25566`; its principal `server.dev` has the `backend` preset and `control = true`. Run it in offline mode |
-| Admin service | `127.0.0.1:9091` |
-| [Dashboard](#dashboard) and [HTTP API](permissions-http.md) | `http://127.0.0.1:8080/` |
-
-It prints the token (`RIFT_DEV_TOKEN`, generated unless set), a ready plugin
-configuration, the `rift admin perms` command line and the dashboard URL.
-
-The admin service and the dashboard accept the admin token: `RIFT_ADMIN_TOKEN`
-if set, otherwise the `RIFT_DEV_TOKEN` value. Enter it under API access in the
-dashboard, or send it as `Authorization: Bearer <token>`. Groups edited there
-reach the connected backends like any other change, and
-`GET /api/perms/backends` lists them.
-
-Options: `--listen`, `--backend`, `--server`, `--bus`, `--admin`, `--web`
-(a loopback address, or `off`), `--dir`.
-
-## Dashboard
-
-The [web dashboard](http.md) has four views under **Permissions**. They call
-the [HTTP API](permissions-http.md) for everything, so an edit there is
-validated, audited and pushed to backends exactly like `/perms` or a Lua
-write, and the change log records it as `operator:<name>`.
-
-| View | What it does |
-| --- | --- |
-| **Groups** | Every group as a tree by inheritance (each group under its heaviest parent). Create, delete and edit groups, their nodes and, below the tree, tracks: order a track's groups with the Up and Down buttons, lowest first |
-| **Players** | Search by name, UUID prefix or group. Set a player's primary group, parent groups (with contexts and an expiry), track position and nodes |
-| **Nodes** | The registered node catalogue by backend and plugin, with defaults and descriptions. Choose a node to list who sets it directly; wildcards are not expanded there, so use a player's check for the full answer |
-| **Activity** | The change log, newest first, filterable by actor, subject and revision. Open a revision to compare every node before and after |
-
-On a player's page, *What backends see* shows the compiled subject with each
-entry's source group and rank, the resolved prefix, suffix and meta for any
-contexts you enter, and checks one node with the winning entry and why the
-others lost.
-
-The node editor takes a kind (permission, parent group, prefix, suffix or
-meta), its key and value, contexts as `key=value` pairs separated by commas,
-and an expiry (a duration from now or a date).
-
-- Editing a node replaces it, so changing its contexts moves it.
-- Nodes from `extensions.groups` show the source `config` and come back on the
-  next reload if you change them here; edit those in Lua instead.
-- Weight and display-name nodes are edited through the group's fields.
-- Operators with the `perms` permission see the views without the editing
-  controls; `config` adds them.
-
-## Upgrading from extensions API v2
-
-The weighted model replaces API v2's five fixed layers (overrides, `*`
-overrides, configured grants, groups, configured `*` grants). Rift is pre-0.1,
-so there is no compatibility layer.
-
-On the first start with the permission store, Rift copies, once and in one
-revision with actor `system`:
-
-- memberships from the extension store namespace `rift.groups`, as global
-  `inherit` nodes;
-- the grants of `extensions.permissions`: UUID entries as user nodes, `*`
-  entries as nodes of `default`.
-
-Rift marks the store so this never repeats, and deletes nothing from the
-extension store, so downgrading remains possible. Runtime overrides were never
-persisted and are not carried over.
-
-> [!WARNING]
-> `rift check` and the loader reject `extensions.permissions`. After the first
-> start copied it, Rift refuses to start until you delete the field.
-
-| API v2 | API v3 |
-| --- | --- |
-| `rift.permissions.has(uuid, node)` | `rift.permissions.check(uuid, node) == true` |
-| `rift.permissions.set(uuid, node, value)` | `rift.permissions.user(uuid):set(node, value)`; `nil` is `:unset(node)` |
-| `rift.permissions.set("*", node, value)` | `rift.permissions.group("default"):set(node, value)` |
-| `rift.permissions.add_group(uuid, group)` | `rift.permissions.user(uuid):add_parent(group)` |
-| `rift.permissions.remove_group(uuid, group)` | `rift.permissions.user(uuid):remove_parent(group)` |
-| `rift.permissions.groups(uuid)` | the `inherit` entries of `rift.permissions.user(uuid):nodes()` |
-| `extensions.permissions` | user nodes (`user(uuid):set` in a callback, or the dashboard) or `extensions.groups` |
-
-Scripts written for API v1 and v2 keep working unchanged:
-
-- The store answers their commands and `ctx.has_permission`.
-- `api_version` no longer selects anything, so `rift.permissions` is available
-  to them too.
-- Group inheritance no longer has to avoid cycles or name defined groups.
-- Where API v2 let any unrelated denial win, weights now decide; give the
-  group that should win a higher weight.
-
-## Related pages
-
-| Page | Covers |
-| --- | --- |
-| [Permission commands](permissions-commands.md) | `/perms`, `rift admin perms`, doctor, LuckPerms import and export |
-| [Permissions from Lua and plugins](permissions-lua.md) | `rift.permissions`, change events, context providers |
-| [Permissions HTTP API](permissions-http.md) | The API behind the dashboard |
-| [RiftPerms for Paper](riftperms.md) | The Paper plugin |
-| [Permissions API for Java](permissions-java.md) | Java plugins and services |
-| [Permissions for Pumpkin](permissions-pumpkin.md) | The Pumpkin adapter |
-| [Permissions clients (Rust and C)](permissions-clients.md) | The Rust client and the C ABI |
-| [Permissions protocol](permissions-protocol.md) | The wire specification |
+The store supports 512 groups, 16,384 users, 8,192 nodes, 64 tracks with up
+to 64 groups each and 256 access rules. Each selector list holds 32 entries.
+A context set holds 32 pairs in 384 bytes. Keys and text fit 256 bytes.
+Commands fit 1,024 bytes and 64 arguments. Compilation allows 1,024 paths
+and 4,096 entries per subject. Oversized subjects fail closed. Store and
+import files are limited to 16 MiB and the JSON parser's 327,680-node budget.
+A single imported node can expand to at most 256 combinations.

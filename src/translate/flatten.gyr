@@ -1,0 +1,223 @@
+// The play layouts between 1.12.2, 1.13 and the Village & Pillage update.
+// Canonical packet numbers are the 1.13 play ordinals. IDs added in 1.14
+// follow the 1.13 table. Every operation still checks the sender's format.
+use link
+use link.Fault
+use str
+use wire
+
+fn flatten_row(v: i32) -> usize {
+    if v == 340 { 0 } else if v == 393 { 1 } else if v == 404 { 2 } else { 3 }
+}
+
+fn flatten_short(p: usize) -> usize {
+    ((FLATTEN_DATA[p] as usize) << 8) | FLATTEN_DATA[p + 1] as usize
+}
+
+fn flatten_map(source: i32, registry: usize, id: i32) -> i32 {
+    let table = FLATTEN_REGISTRY[flatten_row(source) * FLATTEN_STRIDE + registry]
+    if id < 0 || id as usize >= table.n { return -1 }
+    let n = flatten_short(table.base + id as usize * 2)
+    if n == 65535 { -1 } else { n as i32 }
+}
+
+fn flatten_id(r: &mut Reader, registry: usize) -> i32 {
+    let start = r.at
+    let id = vint(r)
+    let target = flatten_map(r.source, registry, id)
+    if target < 0 { r.bad = true } else if target != id { replace_id(r, start, target) }
+    id
+}
+
+fn flatten_bare(s: &[u8]) -> &[u8] {
+    if str.starts_with(s, "minecraft:") { &s[10..s.len()] } else { s }
+}
+
+fn flatten_next(r: &mut Reader, cuts: &mut [usize; >..], id: u8) {
+    flush_to(r, r.at)
+    if r.bad { return }
+    cuts.push(r.out.len())
+    r.out.push(id)
+}
+
+fn flatten_omit(r: &mut Reader, start: usize) {
+    if r.bad || start != r.out.len() { r.bad = true; return }
+    r.mark = r.at
+}
+
+fn flatten(t: &mut State, source: i32, to: i32, down: bool, phase: u8, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let modern = source == 404 && to == 477 || source == 477 && to == 404
+    let legacy = source == 340 && to == 393 || source == 393 && to == 340
+    if !modern && !legacy || phase != PLAY || id < 0 || packet.len() > link.MAX_PACKET { return Err(Fault.Invalid) }
+    let slot = flatten_row(source)
+    let row = if down { FLATTEN_CLIENTBOUND[slot] } else { FLATTEN_SERVERBOUND[slot] }
+    if id as usize >= row.n { return Err(Fault.Invalid) }
+    let offset = row.base + id as usize * 2
+    let code = FLATTEN_DATA[offset]
+    let mapped = FLATTEN_DATA[offset + 1]
+    let special = if down {
+        match code {
+            0 | 3 | 4 | 5 | 7 | 9 | 10 | 11 | 15 | 17 | 20 | 21 | 23 | 24 | 25 | 26 | 31 => true,
+            34 | 35 | 36 | 37 | 38 | 45 | 52 | 53 | 54 | 56 | 63 | 66 | 76 | 77 | 81 | 83 | 84 | 85 => true,
+            40 | 41 | 80 => source == 477,
+            6 | 8 | 13 | 28 | 43 | 44 | 51 | 73 => modern,
+            50 => true,
+            12 | 14 | 16 | 27 | 30 | 32 | 47 | 48 | 69 | 71 | 75 | 78 => legacy,
+            _ => mapped == 255,
+        }
+    } else {
+        match code {
+            8 | 10 | 11 | 27 | 36 => true,
+            1 | 19 | 24 | 31 | 34 | 37 | 38 | 41 => modern || mapped == 255,
+            16 | 17 => modern || source == 340,
+            0 | 5 | 22 => legacy,
+            _ => mapped == 255,
+        }
+    }
+    if !special {
+        out.push(mapped)
+        out.extend(body)
+        return Ok(())
+    }
+    // The dispatcher already owns a mutable packet. Allocate scratch
+    // only when the conversion also needs records from an earlier packet.
+    let cached = t.cached != 0 && (down && source == 477 && (code == 34 || code == 87 || code == 31) ||
+        t.client == 340 && flatten_cached(down, code))
+    var data: [u8; >..] = []
+    var r = if cached {
+        data.extend(body)
+        restore(t, &mut data)
+        reader(&mut data, source, to, out)
+    } else { reader(body, source, to, out) }
+    r.end = body.len()
+    if down && source == 404 && (code == 34 || code == 43 || code == 50) {
+        flatten_center(t, &mut r, code, cuts)
+        if r.bad { return Err(Fault.Invalid) }
+    }
+    let start = out.len()
+    if !legacy || !flatten_legacy(t, &mut r, code, down, start, cuts)? {
+        // A disappearing packet must decide whether to write the ID before
+        // making any edits. The caller's output is append-only.
+        let delayed = if down {
+            match code {
+                9 | 28 | 36 | 54 | 63 | 83 | 87 | 90 | 91 | 92 => true,
+                _ => false,
+            }
+        } else { code >= 43 }
+        if !delayed { out.push(mapped) }
+        if down { flatten_client(t, &mut r, code, start, cuts)? } else { flatten_server(t, &mut r, code, start, cuts)? }
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    if r.bad || out.len() > start && out[start] == 255 { return Err(Fault.Invalid) }
+    Ok(())
+}
+
+fn flatten_client(t: &mut State, r: &mut Reader, id: u8, start: usize, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    match id {
+        0 | 3 | 4 | 5 | 6 | 28 | 51 | 53 | 63 | 92 => flatten_entity(t, r, id, start, cuts),
+        7 => flatten_stats(r),
+        8 => { let _ = vint(r); flatten_pos(r); skip(r, 1) }
+        9 | 10 | 11 | 15 | 35 => flatten_block(r, id, start),
+        12 | 14 | 27 | 47 | 75 | 78 => flatten_messages(r, id),
+        13 => flatten_difficulty(t, r),
+        17 => flatten_commands(r),
+        20 | 86 => flatten_screen(r, id, start),
+        21 | 23 | 66 | 81 => flatten_inventory(r, id),
+        24 => {
+            let _ = flatten_id(r, FLATTEN_ITEM)
+            let _ = vint(r)
+        }
+        25 | 88 | 89 => flatten_channel(t, r, id, start),
+        26 | 76 | 77 => flatten_sound(r, id),
+        31 | 34 | 87 => flatten_chunk(t, r, id, start, cuts)?,
+        36 => flatten_particles(r, start),
+        37 | 56 => flatten_world(t, r, id == 37, cuts),
+        38 => flatten_map_data(r),
+        40 | 41 | 80 => flatten_entity_move(t, r, id),
+        43 | 50 => {
+            if r.source == 477 {
+                let _ = flatten_coords(t, r, id == 50)
+                if id == 43 { skip(r, 8) }
+            } else { r.at = r.end }
+        }
+        44 | 73 => flatten_pos(r),
+        45 | 52 | 84 => flatten_recipes(r, id),
+        54 | 83 => flatten_effect(r, id, start),
+        85 => flatten_tags(r),
+        90 | 91 => {
+            let _ = vint(r)
+            if id == 90 { let _ = vint(r) }
+            flatten_omit(r, start)
+        }
+        _ => return Err(Fault.Invalid),
+    }
+    Ok(())
+}
+
+fn flatten_server(t: &mut State, r: &mut Reader, id: u8, start: usize, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    match id {
+        1 | 24 => {
+            let _ = vint(r)
+            flatten_pos(r)
+            if id == 24 { skip(r, 1) }
+        }
+        8 | 11 | 36 => {
+            if id == 8 {
+                skip(r, 6)
+                let _ = vint(r)
+            } else if id == 36 { skip(r, 2) }
+            flatten_stack(r)
+            if id == 11 {
+                let _ = flag(r)
+                let hand = vint(r)
+                if hand < 0 || hand > 1 { r.bad = true }
+            }
+        }
+        10 => { r.at = r.end }
+        16 | 17 | 19 => flatten_moved(t, r, id)?,
+        27 => flatten_books(r, false),
+        31 => flatten_trade_click(t, r, cuts),
+        34 => {
+            flatten_pos(r)
+            let _ = string(r)
+            let _ = vint(r)
+            skip(r, 1)
+        }
+        37 => {
+            flatten_pos(r)
+            let _ = vint(r)
+            let _ = vint(r)
+            let _ = string(r)
+            skip(r, 6)
+            let _ = vint(r)
+            let _ = vint(r)
+            let _ = string(r)
+            skip(r, 4)
+            vlong(r)
+            skip(r, 1)
+        }
+        38 => {
+            flatten_pos(r)
+            for _i in 0..4 { let _ = string(r, 384) }
+        }
+        41 => flatten_use(r),
+        43 | 44 | 45 => {
+            // 1.13 has no owner controls or jigsaw block editor.
+            r.at = r.end
+            flatten_omit(r, start)
+        }
+        _ => return Err(Fault.Invalid),
+    }
+    Ok(())
+}
+
+// Identifiers here can point to the input packet, the writable scratch
+// buffer or several different embedded registries.
+fn flatten_equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}

@@ -1,0 +1,175 @@
+// Configuration files and the two-address form share one runtime.
+use config
+use fmt
+use os
+use os.env
+use os.file
+use os.stdio
+use os.sys
+use policy
+use str
+use wire
+
+const TEMPLATE: [u8] = comptime io.read_bytes("examples/rift.lua")
+const LICENSE: [u8] = comptime io.read_bytes("LICENSE")
+const NOTICES: [u8] = comptime io.read_bytes("THIRD_PARTY_NOTICES")
+const VERSION: [u8] = comptime io.read_bytes("VERSION")
+pub enum Action { Start, Check, Admin }
+pub struct Arguments { pub action: Action, pub path: [u8; ..1024], pub watch: bool }
+
+fn help() {
+    stdio.out("Rift | Minecraft Java Edition proxy\n\n")
+    stdio.out("  rift [--config FILE] [--watch]          Run a Lua configuration (default rift.lua)\n")
+    stdio.out("  rift init [FILE]                       Create a starter configuration\n")
+    stdio.out("  rift check [FILE]                      Validate the configuration and exit\n")
+    stdio.out("  rift LISTEN BACKEND [HOST=BACKEND...]  Route directly without a file\n")
+    stdio.out("  rift admin --help                      Manage a running proxy\n")
+    stdio.out("  rift --version | --license | --help\n\n")
+    stdio.out("Use HOST:PORT addresses. Quote wildcard routes such as '*.example.org=localhost:25567'.\n")
+    stdio.out("Direct options: --metrics HOST:PORT, --translation on|off|auto, --max-connections N.\n")
+    stdio.out("The starter configuration accepts offline identities on loopback.\n")
+}
+
+fn fail(why: &[u8]) -> never {
+    fmt.eprintln("rift: error: {}\nTry 'rift --help'.", why)
+    os.exit(2)
+}
+
+fn argument(i: usize) -> [u8; ..1024] {
+    if env.arg_len(i).unwrap_or(0) > 1024 { fail("argument is longer than 1024 bytes") }
+    var buf: [u8; 1024] = [0; 1024]
+    let n = env.arg(i, &mut buf).unwrap_or(0)
+    if n == 0 { fail("missing argument") }
+    var out: [u8; ..1024] = []
+    out.extend(&buf[0..n])
+    out
+}
+
+fn initialize(path: &[u8]) -> never {
+    let f = match file.open_with(path, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, 0x180) {
+        Ok(handle) => handle,
+        Err(e) => {
+            fmt.eprintln("rift: error: cannot create {}: {}", path, os.strerror(e))
+            os.exit(1)
+        }
+    }
+    var out = f
+    let ok = file.write(&mut out, &TEMPLATE).is_ok() && file.sync(&out).is_ok()
+    if file.close(out).is_err() || !ok {
+        let _ = file.remove(path)
+        fmt.eprintln("rift: error: cannot write {}", path)
+        os.exit(1)
+    }
+    fmt.println("Created {}. Edit your listener and backend, then run 'rift check {}'.", path, path)
+    os.exit(0)
+}
+
+fn add_backend(value: &[u8]) -> usize {
+    let n = config.NBACKENDS
+    if n == config.MAX_BACKENDS { fail("too many backends") }
+    let a = match config.addresses(value, &mut config.BACKENDS[n].more) {
+        Some(a) => a,
+        None => fail("expected a backend address like 127.0.0.1:25566"),
+    }
+    if a.port == 0 { fail("backend port cannot be zero") }
+    config.BACKENDS[n].addr = a
+    if !config.valid_target(&config.BACKENDS[n]) { fail("backend would route back to a listener or has an unspecified address") }
+    config.BACKEND_HOSTS[n].extend(config.host_part(value).unwrap())
+    if n == 0 { config.BACKENDS[n].name.extend("default") } else {
+        let name = fmt.text(n = 32, "backend{}", n)
+        config.BACKENDS[n].name.extend(name.bytes())
+    }
+    config.NBACKENDS += 1
+    n
+}
+
+fn direct(addr: &[u8]) {
+    let listen = match config.address(addr) {
+        Some(a) => a,
+        None => fail("expected LISTEN BACKEND or a command"),
+    }
+    let to = argument(2)
+    config.LISTENERS[0].addr = listen
+    config.LISTENERS[0].name.extend("default")
+    config.NLISTENERS = 1
+    config.LISTENERS[0].route = add_backend(&to)
+    var translation_set = false
+    var limit_set = false
+    var i: usize = 3
+    while i < env.count() {
+        let flag = argument(i)
+        i += 1
+        if wire.equal(&flag, "--metrics") {
+            if config.METRICS.is_some() { fail("repeated --metrics") }
+            let at = argument(i)
+            config.METRICS = config.address(&at)
+            let metrics = match config.METRICS { Some(a) => a, None => fail("invalid metrics address") }
+            if config.overlaps(listen, metrics) { fail("metrics overlaps the Minecraft listener") }
+            i += 1
+        } else if wire.equal(&flag, "--translation") {
+            if translation_set { fail("repeated --translation") }
+            translation_set = true
+            let mode = argument(i)
+            policy.CURRENT.translation = !wire.equal(&mode, "off")
+            policy.CURRENT.detect = wire.equal(&mode, "auto") || wire.equal(&mode, "on")
+            if policy.CURRENT.translation && !policy.CURRENT.detect { fail("translation must be on, off or auto") }
+            i += 1
+        } else if wire.equal(&flag, "--max-connections") {
+            if limit_set { fail("repeated --max-connections") }
+            limit_set = true
+            let n = str.parse_u32(&argument(i)).unwrap_or(0)
+            if n == 0 || n > policy.CONNECTIONS as u32 { fail("max-connections must be between 1 and 5120") }
+            policy.CURRENT.max_connections = n as usize
+            i += 1
+        } else {
+            let cut = match str.find(&flag, b'=') { Some(k) => k, None => fail("expected HOST=BACKEND or a direct option") }
+            let host = config.trim_host(&flag[0..cut])
+            if !config.valid_host(host) || config.NHOSTS >= config.MAX_HOSTS { fail("invalid hostname route") }
+            for j in 0..config.NHOSTS {
+                if str.eq_ignore_case(&config.HOSTS[j].name, host) { fail("duplicate hostname route") }
+            }
+            let id = add_backend(&flag[cut + 1..flag.len()])
+            let route = &mut config.HOSTS[config.NHOSTS]
+            route.listener = 0
+            route.name.extend(host)
+            route.backend = id
+            config.NHOSTS += 1
+        }
+    }
+}
+
+pub fn parse() -> Arguments {
+    var a = Arguments { action: Action.Start, path: [], watch: false }
+    a.path.extend("rift.lua")
+    if env.count() == 1 { return a }
+    let first = argument(1)
+    if wire.equal(&first, "--help") || wire.equal(&first, "-h") || wire.equal(&first, "help") { help(); os.exit(0) }
+    if wire.equal(&first, "--version") || wire.equal(&first, "-V") { stdio.out("rift "); stdio.out(&VERSION); os.exit(0) }
+    if wire.equal(&first, "--license") { stdio.out(&LICENSE); stdio.out("\n"); stdio.out(&NOTICES); os.exit(0) }
+    if wire.equal(&first, "admin") { a.action = Action.Admin; return a }
+    let init = wire.equal(&first, "init")
+    if init || wire.equal(&first, "check") || wire.equal(&first, "--check") {
+        if env.count() > 3 { fail("expected at most one configuration file") }
+        if env.count() == 3 { a.path = argument(2) }
+        if init { initialize(&a.path) }
+        a.action = Action.Check
+        return a
+    }
+    if !str.starts_with(&first, "-") {
+        direct(&first)
+        a.path.clear()
+        return a
+    }
+    var i: usize = 1
+    var path_set = false
+    while i < env.count() {
+        let flag = argument(i)
+        if wire.equal(&flag, "--config") && !path_set {
+            i += 1
+            a.path = argument(i)
+            path_set = true
+        } else if wire.equal(&flag, "--watch") && !a.watch { a.watch = true } else { fail("unknown or repeated option") }
+        i += 1
+    }
+    a
+}

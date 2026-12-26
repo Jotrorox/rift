@@ -1,0 +1,106 @@
+// Forward the identity established at the proxy. The original host tail is
+// never copied into the NUL-separated Bungee address. Forge metadata travels
+// as JSON data, and only the configured token is allowed to be a guard token.
+use config
+use crypto.hkdf
+use link
+use link.Fault
+use policy
+use str
+use wire
+
+fn property(json: &mut [u8; >..], name: &[u8], value: &[u8], signed: bool, signature: &[u8]) {
+    if json.len() > 1 { json.push(b',') }
+    json.extend("{\"name\":\"")
+    wire.put_escaped(json, name)
+    json.extend("\",\"value\":\"")
+    wire.put_escaped(json, value)
+    if signed {
+        json.extend("\",\"signature\":\"")
+        wire.put_escaped(json, signature)
+    }
+    json.extend("\"}")
+}
+
+fn properties(data: &[u8], json: &mut [u8; >..]) -> bool {
+    if data.len() == 0 { return true }
+    var r = wire.reader()
+    let count = wire.varint(data, &mut r)
+    if count < 0 || count > 16 { return false }
+    for _i in 0..count as usize {
+        let (a, b) = wire.string(data, &mut r, 8192)
+        let (c, d) = wire.string(data, &mut r, 8192)
+        let signed = wire.u8_(data, &mut r)
+        let (e, f) = if signed == 1 { wire.string(data, &mut r, 8192) } else { (r.at, r.at) }
+        if r.bad || signed > 1 { return false }
+        let name = &data[a..b]
+        if !str.eq_ignore_case(name, "bungeeguard-token") {
+            property(json, name, &data[c..d], signed == 1, &data[e..f])
+        }
+    }
+    !r.bad && r.at == data.len()
+}
+
+pub fn host(out: &mut [u8; >..], original: &[u8], ip: &[u8], uuid: &[u8; 16], props: &[u8]) -> bool {
+    let guard = match policy.CURRENT.forwarding {
+        policy.Mode.BungeeGuard => true,
+        policy.Mode.BungeeCord => false,
+        _ => { out.extend(original); return true }
+    }
+    let cut = str.find(original, 0).unwrap_or(original.len())
+    out.extend(&original[0..cut])
+    out.push(0)
+    out.extend(ip)
+    out.push(0)
+    let hex = "0123456789abcdef"
+    for i in 0..16 {
+        out.push(hex[(uuid[i] >> 4) as usize])
+        out.push(hex[(uuid[i] & 15) as usize])
+    }
+    var json: [u8; >..] = []
+    json.push(b'[')
+    if !properties(props, &mut json) { return false }
+    if cut < original.len() {
+        var extra: [u8; >..] = []
+        for i in cut..original.len() { extra.push(if original[i] == 0 { 1 } else { original[i] }) }
+        property(&mut json, "forgeClient", "true", false, "")
+        property(&mut json, "extraData", &extra, true, "")
+    }
+    if guard { property(&mut json, "bungeeguard-token", &config.SECRET, true, "") }
+    if json.len() > 1 {
+        out.push(0)
+        out.extend(&json)
+        out.push(b']')
+    }
+    out.len() <= 32767
+}
+
+// Velocity versions 2 and 3 carry a 1.19 chat key. On 1.19.3 and later,
+// version 4 means the key is negotiated in play. A translated connection
+// must not borrow a key for another protocol's signed message format.
+pub fn velocity(b: &mut link.Link, protocol: i32, id: i32, request: &[u8],
+    ip: &[u8], name: &[u8], uuid: &[u8; 16], props: &[u8], key: &[u8]) -> Result<(), Fault> {
+    if !policy.velocity() || request.len() > 1 { return Err(Fault.Invalid) }
+    let max: u8 = if request.len() == 0 { 1 } else { request[0] }
+    if max == 0 || max > 127 { return Err(Fault.Invalid) }
+    var version: i32 = 1
+    if max >= 4 && protocol >= 761 { version = 4 } else if key.len() > 0 && max >= 3 && protocol == 760 { version = 3 } else if key.len() > 0 && max >= 2 && protocol == 759 { version = 2 }
+    var data: [u8; >..] = []
+    wire.put_varint(&mut data, version)
+    wire.put_string(&mut data, ip)
+    data.extend(uuid)
+    wire.put_string(&mut data, name)
+    if props.len() == 0 { data.push(0) } else { data.extend(props) }
+    if version == 2 || version == 3 {
+        data.extend(key)
+        if version == 3 { data.push(1); data.extend(uuid) }
+    }
+    let mac = hkdf.hmac_sha256(&config.SECRET, &data)
+    var reply: [u8; >..] = []
+    reply.push(2)
+    wire.put_varint(&mut reply, id)
+    reply.push(1)
+    reply.extend(&mac)
+    reply.extend(&data)
+    link.queue(b, &reply)
+}

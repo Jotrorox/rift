@@ -1,0 +1,146 @@
+// Vanilla registry elements are looked up byte-for-byte first. Fields in
+// custom biome and trim entries also need conversion, even if a data pack
+// only changed a single colour or description.
+use str
+
+fn trials_element(r: &mut Reader, registry: &[u8], key: &[u8], begin: usize, stop: usize) {
+    let winter = r.source == 769 || r.target == 769
+    let material = winter && trials_equal(registry, "minecraft:trim_material")
+    let biome = winter && trials_equal(registry, "minecraft:worldgen/biome")
+    let enchantment = (r.source < 768) != (r.target < 768) && trials_equal(registry, "minecraft:enchantment")
+    if !material && !biome && !enchantment || begin == stop || r.bytes[begin] != 10 {
+        r.out.extend(&r.bytes[begin..stop])
+        return
+    }
+    var list: Fields = []
+    r.at = begin + 1
+    fields(r, &mut list)
+    if r.at != stop || r.bad {
+        r.bad = true
+        return
+    }
+    r.out.push(10)
+    if material {
+        trials_trim_fields(r, key, &list)
+    } else {
+        let n = list.len()
+        for i in 0..n {
+            let f = list[i]
+            if str.eq(field_key(r, f), "effects") && f.kind == 10 {
+                if enchantment {
+                    var mark = f.start
+                    r.at = f.start
+                    walk_nbt(r, true, true, &mut mark, r.out)
+                    if r.bad || r.at != f.stop { r.bad = true; return }
+                    r.out.extend(&r.bytes[mark..f.stop])
+                    r.at = stop
+                } else { trials_music(r, f, &mut list) }
+                if r.bad { return }
+            } else { r.out.extend(&r.bytes[f.start..f.stop]) }
+        }
+    }
+    r.out.push(0)
+}
+
+fn trials_trim_fields(r: &mut Reader, name: &[u8], list: &[Field]) {
+    var index = false
+    for i in 0..list.len() {
+        let f = list[i]
+        let key = field_key(r, f)
+        if str.eq(key, "item_model_index") {
+            if r.target >= 769 { continue }
+            index = true
+        }
+        if r.target == 768 && str.eq(key, "override_armor_assets") {
+            copy_field(r, f, "override_armor_materials")
+        } else if r.target == 769 && str.eq(key, "override_armor_materials") {
+            copy_field(r, f, "override_armor_assets")
+        } else if r.target == 768 && str.eq(key, "ingredient") && trials_equal(field_text(r, f), "minecraft:resin_brick") {
+            // Keep the holder index stable when the recipe item is absent.
+            name_field(r.out, "ingredient", "minecraft:brick")
+        } else { r.out.extend(&r.bytes[f.start..f.stop]) }
+    }
+    if r.target == 768 && !index {
+        let (_, pos) = trials_lookup(TRIALS_REGISTRIES[8].offsets[2], name)
+        tag_name(r.out, 5, "item_model_index")
+        // The known material indices are encoded in the destination
+        // snapshot. A custom material has no reserved vanilla model.
+        if pos > 0 {
+            let payload = trials_payload(trials_record(pos))
+            let marker = "\x05\x00\x10item_model_index"
+            if let Some(p) = str.find_str(payload, marker) {
+                let v = p + marker.len()
+                if v + 4 <= payload.len() {
+                    r.out.extend(&payload[v..v + 4])
+                    return
+                }
+            }
+        }
+        put_bits(r.out, 0)
+    }
+}
+
+fn trials_music(r: &mut Reader, effects: Field, list: &mut Fields) {
+    let start = list.len()
+    children(r, effects, list)
+    if r.bad { return }
+    let end = list.len()
+    tag_name(r.out, 10, "effects")
+    for i in start..end {
+        let f = list[i]
+        let name = field_key(r, f)
+        if r.target < 769 && str.eq(name, "music_volume") { continue }
+        if !str.eq(name, "music") {
+            r.out.extend(&r.bytes[f.start..f.stop])
+            continue
+        }
+        if r.target == 769 && f.kind == 10 {
+            tag_name(r.out, 9, "music")
+            r.out.extend(&[10, 0, 0, 0, 1])
+            copy_field(r, f, "data")
+            tag_name(r.out, 3, "weight")
+            put_bits(r.out, 1)
+            r.out.push(0)
+        } else if r.target == 768 && f.kind == 9 {
+            let first = list.len()
+            children(r, f, list)
+            if r.bad { return }
+            let data = field(r, &list[first..list.len()], "data")
+            if data.kind == 10 { copy_field(r, data, "music") }
+        } else { r.out.extend(&r.bytes[f.start..f.stop]) }
+    }
+    r.out.push(0)
+}
+
+static TRIALS_OLD_ATTRIBUTES: [&[u8]; 31] = [
+    "generic.armor", "generic.armor_toughness", "generic.attack_damage", "generic.attack_knockback",
+    "generic.attack_speed", "player.block_break_speed", "player.block_interaction_range",
+    "generic.burning_time", "generic.explosion_knockback_resistance", "player.entity_interaction_range",
+    "generic.fall_damage_multiplier", "generic.flying_speed", "generic.follow_range", "generic.gravity",
+    "generic.jump_strength", "generic.knockback_resistance", "generic.luck", "generic.max_absorption",
+    "generic.max_health", "player.mining_efficiency", "generic.movement_efficiency", "generic.movement_speed",
+    "generic.oxygen_bonus", "generic.safe_fall_distance", "generic.scale", "player.sneaking_speed",
+    "zombie.spawn_reinforcements", "generic.step_height", "player.submerged_mining_speed",
+    "player.sweeping_damage_ratio", "generic.water_movement_efficiency",
+]
+
+// Called by the checked NBT walker only inside a custom enchantment's
+// effects. Lists may nest several levels below the top-level compound.
+fn trials_pack_string(r: &Reader, value: &[u8], start: usize, pos: usize, mark: &mut usize, out: &mut [u8; >..]) {
+    if !str.eq(&r.bytes[start + 3..pos], "attribute") { return }
+    let prefix: usize = if str.starts_with(value, "minecraft:") { 10 } else { 0 }
+    let raw = &value[prefix..value.len()]
+    for i in 0..TRIALS_OLD_ATTRIBUTES.len() {
+        let old = TRIALS_OLD_ATTRIBUTES[i]
+        let split: usize = if str.starts_with(old, "generic.") { 8 } else { 7 }
+        let bare = &old[split..old.len()]
+        if !str.eq(raw, if r.source == 767 { old } else { bare }) { continue }
+        var name: [u8; ..64] = []
+        name.extend("minecraft:")
+        if r.target == 767 { name.extend(old) } else { name.extend(bare) }
+        out.extend(&r.bytes[mark..pos])
+        put_nbt_string(out, &name)
+        mark = r.at
+        return
+    }
+}

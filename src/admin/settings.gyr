@@ -1,0 +1,320 @@
+// Configuration is staged separately. An invalid reload cannot alter the
+// active list of operators, their grants, or a TLS handshake in flight.
+use config
+use crypto.hkdf
+use crypto.sha256
+use fmt
+use lua
+use lua.HostValue
+use os.env
+use os.file
+use os.path
+use os.roots
+use os.socket
+use str
+use tls
+
+const ADMIN: usize = 0
+const WEB: usize = 1
+const STATUS: usize = 2
+static SERVICES: [&[u8]; 3] = ["admin", "web", "status"]
+static PORTS: [u16; 3] = [9091, 8080, 9090]
+const MAX_TOKEN: usize = 1024
+const MAX_OPERATORS: usize = 18
+const MAX_SOURCE: usize = config.MAX_SOURCE
+const MAX_LINE: usize = 8192
+
+// Every entry in the public permission list owns one bit. Checking and
+// describing permissions use this same list.
+const READ: u32 = 1
+const MAINTENANCE: u32 = 2
+const DRAIN: u32 = 4
+const TRANSFER: u32 = 8
+const RELOAD: u32 = 16
+const SHUTDOWN: u32 = 32
+const SERVERS: u32 = 64
+const LOGS: u32 = 128
+const CONSOLE: u32 = 256
+const CONFIG: u32 = 512
+const AUDIT: u32 = 1024
+const PERMS: u32 = 2048
+const BUS: u32 = 4096
+const CLUSTER: u32 = 8192
+const BACKUPS: u32 = 16384
+const PLUGINS: u32 = 32768
+const EXECUTE: u32 = 65536
+const HTTP_EXTENSION: u32 = 131072
+static GRANTS: [&[u8]; 18] = [
+    "read", "maintenance", "drain", "transfer", "reload", "shutdown",
+    "servers", "logs", "console", "config", "audit", "perms", "bus", "cluster", "backups", "plugins",
+    "execute", "http",
+]
+const ALL: u32 = (HTTP_EXTENSION << 1) - 1
+
+struct Actor { name: [u8; ..32], grants: u32 }
+struct Account { actor: Actor, digest: [u8; 32], service: usize }
+struct Service { addr: Option<socket.SocketAddr>, ui: bool, metrics: bool }
+struct Certificate {
+    chain: [u8; 16384],
+    der: [u8; 8192],
+    chain_len: usize,
+    key_len: usize,
+}
+struct Settings {
+    services: [Service; 3],
+    accounts: [Account; ..MAX_OPERATORS],
+    cert: Certificate,
+}
+
+const EMPTY: Settings = Settings {
+    services: [Service { addr: None, ui: false, metrics: false }; 3],
+    accounts: [],
+    cert: Certificate { chain: [0; 16384], der: [0; 8192], chain_len: 0, key_len: 0 },
+}
+static var LIVE: Settings = EMPTY
+static var NEXT: Settings = EMPTY
+static var RUNNING: bool = false
+
+fn invalid(msg: &[u8]) -> bool {
+    if config.LAST_ERROR.len() == 0 { config.LAST_ERROR.extend(&msg[0..msg.len().min(512)]) }
+    fmt.eprintln("rift: error: {}", msg)
+    false
+}
+
+fn loopback(a: socket.SocketAddr) -> bool { config.loopback(a.ip) }
+
+fn same(a: Option<socket.SocketAddr>, b: Option<socket.SocketAddr>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => config.same(x, y),
+        _ => false,
+    }
+}
+
+fn unset(v: HostValue) -> bool { match v { HostValue.Nil => true, _ => false } }
+
+fn flag(v: HostValue, default_value: bool) -> Option<bool> {
+    match v {
+        HostValue.Nil => Some(default_value),
+        HostValue.Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+fn fields(m: &mut lua.VM, t: HostValue, allowed: &[&[u8]]) -> Result<bool, lua.Error> {
+    var at = HostValue.Nil
+    while let Some((key, _)) = lua.table_next(m, t, at)? {
+        at = key
+        let s = lua.value_bytes(m, key)?
+        var known = false
+        for k in allowed { if str.eq(s, k) { known = true } }
+        if !known {
+            let msg = fmt.text(n = 512, "unknown operator service setting '{}'", s)
+            return Ok(invalid(msg.bytes()))
+        }
+    }
+    Ok(true)
+}
+
+fn permissions_of(m: &mut lua.VM, t: HostValue, fallback: u32) -> Result<Option<u32>, lua.Error> {
+    let list = lua.get_field(m, t, "permissions")?
+    if unset(list) { return Ok(Some(fallback)) }
+    var at = HostValue.Nil
+    var mask: u32 = 0
+    var count: usize = 0
+    var last: usize = 0
+    while let Some((key, value)) = lua.table_next(m, list, at)? {
+        at = key
+        match key {
+            HostValue.Integer(i) => {
+                if i < 1 || i as usize > GRANTS.len() { return Ok(None) }
+                last = last.max(i as usize)
+                count += 1
+            }
+            _ => return Ok(None),
+        }
+        let name = lua.value_bytes(m, value)?
+        var bit: u32 = if str.eq(name, "status") { READ } else { 0 }
+        for i in 0..GRANTS.len() { if str.eq(name, GRANTS[i]) { bit = 1 << (i as u32) } }
+        if bit == 0 || mask & bit != 0 { return Ok(None) }
+        mask |= bit
+    }
+    if count == last { Ok(Some(mask)) } else { Ok(None) }
+}
+
+fn safe_name(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 32 { return false }
+    for c in s {
+        if !(str.is_alnum(c) || c == b'_' || c == b'-') { return false }
+    }
+    true
+}
+
+fn valid_token(s: &[u8]) -> bool {
+    if s.len() < 32 || s.len() > MAX_TOKEN { return false }
+    for c in s { if c < 33 || c > 126 { return false } }
+    true
+}
+
+fn add_account(m: &mut lua.VM, t: HostValue, service: usize, name: &[u8], default_key: &[u8], grants: u32) -> Result<bool, lua.Error> {
+    if NEXT.accounts.len() >= MAX_OPERATORS { return Ok(invalid("too many operators")) }
+    let mask = match permissions_of(m, t, grants)? {
+        Some(p) => p,
+        None => return Ok(invalid("invalid operator permissions, expected an array of distinct permission names")),
+    }
+    let key = lua.get_field(m, t, "token_env")?
+    let variable: &[u8] = if unset(key) { default_key } else { lua.value_bytes(m, key)? }
+    if variable.len() == 0 || variable.len() > 255 || str.find(variable, 0).is_some() || str.find(variable, b'=').is_some() {
+        return Ok(invalid("an operator requires a valid token_env variable name"))
+    }
+    // env.get truncates to its buffer. One extra byte detects oversize tokens.
+    var buf: [u8; MAX_TOKEN + 1] = [0; MAX_TOKEN + 1]
+    let n = env.get(variable, &mut buf).unwrap_or(0)
+    if n > MAX_TOKEN || !valid_token(&buf[0..n]) {
+        let msg = fmt.text(n = 384, "{} must hold a token of 32 to 1024 printable non-space ASCII bytes", variable)
+        return Ok(invalid(msg.bytes()))
+    }
+    let digest = sha256.digest_of(&buf[0..n])
+    for acct in NEXT.accounts {
+        if hkdf.ct_eq(&digest, &acct.digest) { return Ok(invalid("each operator must use a distinct token")) }
+    }
+    var actor = Actor { name: [], grants: mask }
+    actor.name.extend(name)
+    NEXT.accounts.push(Account { service: service, actor: actor, digest: digest })
+    Ok(true)
+}
+
+fn operators(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let entries = lua.get_field(m, t, "operators")?
+    let key = lua.get_field(m, t, "token_env")?
+    if unset(entries) || !unset(key) {
+        if !add_account(m, t, WEB, "web", "RIFT_WEB_TOKEN", ALL)? { return Ok(false) }
+    } else if !unset(lua.get_field(m, t, "permissions")?) {
+        return Ok(invalid("web.permissions needs a primary web token"))
+    }
+    if unset(entries) { return Ok(true) }
+    var at = HostValue.Nil
+    var count: usize = 0
+    while let Some((k, v)) = lua.table_next(m, entries, at)? {
+        at = k
+        let name = lua.value_bytes(m, k)?
+        if !safe_name(name) || str.eq(name, "admin") || str.eq(name, "web") {
+            return Ok(invalid("operator names must be distinct from admin and web and use 1 to 32 letters, digits, underscores or hyphens"))
+        }
+        var copy: [u8; ..32] = []
+        copy.extend(name)
+        if !fields(m, v, &["token_env", "permissions"])? { return Ok(false) }
+        if !add_account(m, v, WEB, &copy, "", READ)? { return Ok(false) }
+        count += 1
+    }
+    if count == 0 && unset(key) { return Ok(invalid("web needs at least one operator or web.token_env")) }
+    Ok(true)
+}
+
+fn tls_files(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let opts = lua.get_field(m, t, "tls")?
+    match opts {
+        HostValue.Nil | HostValue.Bool(false) => return Ok(true),
+        _ => {}
+    }
+    if !fields(m, opts, &["certificate", "private_key"])? { return Ok(false) }
+    var cert_path: [u8; >..] = []
+    var key_path: [u8; >..] = []
+    let cert_name = lua.get_field(m, opts, "certificate")?
+    let key_name = lua.get_field(m, opts, "private_key")?
+    path.join(&mut cert_path, &config.BASE_DIR, lua.value_bytes(m, cert_name)?)
+    path.join(&mut key_path, &config.BASE_DIR, lua.value_bytes(m, key_name)?)
+    let id = &mut NEXT.cert
+    id.chain_len = match roots.load_pem(&cert_path, &mut id.chain) {
+        Ok(n) => n,
+        Err(_) => return Ok(invalid("web.tls.certificate must be a readable PEM chain")),
+    }
+    var f = match file.open(&key_path) {
+        Ok(f) => f,
+        Err(_) => return Ok(invalid("cannot open web.tls.private_key")),
+    }
+    let got = file.read_all(&mut f, &mut id.der)
+    let _ = file.close(f)
+    let n = got.unwrap_or(0)
+    if n == 0 || n >= id.der.len() { return Ok(invalid("cannot read web.tls.private_key, or it exceeds 8191 bytes")) }
+    id.key_len = match tls.decode_key_pem(&mut id.der[0..n]) {
+        Ok(k) => k,
+        Err(_) => return Ok(invalid("web.tls.private_key must be an unencrypted PEM key")),
+    }
+    if identity(id).is_err() { return Ok(invalid("invalid or mismatched web TLS certificate and private key")) }
+    Ok(true)
+}
+
+fn identity(id: &Certificate) -> Result<tls.Identity, tls.Error> {
+    tls.identity_from_der(&id.der[0..id.key_len], &id.chain[0..id.chain_len])
+}
+
+fn settings(m: &mut lua.VM, t: HostValue, i: usize) -> Result<bool, lua.Error> {
+    match t {
+        HostValue.Nil => return Ok(true),
+        HostValue.Bool(b) => if !b { return Ok(true) },
+        _ => {}
+    }
+    if !str.eq(lua.value_type(m, t)?, "table") { return Ok(invalid("admin, web and status must be tables or false")) }
+    let known = match i {
+        ADMIN => fields(m, t, &["enabled", "listen", "token_env", "permissions"])?,
+        WEB => fields(m, t, &["enabled", "listen", "token_env", "permissions", "operators", "tls", "ui", "api"])?,
+        _ => fields(m, t, &["enabled", "listen", "ui", "metrics"])?,
+    }
+    if !known { return Ok(false) }
+    let enabled = match flag(lua.get_field(m, t, "enabled")?, true) {
+        Some(v) => v,
+        None => return Ok(invalid("enabled must be a boolean")),
+    }
+    if !enabled { return Ok(true) }
+    let listen = lua.get_field(m, t, "listen")?
+    let addr = if unset(listen) { socket.localhost(PORTS[i]) } else {
+        match config.address(lua.value_bytes(m, listen)?) {
+            Some(a) => a,
+            None => return Ok(invalid("operator or status listen address must be HOST:PORT")),
+        }
+    }
+    if i == ADMIN {
+        if !loopback(addr) { return Ok(invalid("admin.listen must be a loopback address")) }
+        if !add_account(m, t, ADMIN, "admin", "RIFT_ADMIN_TOKEN", ALL)? { return Ok(false) }
+    } else if i == WEB {
+        if !flag(lua.get_field(m, t, "api")?, true).unwrap_or(false) {
+            return Ok(invalid("the operator dashboard requires web.api"))
+        }
+        if !tls_files(m, t)? || !operators(m, t)? { return Ok(false) }
+        if !loopback(addr) && NEXT.cert.key_len == 0 { return Ok(invalid("web.tls is required outside loopback")) }
+    }
+    let ui = flag(lua.get_field(m, t, "ui")?, true)
+    let metrics = flag(lua.get_field(m, t, "metrics")?, false)
+    if ui.is_none() || metrics.is_none() { return Ok(invalid("ui and metrics must be boolean flags")) }
+    for j in 0..config.NLISTENERS {
+        if config.overlaps(addr, config.LISTENERS[j].addr) { return Ok(invalid("operator or status address overlaps a Minecraft listener")) }
+    }
+    if let Some(metrics) = config.METRICS {
+        if config.overlaps(addr, metrics) { return Ok(invalid("operator or status address overlaps the metrics listener")) }
+    }
+    for j in 0..i {
+        if let Some(previous) = NEXT.services[j].addr {
+            if config.overlaps(addr, previous) { return Ok(invalid("admin, web and status listeners need distinct addresses")) }
+        }
+    }
+    NEXT.services[i] = Service { addr: Some(addr), ui: i != ADMIN && ui.unwrap(), metrics: metrics.unwrap() }
+    Ok(true)
+}
+
+pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    NEXT = EMPTY
+    for i in 0..3 {
+        let v = lua.get_field(m, t, SERVICES[i])?
+        if !settings(m, v, i)? { return Ok(false) }
+        if RUNNING && !same(NEXT.services[i].addr, LIVE.services[i].addr) {
+            return Ok(invalid("changing admin, web or status listener addresses requires a restart"))
+        }
+    }
+    if RUNNING && (NEXT.cert.key_len == 0) != (LIVE.cert.key_len == 0) {
+        return Ok(invalid("enabling or disabling web TLS requires a restart"))
+    }
+    Ok(true)
+}
+
+pub fn commit() { LIVE = NEXT }

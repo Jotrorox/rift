@@ -1,0 +1,121 @@
+use translate
+use wire
+
+#[test]
+fn trials_bundle_menu_cursor_and_equipment() {
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    enter(&mut down, false)
+    check(&mut up, true, &[21, 255, 7, 255, 255, 0], &[90, 0])
+    check(&mut up, true, &[21, 254, 0, 0, 44, 0], &[102, 44, 0])
+    check(&mut down, true, &[19, 0, 7, 1, 0, 0], &[19, 0, 7, 1, 0, 0])
+    check(&mut down, true, &[90, 0], &[21, 255, 7, 255, 255, 0])
+    check(&mut down, true, &[102, 44, 0], &[21, 254, 0, 0, 44, 0])
+    check(&mut down, true, &[53, 8, 3, 8, 0, 0], &[51, 8, 3, 8, 0, 0])
+    var changed: [u8; >..] = [21, 0, 8, 0, 5]
+    var slot: [u8; >..] = [21, 0, 8, 0, 5]
+    var armor: [u8; >..] = [91, 42, 5]
+    item(&mut changed, 827)
+    item(&mut slot, 805)
+    item(&mut armor, 805)
+    two(&mut down, true, &changed, &slot, &armor)
+    check(&mut down, false, &[15, 8], &[17, 8])
+    check(&mut down, true, &changed, &slot)
+    check(&mut up, true, &slot, &changed)
+    check(&mut down, true, &[18, 152, 1], &[18, 152])
+    check(&mut up, true, &[18, 152], &[18, 152, 1])
+    check(&mut down, false, &[15, 255], &[17, 255, 255, 255, 255, 15])
+    check(&mut up, false, &[17, 255, 255, 255, 255, 15], &[15, 255])
+    reject(&mut down, true, &[102, 128, 128, 2, 0])
+    reject(&mut down, true, &[21, 128, 1, 0, 0, 0, 0])
+    reject(&mut up, false, &[17, 128, 1])
+}
+
+#[test]
+fn trials_bundle_food_and_resistance() {
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    var old: [u8; >..<] = [21, 0, 5, 0, 8, 1]
+    var new: [u8; >..<] = [21, 0, 5, 0, 8, 1]
+    wire.put_varint(&mut old, 989)
+    wire.put_varint(&mut new, 1029)
+    old.extend(&[1, 0, 20, 6, 63, 0, 0, 0, 1, 63, 128, 0, 0, 1])
+    item(&mut old, 805)
+    old.extend(&[1, 5, 1, 20, 0, 1, 1, 0, 63, 0, 0, 0])
+    new.extend(&[3, 0, 21, 6, 63, 0, 0, 0, 1, 22, 63, 128, 0, 0, 1])
+    wire.put_varint(&mut new, 596)
+    new.extend(&[1, 1, 0, 1, 5, 1, 20, 0, 1, 1, 0, 63, 0, 0, 0, 23])
+    item(&mut new, 827)
+    check(&mut up, true, &old, &new)
+    check(&mut down, true, &new, &old)
+    var alternate: [u8; >..] = []
+    alternate.extend(&new[0..10])
+    alternate.extend(&new[new.len() - 6..new.len()])
+    alternate.extend(&new[10..new.len() - 6])
+    check(&mut down, true, &alternate, &old)
+    reject(&mut down, true, &new[0..new.len() - 1])
+    old.clear()
+    new.clear()
+    old.extend(&[50, 0, 8, 1, 1, 1, 0, 21])
+    new.extend(&[52, 0, 8, 1, 1, 1, 0, 25])
+    wire.put_string(&mut new, "minecraft:is_fire")
+    check(&mut up, false, &new, &old)
+    check(&mut down, false, &old, &new)
+    new.clear()
+    new.extend(&[52, 0, 8, 1, 1, 1, 0, 25])
+    wire.put_string(&mut new, "example:magic")
+    check(&mut up, false, &new, &[50, 0, 8, 1, 1, 0, 0])
+}
+
+#[test]
+fn trials_bundle_instrument_registry_order() {
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    var old: [u8; >..] = [21, 0, 5, 0, 8, 1]
+    var new: [u8; >..] = [21, 0, 5, 0, 8, 1]
+    wire.put_varint(&mut old, 1203)
+    wire.put_varint(&mut new, 1246)
+    old.extend(&[1, 0, 40, 1])
+    new.extend(&[1, 0, 50, 5])
+    check(&mut up, true, &old, &new)
+    check(&mut down, true, &new, &old)
+    var registry: [u8; >..] = [7]
+    wire.put_string(&mut registry, "minecraft:instrument")
+    registry.push(2)
+    wire.put_string(&mut registry, "example:trumpet")
+    registry.push(0)
+    wire.put_string(&mut registry, "minecraft:ponder_goat_horn")
+    registry.push(0)
+    check(&mut down, true, &registry, &[], translate.CONFIG)
+    new[new.len() - 1] = 2
+    check(&mut down, true, &new, &old)
+    // The inverse path must send the backend's negotiated holder ID.
+    var raw: [u8; >..] = [50, 0, 8]
+    var target: [u8; >..] = [52, 0, 8]
+    raw.extend(&old[5..old.len()])
+    target.extend(&new[5..new.len()])
+    check(&mut down, false, &raw, &target)
+}
+
+#[test]
+fn trials_bundle_boats_and_arrows() {
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    var boat = entity(10)
+    var oak = entity(85)
+    var spruce = entity(119)
+    check(&mut up, true, &boat, &oak)
+    three(&mut up, true, &[88, 42, 11, 1, 1, 12, 8, 1, 255], &[71, 1, 42], &spruce, &[93, 42, 11, 8, 1, 255])
+    two(&mut down, true, &spruce, &boat, &[88, 42, 11, 1, 1, 255])
+    check(&mut down, true, &[93, 42, 11, 8, 1, 255], &[88, 42, 12, 8, 1, 255])
+    var old = entity(4)
+    var new = entity(6)
+    check(&mut up, true, &old, &new)
+    check(&mut down, true, &new, &old)
+    check(&mut up, true, &[88, 42, 10, 1, 42, 255], &[93, 42, 11, 1, 42, 255])
+    check(&mut down, true, &[93, 42, 10, 8, 1, 11, 1, 42, 255], &[88, 42, 10, 1, 42, 255])
+    var old_fish = entity(86)
+    var fish = entity(104)
+    check(&mut down, true, &fish, &old_fish)
+    check(&mut down, true, b"\x5d\x2a\x11\x04\x05small\xff", &[88, 42, 255])
+}

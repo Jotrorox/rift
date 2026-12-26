@@ -1,0 +1,125 @@
+use str
+use wire
+
+fn clocks_component(r: &mut Reader, pos: usize, raw: i32) -> i32 {
+    if raw < 0 || raw >= (if r.source == 774 { 104 } else { 110 }) { r.bad = true; return 0 }
+    let id = if r.source == 775 { raw } else {
+        raw + (if raw >= 101 { 6 } else if raw >= 94 { 5 } else if raw >= 93 { 4 } else if raw >= 92 { 3 } else if raw >= 42 { 2 } else if raw >= 41 { 1 } else { 0 })
+    }
+    if id == 41 || id == 43 || id == 94 || id == 96 || id == 98 || id == 106 { return -160 }
+    replace_id(r, pos, if r.target == 775 { id } else { sulfur_base(id) })
+    sulfur_shape(id)
+}
+
+// A registry may contain custom entries or put built-ins in another
+// order. Reserve two bytes per known identifier for its actual ID.
+fn clocks_range(t: &mut State, reg: &[u8]) -> usize {
+    for i in 0..CLOCKS_RANGES.len() {
+        let group = &CLOCKS_RANGES[i]
+        if str.eq(group.name, reg) {
+            while t.saved.len() < CLOCKS_KEYS.len() * 2 { t.saved.push(255) }
+            for j in (group.start * 2)..(group.end * 2) { t.saved[j] = 255 }
+            return i
+        }
+    }
+    CLOCKS_RANGES.len()
+}
+
+fn clocks_save(t: &mut State, index: usize, key: &[u8], id: usize) {
+    if index >= CLOCKS_RANGES.len() || id >= 65535 { return }
+    let group = &CLOCKS_RANGES[index]
+    for j in group.start..group.end {
+        if str.eq(key, CLOCKS_KEYS[j]) {
+            t.saved[2 * j] = (id >> 8) as u8
+            t.saved[2 * j + 1] = id as u8
+            return
+        }
+    }
+}
+
+fn clocks_key(r: &Reader, kind: i32, key: &[u8]) -> i32 {
+    for i in 0..CLOCKS_RANGES.len() {
+        let group = &CLOCKS_RANGES[i]
+        if group.kind != kind { continue }
+        for j in group.start..group.end {
+            let name = CLOCKS_KEYS[j]
+            if str.eq(key, name) || str.eq(key, &name[10..name.len()]) {
+                let id = if r.enchantments.len() < CLOCKS_KEYS.len() * 2 { (j - group.start) as i32 } else {
+                    ((r.enchantments[2 * j] as i32) << 8) | r.enchantments[2 * j + 1] as i32
+                }
+                if id == 65535 { return -1 }
+                return id + (if kind == 52 || kind == 53 || kind == 55 { 1 } else { 0 })
+            }
+        }
+        break
+    }
+    -1
+}
+
+fn clocks_either(kind: i32) -> bool {
+    kind == 52 || kind == 53 || kind == 55 || kind == 86 || kind == 108 || kind == 199
+}
+
+// An unknown identifier has no numeric representation. Direct holder
+// sets similarly lack a tag in the older schema. Omit only that field.
+fn clocks_omitted(r: &mut Reader, kind: i32, untrusted: bool) -> i32 {
+    if r.source == 774 && !clocks_either(kind) || r.source == 775 && kind != 24 && kind != 56 { return kind }
+    let pos = r.at
+    if untrusted { let _ = vint(r) }
+    var result = kind
+    if r.source == 774 {
+        if !flag(r) && clocks_key(r, kind, string(r)) < 0 { result = -161 }
+    } else if vint(r) != 0 { result = -162 }
+    r.at = pos
+    result
+}
+
+fn clocks_holder(r: &mut Reader, kind: i32) -> bool {
+    let pos = r.at
+    if r.target == 774 { replace(r, pos, &[1]); return false }
+    if flag(r) { replace(r, pos, &[]); return false }
+    let id = clocks_key(r, kind, string(r))
+    if id < 0 { r.bad = true; return true }
+    replace_id(r, pos, id)
+    true
+}
+
+fn clocks_tag(r: &mut Reader, optional: bool) {
+    let start = r.at
+    if optional && !flag(r) { return }
+    if r.source == 774 {
+        replace(r, r.at, &[0])
+        let _ = string(r)
+    } else {
+        let pos = r.at
+        let n = vint(r)
+        if n == 0 { replace(r, pos, &[]); let _ = string(r) } else {
+            if !optional { r.bad = true; return }
+            r.at = pos
+            holder_set(r, Registry.Plain)
+            replace(r, start, &[0])
+        }
+    }
+}
+
+#[recursive(max_depth = 144)]
+fn clocks_template(r: &mut Reader, depth: usize, optional: bool = false) {
+    if depth >= 32 || r.bad { r.bad = true; return }
+    let start = r.at
+    if r.source == 775 && optional && !flag(r) { return }
+    let first = vint(r)
+    if r.source == 774 && optional && first == 0 { return }
+    let second = vint(r)
+    let id = if r.source == 774 { second } else { first }
+    let n = if r.source == 774 { first } else { second }
+    let mapped = remap(r, Registry.Item, id)
+    if r.bad || mapped < 0 || n <= 0 { r.bad = true; return }
+    if !r.suppress {
+        flush_to(r, start)
+        if r.target == 775 && optional { r.out.push(1) }
+        wire.put_varint(r.out, if r.target == 775 { mapped } else { n })
+        wire.put_varint(r.out, if r.target == 775 { n } else { mapped })
+        r.mark = r.at
+    }
+    components(r, true, false, depth)
+}

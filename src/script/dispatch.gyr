@@ -1,0 +1,160 @@
+// Every runtime entry point shares one invocation path. The context and
+// reply handler stay local to the turn. No Lua reference outlives its mark.
+use bus
+use config
+use exec.event
+use lua
+use lua.HostValue
+use plugins
+use presentation
+
+enum Reply { Hook, Command, Suggest, Timer, Console, Http }
+enum Invocation {
+    Pass,
+    Handled,
+    Denied,
+    Chain(usize, HostValue),
+    Single(Reply, HostValue, HostValue),
+}
+const HANDLED: Answer = Answer { handled: true, ..NO_ANSWER }
+
+fn evaluate(m: &mut lua.VM, rt: &mut Runtime, call: Invocation, slot: usize, out: &mut [u8; >..]) -> Result<Answer, lua.Error> {
+    let (reply, first, direct, ctx) = match call {
+        Invocation.Pass => return Ok(NO_ANSWER),
+        Invocation.Handled => return Ok(HANDLED),
+        Invocation.Denied => {
+            var a = HANDLED
+            a.text.extend("You do not have permission to use this command.")
+            return Ok(a)
+        }
+        Invocation.Chain(kind, value) => (Reply.Hook, kind, HostValue.Nil, value),
+        Invocation.Single(mode, callback, value) => (mode, EVENTS, callback, value),
+    }
+    var kind = first
+    var index: usize = 0
+    var steps: u64 = 150000
+    loop {
+        var callback = direct
+        if reply == Reply.Hook {
+            if index == rt.counts[kind] {
+                if kind != LOGIN { return Ok(NO_ANSWER) }
+                // A login decision skips the initial-server chain.
+                kind = INITIAL
+                index = 0
+                steps = 150000
+                continue
+            }
+            callback = lua.table_get(m, rt.handlers, key_at(kind, index))?
+            index += 1
+        }
+        if steps == 0 { return Err(error("hook instruction limit")) }
+        lua.set_step_limit(m, steps)
+        config.CALLBACKS += 1
+        let step = lua.call_value(m, callback, &[ctx], out)?
+        let n = finish(m, rt, step, out)?
+        if n > 1 && (reply == Reply.Console || reply == Reply.Http) {
+            return Err(error("a plugin callback must return at most one result"))
+        }
+        let value = if n == 0 || reply == Reply.Timer { HostValue.Nil } else { lua.result_value(m, 0)? }
+        match reply {
+            Reply.Timer => return Ok(HANDLED),
+            Reply.Suggest => { suggestion_result(m, value, slot)?; return Ok(HANDLED) }
+            Reply.Console => { console_result(m, value, slot)?; return Ok(HANDLED) }
+            Reply.Http => { http_result(m, value, slot)?; return Ok(HANDLED) }
+            Reply.Command => {
+                var a = decide(m, value, COMMAND)?
+                a.handled = true
+                return Ok(a)
+            }
+            Reply.Hook => {
+                if kind == STATUS {
+                    if !is_nil(value) && override(m, value, &mut PATCH[slot])? { return Ok(HANDLED) }
+                } else {
+                    let a = decide(m, value, kind)?
+                    if a.handled { return Ok(a) }
+                }
+            }
+        }
+        steps -= lua.steps_used(m).min(steps)
+    }
+}
+
+enum Source { Session, Operator, Timer, Local, Bus, Screen }
+
+fn observer(m: &mut lua.VM, source: Source) -> Result<Invocation, lua.Error> {
+    match source {
+        Source.Local => {
+            let notice = match config.take_notice() { Some(v) => v, None => return Ok(Invocation.Pass) }
+            plugins.notify(&notice)
+            if notice.audience & 1 == 0 { return Ok(Invocation.Pass) }
+            let t = lua.new_table(m)?
+            put(m, t, "subject", config.PLAYER_SUBJECT)?
+            put(m, t, "payload_json", &notice.payload)?
+            Ok(Invocation.Chain(LOCAL_EVENT, t))
+        }
+        Source.Bus => {
+            if !bus.pending() { return Ok(Invocation.Pass) }
+            let t = bus.receive(m)?
+            let _ = plugins.message(m, t)?
+            Ok(Invocation.Chain(MESSAGE, t))
+        }
+        Source.Screen => {
+            if !presentation.pending() { return Ok(Invocation.Pass) }
+            let owner = presentation.event_owner()
+            let (t, menu) = presentation.receive(m)?
+            if owner > 0 { plugins.click(m, owner, t, menu)?; return Ok(Invocation.Pass) }
+            Ok(Invocation.Chain(if menu { MENU } else { DIALOG }, t))
+        }
+        _ => Ok(Invocation.Pass),
+    }
+}
+
+// Service up to eight sessions and one item from every other source per
+// turn so a busy command, event stream or repeating timer cannot starve
+// another source. No caller waits after its answer has been published.
+fn poll(m: &mut lua.VM, rt: &mut Runtime) -> bool {
+    let sources = [Source.Operator, Source.Timer, Source.Local, Source.Bus, Source.Screen]
+    var sessions = true
+    for i in 0..8 + sources.len() {
+        let source = if i < 8 { Source.Session } else { sources[i - 8] }
+        let mark = lua.value_mark(m)
+        let (slot, job) = match source {
+            Source.Session => {
+                if !sessions { continue }
+                let k = next_slot()
+                if k == SLOTS { sessions = false; continue }
+                (k, player_call(m, rt, k))
+            }
+            Source.Operator => {
+                plugins.background(m)
+                let op = match plugins.extension() {
+                    Some(v) => v,
+                    None => { let _ = lua.release_values(m, mark); continue }
+                }
+                (op.slot, if op.console { console_callback(m, rt, &op) } else { http_callback(m, rt, &op) })
+            }
+            Source.Timer => (config.NONE, tick(m, rt)),
+            _ => (config.NONE, observer(m, source)),
+        }
+        var out: [u8; >..] = []
+        let outcome = match job { Ok(call) => evaluate(m, rt, call, slot, &mut out), Err(e) => Err(e) }
+        let answer = match outcome {
+            Ok(a) => a,
+            Err(e) => {
+                if source == Source.Operator { plugins.extension_error(slot) }
+                failed(&e)
+                FAILURE
+            }
+        }
+        rt.subject.clear()
+        rt.server.clear()
+        let _ = lua.release_values(m, mark)
+        output(&out)
+        if source == Source.Session {
+            ASKS[slot].a = answer
+            ASKS[slot].state = ANSWERED
+            event.wake_set(ASKS[slot].who)
+        }
+    }
+    sessions || bus.pending() || presentation.pending() || plugins.extension_pending() || config.notices()
+}

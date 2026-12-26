@@ -1,0 +1,194 @@
+// State slots 0 and 1 retain the last-seen window, 2 marks a known
+// player entity and 3 marks an external dimension name table.
+// Configuration and play changes between 1.20.4 and 1.20.6. Handle
+// responses and packets that have no peer before writing any packet ID.
+use link.Fault
+use os.clock
+use str
+use wire
+
+fn armored_changed(source: i32, phase: u8, down: bool, id: i32, kind: i32) -> bool {
+    if kind < 0 { return true }
+    if phase == CONFIG { return down && (kind == 2 || kind == 5 || kind == 9) }
+    if !down {
+        return kind == 4 || kind == 12 || kind == 13 || kind == 43 || kind == 47 ||
+            source == 766 && (id == 3 || id == 5 || id == 6)
+    }
+    match kind {
+        1 | 4 | 7 | 8 | 9 | 17 | 19 | 20 | 21 | 22 | 30 | 32 | 33 | 37 | 38 | 39 | 41 | 42 | 43 |
+            49 | 64 | 65 | 69 | 71 | 73 | 86 | 89 | 101 | 102 | 103 | 112 | 113 | 114 | 115 | 116 => true,
+        _ => false,
+    }
+}
+
+fn armored_new(t: &mut State, r: &mut Reader, phase: u8, down: bool, id: i32, kind: i32, mapped: i32, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if !down {
+        if phase == PLAY && r.source == 766 && id >= 3 && id <= 6 {
+            armored_commands_up(t, r, id)
+        } else if mapped < 0 {
+            // The older backend never asked for a cookie, a known-pack
+            // selection or debug-sample subscriptions.
+            r.suppress = true
+            r.at = r.end
+        } else {
+            // The 765 command always includes the timestamp, signatures
+            // and last-seen window of a 766 signed command.
+            wire.put_varint(r.out, if kind == 4 { 5 } else { mapped })
+            match kind {
+                4 => { r.at = r.end }
+                12 => armored_button(r),
+                13 => armored_click(r),
+                43 => { for _i in 0..2 { if flag(r) { let _ = armored_id(r, ArmoredSet.Effect) } } }
+                47 => { skip(r, 2); armored_stack(r) }
+                _ => { r.bad = true }
+            }
+        }
+        return Ok(())
+    }
+    if mapped < 0 {
+        r.suppress = true
+        if id == (if phase == CONFIG { 0 } else { 22 }) {
+            armored_cookie(t, r, false, phase)?
+        } else if id == (if phase == CONFIG { 10 } else { 107 }) {
+            armored_cookie(t, r, true, phase)?
+        } else if id == (if phase == CONFIG { 11 } else { 115 }) {
+            armored_transfer(r, phase)
+        } else if phase == CONFIG && id == 14 {
+            // Request the full entries rather than assuming pack contents.
+            r.at = r.end
+            respond(t, &[7, 0])?
+        } else {
+            // Reset chat, debug samples and projectile acceleration have
+            // no equivalent on a 765 client.
+            r.at = r.end
+        }
+        return Ok(())
+    }
+    if phase == CONFIG {
+        if kind == 5 {
+            r.suppress = true
+            armored_registry(t, r, cuts)?
+        } else {
+            // Flush a partial registry set before the first tag references
+            // it, or immediately before finishing configuration.
+            if r.target == 765 && t.registries != 0 { armored_flush(t, r.out, cuts)? }
+            wire.put_varint(r.out, mapped)
+            if kind == 9 { armored_tags(r) }
+        }
+        return Ok(())
+    }
+    wire.put_varint(r.out, mapped)
+    match kind {
+        20 => armored_window_data(t, r),
+        32 => {
+            let event = byte(r)
+            let value = int32(r) as u32
+            if event == 3 { armored_reach(t, r, cuts, value >= 0x3f000000 && value < 0x3fc00000) }
+        }
+        33 => {
+            skip(r, 1)
+            let pos = r.at
+            let n = vint(r)
+            if n < 0 || n >= 2147483647 { return Err(Fault.Invalid) }
+            replace_id(r, pos, if r.target == 766 { (n - 1).max(0) } else { n + 1 })
+            skip(r, 4)
+        }
+        41 | 69 => armored_join(t, r, kind == 41, cuts)?,
+        65 | 114 => armored_effect(r, kind == 114),
+        73 => {
+            armored_text(r)
+            if flag(r) { skip(r, count(r)) }
+            let pos = r.at
+            if r.source == 765 { t.immediate = flag(r); replace(r, pos, &[]) } else { replace(r, pos, &[if t.immediate { 1 } else { 0 }]) }
+        }
+        103 => {
+            t.slots[0] = 0
+            t.slots[1] = 0
+            t.slots[2] = 0
+            t.tracked.clear()
+        }
+        113 => armored_attributes(r),
+        _ => armored_shared(t, r, kind),
+    }
+    Ok(())
+}
+
+fn armored_button(r: &mut Reader) {
+    for _i in 0..2 {
+        let start = r.at
+        if r.source == 765 {
+            let v = byte(r) as i8 as i32
+            replace_id(r, start, v)
+        } else {
+            let v = vint(r) as u8
+            replace(r, start, &[v])
+        }
+    }
+}
+
+fn armored_transfer(r: &mut Reader, phase: u8) {
+    let host = string(r, 255)
+    let port = vint(r)
+    if !done(r) { r.bad = true; return }
+    var reason: [u8; >..] = []
+    reason.extend("The server requested a transfer to ")
+    reason.extend(host)
+    reason.push(b':')
+    str.push_i32(&mut reason, port)
+    reason.extend(". Transfers require Minecraft 1.20.5 or later.")
+    wire.put_varint(r.out, if phase == CONFIG { 1 } else { 27 })
+    r.out.push(8)
+    if !wire.mutf(r.out, &reason) { r.bad = true }
+}
+
+fn armored_u64(out: &mut [u8; >..], value: u64) {
+    put_bits(out, (value >> 32) as u32)
+    put_bits(out, value as u32)
+}
+
+fn armored_offset(a: i32, b: i32) -> i32 {
+    if b < 0 { a } else if b > 2147483647 - a { 2147483647 } else { a + b }
+}
+
+// A plain 766 command carries no last-seen update. Reuse the last
+// acknowledged bitset and a zero offset. Hold standalone updates until a
+// signed packet moves the window, or until a whole new window is available.
+fn armored_commands_up(t: &mut State, r: &mut Reader, id: i32) {
+    if id == 3 {
+        let offset = vint(r)
+        if offset < 0 { r.bad = true; return }
+        t.slots[0] = armored_offset(t.slots[0], offset)
+        r.suppress = true
+        if t.slots[0] >= 40 {
+            wire.put_varint(r.out, 3)
+            wire.put_varint(r.out, t.slots[0] - 20)
+            t.slots[0] = 20
+            t.slots[1] = 0
+        }
+        return
+    }
+    wire.put_varint(r.out, if id == 6 { 5 } else { 4 })
+    let _ = string(r, if id == 6 { 256 } else { 32767 })
+    if id == 4 {
+        t.clock = t.clock.max((clock.realtime_ns() / 1000000) as i64)
+        flush_to(r, r.at)
+        armored_u64(r.out, t.clock as u64)
+        armored_u64(r.out, 0)
+        r.out.extend(&[0, 0, (t.slots[1] >> 16) as u8, (t.slots[1] >> 8) as u8, t.slots[1] as u8])
+        return
+    }
+    let timestamp = ((int32(r) as u32 as u64) << 32) | int32(r) as u32 as u64
+    t.clock = t.clock.max(timestamp as i64)
+    skip(r, 8)
+    if id == 6 {
+        if flag(r) { skip(r, 256) }
+    } else {
+        for _i in 0..count(r, 8) { let _ = string(r, 16); skip(r, 256) }
+    }
+    let start = r.at
+    let offset = vint(r)
+    if offset < 0 { r.bad = true; return }
+    replace_id(r, start, armored_offset(t.slots[0], offset))
+    t.slots[0] = 0
+    t.slots[1] = ((int16(r) as i32) << 8) | byte(r) as i32
+}

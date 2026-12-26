@@ -1,0 +1,73 @@
+// Probes are independent so one hanging destination does not block the rest.
+// Old probe results are discarded if the address changed during the await.
+use config
+use control
+use exec.full.{join, with_timeout}
+use fmt
+use hal.timer
+use managed
+use os.clock
+use policy
+
+static var FAILURES: [usize; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+static var SUCCESSES: [usize; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+
+fn record(i: usize, ok: bool) {
+    var healthy = control.HEALTHY[i]
+    if ok {
+        FAILURES[i] = 0
+        if SUCCESSES[i] < policy.CURRENT.success_threshold { SUCCESSES[i] += 1 }
+        if SUCCESSES[i] >= policy.CURRENT.success_threshold { healthy = true }
+    } else {
+        SUCCESSES[i] = 0
+        if FAILURES[i] < policy.CURRENT.fail_threshold { FAILURES[i] += 1 }
+        if FAILURES[i] >= policy.CURRENT.fail_threshold { healthy = false }
+    }
+    if healthy != control.HEALTHY[i] {
+        control.HEALTHY[i] = healthy
+        fmt.eprintln("rift: backend {} is {}", &config.BACKENDS[i].name, if healthy { "healthy" } else { "unhealthy" })
+    }
+}
+
+async fn probe(i: usize, revision: u64) {
+    let ms = policy.CURRENT.probe_ms as u64
+    let dest = config.BACKENDS[i]
+    let ok = match await with_timeout(ms.ms(), config.dial(&dest)) {
+        Ok(Ok(s)) => { s.close(); true }
+        Ok(Err(_)) => false,
+        Err(_) => false,
+    }
+    if revision == config.REVISION { record(i, ok) }
+}
+
+async fn monitor(lane: usize) {
+    var revision: u64 = 0
+    var next: u64 = 0
+    while !control.DRAINING {
+        if revision != config.REVISION {
+            revision = config.REVISION
+            next = 0
+            for i in 0..config.NBACKENDS {
+                if i % 8 == lane {
+                    FAILURES[i] = 0
+                    SUCCESSES[i] = 0
+                    control.HEALTHY[i] = true
+                }
+            }
+        }
+        let now = clock.monotonic_us() / 1000
+        if policy.CURRENT.health_ms > 0 && now >= next {
+            for i in 0..config.NBACKENDS {
+                if revision != config.REVISION || control.DRAINING { break }
+                if i % 8 == lane && !managed.owns(i) && !managed.delegated(i) { await probe(i, revision) }
+            }
+            next = now + policy.CURRENT.health_ms as u64
+        }
+        await timer.after(100.ms())
+    }
+}
+
+// Eight independent futures share one executor task and one timer queue.
+async fn pair(n: usize) { let _ = await join(monitor(n), monitor(n + 1)) }
+async fn four(n: usize) { let _ = await join(pair(n), pair(n + 2)) }
+pub async fn run() { let _ = await join(four(0), four(4)) }

@@ -1,0 +1,80 @@
+// Packet bodies here and in inspect() include a VarInt id, without their
+// compression or length envelopes.
+use ids
+use players
+use wire
+
+pub enum Action {
+    Forward,
+    Drop,
+    Replace, // clientbound packet in out
+    Reply, // serverbound packet in out
+    Compression(i32), // backend-only play threshold change on 1.8
+    Join,
+    Respawn,
+    Reconfigure,
+    Disconnect,
+}
+
+fn channel(protocol: i32) -> &[u8] {
+    if protocol < 393 { "BungeeCord" } else { "bungeecord:main" }
+}
+
+pub fn register(protocol: i32, out: &mut [u8; >..]) {
+    wire.put_varint(out, play(protocol).to_server)
+    wire.put_string(out, if protocol < 393 { "REGISTER" } else { "minecraft:register" })
+    out.extend(channel(protocol))
+}
+
+// Configuration has custom payloads in both directions, with different
+// packet ids. Never expose a backend's early bridge requests to a client.
+pub fn reserved_configuration(protocol: i32, packet: &[u8]) -> bool {
+    protocol >= 764 && reserved_payload(packet, if protocol < 766 { 0 } else { 1 })
+}
+
+fn reserved_payload(packet: &[u8], id: i32) -> bool {
+    var r = wire.reader()
+    if wire.varint(packet, &mut r) != id { return false }
+    let (a, b) = wire.string(packet, &mut r, 32767)
+    !r.bad && bungee_channel(&packet[a..b])
+}
+
+// Protocol 47 also permits Set Compression in play. The packet itself uses
+// the previous threshold. The next backend frame uses the new one, even
+// when both frames arrived in a single socket read.
+fn play_threshold(packet: &[u8], r: &mut wire.Reader) -> Option<i32> {
+    let value = wire.varint(packet, r)
+    if r.bad || r.at != packet.len() { return None }
+    Some(if value < 0 { -1 } else { value })
+}
+
+pub fn down(protocol: i32, slot: usize, packet: &[u8], bungee: bool, out: &mut [u8; >..]) -> Action {
+    var r = wire.reader()
+    let id = wire.varint(packet, &mut r)
+    if r.bad || id < 0 { return Action.Drop }
+    if protocol == 47 && id == 0x46 {
+        return match play_threshold(packet, &mut r) {
+            Some(value) => Action.Compression(value),
+            None => Action.Drop,
+        }
+    }
+    let codes = play(protocol)
+    if id == codes.join || id == codes.respawn || id == codes.event {
+        observe_world(protocol, slot, packet, id == codes.join)
+        if id == codes.join { return Action.Join }
+        if id == codes.respawn { return Action.Respawn }
+        return Action.Forward
+    }
+    if bungee && id == codes.to_client { return bridge(protocol, slot, packet, &mut r, out) }
+    if id == codes.tree && command_tree(protocol, packet, out) { return Action.Replace }
+    let mapping = ids.find(protocol).unwrap_or(ids.NONE)
+    if id == mapping.disconnect { return Action.Disconnect }
+    if id == mapping.start_configuration && r.at == packet.len() { return Action.Reconfigure }
+    if slot < players.MAX {
+        if protocol >= 762 && id == 0 { OPEN[slot] = !OPEN[slot] }
+        if protocol < 764 && id == legacy(protocol).boss && !observe_boss(slot, &packet[r.at..packet.len()]) {
+            return Action.Drop
+        }
+    }
+    Action.Forward
+}

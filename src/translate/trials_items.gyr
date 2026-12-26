@@ -1,0 +1,253 @@
+// ItemStack and ItemCost use a component patch and a full component map,
+// respectively. Work in the source layout so a dropped component can be
+// consumed safely even when it contains more stacks.
+use fmt.float
+use str
+use wire
+
+#[recursive(max_depth = 144)]
+fn trials_stack(r: &mut Reader, depth: usize) {
+    if depth >= 32 || r.bad {
+        r.bad = true
+        return
+    }
+    let quantity = vint(r)
+    if quantity < 0 { r.bad = true }
+    if quantity <= 0 { return }
+    let item = registry_id(r, Registry.Item)
+    trials_components(r, true, item, depth)
+}
+
+fn trials_cost(r: &mut Reader) {
+    let item = registry_id(r, Registry.Item)
+    if vint(r) <= 0 { r.bad = true }
+    trials_components(r, false, item, 0)
+}
+
+// Component numbers below refer to 1.21.3. A fire-resistant marker
+// becomes a damage-resistance tag when crossing into that version.
+fn trials_kind(r: &Reader, raw: i32) -> i32 {
+    if r.source >= 768 { return raw }
+    let id = if raw >= 42 && r.source == 766 { raw + 1 } else { raw }
+    if id < 7 { id } else if id <= 20 { id + 1 } else if id == 21 { 25 } else if id == 22 { 26 } else { id + 10 }
+}
+
+fn trials_key(r: &mut Reader, id: i32) -> i32 {
+    if id < 0 || id >= (if r.source == 766 { 56 } else if r.source == 767 { 57 } else { 67 }) {
+        r.bad = true
+        return -1
+    }
+    trials_data_component_type_id(r.source, r.target, id)
+}
+
+#[recursive(max_depth = 144)]
+fn trials_components(r: &mut Reader, patch: bool, item: i32, depth: usize) {
+    let p = r.at
+    let adds = count(r, 256)
+    let add_pos = reserve(r, p)
+    let q = r.at
+    let removes = if patch { count(r, 256) } else { 0 }
+    let del_pos = if patch { reserve(r, q) } else { 0 }
+    var kept: usize = 0
+    var deleted: usize = 0
+    var food = TrialsFood { nutrition: 0, end: 0, seconds: 0, effects: 0, remainder: 0 }
+    for _i in 0..adds {
+        let start = r.at
+        let raw = vint(r)
+        let id = trials_key(r, raw)
+        if r.bad { return }
+        let kind = trials_kind(r, raw)
+        if r.source == 768 && r.target == 767 && kind >= 21 && kind <= 23 {
+            // The three patches may arrive in any order. Coalesce them
+            // after reading the rest of the map.
+            trials_defer_food(r, &mut food, kind, depth)
+            replace(r, start, &[])
+        } else if id < 0 {
+            let outer = r.suppress
+            r.suppress = true
+            trials_value(r, raw, depth)
+            r.suppress = outer
+            replace(r, start, &[])
+        } else if r.source == 768 && r.target == 767 && kind == 25 {
+            let tag = string(r)
+            if str.eq(tag, "minecraft:is_fire") || str.eq(tag, "is_fire") {
+                replace_id(r, start, id)
+                kept += 1
+            } else { replace(r, start, &[]) }
+        } else if kind == 14 && r.source == 769 && r.target == 768 && r.at < r.end && r.bytes[r.at] == 0 {
+            // A model based solely on flags, strings or colours has no
+            // numeric model ID on 1.21.3.
+            component(r, 14, depth)
+            replace(r, start, &[])
+        } else {
+            if id != raw { replace_id(r, start, id) }
+            kept += 1
+            if kind == 21 && r.source == 767 && r.target == 768 {
+                kept += trials_split_food(r, item, depth)
+            } else { trials_value(r, raw, depth) }
+        }
+        if r.bad { return }
+    }
+    if food.nutrition != 0 && !r.suppress {
+        trials_merge_food(r, &food, depth)
+        kept += 1
+    }
+    for _i in 0..removes {
+        let start = r.at
+        let raw = vint(r)
+        let id = trials_key(r, raw)
+        if r.bad { return }
+        if id < 0 { replace(r, start, &[]) } else {
+            if id != raw { replace_id(r, start, id) }
+            deleted += 1
+        }
+    }
+    if patch { finish_count(r, del_pos, deleted) }
+    finish_count(r, add_pos, kept)
+}
+
+#[recursive(max_depth = 144)]
+fn trials_model(r: &mut Reader) {
+    let p = r.at
+    if r.source < 769 {
+        let id = vint(r)
+        if r.target >= 769 {
+            let bits = float.f32_bits(id as f32)
+            replace(r, p, &[1, (bits >> 24) as u8, (bits >> 16) as u8, (bits >> 8) as u8, bits as u8, 0, 0, 0])
+        }
+    } else if r.target < 769 {
+        let size = count(r)
+        if size == 0 {
+            r.bad = true
+            return
+        }
+        let first = angle(r)
+        skip(r, (size - 1) * 4)
+        for _i in 0..count(r) {
+            let _ = flag(r)
+            if r.bad { return }
+        }
+        for _i in 0..count(r) {
+            let _ = string(r)
+            if r.bad { return }
+        }
+        skip(r, count(r) * 4)
+        let model: i32 = if first >= 2147483648.0 { 2147483647 } else if first <= -2147483648.0 { -2147483647 - 1 } else { first as i32 }
+        replace_id(r, p, model)
+    } else { component(r, 14, 0) }
+}
+
+fn trials_predicate(r: &mut Reader) {
+    if flag(r) { holder_set(r, Registry.Block) }
+    if flag(r) {
+        for _i in 0..count(r) {
+            let _ = string(r)
+            if flag(r) { let _ = string(r) } else {
+                if flag(r) { let _ = string(r) }
+                if flag(r) { let _ = string(r) }
+            }
+            if r.bad { return }
+        }
+    }
+    if flag(r) { nbt(r) }
+}
+
+fn trials_consumable(r: &mut Reader) {
+    skip(r, 4)
+    let p = r.at
+    let animation = vint(r)
+    if animation < 0 || animation > (if r.source < 769 { 9 } else { 10 }) { r.bad = true }
+    if animation == 10 && r.target < 769 { replace_id(r, p, 0) }
+    sound_event(r)
+    let _ = flag(r)
+    for _i in 0..count(r) {
+        consume_effect(r)
+        if r.bad { return }
+    }
+}
+
+fn trials_potion(r: &mut Reader) {
+    if flag(r) { let _ = vint(r) }
+    if flag(r) { skip(r, 4) }
+    for _i in 0..count(r) {
+        mob_effect(r)
+        if r.bad { return }
+    }
+    let name = r.at
+    if r.source >= 768 && flag(r) { let _ = string(r) }
+    if r.source >= 768 && r.target < 768 { replace(r, name, &[]) }
+    if r.target >= 768 && r.source < 768 { replace(r, name, &[0]) }
+}
+
+// The 1.21.5 value visitor can read fields whose wire layout remained
+// unchanged. Its IDs are shifted by the new components in that release.
+#[recursive(max_depth = 144)]
+fn trials_value(r: &mut Reader, raw_component_id: i32, depth: usize) {
+    if depth >= 32 || r.bad {
+        r.bad = true
+        return
+    }
+    let kind = trials_kind(r, raw_component_id)
+    match kind {
+        0 | 1 | 2 | 3 | 5 | 6 | 7 | 8 | 9 | 27 | 29 | 30 | 31 | 32 => component(r, kind, depth),
+        4 | 19 => { let _ = flag(r) }
+        10 | 33 => trials_enchantments(r),
+        11 | 12 => {
+            for _i in 0..count(r) {
+                trials_predicate(r)
+                if r.bad { return }
+            }
+            let _ = flag(r)
+        }
+        13 => trials_attributes(r, true),
+        14 => trials_model(r),
+        15 | 16 | 18 => {}
+        17 | 20 | 24 => component(r, kind - 1, depth),
+        21 => trials_food(r, depth),
+        22 => trials_consumable(r),
+        23 => trials_stack(r, depth + 1),
+        25 => {
+            if r.source >= 768 { let _ = string(r) } else if r.target >= 768 { replace(r, r.at, "\x11minecraft:is_fire") }
+        }
+        26 => {
+            for _i in 0..count(r) {
+                holder_set(r, Registry.Block)
+                if flag(r) { skip(r, 4) }
+                if flag(r) { let _ = flag(r) }
+                if r.bad { return }
+            }
+            skip(r, 4)
+            let _ = vint(r)
+        }
+        28 => {
+            let _ = vint(r)
+            sound_event(r)
+            if flag(r) { let _ = string(r) }
+            if flag(r) { let _ = string(r) }
+            if flag(r) { holder_set(r, Registry.Entity) }
+            for _i in 0..3 { let _ = flag(r) }
+        }
+        34 => {
+            skip(r, 4)
+            let _ = flag(r)
+        }
+        35 | 36 | 37 | 38 => component(r, kind + 1, depth),
+        39 | 40 | 62 => {
+            for _i in 0..count(r, if kind == 62 { 256 } else { 8388608 }) {
+                trials_stack(r, depth + 1)
+                if r.bad { return }
+            }
+        }
+        41 => trials_potion(r),
+        42 | 43 | 44 | 46 | 47 | 48 | 49 => component(r, kind + 2, depth),
+        45 => trials_trim(r),
+        50 => trials_instrument(r),
+        51 => { let _ = vint(r) }
+        52 => {
+            component(r, 55, depth)
+            let _ = flag(r)
+        }
+        53 | 54 | 55 | 56 | 57 | 58 | 59 | 60 | 61 | 63 | 64 | 65 | 66 => component(r, kind + 4, depth),
+        _ => { r.bad = true }
+    }
+}

@@ -1,0 +1,225 @@
+// Consume client-side container predictions. Never pass a menu slot, a
+// claimed stack or its count to the backend or a Lua handler.
+use os.clock
+use players
+use str
+use wire
+
+fn bounded_count(d: &[u8], r: &mut wire.Reader, max: i32) -> usize {
+    let n = wire.varint(d, r)
+    if n < 0 || n > max { r.bad = true; return 0 }
+    n as usize
+}
+
+// From 1.21.5 every component carried on a click is just an ID and a hash.
+fn skip_hashed(d: &[u8], r: &mut wire.Reader) {
+    let present = wire.u8_(d, r)
+    if present == 0 { return }
+    if present != 1 { r.bad = true; return }
+    let _ = wire.varint(d, r)
+    let _ = wire.varint(d, r)
+    let added = bounded_count(d, r, 256)
+    for _i in 0..added {
+        let _ = wire.varint(d, r)
+        let _ = wire.take(d, r, 4)
+    }
+    let removed = bounded_count(d, r, 256)
+    for _i in 0..removed { let _ = wire.varint(d, r) }
+}
+
+fn skip_profile_item(d: &[u8], r: &mut wire.Reader) {
+    if wire.u8_(d, r) != 0 { let _ = wire.string(d, r, 64) }
+    if wire.u8_(d, r) != 0 { let _ = wire.take(d, r, 16) }
+    let n = bounded_count(d, r, 16)
+    for _i in 0..n {
+        let _ = wire.string(d, r, 256)
+        let _ = wire.string(d, r, 32767)
+        if wire.u8_(d, r) != 0 { let _ = wire.string(d, r, 1024) }
+    }
+}
+
+// 1.20.5..1.21.4 echo full component patches. Decode all the components
+// a menu can create. A stack with unknown metadata in the inventory rows
+// still triggers a refresh but cannot fire a button.
+fn skip_patch(d: &[u8], r: &mut wire.Reader, protocol: i32) {
+    let count = bounded_count(d, r, 127)
+    if count == 0 { return }
+    let _ = wire.varint(d, r)
+    let added = bounded_count(d, r, 256)
+    let removed = bounded_count(d, r, 256)
+    let ids = item_ids(protocol)
+    for _i in 0..added {
+        let kind = wire.varint(d, r)
+        if r.bad || kind < 0 { r.bad = true; return }
+        if kind == ids.name { skip_tag(d, r) } else if kind == ids.lore {
+            let n = bounded_count(d, r, 256)
+            for _j in 0..n { skip_tag(d, r) }
+        } else if kind == ids.profile { skip_profile_item(d, r) } else if kind == ids.glint { let _ = wire.u8_(d, r) } else if kind == ids.item_model { let _ = wire.string(d, r, 32767) } else if kind == ids.dyed { let _ = wire.take(d, r, 5) } else if kind == ids.attributes {
+            if wire.varint(d, r) != 0 { r.bad = true; return }
+            let _ = wire.u8_(d, r)
+        } else if kind == ids.model {
+            if protocol < 769 { let _ = wire.varint(d, r) } else {
+                for j in 0..4 {
+                    let n = bounded_count(d, r, 256)
+                    if j == 2 { for _k in 0..n { let _ = wire.string(d, r, 32767) } } else { let _ = wire.take(d, r, if j == 1 { n } else { n * 4 }) }
+                }
+            }
+        } else if kind != ids.hide && kind != ids.hide_all { r.bad = true; return }
+    }
+    for _i in 0..removed { let _ = wire.varint(d, r) }
+}
+
+fn skip_stack(d: &[u8], r: &mut wire.Reader, protocol: i32) {
+    if protocol >= 770 { skip_hashed(d, r); return }
+    if protocol >= 766 { skip_patch(d, r, protocol); return }
+    if protocol >= 404 {
+        let present = wire.u8_(d, r)
+        if present == 0 { return }
+        if present != 1 || wire.varint(d, r) < 0 { r.bad = true; return }
+    } else if read16(d, r) == 65535 { return }
+    let _ = wire.u8_(d, r)
+    if protocol < 393 { let _ = read16(d, r) }
+    let tag = wire.u8_(d, r)
+    if tag != 0 {
+        if tag != 10 { r.bad = true; return }
+        if protocol < 764 { skip_utf(d, r) }
+        skip_payload(d, r, tag, 0)
+    }
+}
+
+fn click_kind(mode: i32, button: u8) -> Option<usize> {
+    if mode == 0 && button < 2 { return Some(button as usize) }
+    if mode == 1 && button < 2 { return Some(2 + button as usize) }
+    if mode == 2 && button < 9 { return Some(4) }
+    if mode == 2 && button == 40 { return Some(5) }
+    if mode == 3 && button == 2 { return Some(6) }
+    if mode == 4 && button < 2 { return Some(7 + button as usize) }
+    None
+}
+
+fn claimed(out: &mut [u8; >..], protocol: i32) {
+    if protocol < 404 { be16(out, 1) } else { out.extend(&[1, 1]) }
+    out.push(99)
+    if protocol < 393 { be16(out, 0) }
+    out.push(0)
+}
+
+// Slot -1 is the gap between inventory cells. With an out-of-date state
+// ID this requests an authoritative refresh without moving any real item.
+// In the older transaction protocol the rejected action needs an ACK.
+fn request_inventory(slot: usize, protocol: i32, ids: &ScreenIds) {
+    let now = clock.monotonic_us()
+    if now < INVENTORY_AT[slot] { return }
+    var out: [u8; >..] = []
+    wire.put_varint(&mut out, ids.click)
+    out.push(0)
+    if protocol >= 756 { wire.put_varint(&mut out, -1) }
+    be16(&mut out, 65535)
+    out.push(0)
+    if protocol < 755 { be16(&mut out, 65535) }
+    out.push(0)
+    if protocol >= 756 { out.extend(&[0, 0]) } else if protocol == 755 {
+        out.push(46)
+        for i in 0..46 { be16(&mut out, i as u16); claimed(&mut out, protocol) }
+        claimed(&mut out, protocol)
+    } else { claimed(&mut out, protocol) }
+    if players.packet(slot, true, &out) {
+        INVENTORY_AT[slot] = now + 250000
+        if protocol < 755 { EXPECT_ACK[slot] = true }
+    }
+}
+
+fn clicked(slot: usize, s: &mut Screen, d: &[u8], r: &mut wire.Reader, protocol: i32, ids: &ScreenIds) {
+    if protocol >= 756 && wire.varint(d, r) != s.version { return }
+    let position = read16(d, r) as i16
+    let button = wire.u8_(d, r)
+    if protocol < 755 {
+        // A button can trigger an action, but the client must undo its
+        // predicted item move. Reply before a handler can close the menu.
+        // The confirmation belongs to this window even after it retires.
+        let number = read16(d, r)
+        if r.bad { return }
+        let reply: [u8; 5] = [ids.ack as u8, s.window, (number >> 8) as u8, number as u8, 0]
+        if !players.packet(slot, false, &reply) { return }
+    }
+    let mode = wire.varint(d, r)
+    var inventory = position >= s.buttons.len() as i16 || mode == 2 || mode == 1 || mode >= 5
+    if protocol >= 755 {
+        let count = bounded_count(d, r, 128)
+        for _i in 0..count {
+            let at = read16(d, r) as i16
+            if at >= s.buttons.len() as i16 { inventory = true }
+            skip_stack(d, r, protocol)
+            if r.bad { break }
+        }
+    }
+    if !r.bad { skip_stack(d, r, protocol) }
+    if inventory || r.bad { request_inventory(slot, protocol, ids) }
+    if r.bad || r.at != d.len() || position < 0 || position as usize >= s.buttons.len() { return }
+    let index = match click_kind(mode, button) { Some(i) => i, None => return }
+    let action = &s.buttons[position as usize]
+    if action.clicks & (1 << index as u32) == 0 { return }
+    if action.id.to > 0 {
+        var out: [u8; >..] = []
+        menu_prefix(s, &mut out, "click")
+        on_action(&mut out, s, action)
+        out.extend(",\"slot\":")
+        str.push_i32(&mut out, position as i32)
+        out.extend(",\"click\":")
+        quote(&mut out, CLICKS[index])
+        if index == 4 {
+            out.extend(",\"key\":")
+            str.push_u32(&mut out, button as u32 + 1)
+        }
+        out.push(b'}')
+        if !enqueue(s.plugin, true, &out) { return }
+    }
+    if action.close { let _ = end_screen(slot, "button") }
+}
+
+fn rename_item(s: &mut Screen, protocol: i32, d: &[u8], r: &mut wire.Reader) {
+    if !s.anvil || !s.delivered { return }
+    let (a, b) = if protocol < 393 && r.at == d.len() { (r.at, r.at) } else { wire.string(d, r, 200) }
+    if r.bad || r.at != d.len() || !rename_ok(&d[a..b], protocol) || equal(&d[a..b], &s.text) { return }
+    s.text.clear()
+    s.text.extend(&d[a..b])
+    if s.typing {
+        var out: [u8; >..] = []
+        menu_prefix(s, &mut out, "text")
+        out.push(b'}')
+        let _ = enqueue(s.plugin, true, &out)
+    }
+}
+
+fn menu_input(slot: usize, protocol: i32, packet: &[u8], id: i32, ids: &ScreenIds, r: &mut wire.Reader) -> bool {
+    let current = OPEN[slot]
+    let menu = current > 0 && SCREENS[current - 1].menu
+    if id == ids.creative { return menu || clock.monotonic_us() < CREATIVE_UNTIL[slot] }
+    if menu {
+        let s = &mut SCREENS[current - 1]
+        if id == ids.rename { rename_item(s, protocol, packet, r); return true }
+        if id == ids.trade || id == ids.beacon || id == ids.bundle { return true }
+        if protocol < 393 && id == ids.payload {
+            let (a, b) = wire.string(packet, r, 20)
+            if r.bad { return false }
+            let channel = &packet[a..b]
+            if equal(channel, "MC|ItemName") { rename_item(s, protocol, packet, r); return true }
+            return equal(channel, "MC|TrSel") || equal(channel, "MC|Beacon")
+        }
+    }
+    if id != ids.click && id != ids.client_close && id != ids.button && id != ids.confirm &&
+        id != ids.recipe && id != ids.placement && id != ids.slot_state { return false }
+    if id == ids.slot_state { let _ = wire.varint(packet, r) }
+    let window = if protocol >= 768 || id == ids.slot_state { wire.varint(packet, r) } else { wire.u8_(packet, r) as i32 }
+    if r.bad { return menu }
+    if window >= 101 && window <= 127 && RETIRED[slot] & (1 << (window - 101) as u32) != 0 { return true }
+    if !menu { return false }
+    let s = &mut SCREENS[current - 1]
+    if window != s.window as i32 || !s.delivered { return true }
+    if id == ids.client_close && r.at == packet.len() { discard_screen(slot, "player") } else if id == ids.click {
+        s.dirty = true
+        players.wake(slot)
+        if packet.len() <= 262144 { clicked(slot, s, packet, r, protocol, ids) }
+    }
+    true
+}

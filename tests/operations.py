@@ -1,443 +1,597 @@
-"""Combined operational checks against real servers (Linux, including /proc)."""
+#!/usr/bin/env python3
+"""Exercise admission, queueing, routing, reload and shutdown through real sockets."""
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
-import http.client
+import argparse
+from contextlib import contextmanager, ExitStack, suppress
+from http.client import HTTPConnection
+from ipaddress import ip_address
+import io
 import json
+import os
 from pathlib import Path
+import random
+import re
+import secrets
 import signal
 import socket
-import os
+import stat
+import struct
 import subprocess
-import threading
+from tempfile import TemporaryDirectory
 import time
-import uuid
 
-import minecraft as mc
+from minecraft import Client, ROOT, login_start, read_varint, status, string, unused_port, varint
+from network_gyr import world
+from network_wire import NetworkClient
 from prometheus import parse_metrics
+from protocol_wire import receive_peer
+from proxy import Backend, Player, SECRET, offline
 
 
-def eventually(predicate, description, timeout=40):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if value := predicate():
-            return value
-        time.sleep(0.05)
-    raise AssertionError(f"timed out: {description}")
+def wait(condition, message, timeout=6):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if result := condition():
+            return result
+        time.sleep(0.02)
+    raise AssertionError(message)
 
 
-def metrics(port):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-    try:
-        connection.request("GET", "/metrics")
-        response = connection.getresponse()
-        assert response.status == 200, response.status
-        return {key.removeprefix("rift_"): value
-                for key, value in parse_metrics(response.read().decode()).items()}
-    finally:
-        connection.close()
-
-
-def ports(count):
-    # Reserve together so ephemeral port reuse cannot give two fixtures one port.
-    with ExitStack() as stack:
-        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
-        for sock in sockets:
-            sock.bind(("127.0.0.1", 0))
-        return [sock.getsockname()[1] for sock in sockets]
-
-
-def configuration(front, monitor, primary, lobby, target="primary", rate=10000,
-                  capacity=64, shutdown_ms=45000):
+def config(ports, extra="", target="lobby"):
+    backends = ", ".join(f"{name} = '127.0.0.1:{port}'" for name, port in ports.items())
     return f"""return {{
-    listeners = {{ public = '127.0.0.1:{front}' }},
-    backends = {{ primary = '127.0.0.1:{primary}', lobby = 'localhost:{lobby}' }},
-    routes = {{ public = {{ ['play.test'] = '{target}', ['lobby.test'] = 'lobby',
-                           ['primary.test'] = 'primary', ['*'] = '{target}' }} }},
-    fallbacks = {{ primary = {{ 'lobby' }} }},
-    limits = {{ max_connections = {capacity}, connect_timeout_ms = 3000, buffer_size = 32768 }},
-    rate_limit = {{ per_ip_per_second = {rate}, per_ip_burst = {rate * 2},
-                   global_per_second = {rate}, global_burst = {rate * 2}, max_ips = 16 }},
-    health_check = {{ interval_ms = 500, timeout_ms = 250,
-                      unhealthy_threshold = 2, healthy_threshold = 2 }},
-    status_cache = {{ ttl_ms = 1000, max_entries = 16, max_response_bytes = 65536 }},
-    metrics = '127.0.0.1:{monitor}',
-    shutdown_timeout_ms = {shutdown_ms},
-}}
-"""
+        listeners = {{ public = "127.0.0.1:0" }}, metrics = "127.0.0.1:0",
+        backends = {{ {backends} }}, routes = {{ public = "{target}" }},
+        {extra}
+    }}"""
 
 
-def write_config(path, source):
-    temporary = path.with_suffix(".pending")
-    temporary.write_text(source)
-    temporary.replace(path)
+@contextmanager
+def servers(*names, forwarding=False):
+    peers = []
+    try:
+        for name in names:
+            peers.append(Backend(name, forwarding=forwarding))
+        yield peers, {server.name: server.port for server in peers}
+        for peer in peers:
+            assert not peer.errors, (peer.name, peer.errors)
+    finally:
+        for peer in peers:
+            peer.close()
 
 
-def reload_config(proxy, monitor, path, source, valid=True):
-    counter = "reloads_total" if valid else "reload_failures_total"
-    before = metrics(monitor)
-    write_config(path, source)
-    proxy.send_signal(signal.SIGHUP)
-    eventually(lambda: metrics(monitor)[counter] == before[counter] + 1, counter)
-    other = "reload_failures_total" if valid else "reloads_total"
-    assert metrics(monitor)[other] == before[other], "wrong reload outcome"
-
-
-class Player:
-    """One connection, no reconnects; background reads keep gameplay moving."""
-
-    def __init__(self, front, name, protocol, compression, hostname):
-        self.name = "RiftO" + uuid.uuid4().hex[:8]
-        self.options = (front, self.name, protocol, compression, name == "pumpkin", hostname)
-        self.lock = threading.Lock()
-        self.client = None
-        self.progress = {}
-        self.error = None
-        self.stopping = threading.Event()
-        self.thread = threading.Thread(target=self.run, daemon=True)
-
-    def observe(self, client, progress):
-        with self.lock:
-            self.client, self.progress = client, progress
-
-    def run(self):
-        try:
-            mc.play(*self.options, observe=self.observe)
-        except (OSError, EOFError) as error:
-            if not self.stopping.is_set():
-                self.error = error
-        except Exception as error:
-            self.error = error
-
-    def __enter__(self):
-        self.thread.start()
-        return self
-
-    def snapshot(self):
-        if self.error:
-            raise AssertionError(f"{self.name} disconnected: {self.error}") from self.error
-        assert self.thread.is_alive(), f"{self.name}: gameplay worker stopped"
-        with self.lock:
-            return self.progress.copy()
+class Rift:
+    def __init__(self, binary, folder, source, watch):
+        self.path = folder / "rift.lua"
+        self.path.write_text(source)
+        self.log = folder / "rift.log"
+        with self.log.open("wb") as stream:
+            self.process = subprocess.Popen(
+                [binary, "--config", self.path, *(["--watch"] if watch else [])],
+                cwd=folder, stdout=stream, stderr=stream,
+                env=os.environ | {"RIFT_FORWARDING_SECRET": SECRET.decode()},
+            )
+        self.stack = ExitStack()
 
     def ready(self):
-        eventually(lambda: (p := self.snapshot()).get("joined") and p.get("chunks", 0) > 0
-                   and p.get("teleports", 0) > 0 and p.get("keepalives", 0) >= 2,
-                   f"{self.name} login, chunks, teleport and two keepalives", timeout=80)
+        def port(kind):
+            assert self.process.poll() is None, self.text()
+            found = re.search(kind + r" on 127\.0\.0\.1:(\d+)", self.text())
+            return int(found[1]) if found else None
+        self.port = wait(lambda: port("listening"), "no Minecraft listener")
+        self.metrics = wait(lambda: port("metrics"), "no metrics listener")
 
-    def advance(self, field, previous):
-        eventually(lambda: self.snapshot().get(field, 0) > previous,
-                   f"{self.name}: fresh {field}")
+    def text(self):
+        return self.log.read_text(errors="replace")
 
-    def disconnected(self):
-        eventually(lambda: not self.thread.is_alive(), f"{self.name}: expected disconnect")
-        assert self.error is not None, "expected the relay to close"
-
-    def __exit__(self, *_):
-        self.stopping.set()
-        with self.lock:
-            if self.client is not None:
-                try:
-                    self.client.socket.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-        self.thread.join(timeout=25)
-        assert not self.thread.is_alive(), "gameplay worker leaked"
-
-
-def resource_sample(pid):
-    root = Path(f"/proc/{pid}")
-    status = dict(line.split(":", 1) for line in (root / "status").read_text().splitlines())
-    descriptors = list((root / "fd").iterdir())
-    sockets = 0
-    for descriptor in descriptors:
+    def request(self, method="GET", path="/metrics"):
+        client = HTTPConnection("127.0.0.1", self.metrics, timeout=2)
         try:
-            sockets += descriptor.readlink().as_posix().startswith("socket:")
-        except FileNotFoundError:  # Short-lived status/health socket.
-            pass
-    return dict(rss_bytes=int(status["VmRSS"].split()[0]) * 1024,
-                fds=len(descriptors), sockets=sockets)
+            client.request(method, path)
+            response = client.getresponse()
+            return response.status, response.read().decode()
+        finally:
+            client.close()
+
+    def values(self):
+        code, result = self.request()
+        assert code == 200, (code, result)
+        return parse_metrics(result)
+
+    def sample(self, key, expected):
+        wait(lambda: self.values()["rift_" + key] == expected, f"{key} did not reach {expected}")
+
+    def player(self, name, kick=None, **options):
+        p = Player(self.port, name, 774, **options)
+        self.stack.callback(p.client.__exit__)
+        if kick:
+            assert p.kicked and kick in p.kicked, (name, p.kicked)
+            p.close()
+        else:
+            assert p.kicked is None, (name, p.kicked)
+        return p
+
+    def change(self, source, valid=True):
+        counter = "reloads_total" if valid else "reload_failures_total"
+        after = self.values()["rift_" + counter] + 1
+        pending = self.path.with_suffix(".pending")
+        pending.write_text(source)
+        pending.replace(self.path)
+        self.sample(counter, after)
 
 
-def assert_resources(baseline, quiet, samples):
-    # Fixed workload budgets, not a claim about arbitrary player capacity. Allow
-    # allocator high-water retention, two health probes and an in-flight scrape.
-    assert quiet, "no quiescent resource samples"
-    for sample in quiet:
-        assert sample["fds"] <= baseline["fds"] + 8, ("FD growth", baseline, sample)
-        assert sample["sockets"] <= baseline["sockets"] + 6, ("socket growth", baseline, sample)
-    for sample in samples + quiet:
-        assert sample["rss_bytes"] <= baseline["rss_bytes"] + 16 * 1024 * 1024, (
-            "RSS growth exceeds 16 MiB", baseline, sample)
-        # 64 admitted connections, client + backend sockets, plus HTTP/probes.
-        assert sample["fds"] <= baseline["fds"] + 2 * 64 + 20, ("peak FDs", sample)
-        assert sample["sockets"] <= baseline["sockets"] + 2 * 64 + 20, ("peak sockets", sample)
-
-
-class Resources:
-    def __init__(self, proxy, directory):
-        self.proxy, self.path = proxy, directory / "resources.jsonl"
-        self.samples = []
-        self.stop = threading.Event()
-        self.error = None
-        self.started = time.monotonic()
-        self.thread = threading.Thread(target=self.run, daemon=True)
-
-    def sample(self):
-        return dict(seconds=round(time.monotonic() - self.started, 3),
-                    **resource_sample(self.proxy.pid))
-
-    def run(self):
+@contextmanager
+def running(binary, source, watch=False):
+    with TemporaryDirectory(prefix="rift-operations-") as directory:
+        rift = Rift(binary, Path(directory), source, watch)
         try:
-            with self.path.open("w") as output:
-                while not self.stop.is_set():
-                    try:
-                        sample = self.sample()
-                    except (OSError, KeyError) as error:
-                        # /proc can briefly return EACCES while an exiting
-                        # process loses its fd table, before waitpid sees it.
-                        # Never hide an accounting failure on a live process.
-                        try:
-                            self.proxy.wait(timeout=0.5)
-                        except subprocess.TimeoutExpired:
-                            raise error
-                        return
-                    self.samples.append(sample)
-                    output.write(json.dumps(sample) + "\n")
-                    output.flush()
-                    self.stop.wait(0.05)
-        except Exception as error:
-            self.error = error
-
-    def __enter__(self):
-        self.thread.start()
-        return self
-
-    def __exit__(self, *_):
-        self.stop.set()
-        self.thread.join(timeout=5)
-        assert not self.thread.is_alive(), "resource sampler leaked"
-        if self.error:
-            raise self.error
+            rift.ready()
+            yield rift
+            assert rift.process.poll() in (None, 0), rift.text()
+        except BaseException:
+            print(rift.text(), flush=True)
+            raise
+        finally:
+            rift.stack.close()
+            if rift.process.poll() is None:
+                rift.process.kill()
+            rift.process.wait(timeout=5)
 
 
-def burst(front, protocol, expected, unique=False, count=128):
-    def query(index):
-        host = f"{uuid.uuid4().hex}.load.test" if unique else "play.test"
-        reply = mc.status(front, protocol, host, ping=index - count // 2)
-        assert reply["description"] == expected, (host, reply, expected)
-        return reply
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        list(pool.map(query, range(count)))
+def check_cli(binary):
+    with TemporaryDirectory(prefix="rift-cli-") as directory:
+        def cli(*args, ok=True):
+            cmd = subprocess.run([binary, *args], cwd=directory, text=True, timeout=10,
+                                 stderr=subprocess.STDOUT, stdout=subprocess.PIPE)
+            assert (cmd.returncode == 0) == ok, (args, cmd.returncode, cmd.stdout)
+            return cmd.stdout
+
+        assert "rift init" in cli("--help")
+        assert "rift " in cli("--version")
+        assert "Copyright" in cli("--license")
+        assert "Created" in cli("init")
+        path = Path(directory) / "rift.lua"
+        if os.name == "posix":
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        initial = path.read_bytes()
+        cli("init", ok=False)
+        assert path.read_bytes() == initial
+        assert "configuration valid" in cli("check")
+        cli("--invalid", ok=False)
+        cli("check", "missing.lua", ok=False)
+        listen = "127.0.0.1:25565"
+        dest = "127.0.0.1:25566"
+        for args in ((listen, listen), ("0.0.0.0:25565", listen), (listen, "localhost:25565"),
+                     (listen, "0.0.0.0:25567"), (listen, dest, "--metrics", "0.0.0.0:25565"),
+                     (listen, dest, "--translation", "off", "--translation", "auto"),
+                     (listen, dest, "--max-connections", "1", "--max-connections", "2"),
+                     (listen, dest, "--metrics", "127.0.0.1:0", "--metrics", "127.0.0.1:0"),
+                     (listen, dest, "--max-connections", "5121"),
+                     (listen, dest, "*..test=" + dest),
+                     (listen, dest, "test.=" + dest, "TEST=" + dest)):
+            assert "rift: error" in cli(*args, ok=False)
+        path.write_text(config({"lobby": 25566, "Lobby": 25567}))
+        assert "distinct ignoring case" in cli("check", ok=False)
+        path.write_text(config({"lobby": 25566}).replace("127.0.0.1:0", listen))
+        assert "overlaps" in cli("check", ok=False)
+        for option in ("limits={max_players=0}", "limits={max_connections=5121}",
+                       "proxy_protocol={trusted_proxies={'192.0.2.1/24'}}",
+                       "proxy_protocol={trusted_proxies={'localhost'}}",
+                       "health={unhealthy_threshold=0}", "queue={capacity={unknown=1}}",
+                       "status_cache={max_entries=1025}", "fallbacks={lobby={'lobby'}}",
+                       "rate_limit={per_ip_burst=0}", "authentication={online_mode=true}"):
+            path.write_text(config({"lobby": 25566}, option))
+            cli("check", ok=False)
+    print("ok: init, file permissions, validation, help and diagnostics")
 
 
-def rejected_status(front, protocol):
+def check_examples(binary):
+    with TemporaryDirectory(prefix="rift-samples-") as directory:
+        examples = Path(directory) / "examples"
+        for folder in ("assets/seed", "servers/lobby", "servers/survival", "state"):
+            (examples / folder).mkdir(parents=True)
+        # A check may verify its inputs, but must never launch a game.
+        (examples / "assets/server.jar").write_bytes(b"fixture")
+        env = dict(os.environ, RIFT_ADMIN_TOKEN=secrets.token_hex(32), RIFT_WEB_TOKEN=secrets.token_hex(32),
+                   RIFT_FORWARDING_SECRET=secrets.token_hex(32))
+        for source in sorted((ROOT / "examples").glob("*.lua")):
+            path = examples / source.name
+            path.write_bytes(source.read_bytes())
+            result = subprocess.run([binary, "check", path], cwd=directory, env=env, timeout=10,
+                                    capture_output=True, text=True)
+            assert result.returncode == 0 and "configuration valid" in result.stdout, (source.name, result.stderr)
+        assert not list((examples / "state").iterdir())
+    print("ok: shipped example configurations with temporary operator and forwarding credentials")
+
+
+def check_watch(binary):
+    cache = "status_cache={ttl_ms=60000,max_entries=8},"
+    with servers("lobby", "games") as (peers, ports), running(binary, config(ports, cache), True) as r:
+        assert r.request("GET", "/missing")[0] == 404
+        assert r.request("POST")[0] == 405
+        for ping in (0, 9223372036854775807, -9223372036854775808):
+            assert status(r.port, ping=ping)["description"] == "lobby"
+        assert len(peers[0].handshakes) == 1
+        assert status(r.port, protocol=47)["description"] == "lobby"
+        assert status(r.port, hostname="other.test")["description"] == "lobby"
+        with Client(r.port, 1, advertised_port=1) as client:
+            client.send(0)
+            assert b"lobby" in client.receive()[1]
+        r.sample("status_cache_hits_total", 2)
+        r.sample("status_cache_misses_total", 4)
+        old = r.player("Here")
+        assert old.where() == "lobby"
+        r.change(config(ports, cache, "games"))
+        assert status(r.port)["description"] == "games"
+        assert r.player("There").where() == "games"
+        assert old.where() == "lobby"
+        revision = r.values()["rift_config_revision"]
+        r.change(config(ports, "limits={max_players=-1}", "lobby"), valid=False)
+        r.sample("config_revision", revision)
+        assert status(r.port)["description"] == "games"
+        assert old.where() == "lobby"
+        r.change(config(ports, cache + "maintenance=true,"))
+        r.player("Closed", b"maintenance")
+        assert status(r.port)["description"] == "lobby"
+        r.change(config(ports, cache))
+        r.sample("maintenance", 0)
+        assert r.player("Open").where() == "lobby"
+    print("ok: status keys and pongs, reload, rejected edit, live players and maintenance")
+
+
+def check_health(binary):
+    hp = """health={interval_ms=100,timeout_ms=100,unhealthy_threshold=2,healthy_threshold=2},
+            fallbacks={lobby={'other'}}, """
+    with servers("other") as (_, ports):
+        ports["lobby"] = unused_port()
+        with running(binary, config(ports, hp), True) as r:
+            key = 'backend_healthy{backend="lobby"}'
+            r.sample(key, 0)
+            assert status(r.port)["description"] == "other"
+            unexpected = r.player("Fallback")
+            assert unexpected.where() == "other"
+            lobby = Backend("lobby", port=ports["lobby"])
+            try:
+                r.sample(key, 1)
+                assert status(r.port)["description"] == "lobby"
+                resident = r.player("Restored")
+                assert resident.where() == "lobby"
+                r.change(config(ports, hp + 'draining={"lobby"},'))
+                r.sample('backend_draining{backend="lobby"}', 1)
+                assert r.player("New").where() == "other"
+                assert resident.where() == "lobby"
+                assert status(r.port)["description"] == "other"
+            finally:
+                lobby.close()
+    print("ok: probes, ordered status and login fallback, recovery, draining")
+
+
+def message(player, command, expected):
+    player.command(command)
+    packet = player.message()
+    assert expected in packet, (command, expected, packet)
+
+
+def check_queue(binary):
+    rules = f"""
+        queue={{ capacity={{games=1}}, timeout_ms=10000, max_waiting=3 }},
+        permissions={{ users={{
+            ["{offline('VIP')}"]={{meta={{queue_priority=8}}}},
+            ["{offline('Skipper')}"]={{permissions={{["rift.queue.bypass.games"]=true}}}},
+        }} }},
+    """
+    with servers("lobby", "games") as (_, ports), running(binary, config(ports, rules)) as r:
+        holding = r.player("Holding")
+        holding.command("server games")
+        holding.moved()
+        assert holding.where() == "games"
+        first, second = r.player("First"), r.player("Second")
+        vip, skip = r.player("VIP"), r.player("Skipper")
+        message(first, "server games", b"full")
+        assert first.where() == "lobby"
+        message(first, "queue games", b"position 1")
+        message(second, "queue games", b"position 2")
+        message(vip, "queue games", b"position 1")
+        message(first, "queue", b"position 2")
+        message(second, "queue", b"position 3")
+        message(skip, "queue games", b"Use /queue")
+        message(second, "queue leave", b"left")
+        message(second, "queue games", b"position 3")
+        r.sample("players_queued", 3)
+        skip.command("server games")
+        skip.moved()
+        assert skip.where() == "games"
+        r.sample('backend_players{backend="games"}', 2)
+        skip.close()
+        holding.close()
+        vip.moved()
+        assert vip.where() == "games"
+        r.sample("players_queued", 2)
+        message(first, "queue", b"position 1")
+        second.close()
+        r.sample("players_queued", 1)
+        vip.close()
+        first.moved()
+        assert first.where() == "games"
+        r.sample("players_queued", 0)
+        r.sample("capacity_rejections_total", 1)
+        first.close()
+        r.sample("players_reserved", 0)
+    with servers("lobby", "games") as (_, ports), running(
+        binary, config(ports, "queue={capacity={games=1},timeout_ms=300},")
+    ) as r:
+        owner = r.player("Owner")
+        owner.command("server games")
+        owner.moved()
+        later = r.player("Later")
+        message(later, "queue games", b"position 1")
+        assert b"expired" in later.message()
+        r.sample("players_queued", 0)
+        r.sample("queue_expirations_total", 1)
+        assert later.where() == "lobby"
+    print("ok: capacity, priority, FIFO, cancellation, bypass, ticket expiry and disconnect")
+
+
+def closed(sock):
+    sock.settimeout(3)
     try:
-        mc.status(front, protocol)
-    except (ConnectionResetError, BrokenPipeError, EOFError):
-        return True
-    return False
+        assert sock.recv(1) == b"", "unexpected response on a refused connection"
+    except (ConnectionResetError, BrokenPipeError):
+        pass
 
 
-def teleport(server, player, index):
-    previous = player.snapshot()["teleports"]
-    server.stdin.write(f"tp {player.name} {32 * (index % 2)} 100 0\n")
-    server.stdin.flush()
-    player.advance("teleports", previous)
+def check_timing(binary):
+    with servers("lobby") as (_, ports), socket.create_server(("127.0.0.1", 0)) as stalled:
+        # TCP opens normally. The test listener deliberately never sends Login Success.
+        ports["slow"] = stalled.getsockname()[1]
+        deadline = "limits={connect_timeout_ms=180},"
+        timeout = 'rift_backend_timeouts_total{phase="login"}'
+        duration = "rift_login_duration_seconds"
+        with running(binary, config(ports, deadline, "slow")) as r:
+            r.player("Stalled", b"did not finish login")
+            r.sample("login_failures_total", 1)
+            samples = r.values()
+            assert samples[timeout] == 1
+            assert all(samples[f'rift_backend_timeouts_total{{phase="{phase}"}}'] == 0
+                       for phase in ("connect", "configuration", "join"))
+            assert samples[duration + "_count"] == samples[duration + "_sum"] == 0
+        with running(binary, config(ports, deadline + "fallbacks={slow={'lobby'}},", "slow")) as r:
+            assert r.player("Recovered").where() == "lobby"
+            samples = r.values()
+            assert samples[timeout] == samples[duration + "_count"] == 1
+            assert samples["rift_login_failures_total"] == 0
+            assert samples[duration + "_sum"] >= 0.15
+            assert samples[duration + '_bucket{le="0.1"}'] == 0
+            assert samples[duration + '_bucket{le="+Inf"}'] == 1
+            buckets = [v for k, v in samples.items() if k.startswith(duration + "_bucket")]
+            assert len(buckets) == 16 and buckets == sorted(buckets)
+    print("ok: stalled backend, successful fallback and admission latency")
 
 
-def stop_server(server):
-    server.stdin.write("stop\n")
-    server.stdin.flush()
-    assert server.wait(timeout=40) == 0, "backend shutdown failed"
+@contextmanager
+def signed_in(listener, player):
+    with receive_peer(listener.accept()[0]) as peer:
+        assert peer.receive()[0] == 0 and peer.receive()[0] == 0
+        peer.send(2, offline(player.name).bytes + string(player.name) + b"\0")
+        yield peer
 
 
-def listener_closed(front):
-    try:
-        with socket.create_connection(("127.0.0.1", front), timeout=0.2):
-            return False
-    except ConnectionRefusedError:
-        return True
-    except (ConnectionResetError, ConnectionAbortedError, TimeoutError):
-        # A connect racing listener shutdown may be reset instead of refused.
-        # Retry until a fresh connection is actually refused.
-        return False
+def check_world_deadlines(binary):
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(4)
+        port = server.getsockname()[1]
+        deadline = "limits={connect_timeout_ms=250}"
+        # A modern player acks Login Success before the old server has
+        # delivered a registry. A timeout is still an unsuccessful login.
+        source = config({"lobby": port}, deadline).replace(
+            f"'127.0.0.1:{port}'", f"{{address='127.0.0.1:{port}',version=763}}")
+        with running(binary, source) as r, NetworkClient(r.port, protocol=774, bootstrap=False) as front:
+            with signed_in(server, front):
+                assert front.next_packet()[0] == "packet" and front.phase == "configuration"
+                front.send(3)
+                assert b"could not prepare" in front.until("disconnect")
+            r.sample("connections_active", 0)
+            samples = r.values()
+            assert samples['rift_backend_timeouts_total{phase="configuration"}'] == 1
+            assert samples["rift_logins_total"] == samples["rift_login_failures_total"] == 1
+            assert samples["rift_login_duration_seconds_count"] == 0
+            assert samples["rift_players_reserved"] == 0
+
+        # During a transfer, the same missing Join must leave the current
+        # backend usable without recording a second admission.
+        source = config({"lobby": port, "slow": port}, deadline)
+        with running(binary, source) as r, NetworkClient(r.port, protocol=763, bootstrap=False, chat=False) as front:
+            with signed_in(server, front) as lobby:
+                lobby.send(front.packets["join"], world(763, 11)[0])
+                front.next_packet()
+                front.next_packet()
+                assert front.joins == [11]
+                front.command("server slow")
+                with signed_in(server, front):
+                    assert b"could not prepare" in front.until("message")
+                lobby.send(0x7F, b"still here")
+                assert front.receive() == (0x7F, b"still here")
+                samples = r.values()
+                assert samples['rift_backend_timeouts_total{phase="join"}'] == 1
+                assert samples["rift_login_failures_total"] == samples["rift_switches_total"] == 0
+                assert samples["rift_login_duration_seconds_count"] == samples["rift_players_active"] == 1
+    print("ok: world setup deadlines during initial admission and transfer")
 
 
-def test_operations(name, binary, directory, compression, rounds, result):
-    directory.mkdir()
-    protocol = mc.SERVERS[name]["protocol"]
-    primary_port, lobby_port, front, monitor = ports(4)
-    path = directory / "rift.lua"
-    source = configuration(front, monitor, primary_port, lobby_port)
-    write_config(path, source)
-    quiet = result["quiet_resources"] = []
-    result["rounds"] = rounds
-    result["passed"] = False
-    with ExitStack() as stack:
-        servers, commands, directories = {}, {}, {}
-        for role, port in [("primary", primary_port), ("lobby", lobby_port)]:
-            server_dir = directory / role
-            server_dir.mkdir()
-            command = mc.configure_server(name, server_dir, port, compression,
-                                          motd=f"rift-{name}-{role}-operations")
-            servers[role] = stack.enter_context(mc.process(command, server_dir, "server.log", server=True))
-            commands[role], directories[role] = command, server_dir
-        for role, port in [("primary", primary_port), ("lobby", lobby_port)]:
-            mc.wait_ready(servers[role], lambda p=port: mc.status_ready(p, protocol),
-                          directories[role] / "server.log")
-        descriptions = {role: mc.status(port, protocol)["description"]
-                        for role, port in [("primary", primary_port), ("lobby", lobby_port)]}
-        assert descriptions["primary"] != descriptions["lobby"]
-        # Rift clears its dumpable flag on Linux, which hides /proc/<pid>/fd
-        # from processes of the same user; the descriptor-leak checks below
-        # read it, so keep this proxy dumpable.
-        environment = dict(os.environ, RIFT_DUMPABLE="1")
-        proxy = stack.enter_context(mc.process([str(binary), "--config", str(path)], directory, "proxy.log",
-                                               env=environment))
-        mc.wait_ready(proxy, lambda: "metrics on" in (directory / "proxy.log").read_text(), directory / "proxy.log")
-        resources = stack.enter_context(Resources(proxy, directory))
-        # Change this very hostname's route during the reload loop. Teleporting
-        # the original player on primary proves that its relay did not migrate.
-        primary = stack.enter_context(Player(front, name, protocol, compression, "play.test"))
-        keeper = stack.enter_context(Player(front, name, protocol, compression, "lobby.test"))
-        primary.ready()
-        keeper.ready()
-        before_reload_play = [primary.snapshot(), keeper.snapshot()]
-        burst(front, protocol, descriptions["primary"], unique=True)
-        eventually(lambda: metrics(monitor)["connections_active"] == 2, "warmup connections settle")
-        baseline = result["baseline_resources"] = resources.sample()
-        sample_start = len(resources.samples)
-        print(f"{name}: operational gameplay established; starting {rounds} reload/status rounds", flush=True)
-        for index in range(rounds):
-            target = "lobby" if index % 2 == 0 else "primary"
-            candidate = configuration(front, monitor, primary_port, lobby_port, target=target)
-            before = metrics(monitor)
-            reload_config(proxy, monitor, path, candidate)
-            # The same handshake must see the new route immediately: no stale
-            # cache generation. Compare MOTDs, since live player counts vary.
-            assert mc.status(front, protocol, "play.test")["description"] == descriptions[target]
-            assert metrics(monitor)["status_cache_misses_total"] > before["status_cache_misses_total"]
-            burst(front, protocol, descriptions[target])
-            burst(front, protocol, descriptions[target], unique=True)
-            after = metrics(monitor)
-            assert after["status_cache_hits_total"] > before["status_cache_hits_total"]
-            if index % 3 == 0:
-                # Metrics can move on reload, but sharing the primary backend's
-                # socket is invalid and must preserve the current configuration.
-                invalid = ["return {", candidate.replace("max_connections = 64", "max_connections = 0"),
-                           candidate.replace(f"public = '127.0.0.1:{front}'", "public = '127.0.0.1:0'"),
-                           candidate.replace(f"metrics = '127.0.0.1:{monitor}'", f"metrics = '127.0.0.1:{primary_port}'")]
-                reload_config(proxy, monitor, path, invalid[(index // 3) % len(invalid)], valid=False)
-                assert mc.status(front, protocol, "play.test")["description"] == descriptions[target]
-            # Console teleports require the original sessions to receive and
-            # acknowledge new play packets after every accepted/rejected reload.
-            teleport(servers["primary"], primary, index)
-            teleport(servers["lobby"], keeper, index)
-            eventually(lambda: metrics(monitor)["connections_active"] == 2, "burst connections settle")
-            quiet.append(resources.sample())
-            assert_resources(baseline, quiet, resources.samples[sample_start:])
-        for player, previous in zip([primary, keeper], before_reload_play):
-            player.advance("keepalives", previous["keepalives"])
-        result["reload_gameplay"] = [primary.snapshot(), keeper.snapshot()]
+def check_limits(binary):
+    with servers("lobby") as (_, ports):
+        for limit in ("max_connections", "max_connections_per_address"):
+            with running(binary, config(ports, "limits={" + limit + "=1}")) as r:
+                p = r.player("Limited")
+                with socket.create_connection(("127.0.0.1", r.port)) as sock:
+                    closed(sock)
+                r.sample("connections_rejected_total", 1)
+                p.echo(b"still open")
+                p.close()
+                r.sample("connections_active", 0)
+                assert status(r.port)["description"] == "lobby"
+        with running(binary, config(ports, "limits={max_players=2}")) as r:
+            first = r.player("Double")
+            r.player("double", b"already connected")
+            r.player("Other")
+            r.player("Overflow", b"full")
+            first.close()
+            r.sample("players_reserved", 1)
+            assert r.player("Double").where() == "lobby"
+            r.sample("login_failures_total", 2)
+        with running(binary, config(ports, "rate_limit={per_ip_per_second=1,per_ip_burst=1}")) as r:
+            assert status(r.port)["description"] == "lobby"
+            with socket.create_connection(("127.0.0.1", r.port)) as sock:
+                closed(sock)
+            r.sample("rate_limited_total", 1)
+            time.sleep(1.05)
+            assert status(r.port)["description"] == "lobby"
+        with running(binary, config(ports, "login_rate_limit={global_per_second=1,global_burst=1}")) as r:
+            assert r.player("Allowed").where() == "lobby"
+            r.player("Fast", b"Too many login")
+            assert status(r.port)["description"] == "lobby"
+            r.sample("rate_limited_total", 1)
+        with running(binary, config(ports, "limits={handshake_timeout_ms=150,idle_timeout_ms=300}")) as r:
+            with socket.create_connection(("127.0.0.1", r.port)) as sock:
+                closed(sock)
+            idle = r.player("Waiting")
+            packet, body = idle.client.receive()
+            assert packet == idle.ids["disconnect"] and b"timed out" in body
+            r.sample("players_reserved", 0)
+    print("ok: caps, duplicate identity, token refill, independent login limit, idle deadlines")
 
-        # Existing players survive both kinds of admission rejection.
-        reload_config(proxy, monitor, path, configuration(front, monitor, primary_port, lobby_port, capacity=1))
-        before = metrics(monitor)["connections_capacity_rejected_total"]
-        assert all(rejected_status(front, protocol) for _ in range(16))
-        assert metrics(monitor)["connections_capacity_rejected_total"] == before + 16
-        teleport(servers["lobby"], keeper, 0)
-        reload_config(proxy, monitor, path, configuration(front, monitor, primary_port, lobby_port, rate=1))
-        before = metrics(monitor)["connections_rate_limited_total"]
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            rejected = sum(pool.map(lambda _: rejected_status(front, protocol), range(32)))
-        assert rejected > 0, "rate limiter never rejected the burst"
-        assert metrics(monitor)["connections_rate_limited_total"] == before + rejected
-        teleport(servers["primary"], primary, 0)
-        teleport(servers["lobby"], keeper, 1)
-        reload_config(proxy, monitor, path, source)
 
-        # Stop a real backend. Its own player must disconnect; the lobby player
-        # must remain on the same socket. New players should reach the fallback.
-        previous = keeper.snapshot()["keepalives"]
-        stop_server(servers["primary"])
-        primary.disconnected()
-        eventually(lambda: metrics(monitor)['backend_up{backend="primary"}'] == 0, "primary marked down")
-        time.sleep(1.1)  # Let the 1 s status TTL expire; stale status cannot hide outage.
-        burst(front, protocol, descriptions["lobby"])
-        fallback = stack.enter_context(Player(front, name, protocol, compression, "primary.test"))
-        fallback.ready()
-        keeper.advance("keepalives", previous)
-        assert metrics(monitor)["fallbacks_total"] >= 2, "status and login did not select fallback"
-        result["outage_gameplay"] = keeper.snapshot()
-        recovered = stack.enter_context(mc.process(commands["primary"], directories["primary"], "restarted.log", server=True))
-        mc.wait_ready(recovered, lambda: mc.status_ready(primary_port, protocol), directories["primary"] / "restarted.log")
-        eventually(lambda: metrics(monitor)['backend_up{backend="primary"}'] == 1, "primary recovered")
-        time.sleep(1.1)
-        assert mc.status(front, protocol, "play.test")["description"] == descriptions["primary"]
-        previous = fallback.snapshot()["keepalives"]
-        mc.play(front, "RiftN" + uuid.uuid4().hex[:8], protocol, compression, name == "pumpkin", "primary.test")
-        fallback.advance("keepalives", previous)
-        teleport(servers["lobby"], fallback, 0)  # Recovery must not migrate this player.
-        eventually(lambda: metrics(monitor)["connections_active"] == 2, "recovery connections settle")
-        quiet.append(resources.sample())
-        assert_resources(baseline, quiet, resources.samples[sample_start:])
-        result["metrics_before_shutdown"] = metrics(monitor)
-        assert result["metrics_before_shutdown"]["health_check_failures_total"] > 0
-        assert result["metrics_before_shutdown"]["health_checks_total"] > 0
+def header(address, v2):
+    ip = ip_address(address)
+    dest = ip_address("192.0.2.1" if ip.version == 4 else "2001:db8::1")
+    if not v2:
+        return f"PROXY TCP{ip.version} {ip} {dest} 51000 25565\r\n".encode()
+    data = ip.packed + dest.packed + struct.pack(">HH", 51000, 25565) + b"\x04\x00\x04data"
+    return b"\r\n\r\n\0\r\nQUIT\n\x21" + (b"\x11" if ip.version == 4 else b"\x21") + struct.pack(">H", len(data)) + data
 
-        # Drain with both players exchanging packets; metrics remains available.
-        previous = [keeper.snapshot()["keepalives"], fallback.snapshot()["keepalives"]]
-        proxy.send_signal(signal.SIGTERM)
-        eventually(lambda: listener_closed(front), "listener closes during drain")
-        assert proxy.poll() is None
-        eventually(lambda: metrics(monitor)["connections_active"] == 2, "draining players remain")
-        draining = metrics(monitor)
-        assert draining["connections_active"] == 2
-        for player, keepalives in zip([keeper, fallback], previous):
-            player.advance("keepalives", keepalives)
-            teleport(servers["lobby"], player, 1)
-        after = metrics(monitor)
-        assert after["client_bytes_read_total"] > draining["client_bytes_read_total"]
-        assert after["client_bytes_written_total"] > draining["client_bytes_written_total"]
-        assert after["forced_shutdowns_total"] == 0
-        assert after["health_checks_total"] == draining["health_checks_total"], "health probes continued draining"
-        result["drain_gameplay"] = [keeper.snapshot(), fallback.snapshot()]
-        keeper.__exit__()
-        fallback.__exit__()
-        assert proxy.wait(timeout=10) == 0, "graceful shutdown failed"
-        assert "shutdown deadline reached" not in (directory / "proxy.log").read_text()
-        assert_resources(baseline, quiet, resources.samples[sample_start:])
-        result["peak_resources"] = {key: max(s[key] for s in resources.samples[sample_start:])
-                                    for key in ["rss_bytes", "fds", "sockets"]}
-        result["resource_samples"] = len(resources.samples)
 
-        # Both forced shutdown paths with an actual logged-in player, not a
-        # synthetic idle socket. Use separate proxies so counters are unambiguous.
-        for second_signal in [False, True]:
-            label = "second-signal" if second_signal else "deadline"
-            write_config(path, configuration(front, monitor, primary_port, lobby_port,
-                                             shutdown_ms=45000 if second_signal else 1500))
-            with mc.process([str(binary), "--config", str(path)], directory, f"{label}.log") as forced:
-                mc.wait_ready(forced, lambda: "metrics on" in (directory / f"{label}.log").read_text(),
-                              directory / f"{label}.log")
-                with Player(front, name, protocol, compression, "lobby.test") as player:
-                    player.ready()
-                    started = time.monotonic()
-                    forced.send_signal(signal.SIGTERM)
-                    eventually(lambda: listener_closed(front), "forced drain starts")
-                    eventually(lambda: metrics(monitor)["connections_active"] == 1, "forced drain player remains")
-                    teleport(servers["lobby"], player, 0)
-                    if second_signal:
-                        forced.send_signal(signal.SIGINT)
-                    assert forced.wait(timeout=6) == 0
-                    player.disconnected()
-                    elapsed = time.monotonic() - started
-                    if not second_signal:
-                        assert elapsed >= 1.4, "shutdown ignored configured deadline"
-                    expected = "second shutdown signal" if second_signal else "shutdown deadline reached"
-                    assert expected in (directory / f"{label}.log").read_text()
-                    result[label] = dict(seconds=round(elapsed, 3), passed=True)
-    assert servers["lobby"].returncode == recovered.returncode == 0, "backend cleanup failed"
-    result["passed"] = True
-    print(f"PASS {name}: operational reloads, outages, cache/admission bursts, resources and gameplay during shutdown", flush=True)
+def check_forwarding(binary):
+    trusted = """proxy_protocol={trusted_proxies={'127.0.0.1/32'},listeners={'public'}},
+                 limits={max_connections_per_address=1}, forwarding={mode='velocity'},"""
+    with servers("lobby", forwarding=True) as (peers, ports), running(binary, config(ports, trusted)) as r:
+        for i, address in enumerate(("192.0.2.15", "2001:db8:1::1", "198.51.100.9", "2001:db8:2::9")):
+            p = r.player("Test" + str(i), preamble=header(address, i >= 2))
+            assert p.where() == "lobby"
+            data = io.BytesIO(peers[0].forwarded[-1])
+            assert read_varint(data) == 4
+            assert ip_address(data.read(read_varint(data)).decode()) == ip_address(address)
+        with socket.create_connection(("127.0.0.1", r.port)) as sock:
+            sock.sendall(header("2001:db8:2::10", False))
+            closed(sock)
+        with socket.create_connection(("127.0.0.1", r.port)) as sock:
+            sock.sendall(b"PROXY TCP4 999.0.0.1 192.0.2.1 1234 25565\r\n")
+            closed(sock)
+        r.sample("connections_rejected_total", 2)
+        r.sample("players_active", 4)
+    with servers("lobby") as (peers, ports), running(
+        binary, config(ports, trusted.replace("127.0.0.1/32", "192.0.2.0/24"))
+    ) as r:
+        with socket.create_connection(("127.0.0.1", r.port)) as sock:
+            with suppress(BrokenPipeError, ConnectionResetError):
+                sock.sendall(header("198.51.100.2", False))
+            closed(sock)
+        r.sample("connections_rejected_total", 1)
+        assert not peers[0].handshakes
+    for mode in ("bungeecord", "bungeeguard"):
+        with servers("lobby") as (peers, ports), running(binary, config(ports, f"forwarding={{mode='{mode}'}}")) as r:
+            p = r.player("Legacy", hostname="play.example\0FML\0")
+            assert p.where() == "lobby"
+            host, ip, identity, raw = peers[0].handshakes[-1].split(b"\0")
+            assert (host, ip, identity) == (b"play.example", b"127.0.0.1", offline("Legacy").hex.encode())
+            properties = {item["name"]: item["value"] for item in json.loads(raw)}
+            assert properties["forgeClient"] == "true" and properties["extraData"] == "\x01FML\x01"
+            if mode == "bungeeguard":
+                assert properties["bungeeguard-token"] == SECRET.decode()
+            else:
+                assert "bungeeguard-token" not in properties
+    print("ok: trusted PROXY v1/v2, IPv6 network limits, Velocity and legacy forwarding")
+
+
+def check_packets(binary):
+    with servers("lobby") as (peers, ports), running(binary, config(ports)) as r:
+        # A declared handshake length outside the protocol's bound must
+        # close immediately, even when the sender never submits a body.
+        with socket.create_connection(("127.0.0.1", r.port)) as sock:
+            sock.sendall(varint(281))
+            closed(sock)
+        with Client(r.port, 2) as oversized:
+            oversized.socket.sendall(varint(2113))
+            closed(oversized.socket)
+        for data in (b"\x00", b"\x80" * 5 + b"\0", varint(2097152), b"\x04\0\0\x01\xff"):
+            with socket.create_connection(("127.0.0.1", r.port)) as sock:
+                sock.sendall(data)
+                sock.shutdown(socket.SHUT_WR)
+                closed(sock)
+        for body in (b"", b"\x00" + bytes(16), login_start("Bad Name", offline("Wrong"), 774),
+                     login_start("Truncated", offline("Other"), 774)[:-1],
+                     login_start("Extra", offline("Other"), 774) + b"\0"):
+            with Client(r.port, 2) as client:
+                client.send(0, body)
+                packet, response = client.receive()
+                assert packet == 0 and b"Invalid" in response
+        assert not peers[0].handshakes
+        assert r.player("StillUp").where() == "lobby"
+    print("ok: invalid frames and profiles rejected before contacting a backend")
+
+
+def check_buffers(binary):
+    with servers("lobby") as ((lobby,), ports):
+        for threshold in (64, -1):
+            lobby.threshold = threshold
+            with running(binary, config(ports)) as r:
+                player = r.player("Large")
+                player.echo(b"small start")
+                key = "rift_packet_buffer_bytes_released_total"
+                assert r.values()[key] == 0
+                data = random.Random(12).randbytes(1300000)
+                for _ in range(2):
+                    before = r.values()[key]
+                    player.echo(data)
+                    wait(lambda: r.values()[key] > before + 4 * len(data), "oversized buffers retained")
+                    player.echo(b"small continuation")
+                if threshold > 0:
+                    before = r.values()[key]
+                    player.echo(bytes(6 * 1024 * 1024))
+                    wait(lambda: r.values()[key] >= before + 6 * 1024 * 1024, "inflated body retained")
+                    player.echo(b"still responsive")
+    print("ok: recycled large frame buffers on open compressed and uncompressed connections")
+
+
+def check_drain(binary):
+    if os.name != "posix":
+        return
+    with servers("lobby") as (_, ports):
+        for mode, ms in (("normal", 10000), ("timeout", 300), ("force", 10000)):
+            with running(binary, config(ports, f"shutdown_timeout_ms={ms}")) as r:
+                p = r.player("Draining")
+                assert p.where() == "lobby"
+                started = time.monotonic()
+                r.process.send_signal(signal.SIGTERM)
+                wait(lambda: "draining 1 connection" in r.text(), "no drain")
+                if mode == "normal":
+                    p.echo(b"until I leave")
+                    with suppress(ConnectionRefusedError, ConnectionResetError):
+                        with socket.create_connection(("127.0.0.1", r.port), timeout=1) as sock:
+                            closed(sock)
+                    p.close()
+                elif mode == "force":
+                    r.process.send_signal(signal.SIGINT)
+                assert r.process.wait(timeout=4) == 0, r.text()
+                if mode == "timeout":
+                    assert time.monotonic() - started >= 0.25
+    print("ok: graceful drain, deadline and second signal")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=Path("rift"))
+    exe = parser.parse_args().binary.resolve(strict=True)
+    for check in (check_cli, check_examples, check_watch, check_health, check_queue, check_timing,
+                  check_world_deadlines, check_limits,
+                  check_forwarding, check_packets, check_buffers, check_drain):
+        check(exe)

@@ -1,267 +1,161 @@
 # Server list and tab list
 
-Set `server_list` to give your network its own entry in the multiplayer menu:
-MOTD, favicon and player count. Set `tab_list` to give every player the same
-tab list header and footer on every backend, and optionally to list everyone
-on the network.
+Use `server_list` for the Minecraft multiplayer menu. Use `tab_list` for
+the player list that opens with Tab in a game. Both settings live in
+`rift.lua` and accept [formatted text](text.md).
 
-## Server list
+## Multiplayer menu
 
-Without `server_list`, Rift answers server-list pings itself with the
-network's player count, `limits.max_connections` as the maximum and the
-description `Rift`. With `status_cache`, it relays the routed backend's
-response instead. To set the network's own entry:
+Without `server_list`, Rift asks the routed backend for its status. An
+optional `status_cache = { ttl_ms = 1000 }` reuses backend replies. Adding
+`server_list` makes the proxy answer locally, even when the backend is down.
+This also bypasses the backend status cache.
 
 ```lua
 rift.config.server_list = {
-    -- A string (section-sign codes such as "\u{00A7}6" work) or a chat component table.
-    motd = { text = "My Network", color = "gold", extra = { { text = "\nNow on 1.21", color = "gray" } } },
-    maintenance_motd = "Back soon. Follow @mynetwork for updates.",
-    version = { mini = "<gold>My Network</gold> <gray>1.8-1.21" }, -- Shown when a client's version is incompatible.
-    max_players = 500,               -- Defaults to limits.max_connections.
-    favicon = "icons/network.png",   -- 64x64 PNG up to 16 KiB, relative to rift.lua, or a data URL.
-    sample = { { mini = "<green>Survival</green>, <aqua>Creative" }, "and Minigames" }, -- Hover text over the player count.
+    motd = { mini = "<gold>Orchard<newline><gray>Survival and creative" },
+    maintenance_motd = "World update in progress",
+    version = { legacy = "&aOrchard" },
+    max_players = 120,
+    sample = { "Survival", { mini = "<green>Creative" } },
     hosts = {
-        ["survival.example.com"] = { motd = "Survival", favicon = "icons/survival.png" },
-        ["*.minigames.example.com"] = { motd = "Minigames", max_players = 200 },
+        ["*.games.example"] = { motd = "Games" },
+        ["build.games.example"] = { motd = "Build contest", max_players = 32 },
     },
 }
 ```
 
-Rift answers each ping directly and never contacts a backend, so `server_list`
-cannot be combined with `status_cache`. Every field is optional:
+All fields are optional. An empty table enables the local defaults.
 
-| Field | Default | Meaning |
+| Field | Default | Effect |
 | --- | --- | --- |
-| `motd` | `Rift` | The description. |
-| `maintenance_motd` | "The network is under maintenance." | Replaces `motd` during maintenance. |
-| `version` | `Rift` | Version name, shown when a client's version is incompatible. |
-| `max_players` | `limits.max_connections` | The maximum next to the player count. |
-| `favicon` | none | A 64×64 PNG up to 16 KiB: a path relative to `rift.lua`, or a `data:image/png;base64,...` URL. |
-| `sample` | none | Lines of hover text over the player count. |
-| `hosts` | none | Entries for single hostnames, with the fields above. |
+| `motd` | `Rift` | Main description, with an optional newline |
+| `maintenance_motd` | `The network is under maintenance.` | Description while maintenance is on |
+| `version` | `Rift` | Text next to the protocol number |
+| `protocol` | The client's protocol | A number from -1 to 2147483647. Set -1 to show the version label in place of the usual count |
+| `max_players` | `limits.max_players` | Displayed capacity. Admission still follows the configured limits |
+| `sample` | Omitted | Up to 16 lines in the count tooltip, in order |
+| `favicon` | Omitted | Path to a 64×64 PNG up to 16 KiB, relative to the config file, or a `data:image/png;base64,` URL |
+| `hosts` | Empty | Up to 128 host-specific overrides |
 
-- **Player count:** the players logged in through Rift across all backends,
-  without those a [visibility rule](permissions.md#visibility) hides.
-- **Defaults:** the default MOTDs and version name are the `status.*` entries
-  of Rift's [message catalogue](text.md#rifts-own-messages).
-- **`hosts`:** keys use the same patterns as hostname routes (exact names
-  first, then the longest `*.` suffix). An entry inherits any unset field from
-  the top level.
-- **Unrouted hostnames:** a ping for a hostname with no route keeps the reply
-  "No server is configured for this hostname."
-- **Limits:** Rift rejects settings that would exceed the protocol's
-  32767-byte status limit.
+For a matching hostname, each omitted field inherits from the main entry.
+An empty `sample` list clears the inherited lines. Rift ignores case and a
+trailing dot, checks exact hosts first and then takes the longest matching
+`*.` suffix. A wildcard matches subdomains only. Hosts cannot contain their
+own `hosts` table. These settings affect the displayed information and
+leave backend selection to the routing rules.
 
-### Text fields
+Rift renders the MOTD for the pinging client's protocol. Version and sample
+labels use legacy colors. The message keys `status.motd`, `status.maintenance`
+and `status.version` can supply defaults in the [message catalogue](text.md#messages).
+Rift loads the image and checks the 32767-byte response budget when the
+configuration is loaded. A refused reload leaves the current responses intact.
 
-`motd`, `maintenance_motd`, `version` and `sample` lines are each a string or
-a chat component table, including the `{ mini = ... }` and `{ legacy = ... }`
-forms of [styled text](text.md). Rift rewrites the MOTD for each pinging
-client, like any component.
+The online count includes connected players on this proxy and its cluster
+peers. A public ping excludes players hidden through `rift.visible-to`.
 
-Clients read `version` and `sample` as strings, so Rift writes components
-there as `§` codes, with hex colors as the nearest named color. A plain string
-is sent as written.
+### Per-ping overrides
 
-### Favicon
-
-Rift reads favicon files when it loads or reloads the configuration. To change
-the icon, replace the file and reload. Rift rejects missing files and images
-that are not 64×64 PNGs.
-
-A favicon can also be the image itself, as a `data:image/png;base64,...` URL.
-The dashboard's Server list page stores an uploaded icon that way: it accepts
-PNG, JPEG, WebP or GIF, scales the image to fit 64×64 and saves it in the
-configuration, so no file has to exist next to `rift.lua`.
-
-### Answer pings from Lua
-
-For per-ping logic, register a `status` handler. It runs before Rift contacts
-any backend:
+Register a status callback when the reply depends on the individual ping.
+Returning `nil` or an empty table leaves normal status handling in place.
+Returning a nonempty table builds a local reply using the matching
+`server_list` entry or the defaults above. The changes apply only to this ping.
 
 ```lua
-rift.on("status", function(ping)
-    if ping.maintenance then
-        -- Protocol -1 makes every client show the version text in place of the count.
-        return { motd = "Scheduled maintenance until 18:00 UTC", version = "Maintenance", protocol = -1 }
-    end
-    if ping.hostname == "event.example.com" then
-        return { motd = { text = "Build contest is live!", color = "aqua" } }
+rift.on("status", function(p)
+    if p.hostname == "event.example" and not p.maintenance then
+        return {
+            motd = { mini = "<gold>Build contest starts at 18:00" },
+            sample = { "Teams of two", "Sign up in the lobby" },
+            max_players = 64,
+        }
     end
 end)
 ```
 
-| Direction | Fields |
-| --- | --- |
-| Receives | `listener`, `hostname`, `protocol`, `peer_addr`, `peer_ip`, `backend` (the routed backend or group, or nil for an unmatched hostname), `maintenance`, `online`, `max_players` |
-| Returns nil, or a table with any of | `motd`, `version`, `protocol`, `online`, `max_players`, `sample`, `favicon` (a `data:image/png;base64,...` URL) |
+The callback receives `listener`, `host`, `hostname`, `protocol`, `peer_ip`,
+`backend`, `maintenance`, `online` and `max_players`. You can also register
+it as `on_status` in the configuration table.
 
-- A result applies on top of `server_list`, or of Rift's default response.
-  It also replaces `status_cache` passthrough for that ping.
-- Returning nil keeps the default, or the passthrough.
-- On an error, overload, an invalid result or an oversized response, Rift
-  logs a `status_hook_failed` event and serves the default document, so a
-  script never blanks the server list.
-
-The handler runs on two workers of its own, separate from the four `on_route`
-workers. A flood of pings cannot delay logins, and busy routing cannot blank
-the server list. Both hooks wait up to 25 ms for a free worker before failing,
-and each call has a 50 ms deadline and a fresh VM.
+A reply may set `motd` (4096 bytes), `version` (512 bytes), `protocol`,
+`online`, `max_players`, `sample` (32 lines of up to 512 bytes each) and
+`favicon`. The hook accepts icons as PNG data URLs only. An explicit
+`online` count replaces the visible count. Use `sample = {}` to clear
+inherited tooltip lines. The complete response must fit in 32767 bytes.
+A malformed override leaves the ordinary status reply available.
 
 ## Tab list
 
-Set `tab_list` in `rift.lua`:
-
 ```lua
 rift.config.tab_list = {
-    -- A string (section-sign codes work) or a chat component table.
-    header = { text = "My Network", color = "gold", bold = true },
-    footer = "\u{00A7}7{online} players online \u{00A7}8| \u{00A7}7You are on {server}",
-    players = "network", -- "server" (the default) lists only the current backend's players;
-                         -- "group" lists the player's service group.
-    names = "all",       -- Rank names on the backend's own entries too.
-    format = "{prefix}{name}{suffix} &8{server}",
+    header = { mini = "<gold>Welcome, {player}!" },
+    footer = "{server} · {server_online} here · {online} on the network",
+    players = "network",
+    names = "all",
+    format = "&7[{server}] &r{prefix}{name}{suffix}",
 }
 ```
 
-| Field | Default | Meaning |
+| Field | Default | Effect |
 | --- | --- | --- |
-| `header`, `footer` | none | Text above and below the list. Each is limited to 4096 bytes before placeholders are replaced. |
-| `players` | `"server"` | `"server"` lists only the current backend's players. `"group"` adds the players on the other instances of the player's service group; see [service group players](#service-group-players). `"network"` adds the players on every other backend. |
-| `groups` | every service group | With `players = "group"`, the service groups whose instances share a list. Up to 64 names of `service_groups`. |
-| `names` | `"network"` | `"network"` puts rank names on the entries Rift adds. `"all"` also renames the backend's own entries; see [names on every entry](#names-on-every-entry). |
-| `format` | `{prefix}{name}{suffix}` | How names are shown; see [name format](#name-format). Up to 256 bytes, and it must contain `{name}`. |
+| `header`, `footer` | Backend text | Set either to let Rift supply both. An omitted counterpart becomes blank |
+| `players` | `"server"` | Choose `"server"`, `"network"` or `"group"` |
+| `groups` | All service groups | Optional list of eligible group names when `players = "group"` |
+| `names` | `"network"` | Apply formatted names to entries Rift adds. Use `"all"` to include entries the backend sends for known players |
+| `format` | Prefix, name, suffix | A legacy-color pattern of up to 256 bytes containing `{name}` |
 
-The tab list works on every Minecraft version Rift can switch players on
-(1.8.9–26.3). Reloads apply to connected players. Removing `tab_list` removes
-Rift's entries and blanks the header and footer, after which backends' own
-updates show again.
-
-### Header and footer
-
-| Placeholder | Value |
-| --- | --- |
-| `{player}` | The player's name |
-| `{server}` | Their current backend |
-| `{online}` | Players connected through Rift |
-| `{server_online}` | Players on their backend |
-
-Other text in braces is left as it is.
-
-- Rift sends the header and footer when the player joins, after each server
-  switch, and within half a second of any change to the values they show.
-- While Rift sets a header and footer, it drops the ones backends send, such
-  as those from a tab list plugin.
-- Setting only one of `header` and `footer` leaves the other blank.
-- Plugins and `rift.lua` can set one player's header and footer with
-  `rift.players.tab_list` (see [online players](players-api.md)).
+Header and footer each accept up to 4096 bytes. `{player}` and `{server}`
+identify the viewer and current backend. `{online}` and `{server_online}`
+count the players visible to the viewer across the network and on that
+backend. Rift updates the display after joins, departures, transfers,
+configuration changes and cluster roster updates. While Rift supplies the
+header and footer, it suppresses replacements from backends.
 
 ### Network-wide players
 
-With `players = "network"`, each player's list also shows the players on every
-other backend.
+With `players = "network"`, Rift adds players from other backends, including
+cluster peers. The UUID prevents duplicates when the backend already lists
+someone. Rift keeps the backend's game mode, latency and listed state for
+entries the backend owns. Extra entries can include the player's profile
+properties when available locally. Peer summaries carry a name and UUID.
 
-- Backends keep listing their own players, with game mode, ping and display
-  names from their plugins.
-- Rift only adds players the current backend does not list, so a player is
-  never listed twice and moving between servers needs no cleanup.
-- Entries Rift adds show the player's skin when authentication is enabled and
-  the default skin otherwise, with full signal bars and no game mode.
-
-### Service group players
-
-With `players = "group"`, a player on an instance of a service group also sees
-the players on that group's other instances, and nobody else: a BedWars
-player sees every BedWars round, not the lobby.
-
-```lua
-rift.config.tab_list = {
-    players = "group",
-    groups = { "bedwars", "skywars" }, -- Omit to share every service group's list.
-}
-```
-
-- A player on a static backend, or on an instance of a group `groups` does
-  not name, sees only that backend's players, as with `"server"`.
-- Entries Rift adds behave as with `"network"`: no duplicates, the player's
-  skin, and the backend's own entries left alone.
-- Moving between instances or groups updates the list within half a second.
-- `{online}` still counts the whole network and `{server_online}` the
-  player's backend.
-
-### Prefixes, suffixes and order
-
-A player with a prefix or suffix in Rift's [permissions](permissions.md) is
-listed with them around their name, so players on other servers show their
-rank like the backend's own. This needs no setting; `names` and `format`
-extend it to the backend's own entries and change how names look.
-
-- **Colors:** the text takes `&` codes (see
-  [legacy codes](text.md#legacy-codes)), and a color carries into the name
-  and suffix as in a chat format: `&6[VIP] ` lists `[VIP] Alice` in gold, and
-  `&6[VIP] &f` keeps the name white.
-- **Updates:** Rift resolves both for the listed player on the server they
-  are on, when they join, on every server switch and whenever their
-  permissions change. Players who already see the entry get the update within
-  half a second. A prefix scoped to a `dimension` or `gamemode` context
-  follows only those moments.
-- **Order:** from 1.21.2, these entries carry the weight of the player's
-  primary group as their list order. The client sorts them by weight, highest
-  first, ahead of entries without an order. Older clients have no list order
-  and sort as they always did. Entries a backend lists keep that backend's
-  order, unless `names = "all"`.
-- **No prefix or suffix:** without a `format`, such a player, and every
-  player on a network that does not use Rift's permissions, is listed by name
-  alone, with no display name or order.
-
-### Names on every entry
-
-By default the players on a viewer's own server are the backend's entries,
-with whatever names its plugins give them. With `names = "all"`, Rift gives
-those entries the same name and list order as its own, the viewer's entry
-included, so every player in the list shows their rank. Use it for backends
-without a tab plugin, such as Pumpkin; it works with either `players`
-setting.
-
-- Rift sets the name after the backend adds an entry, and again whenever the
-  backend changes that entry's display name or list order, so the backend's
-  names are replaced, not combined.
-- Players without a name to show (no prefix or suffix and no `format`) and
-  entries for players Rift does not know, such as NPCs, keep the backend's.
-- When a player loses their name, or `names` is turned off, Rift clears the
-  display names it set; the backend's own come back when it next sends them.
-- On Paper with [RiftPerms](riftperms.md), use either this or RiftPerms'
-  `tab` feature, not both.
+With `players = "group"`, only other instances of the viewer's service group
+contribute entries. A viewer on a static backend sees the backend's own list.
+Use `groups = { "games", "creative" }` to restrict this behavior to named
+groups. The network counts in the header and footer retain their usual scope.
 
 ### Name format
 
-`format` is legacy text like the prefixes themselves (`&` codes and
-`&#rrggbb`), with these placeholders:
+Patterns can contain `{name}`, `{server}`, `{prefix}`, `{suffix}` and
+`{group}`. Rift resolves [permission metadata](permissions.md) against
+the listed player's server. The `{group}` placeholder uses the primary
+group's display name, falling back to its name. Colors use `&` or `§`.
 
-| Placeholder | Value |
-| --- | --- |
-| `{prefix}`, `{suffix}` | The player's winning prefix or suffix, or nothing |
-| `{name}` | The player's name |
-| `{group}` | Their primary group's display name, or its name without one |
-| `{server}` | The server they are on |
-
-With a `format`, every player gets a display name, with their primary
-group's weight as the list order, whether or not they have a prefix.
-Placeholders are replaced once: a prefix that contains `{name}` stays text.
-Names follow server switches and permission changes as above, and a reload
-with a new format renames everyone at once.
-
-```lua
-rift.config.tab_list = {
-    names = "all",
-    format = "{prefix}{name}{suffix} &8[&7{server}&8]",
-}
-```
+From Minecraft 1.21.2, Rift includes the primary group's weight as the list
+order alongside the formatted name. Higher weights sort first. Older clients
+receive the formatted name and use their usual ordering. Without a format
+or rank decoration, Rift leaves the player's ordinary name and order alone.
 
 ### Hidden players
 
-A player whose [visibility rule](permissions.md#visibility) hides them from a
-viewer is not listed to that viewer, nor counted in `{online}` and
-`{server_online}`. Their own server's list is the backend's; a vanish plugin
-there hides them.
+The `rift.visible-to` metadata value names a permission the viewer needs
+to see a player. It applies to counts and entries the proxy adds. On the
+same server, the backend still controls which players it lists.
+
+### Per-player changes
+
+A script can override one player's header, footer or both. Unset fields
+inherit from the configuration. The override follows the player between
+servers until cleared or disconnected.
+
+```lua
+rift.command("score", function(p)
+    return rift.players.tab_list(p.uuid, { header = "Scoreboard for {player}" })
+end)
+rift.command("resetscore", function(p)
+    return rift.players.tab_list(p.uuid)
+end)
+```
+
+The three-argument form `rift.players.tab_list(player, header, footer)`
+sets both lines. The proxy can hold 512 simultaneous overrides.

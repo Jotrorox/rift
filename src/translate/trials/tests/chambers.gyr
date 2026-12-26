@@ -1,0 +1,158 @@
+use str
+use translate
+use wire
+
+#[test]
+fn trials_chambers_configuration() {
+    var up = translate.new(767, 766)
+    var down = translate.new(766, 767)
+    check(&mut down, true, &[15, 0], &[], translate.CONFIG)
+    check(&mut down, true, &[16, 0], &[], translate.CONFIG)
+    check(&mut down, true, &[122, 0], &[])
+    check(&mut down, true, &[123, 0], &[])
+    check(&mut down, true, &[12, 0], "\x0c\x01\x15minecraft:update_1_21", translate.CONFIG)
+    var source: [u8; >..] = [12, 2]
+    wire.put_string(&mut source, "minecraft:update_1_21")
+    wire.put_string(&mut source, "minecraft:bundle")
+    check(&mut up, true, &source, "\x0c\x01\x10minecraft:bundle", translate.CONFIG)
+    check(&mut down, true, &source, &source, translate.CONFIG)
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &[3], true, translate.CONFIG, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 3 && out.len() == cuts[2] + 1 && out[cuts[2]] == 3)
+    assert(str.find_str(&out[0..cuts[0]], "minecraft:enchantment").is_some())
+    assert(str.find_str(&out[cuts[0]..cuts[1]], "minecraft:jukebox_song").is_some())
+    assert(str.find_str(&out[cuts[1]..cuts[2]], "minecraft:painting_variant").is_some())
+    reject(&mut down, true, &[7, 3, 97], translate.CONFIG)
+}
+
+#[test]
+fn trials_chambers_menu_and_enchantment_order() {
+    var up = translate.new(767, 766)
+    var down = translate.new(766, 767)
+    var open: [u8; 6] = [51, 5, 13, 8, 0, 0]
+    check(&mut up, true, &open, &open)
+    check(&mut down, true, &open, &open)
+    check(&mut up, true, &[20, 5, 0, 4, 0, 13], &[20, 5, 0, 4, 0, 32])
+    check(&mut down, true, &[20, 5, 0, 4, 0, 32], &[20, 5, 0, 4, 0, 13])
+    var registry: [u8; >..] = [7]
+    wire.put_string(&mut registry, "minecraft:enchantment")
+    registry.push(2)
+    wire.put_string(&mut registry, "custom:burn")
+    registry.extend(&[1, 10, 0])
+    wire.put_string(&mut registry, "minecraft:sharpness")
+    registry.push(0)
+    check(&mut down, true, &registry, &[], translate.CONFIG)
+    check(&mut down, true, &[20, 5, 0, 4, 0, 1], &[20, 5, 0, 4, 0, 13])
+    check(&mut down, true, &[20, 5, 0, 4, 0, 0], &[20, 5, 0, 4, 255, 255])
+    check(&mut down, true, &[20, 3, 0, 4, 0, 1], &[20, 3, 0, 4, 0, 1])
+    check(&mut down, true, &[21, 0, 0, 0, 1, 1, 1, 1, 0, 9, 2, 0, 3, 1, 4, 1],
+        &[21, 0, 0, 0, 1, 1, 1, 1, 0, 9, 1, 13, 4, 1])
+    check(&mut down, false, &[50, 0, 3, 1, 1, 1, 0, 9, 1, 13, 4, 1],
+        &[50, 0, 3, 1, 1, 1, 0, 9, 1, 1, 4, 1])
+    check(&mut down, false, &[15, 5], &[15, 5])
+    check(&mut down, true, &[20, 5, 0, 4, 0, 1], &[20, 5, 0, 4, 0, 1])
+    reject(&mut up, true, &[20, 1])
+    check(&mut up, true, &[35, 3, 16, 0, 0, 0, 77], &[35, 3, 5, 0, 0, 0, 77])
+    check(&mut down, true, &[35, 3, 5, 0, 0, 0, 77], &[35, 3, 16, 0, 0, 0, 77])
+    reject(&mut down, true, &[35, 1, 128])
+}
+
+#[test]
+fn trials_chambers_power_and_rotation() {
+    var up = translate.new(767, 766)
+    var down = translate.new(766, 767)
+    // The vector (3, 4, 0) becomes a scalar. Its direction is taken
+    // from the preceding velocity packet for that projectile.
+    var old: [u8; 26] = [121, 7, 64, 8, 0, 0, 0, 0, 0, 0, 64, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var new: [u8; 10] = [121, 7, 64, 20, 0, 0, 0, 0, 0, 0]
+    check(&mut up, true, &old, &new)
+    check(&mut down, true, &new, &[])
+    check(&mut down, true, &[90, 7, 0, 3, 0, 4, 0, 0], &[90, 7, 0, 3, 0, 4, 0, 0])
+    check(&mut down, true, &new, &old)
+    reject(&mut down, true, &[121, 7, 0])
+    check(&mut down, true, &[34, 4, 0, 0, 0, 0], &[34, 4, 63, 128, 0, 0])
+    reject(&mut down, true, &[34, 4, 0, 0, 0, 0, 0])
+    var aim: [u8; 10] = [28, 63, 128, 0, 0, 64, 0, 0, 0, 1]
+    var apply: [u8; 11] = [57, 0, 7, 63, 128, 0, 0, 64, 0, 0, 0]
+    check(&mut down, false, &aim, &aim)
+    check(&mut down, false, &[57, 0, 7], &apply)
+    check(&mut up, false, &[29, 1], &[29, 1])
+    two(&mut up, false, &apply, &aim, &[57, 0, 7])
+    check(&mut up, false, &apply, &[57, 0, 7])
+    reject(&mut up, false, &[57, 0, 7, 127, 128, 0, 0, 0, 0, 0, 0])
+}
+
+#[test]
+fn trials_chambers_registry_holders() {
+    var up = translate.new(767, 766)
+    var down = translate.new(766, 767)
+    // Generic component, plain chat type, sender, no target.
+    var chat: [u8; 9] = [30, 8, 0, 0, 0, 8, 0, 0, 0]
+    var bound: [u8; 9] = [30, 8, 0, 0, 1, 8, 0, 0, 0]
+    check(&mut up, true, &chat, &bound)
+    check(&mut down, true, &bound, &chat)
+    check(&mut down, true, &[30, 8, 0, 0, 0, 0, 0, 10, 0, 0, 0, 10, 0, 8, 0, 0, 0], &chat)
+    check(&mut up, true, &[88, 42, 8, 26, 0, 255], &[88, 42, 8, 26, 24, 255])
+    check(&mut down, true, &[88, 42, 8, 26, 24, 255], &[88, 42, 8, 26, 0, 255])
+    check(&mut down, true, &[88, 42, 22, 23, 3, 255], &[88, 42, 22, 23, 2, 255])
+    var disc: [u8; 18] = [40, 0, 0, 3, 242, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 145, 0]
+    var song: [u8; 18] = [40, 0, 0, 3, 242, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0]
+    check(&mut up, true, &disc, &song)
+    check(&mut down, true, &song, &disc)
+    var custom: [u8; >..] = [7]
+    wire.put_string(&mut custom, "minecraft:jukebox_song")
+    custom.push(1)
+    wire.put_string(&mut custom, "minecraft:cat")
+    custom.push(0)
+    check(&mut down, true, &custom, &[], translate.CONFIG)
+    song[16] = 0
+    check(&mut down, true, &song, &disc)
+}
+
+#[test]
+fn trials_chambers_items_attributes_and_recipes() {
+    var up = translate.new(767, 766)
+    var down = translate.new(766, 767)
+    var old: [u8; >..] = [21, 0, 1, 0, 1, 1]
+    var new: [u8; >..] = [21, 0, 1, 0, 1, 1]
+    wire.put_varint(&mut old, 804)
+    wire.put_varint(&mut new, 805)
+    old.extend(&[2, 1, 20, 5, 63, 0, 0, 0, 1, 63, 128, 0, 0, 0, 12, 1, 2])
+    new.extend(&[2, 1, 20, 5, 63, 0, 0, 0, 1, 63, 128, 0, 0, 0, 0, 12, 1, 2])
+    old.extend(&[203, 63, 85, 211, 100, 92, 79, 56, 164, 151, 156, 19, 163, 61, 181, 207])
+    wire.put_string(&mut old, "minecraft:base_attack_damage")
+    wire.put_string(&mut new, "minecraft:base_attack_damage")
+    old.extend(&[63, 240, 0, 0, 0, 0, 0, 0, 0, 1, 1, 51])
+    new.extend(&[63, 240, 0, 0, 0, 0, 0, 0, 0, 1, 1, 52])
+    check(&mut up, true, &old, &new)
+    check(&mut down, true, &new, &old)
+    check(&mut down, true, &[21, 0, 1, 0, 3, 1, 1, 1, 1, 42, 0, 1, 97, 1, 42],
+        &[21, 0, 1, 0, 3, 1, 1, 0, 0])
+    var a: [u8; >..] = [119, 2, 1, 97, 1, 0, 3, 1, 1]
+    var b: [u8; >..] = [119, 2, 1, 97, 1, 0, 3, 1, 1]
+    item(&mut a, 804)
+    item(&mut b, 805)
+    item(&mut a, 1173)
+    item(&mut b, 1175)
+    a.extend(&[1, 98, 21, 0, 0, 0])
+    b.extend(&[1, 98, 21, 0, 0, 0])
+    check(&mut up, true, &a, &b)
+    check(&mut down, true, &b, &a)
+    reject(&mut down, true, &b[0..b.len() - 1])
+}
+
+#[test]
+fn trials_chambers_experimental_flags() {
+    var t = translate.new(767, 768)
+    var packet: [u8; >..] = [12, 4]
+    wire.put_string(&mut packet, "minecraft:vanilla")
+    wire.put_string(&mut packet, "minecraft:future")
+    wire.put_string(&mut packet, "example:future")
+    wire.put_string(&mut packet, "minecraft:minecart_improvements")
+    var flags: [u8; >..] = [12, 3]
+    wire.put_string(&mut flags, "minecraft:vanilla")
+    wire.put_string(&mut flags, "example:future")
+    wire.put_string(&mut flags, "minecraft:bundle")
+    check(&mut t, true, &packet, &flags, translate.CONFIG)
+}

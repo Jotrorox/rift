@@ -1,0 +1,324 @@
+use config
+use fmt
+use players
+use str
+
+fn label(s: &State, owner: usize) -> &[u8] {
+    if owner < GROUPS { return &s.groups[owner].name }
+    let u = &s.users[owner - GROUPS]
+    if u.name.len() != 0 { return &u.name }
+    &u.uuid
+}
+
+fn describe_node(n: &Node, out: &mut [u8; >..]) {
+    out.extend(kind_name(n.kind))
+    out.push(32)
+    if n.kind == PREFIX || n.kind == SUFFIX { str.push_i32(out, n.priority) } else { out.extend(&n.key) }
+    out.push(32)
+    if n.kind == PERM || n.kind == PARENT { boolean(out, n.allow) } else { quote(out, &n.text) }
+    if n.ctx.count != 0 { out.push(32); out.extend(&n.ctx.text) }
+    if n.exp != 0 { out.extend(" expires="); str.push_u64(out, n.exp) }
+    out.extend(" [")
+    out.extend(source_name(n.source))
+    out.push(b']')
+}
+
+fn subject_info(s: &State, owner: usize, a: &Args, out: &mut [u8; >..]) -> bool {
+    if owner == NO { return fail(out, reason(Issue.Missing)) }
+    if owner < GROUPS {
+        let g = &s.groups[owner]
+        fmt.push(out, "Group {} (weight {}) {}", &g.name, g.weight, &g.display)
+    } else {
+        if !compile_subject(s, owner, now()) { return fail(out, reason(Issue.Limit)) }
+        fmt.push(out, "User {} (primary group {})", label(s, owner), &s.groups[PRIMARY].name)
+    }
+    var cursor = first(owner)
+    while cursor != 0 {
+        let n = &s.nodes[cursor - 1]
+        cursor = NEXT[cursor - 1] as usize
+        if is(a, 2, "permission") && n.kind != PERM { continue }
+        if is(a, 2, "parent") && n.kind != PARENT { continue }
+        if is(a, 2, "meta") && (n.kind == PARENT || n.kind == PERM) { continue }
+        out.push(10)
+        describe_node(n, out)
+    }
+    true
+}
+
+fn target_context(a: &Args, start: usize) -> Option<Context> {
+    var ctx = GLOBAL
+    if start < a.spans.len() {
+        if !context_args(a, start, &mut ctx) { return None }
+    } else if let Some(slot) = players.find(arg(a, 1)) {
+        let p = &players.SLOTS[slot]
+        if p.joined && p.backend < config.NBACKENDS { return player_context(arg(a, 1), &config.BACKENDS[p.backend].name) }
+    }
+    Some(ctx)
+}
+
+fn check_command(s: &State, a: &Args, out: &mut [u8; >..]) -> bool {
+    let target = arg(a, 1)
+    let top = is(a, 0, "check") || is(a, 0, "trace")
+    let at: usize = if top { 2 } else { 4 }
+    let key = arg(a, at)
+    if !valid_node(key) { return fail(out, "Invalid permission node.") }
+    let ctx = match target_context(a, at + 1) { Some(ctx) => ctx, None => return fail(out, "Invalid contexts.") }
+    let owner = if is(a, 0, "group") { group(s, target) } else { user(s, target) }
+    if owner == NO && (is(a, 0, "group") || (!valid_username(target) && uuid(target).is_none())) {
+        return fail(out, reason(Issue.Missing))
+    }
+    if !compile_subject(s, owner, now()) { return fail(out, reason(Issue.Limit)) }
+    let best = winner(s, key, &ctx)
+    fmt.push(out, "{} {} = ", target, key)
+    if best.index == NO { out.extend("undefined") } else { boolean(out, best.allow) }
+    if !is(a, 0, "trace") { return true }
+    for i in 0..ENTRIES.len() {
+        let e = &ENTRIES[i]
+        let spec = score(s, e, key)
+        if spec == 0 { continue }
+        let outcome: &[u8] = if !subset(&e.ctx, &ctx) { "inactive contexts" } else if best.index == i { "won" } else if spec < best.spec { "less specific" } else if e.ctx.count < ENTRIES[best.index].ctx.count { "fewer contexts" } else if e.rank > ENTRIES[best.index].rank { "lower priority" } else if !best.allow && (e.index == NO || s.nodes[e.index].allow) { "deny wins" } else { "duplicate" }
+        fmt.push(out, "\n{}: {} (rank {}) ", outcome, label(s, e.owner), e.rank)
+        if e.index == NO { out.extend("membership") } else {
+            let n = &s.nodes[e.index]
+            fmt.push(out, "{} {}", &n.key, n.allow)
+        }
+        if e.ctx.count != 0 { out.push(32); out.extend(&e.ctx.text) }
+        if e.exp != 0 { fmt.push(out, " expires={}", e.exp) }
+    }
+    true
+}
+
+fn log_command(s: &State, a: &Args, out: &mut [u8; >..]) -> bool {
+    var since: u64 = 0
+    var limit: usize = 128
+    var actor: usize = NO
+    var i: usize = 1
+    while i < a.spans.len() {
+        if i + 1 >= a.spans.len() { return fail(out, reason(Issue.Syntax)) }
+        if is(a, i, "--since") {
+            since = match str.parse_u64(arg(a, i + 1)) { Some(n) => n, None => return fail(out, reason(Issue.Syntax)) }
+        } else if is(a, i, "--actor") { actor = i + 1 } else if is(a, i, "--limit") {
+            limit = match str.parse_u32(arg(a, i + 1)) { Some(n) => n as usize, None => return fail(out, reason(Issue.Syntax)) }
+        } else { return fail(out, reason(Issue.Syntax)) }
+        i += 2
+    }
+    var count: usize = 0
+    for j in (0..s.log.len()).rev() {
+        let item = &s.log[j]
+        if count == limit { break }
+        if item.revision <= since || (actor != NO && !str.eq_ignore_case(arg(a, actor), &item.actor)) { continue }
+        if count > 0 { out.push(10) }
+        fmt.push(out, "#{} {} {} {}", item.revision, item.time, &item.actor, &item.line)
+        count += 1
+    }
+    if count == 0 { out.extend("No matching changes.") }
+    true
+}
+
+fn inspect_store(s: &State, out: &mut [u8; >..]) {
+    let at = now()
+    var expired: usize = 0
+    var missing: usize = 0
+    for i in 0..s.nodes.len() {
+        let n = &s.nodes[i]
+        if n.exp != 0 && n.exp <= at { expired += 1 }
+        if n.kind == PARENT && group(s, &n.key) == NO {
+            missing += 1
+            fmt.push(out, "{} inherits missing group {}\n", label(s, n.owner), &n.key)
+        }
+    }
+    for i in 0..s.tracks.len() {
+        let t = &s.tracks[i]
+        for j in 0..t.groups.len() {
+            if group(s, &t.groups[j]) == NO {
+                missing += 1
+                fmt.push(out, "Track {} contains missing group {}\n", &t.name, &t.groups[j])
+            }
+        }
+    }
+    for i in 0..s.users.len() {
+        let u = &s.users[i]
+        if u.primary.len() == 0 || group(s, &u.primary) != NO { continue }
+        missing += 1
+        fmt.push(out, "{} has missing primary group {}\n", label(s, GROUPS + i), &u.primary)
+    }
+    for i in 0..s.access.len() {
+        let rule = &s.access[i]
+        for j in 0..rule.groups.len() {
+            if group(s, &rule.groups[j]) != NO { continue }
+            missing += 1
+            fmt.push(out, "Access to {} refers to missing group {}\n", &rule.destination, &rule.groups[j])
+        }
+    }
+    fmt.push(out, "Revision {}. {} groups, {} users, {} nodes, {} tracks. {} expired, {} missing groups.", s.revision, s.groups.len(), s.users.len(), s.nodes.len(), s.tracks.len(), expired, missing)
+}
+
+fn list_records(s: &State, a: &Args, out: &mut [u8; >..]) -> bool {
+    if is(a, 0, "listgroups") {
+        for i in 0..s.groups.len() {
+            let g = &s.groups[i]
+            if i != 0 { out.push(10) }
+            fmt.push(out, "{} (weight {}) {}", &g.name, g.weight, &g.display)
+        }
+        return true
+    }
+    if is(a, 0, "listtracks") || is(a, 0, "track") {
+        if is(a, 0, "track") && track(s, arg(a, 1)) == NO { return fail(out, reason(Issue.Missing)) }
+        for i in 0..s.tracks.len() {
+            let t = &s.tracks[i]
+            if is(a, 0, "track") && !str.eq_ignore_case(&t.name, arg(a, 1)) { continue }
+            if out.len() != 0 { out.push(10) }
+            fmt.push(out, "{}: ", &t.name)
+            for j in 0..t.groups.len() {
+                if j != 0 { out.extend(" -> ") }
+                out.extend(&t.groups[j])
+            }
+        }
+        if out.len() == 0 { out.extend("No tracks.") }
+        return true
+    }
+    if is(a, 0, "search") {
+        if a.spans.len() != 2 || !valid_node(arg(a, 1)) { return fail(out, reason(Issue.Syntax)) }
+        for i in 0..s.nodes.len() {
+            let n = &s.nodes[i]
+            if n.kind == PERM && specificity(&n.key, arg(a, 1)) != 0 {
+                if out.len() != 0 { out.push(10) }
+                fmt.push(out, "{} ", label(s, n.owner))
+                describe_node(n, out)
+            }
+        }
+        if out.len() == 0 { out.extend("No matching nodes.") }
+        return true
+    }
+    if is(a, 0, "group") && is(a, 2, "listmembers") {
+        if group(s, arg(a, 1)) == NO { return fail(out, reason(Issue.Missing)) }
+        let ctx = match target_context(a, 3) { Some(ctx) => ctx, None => return fail(out, "Invalid contexts.") }
+        let at = now()
+        for i in 0..s.users.len() {
+            if !compile_subject(s, GROUPS + i, at) { return fail(out, reason(Issue.Limit)) }
+            if member(s, arg(a, 1), &ctx) {
+                if out.len() > 0 { out.extend(", ") }
+                out.extend(label(s, GROUPS + i))
+                if out.len() >= 8192 { out.extend(" …"); break }
+            }
+        }
+        if out.len() == 0 { out.extend("No members.") }
+        return true
+    }
+    let owner = if is(a, 0, "user") { user(s, arg(a, 1)) } else { group(s, arg(a, 1)) }
+    subject_info(s, owner, a, out)
+}
+
+fn read_command(a: &Args, out: &mut [u8; >..]) -> Option<bool> {
+    let s = current()
+    if a.spans.len() == 0 || is(a, 0, "help") {
+        out.extend("perms check|trace PLAYER NODE [key=value ...]\nperms user|group NAME info|permission|parent|meta|clear\nperms group NAME create|delete|setweight|setdisplayname|listmembers\nperms user NAME promote|demote TRACK\nperms track NAME create|delete|append|insert|remove|clear|info\nperms listgroups|listtracks|compiled|meta|search|log|doctor|sweep\nperms import|export FILE.json[.gz]")
+        return Some(true)
+    }
+    if is(a, 0, "log") { return Some(log_command(s, a, out)) }
+    if is(a, 0, "doctor") { inspect_store(s, out); return Some(true) }
+    if is(a, 0, "meta") {
+        let owner = user(s, arg(a, 1))
+        if owner == NO { return Some(fail(out, reason(Issue.Missing))) }
+        let ctx = match target_context(a, 2) { Some(ctx) => ctx, None => return Some(fail(out, "Invalid contexts.")) }
+        if !compile_subject(s, owner, now()) { return Some(fail(out, reason(Issue.Limit))) }
+        meta_view(s, &ctx, out)
+        return Some(true)
+    }
+    if is(a, 0, "compiled") {
+        if a.spans.len() == 2 && compiled(arg(a, 1), out) { return Some(true) }
+        return Some(fail(out, "Could not compile this user."))
+    }
+    let subject = is(a, 0, "user") || is(a, 0, "group")
+    if is(a, 0, "check") || is(a, 0, "trace") || (subject && is(a, 2, "permission") && is(a, 3, "check")) {
+        return Some(check_command(s, a, out))
+    }
+    if is(a, 0, "listgroups") || is(a, 0, "listtracks") || is(a, 0, "search") ||
+        ((subject || is(a, 0, "track")) && (a.spans.len() == 2 || is(a, 2, "info"))) ||
+        (is(a, 0, "group") && is(a, 2, "listmembers")) ||
+        (subject && (is(a, 2, "permission") || is(a, 2, "parent") || is(a, 2, "meta")) && is(a, 3, "info")) {
+        return Some(list_records(s, a, out))
+    }
+    None
+}
+
+fn publish(s: &mut State, actor: &[u8], line: &[u8], out: &mut [u8; >..]) -> bool {
+    if s.revision == 18446744073709551615 { return fail(out, "Permission revision exhausted.") }
+    s.revision += 1
+    var entry = Change { revision: s.revision, time: now(), actor: [], line: [] }
+    if actor.len() == 0 { entry.actor.extend("operator") } else { entry.actor.extend(actor) }
+    entry.line.extend(line)
+    if s.log.len() == 128 {
+        for i in 1..128 { s.log[i - 1] = s.log[i] }
+        let _ = s.log.pop()
+    }
+    s.log.push(entry)
+    if s.replicated { return replicate(s, out) }
+    let problem: &[u8] = match save(s) {
+        Save.Done => "",
+        Save.Busy => "Permission store is busy. Retry the command.",
+        Save.Changed => "Permission store changed on disk. Reload before writing.",
+        Save.Failed => "Cannot save the permission store. Nothing was changed.",
+    }
+    if problem.len() != 0 {
+        SAVE_FAILURES +%= 1
+        index_nodes(&STATES[LIVE])
+        return fail(out, problem)
+    }
+    if s.path.len() != 0 { SAVES +%= 1 }
+    MUTATIONS +%= 1
+    commit()
+    players.refresh()
+    fmt.push(out, "Updated permissions at revision {}.", revision())
+    true
+}
+
+// An empty actor denotes the authenticated management console, never a
+// player. Pass the line after "perms", without the command prefix.
+pub fn command(actor: &[u8], server: &[u8], line: &[u8], out: &mut [u8; >..]) -> bool {
+    dispatch(actor, server, actor, line, out)
+}
+
+// Keep management identities distinct from player names in the audit log.
+pub fn operator(name: &[u8], line: &[u8], out: &mut [u8; >..]) -> bool {
+    if name.len() > 32 || !valid_name(name) { return fail(out, "Invalid operator name.") }
+    var audit: Name = []
+    audit.extend("operator:")
+    audit.extend(name)
+    dispatch("", "", &audit, line, out)
+}
+
+fn dispatch(actor: &[u8], server: &[u8], audit: &[u8], line: &[u8], out: &mut [u8; >..]) -> bool {
+    let a = match parse(line) { Some(a) => a, None => return fail(out, reason(Issue.Syntax)) }
+    if !ready() && (actor.len() != 0 || (!is(&a, 0, "doctor") && !is(&a, 0, "log"))) {
+        return fail(out, "Replicated permissions are unavailable until this proxy has a current quorum.")
+    }
+    if (actor.len() != 0 && !valid_username(actor) && uuid(actor).is_none()) || !authorized(actor, server, &a) {
+        return fail(out, "You do not have permission to run this command.")
+    }
+    if let Some(ok) = read_command(&a, out) { return ok }
+    if is(&a, 0, "export") { return export_file(&a, out) }
+    if current().replicated && is(&a, 0, "user") && uuid(arg(&a, 1)).is_none() && players.find(arg(&a, 1)).is_none() {
+        return fail(out, "Use a UUID for a player who is offline on this proxy.")
+    }
+    let s = &mut STATES[1 - LIVE]
+    copy_state(s, current())
+    if is(&a, 0, "import") {
+        var report = Imported { nodes: 0, expired: 0 }
+        if !import_file(s, &a, &mut report) {
+            IMPORT_FAILURES +%= 1
+            return fail(out, "Cannot import LuckPerms file. Check its filename, syntax, nodes and store limits. Nothing was changed.")
+        }
+        if !publish(s, audit, line, out) { IMPORT_FAILURES +%= 1; return false }
+        IMPORTS +%= 1
+        fmt.push(out, " Import contains {} entries, skipped {} expired.", report.nodes, report.expired)
+        return true
+    }
+    let trusted = actor.len() == 0 || has(actor, "rift.perms.escalate", server)
+    let result = if trusted { edit(s, "", &a) } else { edit(s, actor, &a) }
+    match result {
+        Err(e) => fail(out, reason(e)),
+        Ok(false) => { out.extend("No changes."); true }
+        Ok(true) => publish(s, audit, line, out),
+    }
+}

@@ -1,0 +1,160 @@
+// Configuration that changes admission and backend selection. Parsing never
+// yields. Only a fully validated configuration becomes visible to sessions.
+use config
+use control
+use link
+use os.socket
+use proxyproto
+use str
+use translate
+
+// Each idle connection can park both sockets. A staged destination
+// needs one additional operation. Leave another 1024 for the gateways,
+// operators, cluster peers, login workers and health probes.
+pub const CONNECTIONS: usize = 5120
+pub const STAGING: usize = 1024
+
+pub enum Mode { Off, Velocity, BungeeCord, BungeeGuard }
+pub struct Rate {
+    pub enabled: bool,
+    pub per_ip: usize,
+    pub per_ip_burst: usize,
+    pub global: usize,
+    pub global_burst: usize,
+    pub max_ips: usize,
+}
+const NO_RATE: Rate = Rate { enabled: false, per_ip: 20, per_ip_burst: 40, global: 200, global_burst: 400, max_ips: 65536 }
+pub struct Options {
+    pub forwarding: Mode,
+    pub online: bool,
+    pub secret: [u8; ..1024],
+    pub auth_ms: usize,
+    pub max_connections: usize,
+    pub per_address: usize,
+    pub max_players: usize,
+    pub handshake_ms: usize,
+    pub connect_ms: usize,
+    pub idle_ms: usize,
+    pub shutdown_ms: usize,
+    pub buffer_size: usize,
+    pub rate: Rate,
+    pub logins: Rate,
+    pub health_ms: usize,
+    pub probe_ms: usize,
+    pub fail_threshold: usize,
+    pub success_threshold: usize,
+    pub cache_ms: usize,
+    pub cache_entries: usize,
+    pub cache_bytes: usize,
+    pub proxy: [bool; config.MAX_LISTENERS],
+    pub trusted: [proxyproto.Network; ..128],
+    pub maintenance: bool,
+    pub draining: [bool; config.MAX_BACKENDS],
+    pub bungeecord: bool,
+    pub recover_kicks: bool,
+    pub fallback: bool,
+    pub initial: [usize; ..config.MAX_BACKENDS],
+    pub hubs: [usize; ..config.MAX_BACKENDS],
+    pub fallbacks: [[usize; ..config.MAX_BACKENDS]; config.MAX_BACKENDS],
+    pub allow_list: [bool; config.MAX_BACKENDS],
+    pub capacity: [usize; config.MAX_BACKENDS],
+    pub queue_ms: usize,
+    pub queue_limit: usize,
+    pub detect: bool,
+    pub translation: bool,
+    pub versions: [i32; config.MAX_BACKENDS],
+    pub clients: [u64; config.MAX_BACKENDS],
+}
+
+const DEFAULT: Options = Options {
+    forwarding: Mode.Off, online: false, secret: [], auth_ms: 10000,
+    max_connections: CONNECTIONS, per_address: 256, max_players: CONNECTIONS, handshake_ms: 5000,
+    connect_ms: 5000, idle_ms: 0, shutdown_ms: 30000, buffer_size: 32768,
+    rate: NO_RATE, logins: NO_RATE, health_ms: 0, probe_ms: 1000, fail_threshold: 2, success_threshold: 1,
+    cache_ms: 0, cache_entries: 256, cache_bytes: 65536, proxy: [false; config.MAX_LISTENERS],
+    trusted: [], maintenance: false, draining: [false; config.MAX_BACKENDS],
+    bungeecord: false, recover_kicks: true, fallback: false, initial: [], hubs: [],
+    fallbacks: [[]; config.MAX_BACKENDS], allow_list: [false; config.MAX_BACKENDS],
+    capacity: [0; config.MAX_BACKENDS], queue_ms: 300000, queue_limit: 1024,
+    detect: false, translation: true, versions: [0; config.MAX_BACKENDS], clients: [translate.ALL_CLIENTS; config.MAX_BACKENDS],
+}
+pub static var CURRENT: Options = DEFAULT
+static var NEXT: Options = DEFAULT
+
+struct Rule { backend: usize, allow: bool, subject: [u8; ..36] }
+static var RULES: [Rule; ..4096] = []
+static var PENDING: [Rule; ..4096] = []
+
+pub fn commit() {
+    CURRENT = NEXT
+    link.FIRST = CURRENT.buffer_size
+    RULES = PENDING
+    config.FALLBACK = CURRENT.fallback
+    config.ONLINE = CURRENT.online
+    config.SECRET = CURRENT.secret
+    control.MAINTENANCE = CURRENT.maintenance
+    control.CORDON = CURRENT.draining
+}
+
+pub fn maximum() -> usize { CURRENT.max_players }
+pub fn clients(backend: usize) -> u64 {
+    if CURRENT.translation && backend < config.NBACKENDS { CURRENT.clients[backend] } else { 0 }
+}
+pub fn bungee() -> bool { CURRENT.bungeecord }
+pub fn hub() -> usize { if CURRENT.hubs.len() > 0 { CURRENT.hubs[0] } else { config.NONE } }
+pub fn capacity(backend: usize) -> usize {
+    if backend < config.NBACKENDS { CURRENT.capacity[backend] } else { 0 }
+}
+
+pub fn velocity() -> bool {
+    match CURRENT.forwarding { Mode.Velocity => true, _ => false }
+}
+
+pub fn trusted(ip: socket.IpAddr) -> bool {
+    for i in 0..CURRENT.trusted.len() {
+        if proxyproto.contains(&CURRENT.trusted[i], ip) { return true }
+    }
+    false
+}
+
+pub fn allowed(to: usize, name: &[u8], uuid: &[u8]) -> bool {
+    if to >= config.NBACKENDS { return false }
+    var accept = !CURRENT.allow_list[to]
+    for i in 0..RULES.len() {
+        let r = &RULES[i]
+        if r.backend == to && (str.eq_ignore_case(&r.subject, name) || str.eq_ignore_case(&r.subject, uuid)) {
+            if !r.allow { return false }
+            accept = true
+        }
+    }
+    accept
+}
+
+fn add(out: &mut [usize; ..config.MAX_BACKENDS], target: usize) {
+    if target >= config.NBACKENDS { return }
+    for i in 0..out.len() { if out[i] == target { return } }
+    out.push(target)
+}
+
+// An ordered, duplicate-free list. Rejections are terminal. Only unavailable
+// or inaccessible backends may be skipped by the caller.
+pub fn order(at: usize, first: bool, override: bool) -> [usize; ..config.MAX_BACKENDS] {
+    var out: [usize; ..config.MAX_BACKENDS] = []
+    if first {
+        if CURRENT.initial.len() == 0 || override { add(&mut out, at) } else { for i in 0..CURRENT.initial.len() { add(&mut out, CURRENT.initial[i]) } }
+    } else {
+        for i in 0..CURRENT.hubs.len() { add(&mut out, CURRENT.hubs[i]) }
+    }
+    if at < config.NBACKENDS {
+        for i in 0..CURRENT.fallbacks[at].len() { add(&mut out, CURRENT.fallbacks[at][i]) }
+    }
+    if CURRENT.fallback { for i in 0..config.NBACKENDS { add(&mut out, i) } }
+    out
+}
+
+// A cluster must agree on capacity before it commits a new configuration.
+pub fn candidate_capacity(i: usize) -> usize {
+    if i < config.MAX_BACKENDS { NEXT.capacity[i] } else { 0 }
+}
+
+pub fn candidate_queue_limit() -> usize { NEXT.queue_limit }

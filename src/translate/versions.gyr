@@ -1,0 +1,144 @@
+// Protocol numbers of the vanilla releases in tests/servers.json.
+// Distinct releases sharing a protocol use the same path through the proxy.
+use ids
+use str
+
+struct Release { label: &flash [u8], protocol: i32 }
+
+static RELEASES: [Release; 66] = [
+    Release { label: "1.8.9", protocol: 47 },
+    Release { label: "1.9", protocol: 107 },
+    Release { label: "1.9.1", protocol: 108 },
+    Release { label: "1.9.2", protocol: 109 },
+    Release { label: "1.9.3", protocol: 110 },
+    Release { label: "1.9.4", protocol: 110 },
+    Release { label: "1.10", protocol: 210 },
+    Release { label: "1.10.1", protocol: 210 },
+    Release { label: "1.10.2", protocol: 210 },
+    Release { label: "1.11", protocol: 315 },
+    Release { label: "1.11.1", protocol: 316 },
+    Release { label: "1.11.2", protocol: 316 },
+    Release { label: "1.12", protocol: 335 },
+    Release { label: "1.12.1", protocol: 338 },
+    Release { label: "1.12.2", protocol: 340 },
+    Release { label: "1.13", protocol: 393 },
+    Release { label: "1.13.1", protocol: 401 },
+    Release { label: "1.13.2", protocol: 404 },
+    Release { label: "1.14", protocol: 477 },
+    Release { label: "1.14.1", protocol: 480 },
+    Release { label: "1.14.2", protocol: 485 },
+    Release { label: "1.14.3", protocol: 490 },
+    Release { label: "1.14.4", protocol: 498 },
+    Release { label: "1.15", protocol: 573 },
+    Release { label: "1.15.1", protocol: 575 },
+    Release { label: "1.15.2", protocol: 578 },
+    Release { label: "1.16", protocol: 735 },
+    Release { label: "1.16.1", protocol: 736 },
+    Release { label: "1.16.2", protocol: 751 },
+    Release { label: "1.16.3", protocol: 753 },
+    Release { label: "1.16.4", protocol: 754 },
+    Release { label: "1.16.5", protocol: 754 },
+    Release { label: "1.17", protocol: 755 },
+    Release { label: "1.17.1", protocol: 756 },
+    Release { label: "1.18", protocol: 757 },
+    Release { label: "1.18.1", protocol: 757 },
+    Release { label: "1.18.2", protocol: 758 },
+    Release { label: "1.19", protocol: 759 },
+    Release { label: "1.19.1", protocol: 760 },
+    Release { label: "1.19.2", protocol: 760 },
+    Release { label: "1.19.3", protocol: 761 },
+    Release { label: "1.19.4", protocol: 762 },
+    Release { label: "1.20", protocol: 763 },
+    Release { label: "1.20.1", protocol: 763 },
+    Release { label: "1.20.2", protocol: 764 },
+    Release { label: "1.20.3", protocol: 765 },
+    Release { label: "1.20.4", protocol: 765 },
+    Release { label: "1.20.5", protocol: 766 },
+    Release { label: "1.20.6", protocol: 766 },
+    Release { label: "1.21", protocol: 767 },
+    Release { label: "1.21.1", protocol: 767 },
+    Release { label: "1.21.2", protocol: 768 },
+    Release { label: "1.21.3", protocol: 768 },
+    Release { label: "1.21.4", protocol: 769 },
+    Release { label: "1.21.5", protocol: 770 },
+    Release { label: "1.21.6", protocol: 771 },
+    Release { label: "1.21.7", protocol: 772 },
+    Release { label: "1.21.8", protocol: 772 },
+    Release { label: "1.21.10", protocol: 773 },
+    Release { label: "1.21.9", protocol: 773 },
+    Release { label: "1.21.11", protocol: 774 },
+    Release { label: "26.1", protocol: 775 },
+    Release { label: "26.1.1", protocol: 775 },
+    Release { label: "26.1.2", protocol: 775 },
+    Release { label: "26.2", protocol: 776 },
+    Release { label: "26.3", protocol: 777 },
+]
+
+pub fn version(name: &[u8]) -> Option<i32> {
+    for i in 0..RELEASES.len() {
+        if str.eq(name, RELEASES[i].label) { return Some(RELEASES[i].protocol) }
+    }
+    if let Some(n) = str.parse_u32(name) {
+        if n <= 2147483647 && ids.find(n as i32).is_some() { return Some(n as i32) }
+    }
+    None
+}
+
+// Only offer a cross-version connection for families whose complete wire
+// changes are handled here. Unknown versions never enter the translation path.
+fn family(v: i32) -> i32 {
+    match v {
+        335 | 338 | 340 => 335,
+        393 | 401 | 404 => 401,
+        477 | 480 | 485 | 490 | 498 | 573 | 575 | 578 => 480,
+        735 | 736 | 751 | 753 | 754 => 751,
+        755 | 756 => 755,
+        757 | 758 => 757,
+        770 | 771 | 772 | 773 | 774 => 771,
+        775 | 776 | 777 => 775,
+        _ => v,
+    }
+}
+
+// Endpoint protocols of each direct codec, in release order. Interior
+// minor versions jump straight to the relevant edge of their family.
+const HOPS: usize = 26
+static BOUNDARIES: [i32; 27] = [
+    335, 340, 393, 404, 477, 578, 735, 754, 755, 756, 757, 758,
+    759, 760, 761, 762, 763, 764, 765, 766, 767, 768, 769, 770, 774, 775, 777,
+]
+
+fn adjacent(a: i32, b: i32) -> bool {
+    let lo = a.min(b)
+    let hi = a.max(b)
+    if lo == 340 && hi == 393 || lo == 404 && hi == 477 || lo == 578 && hi == 735 { return true }
+    if lo >= 754 && hi <= 777 && hi == lo + 1 { return true }
+    family(a) == family(b) && ids.find(a).is_some()
+}
+
+fn itinerary(client: i32, backend: i32) -> [i32; ..HOPS] {
+    var steps: [i32; ..HOPS] = []
+    if client < 335 || backend < 335 || client == backend { return steps }
+    if ids.find(client).is_none() || ids.find(backend).is_none() { return steps }
+    if family(client) != family(backend) {
+        let low = client.min(backend)
+        let high = client.max(backend)
+        for i in 0..BOUNDARIES.len() {
+            let at = if client < backend { i } else { BOUNDARIES.len() - 1 - i }
+            let v = BOUNDARIES[at]
+            if v > low && v < high { steps.push(v) }
+        }
+    }
+    steps.push(backend)
+    var at = client
+    for v in &steps {
+        if !adjacent(at, v) { return [] }
+        at = v
+    }
+    steps
+}
+
+pub fn supports(client: i32, backend: i32) -> bool {
+    if client == backend { return ids.find(client).is_some() }
+    itinerary(client, backend).len() > 0
+}

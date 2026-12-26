@@ -1,0 +1,183 @@
+// Preserve custom registry entries, names and numeric IDs. Only the
+// dimension fields and biome properties crossing a boundary are edited.
+// slots[0..3] are section count, minimum section and direct biome width.
+use str
+
+fn caves_bits(size: usize) -> usize {
+    var width: usize = 0
+    var top: usize = 1
+    while top < size && width < 32 { top <<= 1; width += 1 }
+    width
+}
+
+fn caves_field(r: &mut Reader) -> Field {
+    let pos = r.at
+    let ty = byte(r)
+    if ty != 0 { let _ = nbt_string(r) }
+    Field { kind: if r.bad { 0 } else { ty }, start: pos, value: r.at, stop: r.at }
+}
+
+fn caves_skip_field(r: &mut Reader, f: Field) {
+    r.at = f.start
+    nbt(r, true)
+}
+
+fn caves_integer(out: &mut [u8; >..], name: &[u8], n: i32) {
+    tag_name(out, 3, name)
+    put_bits(out, n as u32)
+}
+
+fn caves_dimension(t: &mut State, r: &mut Reader, active: bool) {
+    var has_min = false
+    var has_height = false
+    var min: i32 = 0
+    var height: i32 = 256
+    while !r.bad {
+        let f = caves_field(r)
+        if f.kind == 0 {
+            if r.source == 754 {
+                flush_to(r, f.start)
+                if !has_min { caves_integer(r.out, "min_y", 0) }
+                if !has_height { caves_integer(r.out, "height", 256) }
+            }
+            break
+        }
+        let name = field_key(r, f)
+        if f.kind == 3 && str.eq(name, "min_y") {
+            min = int32(r)
+            has_min = true
+            if r.target == 754 { replace(r, f.start, &[]) }
+        } else if f.kind == 3 && str.eq(name, "height") {
+            height = int32(r)
+            has_height = true
+            if r.target == 754 { replace(r, f.start, &[]) }
+        } else if f.kind == 3 && str.eq(name, "logical_height") && r.target == 754 {
+            let logical = int32(r)
+            number(r, f.value, logical.max(0).min(256))
+        } else { caves_skip_field(r, f) }
+    }
+    if active && !r.bad {
+        if height < 16 || height > 4096 || height % 16 != 0 || min < -2048 || min > 2032 || min % 16 != 0 {
+            r.bad = true
+            return
+        }
+        t.slots[0] = if has_height || r.source == 754 { height / 16 } else { 0 }
+        t.slots[1] = min / 16
+    }
+}
+
+fn caves_biome(r: &mut Reader) {
+    while !r.bad {
+        let f = caves_field(r)
+        if f.kind == 0 {
+            if r.source == 757 {
+                flush_to(r, f.start)
+                tag_name(r.out, 5, "depth")
+                put_bits(r.out, 0x3e000000) // 0.125
+                tag_name(r.out, 5, "scale")
+                put_bits(r.out, 0x3d4ccccd) // 0.05
+            }
+            return
+        }
+        let name = field_key(r, f)
+        if (r.source == 757 || r.target == 757) && (str.eq(name, "depth") || str.eq(name, "scale")) {
+            caves_skip_field(r, f)
+            replace(r, f.start, &[])
+        } else if f.kind == 8 && str.eq(name, "category") {
+            let value = nbt_string(r)
+            let mountain = r.source == 757 && str.eq(value, "mountain")
+            if mountain || r.target == 754 && str.eq(value, "underground") {
+                flush_to(r, f.value)
+                put_nbt_string(r.out, if mountain { "extreme_hills" } else { "none" })
+                r.mark = r.at
+            }
+        } else { caves_skip_field(r, f) }
+    }
+}
+
+fn caves_registry(t: &mut State, r: &mut Reader, dimension: bool) {
+    while !r.bad {
+        let f = caves_field(r)
+        if f.kind == 0 { return }
+        if f.kind != 9 || !str.eq(field_key(r, f), "value") {
+            caves_skip_field(r, f)
+            continue
+        }
+        let ty = byte(r)
+        let n = int32(r)
+        if n < 0 || n > 1048576 || n as usize > r.end - r.at || ty != 10 && (n != 0 || ty != 0) {
+            r.bad = true
+            return
+        }
+        var entries = n
+        for _i in 0..n {
+            while !r.bad {
+                let key = caves_field(r)
+                if key.kind == 0 { break }
+                let name = field_key(r, key)
+                if key.kind == 10 && str.eq(name, "element") {
+                    if dimension { caves_dimension(t, r, false) } else { caves_biome(r) }
+                } else if key.kind == 3 && str.eq(name, "id") {
+                    let id = int32(r)
+                    if id < 0 || id >= 1073741824 { r.bad = true; return }
+                    entries = entries.max(id + 1)
+                } else { caves_skip_field(r, key) }
+            }
+            if r.bad { return }
+        }
+        if !dimension { t.slots[2] = caves_bits(entries as usize) as i32 }
+    }
+}
+
+fn caves_codec(t: &mut State, r: &mut Reader) {
+    t.slots[2] = 0
+    if byte(r) != 10 { r.bad = true; return }
+    let _ = nbt_string(r)
+    while !r.bad {
+        let f = caves_field(r)
+        if f.kind == 0 { return }
+        let name = field_key(r, f)
+        if f.kind == 10 && str.eq(name, "minecraft:dimension_type") {
+            caves_registry(t, r, true)
+        } else if f.kind == 10 && str.eq(name, "minecraft:worldgen/biome") {
+            caves_registry(t, r, false)
+        } else { caves_skip_field(r, f) }
+    }
+}
+
+fn caves_world(t: &mut State, r: &mut Reader, login: bool) {
+    if login {
+        t.player = int32(r)
+        let _ = flag(r)
+        skip(r, 2)
+        for _i in 0..count(r) {
+            let _ = string(r)
+            if r.bad { return }
+        }
+        caves_codec(t, r)
+    }
+    if byte(r) != 10 { r.bad = true; return }
+    let _ = nbt_string(r)
+    caves_dimension(t, r, true)
+    let _ = string(r)
+    skip(r, 8)
+    if login {
+        let _ = vint(r)
+        let view = vint(r)
+        let start = r.at
+        if r.source == 757 { let _ = vint(r); replace(r, start, &[]) }
+        if r.target == 757 { replace_id(r, start, view) }
+        let _ = flag(r)
+    } else { skip(r, 2) }
+    for _i in 0..3 { let _ = flag(r) }
+    if done(r) {
+        if login || r.source >= 756 {
+            discard(t)
+            t.slots[3] = 0
+            t.slots[4] = 0
+            t.serial = 0
+            t.window = 0
+        }
+        t.tracked.clear()
+    }
+}

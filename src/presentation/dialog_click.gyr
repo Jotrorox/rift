@@ -1,0 +1,105 @@
+// Treat input values as untrusted. Only declared keys of the right NBT type
+// become event values. Kept additions and action names never come from here.
+use encoding.cbor
+use encoding.num
+use lua.HostValue
+use str
+use wire
+
+fn input_field(s: &Screen, button: &Button, key: &[u8]) -> Option<usize> {
+    for j in button.start..button.stop {
+        if equal(value_part(s, s.fields[j].name), key) { return Some(j) }
+    }
+    None
+}
+
+fn input_number(data: &[u8], r: &mut wire.Reader, tag: u8, out: &mut [u8; >..]) -> bool {
+    match tag {
+        1 => str.push_i32(out, wire.u8_(data, r) as i8 as i32),
+        2 => str.push_i32(out, read16(data, r) as i16 as i32),
+        3 => str.push_i32(out, read32(data, r) as i32),
+        4 => str.push_i64(out, read64(data, r) as i64),
+        5 | 6 => {
+            let bits = if tag == 5 { cbor.f32_to_f64_bits(read32(data, r)) } else { read64(data, r) }
+            if !number_text(out, HostValue.Number(num.from_bits(bits))) { return false }
+        }
+        _ => return false,
+    }
+    !r.bad
+}
+
+fn input_values(s: &Screen, button: &Button, data: &[u8], out: &mut [u8; >..]) -> bool {
+    if data.len() == 0 || data.len() == 1 && data[0] == 0 { return true }
+    var r = wire.reader()
+    let root = wire.u8_(data, &mut r)
+    if root != 10 || !button.dynamic {
+        skip_payload(data, &mut r, root, 0)
+        return !r.bad && r.at == data.len()
+    }
+    var seen: u32 = 0
+    var fields: usize = 0
+    while !r.bad {
+        let kind = wire.u8_(data, &mut r)
+        if kind == 0 { return !r.bad && r.at == data.len() }
+        fields += 1
+        if fields > 256 { return false }
+        var key: [u8; >..] = []
+        if !wire.read_mutf(data, &mut r, &mut key) { return false }
+        let i = match input_field(s, button, &key) {
+            Some(at) => at,
+            None => { skip_payload(data, &mut r, kind, 0); continue }
+        }
+        let mask: u32 = 1 << (i as u32)
+        if seen & mask != 0 { return false }
+        let expected = s.fields[i].kind
+        var item: [u8; >..] = []
+        if expected == 8 && kind == 8 {
+            var value: [u8; >..] = []
+            if !wire.read_mutf(data, &mut r, &mut value) || value.len() > 8192 { return false }
+            quote(&mut item, &value)
+        } else if expected == 1 && kind == 1 {
+            let b = wire.u8_(data, &mut r)
+            if b > 1 { continue }
+            item.extend(if b == 1 { "true" } else { "false" })
+        } else if expected == 6 && kind >= 1 && kind <= 6 {
+            if !input_number(data, &mut r, kind, &mut item) { return false }
+        } else {
+            skip_payload(data, &mut r, kind, 0)
+            continue
+        }
+        if seen != 0 { out.push(b',') }
+        seen |= mask
+        quote(out, &key)
+        out.push(b':')
+        out.extend(&item)
+        if out.len() > MAX_EVENT_BYTES - 2 { return false }
+    }
+    false
+}
+
+fn dialog_click(slot: usize, packet: &[u8], r: &mut wire.Reader) -> bool {
+    let (a, b) = wire.string(packet, r, 32767)
+    if r.bad { return true }
+    let id = &packet[a..b]
+    if !str.starts_with(id, "rift:") { return false }
+    let active = OPEN[slot]
+    if active == 0 { return true }
+    let s = &SCREENS[active - 1]
+    if s.menu || !s.delivered { return true }
+    if !str.starts_with(id, "rift:dialog/") { return true }
+    let slash = match str.find_from(id, b'/', 12) { Some(j) => j, None => return true }
+    if str.parse_u64(&id[12..slash]).unwrap_or(0) != s.serial { return true }
+    let i = str.parse_u32(&id[slash + 1..id.len()]).unwrap_or(ACTIONS as u32) as usize
+    if i >= s.buttons.len() { return true }
+    let (c, d) = wire.string(packet, r, BODY_LIMIT)
+    if r.bad || r.at != packet.len() { return true }
+    let button = &s.buttons[i]
+    var out: [u8; >..] = []
+    event_prefix(&mut out, slot)
+    on_action(&mut out, s, button)
+    out.extend(",\"values\":{")
+    if !input_values(s, button, &packet[c..d], &mut out) { return true }
+    out.extend("}}")
+    if enqueue(s.plugin, false, &out) && button.close { discard_screen(slot, "") }
+    true
+}

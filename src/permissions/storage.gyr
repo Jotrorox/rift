@@ -1,0 +1,255 @@
+use crypto.sha256
+use encoding.json
+use os.file
+use os.path
+use os.sys
+use str
+
+const MAX_FILE: usize = 16777216
+const TAPE_SIZE: usize = 327680
+static var TAPE: [json.Node; TAPE_SIZE] = [json.NODE; TAPE_SIZE]
+
+fn read_limited(name: &[u8], out: &mut [u8; >..]) -> bool {
+    if !file.is_file(name) { return false }
+    var f = match file.open(name) { Ok(f) => f, Err(_) => return false }
+    var buf: [u8; 8192] = [0; 8192]
+    var ok = true
+    loop {
+        match file.read(&mut f, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() + n > MAX_FILE { ok = false; break }
+                out.extend(&buf[0..n])
+            }
+            Err(_) => { ok = false; break }
+        }
+    }
+    file.close(f).is_ok() && ok
+}
+
+fn json_text(v: json.Value) -> Option<Text> {
+    var buf: [u8; MAX_TEXT] = [0; MAX_TEXT]
+    let t = match json.text(v, &mut buf) { Some(t) => t, None => return None }
+    if t.len() > MAX_TEXT { return None }
+    var value: Text = []
+    value.extend(t)
+    Some(value)
+}
+
+fn json_source(v: json.Value, replica: bool) -> Option<u8> {
+    let source = json.get(v, "source")
+    if replica && json.eq(source, "config") { return Some(CONFIG) }
+    if json.eq(source, "store") { return Some(STORE) }
+    if json.eq(source, "import") { return Some(IMPORT) }
+    None
+}
+
+fn read_contexts(v: json.Value, ctx: &mut Context) -> bool {
+    if !json.exists(v) { return true }
+    if !json.is_object(v) { return false }
+    var it = json.iter(v)
+    while let Some(item) = json.next(&mut it) {
+        let key = match json_text(json.key(item)) { Some(k) => k, None => return false }
+        if json.is_array(item) {
+            if json.len(item) == 0 { return false }
+            var values = json.iter(item)
+            while let Some(elem) = json.next(&mut values) {
+                let value = match json_text(elem) { Some(v) => v, None => return false }
+                if !add_context(ctx, &key, &value) { return false }
+            }
+        } else {
+            let value = match json_text(item) { Some(v) => v, None => return false }
+            if !add_context(ctx, &key, &value) { return false }
+        }
+    }
+    true
+}
+
+fn read_node(v: json.Value, owner: usize, replica: bool) -> Option<Node> {
+    let source = match json_source(v, replica) { Some(i) => i, None => return None }
+    let kind_text = match json_text(json.get(v, "kind")) { Some(t) => t, None => return None }
+    let kind = match kind_of(&kind_text) { Some(k) => k, None => return None }
+    var n = node(owner, kind, source)
+    if kind == PREFIX || kind == SUFFIX {
+        n.priority = match json.as_i32(json.get(v, "priority")) { Some(p) => p, None => return None }
+        n.text = match json_text(json.get(v, "text")) { Some(t) => t, None => return None }
+    } else {
+        let key = match json_text(json.get(v, if kind == PARENT { "group" } else { "key" })) { Some(k) => k, None => return None }
+        if !key_valid(kind, &key) { return None }
+        n.key = lower_text(&key)
+        if kind == META {
+            n.text = match json_text(json.get(v, "value")) { Some(t) => t, None => return None }
+        } else {
+            n.allow = match json.as_bool(json.get(v, "value")) { Some(b) => b, None => return None }
+        }
+    }
+    if !read_contexts(json.get(v, "contexts"), &mut n.ctx) { return None }
+    if json.has(v, "expires_at") {
+        n.exp = match json.as_u64(json.get(v, "expires_at")) { Some(e) => e, None => return None }
+        if n.exp == 0 { return None }
+    }
+    Some(n)
+}
+
+fn read_subjects(s: &mut State, list: json.Value, groups: bool) -> bool {
+    if !json.is_object(list) { return false }
+    var it = json.iter(list)
+    var seen_default = false
+    while let Some(v) = json.next(&mut it) {
+        let name = match json_text(json.key(v)) { Some(k) => k, None => return false }
+        let source = match json_source(v, s.replicated) { Some(k) => k, None => return false }
+        var owner = NO
+        if groups {
+            if str.eq_ignore_case(&name, "default") {
+                if seen_default { return false }
+                seen_default = true
+            } else if group(s, &name) != NO { return false }
+            owner = ensure_group(s, &name, source)
+            if owner == NO { return false }
+            s.groups[owner].source = source
+            s.groups[owner].weight = match json.as_i32(json.get(v, "weight")) { Some(w) => w, None => return false }
+            s.groups[owner].display = match json_text(json.get(v, "display_name")) { Some(t) => t, None => return false }
+        } else {
+            if user(s, &name) != NO { return false }
+            owner = ensure_user(s, &name)
+            if owner == NO { return false }
+            let login = match json_text(json.get(v, "name")) { Some(t) => t, None => return false }
+            if login.len() != 0 {
+                if !valid_username(&login) { return false }
+                let existing = user(s, &login)
+                if existing != NO && existing != owner { return false }
+                if s.users[owner - GROUPS].uuid.len() == 0 && !str.eq_ignore_case(&name, &login) { return false }
+                rename(s, owner, &login)
+            } else if s.users[owner - GROUPS].uuid.len() == 0 { return false }
+            let primary = match json_text(json.get(v, "primary_group")) { Some(t) => t, None => return false }
+            if primary.len() != 0 && !valid_name(&primary) { return false }
+            s.users[owner - GROUPS].primary = normalized(&primary)
+            s.users[owner - GROUPS].source = source
+        }
+        let nodes = json.get(v, "nodes")
+        if !json.is_array(nodes) { return false }
+        var ni = json.iter(nodes)
+        while let Some(item) = json.next(&mut ni) {
+            let n = match read_node(item, owner, s.replicated) { Some(n) => n, None => return false }
+            if node_index(s, &n) != NO || s.nodes.len() == NODES { return false }
+            s.nodes.push(n)
+        }
+    }
+    !groups || seen_default
+}
+
+fn read_track(s: &mut State, name: &[u8], groups: json.Value, source: u8) -> bool {
+    if !valid_name(name) || !json.is_array(groups) { return false }
+    var t = Track { name: normalized(name), groups: [], source: source }
+    var values = json.iter(groups)
+    while let Some(g) = json.next(&mut values) {
+        let label = match json_text(g) { Some(t) => t, None => return false }
+        if !unique_group(&t, &label) { return false }
+        t.groups.push(normalized(&label))
+    }
+    let pos = track(s, name)
+    if pos != NO {
+        if source != IMPORT || s.tracks[pos].source == CONFIG { return false }
+        s.tracks[pos] = t
+    } else {
+        if s.tracks.len() == TRACKS { return false }
+        s.tracks.push(t)
+    }
+    true
+}
+
+fn read_state(s: &mut State, doc: json.Value) -> bool {
+    if json.as_u32(json.get(doc, "version")).unwrap_or(0) != 1 { return false }
+    s.revision = match json.as_u64(json.get(doc, "revision")) { Some(v) => v, None => return false }
+    if !read_subjects(s, json.get(doc, "groups"), true) || !read_subjects(s, json.get(doc, "users"), false) { return false }
+    let tracks = json.get(doc, "tracks")
+    if !json.is_object(tracks) { return false }
+    var ti = json.iter(tracks)
+    while let Some(item) = json.next(&mut ti) {
+        let label = match json_text(json.key(item)) { Some(t) => t, None => return false }
+        let source = match json_source(item, s.replicated) { Some(v) => v, None => return false }
+        if track(s, &label) != NO || !read_track(s, &label, json.get(item, "groups"), source) { return false }
+    }
+    let log = json.get(doc, "changes")
+    if !json.is_array(log) || json.len(log) > 128 { return false }
+    var li = json.iter(log)
+    var last: u64 = 0
+    while let Some(item) = json.next(&mut li) {
+        var a = Change { revision: 0, time: 0, actor: [], line: [] }
+        a.revision = json.as_u64(json.get(item, "revision")).unwrap_or(0)
+        if a.revision <= last || a.revision > s.revision { return false }
+        last = a.revision
+        a.time = match json.as_u64(json.get(item, "time")) { Some(v) => v, None => return false }
+        let actor = match json_text(json.get(item, "actor")) { Some(t) => t, None => return false }
+        if actor.len() > MAX_NAME { return false }
+        a.actor.extend(&actor)
+        var buf: [u8; 1024] = [0; 1024]
+        let line = match json.text(json.get(item, "command"), &mut buf) { Some(t) => t, None => return false }
+        if line.len() > 1024 { return false }
+        a.line.extend(line)
+        s.log.push(a)
+    }
+    true
+}
+
+fn restore(s: &mut State) -> bool {
+    if s.path.len() == 0 { return true }
+    match file.lstat(&s.path) {
+        Err(err) => {
+            let dir = path.dirname(&s.path)
+            return err.code == sys.ENOENT && (dir.len() == 0 || file.is_dir(dir))
+        }
+        Ok(_) => if file.is_link(&s.path) { return false },
+    }
+    var raw: [u8; >..] = []
+    if !read_limited(&s.path, &mut raw) { return false }
+    s.loaded = true
+    s.backing = sha256.digest_of(&raw)
+    let doc = match json.parse(&raw, &mut TAPE) { Ok(v) => v, Err(_) => return false }
+    read_state(s, doc)
+}
+
+enum Save { Done, Busy, Changed, Failed }
+
+fn replace_file(s: &mut State, data: &[u8]) -> Save {
+    match file.lstat(&s.path) {
+        Err(e) => {
+            if e.code != sys.ENOENT { return Save.Failed }
+            if s.loaded { return Save.Changed }
+        }
+        Ok(_) => {
+            if file.is_link(&s.path) || !file.is_file(&s.path) { return Save.Failed }
+            if !s.loaded { return Save.Changed }
+            var old: [u8; >..] = []
+            if !read_limited(&s.path, &mut old) { return Save.Failed }
+            if !equal(&sha256.digest_of(&old), &s.backing) { return Save.Changed }
+        }
+    }
+    if file.write_atomic_mode(&s.path, data, 0x180).is_err() { return Save.Failed }
+    s.loaded = true
+    s.backing = sha256.digest_of(data)
+    Save.Done
+}
+
+fn save(s: &mut State) -> Save {
+    if s.path.len() == 0 { return Save.Done }
+    var data: [u8; >..] = []
+    index_nodes(s)
+    write_state(s, true, false, &mut data)
+    data.push(b'\n')
+    // Never install a file larger than we can load on the next boot.
+    if data.len() > MAX_FILE || json.parse(&data, &mut TAPE).is_err() { return Save.Failed }
+    // An atomic rename changes the inode. Lock a stable sibling while
+    // checking the old contents and installing their replacement.
+    var lock_path: [u8; ..1029] = []
+    lock_path.extend(&s.path)
+    lock_path.extend(".lock")
+    if file.is_link(&lock_path) { return Save.Failed }
+    let lock = match file.open_with(&lock_path, sys.O_RDWR | sys.O_CREAT, 0x180) {
+        Ok(f) => f,
+        Err(_) => return Save.Failed,
+    }
+    let result = if file.try_lock(&lock).unwrap_or(false) { replace_file(s, &data) } else { Save.Busy }
+    let _ = file.close(lock)
+    result
+}

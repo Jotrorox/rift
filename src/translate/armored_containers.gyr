@@ -1,0 +1,203 @@
+// Named NBT stacks in a bundle, crossbow or container become full network
+// stacks in a component. Cap eager conversion at eight nesting levels.
+// Deeper data remains available in custom_data or the validated patch.
+use presentation.catalog
+use wire
+
+struct ArmoredNested { old: i32, amount: u8, tag: Field }
+
+// Process children in wire order without recursing through the whole item
+// codec. Each level queues at most two lists of 256 slots, their headers
+// and one removal list. The opposite direction needs fewer entries.
+// Kind 0 closes a compound, 1 visits a stack, 2 writes component removals.
+// The other kinds are the component IDs of stack lists.
+struct ArmoredJob { kind: u8, depth: usize, data: Field, id: i32, amount: u8, slot: usize, mask: u64 }
+type ArmoredJobs = [ArmoredJob; ..4128]
+
+fn armored_job(kind: u8, depth: usize, data: Field = ARMORED_EMPTY, id: i32 = -1, amount: u8 = 0, slot: usize = 256) -> ArmoredJob {
+    ArmoredJob { kind: kind, depth: depth, data: data, id: id, amount: amount, slot: slot, mask: 0 }
+}
+
+fn armored_nested_up(r: &mut Reader, f: Field, b: &mut ArmoredBuilder, kind: u8, depth: usize, jobs: &mut ArmoredJobs) -> bool {
+    let n = armored_list_count(r, f, 10)
+    if n < 0 || n > 256 { return false }
+    let at = r.at
+    let end = r.end
+    r.at = f.value + 5
+    r.end = f.stop
+    var items: [ArmoredNested; 256] = [ArmoredNested { old: -1, amount: 0, tag: ARMORED_EMPTY }; 256]
+    var parts: Fields = []
+    var length: usize = 0
+    var valid = true
+    for i in 0..n as usize {
+        parts.clear()
+        fields(r, &mut parts)
+        let slot = if kind == 51 { armored_numeric(r, field(r, &parts, "Slot")) as u8 as usize } else { i }
+        let name = field_text(r, field(r, &parts, "id"))
+        let old = catalog.item_id(765, name).unwrap_or(-1)
+        let amount = armored_numeric(r, field(r, &parts, "Count"))
+        if r.bad || old < 0 || amount <= 0 || amount > 127 || items[slot].old != -1 { valid = false; break }
+        items[slot] = ArmoredNested { old: old, amount: amount as u8, tag: field(r, &parts, "tag") }
+        length = length.max(slot + 1)
+    }
+    r.at = at
+    r.end = end
+    if !valid { return false }
+    let mask = (1 as u64) << kind as u64
+    if b.used & mask != 0 { return true }
+    b.used |= mask
+    b.added += 1
+    for i in (0..length).rev() {
+        let item = items[i]
+        jobs.push(armored_job(1, depth + 1, item.tag, item.old, item.amount))
+    }
+    jobs.push(armored_job(kind, depth, ARMORED_EMPTY, length as i32))
+    true
+}
+
+fn armored_containers_up(r: &mut Reader, old: i32, tag: &mut Fields, b: &mut ArmoredBuilder, depth: usize, jobs: &mut ArmoredJobs) {
+    if old == 1182 || old == 927 {
+        let key = if old == 1182 { "ChargedProjectiles" } else { "Items" }
+        let list = field(r, tag, key)
+        if list.kind == 9 && armored_nested_up(r, list, b, if old == 1182 { 29 } else { 30 }, depth, jobs) {
+            let _ = armored_take(r, tag, key)
+            if old == 1182 { let _ = armored_take(r, tag, "Charged") }
+        }
+    }
+    let block = field(r, tag, "BlockEntityTag")
+    if block.kind != 10 { return }
+    var parts: Fields = []
+    children(r, block, &mut parts)
+    let list = field(r, &parts, "Items")
+    if list.kind == 9 && armored_nested_up(r, list, b, 51, depth, jobs) {
+        let _ = armored_take(r, &mut parts, "Items")
+    }
+    armored_banner_up(r, &mut parts, b)
+    armored_block_up(r, &mut parts, b)
+    var added = false
+    for i in 0..parts.len() {
+        let f = parts[i]
+        if f.kind == 0 { continue }
+        if !added {
+            if !armored_add(r, b, 39) { break }
+            r.out.push(10)
+            added = true
+        }
+        r.out.extend(&r.bytes[f.start..f.stop])
+    }
+    if added { r.out.push(0) }
+    let _ = armored_take(r, tag, "BlockEntityTag")
+}
+
+fn armored_prefixed_name(out: &mut [u8; >..], name: &[u8]) {
+    let n = name.len() + 10
+    out.extend(&[(n >> 8) as u8, n as u8])
+    out.extend("minecraft:")
+    out.extend(name)
+}
+
+fn armored_downgrade_tag(r: &mut Reader, id: i32, old: i32, values: &mut ArmoredPatch) {
+    let at = r.at
+    let end = r.end
+    var jobs: ArmoredJobs = []
+    armored_unpack_compound(r, id, old, values, 0, &mut jobs)
+    while !r.bad && jobs.len() > 0 {
+        let job = jobs[jobs.len() - 1]
+        let _ = jobs.pop()
+        if job.kind == 0 { r.out.push(0); continue }
+        r.at = job.data.value
+        r.end = job.data.stop
+        if job.kind != 1 {
+            armored_nested_down(r, job.kind, job.depth, &mut jobs)
+            continue
+        }
+        let mapped = armored_map(r, ArmoredSet.Item, job.id)
+        let name = match catalog.item_name(765, mapped) { Some(s) => s, None => { r.bad = true; break } }
+        if job.slot < 256 { tag_name(r.out, 1, "Slot"); r.out.push(job.slot as u8) }
+        tag_name(r.out, 8, "id")
+        armored_prefixed_name(r.out, name)
+        tag_name(r.out, 1, "Count")
+        r.out.push(job.amount)
+        var child: ArmoredPatch = [ARMORED_EMPTY; 56]
+        armored_read_patch(r, false, &mut child)
+        if !done(r) { r.bad = true; break }
+        var tagged = catalog.remap_item(765, 766, mapped).unwrap_or(-1) != job.id
+        for j in 0..child.len() { if child[j].kind != 0 { tagged = true; break } }
+        if tagged {
+            jobs.push(armored_job(0, job.depth))
+            armored_unpack_compound(r, job.id, mapped, &mut child, job.depth, &mut jobs)
+        } else { r.out.push(0) }
+    }
+    r.at = at
+    r.end = end
+}
+
+fn armored_nested_down(r: &mut Reader, kind: u8, depth: usize, jobs: &mut ArmoredJobs) {
+    let n = count(r, 256)
+    if kind == 29 { put_flag(r.out, "Charged", n > 0) }
+    tag_name(r.out, 9, if kind == 29 { "ChargedProjectiles" } else { "Items" })
+    r.out.push(10)
+    var list: [ArmoredJob; ..256] = []
+    for i in 0..n {
+        let quantity = vint(r)
+        if quantity == 0 { continue }
+        let id = vint(r)
+        if quantity < 0 || armored_map(r, ArmoredSet.Item, id) < 0 { r.bad = true; return }
+        var values: ArmoredPatch = [ARMORED_EMPTY; 56]
+        let pos = r.at
+        armored_read_patch(r, false, &mut values)
+        if r.bad { return }
+        let range = Field { kind: 1, start: pos, value: pos, stop: r.at }
+        list.push(armored_job(1, depth + 1, range, id, quantity.min(127) as u8, if kind == 51 { i } else { 256 }))
+    }
+    if !done(r) { r.bad = true; return }
+    put_bits(r.out, list.len() as u32)
+    for i in (0..list.len()).rev() { jobs.push(list[i]) }
+}
+
+fn armored_finish_compound(r: &mut Reader, id: i32, old: i32, values: &mut ArmoredPatch, depth: usize, start: usize, jobs: &mut ArmoredJobs) {
+    var nested: ArmoredPatch = [ARMORED_EMPTY; 56]
+    var block = false
+    if depth < 8 {
+        let keys: [usize; 11] = [29, 30, 39, 47, 48, 49, 50, 51, 53, 54, 55]
+        for k in keys {
+            if values[k].kind != 1 { continue }
+            if k == 48 && !armored_banner_layers(r, values[k], false) { continue }
+            if k == 29 || k == 30 || k == 53 {
+                r.at = values[k].value
+                r.end = values[k].stop
+                if count(r) > 256 { continue }
+            }
+            if k == 54 && r.bytes[values[k].value] == 0 { continue }
+            if k == 55 && r.bytes[values[k].value] != 10 { continue }
+            if k >= 39 { block = true }
+            nested[k] = values[k]
+            values[k].kind = 0
+        }
+    }
+    armored_stash(r, id, old, values)
+    let pending = nested[29].kind == 1 || nested[30].kind == 1 || nested[51].kind == 1
+    if pending {
+        jobs.push(armored_job(0, depth))
+        for k in 29..31 {
+            if nested[k].kind == 1 { jobs.push(armored_job(k as u8, depth, nested[k])) }
+        }
+    }
+    if block {
+        tag_name(r.out, 10, "BlockEntityTag")
+        if nested[39].kind == 1 {
+            let f = nested[39]
+            if f.stop <= f.value + 1 || r.bytes[f.value] != 10 { r.bad = true; return }
+            r.out.extend(&r.bytes[f.value + 1..f.stop - 1])
+        }
+        armored_banner_down(r, &mut nested)
+        armored_block_down(r, &nested)
+        if nested[51].kind == 1 {
+            jobs.push(armored_job(0, depth))
+            jobs.push(armored_job(51, depth, nested[51]))
+        } else { r.out.push(0) }
+    }
+    if !pending {
+        if depth == 0 && r.out.len() == start + 1 { r.out[start] = 0 } else { r.out.push(0) }
+    }
+}

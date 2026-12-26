@@ -1,0 +1,66 @@
+use translate
+
+#[test]
+fn translation_trails_malformed() {
+    // All packet IDs in each direction, with short, high-bit, small
+    // integer and partially valid prefixes. Accepted packets must have
+    // ordered split points. Dropping the route also drops queued replies.
+    let before = translate.retained_bytes()
+    var seed: u32 = 89560
+    var raw: [u8; ..129] = []
+    var out: [u8; >..<] = []
+    var ends: [usize; >..<] = []
+    for direction in 0..4 {
+        let client: i32 = if direction < 2 { 763 } else { 764 }
+        var route = translate.route(client)
+        assert(translate.append_stage(&mut route, if client == 763 { 764 } else { 763 }))
+        for id in 0..114 {
+            for n in 0..128 {
+                raw.clear()
+                raw.push(id as u8)
+                for k in 0..n {
+                    seed = seed *% 1664525 +% 1013904223
+                    let b = (seed >> 24) as u8
+                    raw.push(if n % 6 == 0 { 0 } else if n % 6 == 1 { 255 } else if n % 6 == 2 { b & 7 } else if n % 6 == 3 && k <= n / 2 { 0 } else { b })
+                }
+                out.clear()
+                ends.clear()
+                if translate.convert(&mut route, &raw, direction % 2 == 0, translate.PLAY, &mut out, &mut ends).is_ok() {
+                    var previous: usize = 0
+                    for end in &ends {
+                        assert(end > previous && end <= out.len())
+                        previous = end
+                    }
+                }
+            }
+        }
+        translate.close(route)
+        assert(translate.retained_bytes() == before)
+    }
+}
+
+#[test]
+fn translation_trails_invalid_configuration() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    var out: [u8; >..] = []
+    assert(translate.trails_config(&mut up, &[0x6b, 1, 25, 115], true, &mut out).is_err())
+    assert(translate.trails_config(&mut up, &[0x17, 127], true, &mut out).is_err())
+    assert(translate.trails_config(&mut up, &[0x6e, 1, 1, 97, 1, 1, 98, 1], true, &mut out).is_err())
+    assert(translate.trails_config(&mut down, &[3, 0, 0, 0, 0, 0, 0, 0], true, &mut out).is_err())
+    assert(translate.trails_config(&mut down, &[4, 0, 0, 0, 0, 0], true, &mut out).is_err())
+    assert(!translate.trails_config(&mut down, &[2], true, &mut out).unwrap())
+    assert(!translate.trails_config(&mut up, &[2], false, &mut out).unwrap())
+}
+
+#[test]
+fn translation_trails_finish_configuration() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    var out: [u8; >..] = []
+    translate.rewrite(&mut up, &[2], false, translate.CONFIG, &mut out).unwrap()
+    translate.rewrite(&mut down, &[2], true, translate.CONFIG, &mut out).unwrap()
+    assert(out.len() == 0)
+    assert(translate.rewrite(&mut up, &[2, 0], false, translate.CONFIG, &mut out).is_err())
+    assert(translate.rewrite(&mut down, &[2, 0], true, translate.CONFIG, &mut out).is_err())
+}

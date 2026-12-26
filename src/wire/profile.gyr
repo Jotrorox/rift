@@ -1,0 +1,71 @@
+// The first offline backend chooses the client-visible UUID. Some servers
+// derive it differently from the proxy, so it is kept separately from the
+// UUID used for access control. A transfer must preserve the visible UUID.
+use str.utf8
+
+fn nibble(c: u8) -> Option<u8> {
+    if c >= b'0' && c <= b'9' { return Some(c - b'0') }
+    if c >= b'a' && c <= b'f' { return Some(c - b'a' + 10) }
+    if c >= b'A' && c <= b'F' { return Some(c - b'A' + 10) }
+    None
+}
+
+pub fn uuid(s: &[u8]) -> Option<[u8; 16]> {
+    if s.len() != 36 && s.len() != 32 { return None }
+    var out: [u8; 16] = [0; 16]
+    var at: usize = 0
+    for i in 0..16 {
+        if s.len() == 36 && (i == 4 || i == 6 || i == 8 || i == 10) {
+            if s[at] != b'-' { return None }
+            at += 1
+        }
+        let hi = match nibble(s[at]) { Some(v) => v, None => return None }
+        let lo = match nibble(s[at + 1]) { Some(v) => v, None => return None }
+        out[i] = hi << 4 | lo
+        at += 2
+    }
+    Some(out)
+}
+
+fn property(s: &[u8], r: &mut Reader) -> bool {
+    let (a, b) = string(s, r, 131068)
+    !r.bad && utf8.valid(&s[a..b])
+}
+
+pub struct LoginProfile {
+    pub id: [u8; 16],
+    pub name: [u8; ..16],
+    pub properties: usize,
+    pub suffix: usize,
+}
+
+// Validate every field, including optional properties, before forwarding
+// any part of Login Success or committing a replacement.
+pub fn login_profile(protocol: i32, packet: &[u8], name: &[u8]) -> Option<LoginProfile> {
+    var r = reader()
+    if varint(packet, &mut r) != 2 { return None }
+    var id: [u8; 16] = [0; 16]
+    if protocol < 735 {
+        let (a, b) = string(packet, &mut r, 36)
+        id = match uuid(&packet[a..b]) { Some(value) => value, None => return None }
+    } else {
+        for i in 0..16 { id[i] = u8_(packet, &mut r) }
+    }
+    let (a, b) = string(packet, &mut r, 16)
+    if r.bad || a == b || !utf8.valid(&packet[a..b]) || (name.len() != 0 && !equal(&packet[a..b], name)) { return None }
+    var result = LoginProfile { id: id, name: [], properties: r.at, suffix: r.at }
+    result.name.extend(&packet[a..b])
+    if protocol >= 759 {
+        let count = varint(packet, &mut r)
+        if r.bad || count < 0 || count > 1024 { return None }
+        for _i in 0..count as usize {
+            if !property(packet, &mut r) || !property(packet, &mut r) { return None }
+            let signed = u8_(packet, &mut r)
+            if r.bad || signed > 1 || (signed == 1 && !property(packet, &mut r)) { return None }
+        }
+        result.suffix = r.at
+        if (protocol == 766 || protocol == 767) && u8_(packet, &mut r) > 1 { return None }
+        if protocol >= 776 { let _ = take(packet, &mut r, 16) }
+    }
+    if r.bad || left(packet, &r) != 0 { None } else { Some(result) }
+}

@@ -1,0 +1,148 @@
+# gyr.lock: the dependencies and the files read at compile time, written by gyr. Do not edit.
+version = 1
+
+[[dep]]
+name = "component_io"
+path = "components/protocol"
+
+[[dep]]
+name = "lua"
+lib = "lua"
+
+[[dep]]
+name = "quic"
+lib = "quic"
+
+[[dep]]
+name = "raft"
+lib = "raft"
+
+[[read]]
+path = "LICENSE"
+size = 1305
+sha256 = "fb7d0eb89bec925831660b442801be7a767ff98de8edbe6529e59f998ec3e8ea"
+
+[[read]]
+path = "THIRD_PARTY_NOTICES"
+size = 2832
+sha256 = "352206e4e3dc1a9f54fe2fbf69cecde40e35f5fd491a6bc0682a1adfddc4a578"
+
+[[read]]
+path = "VERSION"
+size = 10
+sha256 = "0653d78fc91bad233cd3a1c68b155d4698acae9d9b7640786e647b2cb426f35d"
+
+[[read]]
+path = "data/translation/clocks.nbt"
+size = 4863
+sha256 = "9e454e981fd33f62403cafd15ddd323b1c96c436b244094b44b7d7be09a5696a"
+
+[[read]]
+path = "data/translation/environment.nbt"
+size = 6672
+sha256 = "80907eb91060d1facda2c03e8afe45440cae9669c0d4fb80c2613addf051d989"
+
+[[read]]
+path = "data/translation/flatten.nbt"
+size = 124708
+sha256 = "c0c276f3e33a65a3570b77ea887224549b0a3b537f63d6f769b045f428731d05"
+
+[[read]]
+path = "data/translation/flatten_legacy.nbt"
+size = 186608
+sha256 = "488c0b2935058a77e82c3e26e03ea6b84c21df628a74d8f0beaed1fe1a7da65d"
+
+[[read]]
+path = "data/translation/flatten_world.nbt"
+size = 360687
+sha256 = "984053bbe7ae3f48e83f0d8beef5146d2db6d8d8acc61bc1641da19ed1092655"
+
+[[read]]
+path = "data/translation/fluids.bin"
+size = 3709
+sha256 = "ffec11a4510fddc2311e3206bffa20febee3ccf3c450b5c427cb169adf43b344"
+
+[[read]]
+path = "data/translation/nether.nbt"
+size = 30478
+sha256 = "f7654e21ad42acd73381d8ca8b8d27bee7eb3854ac50baff51d91da6a0d0c490"
+
+[[read]]
+path = "data/translation/nether_legacy.nbt"
+size = 1039
+sha256 = "c7618fb4e16c5098cd4884501ef31cf7b11ba48d76f9d6d96c59fbe79254acff"
+
+[[read]]
+path = "data/translation/poplar.nbt"
+size = 36410
+sha256 = "600f5745da32369b90649afe9cff2b714f85432f2a77024bb595101925febe8a"
+
+[[read]]
+path = "data/translation/releases.nbt"
+size = 539
+sha256 = "5d239d5a1ac37ed901652d559890d83c24961cf2f10676d5b6eeb4b8ec090f56"
+
+[[read]]
+path = "data/translation/spring.nbt"
+size = 4146
+sha256 = "59a4c2f1a6639a1a6a1fd064b2561ac74d8b5f50d4f823ea52af5dbfd652bb1f"
+
+[[read]]
+path = "data/translation/trails_tags.nbt"
+size = 19643
+sha256 = "324d6775ea93c50bc9b8036d65b7145b504eb12a09c2a4da0a872f5e12c0606f"
+
+[[read]]
+path = "data/translation/trials.nbt"
+size = 199572
+sha256 = "e60566b87855b5043976a566bd00a4e8888dab3df39b11aeae8355b474cee0cf"
+
+[[read]]
+path = "data/translation/wild.nbt"
+size = 144577
+sha256 = "9a499584be37fbf6f32552daea8c88e9dc7214715763c0ed3a84b892b781ac1a"
+
+[[read]]
+path = "examples/rift.lua"
+size = 900
+sha256 = "083c12169a0dc00e5cddb49756a71fd25c07e8f098bbe82e1a3df6606224aa08"
+
+[[read]]
+path = "src/web/app.css"
+size = 13425
+sha256 = "73c0e6772adc4d6657f381a10920c4cf7e0e005cc8cc492b8ac14b6c6fbcf2bd"
+
+[[read]]
+path = "src/web/app.js"
+size = 42271
+sha256 = "dbed3e46e6457b69a5a957ed09cc81b519781b2b915d1d0da39ebfbc29376c69"
+
+[[read]]
+path = "src/web/index.html"
+size = 2543
+sha256 = "41cd49df137b1e47f07d61cdbb26e9f066d07420df02f94db0ee11b800c6ab52"
+
+[[read]]
+path = "src/web/portal.svg"
+size = 3694
+sha256 = "3e3b2b7bd60eb3ac7724e754d9654f8d9a504fa770b6690bf7f2c01309f7e12b"
+
+[[read]]
+path = "src/web/rift.svg"
+size = 270
+sha256 = "b8e760fcc331333012abf92123d868b1b277e96f26a3c85aed18b418c0faab81"
+
+[[read]]
+path = "src/web/status.html"
+size = 1290
+sha256 = "2e0133c3edc326dd1cc428972cff5657d82a254ce00e60d5c1724a6f50922af1"
+
+[[read]]
+path = "src/web/status.js"
+size = 2108
+sha256 = "e755af673e200148bffa4f7617ef4911c539d0699d5d15d5ca15effcd1e9a1ca"
+
+[[read]]
+path = "wit/rift-plugin.wit"
+size = 22341
+sha256 = "92ce51a96aa9dcf51dd7090badc2996518a3317c0821cd3cbd9b945f7e4fbefb"

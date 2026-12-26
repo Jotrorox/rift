@@ -1,0 +1,276 @@
+// Each source revision is named by its contents. A rollback is an ordinary
+// validated replacement, with the same version check as an editor save.
+use config
+use crypto.sha256
+use crypto.hkdf
+use encoding.hex
+use encoding.json
+use fmt
+use mem
+use os.clock
+use os.dir
+use os.file
+use os.sys
+use str
+use str.utf8
+
+const KEEP: usize = 16
+const AUDIT_LIMIT: u64 = 1048576
+const AUDIT_TAIL: usize = 65536
+struct Revision { id: [u8; 64], time: u64, bytes: u64 }
+static var HISTORY: [Revision; ..KEEP] = []
+static var STORE: [u8; ..1050] = []
+static var SAVING: bool = false
+
+fn location(name: &[u8]) -> [u8; ..1150] {
+    var p: [u8; ..1150] = []
+    p.extend(&STORE)
+    p.push(b'/')
+    p.extend(name)
+    p
+}
+
+fn source_path(id: &[u8]) -> [u8; ..1150] {
+    var p = location(id)
+    p.extend(".lua")
+    p
+}
+
+fn hash(source: &[u8]) -> [u8; 64] {
+    var id: [u8; 64] = [0; 64]
+    let _ = hex.encode(&sha256.digest_of(source), &mut id)
+    id
+}
+
+fn known_revision(id: &[u8]) -> bool {
+    for h in HISTORY { if hkdf.ct_eq(id, &h.id) { return true } }
+    false
+}
+
+fn retain(rev: Revision, prune: bool) {
+    // Saving a previously restored source makes it the newest archive.
+    for i, existing in HISTORY {
+        if !hkdf.ct_eq(&existing.id, &rev.id) { continue }
+        for j in i + 1..HISTORY.len() { HISTORY[j - 1] = HISTORY[j] }
+        let _ = HISTORY.pop()
+        break
+    }
+    var pos: usize = 0
+    while pos < HISTORY.len() && HISTORY[pos].time > rev.time { pos += 1 }
+    if pos == KEEP { return }
+    if HISTORY.len() == KEEP {
+        let evicted = HISTORY.pop().unwrap()
+        if prune && file.remove(&source_path(&evicted.id)).is_err() {
+            fmt.eprintln("rift: warning: cannot prune an archived configuration")
+        }
+    }
+    HISTORY.push(rev)
+    var i = HISTORY.len() - 1
+    while i > pos {
+        HISTORY[i] = HISTORY[i - 1]
+        i -= 1
+    }
+    HISTORY[pos] = rev
+}
+
+fn init_records(path: &[u8]) -> bool {
+    if path.len() == 0 || path.len() > 1024 { return false }
+    STORE = []
+    STORE.extend(path)
+    STORE.extend(".records")
+    if !file.exists(&STORE) && dir.create(&STORE).is_err() { return false }
+    if file.is_link(&STORE) || !file.is_dir(&STORE) || file.chmod(&STORE, 0x1C0).is_err() { return false }
+    if file.is_link(&location("audit.jsonl")) || file.is_link(&location("audit.previous.jsonl")) { return false }
+    var folder = match dir.open(&STORE) { Ok(d) => d, Err(_) => return false }
+    HISTORY = []
+    var name: [u8; 256] = [0; 256]
+    var ok = true
+    loop {
+        let item = match dir.next(&mut folder, &mut name) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(_) => { ok = false; break }
+        }
+        if item.kind != dir.Kind.File || item.len != 68 || !str.ends_with(&name[0..68], ".lua") { continue }
+        var id: [u8; 64] = [0; 64]
+        for j in 0..64 { id[j] = name[j] }
+        if !hex.is_valid(&id) { continue }
+        if let Ok(info) = file.lstat(&source_path(&id)) {
+            if info.kind == file.Kind.File && info.size <= MAX_SOURCE as u64 {
+                retain(Revision { id: id, time: info.mtime, bytes: info.size }, false)
+            }
+        }
+    }
+    let _ = dir.close(folder)
+    ok
+}
+
+fn read_source(path: &[u8], out: &mut [u8; >..]) -> bool {
+    let info = match file.lstat(path) { Ok(s) => s, Err(_) => return false }
+    if info.kind != file.Kind.File || info.size > MAX_SOURCE as u64 { return false }
+    var f = match file.open(path) { Ok(f) => f, Err(_) => return false }
+    var buf: [u8; 8192] = [0; 8192]
+    var ok = true
+    loop {
+        let n = match file.read(&mut f, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => { ok = false; break }
+        }
+        if n > MAX_SOURCE - out.len() { ok = false; break }
+        out.extend(&buf[0..n])
+    }
+    let _ = file.close(f)
+    ok && utf8.valid(out)
+}
+
+fn config_json(out: &mut [u8; >..], id: &[u8]) -> u16 {
+    var source: [u8; >..] = []
+    if id.len() == 0 {
+        if !read_source(&config.PATH, &mut source) { return error(out, 503, "Cannot read the active configuration file.") }
+    } else {
+        if !known_revision(id) { return error(out, 404, "Unknown configuration revision.") }
+        if !read_source(&source_path(id), &mut source) || !str.eq(&hash(&source), id) {
+            return error(out, 409, "The archived source is missing or has changed.")
+        }
+    }
+    out.extend("{\"revision\":")
+    quote(out, &hash(&source))
+    out.extend(",\"source\":")
+    quote(out, &source)
+    out.push(b'}')
+    200
+}
+
+fn history_json(out: &mut [u8; >..]) {
+    out.extend("{\"revisions\":[")
+    for i, h in HISTORY {
+        if i > 0 { out.push(b',') }
+        let line = fmt.text(n = 160, "{{\"revision\":\"{}\",\"time\":{},\"bytes\":{}}}", &h.id, h.time / 1000000000, h.bytes)
+        out.extend(line.bytes())
+    }
+    out.extend("]}")
+}
+
+// Includes session IDs, dashed UUIDs and the proxy's dotted backend names.
+fn audit_target(raw: &[u8]) -> &[u8] {
+    if raw.len() > 36 { return "" }
+    for i, c in raw {
+        if i == 0 && c == b'#' { continue }
+        if !str.is_alnum(c) && c != b'_' && c != b'.' && c != b'-' { return "" }
+    }
+    raw
+}
+
+// Only known operations and sanitized target identifiers reach disk.
+// Never write received headers, command arguments, Lua or chat text.
+fn record(who: &Actor, operation: &[u8], target: &[u8], status: u16) -> bool {
+    let path = location("audit.jsonl")
+    if file.is_link(&path) { return false }
+    if let Ok(info) = file.lstat(&path) {
+        if info.kind != file.Kind.File { return false }
+        if info.size >= AUDIT_LIMIT && file.rename(&path, &location("audit.previous.jsonl")).is_err() { return false }
+    }
+    let text = fmt.text(n = 256, "{{\"time\":{},\"actor\":\"{}\",\"action\":\"{}\",\"target\":\"{}\",\"status\":{}}}\n",
+        clock.realtime_ns() / 1000000000, &who.name, operation, audit_target(target), status)
+    var f = match file.open_with(&path, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND, 0x180) {
+        Ok(f) => f,
+        Err(_) => return false,
+    }
+    let ok = file.write(&mut f, text.bytes()).is_ok()
+    file.close(f).is_ok() && ok
+}
+
+fn audit(who: &Actor, operation: &[u8], target: &[u8], status: u16) {
+    if !record(who, operation, target, status) {
+        fmt.eprintln("rift: warning: cannot write operator audit log")
+    }
+}
+
+fn audit_json(out: &mut [u8; >..]) -> u16 {
+    let path = location("audit.jsonl")
+    if !file.exists(&path) { out.extend("{\"events\":[]}"); return 200 }
+    let info = match file.lstat(&path) { Ok(s) => s, Err(_) => return error(out, 503, "Cannot read the audit log.") }
+    if info.kind != file.Kind.File { return error(out, 503, "Cannot read the audit log.") }
+    let f = match file.open(&path) { Ok(f) => f, Err(_) => return error(out, 503, "Cannot read the audit log.") }
+    let size = file.size(&f).unwrap_or(0)
+    let n = size.min(AUDIT_TAIL as u64) as usize
+    var buf: [u8; AUDIT_TAIL] = [0; AUDIT_TAIL]
+    let read = file.read_exact_at(&f, &mut buf[0..n], size - n as u64)
+    let _ = file.close(f)
+    if read.is_err() { return error(out, 503, "Cannot read the audit log.") }
+    out.extend("{\"events\":[")
+    var start: usize = 0
+    var first = true
+    var nodes: [json.Node; 20] = [json.NODE; 20]
+    for i in 0..n {
+        if buf[i] != b'\n' { continue }
+        let line = &buf[start..i]
+        start = i + 1
+        if let Ok(v) = json.parse(line, &mut nodes) {
+            if !json.is_object(v) { continue }
+            if !first { out.push(b',') }
+            first = false
+            out.extend(line)
+        }
+    }
+    out.extend("]}")
+    200
+}
+
+fn matches_revision(header: &[u8], id: &[u8]) -> bool {
+    header.len() == 66 && header[0] == b'"' && header[65] == b'"' && str.eq(&header[1..65], id)
+}
+
+fn prepare_edit(tag: &[u8], body: &mut mem.Buffer<u8>, rollback: bool, staged: &mut Option<Revision>, reply: &mut mem.Buffer<u8>) -> u16 {
+    var old: [u8; >..] = []
+    if !read_source(&config.PATH, &mut old) { return fail(reply, 503, "Cannot read the current configuration.") }
+    let id = hash(&old)
+    if !matches_revision(tag, &id) {
+        return fail(reply, 412, "The configuration has changed. Load the latest version before saving.")
+    }
+    if rollback {
+        var archived: [u8; >..] = []
+        let requested = mem.values(body)
+        if !known_revision(requested) { return fail(reply, 404, "Unknown configuration revision.") }
+        if !read_source(&source_path(requested), &mut archived) || !hkdf.ct_eq(&hash(&archived), requested) {
+            return fail(reply, 409, "The archived source is missing or has changed.")
+        }
+        mem.clear(body)
+        if mem.try_extend(body, &archived).is_err() { return 503 }
+    }
+    if !hkdf.ct_eq(&old, mem.values(body)) {
+        if file.write_atomic_mode(&source_path(&id), &old, 0x180).is_err() {
+            return fail(reply, 503, "Cannot archive the current configuration.")
+        }
+        staged = Some(Revision { id: id, time: clock.realtime_ns(), bytes: old.len() as u64 })
+    }
+    200
+}
+
+async fn edit_config(tag: &[u8], body: &mut mem.Buffer<u8>, dry_run: bool, rollback: bool, reply: &mut mem.Buffer<u8>) -> u16 {
+    if SAVING || config.PENDING || config.RESTARTING_COMPONENT {
+        return fail(reply, 409, "Another configuration update is in progress.")
+    }
+    if !utf8.valid(mem.values(body)) { return fail(reply, 400, "The source must use UTF-8.") }
+    var staged: Option<Revision> = None
+    if !dry_run {
+        let code = prepare_edit(tag, body, rollback, &mut staged, reply)
+        if code != 200 { return code }
+    }
+    SAVING = true
+    let ok = await config.apply(mem.values(body), dry_run)
+    SAVING = false
+    if let Some(snapshot) = staged {
+        if ok { retain(snapshot, true) } else if !known_revision(&snapshot.id) { let _ = file.remove(&source_path(&snapshot.id)) }
+    }
+    if !ok { return rejected_config(reply) }
+    let response = fmt.text(n = 150, "{{\"revision\":\"{}\",\"generation\":{},\"applied\":{}}}", &hash(mem.values(body)), config.REVISION, !dry_run)
+    if mem.try_extend(reply, response.bytes()).is_err() { return 503 }
+    200
+}
+
+fn rejected_config(reply: &mut mem.Buffer<u8>) -> u16 {
+    if config.LAST_ERROR.len() != 0 { return fail(reply, 400, &config.LAST_ERROR) }
+    fail(reply, 400, "Configuration rejected. Check Rift's log for details.")
+}

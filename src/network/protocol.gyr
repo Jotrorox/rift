@@ -1,0 +1,98 @@
+// Play-state packet IDs. The rows group releases with the same wire layout.
+// The handshake checks ids.find before a player can reach this module.
+// Missing packets have id -1, which cannot appear on the wire.
+struct Codes {
+    join: i32,
+    tree: i32,
+    to_server: i32, // custom payload
+    to_client: i32,
+    respawn: i32,
+    event: i32,
+}
+
+fn codes(join: i32, tree: i32, to_server: i32, to_client: i32, respawn: i32, event: i32) -> Codes {
+    Codes { join: join, tree: tree, to_server: to_server, to_client: to_client, respawn: respawn, event: event }
+}
+
+fn play(protocol: i32) -> Codes {
+    match protocol {
+        47 => codes(0x01, -1, 0x17, 0x3f, 0x07, 0x2b),
+        107 | 108 | 109 | 110 | 210 | 315 | 316 => codes(0x23, -1, 0x09, 0x18, 0x33, 0x1e),
+        335 => codes(0x23, -1, 0x0a, 0x18, 0x34, 0x1e),
+        338 | 340 => codes(0x23, -1, 0x09, 0x18, 0x35, 0x1e),
+        393 | 401 | 404 => codes(0x25, 0x11, 0x0a, 0x19, 0x38, 0x20),
+        477 | 480 | 485 | 490 | 498 | 735 | 736 => codes(0x25, 0x11, 0x0b, 0x18, 0x3a, 0x1e),
+        573 | 575 | 578 => codes(0x26, 0x12, 0x0b, 0x19, 0x3b, 0x1f),
+        751 | 753 | 754 => codes(0x24, 0x10, 0x0b, 0x17, 0x39, 0x1d),
+        755 | 756 | 757 | 758 => codes(0x26, 0x12, 0x0a, 0x18, 0x3d, 0x1e),
+        759 => codes(0x23, 0x0f, 0x0c, 0x15, 0x3b, 0x1b),
+        760 => codes(0x25, 0x0f, 0x0d, 0x16, 0x3e, 0x1d),
+        761 => codes(0x24, 0x0e, 0x0c, 0x15, 0x3d, 0x1c),
+        762 | 763 => codes(0x28, 0x10, 0x0d, 0x17, 0x41, 0x1f),
+        764 => codes(0x29, 0x11, 0x0f, 0x18, 0x43, 0x20),
+        765 => codes(0x29, 0x11, 0x10, 0x18, 0x45, 0x20),
+        766 | 767 => codes(0x2b, 0x11, 0x12, 0x19, 0x47, 0x22),
+        768 | 769 => codes(0x2c, 0x11, 0x14, 0x19, 0x4c, 0x23),
+        770 => codes(0x2b, 0x10, 0x14, 0x18, 0x4b, 0x22),
+        771 | 772 => codes(0x2b, 0x10, 0x15, 0x18, 0x4b, 0x22),
+        773 | 774 => codes(0x30, 0x10, 0x15, 0x18, 0x50, 0x26),
+        775 | 776 => codes(0x31, 0x10, 0x16, 0x18, 0x52, 0x26),
+        777 => codes(0x32, 0x10, 0x16, 0x18, 0x54, 0x27),
+        _ => codes(-1, -1, -1, -1, -1, -1),
+    }
+}
+
+pub fn is_join(protocol: i32, id: i32) -> bool { id == play(protocol).join }
+
+// Only these clientbound play packets can share the result of inflation.
+pub fn terrain(protocol: i32) -> i32 {
+    match protocol {
+        47 | 477 | 480 | 485 | 490 | 498 | 735 | 736 | 760 => 33,
+        107 | 108 | 109 | 110 | 210 | 315 | 316 | 335 | 338 | 340 | 751 | 753 | 754 | 761 => 32,
+        393 | 401 | 404 | 573 | 575 | 578 | 755 | 756 | 757 | 758 => 34,
+        759 => 31,
+        762 | 763 => 36,
+        764 | 765 => 37,
+        766 | 767 | 770 | 771 | 772 => 39,
+        768 | 769 => 40,
+        773 | 774 => 44,
+        775 | 776 => 45,
+        777 => 46,
+        _ => -1,
+    }
+}
+
+pub fn is_payload(protocol: i32, id: i32) -> bool { id == play(protocol).to_server }
+
+pub fn reserved_play(protocol: i32, packet: &[u8]) -> bool { reserved_payload(packet, play(protocol).to_client) }
+
+struct Legacy {
+    keepalive: i32,
+    echo: i32,
+    boss: i32,
+    title: i32,
+}
+
+fn old(keepalive: i32, echo: i32, boss: i32, title: i32) -> Legacy {
+    Legacy { keepalive: keepalive, echo: echo, boss: boss, title: title }
+}
+
+fn legacy(protocol: i32) -> Legacy {
+    match protocol {
+        47 => old(0x00, 0x00, -1, 0x45),
+        107 | 108 | 109 | 110 | 210 | 315 | 316 => old(0x1f, 0x0b, 0x0c, 0x45),
+        335 => old(0x1f, 0x0c, 0x0c, 0x47),
+        338 | 340 => old(0x1f, 0x0b, 0x0c, 0x48),
+        393 | 401 | 404 => old(0x21, 0x0e, 0x0c, 0x4b),
+        477 | 480 | 485 | 490 | 498 => old(0x20, 0x0f, 0x0c, 0x4f),
+        573 | 575 | 578 => old(0x21, 0x0f, 0x0d, 0x50),
+        735 | 736 => old(0x20, 0x10, 0x0c, 0x4f),
+        751 | 753 | 754 => old(0x1f, 0x10, 0x0c, 0x4f),
+        755 | 756 | 757 | 758 => old(0x21, 0x0f, 0x0d, 0x10),
+        759 => old(0x1e, 0x11, 0x0a, 0x0d),
+        760 => old(0x20, 0x12, 0x0a, 0x0d),
+        761 => old(0x1f, 0x11, 0x0a, 0x0c),
+        762 | 763 => old(0x23, 0x12, 0x0b, 0x0e),
+        _ => old(-1, -1, -1, -1),
+    }
+}

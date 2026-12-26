@@ -1,0 +1,162 @@
+use fmt.float
+use presentation.catalog
+use wire
+
+fn trials_spawn_info(t: &mut State, r: &mut Reader, login: bool) {
+    if login {
+        t.player = int32(r)
+        t.slots[5] = 1
+        let _ = flag(r)
+        for _i in 0..count(r) {
+            let _ = string(r)
+            if r.bad { return }
+        }
+        for _i in 0..3 { let _ = vint(r) }
+        for _i in 0..3 { let _ = flag(r) }
+    }
+    let _ = vint(r)
+    let _ = string(r)
+    skip(r, 10)
+    let _ = flag(r)
+    let _ = flag(r)
+    if flag(r) {
+        let _ = string(r)
+        skip(r, 8)
+    }
+    let _ = vint(r)
+    if r.source == 768 {
+        let p = r.at
+        let _ = vint(r)
+        replace(r, p, &[])
+    } else { replace(r, r.at, &[63]) }
+    if login { let _ = flag(r) } else { skip(r, 1) }
+    trials_ground(t)
+    t.teleport = false
+    t.deferred.clear()
+    t.tracked.clear()
+    t.window = 0
+    t.selected = 0
+    t.slots[0] = 0
+    t.slots[3] = 0
+    t.slots[4] = 0
+    t.slots[6] = 0
+    t.slots[13] = 0
+    for i in 0..16 { t.pending[i] = 0 }
+}
+
+fn trials_put_long(out: &mut [u8; >..], value: u64) {
+    put_bits(out, (value >> 32) as u32)
+    put_bits(out, value as u32)
+}
+
+fn trials_time(r: &mut Reader) {
+    skip(r, 8)
+    flush_to(r, r.at)
+    let high = int32(r) as u32 as u64
+    let low = int32(r) as u32 as u64
+    let time = ((high << 32) | low) as i64
+    let pos = if time >= 0 { time } else if time == -9223372036854775807 - 1 { 9223372036854775807 } else { -time }
+    if r.source == 767 {
+        trials_put_long(r.out, pos as u64)
+        r.out.push(if time < 0 { 0 } else { 1 })
+    } else if flag(r) {
+        trials_put_long(r.out, if time < 0 { 0 } else { time as u64 })
+    } else { trials_put_long(r.out, (if pos == 0 { -1 } else { -pos }) as u64) }
+    r.mark = r.at
+}
+
+fn trials_cooldown(r: &mut Reader) {
+    if r.source == 767 {
+        let raw = vint(r)
+        let ticks = vint(r)
+        if let Some(name) = catalog.item_name(r.source, raw) {
+            if catalog.item_id(r.target, name).is_some() {
+                r.out.push(23)
+                wire.put_varint(r.out, (name.len() + 10) as i32)
+                r.out.extend("minecraft:")
+                r.out.extend(name)
+                wire.put_varint(r.out, ticks)
+            }
+        }
+    } else {
+        let name = string(r)
+        let ticks = vint(r)
+        if let Some(id) = catalog.item_id(r.target, name) {
+            r.out.push(23)
+            wire.put_varint(r.out, id)
+            wire.put_varint(r.out, ticks)
+        }
+    }
+    r.mark = r.at
+}
+
+fn trials_explosion_new(r: &mut Reader, cuts: &mut [usize; >..]) {
+    let center = trials_position(r)
+    flush_to(r, r.at)
+    let radius = angle(r)
+    let n = count(r, 65536)
+    let blocks = r.at
+    skip(r, n * 3)
+    let x = angle(r)
+    let y = angle(r)
+    let z = angle(r)
+    let interaction = vint(r)
+    if r.bad { return }
+    if x == 0.0 && y == 0.0 && z == 0.0 { r.out.push(0) } else {
+        r.out.push(1)
+        trials_put_double(r.out, x as f64)
+        trials_put_double(r.out, y as f64)
+        trials_put_double(r.out, z as f64)
+    }
+    // Older explosions have a particle for each size. Emit just the one
+    // selected by the radius and block interaction mode.
+    let small = radius < 2.0 || interaction == 0
+    for i in 0..2 {
+        r.mark = r.at
+        r.suppress = (i == 0) != small
+        trials_particle(r)
+        flush_to(r, r.at)
+        r.suppress = false
+        if r.bad { return }
+    }
+    r.mark = r.at
+    sound_event(r)
+    flush_to(r, r.at)
+    if !done(r) || interaction != 1 && interaction != 2 || n == 0 { return }
+    // The new client requires individual air updates for destroyed blocks.
+    var origin: [i64; 3] = [0; 3]
+    for i in 0..3 {
+        if center[i] < -33554432.0 || center[i] >= 33554432.0 { r.bad = true; return }
+        origin[i] = center[i].floor() as i64
+    }
+    for i in 0..n {
+        let p = blocks + i * 3
+        let bx = origin[0] + r.bytes[p] as i8 as i64
+        let by = origin[1] + r.bytes[p + 1] as i8 as i64
+        let bz = origin[2] + r.bytes[p + 2] as i8 as i64
+        let packed = ((bx as u64) << 38) | (((bz as u64) & 0x3ffffff) << 12) | ((by as u64) & 0xfff)
+        cuts.push(r.out.len())
+        r.out.push(9)
+        trials_put_long(r.out, packed)
+        r.out.push(0)
+    }
+}
+
+fn trials_explosion_old(r: &mut Reader) {
+    let _ = trials_position(r)
+    flush_to(r, r.at)
+    put_bits(r.out, float.f32_bits(4.0))
+    r.out.push(0)
+    if flag(r) {
+        for _i in 0..3 { put_bits(r.out, float.f32_bits(trials_double(r) as f32)) }
+    } else { for _i in 0..3 { put_bits(r.out, 0) } }
+    r.out.push(0)
+    let p = r.out.len()
+    r.mark = r.at
+    trials_particle(r)
+    flush_to(r, r.at)
+    if r.bad { return }
+    let end = r.out.len()
+    for i in p..end { r.out.push(r.out[i]) }
+    sound_event(r)
+}

@@ -1,0 +1,430 @@
+// Both the CLI and the dashboard use this dispatcher. The privilege check
+// happens here, even when the caller can reach the same action via a URL.
+use auth
+use bus
+use cluster
+use config
+use control
+use fmt
+use managed
+use mem
+use network
+use os.clock
+use permissions
+use players
+use plugins
+use policy
+use queue
+use stats
+use str
+use str.utf8
+use wire
+
+fn timestamp() -> u64 { clock.realtime_ns() / 1000000000 }
+
+fn actor_json(actor: &Actor, out: &mut [u8; >..]) {
+    out.extend("{\"name\":")
+    quote(out, &actor.name)
+    out.extend(",\"permissions\":[")
+    var first = true
+    for i, name in GRANTS {
+        if actor.grants & (1 << (i as u32)) == 0 { continue }
+        if !first { out.push(b',') }
+        first = false
+        quote(out, name)
+    }
+    out.extend("]}")
+}
+
+// A group drain also closes its members. An idle process configured for
+// on-demand startup remains eligible before it has opened its game port.
+fn available(i: usize) -> bool {
+    control.available(i) && control.available(managed.group_base(i)) && managed.eligible(i)
+}
+
+// Keep one admission decision for the public probe, badge and operators.
+// Only the authenticated status response includes the reason for a pause.
+fn paused_by(accepting: usize) -> &[u8] {
+    if control.DRAINING { return "shutdown" }
+    if !control.READY { return "startup" }
+    if control.MAINTENANCE { return "maintenance" }
+    if !cluster.access_ready() { return "permission_sync" }
+    if players.RESERVED >= policy.maximum() { return "player_limit" }
+    if stats.ACTIVE >= policy.CURRENT.max_connections as u64 { return "connection_limit" }
+    if accepting == 0 { return "no_backend" }
+    ""
+}
+
+fn ready(accepting: usize) -> bool { paused_by(accepting).len() == 0 }
+
+fn counts() -> (usize, usize) {
+    var total: usize = 0
+    var accepting: usize = 0
+    for i in 0..config.NBACKENDS {
+        if !managed.registered(i) { continue }
+        total += 1
+        if available(i) { accepting += 1 }
+    }
+    (total, accepting)
+}
+
+fn summary(out: &mut [u8; >..], public: bool) {
+    let (total, accepting) = counts()
+    let pause = paused_by(accepting)
+    let now = timestamp()
+    let age = now - now.min(control.STARTED)
+    let line = fmt.text(n = 320, "\"ready\":{},\"players_online\":{},\"max_players\":{},\"backends_available\":{},\"backends_total\":{},\"maintenance\":{},\"draining\":{},\"uptime_seconds\":{}",
+        pause.len() == 0, players.count(config.NONE), policy.maximum(), accepting, total,
+        control.MAINTENANCE, control.DRAINING, age)
+    out.extend(line.bytes())
+    if !public {
+        let detail = fmt.text(n = 156, ",\"admission\":\"{}\",\"players_reserved\":{},\"connection_limit\":{}",
+            if pause.len() > 0 { pause } else { "open" }, players.RESERVED, policy.CURRENT.max_connections)
+        out.extend(detail.bytes())
+    }
+}
+
+fn players_json(out: &mut [u8; >..]) {
+    out.push(b'[')
+    var first = true
+    for i in 0..players.limit() {
+        let p = &players.SLOTS[i]
+        if !p.active || !p.joined { continue }
+        if !first { out.push(b',') }
+        first = false
+        let head = fmt.text(n = 206, "{{\"connection_id\":{},\"uuid\":\"{}\",\"protocol\":{},\"online_mode\":{},\"since\":{},\"name\":",
+            p.id, &auth.dashed(&p.uuid), p.protocol, p.online, p.since)
+        out.extend(head.bytes())
+        quote(out, &p.name)
+        out.extend(",\"locale\":")
+        quote(out, &p.locale)
+        out.extend(",\"server\":")
+        if p.backend < config.NBACKENDS { quote(out, &config.BACKENDS[p.backend].name) } else { out.extend("null") }
+        out.push(b'}')
+    }
+    out.push(b']')
+}
+
+fn status_json(out: &mut [u8; >..], public: bool) {
+    out.push(b'{')
+    summary(out, public)
+    if !public {
+        let counters = fmt.text(n = 320, ",\"generation\":{},\"connections\":{},\"active\":{},\"switches\":{},\"bytes_up\":{},\"bytes_down\":{},\"online_mode\":{},\"listeners\":[",
+            config.REVISION, stats.CONNECTIONS, stats.ACTIVE, stats.SWITCHES, stats.UP, stats.DOWN, config.ONLINE)
+        out.extend(counters.bytes())
+        for i in 0..config.NLISTENERS {
+            if i != 0 { out.push(b',') }
+            let l = &config.LISTENERS[i]
+            out.extend("{\"name\":")
+            quote(out, &l.name)
+            let line = fmt.text(n = 98, ",\"address\":\"{}\",\"default_backend\":", control.BOUND[i].unwrap_or(l.addr))
+            out.extend(line.bytes())
+            if l.route < config.NBACKENDS { quote(out, &config.BACKENDS[l.route].name) } else { out.extend("null") }
+            out.push(b'}')
+        }
+        out.extend("],\"routes\":[")
+        for i in 0..config.NHOSTS {
+            if i != 0 { out.push(b',') }
+            let h = &config.HOSTS[i]
+            out.extend("{\"listener\":")
+            quote(out, &config.LISTENERS[h.listener].name)
+            out.extend(",\"host\":")
+            quote(out, &h.name)
+            out.extend(",\"backend\":")
+            quote(out, &config.BACKENDS[h.backend].name)
+            out.push(b'}')
+        }
+        out.extend("],\"backends\":[")
+        var first = true
+        for i in 0..config.NBACKENDS {
+            if !managed.registered(i) { continue }
+            if !first { out.push(b',') }
+            first = false
+            let b = &config.BACKENDS[i]
+            out.extend("{\"name\":")
+            quote(out, &b.name)
+            let group = managed.group_base(i)
+            let line = fmt.text(n = 300, ",\"address\":\"{}\",\"healthy\":{},\"available\":{},\"draining\":{},\"group_draining\":{},\"players\":{},\"capacity\":{},\"queued\":{}}}",
+                b.addr, control.HEALTHY[i], available(i), control.CORDON[i], group != i && control.CORDON[group],
+                players.count(i), managed.admission_limit(i), queue.waiting(i))
+            out.extend(line.bytes())
+        }
+        out.extend("],\"players\":")
+        players_json(out)
+    }
+    out.push(b'}')
+}
+
+fn words(line: &[u8]) -> (&[u8], &[u8]) {
+    var parts = str.fields(line)
+    let word = parts.next().unwrap_or("")
+    (word, parts.rest())
+}
+
+fn switch_value(v: &[u8]) -> Option<bool> {
+    if str.eq(v, "on") { Some(true) } else if str.eq(v, "off") { Some(false) } else { None }
+}
+
+fn player_slot(name: &[u8]) -> Option<usize> {
+    if !str.starts_with(name, "#") {
+        if let Some(i) = players.find(name) { if players.SLOTS[i].joined { return Some(i) } }
+    }
+    let offset: usize = if str.starts_with(name, "#") { 1 } else { 0 }
+    let digits = &name[offset..name.len()]
+    if digits.len() == 0 { return None }
+    let id = match str.parse_u64(digits) { Some(v) => v, None => return None }
+    for i in 0..players.limit() {
+        let p = &players.SLOTS[i]
+        if p.active && p.joined && p.id == id { return Some(i) }
+    }
+    None
+}
+
+fn valid_line(line: &[u8]) -> bool {
+    if line.len() == 0 || line.len() > MAX_LINE || !utf8.valid(line) { return false }
+    for c in line { if c < 32 || c == 127 { return false } }
+    true
+}
+
+fn reply_text(out: &mut [u8; >..], success: bool, message: &[u8]) -> u16 {
+    if !success { return error(out, 400, message) }
+    out.extend("{\"ok\":true,\"message\":")
+    quote(out, message)
+    out.push(b'}')
+    200
+}
+
+fn player_action(op: &[u8], args: &[u8], out: &mut [u8; >..]) -> u16 {
+    let (name, value) = words(args)
+    if name.len() == 0 || value.len() == 0 { return error(out, 400, "Provide a player name, UUID or #connection-id and an argument.") }
+    let slot = match player_slot(name) {
+        Some(i) => i,
+        None => return error(out, 404, "That player is no longer online."),
+    }
+    var queued = false
+    if str.eq(op, "transfer") {
+        let to = match config.backend(value) {
+            Some(i) => i,
+            None => return error(out, 404, "Unknown destination server."),
+        }
+        if !available(to) { return error(out, 409, "The destination is unavailable.") }
+        if !cluster.access_ready() || !network.allowed(slot, to) { return error(out, 409, "This player cannot access the destination.") }
+        if players.SLOTS[slot].backend == to { return error(out, 409, "The player is already on that server.") }
+        queued = players.move_to(slot, to)
+    } else {
+        if value.len() > 2048 { return error(out, 400, "Text is limited to 2048 bytes.") }
+        queued = if str.eq(op, "kick") { players.kick(slot, value) } else { players.send(slot, value) }
+    }
+    if !queued { return error(out, 409, "Could not queue this player action.") }
+    reply_text(out, true, "Player action queued.")
+}
+
+fn grant_for(op: &[u8]) -> u32 {
+    match op {
+        "status" | "players" | "metrics" | "metrics.json" => READ,
+        "plugins" => READ | PLUGINS,
+        "servers" | "groups" => READ | SERVERS,
+        "maintenance" => MAINTENANCE,
+        "drain" => DRAIN,
+        "transfer" => TRANSFER,
+        "reload" => RELOAD,
+        "shutdown" => SHUTDOWN,
+        "start" | "stop" | "restart" | "create" | "remove" | "group" => SERVERS,
+        "backup" | "backups" | "restore" => BACKUPS,
+        "logs" => LOGS,
+        "console" | "message" | "broadcast" | "kick" => CONSOLE,
+        "config" | "history" => CONFIG,
+        "audit" => AUDIT,
+        "perms" => PERMS,
+        "bus" => BUS,
+        "cluster" => CLUSTER,
+        _ => 0,
+    }
+}
+
+fn backup_json(name: &[u8], out: &mut [u8; >..]) -> u16 {
+    var result: [u8; >..] = []
+    if !managed.backups(name, &mut result) { return error(out, 400, &result) }
+    out.extend(&result)
+    200
+}
+
+fn snapshot(op: &[u8], out: &mut [u8; >..]) -> u16 {
+    match op {
+        "status" => status_json(out, false),
+        "players" => { out.extend("{\"players\":"); players_json(out); out.push(b'}') }
+        "metrics" => stats.render(out),
+        "metrics.json" => return metrics_json(out),
+        "servers" | "groups" => managed.snapshot(out),
+        "backups" => return backup_json("", out),
+        "perms" => permissions.snapshot(out),
+        "cluster" => cluster.snapshot(out),
+        "bus" => bus.snapshot(out),
+        "plugins" => config.plugins(out),
+        "config" => return config_json(out, ""),
+        "history" => history_json(out),
+        "audit" => return audit_json(out),
+        _ => return error(out, 404, "Unknown API resource."),
+    }
+    200
+}
+
+fn operate(who: &Actor, op: &[u8], args: &[u8], line: &[u8], out: &mut [u8; >..]) -> u16 {
+    match op {
+        "metrics" => {
+            if wire.equal(args, "json") { return metrics_json(out) }
+            if args.len() != 0 { return error(out, 400, "Use metrics or metrics json.") }
+            snapshot(op, out)
+        }
+        "backups" => backup_json(args, out),
+        "maintenance" => {
+            let on = match switch_value(args) { Some(b) => b, None => return error(out, 400, "Use maintenance on or maintenance off.") }
+            control.MAINTENANCE = on
+            reply_text(out, true, if on { "Maintenance enabled." } else { "Maintenance disabled." })
+        }
+        "drain" => {
+            let (name, value) = words(args)
+            let on = match switch_value(value) { Some(b) => b, None => return error(out, 400, "Use drain SERVER on or drain SERVER off.") }
+            let i = match config.backend(name) { Some(i) => i, None => return error(out, 404, "Unknown server.") }
+            if !managed.registered(i) { return error(out, 404, "Unregistered server.") }
+            control.CORDON[i] = on
+            reply_text(out, true, if on { "Server is draining." } else { "Drain ended." })
+        }
+        "transfer" | "message" | "kick" => player_action(op, args, out),
+        "broadcast" => {
+            if args.len() == 0 || args.len() > 2048 { return error(out, 400, "Provide a message of 1 to 2048 bytes.") }
+            let count = players.broadcast(args)
+            let text = fmt.text(n = 64, "Queued for {} {}.", count, if count == 1 { "player" } else { "players" })
+            reply_text(out, true, text.bytes())
+        }
+        "shutdown" => {
+            if args.len() != 0 { return error(out, 400, "Use shutdown without arguments.") }
+            if control.DRAINING { return error(out, 409, "Rift is already shutting down.") }
+            // The listener requests shutdown after writing the acknowledgement.
+            reply_text(out, true, "Shutdown accepted.")
+        }
+        "start" | "stop" | "restart" | "create" | "remove" | "group" | "backup" | "restore" |
+            "logs" | "console" | "perms" | "cluster" | "bus" => {
+            if args.len() == 0 && (str.eq(op, "perms") || str.eq(op, "cluster") || str.eq(op, "bus")) {
+                return snapshot(op, out)
+            }
+            var text: [u8; >..] = []
+            let ok = match op {
+                "perms" => permissions.operator(&who.name, args, &mut text),
+                "cluster" => cluster.command(line, &mut text),
+                "bus" => bus.command(line, &mut text),
+                _ => managed.command(line, &mut text),
+            }
+            if str.eq(op, "cluster") || str.eq(op, "bus") {
+                if !ok { return error(out, 400, "Command rejected. Check the arguments and service status.") }
+                out.extend(&text)
+                return 200
+            }
+            reply_text(out, ok, &text)
+        }
+        _ => {
+            if args.len() != 0 { return error(out, 400, "Unexpected command arguments.") }
+            snapshot(op, out)
+        }
+    }
+}
+
+fn target_of(op: &[u8], args: &[u8]) -> &[u8] {
+    match op {
+        "group" => {
+            let (_, target) = words(args)
+            target
+        }
+        "start" | "stop" | "restart" | "create" | "remove" | "backup" | "backups" | "restore" |
+            "logs" | "console" | "drain" | "transfer" | "message" | "kick" | "maintenance" => {
+            let (target, _) = words(args)
+            target
+        }
+        _ => "",
+    }
+}
+
+fn run_now(who: &Actor, op: &[u8], args: &[u8], line: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    var out: [u8; >..] = []
+    let code = operate(who, op, args, line, &mut out)
+    if mem.try_extend(reply, &out).is_err() { return 503 }
+    code
+}
+
+async fn restart_component(who: &Actor, verb: &[u8], name: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    if who.grants & PLUGINS == 0 { return fail(reply, 403, "Permission denied.") }
+    if !wire.equal(verb, "restart") || name.len() == 0 || str.find(name, b' ').is_some() {
+        return fail(reply, 400, "Use plugins restart COMPONENT.")
+    }
+    if control.DRAINING || config.PENDING || config.RESTARTING_COMPONENT || SAVING {
+        return fail(reply, 409, "The proxy is updating or shutting down.")
+    }
+    for i in 0..config.NCOMPONENTS {
+        if !wire.equal(name, &config.COMPONENTS[i].name) { continue }
+        if !await plugins.restart(name) {
+            return fail(reply, 409, "Cannot restart the component. Check its file and the proxy log.")
+        }
+        if mem.try_extend(reply, "{\"ok\":true,\"message\":\"Component restarted.\"}").is_err() { return 503 }
+        return 200
+    }
+    fail(reply, 404, "Unknown Wasm component.")
+}
+
+async fn command(who: &Actor, body: &[u8], reply: &mut mem.Buffer<u8>, stop: &mut bool) -> u16 {
+    if !valid_line(body) { return fail(reply, 400, "Supply one UTF-8 command line of at most 8192 bytes.") }
+    let line = str.trim(body)
+    let (op, args) = words(line)
+    if wire.equal(op, "plugins") && args.len() > 0 {
+        let (verb, name) = words(args)
+        if wire.equal(verb, "run") { return await extension_command(who, name, reply) }
+        let status = await restart_component(who, verb, name, reply)
+        audit(who, "restart_component", name, status)
+        return status
+    }
+    let grant = grant_for(op)
+    if grant == 0 { return fail(reply, 400, "Unknown command. Run rift admin --help for the list.") }
+    var code: u16 = 200
+    if who.grants & grant == 0 {
+        code = fail(reply, 403, "Permission denied.")
+    } else if str.eq(op, "reload") && args.len() == 0 {
+        if config.PENDING || config.RESTARTING_COMPONENT || SAVING {
+            code = fail(reply, 409, "Another configuration update is in progress.")
+        } else if await config.reload() {
+            if mem.try_extend(reply, "{\"ok\":true,\"message\":\"Configuration reloaded.\"}").is_err() { code = 503 }
+        } else if who.grants & CONFIG != 0 {
+            code = rejected_config(reply)
+        } else {
+            code = fail(reply, 400, "Configuration rejected. Check the proxy log.")
+        }
+    } else {
+        code = run_now(who, op, args, line, reply)
+        if code == 200 && str.eq(op, "shutdown") { stop = true }
+    }
+    audit(who, op, target_of(op, args), code)
+    code
+}
+
+fn get_json(who: &Actor, route: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    var out: [u8; >..] = []
+    var code: u16 = 200
+    if str.eq(route, "access") {
+        actor_json(who, &mut out)
+    } else if str.starts_with(route, "backups/") {
+        if who.grants & BACKUPS == 0 { return fail(reply, 403, "Permission denied.") }
+        if route.len() <= 8 { return fail(reply, 404, "Missing server name.") }
+        code = backup_json(&route[8..route.len()], &mut out)
+    } else if str.starts_with(route, "history/") {
+        if who.grants & CONFIG == 0 { return fail(reply, 403, "Permission denied.") }
+        if route.len() != 72 { return fail(reply, 404, "Unknown configuration revision.") }
+        code = config_json(&mut out, &route[8..route.len()])
+        audit(who, "view_revision", "", code)
+    } else {
+        let allowed = grant_for(route)
+        if allowed == 0 { return fail(reply, 404, "Unknown API resource.") }
+        if who.grants & allowed == 0 { return fail(reply, 403, "Permission denied.") }
+        code = snapshot(route, &mut out)
+        if str.eq(route, "config") { audit(who, "view_config", "", code) }
+    }
+    if mem.try_extend(reply, &out).is_err() { return 503 }
+    code
+}

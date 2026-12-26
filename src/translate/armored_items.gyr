@@ -1,0 +1,230 @@
+// All inventory-bearing packets go through the same stack codec. This
+// includes both directions of a click and all embedded recipe ingredients.
+use wire
+
+fn armored_click(r: &mut Reader) {
+    skip(r, 1)
+    let _ = vint(r)
+    skip(r, 3)
+    let _ = vint(r)
+    for _i in 0..count(r, 128) {
+        skip(r, 2)
+        armored_stack(r)
+        if r.bad { return }
+    }
+    armored_stack(r)
+}
+
+fn armored_content(r: &mut Reader, single: bool) {
+    skip(r, 1)
+    let _ = vint(r)
+    if single { skip(r, 2) } else {
+        for _i in 0..count(r, 65536) {
+            armored_stack(r)
+            if r.bad { return }
+        }
+    }
+    armored_stack(r)
+}
+
+fn armored_cost(r: &mut Reader, second: bool) {
+    if r.source != 766 && r.target != 766 { armored_stack(r); return }
+    if second {
+        let start = r.at
+        if !flag(r) { return }
+        if r.source == 766 { replace(r, start, &[]) } else {
+            // The optional old cost uses its stack's own presence flag.
+            r.at = start
+            flush_to(r, start)
+            r.out.push(1)
+        }
+    }
+    armored_stack(r, true)
+}
+
+fn armored_merchant(r: &mut Reader) {
+    let _ = vint(r)
+    for _i in 0..count(r) {
+        armored_cost(r, false)
+        armored_stack(r)
+        armored_cost(r, true)
+        let _ = flag(r)
+        skip(r, 24)
+        if r.bad { return }
+    }
+    let _ = vint(r)
+    let _ = vint(r)
+    let _ = flag(r)
+    let _ = flag(r)
+}
+
+// A wolf's body armor is slot 6 from 1.20.5. Older clients reject
+// that index. Defer the header and continuation bit until the next
+// representable slot so an all-body update produces no packet.
+fn armored_equipment(r: &mut Reader, packet: i32) {
+    let entity = vint(r)
+    var previous: usize = 0
+    var started = false
+    for _i in 0..128 {
+        let raw = byte(r)
+        let slot = raw & 127
+        if r.bad || slot > 6 || (slot == 6 && r.source < 766) { r.bad = true; return }
+        r.mark = r.at
+        if slot != 6 {
+            if started { r.out[previous] |= 128 } else {
+                wire.put_varint(r.out, packet)
+                wire.put_varint(r.out, entity)
+                started = true
+            }
+            previous = r.out.len()
+            r.out.push(slot)
+        }
+        r.suppress = slot == 6
+        armored_stack(r)
+        r.suppress = false
+        if slot == 6 { r.mark = r.at } else { flush_to(r, r.at) }
+        if r.bad || raw & 128 == 0 { return }
+    }
+    r.bad = true
+}
+
+fn armored_advancements(r: &mut Reader) {
+    let _ = flag(r)
+    for _i in 0..count(r) {
+        let _ = string(r)
+        if flag(r) { let _ = string(r) }
+        if flag(r) {
+            armored_text(r)
+            armored_text(r)
+            armored_stack(r)
+            let _ = vint(r)
+            if int32(r) & 1 != 0 { let _ = string(r) }
+            skip(r, 8)
+        }
+        for _j in 0..count(r) {
+            for _k in 0..count(r) { let _ = string(r); if r.bad { return } }
+        }
+        let _ = flag(r)
+        if r.bad { return }
+    }
+    for _i in 0..count(r) { let _ = string(r); if r.bad { return } }
+    for _i in 0..count(r) {
+        let _ = string(r)
+        for _j in 0..count(r) {
+            let _ = string(r)
+            if flag(r) { skip(r, 8) }
+            if r.bad { return }
+        }
+        if r.bad { return }
+    }
+}
+
+// These 23 recipe serializers have stable registry order across all three
+// releases. 766 switched from type name + recipe key to recipe key + type ID.
+static ARMORED_RECIPES: [&[u8]; 23] = [
+    "crafting_shaped", "crafting_shapeless", "crafting_special_armordye",
+    "crafting_special_bookcloning", "crafting_special_mapcloning", "crafting_special_mapextending",
+    "crafting_special_firework_rocket", "crafting_special_firework_star", "crafting_special_firework_star_fade",
+    "crafting_special_tippedarrow", "crafting_special_bannerduplicate", "crafting_special_shielddecoration",
+    "crafting_special_shulkerboxcoloring", "crafting_special_suspiciousstew", "crafting_special_repairitem",
+    "smelting", "blasting", "smoking", "campfire_cooking", "stonecutting", "smithing_transform",
+    "smithing_trim", "crafting_decorated_pot",
+]
+
+fn armored_recipe_type(r: &mut Reader) -> i32 {
+    let start = r.at
+    if r.source == 766 {
+        let _ = string(r)
+        let key_end = r.at
+        let kind = vint(r)
+        if r.bad || kind < 0 || kind as usize >= ARMORED_RECIPES.len() { r.bad = true; return -1 }
+        let name = ARMORED_RECIPES[kind as usize]
+        flush_to(r, start)
+        wire.put_varint(r.out, name.len() as i32 + 10)
+        r.out.extend("minecraft:")
+        r.out.extend(name)
+        r.out.extend(&r.bytes[start..key_end])
+        r.mark = r.at
+        return kind
+    }
+    let name = armored_bare(string(r))
+    var kind: i32 = -1
+    for i in 0..ARMORED_RECIPES.len() {
+        if armored_equal(name, ARMORED_RECIPES[i]) { kind = i as i32; break }
+    }
+    let key_start = r.at
+    let _ = string(r)
+    if kind < 0 || r.bad { r.bad = true; return -1 }
+    if r.target == 766 {
+        flush_to(r, start)
+        r.out.extend(&r.bytes[key_start..r.at])
+        wire.put_varint(r.out, kind)
+        r.mark = r.at
+    }
+    kind
+}
+
+fn armored_ingredient(r: &mut Reader) {
+    for _i in 0..count(r) {
+        armored_stack(r)
+        if r.bad { return }
+    }
+}
+
+fn armored_shaped(r: &mut Reader) {
+    // The width and height moved past the group and category in 1.20.3.
+    let first = r.at
+    var width: i32 = 0
+    var height: i32 = 0
+    if r.source == 764 { width = vint(r); height = vint(r) } else { let _ = string(r); let _ = vint(r) }
+    let second = r.at
+    if r.source == 764 { let _ = string(r); let _ = vint(r) } else { width = vint(r); height = vint(r) }
+    if r.bad || width <= 0 || height <= 0 || width as usize > (r.end - r.at) / (height as usize) {
+        r.bad = true
+        return
+    }
+    if r.source == 764 || r.target == 764 {
+        flush_to(r, first)
+        r.out.extend(&r.bytes[second..r.at])
+        r.out.extend(&r.bytes[first..second])
+        r.mark = r.at
+    }
+    for _i in 0..(width as usize * height as usize) {
+        armored_ingredient(r)
+        if r.bad { return }
+    }
+    armored_stack(r)
+    let _ = flag(r)
+}
+
+fn armored_recipes(r: &mut Reader) {
+    for _i in 0..count(r) {
+        let kind = armored_recipe_type(r)
+        if r.bad { return }
+        match kind {
+            0 => armored_shaped(r),
+            1 => {
+                let _ = string(r)
+                let _ = vint(r)
+                for _j in 0..count(r) {
+                    armored_ingredient(r)
+                    if r.bad { return }
+                }
+                armored_stack(r)
+            }
+            15 | 16 | 17 | 18 | 19 => {
+                let _ = string(r)
+                if kind != 19 { let _ = vint(r) }
+                armored_ingredient(r)
+                armored_stack(r)
+                if kind != 19 { skip(r, 4); let _ = vint(r) }
+            }
+            20 | 21 => {
+                for _j in 0..3 { armored_ingredient(r) }
+                if kind == 20 { armored_stack(r) }
+            }
+            _ => { let _ = vint(r) }
+        }
+        if r.bad { return }
+    }
+}

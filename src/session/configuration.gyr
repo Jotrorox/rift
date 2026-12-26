@@ -1,0 +1,181 @@
+// One side of a 1.20.2 boundary is already in play when the other side
+// configures its world. No player traffic may cross in the wrong phase.
+use exec.full.with_timeout
+use ids
+use link
+use link.{Fault, Link}
+use mem
+use network
+use policy
+use presentation
+use translate
+use wire
+
+fn decline_pack(b: &mut Link, protocol: i32, packet: &[u8], r: &mut wire.Reader) -> Result<(), Fault> {
+    var status: [u8; ..18] = []
+    status.push(if protocol >= 766 { 6 } else { 5 })
+    if protocol >= 765 {
+        let (a, z) = wire.take(packet, r, 16)
+        status.extend(&packet[a..z])
+    }
+    let _ = wire.string(packet, r, 131068)
+    let _ = wire.string(packet, r, 40)
+    let required = wire.u8_(packet, r)
+    let prompt = wire.u8_(packet, r)
+    if r.bad || required > 1 || prompt > 1 || (prompt == 0) != (r.at == packet.len()) { return Err(Fault.Invalid) }
+    // A client with no configuration screen cannot grant permission.
+    // The server decides whether declining the pack ends this login.
+    status.push(1)
+    link.queue(b, &status)
+}
+
+fn backend_configuration(t: &mut translate.Route, b: &mut Link, packet: &[u8]) -> Result<bool, Fault> {
+    var r = wire.reader()
+    let id = wire.varint(packet, &mut r)
+    if r.bad || id < 0 { return Err(Fault.Invalid) }
+    let finish: i32 = if t.backend >= 766 { 3 } else { 2 }
+    if id == finish - 1 { return Ok(true) }
+    if id == finish + 1 || id == finish + 2 {
+        let n: usize = if id == finish + 1 { 8 } else { 4 }
+        if wire.left(packet, &r) != n { return Err(Fault.Invalid) }
+        link.queue(b, packet)?
+        return Ok(false)
+    }
+    let pack: i32 = if t.backend == 764 { 6 } else if t.backend == 765 { 7 } else { 9 }
+    if id == pack {
+        decline_pack(b, t.backend, packet, &mut r)?
+        return Ok(false)
+    }
+    if policy.bungee() && network.reserved_configuration(t.backend, packet) { return Ok(false) }
+    if id == finish && r.at != packet.len() { return Err(Fault.Invalid) }
+    translate.collect_configuration(t, packet, id == finish)?
+    translate.reply(t, b, true, translate.CONFIG)?
+    if id == finish { link.queue(b, &[finish as u8])? }
+    Ok(false)
+}
+
+enum Configuration { Login, Switch, Restart }
+
+async fn configure_backend(p: &Player, t: &mut translate.Route, b: &mut Link, body: &mut mem.Buffer<u8>, mode: Configuration) -> Result<(), Fault> {
+    t.configuring = true
+    let ack = if mode == Configuration.Restart { ids.find(t.backend).unwrap().configuration_ack } else { 3 }
+    var packet: [u8; ..5] = []
+    link.small_varint(&mut packet, ack)
+    link.queue(b, &packet)?
+    network.preferences(t, b, &p.settings, &p.brand, translate.CONFIG)?
+    (await link.flush(b))?
+    // Login and reconfiguration continue in the main relay. A staged
+    // destination must finish on its own while the old world is still live.
+    if mode != Configuration.Switch { return Ok(()) }
+    for _i in 0..4096 {
+        (await link.next(b, body))?
+        if backend_configuration(t, b, mem.values(body))? { return Err(Fault.Stopped) }
+        (await link.flush(b))?
+        if !t.configuring { return Ok(()) }
+    }
+    Err(Fault.Invalid)
+}
+
+// Before Start Configuration completes the old server has already sent
+// its Join and often its tags. A server may also wait for client data, so
+// never require another frame after Join. An incomplete frame remains in
+// the link's receive buffer when the short lookahead expires.
+async fn prime_world(t: &mut translate.Route, b: &mut Link, body: &mut mem.Buffer<u8>) -> Result<(), Fault> {
+    for _i in 0..128 {
+        if translate.primed(t) {
+            match await with_timeout(50.ms(), link.next(b, body)) {
+                Ok(result) => result?,
+                Err(_) => return Ok(()),
+            }
+        } else { (await link.next(b, body))? }
+        var cursor = wire.reader()
+        let id = wire.varint(mem.values(body), &mut cursor)
+        if cursor.bad || id < 0 { return Err(Fault.Invalid) }
+        let codes = ids.find(t.backend).unwrap()
+        if id == codes.disconnect { return Err(Fault.Stopped) }
+        if !translate.primed(t) && id == codes.system_chat {
+            translate.hold_announcement(t, mem.values(body))?
+            continue
+        }
+        if policy.bungee() && network.reserved_play(t.backend, mem.values(body)) { continue }
+        let ready = translate.prime(t, mem.values(body))?
+        translate.reply(t, b, true, translate.PLAY)?
+        (await link.flush(b))?
+        if ready { return Ok(()) }
+    }
+    Err(Fault.Invalid)
+}
+
+// Login Success has already reached the client. A 764+ client must
+// acknowledge it before it can read a configuration-phase refusal.
+// Keep the original backend component intact while waiting for the ack.
+async fn rejected_world(p: &mut Player, c: &mut Link, t: &mut translate.Route, body: &mem.Buffer<u8>, refused: bool) {
+    if p.protocol < 764 { p.phase = Phase.Play } else if let Phase.Login = p.phase {
+        var ack = mem.empty<u8>()
+        let ok = (await link.next(c, &mut ack, 5)).is_ok() && state(p, mem.values(&ack), false).is_ok()
+        let _ = mem.release(ack)
+        if !ok { return }
+    }
+    if refused && translate.queue(t, c, mem.values(body), true, translate.CONFIG).is_ok() {
+        let _ = await link.flush(c)
+        return
+    }
+    await kick(p, c, "", "The server could not prepare its world configuration.")
+}
+
+fn offer_world(p: &mut Player, c: &mut Link, t: &mut translate.Route) -> Result<(), Fault> {
+    translate.offer(t, c)?
+    p.phase = Phase.Finishing
+    Ok(())
+}
+
+fn finish_world(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Route) -> Result<Flow, Fault> {
+    var data: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.take_held(t, &mut data, &mut cuts)?
+    translate.reply(t, b, true, translate.PLAY)?
+    var pos: usize = 0
+    for i in 0..cuts.len() + 1 {
+        let end = if i == cuts.len() { data.len() } else { cuts[i] }
+        if end > pos {
+            if !continuing(play_packet(p, c, b, &data[pos..end], t, 0, false)?) { return Err(Fault.Invalid) }
+        }
+        pos = end
+    }
+    if !p.playing { return Err(Fault.Invalid) }
+    Ok(Flow.Continue)
+}
+
+fn mixed_start(p: &mut Player, c: &mut Link, t: &mut translate.Route, packet: &[u8]) -> Result<bool, Fault> {
+    var r = wire.reader()
+    let id = wire.varint(packet, &mut r)
+    if r.bad || id < 0 { return Err(Fault.Invalid) }
+    if translate.old_client(t) && id == ids.find(t.backend).unwrap().start_configuration {
+        if r.at != packet.len() { return Err(Fault.Invalid) }
+        return Ok(true)
+    }
+    if translate.old_backend(t) && network.is_join(t.backend, id) {
+        let _ = translate.prime(t, packet)?
+        network.close_bundle(p.slot, c)?
+        var packet_id: [u8; ..5] = []
+        link.small_varint(&mut packet_id, p.ids.start_configuration)
+        link.queue(c, &packet_id)?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+async fn mixed_resume(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Route, body: &mut mem.Buffer<u8>) -> bool {
+    if translate.old_client(t) {
+        presentation.switched(p.slot)
+        p.playing = false
+        return (await configure_backend(p, t, b, body, Configuration.Restart)).is_ok()
+    }
+    if !await acknowledgement(p, c, body) { return false }
+    match await prime_world(t, b, body) {
+        Ok(_) => if offer_world(p, c, t).is_err() { return false },
+        Err(Fault.Stopped) => { await rejected_world(p, c, t, body, true); return false }
+        Err(_) => { await rejected_world(p, c, t, body, false); return false }
+    }
+    (await link.flush(c)).is_ok()
+}

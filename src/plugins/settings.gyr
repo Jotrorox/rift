@@ -1,0 +1,290 @@
+// Configuration changes to a running component require a restart. Lua can
+// still be replaced, provided all command names and plugin IDs remain unique.
+use component_io as ipc
+use config
+use encoding.json
+use fmt
+use lua
+use os.file
+use os.path
+use str
+use str.utf8
+
+const MAX: usize = config.MAX_COMPONENTS
+struct Spec {
+    name: [u8; ..32], file: [u8; ..4096], settings: [u8; ..16384], allow: [u8; ..4096],
+    size: u64, mtime: u64, http: bool, background: bool,
+}
+const NONE: Spec = Spec { name: [], file: [], settings: [], allow: [], size: 0, mtime: 0, http: false, background: false }
+static var LIVE: [Spec; MAX] = [NONE; MAX]
+static var COUNT: usize = 0
+static var STARTED: bool = false
+static var NODES: [json.Node; 2048] = [json.NODE; 2048]
+
+fn problem(what: &[u8]) -> bool {
+    if config.LAST_ERROR.len() == 0 {
+        config.LAST_ERROR.extend(&what[0..what.len().min(512)])
+        fmt.eprintln("rift: error: {}", &config.LAST_ERROR)
+    }
+    false
+}
+
+pub fn valid_name(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 32 || !str.is_alnum(name[0]) { return false }
+    for c in name {
+        if str.lower(c) != c || (!str.is_alnum(c) && c != b'-' && c != b'_') { return false }
+    }
+    true
+}
+
+fn resolve(raw: &[u8], spec: &mut Spec) -> bool {
+    if raw.len() == 0 || raw.len() > 2048 || !str.ends_with(raw, ".wasm") || raw[0] == b'/' || raw[0] == b'\\' { return false }
+    for c in raw { if c < 32 || c == 127 || c == b':' { return false } }
+    var rel: [u8; >..] = []
+    rel.extend(&config.BASE_DIR)
+    rel.extend(raw)
+    var base: [u8; >..] = []
+    var actual: [u8; >..] = []
+    if path.canonicalize(&mut base, &config.BASE_DIR).is_err() ||
+        path.canonicalize(&mut actual, &rel).is_err() || actual.len() > 4096 ||
+        !config.inside(&base, &actual) { return false }
+    let st = match file.stat(&actual) { Ok(st) => st, Err(_) => return false }
+    if st.kind != file.Kind.File || st.size == 0 || st.size > 16777216 { return false }
+    spec.file.extend(&actual)
+    spec.size = st.size
+    spec.mtime = st.mtime
+    true
+}
+
+// "allow" names exact imports in interface.function notation. An empty
+// list denies all host functions. The worker verifies names against the WIT.
+fn imports(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
+    var at = lua.HostValue.Nil
+    var count: usize = 0
+    while let Some((key, _)) = lua.table_next(m, v, at)? {
+        at = key
+        count += 1
+        if count > 62 { return Ok(problem("too many component imports")) }
+    }
+    spec.allow.clear()
+    for i in 0..count {
+        let item = lua.table_get(m, v, lua.HostValue.Integer(i as i64 + 1))?
+        let name = lua.value_bytes(m, item)?
+        if name.len() == 0 || name.len() > 64 { return Ok(problem("invalid component import")) }
+        for c in name {
+            if !str.is_alnum(c) && c != b'-' && c != b'.' { return Ok(problem("invalid component import")) }
+        }
+        spec.allow.extend(name)
+        spec.allow.push(b' ')
+    }
+    Ok(true)
+}
+
+fn parse(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
+    spec.allow.push(b'*')
+    if let Ok(filename) = lua.value_bytes(m, v) {
+        if !resolve(filename, spec) { return Ok(problem("expected a .wasm file under the configuration directory")) }
+    } else {
+        var at = lua.HostValue.Nil
+        while let Some((k, setting)) = lua.table_next(m, v, at)? {
+            at = k
+            let key = lua.value_bytes(m, k)?
+            if config.equal(key, "background") {
+                spec.background = match setting {
+                    lua.HostValue.Bool(enabled) => enabled,
+                    _ => return Ok(problem("component background must be a boolean")),
+                }
+                continue
+            }
+            if config.equal(key, "http") {
+                spec.http = match setting {
+                    lua.HostValue.Bool(enabled) => enabled,
+                    _ => return Ok(problem("component http must be a boolean")),
+                }
+                continue
+            }
+            if config.equal(key, "allow") {
+                if !imports(m, setting, spec)? { return Ok(false) }
+                continue
+            }
+            let value = lua.value_bytes(m, setting)?
+            if config.equal(key, "path") {
+                if !resolve(value, spec) { return Ok(problem("expected a .wasm file under the configuration directory")) }
+            } else if config.equal(key, "config_json") {
+                if value.len() > 16384 || !utf8.valid(value) || json.parse(value, &mut NODES).is_err() {
+                    return Ok(problem("component config_json must contain valid JSON up to 16 KiB"))
+                }
+                spec.settings.extend(value)
+            } else { return Ok(problem("unknown component option")) }
+        }
+        if spec.file.len() == 0 { return Ok(problem("component path is required")) }
+    }
+    if spec.settings.len() == 0 { spec.settings.extend("{}") }
+    Ok(true)
+}
+
+fn known(spec: &Spec) -> bool {
+    for i in 0..COUNT {
+        let old = &LIVE[i]
+        if config.equal(&spec.name, &old.name) {
+            return spec.background == old.background && spec.http == old.http && config.equal(&spec.file, &old.file) && config.equal(&spec.settings, &old.settings) &&
+                config.equal(&spec.allow, &old.allow) && spec.size == old.size && spec.mtime == old.mtime
+        }
+    }
+    false
+}
+
+pub fn configure(m: &mut lua.VM, root: lua.HostValue) -> Result<bool, lua.Error> {
+    let list = lua.get_field(m, root, "components")?
+    var n: usize = 0
+    if !STARTED { COUNT = 0 }
+    if !matches_nil(list) {
+        var at = lua.HostValue.Nil
+        while let Some((key, v)) = lua.table_next(m, list, at)? {
+            at = key
+            if n == MAX { return Ok(problem("at most three Wasm components can be installed")) }
+            let name = lua.value_bytes(m, key)?
+            if !valid_name(name) { return Ok(problem("invalid component name")) }
+            var spec = NONE
+            spec.name.extend(name)
+            if !parse(m, v, &mut spec)? { return Ok(false) }
+            if STARTED {
+                if !known(&spec) { return Ok(problem("changing Wasm components requires a restart")) }
+            } else { LIVE[n] = spec }
+            n += 1
+        }
+    }
+    if STARTED && n != COUNT { return Ok(problem("changing Wasm components requires a restart")) }
+    COUNT = n
+    Ok(true)
+}
+
+fn matches_nil(v: lua.HostValue) -> bool { match v { lua.HostValue.Nil => true, _ => false } }
+
+struct Command {
+    owner: usize, name: [u8; ..32], canonical: [u8; ..32], info: config.CommandInfo,
+}
+const EMPTY_COMMAND: Command = Command { owner: MAX, name: [], canonical: [], info: config.OPEN_COMMAND }
+static var COMMANDS: [Command; config.MAX_COMMANDS] = [EMPTY_COMMAND; config.MAX_COMMANDS]
+static var USED: usize = 0
+
+fn command(name: &[u8]) -> Option<usize> {
+    for j in 0..USED { if str.eq_ignore_case(name, &COMMANDS[j].name) { return Some(j) } }
+    None
+}
+
+static var VERIFIED: [bool; config.MAX_COMMANDS] = [false; config.MAX_COMMANDS]
+
+fn verify_command(name: &[u8], c: &Command) -> bool {
+    let k = match command(name) { Some(k) => k, None => return false }
+    let old = &COMMANDS[k]
+    if VERIFIED[k] || c.owner != old.owner || !config.equal(name, &old.name) ||
+        !config.equal(&c.canonical, &old.canonical) || !config.equal(&c.info.permission, &old.info.permission) ||
+        c.info.console != old.info.console || c.info.suggest != old.info.suggest || c.info.values.len() != old.info.values.len() { return false }
+    for j in 0..c.info.values.len() {
+        if !config.equal(&c.info.values[j], &old.info.values[j]) { return false }
+    }
+    VERIFIED[k] = true
+    true
+}
+
+fn register(name: &[u8], c: &Command) -> bool {
+    if START { return verify_command(name, c) }
+    if USED == config.MAX_COMMANDS || !valid_name(name) || config.reserved(name) || command(name).is_some() { return false }
+    COMMANDS[USED] = c
+    COMMANDS[USED].name.extend(name)
+    USED += 1
+    true
+}
+
+fn read_commands(i: usize, f: &ipc.Frame, r: &mut ipc.Reader) -> bool {
+    if START { VERIFIED = [false; config.MAX_COMMANDS] }
+    let n = ipc.byte(f, r) as usize
+    for _k in 0..n {
+        let name = ipc.read(f, r)
+        let node = ipc.read(f, r)
+        let console = ipc.byte(f, r)
+        if console > 1 { return false }
+        let kind = ipc.read(f, r)
+        if !valid_name(name) || node.len() > 256 || !utf8.valid(node) || str.find(node, 0).is_some() { return false }
+        var c = EMPTY_COMMAND
+        c.owner = i
+        c.canonical.extend(name)
+        c.info.permission.extend(node)
+        c.info.console = console == 1
+        if config.equal(kind, "fixed") {
+            c.info.suggest = config.Suggest.Values
+            let count = ipc.byte(f, r) as usize
+            if count > 32 { return false }
+            for _x in 0..count {
+                let value = ipc.read(f, r)
+                if value.len() == 0 || value.len() > 64 || !utf8.valid(value) { return false }
+                var word: [u8; ..64] = []
+                for b in value {
+                    if b <= 32 || b == 127 { return false }
+                    word.push(b)
+                }
+                c.info.values.push(word)
+            }
+        } else if config.equal(kind, "players") { c.info.suggest = config.Suggest.Players } else if config.equal(kind, "servers") { c.info.suggest = config.Suggest.Servers } else if config.equal(kind, "dynamic") && requested(i, ipc.SUGGEST) { c.info.suggest = config.Suggest.Dynamic } else if !config.equal(kind, "none") { return false }
+        if !register(name, &c) { return false }
+        let aliases = ipc.byte(f, r) as usize
+        if aliases > 16 { return false }
+        for _a in 0..aliases { if !register(ipc.read(f, r), &c) { return false } }
+    }
+    if START {
+        for k in 0..USED { if COMMANDS[k].owner == i && !VERIFIED[k] { return false } }
+    }
+    ipc.done(f, r)
+}
+
+pub fn compatible(names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
+    if USED + names.len() > config.MAX_COMMANDS || COUNT + plugins.len() > config.MAX_PLUGINS { return problem("too many commands or plugins") }
+    for name in names { if command(&name).is_some() { return problem("duplicate Lua and Wasm command") } }
+    for name in plugins {
+        for j in 0..COUNT {
+            if str.eq_ignore_case(&name, &LIVE[j].name) { return problem("duplicate Lua and Wasm plugin name") }
+        }
+    }
+    true
+}
+
+pub fn check_http(routes: &[[u8; ..32]]) -> bool {
+    var count = routes.len()
+    for i in 0..COUNT {
+        if LIVE[i].http { count += 1 }
+        for name in routes {
+            if config.equal(&name, &LIVE[i].name) { return problem("Lua HTTP route conflicts with component name") }
+        }
+    }
+    if count > config.MAX_HTTP { return problem("too many HTTP extensions") }
+    true
+}
+
+pub fn augment() {
+    config.NCOMPONENTS = COUNT
+    for i in 0..COUNT {
+        config.COMPONENTS[i].name = LIVE[i].name
+        config.COMPONENTS[i].background = LIVE[i].background
+        if LIVE[i].http { config.HTTP.push(LIVE[i].name) }
+        let item = &mut config.PLUGINS[config.NPLUGINS]
+        item.clear()
+        item.extend(&LIVE[i].name)
+        config.NPLUGINS += 1
+    }
+    for i in 0..USED {
+        config.COMMANDS[config.NCOMMANDS] = COMMANDS[i].name
+        config.COMMAND_INFO[config.NCOMMANDS] = COMMANDS[i].info
+        config.NCOMMANDS += 1
+    }
+    config.ON_STATUS = config.ON_STATUS || enabled(ipc.STATUS)
+    config.ON_ROUTE = config.ON_ROUTE || enabled(ipc.ROUTE)
+    config.ON_LOGIN = config.ON_LOGIN || enabled(ipc.LOGIN) || enabled(ipc.INITIAL)
+    config.ON_JOIN = config.ON_JOIN || enabled(ipc.JOIN)
+    config.ON_LEAVE = config.ON_LEAVE || enabled(ipc.LEAVE)
+    config.ON_CHAT = config.ON_CHAT || enabled(ipc.CHAT)
+    config.ON_KICK = config.ON_KICK || enabled(ipc.KICK)
+    config.ON_COMMAND = config.ON_COMMAND || USED > 0 || enabled(ipc.CHAT)
+    config.ON_TRANSFER = config.ON_TRANSFER || enabled(ipc.TRANSFER)
+    config.ON_SWITCH = config.ON_SWITCH || enabled(ipc.SWITCH)
+}

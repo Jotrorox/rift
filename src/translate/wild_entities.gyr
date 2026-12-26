@@ -1,0 +1,202 @@
+// Only entity types with type-dependent metadata changes need a tracker.
+// The class IDs fit the shared four-bit tracking table.
+const WILD_CART: u8 = 1
+const WILD_HORSE: u8 = 2
+const WILD_SNIFFER: u8 = 3
+const WILD_DISPLAY: u8 = 4
+const WILD_CAMEL: u8 = 5
+const WILD_ALLAY: u8 = 6
+const WILD_FROG: u8 = 7
+const WILD_GOAT: u8 = 8
+const WILD_CAT: u8 = 9
+const WILD_ART: u8 = 10
+const WILD_WARDEN: u8 = 11
+
+fn wild_class(source: i32, target: i32, id: i32) -> u8 {
+    if source >= 762 {
+        if id == 14 || id == 17 || id == 40 || id == 48 || id == 64 || id == 93 || id == 102 { return WILD_CART }
+        if target != 761 { return 0 }
+        return match id {
+            10 | 21 | 49 | 60 | 66 | 87 | 103 | 119 => WILD_HORSE,
+            8 | 52 | 55 | 100 => WILD_DISPLAY,
+            90 => WILD_SNIFFER,
+            _ => 0,
+        }
+    }
+    if source == 761 {
+        if id >= 54 && id <= 60 { return WILD_CART }
+        if target == 760 { return if id == 11 { WILD_CAMEL } else { 0 } }
+        return match id {
+            11 | 18 | 41 | 50 | 61 | 83 | 99 | 114 => WILD_HORSE,
+            _ => 0,
+        }
+    }
+    if source == 758 {
+        if id >= 50 && id <= 56 { return WILD_CART }
+        if id == 8 { return WILD_CAT }
+        return 0
+    }
+    if id >= 53 && id <= 59 { return WILD_CART }
+    if source == 760 && target == 759 && id == 0 { return WILD_ALLAY }
+    if target != 758 { return 0 }
+    match id {
+        10 => WILD_CAT,
+        32 => WILD_FROG,
+        37 => WILD_GOAT,
+        63 => WILD_ART,
+        105 => WILD_WARDEN,
+        _ => 0,
+    }
+}
+
+fn wild_track(t: &mut State, r: &mut Reader, entity: i32, kind: i32) {
+    if r.bad { return }
+    untrack(t, entity)
+    let class = wild_class(r.source, r.target, kind)
+    if class != 0 && !track(t, entity, class) { r.bad = true }
+}
+
+fn wild_spawn(t: &mut State, r: &mut Reader) {
+    let entity = vint(r)
+    skip(r, 16)
+    let kind = wild_map(r, WILD_ENTITY)
+    skip(r, 27)
+    let falling: i32 = if r.source >= 762 { 36 } else if r.source == 761 { 30 } else { 29 }
+    if kind == falling { let _ = wild_map(r, WILD_STATE) } else { let _ = vint(r) }
+    skip(r, 6)
+    if done(r) { wild_track(t, r, entity, kind) }
+}
+
+// Normalize metadata serializers to the 1.19.4 table. 1.19.3 inserted
+// VarLong and 1.19.4 added a non-optional block state.
+fn wild_serializer(source: i32, raw: i32) -> i32 {
+    let size: i32 = if source == 758 { 19 } else if source <= 760 { 23 } else if source == 761 { 24 } else { 28 }
+    if raw < 0 || raw >= size { return -1 }
+    var id = raw
+    if source < 761 && id >= 2 { id += 1 }
+    if source < 762 && id >= 14 { id += 1 }
+    id
+}
+
+fn wild_serialized(target: i32, id: i32) -> i32 {
+    if target < 762 && (id == 14 || id >= 25) || target < 761 && id == 2 || target < 759 && id >= 21 { return -1 }
+    var raw = id
+    if target < 762 && raw > 14 { raw -= 1 }
+    if target < 761 && raw > 2 { raw -= 1 }
+    raw
+}
+
+fn wild_index(source: i32, class: u8, slot: u8) -> i32 {
+    let index = slot as i32
+    match class {
+        WILD_HORSE => {
+            if source == 761 {
+                if index == 18 { return -1 }
+                if index > 18 { return index - 1 }
+            } else if index >= 18 {
+                if index == 254 { return -1 }
+                return index + 1
+            }
+        }
+        WILD_DISPLAY | WILD_ART => if index >= 8 { return -1 },
+        WILD_CAMEL => if index >= 19 { return -1 },
+        WILD_SNIFFER | WILD_FROG => if index >= 17 { return -1 },
+        WILD_GOAT => if index >= 18 { return -1 },
+        WILD_ALLAY | WILD_WARDEN => if index >= 16 { return -1 },
+        _ => {}
+    }
+    index
+}
+
+fn wild_pose(r: &mut Reader) {
+    let pos = r.at
+    let pose = vint(r)
+    if r.target == 758 && pose >= 8 {
+        replace_id(r, pos, 0)
+    } else if r.source == 760 && r.target == 761 && pose >= 10 {
+        replace_id(r, pos, if pose < 14 { pose + 1 } else { 0 })
+    } else if r.source == 761 && r.target == 760 && pose >= 10 {
+        replace_id(r, pos, if pose == 10 { 0 } else { pose - 1 })
+    }
+}
+
+fn wild_meta_value(r: &mut Reader, kind: i32, class: u8, index: u8) {
+    if class == WILD_CART && index == 11 && kind == 1 {
+        let _ = wild_map(r, WILD_STATE)
+        return
+    }
+    if class == WILD_CAT && index == 19 && (kind == 1 || kind == 21) {
+        let pos = r.at
+        let variant = vint(r)
+        if variant < 0 || variant >= 11 { replace_id(r, pos, 0) }
+        return
+    }
+    match kind {
+        0 => skip(r, 1),
+        1 | 12 | 19 | 21 | 22 | 25 => { let _ = vint(r) }
+        2 => vlong(r),
+        3 => skip(r, 4),
+        4 => { let _ = string(r) }
+        5 => { let _ = string(r, 262144) }
+        6 => if flag(r) { let _ = string(r, 262144) },
+        7 => wild_stack(r),
+        8 => { let _ = flag(r) }
+        9 | 26 => skip(r, 12),
+        10 => skip(r, 8),
+        11 => if flag(r) { skip(r, 8) },
+        13 => if flag(r) { skip(r, 16) },
+        14 | 15 => { let _ = wild_map(r, WILD_STATE) }
+        16 => nbt(r, true),
+        17 => wild_particle(r, false),
+        18 => {
+            for _i in 0..3 { let _ = vint(r) }
+        }
+        20 => wild_pose(r),
+        23 => if flag(r) {
+            let _ = string(r)
+            skip(r, 8)
+        },
+        24 => { let _ = wild_map(r, WILD_PAINTING) }
+        27 => skip(r, 16),
+        _ => { r.bad = true }
+    }
+}
+
+fn wild_metadata(t: &mut State, r: &mut Reader) {
+    let entity = vint(r)
+    let class = metadata_class(t, entity)
+    var kept: usize = 0
+    while !r.bad {
+        let start = r.at
+        let index = byte(r)
+        if index == 255 {
+            if kept == 0 { r.suppress = true }
+            return
+        }
+        let raw = vint(r)
+        let kind = wild_serializer(r.source, raw)
+        if r.bad || kind < 0 {
+            r.bad = true
+            return
+        }
+        let slot = wild_index(r.source, class, index)
+        var serializer = wild_serialized(r.target, kind)
+        if class == WILD_CAT && index == 19 { serializer = if r.target == 758 { 1 } else { 19 } }
+        if slot < 0 || serializer < 0 {
+            flush_to(r, start)
+            r.suppress = true
+            wild_meta_value(r, kind, class, index)
+            r.suppress = false
+            r.mark = r.at
+            continue
+        }
+        if slot != index as i32 || serializer != raw { replace(r, start, &[slot as u8, serializer as u8]) }
+        wild_meta_value(r, kind, class, index)
+        if r.suppress {
+            // A sculk particle can be absent while the rest of the entity
+            // data still needs to be delivered.
+            r.suppress = false
+            replace(r, start, "")
+        } else { kept += 1 }
+    }
+}

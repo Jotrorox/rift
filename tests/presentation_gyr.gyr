@@ -1,0 +1,308 @@
+// End-to-end socket coverage lives in tests/presentation_gyr.py.
+use encoding.json
+use lua
+use players
+use presentation
+use presentation.catalog
+use wire
+use str
+
+fn presentation_equal(a: &[u8], b: &[u8]) -> bool { str.cmp(a, b) == str.Ordering.Equal }
+
+#[test]
+fn presentation_json_to_nbt_preserves_integer_boundaries() {
+    var out: [u8; >..] = []
+    let json_text = "{\"a\":-2147483648,\"b\":2147483647,\"c\":-2147483649,\"d\":2147483648,\"e\":1.5}"
+    assert(presentation.put_json(&mut out, json_text, true))
+    let expected: [u8; 54] = [
+        10,
+        3, 0, 1, 97, 128, 0, 0, 0,
+        3, 0, 1, 98, 127, 255, 255, 255,
+        4, 0, 1, 99, 255, 255, 255, 255, 127, 255, 255, 255,
+        4, 0, 1, 100, 0, 0, 0, 0, 128, 0, 0, 0,
+        6, 0, 1, 101, 63, 248, 0, 0, 0, 0, 0, 0,
+        0,
+    ]
+    assert(presentation_equal(&out, &expected))
+}
+
+#[test]
+fn presentation_json_to_nbt_handles_supplementary_characters_and_nul() {
+    var output: [u8; >..] = []
+    assert(presentation.put_json(&mut output, "{\"text\":\"hi😀\\u0000\",\"bold\":true}", true))
+    let correct: [u8; 28] = [10, 8, 0, 4, 116, 101, 120, 116, 0, 10, 104, 105, 237, 160, 189, 237, 184, 128, 192, 128, 1, 0, 4, 98, 111, 108, 100, 1]
+    assert(presentation_equal(&output[0..28], &correct))
+    assert(output.len() == 29 && output[28] == 0)
+    assert(!presentation.put_json(&mut output, "false", true))
+    assert(!presentation.put_json(&mut output, "[null]", true))
+    assert(!presentation.put_json(&mut output, "{", false))
+    assert(output.len() == 29)
+}
+
+#[test]
+fn presentation_gradients_and_legacy_colors() {
+    var output: [u8; >..] = []
+    presentation.put_text(&mut output, "mini:<gold>Hello</gold>!", 765, false, "")
+    assert(presentation_equal(&output[1..output.len()], "{\"text\":\"\",\"extra\":[{\"text\":\"Hello\",\"color\":\"gold\"},{\"text\":\"!\"}]}"))
+    var nbt: [u8; >..<] = []
+    presentation.put_text(&mut nbt, "mini:<gradient:red:blue>😀ü!</gradient>", 766, true, "")
+    assert(nbt[0] == 10 && nbt.len() > 80)
+    nbt.clear()
+    presentation.put_text(&mut nbt, "legacy:&6Hello&r!", 764, false, "")
+    assert(presentation_equal(&output, &nbt))
+}
+
+fn presentation_config(source: &[u8]) -> bool {
+    var m = lua.create()
+    var out: [u8; >..] = []
+    lua.init(&mut m, &lua.DEFAULT_LIMITS).unwrap()
+    let _ = lua.exec_values(&mut m, source, &mut out).unwrap()
+    let cfg = lua.result_value(&mut m, 0).unwrap()
+    let ok = presentation.configure(&mut m, cfg).unwrap()
+    if ok { presentation.commit() }
+    ok
+}
+
+#[test]
+fn presentation_status_inherits_hosts_and_rejects_bad_reload() {
+    assert(presentation_config("return {server_list={motd={mini='<gold>Hallo'}, version={legacy='&a1.21'}, sample={'Play', {mini='<red>News'}}, max_players=42, hosts={['*.example.test']={motd='Example'},['a.example.test']={motd='A',protocol=-1}}}, tab_list = {header = {text='hello',bold=true}, footer = 'Server {server}'}}"))
+    var answer: [u8; >..<] = []
+    presentation.status(&mut answer, 765, "A.example.test.", false, 12, 1)
+    var nodes: [json.Node; 128] = [json.NODE; 128]
+    let r = json.parse(&answer, &mut nodes).unwrap()
+    assert(r.path("players.online").as_u32().unwrap() == 12)
+    assert(r.path("players.max").as_u32().unwrap() == 42)
+    assert(r.path("version.protocol").as_i32().unwrap() == -1)
+    assert(r.path("version.name").eq("§a1.21"))
+    assert(r.path("description.text").eq("A"))
+    assert(r.path("players.sample").at(1).get("name").eq("§cNews"))
+    assert(!presentation_config("return {server_list={motd={mini='<badtag>'}}}"))
+    assert(!presentation_config("return {server_list={favicon='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABA'}}"))
+    answer.clear()
+    presentation.status(&mut answer, 764, "b.example.test", false, 30, 60)
+    let rr = json.parse(&answer, &mut nodes).unwrap()
+    assert(rr.path("description.text").eq("Example"))
+    assert(!presentation_config("return {server_list={hosts={['a.test']={},['A.test.']={}}}}"))
+    assert(!presentation_config("return {tab_list={players='network',groups={'invalid'}}}"))
+    answer.clear()
+    presentation.status(&mut answer, 340, "other.test", true, 0, 60)
+    let maintenance = json.parse(&answer, &mut nodes).unwrap()
+    assert(maintenance.path("description.text").eq("The network is under maintenance."))
+}
+
+#[test]
+fn presentation_per_ping_overrides_are_atomic() {
+    assert(presentation_config("return {server_list={motd='Main', version='Rift', sample={'Default'}, hosts={['a.test']={max_players=99}}}}"))
+    var patch = presentation.NO_OVERRIDE
+    patch.motd.extend("mini:<gold>Live")
+    patch.version.extend("legacy:&32.0")
+    patch.protocol = Some(-1)
+    patch.online = Some(0)
+    patch.has_sample = true
+    var line: [u8; ..512] = []
+    line.extend("json:{\"text\":\"Play\",\"bold\":true}")
+    patch.sample.push(line)
+    var answer: [u8; >..<] = []
+    assert(presentation.status_override(&mut answer, 765, "a.test", true, 12, 1, &patch))
+    var nodes: [json.Node; 128] = [json.NODE; 128]
+    let r = json.parse(&answer, &mut nodes).unwrap()
+    assert(r.path("players.online").as_u32().unwrap() == 0)
+    assert(r.path("players.max").as_u32().unwrap() == 99)
+    assert(r.path("version.protocol").as_i32().unwrap() == -1)
+    assert(r.path("version.name").eq("§32.0"))
+    assert(r.path("players.sample").at(0).get("name").eq("§lPlay"))
+    assert(r.path("description.extra").at(0).get("text").eq("Live"))
+    answer.clear()
+    patch.sample.clear()
+    assert(presentation.status_override(&mut answer, 765, "a.test", false, 12, 1, &patch))
+    assert(json.parse(&answer, &mut nodes).unwrap().path("players.sample").len() == 0)
+    let n = answer.len()
+    patch.favicon.extend("favicon.png")
+    assert(!presentation.status_override(&mut answer, 765, "a.test", false, 12, 1, &patch))
+    patch.favicon.clear()
+    patch.motd.extend("<badtag>")
+    assert(!presentation.status_override(&mut answer, 765, "a.test", false, 12, 1, &patch))
+    assert(answer.len() == n)
+    answer.clear()
+    presentation.status(&mut answer, 765, "a.test", false, 12, 1)
+    assert(json.parse(&answer, &mut nodes).unwrap().path("description.text").eq("Main"))
+}
+
+#[test]
+fn presentation_locale_fallback_keeps_arguments_literal() {
+    assert(presentation_config("return {text={theme={styles={warn='<red><bold>'}},messages={hello='Hello, <who>!'},languages={de={hello='<warn>Hallo, <who>!'}}}}"))
+    var output: [u8; >..<] = []
+    presentation.put_text(&mut output, "message:hello\x00who\x00<dark_green>Bob", 765, false, "de-DE")
+    var r = wire.reader()
+    let (a, b) = wire.string(&output, &mut r, 1024)
+    assert(!r.bad)
+    var nodes: [json.Node; 64] = [json.NODE; 64]
+    let j = json.parse(&output[a..b], &mut nodes).unwrap()
+    let parts = j.get("extra")
+    assert(parts.at(0).get("bold").as_bool().unwrap())
+    assert(parts.at(0).get("color").eq("red"))
+    assert(parts.at(0).get("text").eq("Hallo, "))
+    assert(parts.at(1).get("text").eq("<dark_green>Bob!"))
+    output.clear()
+    assert(presentation.convert("json:{\"message\":\"hello\",\"args\":{\"who\":\"\\u003cred>Bob\"}}", "de", 205, &mut output))
+    assert(presentation_equal(&output, "Hallo, <red>Bob!"))
+    output.clear()
+    assert(presentation.convert("json:{\"mini\":\"<gold>Score <n>\",\"args\":{\"n\":42}}", "", 206, &mut output))
+    assert(presentation_equal(&output, "§6Score 42"))
+    output.clear()
+    assert(!presentation.convert("json:{\"mini\":\"<a>\",\"args\":{\"a\":true}}", "", 204, &mut output))
+    output.clear()
+    assert(presentation.convert("json:{\"plain\":\"mini:<a>\"}", "", 205, &mut output))
+    assert(presentation_equal(&output, "mini:<a>"))
+    assert(!presentation.convert("message:missing", "", 205, &mut output))
+}
+
+#[test]
+fn presentation_bindings_construct_text_and_report_absent_players() {
+    var m = lua.create()
+    var out: [u8; >..] = []
+    lua.init(&mut m, &lua.DEFAULT_LIMITS).unwrap()
+    let api = lua.new_table(&mut m).unwrap()
+    presentation.bind(&mut m, api).unwrap()
+    lua.set_global_value(&mut m, "rift", api).unwrap()
+    var step = lua.exec_values(&mut m, "return rift.mini('<gold><name>',{name='<admin>'}),rift.tab_list('absent','header','footer')", &mut out).unwrap()
+    loop {
+        match step {
+            lua.Step.Host(req) => { step = presentation.host(&mut m, req, &mut out).unwrap() }
+            lua.Step.Done(n) => { assert(n == 2); break }
+        }
+    }
+    let v = lua.result_value(&mut m, 0).unwrap()
+    assert(presentation_equal(lua.value_bytes(&m, v).unwrap(), "mini:<gold>\\<admin>"))
+    assert(!presentation.pending())
+}
+
+#[test]
+fn presentation_registry_spans_round_trip() {
+    assert(catalog.item_id(777, "minecraft:stone").unwrap() == 1)
+    assert(catalog.item_id(340, "stone").unwrap() == 1)
+    assert(catalog.item_id(777, "not_a_valid_item").is_none())
+    assert(catalog.item_name(477, -1).is_none())
+    let (id, damage) = catalog.legacy_item("red_wool").unwrap()
+    assert(id == 35 && damage == 14)
+    let versions: [i32; 14] = [335, 393, 404, 477, 573, 735, 756, 762, 765, 766, 768, 772, 775, 777]
+    for v in versions {
+        let proto: i32 = v
+        for i in 0..2300 {
+            if let Some(name) = catalog.item_name(proto, i) {
+                assert(catalog.item_id(proto, name).unwrap() == i)
+                assert(catalog.remap_item(proto, proto, i).unwrap() == i)
+            }
+        }
+    }
+}
+
+#[test]
+fn presentation_menus_are_transactional_and_track_component_owner() {
+    var m = lua.create()
+    lua.init(&mut m, &lua.DEFAULT_LIMITS).unwrap()
+    var name: [u8; ..16] = []
+    name.extend("Player")
+    let slot = players.reserve(name, [0; 16]).unwrap()
+    players.joined(slot, 0)
+    assert(presentation_config("return {}"))
+    let versions: [i32; 14] = [335, 393, 404, 477, 573, 735, 756, 762, 765, 766, 768, 772, 775, 777]
+    for n in versions {
+        players.SLOTS[slot].protocol = n
+        assert(presentation.menu(&mut m, slot, "{\"id\":\"test\",\"type\":\"hopper\",\"layout\":[\"# \\u2665 #\"],\"keys\":{\"#\":{\"item\":\"stone\"},\"♥\":{\"item\":\"red_wool\",\"id\":\"go\",\"name\":{\"mini\":\"<gold>go\"},\"glint\":true,\"model\":10,\"lore\":[\"hello\"]}}}"))
+        assert(!presentation.menu(&mut m, slot, "{\"id\":\"test\",\"slots\":[{\"item\":\"stone\",\"slot\":-1}]}"))
+        presentation.set_owner(slot, 3)
+        assert(!presentation.update_menu(&mut m, slot, "other", "{\"title\":\"new\"}"))
+        assert(!presentation.update_menu(&mut m, slot, "test", "{\"slots\":[{\"item\":\"stone\",\"slot\":12}]}"))
+        assert(presentation.update_menu(&mut m, slot, "test", "{\"slots\":[{\"item\":\"player_head\",\"head\":{\"player\":\"Player\"},\"slots\":[1,3]}]}"))
+        assert(presentation.update_menu(&mut m, slot, "test", "{\"slots\":[{\"slot\":1,\"empty\":true}]}"))
+        assert(presentation.screen_owner(slot) == 3)
+        assert(!presentation.close_menu(slot, "another"))
+        assert(presentation.owns_screen(slot))
+        assert(presentation.close_menu(slot, "test"))
+        assert(!presentation.owns_screen(slot))
+        assert(presentation.menu(&mut m, slot, "{\"id\":\"rename\",\"type\":\"anvil\",\"text\":\"test\"}"))
+        assert(!presentation.intercept(slot, n, &[0xfe, 0x7f]))
+        presentation.switched(slot)
+        assert(!presentation.owns_screen(slot))
+    }
+    presentation.leave(slot)
+    players.release(slot)
+}
+
+#[test]
+fn presentation_dialog_input_validation_and_namespaces() {
+    var m = lua.create()
+    lua.init(&mut m, &lua.DEFAULT_LIMITS).unwrap()
+    var name: [u8; ..16] = []
+    name.extend("Player")
+    let slot = players.reserve(name, [0; 16]).unwrap()
+    players.joined(slot, 0)
+    players.SLOTS[slot].protocol = 770
+    let simple = "{\"type\":\"notice\",\"title\":\"Hi\"}"
+    assert(!presentation.dialog(&mut m, slot, simple))
+    players.SLOTS[slot].protocol = 771
+    assert(presentation.dialog(&mut m, slot, simple))
+    assert(!presentation.dialog(&mut m, slot, "{\"type\":\"notice\",\"title\":\"Hi\",\"action\":{\"label\":\"A\",\"action\":{\"type\":\"custom\",\"id\":\"rift:test\"}}}"))
+    assert(!presentation.dialog(&mut m, slot, "{\"type\":\"confirmation\",\"title\":\"Hi\"}"))
+    assert(!presentation.dialog(&mut m, slot, "{\"type\":\"notice\",\"title\":\"Hi\",\"inputs\":[{\"type\":\"text\",\"key\":\"x\",\"label\":\"X\",\"initial\":\"😀\",\"max_length\":1}]}"))
+    assert(presentation.dialog(&mut m, slot, "{\"type\":\"dialog_list\",\"title\":\"Root\",\"dialogs\":[{\"type\":\"notice\",\"title\":\"More\"}]}"))
+    assert(!presentation.dialog(&mut m, slot, "{\"type\":\"notice\",\"title\":\"Hi\",\"after_action\":\"none\"}"))
+    assert(presentation.clear_dialog(slot))
+    assert(presentation.dialog(&mut m, slot, "{\"type\":\"notice\",\"title\":{\"mini\":\"<gold>Title\"},\"body\":[\"test\"],\"inputs\":[{\"type\":\"boolean\",\"key\":\"ready\",\"label\":\"Ready?\"},{\"type\":\"number_range\",\"key\":\"time\",\"label\":\"Time\",\"start\":0,\"end\":10}],\"action\":{\"label\":\"Ready\",\"action\":{\"type\":\"dynamic/custom\",\"id\":\"next\"}}}"))
+    assert(!presentation.intercept(slot, 771, &[65, 6, 116, 101, 115, 116, 58, 97, 0]))
+    assert(presentation.intercept(slot, 771, &[65, 6, 114, 105, 102, 116, 58, 97, 0]))
+    assert(presentation.owns_screen(slot))
+    assert(presentation.clear_dialog(slot))
+    assert(presentation.boss_bar(&mut m, slot, "score", "{\"text\":\"One\",\"progress\":0.5}"))
+    assert(!presentation.boss_bar(&mut m, slot, "score", "{\"text\":\"Two\",\"progress\":2}"))
+    assert(presentation.boss_bar(&mut m, slot, "score", ""))
+    presentation.leave(slot)
+    players.release(slot)
+}
+
+#[test]
+fn presentation_client_component_formats() {
+    var cfg: [u8; >..] = []
+    cfg.extend("return {server_list={motd={text='Open',color='#ffaa00',font='minecraft:alt',shadow_color=123,")
+    cfg.extend("click_event={action='run_command',command='/go'},hover_event={action='show_text',value={text='Go',color='#ff5555'}},")
+    cfg.extend("extra={{keybind='key.jump'},{object='sprite',sprite='minecraft:a'},")
+    cfg.extend("{text='Click',clickEvent={action='change_page',value='3'}},")
+    cfg.extend("{text='Mob',hoverEvent={action='show_entity',contents={type='minecraft:cow',id='entity-uuid',name={text='Cow'}}}},")
+    cfg.extend("{text='Stone',hover_event={action='show_item',id='minecraft:stone',count=2}},")
+    cfg.extend("{text='Copy',click_event={action='copy_to_clipboard',value='A'}}}}}}")
+    assert(presentation_config(&cfg))
+    var answer: [u8; >..<] = []
+    var nodes: [json.Node; 512] = [json.NODE; 512]
+    let versions: [i32; 9] = [47, 335, 573, 735, 768, 769, 770, 771, 773]
+    for v in versions {
+        answer.clear()
+        presentation.status(&mut answer, v, "test", false, 0, 1)
+        let d = json.parse(&answer, &mut nodes).unwrap().get("description")
+        assert(d.get("text").eq("Open"))
+        assert(d.get("color").eq(if v < 735 { "gold" } else { "#ffaa00" }))
+        assert(d.has("font") == (v >= 735))
+        assert(d.has("shadow_color") == (v >= 769))
+        let extra = d.get("extra")
+        assert(extra.at(0).get(if v < 335 { "text" } else { "keybind" }).eq("key.jump"))
+        assert(extra.at(1).has("object") == (v >= 773))
+        assert(extra.at(1).has("sprite") == (v >= 773))
+        assert(extra.at(5).has(if v < 770 { "clickEvent" } else { "click_event" }) == (v >= 573))
+        if v < 770 {
+            assert(d.path("clickEvent.value").eq("/go") && !d.has("click_event"))
+            let tip = d.get("hoverEvent").get(if v < 735 { "value" } else { "contents" })
+            assert(tip.get("color").eq(if v < 735 { "red" } else { "#ff5555" }))
+            assert(extra.at(2).path("clickEvent.value").eq("3"))
+            assert(extra.at(3).has("hoverEvent") == (v >= 735))
+            assert(extra.at(4).has("hoverEvent") == (v >= 735))
+            if v >= 735 { assert(extra.at(4).path("hoverEvent.contents.id").eq("minecraft:stone")) }
+        } else {
+            assert(d.path("click_event.command").eq("/go") && !d.has("clickEvent"))
+            assert(d.path("hover_event.value.text").eq("Go"))
+            assert(extra.at(2).path("click_event.page").as_i32().unwrap() == 3)
+            assert(extra.at(3).path("hover_event.id").eq("minecraft:cow"))
+            assert(extra.at(3).path("hover_event.uuid").eq("entity-uuid"))
+            assert(extra.at(4).path("hover_event.count").as_i32().unwrap() == 2)
+        }
+    }
+}

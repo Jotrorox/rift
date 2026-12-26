@@ -1,0 +1,192 @@
+// Minecraft inline dialogs, available from protocol 771. Unnamespaced
+// custom actions return to the proxy. The client receives only a serial
+// number and a button index. Namespaced IDs belong to the backend.
+use lua
+use lua.HostValue
+use players
+use str
+use str.utf8
+use wire
+
+struct Scope { closes: bool, start: usize, stop: usize, depth: usize }
+
+fn d_custom(m: &mut lua.VM, t: HostValue, s: &mut Screen, scope: Scope, dynamic: bool, out: &mut [u8; >..]) -> Result<bool, lua.Error> {
+    let extra: &[u8] = if dynamic { "additions" } else { "payload" }
+    if !fields(m, t, &["type", "id", extra])? { return Ok(false) }
+    let id = lua.get_field(m, t, "id")?
+    let data = lua.get_field(m, t, extra)?
+    let name = match lua.value_bytes(m, id) { Ok(raw) => raw, Err(_) => return Ok(false) }
+    if dynamic && !absent(data) && (!table(m, data) || array_len(m, data, 1024)?.unwrap_or(0) > 0) { return Ok(false) }
+    out.extend(",\"id\":")
+    if str.find(name, b':').is_some() {
+        if !resource(name) || str.starts_with(name, "rift:") { return Ok(false) }
+        quote(out, name)
+        if !absent(data) {
+            d_key(out, extra)
+            if !lua_json(m, data, out, 0)? { return Ok(false) }
+        }
+        return Ok(true)
+    }
+    if s.buttons.len() == ACTIONS || name.len() == 0 || name.len() > 64 || !utf8.valid(name) { return Ok(false) }
+    for c in name { if c < 32 || c == 127 { return Ok(false) } }
+    var button = NO_BUTTON
+    button.id = match store_part(s, name) { Some(p) => p, None => return Ok(false) }
+    button.payload = match payload(m, data, s, 8192)? { Some(p) => p, None => return Ok(false) }
+    button.close = scope.closes
+    button.dynamic = dynamic
+    button.start = scope.start
+    button.stop = scope.stop
+    out.extend("\"rift:dialog/")
+    str.push_u64(out, s.serial)
+    out.push(b'/')
+    str.push_u32(out, s.buttons.len() as u32)
+    out.push(b'"')
+    s.buttons.push(button)
+    Ok(true)
+}
+
+fn d_command(s: &Screen, scope: Scope, value: &[u8], dynamic: bool) -> bool {
+    if value.len() > 4096 || !utf8.valid(value) { return false }
+    var i: usize = 0
+    while i < value.len() {
+        let c = value[i]
+        if c < 32 || c == 127 || c == 194 && i + 1 < value.len() && value[i + 1] == 167 { return false }
+        if dynamic && c == b'$' && i + 1 < value.len() && value[i + 1] == b'(' {
+            let at = match str.find_from(value, b')', i + 2) { Some(at) => at, None => return false }
+            let key = &value[i + 2..at]
+            var found = false
+            for j in scope.start..scope.stop { if equal(value_part(s, s.fields[j].name), key) { found = true; break } }
+            if !found { return false }
+            i = at
+        }
+        i += 1
+    }
+    true
+}
+
+fn d_action(m: &mut lua.VM, t: HostValue, s: &mut Screen, scope: Scope, kind: &[u8], out: &mut [u8; >..]) -> Result<bool, lua.Error> {
+    if equal(kind, "custom") || equal(kind, "dynamic/custom") {
+        return d_custom(m, t, s, scope, equal(kind, "dynamic/custom"), out)
+    }
+    if equal(kind, "change_page") {
+        if !fields(m, t, &["type", "page"])? || absent(lua.get_field(m, t, "page")?) { return Ok(false) }
+        return d_int(m, t, "page", 2147483647, out)
+    }
+    if equal(kind, "copy_to_clipboard") {
+        if !fields(m, t, &["type", "value"])? { return Ok(false) }
+        return d_string(m, t, "value", true, out)
+    }
+    let dynamic = equal(kind, "dynamic/run_command")
+    let url = equal(kind, "open_url")
+    if !url && !dynamic && !equal(kind, "run_command") && !equal(kind, "suggest_command") { return Ok(false) }
+    let key: &[u8] = if url { "url" } else if dynamic { "template" } else { "command" }
+    if !fields(m, t, &["type", key])? { return Ok(false) }
+    let v = lua.get_field(m, t, key)?
+    let value = match lua.value_bytes(m, v) { Ok(raw) => raw, Err(_) => return Ok(false) }
+    if !d_command(s, scope, value, dynamic) { return Ok(false) }
+    if url && (value.len() < 9 || !str.starts_with(value, "http://") && !str.starts_with(value, "https://") || str.find(value, 32).is_some()) { return Ok(false) }
+    d_key(out, key)
+    quote(out, value)
+    Ok(true)
+}
+
+fn d_header(m: &mut lua.VM, t: HostValue, s: &mut Screen, p: &players.Player, kind: &[u8], depth: usize, out: &mut [u8; >..]) -> Result<Option<Scope>, lua.Error> {
+    if !fields(m, t, &["type", "title", "external_title", "pause", "can_close_with_escape", "after_action",
+        "body", "inputs", "action", "yes", "no", "actions", "dialogs", "exit_action", "columns", "button_width"])? { return Ok(None) }
+    let pause = match bool_field(m, t, "pause", true)? { Some(b) => b, None => return Ok(None) }
+    let after = lua.get_field(m, t, "after_action")?
+    let code: &[u8] = if absent(after) { "close" } else {
+        match lua.value_bytes(m, after) { Ok(text) => text, Err(_) => return Ok(None) }
+    }
+    let closes = equal(code, "close")
+    if !closes && !equal(code, "wait_for_response") && (pause || !equal(code, "none")) { return Ok(None) }
+    d_open(out, kind)
+    out.extend(",\"after_action\":")
+    quote(out, code)
+    if !d_bool(m, t, "pause", out)? || !d_bool(m, t, "can_close_with_escape", out)? ||
+        !d_text(m, t, "title", true, p, out)? || !d_text(m, t, "external_title", false, p, out)? { return Ok(None) }
+    let body = lua.get_field(m, t, "body")?
+    let inputs = lua.get_field(m, t, "inputs")?
+    let start = s.fields.len()
+    if !d_body(m, body, p, out)? || !d_inputs(m, inputs, p, s, out)? { return Ok(None) }
+    Ok(Some(Scope { closes: closes, start: start, stop: s.fields.len(), depth: depth }))
+}
+
+// show_dialog and dialog_list can refer only to inline definitions. Keep
+// recursion in this one bounded routine, even for cyclic Lua tables.
+#[recursive(max_depth = 8)]
+fn d_inline(m: &mut lua.VM, t: HostValue, s: &mut Screen, p: &players.Player, depth: usize, out: &mut [u8; >..]) -> Result<bool, lua.Error> {
+    if depth > 4 || out.len() > BODY_LIMIT { return Ok(false) }
+    let kind = d_type(m, t)?
+    let notice = equal(kind, "notice")
+    let confirm = equal(kind, "confirmation")
+    let multi = equal(kind, "multi_action")
+    let nested = equal(kind, "dialog_list")
+    if !notice && !confirm && !multi && !nested && !equal(kind, "server_links") { return Ok(false) }
+    let scope = match d_header(m, t, s, p, kind, depth, out)? { Some(v) => v, None => return Ok(false) }
+    if !notice && !confirm {
+        if !d_int(m, t, "columns", 1024, out)? || !d_int(m, t, "button_width", 1024, out)? { return Ok(false) }
+    }
+    let names: [&[u8]; 6] = ["action", "yes", "no", "actions", "dialogs", "exit_action"]
+    let permitted: [bool; 6] = [notice, confirm, confirm, multi, nested, !notice && !confirm]
+    for i in 0..6 {
+        let entry = lua.get_field(m, t, names[i])?
+        if !permitted[i] {
+            if !absent(entry) { return Ok(false) }
+            continue
+        }
+        if absent(entry) {
+            if i == 0 || i == 5 { continue }
+            return Ok(false)
+        }
+        d_key(out, names[i])
+        let list = i == 3 || i == 4
+        let count = if list { array_len(m, entry, ACTIONS)?.unwrap_or(0) } else { 1 }
+        if count == 0 { return Ok(false) }
+        if list { out.push(b'[') }
+        for j in 0..count {
+            if j > 0 { out.push(b',') }
+            if out.len() > BODY_LIMIT { return Ok(false) }
+            let item = if list { element(m, entry, j)? } else { entry }
+            if i == 4 {
+                if !d_inline(m, item, s, p, depth + 1, out)? { return Ok(false) }
+                continue
+            }
+            if !fields(m, item, &["label", "tooltip", "width", "action"])? { return Ok(false) }
+            let label = lua.get_field(m, item, "label")?
+            out.extend("{\"label\":")
+            if !component(m, label, p, out, false)? || !d_text(m, item, "tooltip", false, p, out)? ||
+                !d_int(m, item, "width", 1024, out)? { return Ok(false) }
+            let action = lua.get_field(m, item, "action")?
+            if !absent(action) {
+                let action_kind = d_type(m, action)?
+                if !identifier(action_kind, 32) { return Ok(false) }
+                out.extend(",\"action\":")
+                d_open(out, action_kind)
+                if equal(action_kind, "show_dialog") {
+                    if !fields(m, action, &["type", "dialog"])? { return Ok(false) }
+                    let sub = lua.get_field(m, action, "dialog")?
+                    out.extend(",\"dialog\":")
+                    if !d_inline(m, sub, s, p, depth + 1, out)? { return Ok(false) }
+                } else if !d_action(m, action, s, scope, action_kind, out)? { return Ok(false) }
+                out.push(b'}')
+            }
+            out.push(b'}')
+        }
+        if list { out.push(b']') }
+    }
+    out.push(b'}')
+    Ok(out.len() <= BODY_LIMIT)
+}
+
+fn dialog_spec(m: &mut lua.VM, t: HostValue, s: &mut Screen, p: &players.Player) -> Result<bool, lua.Error> {
+    let ids = screen_ids(p.protocol)
+    if ids.show < 0 { return Ok(false) }
+    var raw: [u8; >..] = []
+    if !d_inline(m, t, s, p, 0, &mut raw)? { return Ok(false) }
+    var packet: [u8; >..] = []
+    wire.put_varint(&mut packet, ids.show)
+    packet.push(0) // inline holder
+    if !put_json(&mut packet, &raw, true) { return Ok(false) }
+    Ok(append_packet(s, &packet))
+}

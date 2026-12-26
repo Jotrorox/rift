@@ -1,0 +1,87 @@
+// Translation keys moved to registry-based names in 1.13. Preserve
+// unknown plugin keys. For a key absent from the older language files,
+// interpolate its English template using the original JSON arguments.
+use str
+use wire
+
+fn flatten_locale_offset(table: FlattenRange, key: &[u8]) -> usize {
+    var lo: usize = 0
+    var hi = table.n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let p = table.base + flatten_read_int(&FLATTEN_WORLD_DATA, table.base + 4 * mid) as usize
+        let n = flatten_geo_word(p + 1) as usize
+        let name = &FLATTEN_WORLD_DATA[p + 5..p + 5 + n]
+        if flatten_equal(name, key) { return p }
+        if str.less(name, key) { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+fn flatten_locale_value(p: usize) -> &[u8] {
+    let a = p + 5 + flatten_geo_word(p + 1) as usize
+    &FLATTEN_WORLD_DATA[a..a + flatten_geo_word(p + 3) as usize]
+}
+
+fn flatten_locale_text(r: &mut Reader, text: &[u8], named: bool) {
+    if r.bad || r.suppress { return }
+    var translated: [u8; >..] = []
+    let change = if r.source == 340 { LanguageChange.Flatten } else { LanguageChange.Legacy }
+    let changed = localize(&mut translated, text, change)
+    let output: &[u8] = if changed { &translated[0..translated.len()] } else { text }
+    if named {
+        if output.len() > 65535 { r.bad = true; return }
+        put_nbt_string(r.out, output)
+    } else {
+        if output.len() > 786432 { r.bad = true; return }
+        wire.put_string(r.out, output)
+    }
+}
+
+fn flatten_json(r: &mut Reader) {
+    let start = r.at
+    let text = string(r, 262144)
+    if r.bad || r.suppress || r.source >= 404 { return }
+    flush_to(r, start)
+    flatten_locale_text(r, text, false)
+    r.mark = r.at
+}
+
+fn flatten_messages(r: &mut Reader, id: u8) {
+    match id {
+        12 => {
+            skip(r, 16)
+            let op = vint(r)
+            if op == 0 || op == 3 { flatten_json(r) }
+            if op == 0 || op == 2 { skip(r, 4) }
+            if op == 0 || op == 4 { let _ = vint(r); let _ = vint(r) }
+            if op == 0 || op == 5 { skip(r, 1) }
+            if op < 0 || op > 5 { r.bad = true }
+        }
+        14 => { flatten_json(r); skip(r, 1) }
+        20 => {
+            skip(r, 1)
+            let kind = string(r, 32)
+            flatten_json(r)
+            skip(r, 1)
+            if flatten_equal(kind, "EntityHorse") { skip(r, 4) }
+        }
+        27 => flatten_json(r),
+        47 => {
+            match vint(r) {
+                0 => {}
+                1 => { let _ = vint(r); skip(r, 4) }
+                2 => { let _ = vint(r); skip(r, 4); flatten_json(r) }
+                _ => { r.bad = true }
+            }
+        }
+        75 => {
+            let action = vint(r)
+            if action < 0 || action > 5 { r.bad = true }
+            if action <= 2 { flatten_json(r) }
+            if action == 3 { skip(r, 12) }
+        }
+        78 => { flatten_json(r); flatten_json(r) }
+        _ => { r.bad = true }
+    }
+}

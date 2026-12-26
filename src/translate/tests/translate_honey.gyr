@@ -1,0 +1,162 @@
+use presentation.catalog
+use str
+use translate
+use wire
+
+fn honey_item_fallback(id: i32) -> i32 {
+    match id {
+        698 => 723,
+        878 => 645,
+        879 => 299,
+        880 => 864,
+        881 => 687,
+        882 => 321,
+        883 => 285,
+        _ => -1,
+    }
+}
+
+#[test]
+fn translation_honey_items() {
+    for pair in 0..2 {
+        let source: i32 = if pair == 0 { 477 } else { 578 }
+        let target: i32 = if pair == 0 { 578 } else { 477 }
+        assert(translate.supports(source, target))
+        var state = translate.new(target, source)
+        var packet: [u8; >..] = []
+        var expected: [u8; >..] = []
+        let n: i32 = if source == 477 { 877 } else { 884 }
+        packet.extend(&[if pair == 0 { 20 } else { 21 }, 1, 3, n as u8])
+        expected.extend(&[if pair == 0 { 21 } else { 20 }, 1, 3, n as u8])
+        for id in 0..n {
+            let actual = catalog.remap_item(source, target, id)
+            let dest = if let Some(mapped) = actual { mapped } else { honey_item_fallback(id) }
+            assert(dest >= 0)
+            packet.push(1)
+            wire.put_varint(&mut packet, id)
+            packet.extend(&[1, 0])
+            expected.push(1)
+            wire.put_varint(&mut expected, dest)
+            expected.extend(&[1, 0])
+        }
+        check_translation(&mut state, true, &packet, &expected)
+    }
+    var down = translate.new(498, 573)
+    check_translation(&mut down, false, &[38, 0, 1, 1, 247, 5, 1, 0], &[38, 0, 1, 1, 248, 5, 1, 0])
+    check_translation(&mut down, false, &[9, 1, 0, 1, 0, 0, 1, 0, 1, 247, 5, 1, 0], &[9, 1, 0, 1, 0, 0, 1, 0, 1, 248, 5, 1, 0])
+    check_translation(&mut down, false, &[12, 1, 247, 5, 1, 0, 0, 1], &[12, 1, 248, 5, 1, 0, 0, 1])
+    check_translation(&mut down, true, &[8, 0, 0, 0, 0, 0, 0, 0, 0, 199, 88, 0, 1], &[92, 0, 0, 0, 0, 0, 0, 0, 0, 215, 54, 0, 1])
+    check_translation(&mut down, true, &[7, 4, 8, 69, 2, 6, 4, 1, 1, 242, 6, 7, 0, 166, 5, 1], &[7, 3, 6, 53, 1, 1, 193, 2, 7, 0, 241, 2, 1])
+}
+
+#[test]
+fn translation_honey_spawns() {
+    var up = translate.new(573, 477)
+    var down = translate.new(477, 573)
+    var old: [u8; >..] = []
+    var current: [u8; >..] = []
+    var empty: [u8; >..] = []
+    trader_spawn(&mut old, 84, &[15, 16, 2, 3, 4])
+    trader_spawn(&mut empty, 84, &[])
+    trader_spawn(&mut current, 85, &[])
+    let plain = &current[0..current.len() - 1]
+    assert_pair(&mut up, true, translate.PLAY, &old, plain, &[68, 42, 17, 16, 2, 3, 4, 255])
+    check_translation(&mut up, true, &empty, plain)
+    check_translation(&mut down, true, plain, &empty)
+    check_translation(&mut down, true, &[68, 42, 12, 1, 2, 13, 10, 0, 16, 1, 2, 17, 16, 1, 2, 3, 255], &[67, 42, 12, 10, 0, 15, 16, 1, 2, 3, 255])
+    check_translation(&mut down, true, &[56, 1, 42], &[55, 1, 42])
+    check_translation(&mut down, true, &[68, 42, 16, 1, 2, 255], &[67, 42, 15, 1, 2, 255])
+    var bee: [u8; >..] = []
+    var parrot: [u8; >..] = []
+    trader_spawn(&mut bee, 4, &[])
+    trader_spawn(&mut parrot, 53, &[])
+    check_translation(&mut down, true, &bee[0..bee.len() - 1], &parrot)
+    check_translation(&mut down, true, &[68, 42, 15, 7, 1, 16, 0, 2, 17, 1, 5, 255], &[67, 42, 14, 7, 1, 255])
+    var wolf: [u8; >..] = []
+    var dog: [u8; >..] = []
+    trader_spawn(&mut wolf, 94, &[])
+    trader_spawn(&mut dog, 93, &[])
+    check_translation(&mut down, true, &wolf[0..wolf.len() - 1], &dog)
+    check_translation(&mut down, true, &[68, 42, 8, 2, 65, 32, 0, 0, 18, 7, 1, 255], &[67, 42, 8, 2, 65, 32, 0, 0, 17, 2, 65, 32, 0, 0, 18, 7, 1, 255])
+    check_translation(&mut up, true, &dog, &wolf[0..wolf.len() - 1])
+    check_translation(&mut up, true, &[67, 42, 17, 2, 65, 32, 0, 0, 19, 1, 2, 255], &[68, 42, 19, 1, 2, 255])
+    reject_translation(&mut up, true, &[67, 99, 254, 1, 0, 255])
+}
+
+#[test]
+fn translation_honey_worlds() {
+    var up = translate.new(575, 490)
+    var down = translate.new(480, 578)
+    let old: [u8] = [37, 0, 0, 0, 9, 1, 0, 0, 0, 0, 20, 1, 65, 10, 0]
+    let new: [u8] = [38, 0, 0, 0, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 1, 65, 10, 0, 1]
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut down, true, &[28, 0, 0, 0, 9, 3], &[])
+    check_translation(&mut down, true, &[28, 0, 0, 0, 5, 3], &[27, 0, 0, 0, 5, 3])
+    check_translation(&mut down, true, &[31, 11, 63, 128, 0, 0], &[])
+    check_translation(&mut up, true, &[58, 0, 0, 0, 1, 0, 1, 65], &[59, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 65])
+    check_translation(&mut down, true, &[59, 0, 0, 0, 1, 10, 9, 8, 7, 6, 5, 4, 3, 0, 1, 65], &[58, 0, 0, 0, 1, 0, 1, 65])
+    check_translation(&mut down, true, &[8, 0, 0, 0, 0, 0, 0, 0, 0, 199, 88, 0, 0], &[11, 0, 0, 0, 0, 0, 0, 0, 0, 215, 54])
+    for i in 1..old.len() { reject_translation(&mut up, true, &old[0..i]) }
+    for i in 1..new.len() { reject_translation(&mut down, true, &new[0..i]) }
+}
+
+#[test]
+fn translation_honey_chunks() {
+    var up = translate.new(578, 498)
+    var down = translate.new(498, 578)
+    var old: [u8; >..] = [33, 0, 0, 0, 1, 0, 0, 0, 2, 1, 1, 10, 0, 0, 0]
+    var new: [u8; >..] = [34, 0, 0, 0, 1, 0, 0, 0, 2, 1, 1, 10, 0, 0, 0]
+    for i in 0..1024 { new.extend(&[0, 0, 0, (i % 16) as u8]) }
+    wire.put_varint(&mut old, 2056 + 1024)
+    wire.put_varint(&mut new, 2056)
+    old.extend(&[0, 1, 4, 1, 190, 87, 128, 2])
+    new.extend(&[0, 1, 4, 1, 191, 87, 128, 2])
+    for _i in 0..2048 {
+        old.push(0)
+        new.push(0)
+    }
+    for i in 0..256 { old.extend(&[0, 0, 0, ((i / 64) * 4 + (i % 16) / 4) as u8]) }
+    old.push(0)
+    new.push(0)
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    new[new.len() - 1] = 1
+    new.extend(&[10, 0, 0, 8])
+    nbt_s(&mut new, "id")
+    nbt_s(&mut new, "minecraft:beehive")
+    new.push(0)
+    check_translation(&mut down, true, &new, &old)
+    reject_translation(&mut down, true, &new[0..new.len() - 1])
+    reject_translation(&mut up, true, &old[0..old.len() - 2])
+}
+
+#[test]
+fn translation_honey_particles() {
+    var up = translate.new(573, 498)
+    var down = translate.new(498, 573)
+    var old: [u8; >..] = [35, 0, 0, 0, 32, 1, 63, 128, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0]
+    var new: [u8; >..] = [36, 0, 0, 0, 32, 1, 63, 240, 0, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for _i in 0..20 {
+        old.push(0)
+        new.push(0)
+    }
+    old.extend(&[1, 247, 5, 1, 0])
+    new.extend(&[1, 248, 5, 1, 0])
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    var blast: [u8; >..] = [29, 63, 128, 0, 0, 192, 0, 0, 0]
+    for _i in 0..24 { blast.push(0) }
+    var expected: [u8; >..] = [28]
+    expected.extend(&blast[1..blast.len()])
+    assert_pair(&mut down, true, translate.PLAY, &blast, &expected,
+        &[81, 243, 1, 4, 0, 0, 0, 8, 255, 255, 255, 240, 0, 0, 0, 0, 64, 128, 0, 0, 63, 51, 51, 51])
+    check_translation(&mut down, true, &[81, 50, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[80, 181, 3, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+    var tags: [u8; >..] = []
+    translate.rewrite(&mut up, &[91, 0, 0, 0, 0], true, translate.PLAY, &mut tags).unwrap()
+    assert(str.contains(&tags, "minecraft:beehives"))
+    assert(str.contains(&tags, "minecraft:beehive_inhabitors"))
+    var restored: [u8; >..] = []
+    translate.rewrite(&mut down, &tags, true, translate.PLAY, &mut restored).unwrap()
+    assert(str.contains(&restored, "minecraft:dirt_like"))
+}

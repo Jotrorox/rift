@@ -1,0 +1,373 @@
+// Local templates are assembled privately in a fresh sibling directory.
+// Publish complete persistent worlds by rename. Only disposable directories
+// bearing their ownership record, or a temporary copy we just made, are
+// candidates for removal.
+use config
+use fmt
+use hal.host.Errno
+use hal.timer
+use os.dir
+use os.file
+use os.path
+use os.sys
+use os.temp
+use str
+
+const INVALID: Errno = Errno { code: sys.EINVAL }
+const STOPPED: Errno = Errno { code: sys.EINTR }
+const CONFLICT: Errno = Errno { code: sys.EEXIST }
+
+fn abort_seed(i: usize) -> bool {
+    CLOSING || SERVERS[i].stopping || now_ms() >= SERVERS[i].deadline
+}
+
+// Shared scratch is used only inside copy_chunk, which never suspends.
+static var CHUNK: [u8; 65536] = [0; 65536]
+
+fn copy_chunk(source: &mut file.File, target: &mut file.File) -> Result<bool, Errno> {
+    let n = file.read(source, &mut CHUNK)?
+    if n == 0 { return Ok(false) }
+    file.write(target, &CHUNK[0..n])?
+    Ok(true)
+}
+
+async fn copy_asset(i: usize, source: &[u8], target: &[u8]) -> Result<(), Errno> {
+    var reader = regular(source, sys.O_RDONLY)?
+    var writer = match regular(target, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC) {
+        Ok(f) => f,
+        Err(e) => { let _ = file.close(reader); return Err(e) }
+    }
+    var result: Result<(), Errno> = Ok(())
+    var chunks: usize = 0
+    loop {
+        match copy_chunk(&mut reader, &mut writer) {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(e) => { result = Err(e); break }
+        }
+        chunks += 1
+        if chunks % 16 == 0 {
+            await timer.after(1.ms())
+            if abort_seed(i) { result = Err(STOPPED); break }
+        }
+    }
+    let mode = file.fstat(&reader)
+    let _ = file.close(reader)
+    let done = file.close(writer)
+    result?
+    done?
+    let perms = mode?
+    // Preserve executable launch scripts without copying suid or group bits.
+    file.chmod(target, if perms.mode & 0x49 == 0 { 0x180 } else { 0x1C0 })
+}
+
+fn contains(parent: &[u8], child: &[u8]) -> bool {
+    if parent.len() == 0 || child.len() < parent.len() { return false }
+    for i, c in parent {
+        let b = child[i]
+        if (c == b'/' || c == b'\\') && (b == b'/' || b == b'\\') { continue }
+        if str.lower(c) != str.lower(b) { return false }
+    }
+    if child.len() == parent.len() || parent[parent.len() - 1] == b'/' || parent[parent.len() - 1] == b'\\' { return true }
+    let c = child[parent.len()]
+    c == b'/' || c == b'\\'
+}
+
+fn validate_source(root: &[u8], destination: &[u8]) -> Result<(), Errno> {
+    let m = file.lstat(root)?
+    if m.kind != file.Kind.Dir { return Err(INVALID) }
+    // Both calls append. Keep the two canonical paths in one allocation.
+    var paths: [u8; >..] = []
+    let split = path.canonicalize(&mut paths, root)?
+    let _ = path.canonicalize(&mut paths, destination)?
+    if contains(&paths[0..split], &paths[split..paths.len()]) { return Err(INVALID) }
+    Ok(())
+}
+
+// A pooled worker cannot retain a data-stack slice across suspension.
+// The current layer and leaf paths live in the worker's own backend slot.
+static var FOLDER: [[u8; ..1024]; MAX] = [[]; MAX]
+static var TARGET: [[u8; ..1024]; MAX] = [[]; MAX]
+
+fn joined_path(out: &mut [u8; ..1024], parent: &[u8], name: &[u8]) -> Result<(), Errno> {
+    // POSIX permits backslashes in filenames. os.path treats them as
+    // separators even on POSIX, so decline ambiguous template names.
+    if name.len() == 0 || path.is_abs(name) || str.find(name, b'\\').is_some() { return Err(INVALID) }
+    var parts = str.split(name, b'/')
+    while let Some(part) = parts.next() {
+        if str.eq(part, "..") || str.eq(part, ".") { return Err(INVALID) }
+    }
+    // The leaf is relative and nonempty. Match os.path.join's separator
+    // rules and leave room for the directory walker's trailing NUL.
+    let sep = parent.len() != 0 && parent[parent.len() - 1] != b'/' && parent[parent.len() - 1] != b'\\'
+    let overhead: usize = if sep { 1 } else { 0 }
+    if parent.len() + overhead + name.len() >= 1024 { return Err(Errno { code: sys.ENAMETOOLONG }) }
+    out.clear()
+    out.extend(parent)
+    if sep { out.push(b'/') }
+    out.extend(name)
+    Ok(())
+}
+
+fn file_path(root: &[u8], name: &[u8]) -> Result<[u8; ..1024], Errno> {
+    var full: [u8; ..1024] = []
+    joined_path(&mut full, root, name)?
+    Ok(full)
+}
+
+async fn copy_tree(i: usize, source: &[u8], target: &[u8]) -> Result<(), Errno> {
+    dir.create_all(target)?
+    validate_source(source, target)?
+    var walk = dir.walk(source)?
+    var result: Result<(), Errno> = Ok(())
+    var count: usize = 0
+    loop {
+        let entry = match dir.walk_next(&mut walk) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        let src = dir.walk_path(&walk)
+        let start = if src[source.len()] == b'/' { source.len() + 1 } else { source.len() }
+        result = joined_path(&mut TARGET[i], target, &src[start..src.len()])
+        if result.is_err() { break }
+        result = match entry.kind {
+            dir.Kind.Dir => dir.create_all(&TARGET[i]),
+            dir.Kind.File => await copy_asset(i, src, &TARGET[i]),
+            dir.Kind.Link | dir.Kind.Other => Err(INVALID),
+        }
+        if result.is_err() { break }
+        count += 1
+        if count % 32 == 0 {
+            await timer.after(1.ms())
+            if abort_seed(i) { result = Err(STOPPED); break }
+        }
+    }
+    let _ = dir.walk_close(walk)
+    result
+}
+
+// Names are at most 32 bytes each, the address is at most 47 bytes and
+// the directory fits in 1024. The complete marker fits in 1200 bytes.
+fn marker(i: usize) -> [u8; ..1200] {
+    let d = &LIVE[i]
+    var out: [u8; ..1200] = []
+    out.extend("rift-template-v1\n")
+    out.extend(&d.name)
+    out.push(10)
+    out.extend(&d.address)
+    out.push(10)
+    out.extend(&d.recipe.name)
+    out.push(10)
+    out.extend(if d.policy.storage == Storage.Disposable { "true\n" } else { "false\n" })
+    // Moving a disposable instance or copying a marker must never
+    // transfer authority to recursively remove a different directory.
+    if d.policy.storage == Storage.Disposable || d.recipe.name.len() == 0 { out.extend(&d.directory); out.push(10) }
+    out
+}
+
+fn owned(i: usize) -> bool { owned_at(i, &LIVE[i].directory) }
+
+fn owned_at(i: usize, root: &[u8]) -> bool {
+    match file.lstat(root) {
+        Ok(m) => if m.kind != file.Kind.Dir { return false },
+        Err(_) => return false,
+    }
+    let name = match file_path(root, ".rift-instance") { Ok(p) => p, Err(_) => return false }
+    var f = match regular(&name, sys.O_RDONLY) { Ok(f) => f, Err(_) => return false }
+    var bytes: [u8; 1200] = [0; 1200]
+    let n = file.read_all(&mut f, &mut bytes).unwrap_or(0)
+    let _ = file.close(f)
+    str.eq(&marker(i), &bytes[0..n])
+}
+
+fn absent(folder: &[u8]) -> bool {
+    match file.lstat(folder) { Ok(_) => false, Err(e) => e.code == sys.ENOENT }
+}
+
+fn may_remove(i: usize) -> bool {
+    LIVE[i].policy.storage != Storage.Disposable || absent(&LIVE[i].directory) || owned(i)
+}
+
+fn remove_entry(name: &[u8], kind: dir.Kind) -> Result<(), Errno> {
+    if kind == dir.Kind.Dir { return dir.remove(name) }
+    match file.remove(name) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // Directory reparse points on Windows are removed as directories.
+            if kind == dir.Kind.Link && dir.remove(name).is_ok() { return Ok(()) }
+            Err(e)
+        }
+    }
+}
+
+struct Removal { name: [u8; ..1024], kind: dir.Kind }
+
+// Removing a child can invalidate the directory position that the walker
+// uses when returning from another subtree. Close the walk before changing
+// anything, then start a new one if there were more than 64 entries.
+fn remove_batch(folder: &[u8], marked: bool) -> Result<bool, Errno> {
+    if file.lstat(folder)?.kind != file.Kind.Dir { return Err(INVALID) }
+    var walk = dir.walk_contents_first(folder)?
+    var result: Result<(), Errno> = Ok(())
+    var pending: [Removal; ..64] = []
+    while pending.len() < 64 {
+        let entry = match dir.walk_next(&mut walk) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        if marked && entry.depth == 1 && str.eq(dir.walk_name(&walk), ".rift-instance") { continue }
+        var item = Removal { name: [], kind: entry.kind }
+        item.name.extend(dir.walk_path(&walk))
+        pending.push(item)
+    }
+    dir.walk_close(walk)?
+    result?
+    for i in 0..pending.len() { remove_entry(&pending[i].name, pending[i].kind)? }
+    Ok(pending.len() == 64)
+}
+
+// Keep the ownership marker until all other entries have been removed
+// so that an interrupted disposable removal can be resumed.
+async fn remove_tree(folder: &[u8], marked: bool) -> Result<(), Errno> {
+    while remove_batch(folder, marked)? { await timer.after(1.ms()) }
+    if marked { remove_marker(folder)? }
+    dir.remove(folder)
+}
+
+fn remove_marker(folder: &[u8]) -> Result<(), Errno> {
+    file.remove(&file_path(folder, ".rift-instance")?)
+}
+
+async fn remove_disposable(i: usize) {
+    if LIVE[i].policy.storage != Storage.Disposable || absent(&LIVE[i].directory) { return }
+    if !owned(i) {
+        if SERVERS[i].error.len() == 0 { record(i, "instance marker changed, retaining files") }
+        return
+    }
+    if let Err(e) = await remove_tree(&LIVE[i].directory, true) {
+        if SERVERS[i].error.len() == 0 { report(i, "removing instance", e) }
+    }
+}
+
+fn property(line: &[u8], key: &[u8]) -> bool {
+    let s = str.trim_start(line)
+    if !str.starts_with(s, key) { return false }
+    if s.len() == key.len() { return true }
+    let c = s[key.len()]
+    c == b'=' || c == b':' || str.is_blank(c)
+}
+
+fn properties(i: usize) -> Result<(), Errno> {
+    let d = &LIVE[i]
+    let name = file_path(&SERVERS[i].workdir, "server.properties")?
+    var old: [u8; >..] = []
+    if !absent(&name) {
+        let metadata = file.lstat(&name)?
+        if metadata.kind != file.Kind.File || metadata.size > 1048576 { return Err(INVALID) }
+        let _ = file.read_to(&name, &mut old)?
+    }
+    var data: [u8; >..] = []
+    var lines = str.lines(&old)
+    while let Some(line) = lines.next() {
+        if property(line, "server-port") || property(line, "server-ip") || property(line, "online-mode") ||
+            property(line, "prevent-proxy-connections") || d.recipe.map.len() > 0 && property(line, "level-name") { continue }
+        data.extend(line)
+        data.push(10)
+    }
+    let ip = config.host_part(&d.address).unwrap()
+    fmt.push(&mut data, "\nserver-ip={}\nserver-port={}\nonline-mode=false\nprevent-proxy-connections=false\n", ip, config.BACKENDS[i].addr.port)
+    if d.recipe.map.len() > 0 { data.extend("level-name=world\n") }
+    file.write_atomic_mode(&name, &data, 0x180)
+}
+
+async fn seed(i: usize) -> Result<(), Errno> {
+    let r = &LIVE[i].recipe
+    let dest = &SERVERS[i].workdir
+    var layers = str.split(&r.layers, 0)
+    while let Some(root) = layers.next() {
+        if root.len() > 0 { await copy_tree(i, root, dest)? }
+    }
+    if r.jar.len() > 0 {
+        joined_path(&mut TARGET[i], dest, "server.jar")?
+        await copy_asset(i, &r.jar, &TARGET[i])?
+    }
+    if r.plugins.len() > 0 {
+        joined_path(&mut FOLDER[i], dest, "plugins")?
+        dir.create_all(&FOLDER[i])?
+        var plugins = str.split(&r.plugins, 0)
+        while let Some(plugin) = plugins.next() {
+            if plugin.len() == 0 { continue }
+            let m = file.lstat(plugin)?
+            if m.kind == file.Kind.Dir {
+                await copy_tree(i, plugin, &FOLDER[i])?
+            } else {
+                joined_path(&mut TARGET[i], &FOLDER[i], path.basename(plugin))?
+                await copy_asset(i, plugin, &TARGET[i])?
+            }
+        }
+    }
+    if r.map.len() > 0 {
+        joined_path(&mut FOLDER[i], dest, "world")?
+        await copy_tree(i, &r.map, &FOLDER[i])?
+    }
+    finish_seed(i)
+}
+
+// Keep the path and marker buffers out of the pooled supervisor frame.
+fn finish_seed(i: usize) -> Result<(), Errno> {
+    properties(i)?
+    let dest = &SERVERS[i].workdir
+    if LIVE[i].recipe.eula {
+        file.write_atomic_mode(&file_path(dest, "eula.txt")?, "eula=true\n", 0x180)?
+    }
+    file.write_atomic_mode(&file_path(dest, ".rift-instance")?, &marker(i), 0x180)
+}
+
+fn stage(i: usize, ephemeral: bool) -> Result<(), Errno> {
+    let folder = &LIVE[i].directory
+    let parent: &[u8] = if ephemeral { &folder[0..folder.len()] } else { path.dirname(folder) }
+    dir.create_all(parent)?
+    if file.lstat(parent)?.kind != file.Kind.Dir { return Err(INVALID) }
+    var temporary: [u8; >..] = []
+    temp.create_dir_in(parent, ".rift-run-", &mut temporary)?
+    SERVERS[i].workdir.extend(&temporary)
+    SERVERS[i].temporary = true
+    Ok(())
+}
+
+async fn provision(i: usize) -> Result<(), Errno> {
+    let d = &LIVE[i]
+    if d.recipe.name.len() == 0 {
+        if d.group.slots > 0 { dir.create_all(&d.directory)? }
+        let m = file.lstat(&d.directory)?
+        if m.kind != file.Kind.Dir { return Err(Errno { code: sys.ENOTDIR }) }
+        SERVERS[i].workdir = d.directory
+        return Ok(())
+    }
+    let ephemeral = d.policy.storage == Storage.Ephemeral
+    if !ephemeral && !absent(&d.directory) {
+        if !owned(i) { return Err(CONFLICT) }
+        SERVERS[i].workdir = d.directory
+        return Ok(())
+    }
+    stage(i, ephemeral)?
+    await seed(i)?
+    if abort_seed(i) { return Err(STOPPED) }
+    if !ephemeral {
+        if !absent(&d.directory) { return Err(CONFLICT) }
+        file.rename(&SERVERS[i].workdir, &d.directory)?
+        SERVERS[i].workdir = d.directory
+        SERVERS[i].temporary = false
+    }
+    Ok(())
+}
+
+async fn clean_workdir(i: usize) {
+    if SERVERS[i].temporary {
+        if let Err(e) = await remove_tree(&SERVERS[i].workdir, false) { report(i, "removing temporary game directory", e) }
+        SERVERS[i].temporary = false
+    }
+    SERVERS[i].workdir = []
+}

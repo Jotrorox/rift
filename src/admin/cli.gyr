@@ -1,0 +1,169 @@
+// Operator requests are always loopback. A bearer token is read from the
+// environment, never from argv, a URL, or the user's configuration source.
+use config
+use encoding.hex
+use exec.full.with_timeout
+use fmt
+use http
+use os
+use os.env
+use os.socket
+use os.socket.tcp
+use os.stdio
+use plugins
+use str
+
+const HELP: &[u8] = "usage: rift admin [--address HOST:PORT] [--token-env NAME] COMMAND\n\n  status | players | servers | groups | metrics [json] | plugins [restart COMPONENT] | audit\n  plugins run COMMAND [args] | plugins http GET ID /PATH | plugins http POST ID /PATH [FILE]\n  maintenance on|off | drain SERVER on|off | reload | shutdown\n  transfer PLAYER SERVER | message PLAYER TEXT | kick PLAYER REASON\n  broadcast TEXT | start SERVER | stop SERVER | restart SERVER\n  console SERVER COMMAND | logs SERVER | create GROUP | remove SERVER\n  backup SERVER | backups [SERVER] | restore SERVER [latest|ID]\n  group start|stop GROUP | perms [COMMAND] | bus [COMMAND] | cluster [COMMAND]\n  config | history | config validate FILE | config save FILE CURRENT_REVISION\n  config rollback REVISION CURRENT_REVISION\n\nThe default address is 127.0.0.1:9091 and the default token variable is RIFT_ADMIN_TOKEN.\n"
+
+fn usage_cli() -> i32 { stdio.err(HELP); 2 }
+
+fn arg_at(index: usize, out: &mut [u8; ..MAX_LINE]) -> bool {
+    if env.arg_len(index).unwrap_or(MAX_LINE + 1) > MAX_LINE { return false }
+    var buf: [u8; MAX_LINE] = [0; MAX_LINE]
+    let n = match env.arg(index, &mut buf) { Some(n) => n, None => return false }
+    out.extend(&buf[0..n])
+    true
+}
+
+async fn send_command(addr: socket.SocketAddr, verb: http.Method, route: &[u8], headers: &[u8], body: &[u8]) -> i32 {
+    var sock = match await tcp.connect(addr) {
+        Ok(s) => s,
+        Err(e) => {
+            fmt.eprintln("rift: cannot connect to {}: {}", addr, os.strerror(e))
+            return 1
+        }
+    }
+    let host = socket.display_socket_addr(&addr)
+    await http.request(&mut sock, verb, host.bytes(), route, "text/plain; charset=utf-8", body, headers)
+    let result = await print_response(&mut sock)
+    sock.close()
+    result
+}
+
+async fn print_response(sock: &mut tcp.TcpStream) -> i32 {
+    var reader = http.reader()
+    var head: [u8; 8192] = [0; 8192]
+    let res = match await http.read_response_head(sock, &mut reader, &mut head) {
+        Ok(v) => v,
+        Err(_) => { stdio.err("rift: no valid response from the admin service\n"); return 1 }
+    }
+    let success = res.status >= 200 && res.status < 300
+    var buffer: [u8; 4096] = [0; 4096]
+    var last: u8 = 0
+    loop {
+        let n = match await http.read_body(sock, &mut reader, &mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => { stdio.err("rift: incomplete admin response\n"); return 1 }
+        }
+        if success { stdio.out(&buffer[0..n]) } else { stdio.err(&buffer[0..n]) }
+        last = buffer[n - 1]
+    }
+    if last != 10 { if success { stdio.out("\n") } else { stdio.err("\n") } }
+    if success { 0 } else { 1 }
+}
+
+pub async fn cli() -> i32 {
+    var addr = socket.localhost(9091)
+    var key: [u8; ..255] = []
+    key.extend("RIFT_ADMIN_TOKEN")
+    var index: usize = 2
+    let count = env.count()
+    while index < count {
+        var option: [u8; ..MAX_LINE] = []
+        if !arg_at(index, &mut option) { return usage_cli() }
+        if str.eq(&option, "--help") || str.eq(&option, "-h") { stdio.out(HELP); return 0 }
+        if !str.starts_with(&option, "--") { break }
+        var value: [u8; ..MAX_LINE] = []
+        if !arg_at(index + 1, &mut value) || value.len() == 0 { return usage_cli() }
+        if str.eq(&option, "--address") {
+            addr = match config.address(&value) { Some(a) => a, None => return usage_cli() }
+            if !loopback(addr) || addr.port == 0 {
+                stdio.err("rift: admin requires a loopback address and a nonzero port\n")
+                return 2
+            }
+        } else if str.eq(&option, "--token-env") && value.len() <= 255 {
+            key = []
+            key.extend(&value)
+        } else {
+            return usage_cli()
+        }
+        index += 2
+    }
+    if index == count { return usage_cli() }
+    var token: [u8; MAX_TOKEN + 1] = [0; MAX_TOKEN + 1]
+    let n = env.get(&key, &mut token).unwrap_or(0)
+    if n > MAX_TOKEN || !valid_token(&token[0..n]) {
+        fmt.eprintln("rift: set {} to the operator token (32 to 1024 printable non-space ASCII bytes)", &key)
+        return 2
+    }
+    var headers: [u8; ..MAX_TOKEN + 128] = []
+    headers.extend("Authorization: Bearer ")
+    headers.extend(&token[0..n])
+    headers.extend("\r\nConnection: close\r\n")
+    var body: [u8; >..] = []
+    var verb = http.Post
+    var route: [u8; ..MAX_HTTP_PATH + 64] = []
+    var command_name: [u8; ..MAX_LINE] = []
+    if !arg_at(index, &mut command_name) { return usage_cli() }
+    var action: [u8; ..MAX_LINE] = []
+    if count - index > 1 && !arg_at(index + 1, &mut action) { return usage_cli() }
+    if str.eq(&command_name, "plugins") && str.eq(&action, "http") {
+        var method: [u8; ..MAX_LINE] = []
+        var id: [u8; ..MAX_LINE] = []
+        var suffix: [u8; ..MAX_LINE] = []
+        if count - index < 5 || count - index > 6 || !arg_at(index + 2, &mut method) ||
+            !arg_at(index + 3, &mut id) || !plugins.valid_name(&id) || !arg_at(index + 4, &mut suffix) ||
+            !valid_suffix(&suffix) { return usage_cli() }
+        if str.eq(&method, "GET") && count - index == 5 {
+            verb = http.Get
+        } else if str.eq(&method, "POST") {
+            if count - index == 6 {
+                var input: [u8; ..MAX_LINE] = []
+                if !arg_at(index + 5, &mut input) || !read_source(&input, &mut body) || body.len() > MAX_HTTP_BODY {
+                    stdio.err("rift: expected a readable UTF-8 request body file of at most 32 KiB\n")
+                    return 2
+                }
+            }
+        } else { return usage_cli() }
+        route.extend(PLUGIN_HTTP)
+        route.extend(&id)
+        route.extend(&suffix)
+    } else if str.eq(&command_name, "config") && count - index > 1 {
+        var input: [u8; ..MAX_LINE] = []
+        if !arg_at(index + 2, &mut input) { return usage_cli() }
+        if str.eq(&action, "validate") && count - index == 3 {
+            route.extend("/api/config/validate")
+        } else if (str.eq(&action, "save") || str.eq(&action, "rollback")) && count - index == 4 {
+            var revision: [u8; ..MAX_LINE] = []
+            if !arg_at(index + 3, &mut revision) || revision.len() != 64 || !hex.is_valid(&revision) { return usage_cli() }
+            headers.extend("If-Match: \"")
+            headers.extend(&revision)
+            headers.extend("\"\r\n")
+            if str.eq(&action, "rollback") {
+                if input.len() != 64 || !hex.is_valid(&input) { return usage_cli() }
+                route.extend("/api/config/rollback")
+                body.extend(&input)
+            } else {
+                route.extend("/api/config")
+                verb = http.Put
+            }
+        } else { return usage_cli() }
+        if !str.eq(&action, "rollback") && !read_source(&input, &mut body) {
+            stdio.err("rift: expected a readable UTF-8 configuration file of at most 256 KiB\n")
+            return 2
+        }
+    } else {
+        route.extend("/api/command")
+        for i in index..count {
+            if i != index { body.push(b' ') }
+            if body.len() > MAX_LINE || env.arg_len(i).unwrap_or(MAX_LINE + 1) > MAX_LINE - body.len() ||
+                env.arg_to(i, &mut body).is_none() { return usage_cli() }
+        }
+        if !valid_line(&body) { return usage_cli() }
+    }
+    match await with_timeout(20.s(), send_command(addr, verb, &route, &headers, &body)) {
+        Ok(code) => code,
+        Err(_) => { stdio.err("rift: admin request timed out, check the operation's status before retrying\n"); 1 }
+    }
+}

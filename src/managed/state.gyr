@@ -1,0 +1,193 @@
+// Service registrations are optional durable state. The adjacent lock is
+// independent of the snapshot inode, which is replaced on every commit.
+// A command records its intent before the worker can act on it.
+use config
+use encoding.json
+use fmt
+use hal.host.Errno
+use hal.timer
+use lua
+use os
+use os.dir
+use os.file
+use os.path
+use os.sys
+use str
+use wire
+
+// Even if every slot is mid-removal, each record fits a JSON-escaped
+// path (960 bytes before escaping) and the bounded registration fields.
+const MAX_STATE: usize = 160 * 1024
+static var STATE_BYTES: [u8; MAX_STATE + 1] = [0; MAX_STATE + 1]
+static var STATE: [u8; ..1024] = []
+static var NEXT_STATE: [u8; ..1024] = []
+static var STARTUP: u8 = 0
+static var DONE: bool = false
+
+struct Registration { known: bool, active: bool, disabled: bool, paused: bool, removing: bool }
+const UNSET: Registration = Registration { known: false, active: false, disabled: false, paused: false, removing: false }
+static var SAVED: [Registration; MAX] = [UNSET; MAX]
+
+enum Change { Current, Start, Stop, Resume, Pause, Add, Remove, Purge }
+
+fn change_at(i: usize, target: usize, change: Change) -> Registration {
+    let s = &SERVERS[i]
+    var r = Registration { known: true, active: s.active, disabled: s.disabled, paused: s.paused, removing: s.removing }
+    if i == target {
+        match change {
+            Change.Current => {}
+            Change.Start => { r.disabled = false }
+            Change.Stop => { r.disabled = true }
+            Change.Resume => { r.paused = false }
+            Change.Pause => { r.paused = true }
+            Change.Add => { r.active = true; r.disabled = false }
+            Change.Remove => {
+                r.active = false
+                r.disabled = true
+                r.removing = LIVE[i].policy.storage == Storage.Disposable
+            }
+            Change.Purge => { r.removing = false }
+        }
+    }
+    if group_base(i) == target && r.active {
+        if change == Change.Resume { r.disabled = false }
+        if change == Change.Pause { r.disabled = true }
+    }
+    r
+}
+
+fn persist(target: usize, change: Change) -> bool {
+    if STATE.len() == 0 { return true }
+    // Ordinary named backends restart from configuration.
+    if target < MAX && LIVE[target].group.slots == 0 { return true }
+    var out: [u8; >..] = []
+    out.extend("{\"version\":1,\"slots\":[")
+    var count: usize = 0
+    for i in 0..config.NBACKENDS {
+        let d = &LIVE[i]
+        if d.group.slots == 0 { continue }
+        if count > 0 { out.push(b',') }
+        count += 1
+        let r = change_at(i, target, change)
+        fmt.push(&mut out, "{{\"name\":\"{}\",\"group\":\"{}\",\"port\":{},", &d.name, &LIVE[d.group.first].name, config.BACKENDS[i].addr.port)
+        fmt.push(&mut out, "\"active\":{},\"disabled\":{},\"paused\":{},\"removing\":{}", r.active, r.disabled, r.paused, r.removing)
+        if r.removing {
+            out.extend(",\"pending_directory\":\"")
+            wire.put_escaped(&mut out, &d.directory)
+            out.push(b'"')
+        }
+        out.push(b'}')
+    }
+    fmt.push(&mut out, "],\"slot_count\":{}}}\n", count)
+    if out.len() > MAX_STATE { return false }
+    if let Err(e) = file.write_atomic_mode(&STATE, &out, 0x180) {
+        fmt.eprintln("rift: cannot save managed_state: {}", os.strerror(e))
+        return false
+    }
+    true
+}
+
+fn read_record(v: json.Value) -> bool {
+    let label = json.get(v, "name").as_str().unwrap_or("")
+    let i = config.backend(label).unwrap_or(config.NONE)
+    if i == config.NONE || SAVED[i].known { return false }
+    let g = NEXT[i].group
+    if g.slots == 0 || !json.eq(json.get(v, "group"), &NEXT[g.first].name) { return false }
+    if json.get(v, "port").as_u16().unwrap_or(0) != config.BACKENDS[i].addr.port { return false }
+    let active = match json.get(v, "active").as_bool() { Some(b) => b, None => return false }
+    let disabled = match json.get(v, "disabled").as_bool() { Some(b) => b, None => return false }
+    let paused = match json.get(v, "paused").as_bool() { Some(b) => b, None => return false }
+    let removing = match json.get(v, "removing").as_bool() { Some(b) => b, None => return false }
+    if paused && i != g.first { return false }
+    if removing && (active || !disabled || NEXT[i].policy.storage != Storage.Disposable ||
+        !json.eq(json.get(v, "pending_directory"), &NEXT[i].directory)) { return false }
+    SAVED[i] = Registration { known: true, active: active, disabled: disabled, paused: paused, removing: removing }
+    true
+}
+
+fn load_state(name: &[u8]) -> bool {
+    SAVED = [UNSET; MAX]
+    if absent(name) { return true }
+    var f = match regular(name, sys.O_RDONLY) { Ok(f) => f, Err(_) => return false }
+    let n = file.read_all(&mut f, &mut STATE_BYTES).unwrap_or(0)
+    let _ = file.close(f)
+    if n == 0 || n > MAX_STATE { return false }
+    var nodes: [json.Node; 1600] = [json.NODE; 1600]
+    let obj = match json.parse(&STATE_BYTES[0..n], &mut nodes) { Ok(v) => v, Err(_) => return false }
+    let entries = obj.get("slots")
+    if obj.get("version").as_u32() != Some(1) || !entries.is_array() { return false }
+    var it = entries.iter()
+    var count: u32 = 0
+    while let Some(record) = it.next() {
+        if !read_record(record) { return false }
+        count += 1
+    }
+    obj.get("slot_count").as_u32() == Some(count)
+}
+
+// Read only during validation. Startup re-reads under the exclusive lock.
+fn check_state(m: &mut lua.VM, t: lua.HostValue) -> Result<(), lua.Error> {
+    let setting = value(m, t, "managed_state", "")?
+    NEXT_STATE = []
+    if setting.len() > 0 { NEXT_STATE = resolved(&setting)? }
+    if CONFIGURED {
+        if !str.eq(&NEXT_STATE, &STATE) { return Err(invalid("changing managed_state requires a restart", "")) }
+    } else if NEXT_STATE.len() > 0 && !load_state(&NEXT_STATE) {
+        return Err(invalid("unreadable, corrupt or incompatible managed_state", ""))
+    }
+    Ok(())
+}
+
+fn acquire() -> Result<file.File, Errno> {
+    dir.create_all(path.dirname(&STATE))?
+    // resolved() limits STATE to 960 bytes, leaving room for the suffix.
+    var label = STATE
+    label.extend(".lock")
+    let f = regular(&label, sys.O_CREAT | sys.O_RDWR)?
+    if file.try_lock(&f).unwrap_or(false) { return Ok(f) }
+    let _ = file.close(f)
+    Err(Errno { code: sys.EAGAIN })
+}
+
+fn recover() -> bool {
+    if !load_state(&STATE) {
+        fmt.eprintln("rift: cannot restore managed_state")
+        return false
+    }
+    for i in 0..config.NBACKENDS {
+        let r = SAVED[i]
+        if !r.known { continue }
+        if r.removing && (!may_remove(i) || !port_free(i)) {
+            fmt.eprintln("rift: cannot safely finish retiring {}", &LIVE[i].name)
+            return false
+        }
+        let s = &mut SERVERS[i]
+        s.active = r.active
+        s.disabled = r.disabled
+        s.paused = r.paused
+        s.removing = r.removing
+        s.start = r.active && !r.disabled && (LIVE[i].group.scale || LIVE[i].policy.autostart)
+    }
+    persist(config.NONE, Change.Current)
+}
+
+pub async fn ready() -> bool {
+    while STARTUP == 0 { await timer.after(5.ms()) }
+    STARTUP == 1
+}
+
+pub async fn run() {
+    if STATE.len() == 0 {
+        await run_workers()
+    } else {
+        match acquire() {
+            Ok(lock) => {
+                if recover() { await run_workers() }
+                let _ = file.close(lock)
+            }
+            Err(e) => fmt.eprintln("rift: cannot exclusively lock managed_state: {}", os.strerror(e)),
+        }
+    }
+    if STARTUP == 0 { STARTUP = 2 }
+    DONE = true
+}

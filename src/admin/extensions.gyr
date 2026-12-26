@@ -1,0 +1,87 @@
+// The operator service authenticates before calling these functions. Only
+// the actor name and explicit command/route data may cross into a plugin.
+use config
+use control
+use http
+use mem
+use plugins
+use str
+use str.utf8
+
+const PLUGIN_HTTP: &[u8] = "/api/plugins/"
+const MAX_HTTP_PATH: usize = 2048
+const MAX_HTTP_BODY: usize = 32768
+const MAX_PLUGIN_LINE: usize = 1024
+
+fn valid_suffix(path: &[u8]) -> bool {
+    if path.len() == 0 || path.len() > MAX_HTTP_PATH || path[0] != b'/' || !utf8.valid(path) { return false }
+    for c in path { if c < 33 || c == 127 || c == b'#' { return false } }
+    true
+}
+
+fn extension_busy() -> bool {
+    !control.READY || control.DRAINING || config.PENDING || config.RESTARTING_COMPONENT || SAVING
+}
+
+fn console_reply(status: u16, text: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    if status < 200 || status >= 300 { return fail(reply, status, text) }
+    var out: [u8; >..] = []
+    let _ = reply_text(&mut out, true, text)
+    if mem.try_extend(reply, &out).is_err() { return 503 }
+    status
+}
+
+async fn extension_command(who: &Actor, line: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    let (name, _) = words(line)
+    let code = if who.grants & EXECUTE == 0 {
+        fail(reply, 403, "Permission denied.")
+    } else if name.len() == 0 {
+        fail(reply, 400, "Use plugins run COMMAND [arguments].")
+    } else if line.len() > MAX_PLUGIN_LINE {
+        fail(reply, 413, "A plugin command is limited to 1024 bytes including arguments.")
+    } else if extension_busy() {
+        fail(reply, 503, "Plugin callbacks are temporarily unavailable.")
+    } else {
+        var result = mem.empty<u8>()
+        let status = await plugins.run(&who.name, line, &mut result)
+        let code = console_reply(status, mem.values(&result), reply)
+        let _ = mem.release(result)
+        code
+    }
+    audit(who, "plugin_command", name, code)
+    code
+}
+
+async fn extension_http(who: &Actor, req: &http.MessageHead, body: &[u8], reply: &mut mem.Buffer<u8>, plain: &mut bool) -> u16 {
+    let resource = &req.path[PLUGIN_HTTP.len()..req.path.len()]
+    let (id, tail) = str.split_once(resource, b'/').unwrap_or((resource, ""))
+    let method: &[u8] = if req.method == http.Get { "GET" } else if req.method == http.Post { "POST" } else { "" }
+    let code = if who.grants & HTTP_EXTENSION == 0 {
+        fail(reply, 403, "Permission denied.")
+    } else if method.len() == 0 {
+        fail(reply, 405, "Plugin routes support GET and POST.")
+    } else if !plugins.valid_name(id) {
+        fail(reply, 400, "Invalid plugin route name.")
+    } else if 1 + tail.len() + (if req.query.len() == 0 { 0 } else { 1 + req.query.len() }) > MAX_HTTP_PATH {
+        fail(reply, 413, "The plugin path and query exceed 2048 bytes.")
+    } else if !utf8.valid(body) {
+        fail(reply, 400, "The plugin body must use UTF-8.")
+    } else if extension_busy() {
+        fail(reply, 503, "Plugin callbacks are temporarily unavailable.")
+    } else {
+        // The HTTP reader splits at '?' but keeps the original escaping.
+        var suffix: [u8; ..MAX_HTTP_PATH] = [b'/']
+        suffix.extend(tail)
+        if req.query.len() != 0 { suffix.push(b'?'); suffix.extend(req.query) }
+        if !valid_suffix(&suffix) {
+            fail(reply, 400, "Invalid plugin request path.")
+        } else {
+            let (status, json) = await plugins.request(&who.name, id, method, &suffix, body, reply)
+            plain = !json
+            status
+        }
+    }
+    let action: &[u8] = if req.method == http.Get { "plugin_get" } else if req.method == http.Post { "plugin_post" } else { "plugin_http" }
+    audit(who, action, id, code)
+    code
+}

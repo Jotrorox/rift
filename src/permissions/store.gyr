@@ -1,0 +1,344 @@
+// The executor calls this module synchronously. A mutation is prepared in
+// the other bank and can be discarded on any validation or I/O error.
+use str
+use os.clock
+
+const GROUPS: usize = 512
+const USERS: usize = 16384
+const NODES: usize = 8192
+const TRACKS: usize = 64
+const ACCESS: usize = 256
+const NO: usize = 65535
+const MAX_NAME: usize = 64
+const MAX_TEXT: usize = 256
+const MAX_CONTEXT: usize = 384
+const BUCKETS: usize = 8192
+
+type Name = [u8; ..MAX_NAME]
+type Text = [u8; ..MAX_TEXT]
+
+const CONFIG: u8 = 0
+const STORE: u8 = 1
+const IMPORT: u8 = 2
+
+const PERM: u8 = 0
+const PARENT: u8 = 1
+const PREFIX: u8 = 2
+const SUFFIX: u8 = 3
+const META: u8 = 4
+
+struct Group {
+    name: Name,
+    weight: i32,
+    display: Text,
+    source: u8,
+}
+
+struct User {
+    name: [u8; ..16],
+    uuid: [u8; ..32],
+    primary: Name,
+    source: u8,
+}
+
+// Each bank carries its own name and UUID indexes. Staging a load or an
+// operator edit cannot affect lookups on the running proxy.
+struct Index { heads: [u16; BUCKETS], next: [u16; USERS] }
+const BLANK_INDEX: Index = Index { heads: [0; BUCKETS], next: [0; USERS] }
+
+// owner 0..GROUPS denotes a group, GROUPS+i denotes users[i].
+struct Node {
+    owner: usize,
+    kind: u8,
+    key: Text,
+    allow: bool,
+    priority: i32,
+    text: Text,
+    ctx: Context,
+    exp: u64,
+    source: u8,
+}
+
+struct Track { name: Name, groups: [Name; ..64], source: u8 }
+struct Access {
+    destination: Name,
+    restricted: bool,
+    permission: Text,
+    groups: [Name; ..32],
+    allow: [Name; ..32],
+    deny: [Name; ..32],
+}
+struct Change {
+    revision: u64,
+    time: u64,
+    actor: Name,
+    line: [u8; ..1024],
+}
+
+struct State {
+    path: [u8; ..1024],
+    // Fingerprint of the last successfully read or committed backing image.
+    loaded: bool,
+    backing: [u8; 32],
+    replicated: bool,
+    baseline: [u8; 32],
+    groups: [Group; ..GROUPS],
+    users: [User; ..USERS],
+    names: Index,
+    ids: Index,
+    nodes: [Node; ..NODES],
+    tracks: [Track; ..TRACKS],
+    access: [Access; ..ACCESS],
+    log: [Change; ..128],
+    revision: u64,
+}
+
+const EMPTY: State = State { path: [], loaded: false, backing: [0; 32], replicated: false, baseline: [0; 32],
+    groups: [], users: [], names: BLANK_INDEX, ids: BLANK_INDEX,
+    nodes: [], tracks: [], access: [], log: [], revision: 0 }
+static var STATES: [State; 2] = [EMPTY; 2]
+static var LIVE: usize = 0
+
+pub fn revision() -> u64 { STATES[LIVE].revision }
+
+fn now() -> u64 { clock.realtime_ns() / 1000000000 }
+
+fn fresh(s: &mut State) {
+    s.path.clear()
+    s.loaded = false
+    s.backing = [0; 32]
+    s.replicated = false
+    s.baseline = [0; 32]
+    s.groups.clear()
+    s.users.clear()
+    s.names = BLANK_INDEX
+    s.ids = BLANK_INDEX
+    s.nodes.clear()
+    s.tracks.clear()
+    s.access.clear()
+    s.log.clear()
+    s.revision = 0
+    var g = Group { name: [], weight: 0, display: [], source: STORE }
+    g.name.extend("default")
+    s.groups.push(g)
+}
+
+fn copy_state(dst: &mut State, src: &State) {
+    dst.path = src.path
+    dst.loaded = src.loaded
+    dst.backing = src.backing
+    dst.replicated = src.replicated
+    dst.baseline = src.baseline
+    dst.groups.clear()
+    dst.users.clear()
+    dst.names = src.names
+    dst.ids = src.ids
+    dst.nodes.clear()
+    dst.tracks.clear()
+    dst.access.clear()
+    dst.log.clear()
+    for i in 0..src.groups.len() { dst.groups.push(src.groups[i]) }
+    for i in 0..src.users.len() { dst.users.push(src.users[i]) }
+    for i in 0..src.nodes.len() { dst.nodes.push(src.nodes[i]) }
+    for i in 0..src.tracks.len() { dst.tracks.push(src.tracks[i]) }
+    for i in 0..src.access.len() { dst.access.push(src.access[i]) }
+    for i in 0..src.log.len() { dst.log.push(src.log[i]) }
+    dst.revision = src.revision
+}
+
+fn equal(a: &[u8], b: &[u8]) -> bool { str.cmp(a, b) == str.Ordering.Equal }
+
+fn valid_name(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > MAX_NAME { return false }
+    for c in s {
+        if !(str.is_alnum(c) || c == b'.' || c == b'_' || c == b'-') { return false }
+    }
+    true
+}
+
+fn valid_username(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 16 { return false }
+    for c in s { if !str.is_alnum(c) && c != b'_' { return false } }
+    true
+}
+
+fn uuid(s: &[u8]) -> Option<[u8; ..32]> {
+    if s.len() != 32 && s.len() != 36 { return None }
+    var id: [u8; ..32] = []
+    for i, c in s {
+        if s.len() == 36 && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if c != b'-' { return None }
+        } else {
+            if !str.is_hex(c) { return None }
+            id.push(str.lower(c))
+        }
+    }
+    Some(id)
+}
+
+fn normalized(s: &[u8]) -> Name {
+    var name: Name = []
+    for c in s { name.push(str.lower(c)) }
+    name
+}
+
+fn lower_text(s: &[u8]) -> Text {
+    var text: Text = []
+    for c in s { text.push(str.lower(c)) }
+    text
+}
+
+fn valid_node(key: &[u8]) -> bool {
+    if key.len() == 0 || key.len() > MAX_TEXT { return false }
+    var segment = false
+    for i, c in key {
+        if c == b'*' { return !segment && i + 1 == key.len() }
+        if c == b'.' {
+            if !segment { return false }
+            segment = false
+        } else {
+            if !str.is_alnum(c) && c != b':' && c != b'_' && c != b'-' { return false }
+            segment = true
+        }
+    }
+    segment
+}
+
+fn group(s: &State, name: &[u8]) -> usize {
+    for i in 0..s.groups.len() {
+        if str.eq_ignore_case(&s.groups[i].name, name) { return i }
+    }
+    NO
+}
+
+fn track(s: &State, name: &[u8]) -> usize {
+    for i in 0..s.tracks.len() {
+        if str.eq_ignore_case(&s.tracks[i].name, name) { return i }
+    }
+    NO
+}
+
+fn ensure_user(s: &mut State, player: &[u8]) -> usize {
+    let owner = user(s, player)
+    if owner != NO { return owner }
+    if s.users.len() == USERS { return NO }
+    var u = User { name: [], uuid: [], primary: [], source: STORE }
+    if let Some(id) = uuid(player) { u.uuid = id } else if valid_username(player) { u.name.extend(player) } else { return NO }
+    s.users.push(u)
+    let i = s.users.len() - 1
+    link_user(&mut s.names, &u.name, i)
+    link_user(&mut s.ids, &u.uuid, i)
+    GROUPS + i
+}
+
+fn ensure_group(s: &mut State, name: &[u8], source: u8) -> usize {
+    if !valid_name(name) { return NO }
+    let i = group(s, name)
+    if i != NO { return i }
+    if s.groups.len() == GROUPS { return NO }
+    s.groups.push(Group { name: normalized(name), weight: 0, display: [], source: source })
+    s.groups.len() - 1
+}
+
+fn node(owner: usize, kind: u8, source: u8) -> Node {
+    Node { owner: owner, kind: kind, key: [], allow: true, priority: 0, text: [], ctx: GLOBAL, exp: 0, source: source }
+}
+
+fn node_index(s: &State, n: &Node) -> usize {
+    for i in 0..s.nodes.len() {
+        let cur = &s.nodes[i]
+        if cur.owner == n.owner && cur.kind == n.kind && cur.priority == n.priority &&
+            equal(&cur.key, &n.key) && equal(&cur.ctx.text, &n.ctx.text) { return i }
+    }
+    NO
+}
+
+// A conflicting runtime write must never make a configuration rule disappear.
+fn put(s: &mut State, n: Node) -> bool {
+    let i = node_index(s, &n)
+    if i == NO {
+        if s.nodes.len() == NODES { return false }
+        s.nodes.push(n)
+    } else {
+        if s.nodes[i].source == CONFIG && n.source != CONFIG { return false }
+        s.nodes[i] = n
+    }
+    true
+}
+
+fn remove_node(s: &mut State, i: usize) {
+    for j in i + 1..s.nodes.len() { s.nodes[j - 1] = s.nodes[j] }
+    let _ = s.nodes.pop()
+}
+
+fn expires(a: u64, b: u64) -> u64 {
+    if a == 0 { b } else if b == 0 { a } else { a.min(b) }
+}
+
+fn remove_group(s: &mut State, owner: usize) {
+    var keep: usize = 0
+    for i in 0..s.nodes.len() {
+        let who = s.nodes[i].owner
+        if who == owner { continue }
+        if i != keep { s.nodes[keep] = s.nodes[i] }
+        if who > owner && who < GROUPS { s.nodes[keep].owner -= 1 }
+        keep += 1
+    }
+    while s.nodes.len() > keep { let _ = s.nodes.pop() }
+    for i in owner + 1..s.groups.len() { s.groups[i - 1] = s.groups[i] }
+    let _ = s.groups.pop()
+}
+
+fn remove_track(s: &mut State, i: usize) {
+    for j in i + 1..s.tracks.len() { s.tracks[j - 1] = s.tracks[j] }
+    let _ = s.tracks.pop()
+}
+
+fn drop_source(s: &mut State, source: u8) {
+    if source == CONFIG { s.access.clear() }
+    var keep: usize = 0
+    var needed: [bool; GROUPS] = [false; GROUPS]
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].source == source { continue }
+        if s.nodes[i].owner < GROUPS { needed[s.nodes[i].owner] = true }
+        if i != keep { s.nodes[keep] = s.nodes[i] }
+        keep += 1
+    }
+    while s.nodes.len() > keep { let _ = s.nodes.pop() }
+    for i in (0..s.groups.len()).rev() {
+        if s.groups[i].source != source { continue }
+        if i == 0 || needed[i] {
+            s.groups[i].source = STORE
+            s.groups[i].weight = 0
+            s.groups[i].display = []
+        } else { remove_group(s, i) }
+    }
+    for i in 0..s.users.len() {
+        if s.users[i].source == source {
+            s.users[i].primary = []
+            s.users[i].source = STORE
+        }
+    }
+    for i in (0..s.tracks.len()).rev() {
+        if s.tracks[i].source == source { remove_track(s, i) }
+    }
+}
+
+fn unique_group(t: &Track, name: &[u8]) -> bool {
+    if !valid_name(name) { return false }
+    for i in 0..t.groups.len() { if str.eq_ignore_case(&t.groups[i], name) { return false } }
+    t.groups.len() < 64
+}
+
+fn kind_of(name: &[u8]) -> Option<u8> {
+    for i in 0..5 { if equal(name, kind_name(i as u8)) { return Some(i as u8) } }
+    None
+}
+
+fn key_valid(kind: u8, name: &[u8]) -> bool {
+    if kind == PERM { return valid_node(name) }
+    if kind == PARENT { return valid_name(name) }
+    if kind != META || name.len() == 0 || name.len() > MAX_TEXT { return false }
+    for c in name { if c < 33 || c == 127 { return false } }
+    true
+}

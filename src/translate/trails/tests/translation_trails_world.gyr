@@ -1,0 +1,199 @@
+use translate
+use wire
+
+fn trails_state_fixture(out: &mut [u8; >..], older: bool, state: i32) {
+    out.push(if older { 0x0a } else { 9 })
+    out.extend(&[0, 0, 0, 0, 0, 0, 0, 0])
+    wire.put_varint(out, state)
+}
+
+#[test]
+fn translation_trails_block_states() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    let before: [i32; 11] = [8826, 8827, 8842, 8843, 8846, 8847, 8966, 8967, 10224, 10225, 24134]
+    let after: [i32; 11] = [8826, 8843, 8858, 8860, 8866, 8883, 9106, 9107, 10364, 10366, 24275]
+    for i in 0..before.len() {
+        var old: [u8; >..] = []
+        var new: [u8; >..] = []
+        trails_state_fixture(&mut old, true, before[i])
+        trails_state_fixture(&mut new, false, after[i])
+        trails_convert(&mut up, true, &old, &new)
+        trails_convert(&mut down, true, &new, &old)
+    }
+    var unknown: [u8; >..] = []
+    trails_state_fixture(&mut unknown, true, 24135)
+    trails_reject(&mut up, true, &unknown)
+    trails_convert(&mut up, true, &[0x66, 9, 10, 0, 3, 97, 98, 99, 0], &[0x69, 9, 10, 0])
+    trails_convert(&mut down, true, &[0x69, 9, 10, 0], &[0x66, 9, 10, 0, 0, 0])
+    trails_convert(&mut down, true, &[0x69, 9, 0], &[0x66, 9, 0])
+    trails_reject(&mut up, true, &[0x66, 9, 10, 0, 1, 0])
+}
+
+fn trails_chunk_fixture(out: &mut [u8; >..], older: bool, palette: usize) {
+    out.push(if older { 0x24 } else { 0x25 })
+    out.extend(&[1, 2, 3, 4, 5, 6, 7, 8, 10])
+    if older { out.extend(&[0, 0]) }
+    out.push(0)
+    var sections: [u8; >..] = []
+    sections.extend(&[0, 0])
+    let value: i32 = if older { 16300 } else { 16441 }
+    if palette == 2 {
+        sections.push(15)
+        wire.put_varint(&mut sections, 1024)
+        let x = value as u64
+        let bits = x | (x << 15) | (x << 30) | (x << 45)
+        for _n in 0..1024 {
+            for j in 0..8 { sections.push((bits >> ((7 - j) * 8) as u64) as u8) }
+        }
+    } else if palette == 1 {
+        sections.extend(&[4, 2, 0])
+        wire.put_varint(&mut sections, value)
+        wire.put_varint(&mut sections, 256)
+        for _n in 0..2048 { sections.push(0x10) }
+    } else {
+        sections.push(0)
+        wire.put_varint(&mut sections, value)
+        sections.push(0)
+    }
+    sections.extend(&[0, 1, 0])
+    if older && palette == 0 { sections.push(0) }
+    wire.put_varint(out, sections.len() as i32)
+    out.extend(&sections)
+    out.extend(&[1, 0, 0, 16, 1, 10])
+    if older { out.extend(&[0, 0]) }
+    out.push(0)
+    out.extend(&[0, 0, 0, 0, 0, 0])
+}
+
+#[test]
+fn translation_trails_chunk_batch() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    for i in 0..3 {
+        var old: [u8; >..] = []
+        var new: [u8; >..] = []
+        trails_chunk_fixture(&mut old, true, i)
+        trails_chunk_fixture(&mut new, false, i)
+        var out: [u8; >..] = []
+        var cuts: [usize; >..] = []
+        translate.batch(&mut up, &old, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+        assert(cuts.len() == 2 && cuts[0] == 1 && cuts[1] == new.len() + 1)
+        assert(out[0] == 0x0d)
+        assert(wire.equal(&out[cuts[0]..cuts[1]], &new))
+        assert(wire.equal(&out[cuts[1]..out.len()], &[0x0c, 1]))
+        trails_convert(&mut down, true, &new, &old)
+        trails_reject(&mut up, true, &old[0..old.len() - 1])
+        trails_reject(&mut down, true, &new[0..new.len() - 1])
+    }
+}
+
+fn trails_spawn_fixture(out: &mut [u8; >..], kind: u8, moving: bool) {
+    out.push(if kind == 0 { 3 } else { 1 })
+    out.push(8)
+    for i in 0..16 { out.push(i as u8) }
+    if kind != 0 { out.push(kind) }
+    for i in 0..24 { out.push(i as u8) }
+    if kind == 0 { out.extend(&[40, 246]) } else {
+        out.extend(&[246, 40])
+        if moving { out.extend(&[50, 0, 0, 0, 0, 100, 0, 0]) } else { out.extend(&[40, 0, 0, 0, 0, 0, 0, 0]) }
+    }
+}
+
+#[test]
+fn translation_trails_players() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    var old: [u8; >..] = []
+    var rest: [u8; >..] = []
+    var moving: [u8; >..] = []
+    trails_spawn_fixture(&mut old, 0, false)
+    trails_spawn_fixture(&mut rest, 122, false)
+    trails_spawn_fixture(&mut moving, 122, true)
+    trails_convert(&mut up, true, &old, &rest)
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut down, &moving, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 2)
+    assert(wire.equal(&out[0..cuts[0]], &old))
+    assert(wire.equal(&out[cuts[0]..cuts[1]], &[0x42, 8, 50]))
+    assert(wire.equal(&out[cuts[1]..out.len()], &[0x54, 8, 0, 0, 0, 100, 0, 0]))
+    for n in 0..moving.len() { trails_reject(&mut down, true, &moving[0..n]) }
+}
+
+#[test]
+fn translation_trails_metadata() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    var display: [u8; >..] = []
+    trails_spawn_fixture(&mut display, 8, false)
+    trails_convert(&mut up, true, &display, &display)
+    trails_convert(&mut down, true, &display, &display)
+    trails_convert(&mut up, true, &[0x52, 8, 14, 0, 3, 255], &[0x54, 8, 15, 0, 3, 255])
+    trails_convert(&mut down, true, &[0x54, 8, 10, 1, 30, 15, 0, 3, 255], &[0x52, 8, 14, 0, 3, 255])
+    trails_convert(&mut down, true, &[0x40, 1, 8], &[0x3e, 1, 8])
+    trails_convert(&mut down, true, &[0x54, 8, 10, 1, 30, 255], &[0x52, 8, 10, 1, 30, 255])
+    trails_convert(&mut up, true, &[0x6c, 8, 1, 5, 14, 3, 1, 10, 0, 0, 0], &[0x6e, 8, 0, 5, 14, 3, 1, 10, 0])
+    trails_convert(&mut down, true, &[0x41, 8, 32], &[0x3f, 8, 33])
+    trails_reject(&mut down, true, &[0x54, 8, 5, 16, 10, 255])
+}
+
+fn trails_sound_fixture(out: &mut [u8; >..], older: bool, id: i32) {
+    out.push(if older { 0x61 } else { 0x63 })
+    wire.put_varint(out, id + 1)
+    if id == -1 {
+        wire.put_string(out, "test:sound")
+        out.extend(&[1, 0x41, 0x80, 0, 0])
+    }
+    out.extend(&[4, 8, 63, 128, 0, 0, 63, 128, 0, 0])
+    out.extend(&[0, 1, 2, 3, 4, 5, 6, 7])
+}
+
+#[test]
+fn translation_trails_audio() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    let before: [i32; 9] = [-1, 1257, 1258, 1401, 1402, 1473, 569, 183, 573]
+    let after: [i32; 9] = [-1, 1257, 1264, 1407, 1413, 1484, 1258, 1263, 1412]
+    for i in 0..before.len() {
+        var old: [u8; >..] = []
+        var new: [u8; >..] = []
+        trails_sound_fixture(&mut old, true, before[i])
+        trails_sound_fixture(&mut new, false, after[i])
+        if i < 6 { trails_convert(&mut up, true, &old, &new) }
+        trails_convert(&mut down, true, &new, &old)
+        trails_reject(&mut down, true, &new[0..new.len() - 1])
+    }
+}
+
+#[test]
+fn translation_trails_attributes() {
+    var down = translate.new(763, 764)
+    var packet: [u8; >..] = [0x6d, 8, 2]
+    wire.put_string(&mut packet, "minecraft:generic.max_absorption")
+    packet.extend(&[0, 0, 0, 0, 0, 0, 0, 0, 1])
+    for n in 0..25 { packet.push(n as u8) }
+    var expected: [u8; >..] = [0x6a, 8, 1]
+    wire.put_string(&mut expected, "minecraft:generic.max_health")
+    expected.extend(&[0x40, 0x34, 0, 0, 0, 0, 0, 0, 0])
+    packet.extend(&expected[3..expected.len()])
+    trails_convert(&mut down, true, &packet, &expected)
+    for n in 0..packet.len() { trails_reject(&mut down, true, &packet[0..n]) }
+}
+
+#[test]
+fn translation_trails_positions() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    var old: [u8; >..] = [0x43, 0, 1, 2, 3, 4, 5, 6, 7, 2]
+    var new: [u8; >..] = [0x45, 0, 1, 2, 3, 4, 5, 6, 7, 2]
+    wire.put_varint(&mut old, (8827 << 12) | 0x234)
+    wire.put_varint(&mut old, (24134 << 12) | 0xefb)
+    wire.put_varint(&mut new, (8843 << 12) | 0x234)
+    wire.put_varint(&mut new, (24275 << 12) | 0xefb)
+    trails_convert(&mut up, true, &old, &new)
+    trails_convert(&mut down, true, &new, &old)
+    trails_convert(&mut up, true,
+        &[0x25, 0, 0, 7, 209, 0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 34, 123, 0],
+        &[0x26, 0, 0, 7, 209, 0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 34, 139, 0])
+}

@@ -1,0 +1,93 @@
+// Names are already restricted to Minecraft's ASCII alphabet. Six bits per
+// character store the exact case-folded name with zero padding. Keeping all
+// 128 UUID bits and every name character avoids approximate identity matches.
+use hal.timer
+use os.clock
+use players
+use str
+use wire
+
+struct Identity { name: [u8; 12], uuid: [u8; 16] }
+const UNCLAIMED: Identity = Identity { name: [0; 12], uuid: [0; 16] }
+
+fn coordinated() -> bool { LIVE.queues || LIVE.claims }
+
+fn packed_name(name: &[u8]) -> [u8; 12] {
+    var out: [u8; 12] = [0; 12]
+    for i in 0..4 {
+        var word: u32 = 0
+        for j in 0..4 {
+            word <<= 6
+            let pos = 4 * i + j
+            if pos >= name.len() { continue }
+            let ch = str.lower(name[pos])
+            if ch >= b'a' && ch <= b'z' {
+                word |= (ch - b'a') as u32 + 1
+            } else if ch >= b'0' && ch <= b'9' {
+                word |= (ch - b'0') as u32 + 27
+            } else {
+                word |= 37
+            }
+        }
+        out[i * 3] = (word >> 16) as u8
+        out[i * 3 + 1] = (word >> 8) as u8
+        out[i * 3 + 2] = word as u8
+    }
+    out
+}
+
+fn valid_packed(name: &[u8]) -> bool {
+    var end = false
+    for i in 0..4 {
+        var word = (name[i * 3] as u32) << 16 | (name[i * 3 + 1] as u32) << 8 | name[i * 3 + 2] as u32
+        for _ in 0..4 {
+            let code = (word >> 18) & 63
+            if code > 37 || (end && code != 0) { return false }
+            if code == 0 { end = true }
+            word <<= 6
+        }
+    }
+    true
+}
+
+fn duplicate(identity: &Identity) -> bool {
+    for i in 0..SEATS.len() {
+        let other = &SEATS[i].identity
+        if wire.equal(&identity.name, &other.name) || wire.equal(&identity.uuid, &other.uuid) { return true }
+    }
+    false
+}
+
+fn identical(a: &Identity, b: &Identity) -> bool {
+    wire.equal(&a.name, &b.name) && wire.equal(&a.uuid, &b.uuid)
+}
+
+// Execute after authentication and local slot reservation. A conflict is
+// distinct from the inability to obtain a committed decision in time.
+pub async fn claim(slot: usize) -> Option<bool> {
+    if !LIVE.claims { return Some(true) }
+    if !owner_ready() || slot >= players.MAX || !players.SLOTS[slot].active { return None }
+    let id = players.SLOTS[slot].id
+    let identity = Identity { name: packed_name(&players.SLOTS[slot].name), uuid: players.SLOTS[slot].uuid }
+    if identity.name[0] == 0 { return None }
+    prepare(slot)
+    let until = clock.monotonic_us() + TIMEOUT_US
+    DESIRED[slot].identity = identity
+    DESIRED[slot].claim_until = until
+    mark(slot)
+    let request = DESIRED[slot].version
+    while DESIRED[slot].ack < request && DESIRED[slot].claim_until == until && clock.monotonic_us() < until {
+        await timer.after(5.ms())
+    }
+    if DESIRED[slot].id != id || DESIRED[slot].claim_until != until { return None }
+    DESIRED[slot].claim_until = 0
+    var conflict = false
+    if owner_ready() && DESIRED[slot].ack >= request && players.SLOTS[slot].active && players.SLOTS[slot].id == id {
+        if let Some(i) = assigned(slot) {
+            if identical(&SEATS[i].identity, &identity) { return Some(true) }
+        }
+        conflict = duplicate(&identity)
+    }
+    depart(slot)
+    if conflict { Some(false) } else { None }
+}

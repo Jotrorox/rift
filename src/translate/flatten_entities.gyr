@@ -1,0 +1,170 @@
+use str
+use wire
+
+static FLATTEN_MOTIVES: [&flash [u8]; 26] = [
+    "Kebab", "Aztec", "Alban", "Aztec2", "Bomb", "Plant", "Wasteland", "Pool",
+    "Courbet", "Sea", "Sunset", "Creebet", "Wanderer", "Graham", "Match", "Bust",
+    "Stage", "Void", "SkullAndRoses", "Wither", "Fighters", "Pointer", "Pig", "BurningSkull",
+    "Skeleton", "DonkeyKong",
+]
+
+fn flatten_cart(protocol: i32, kind: u8) -> i32 {
+    if kind >= FLATTEN_PLAYER { return -1 }
+    let base = FLATTEN_OBJECTS[flatten_row(protocol)].base + 95
+    for i in 0..7 {
+        if FLATTEN_DATA[base + i] == kind { return i as i32 }
+    }
+    -1
+}
+
+fn flatten_object(protocol: i32, kind: u8) -> i32 {
+    if flatten_cart(protocol, kind) >= 0 { return 10 }
+    let base = FLATTEN_OBJECTS[flatten_row(protocol)].base
+    for i in 0..95 {
+        if FLATTEN_DATA[base + i] == kind { return i as i32 }
+    }
+    -1
+}
+
+fn flatten_painting(r: &mut Reader) {
+    if r.source == 340 {
+        let start = r.at
+        let title = string(r, 13)
+        var index: i32 = 0
+        for i in 0..26 { if flatten_equal(title, FLATTEN_MOTIVES[i]) { index = i as i32; break } }
+        replace_id(r, start, index)
+    } else {
+        let start = r.at
+        let motive = vint(r)
+        if motive < 0 || motive >= 26 { r.bad = true; return }
+        if r.target == 340 {
+            flush_to(r, start)
+            wire.put_string(r.out, FLATTEN_MOTIVES[motive as usize])
+            r.mark = r.at
+        }
+    }
+    flatten_pos(r)
+    skip(r, 1)
+}
+
+fn flatten_spawn(t: &mut State, r: &mut Reader, id: u8, entity: i32, start: usize, cuts: &mut [usize; >..]) {
+    flatten_remove(t, entity)
+    skip(r, 16)
+    if id == 4 { flatten_painting(r); return }
+    if id == 5 {
+        let _ = flatten_remember(t, entity, FLATTEN_PLAYER)
+        flatten_add_pos(t, r, entity)
+        skip(r, 2)
+        flatten_metadata(r, entity, FLATTEN_PLAYER, false, start, cuts)
+        return
+    }
+    let type_at = r.at
+    let old_object = id == 0 && r.source != 477
+    let kind = if old_object { byte(r) as i32 } else { vint(r) }
+    let position = r.at
+    flatten_add_pos(t, r, entity)
+    let a = byte(r)
+    let b = byte(r)
+    let pitch = if id == 0 { a } else { b }
+    let yaw = if id == 0 { b } else { a }
+    let head = if id == 0 { yaw } else { byte(r) }
+    var data = if id == 0 { int32(r) } else { 0 }
+    let velocity = r.at
+    skip(r, 6)
+    if kind < 0 || kind > 254 || r.bad { r.bad = true; return }
+    var class = kind as u8
+    if old_object {
+        if kind >= 95 { r.bad = true; return }
+        let index = if kind == 10 && data >= 0 && data < 7 { 95 + data } else { kind }
+        class = FLATTEN_DATA[FLATTEN_OBJECTS[flatten_row(r.source)].base + index as usize]
+        if class == 255 && kind != 90 { r.bad = true; return }
+    }
+    var mapped = flatten_map(r.source, FLATTEN_ENTITY_TYPE, class as i32)
+    let hook = old_object && kind == 90
+    if hook { mapped = 93; class = FLATTEN_UNKNOWN }
+    if mapped < 0 || mapped >= 253 { r.bad = true; return }
+    let _ = flatten_remember(t, entity, class)
+    let object = if hook { 90 } else { flatten_object(r.target, mapped as u8) }
+    let mob = if r.target == 477 { id == 3 || kind == 78 } else { object < 0 }
+    if class == (if r.source == 477 { 25 } else if r.source == 340 { 21 } else { 24 }) {
+        data = flatten_packed_state(r, data)
+        if data < 0 { r.bad = true; return }
+    } else if object == 10 {
+        data = if r.target == 477 { 0 } else { flatten_cart(r.target, mapped as u8) }
+    } else if kind == 71 && old_object {
+        if r.source == 340 {
+            data = match data & 3 { 0 => 3, 1 => 4, 2 => 2, _ => 5 }
+        } else if r.target == 340 {
+            data = match data { 4 => 1, 2 => 2, 5 => 3, _ => 0 }
+        }
+    }
+    r.out[start] = if mob { 3 } else { 0 }
+    flush_to(r, type_at)
+    wire.put_varint(r.out, if mob || r.target == 477 { mapped } else { object })
+    r.out.extend(&r.bytes[position..position + 24])
+    if mob { r.out.extend(&[yaw, pitch, head]) } else {
+        r.out.extend(&[pitch, yaw])
+        put_bits(r.out, data as u32)
+    }
+    r.out.extend(&r.bytes[velocity..r.at])
+    r.mark = r.at
+    if id == 3 { flatten_metadata(r, entity, class, !mob, start, cuts) } else if mob { r.out.push(255) }
+}
+
+fn flatten_sleep(t: &mut State, r: &mut Reader, entity: i32, start: usize, cuts: &mut [usize; >..], sleeping: bool) {
+    var index = id_index(&t.tracked, entity)
+    let pos = r.at
+    if sleeping {
+        flatten_pos(r)
+        if r.bad { return }
+        if index == t.tracked.len() { index = flatten_remember(t, entity, FLATTEN_PLAYER) }
+        r.out[start] = 67
+    } else {
+        let action = byte(r)
+        if r.source != 404 || action != 2 || index == t.tracked.len() || !flatten_sleeping(t, index) { return }
+        flatten_next(r, cuts, 67)
+    }
+    flatten_sleep_flag(t, index, sleeping)
+    wire.put_varint(r.out, entity)
+    if entity != t.player { r.out.extend(&[6, 18, if sleeping { 2 } else { 0 }]) }
+    r.out.extend(&[12, 10, if sleeping { 1 } else { 0 }])
+    if sleeping { r.out.extend(&r.bytes[pos..pos + 8]) }
+    r.out.push(255)
+    r.mark = r.at
+}
+
+fn flatten_entity(t: &mut State, r: &mut Reader, id: u8, start: usize, cuts: &mut [usize; >..]) {
+    if id == 92 { flatten_entity_sound(t, r, start); return }
+    if id == 28 {
+        let entity = int32(r)
+        let event = byte(r)
+        if r.source == 477 && event == 3 && entity == t.player {
+            flatten_omit(r, start)
+            return
+        }
+        r.out.push(if r.source == 477 { 28 } else { 27 })
+        if r.source == 477 && event == 3 && flatten_class(t, entity) == FLATTEN_PLAYER {
+            for i in 0..6 {
+                flatten_next(r, cuts, 66)
+                wire.put_varint(r.out, entity)
+                r.out.extend(&[i as u8, 0])
+            }
+        }
+        return
+    }
+    if id == 53 {
+        for _i in 0..count(r) {
+            let ent = vint(r)
+            if r.bad { return }
+            flatten_remove(t, ent)
+        }
+        return
+    }
+    let entity = vint(r)
+    if id == 63 {
+        r.mark = r.at
+        flatten_metadata(r, entity, flatten_class(t, entity), true, start, cuts)
+    } else if id == 51 || id == 6 { flatten_sleep(t, r, entity, start, cuts, id == 51) } else {
+        flatten_spawn(t, r, id, entity, start, cuts)
+    }
+}

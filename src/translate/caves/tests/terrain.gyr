@@ -1,0 +1,170 @@
+use str
+use translate
+use wire
+
+fn world(out: &mut [u8; >..], version: i32, join: bool, high: bool, category: &[u8]) {
+    if join {
+        out.push(if version == 754 { 36 } else { 38 })
+        num(out, 42)
+        out.extend(&[0, 1, 255, 1])
+        wire.put_string(out, "rift:test")
+        out.extend(&[10, 0, 0])
+        tag(out, 10, "minecraft:worldgen/biome")
+        tag(out, 9, "value")
+        out.extend(&[10, 0, 0, 0, 1])
+        text_tag(out, "name", "rift:custom")
+        int_tag(out, "id", 1)
+        tag(out, 10, "element")
+        text_tag(out, "category", category)
+        if version < 757 {
+            tag(out, 5, "depth")
+            num(out, 0x3e000000)
+            tag(out, 5, "scale")
+            num(out, 0x3d4ccccd)
+        }
+        out.extend(&[0, 0, 0, 0])
+    } else { out.push(if version == 754 { 57 } else { 61 }) }
+    out.extend(&[10, 0, 0])
+    text_tag(out, "effects", "minecraft:overworld")
+    if version >= 755 {
+        int_tag(out, "min_y", if high { -64 } else { 0 })
+        int_tag(out, "height", if high { 384 } else { 256 })
+    }
+    out.push(0)
+    wire.put_string(out, "rift:test")
+    out.extend(&[0, 0, 0, 0, 0, 0, 0, 1])
+    if join {
+        out.extend(&[8, 10])
+        if version >= 757 { out.push(10) }
+        out.extend(&[0, 1, 0, 0])
+    } else { out.extend(&[1, 255, 0, 0, 1]) }
+}
+
+#[test]
+fn caves18_dimension_and_biome_codec() {
+    var up = translate.new(757, 756)
+    var down = translate.new(756, 757)
+    for i in 0..2 {
+        var old: [u8; >..] = []
+        var new: [u8; >..] = []
+        var mountain: [u8; >..] = []
+        world(&mut old, 756, i == 0, true, "extreme_hills")
+        world(&mut new, 757, i == 0, true, "extreme_hills")
+        world(&mut mountain, 757, i == 0, true, "mountain")
+        check(&mut up, true, &old, &new)
+        check(&mut down, true, &mountain, &old)
+        reject(&mut up, true, &old[0..old.len() - 1])
+    }
+}
+
+fn first_light(out: &mut [u8; >..], x: i32, data: bool) {
+    out.push(37)
+    wire.put_varint(out, x)
+    out.push(2)
+    if data {
+        out.extend(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 128, 16])
+        for i in 0..2048 { out.push(i as u8) }
+        out.push(0)
+    } else { out.extend(&[1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]) }
+}
+
+fn caves18_column(out: &mut [u8; >..], modern: bool, light: &[u8]) {
+    out.push(34)
+    num(out, -1)
+    num(out, 2)
+    if !modern { out.extend(&[1, 0, 0, 0, 0, 0, 0, 0, 1]) }
+    out.extend(&[10, 0, 0, 0])
+    if modern {
+        wire.put_varint(out, 148)
+        out.extend(&[16, 0, 0, 1, 0, 2, 4, 0, 1, 2, 3, 2])
+        for _i in 0..16 { out.push(228) }
+        for _i in 0..15 { out.extend(&[0, 0, 0, 0, 0, 0, 1, 0]) }
+        out.extend(&[1, 243, 0, 5, 7, 10, 0, 0])
+    } else {
+        wire.put_varint(out, 1024)
+        for i in 0..64 { out.push((i % 4) as u8) }
+        for _i in 64..1024 { out.push(1) }
+        wire.put_varint(out, 2055)
+        out.extend(&[16, 0, 4, 1, 1, 128, 2])
+        for _i in 0..2048 { out.push(0) }
+        out.extend(&[1, 10, 0, 0])
+        text_tag(out, "id", "minecraft:sign")
+        int_tag(out, "x", -1)
+        int_tag(out, "y", 5)
+        int_tag(out, "z", 35)
+    }
+    text_tag(out, "Text1", "fixture")
+    out.push(0)
+    if modern { out.extend(light) }
+}
+
+#[test]
+fn caves18_join_and_split_chunk_light() {
+    var up = translate.new(757, 756)
+    var down = translate.new(756, 757)
+    var sky: [u8; >..] = []
+    var dark: [u8; >..] = []
+    var other: [u8; >..] = []
+    first_light(&mut sky, -1, true)
+    first_light(&mut dark, -1, false)
+    first_light(&mut other, 17, false)
+    var merged: [u8; >..] = []
+    merged.extend(&sky[0..19])
+    merged.extend(&dark[11..20])
+    merged.extend(&sky[20..sky.len()])
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    caves18_column(&mut old, false, &[])
+    caves18_column(&mut new, true, &merged[7..merged.len()])
+    check(&mut up, true, &sky, &[])
+    check(&mut up, true, &other, &[])
+    check(&mut up, true, &dark, &[])
+    check(&mut up, true, &old, &new)
+    check(&mut up, true, &sky, &sky)
+    check(&mut up, true, &dark, &dark)
+    let forget: [u8; 9] = [29, 255, 255, 255, 255, 0, 0, 0, 2]
+    check(&mut up, true, &forget, &forget)
+    check(&mut up, true, &sky, &[])
+    check(&mut up, true, &forget, &forget)
+    let other_forget: [u8; 9] = [29, 0, 0, 0, 17, 0, 0, 0, 2]
+    check(&mut up, true, &other_forget, &other_forget)
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut down, &new, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == merged.len())
+    assert(str.eq(&out[0..cuts[0]], &merged))
+    assert(str.eq(&out[cuts[0]..out.len()], &old))
+    reject(&mut down, true, &new[0..new.len() - 1])
+    reject(&mut up, true, &sky[0..sky.len() - 4])
+    reject(&mut up, true, &old[0..old.len() - 3])
+    // Compact coordinates are relative to the owning chunk. Masking an
+    // out-of-column tile would move its block entity into another chunk.
+    old[4] = 254
+    reject(&mut up, true, &old)
+    old[4] = 255
+    old[8] = 3
+    reject(&mut up, true, &old)
+}
+
+#[test]
+fn caves18_direct_biomes_and_tall_world() {
+    var up = translate.new(757, 756)
+    var down = translate.new(756, 757)
+    var old: [u8; >..] = [34, 0, 0, 0, 8, 0, 0, 0, 7, 0, 10, 0, 0, 0]
+    wire.put_varint(&mut old, 1536)
+    for i in 0..1536 { old.push((i % 64) as u8) }
+    old.extend(&[0, 0])
+    var new: [u8; >..] = []
+    translate.rewrite(&mut up, &old, true, translate.PLAY, &mut new).unwrap()
+    // 24 single-air sections with 6-bit direct biomes in seven padded words.
+    assert(new.len() == 1 + 8 + 4 + 2 + 24 * 63 + 1 + 7)
+    assert(str.eq(&new[15..22], &[0, 0, 0, 0, 0, 6, 7]))
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut down, &new, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1)
+    assert(str.eq(&out[cuts[0]..out.len()], &old))
+    new[21] = 6
+    reject(&mut down, true, &new)
+    reject(&mut up, true, &[37, 1, 2, 1, 0, 0, 0, 0, 1, 0])
+}

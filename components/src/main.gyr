@@ -1,0 +1,96 @@
+// One persistent, sandboxed WASI component per worker process. Stdout carries
+// only protocol frames. Diagnostics go to stderr.
+use component_io as ipc
+use fmt
+use os.env
+use os.file
+use os.stdio
+use str
+use wasm
+use wasm.rift
+use wasm.wasi
+
+static var IN: ipc.Frame = ipc.EMPTY
+static var OUT: ipc.Frame = ipc.EMPTY
+static var WORKER: bool = false
+
+fn exact(bytes: &mut [u8]) -> bool {
+    var at: usize = 0
+    while at < bytes.len() {
+        let n = match stdio.read_in(&mut bytes[at..bytes.len()]) { Ok(n) => n, Err(_) => return false }
+        if n == 0 { return false }
+        at += n
+    }
+    true
+}
+
+fn receive() -> bool {
+    if !exact(&mut IN.data[0..2]) { return false }
+    let n = ipc.size(&IN)
+    if n == 0 { return false }
+    IN.end = n + 2
+    exact(&mut IN.data[2..IN.end])
+}
+
+fn send() -> bool {
+    ipc.finish(&mut OUT) && stdio.write_out(&OUT.data[0..OUT.end]).is_ok()
+}
+
+fn fail(msg: &[u8]) -> u8 {
+    ipc.start(&mut OUT, ipc.FAIL)
+    ipc.bytes(&mut OUT, &msg[0..msg.len().min(512)])
+    let _ = send()
+    1
+}
+
+fn load(path: &[u8], out: &mut [u8; >..]) -> bool {
+    let st = match file.stat(path) { Ok(st) => st, Err(_) => return false }
+    if st.kind != file.Kind.File || st.size == 0 || st.size > wasm.MAX_MODULE_BYTES as u64 { return false }
+    var f = match file.open(path) { Ok(f) => f, Err(_) => return false }
+    var chunk: [u8; 8192] = [0; 8192]
+    let ok = loop {
+        let n = match file.read(&mut f, &mut chunk) { Ok(n) => n, Err(_) => break false }
+        if n == 0 { break true }
+        if out.len() + n > wasm.MAX_MODULE_BYTES { break false }
+        out.extend(&chunk[0..n])
+    }
+    let _ = file.close(f)
+    ok
+}
+
+fn main() -> u8 {
+    var flag: [u8; 24] = [0; 24]
+    let mode = env.arg(1, &mut flag).unwrap_or(0)
+    WORKER = mode == 6 && str.eq(&flag[0..6], "--work")
+    if env.count() != 3 || (!WORKER && (mode != 7 || !str.eq(&flag[0..7], "--serve"))) {
+        stdio.err("rift-component is the private worker started by Rift for a configured Wasm plugin.\n")
+        return 2
+    }
+    var path: [u8; >..] = []
+    if env.arg_to(2, &mut path).is_none() || !receive() { return 1 }
+    var r = ipc.reader()
+    if ipc.byte(&IN, &mut r) != ipc.BOOT || !str.eq(ipc.read(&IN, &mut r), ipc.SIGNATURE) { return fail("component protocol mismatch") }
+    let contract = ipc.read(&IN, &mut r)
+    let name = ipc.read(&IN, &mut r)
+    let config = ipc.read(&IN, &mut r)
+    let store_path = ipc.read(&IN, &mut r)
+    let allowed = match grants(ipc.read(&IN, &mut r)) {
+        Some(mask) => mask,
+        None => return fail("unknown, unsupported or duplicate component import"),
+    }
+    if name.len() == 0 || name.len() > 32 || !ipc.done(&IN, &r) { return fail("invalid component settings") }
+    if WORKER && store_path.len() != 0 { return fail("job runners have no store") }
+    if !WORKER && !restore(store_path) { return fail("cannot read the private component store") }
+    var binary: [u8; >..] = []
+    if !load(&path, &mut binary) { return fail("cannot read the component file") }
+    var code = wasi.linked()
+    if let Err(e) = rift.link(&mut code, &binary, contract, allowed) {
+        let msg = fmt.text(n = 512, "component linking failed ({:?}): {}", e, wasi.problem(&code))
+        return fail(msg.bytes())
+    }
+    if let Err(e) = run(&code, name, config) {
+        let msg = fmt.text(n = 512, "component failed: {:?}", e)
+        return fail(msg.bytes())
+    }
+    0
+}

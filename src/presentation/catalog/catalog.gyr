@@ -1,0 +1,62 @@
+// Look up an item's registry ID through shared spans of consecutive values.
+// The table retains old item names even when a newer release removed them.
+use str
+
+fn name_key(item: &[u8]) -> Option<usize> {
+    let name = str.strip_prefix(item, "minecraft:").unwrap_or(item)
+    var lo: usize = 0
+    var hi = SORTED.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let key = SORTED[mid] as usize
+        match str.cmp(name, NAMES[key]) {
+            str.Ordering.Equal => return Some(key),
+            str.Ordering.Less => { hi = mid }
+            str.Ordering.Greater => { lo = mid + 1 }
+        }
+    }
+    None
+}
+
+fn item_key(protocol: i32, id: i32) -> Option<usize> {
+    if id < 0 { return None }
+    let wire = id as usize
+    var (lo, hi) = ranges(protocol)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = ORDER[mid * 3] as usize
+        if wire < start { hi = mid } else if wire >= start + ORDER[mid * 3 + 2] as usize { lo = mid + 1 } else { return Some(ORDER[mid * 3 + 1] as usize + wire - start) }
+    }
+    None
+}
+
+fn by_key(protocol: i32, key: usize) -> Option<i32> {
+    let (a, b) = ranges(protocol)
+    for span in a..b {
+        let offset = span * 3
+        let name = ORDER[offset + 1] as usize
+        if key >= name && key - name < ORDER[offset + 2] as usize {
+            return Some((ORDER[offset] as usize + key - name) as i32)
+        }
+    }
+    None
+}
+
+pub fn item_id(protocol: i32, name: &[u8]) -> Option<i32> {
+    match name_key(name) { Some(k) => by_key(protocol, k), None => None }
+}
+
+pub fn item_name(protocol: i32, id: i32) -> Option<&[u8]> {
+    match item_key(protocol, id) { Some(k) => Some(NAMES[k]), None => None }
+}
+
+pub fn remap_item(source: i32, target: i32, id: i32) -> Option<i32> {
+    match item_key(source, id) { Some(k) => by_key(target, k), None => None }
+}
+
+// A flattened name, as a 1.12 numerical ID and damage value.
+pub fn legacy_item(name: &[u8]) -> Option<(i32, i32)> {
+    let k = match name_key(name) { Some(k) => k, None => return None }
+    let v = LEGACY[k] as i32
+    if v == 0 { None } else { Some(((v >> 4) - 1, v & 15)) }
+}

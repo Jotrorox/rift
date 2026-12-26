@@ -1,0 +1,336 @@
+use config
+use control
+use exec.full.with_timeout
+use fmt
+use hal.host.Errno
+use hal.timer
+use os
+use os.env
+use os.file
+use os.process
+use os.socket
+use os.socket.tcp
+use os.socket.udp
+use os.sys
+use str
+
+// A child's stdin can close at any point, including after try_wait.
+#[isr(SIGPIPE)]
+fn broken_pipe() {}
+
+fn record(i: usize, message: &[u8]) {
+    SERVERS[i].error = []
+    SERVERS[i].error.extend(&message[0..message.len().min(192)])
+    fmt.eprintln("rift: server {}: {}", &LIVE[i].name, &SERVERS[i].error)
+}
+
+fn report(i: usize, what: &[u8], e: Errno) {
+    let line = fmt.text(n = 192, "{}: {}", what, os.strerror(e))
+    record(i, line.bytes())
+}
+
+fn request_stop(i: usize, manual: bool) {
+    let s = &mut SERVERS[i]
+    s.start = false
+    s.retry_at = 0
+    if manual { s.disabled = true }
+    if s.pid != 0 || s.state == State.Starting || s.state == State.Stopping {
+        s.stopping = true
+        s.state = State.Stopping
+    } else {
+        s.state = State.Stopped
+        s.stopping = false
+    }
+}
+
+fn request_start(i: usize) {
+    let s = &mut SERVERS[i]
+    s.disabled = false
+    s.attempts = 0
+    s.retry_at = 0
+    if s.state == State.Failed { s.state = State.Stopped; s.error = [] }
+    if s.state != State.Running && s.state != State.Starting { s.start = true }
+}
+
+fn base_environment(i: usize, cmd: &mut process.Command) {
+    let d = &LIVE[i]
+    // Never inherit the proxy's ambient credentials. A fixed allowlist
+    // provides the host paths most launchers need.
+    process.env_clear(cmd)
+    if d.policy.inherit {
+        let keys: [&[u8]; 8] = ["PATH", "HOME", "LANG", "JAVA_HOME", "TMPDIR", "SystemRoot", "TEMP", "USERPROFILE"]
+        for key in keys {
+            var value: [u8; 4096] = [0; 4096]
+            if let Some(n) = env.get(key, &mut value) {
+                if n <= value.len() { process.env(cmd, key, &value[0..n]) }
+            }
+        }
+    }
+}
+
+fn environment(i: usize, cmd: &mut process.Command) {
+    base_environment(i, cmd)
+    let d = &LIVE[i]
+    let port = fmt.text(n = 8, "{}", config.BACKENDS[i].addr.port)
+    process.env(cmd, "RIFT_SERVER_NAME", &d.name)
+    process.env(cmd, "RIFT_SERVER_PORT", port.bytes())
+    let group = group_name(i)
+    process.env(cmd, "RIFT_SERVER_GROUP", &group)
+    var it = str.split(&d.argv[d.env_start..d.argv.len()], 0)
+    while let Some(entry) = it.next() {
+        if let Some((key, value)) = str.split_once(entry, b'=') { process.env(cmd, key, value) }
+    }
+}
+
+// process.Command owns about 140 KiB. Keep it on this synchronous call's
+// stack rather than in every supervisor's async state.
+fn launch(i: usize, input: &file.File, output: &file.File) -> Result<process.Child, Errno> {
+    let d = &LIVE[i]
+    var args = str.split(&d.argv[0..d.env_start - 1], 0)
+    var cmd = process.command(args.next().unwrap())
+    while let Some(arg) = args.next() { process.arg(&mut cmd, arg) }
+    process.current_dir(&mut cmd, &SERVERS[i].workdir)
+    process.new_group(&mut cmd)
+    environment(i, &mut cmd)
+    protect_child(i, &mut cmd)?
+    process.stdin(&mut cmd, input)
+    process.stdout(&mut cmd, output)
+    process.stderr(&mut cmd, output)
+    process.start(&cmd)
+}
+
+fn start(i: usize) -> Result<(process.Child, file.File, file.File), Errno> {
+    append_log(i, "")?
+    let process.Pipe { read: input, write: feed } = process.pipe()?
+    let pipes = match process.pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = file.close(input)
+            let _ = file.close(feed)
+            return Err(e)
+        }
+    }
+    let process.Pipe { read: capture, write: output } = pipes
+    let child: Result<process.Child, Errno> = if sys.set_nonblocking(file.fd(&feed)).is_err() || sys.set_nonblocking(file.fd(&capture)).is_err() {
+        Err(Errno { code: sys.EIO })
+    } else {
+        launch(i, &input, &output)
+    }
+    let _ = file.close(input)
+    let _ = file.close(output)
+    match child {
+        Ok(c) => Ok((c, feed, capture)),
+        Err(e) => {
+            let _ = file.close(feed)
+            let _ = file.close(capture)
+            Err(e)
+        }
+    }
+}
+
+fn write_pending(i: usize, feed: &file.File) {
+    let q = &mut SERVERS[i].console
+    let n = q.len()
+    if n == 0 { return }
+    match sys_write(file.fd(feed), q) {
+        Ok(sent) => {
+            for j in sent..n { q[j - sent] = q[j] }
+            for _ in 0..sent { let _ = q.pop() }
+        }
+        Err(e) => if e.code != sys.EAGAIN && e.code != sys.EINTR {
+            q.clear()
+            record(i, "server console has closed")
+        },
+    }
+}
+
+fn port_free(i: usize) -> bool {
+    match socket.listen(config.BACKENDS[i].addr) {
+        Ok(listener) => { socket.close(listener); true }
+        Err(_) => false,
+    }
+}
+
+async fn accepting(i: usize) -> bool {
+    match await with_timeout(150.ms(), tcp.connect(config.BACKENDS[i].addr)) {
+        Ok(Ok(stream)) => { stream.close(); true }
+        Ok(Err(_)) => false,
+        Err(_) => false,
+    }
+}
+
+fn idle(i: usize, now: u64) -> bool {
+    let d = &LIVE[i]
+    let s = &SERVERS[i]
+    if s.reservations != 0 || now < RECOVER_UNTIL[i] { return false }
+    paused(i) || s.state == State.Running && !d.group.scale && d.policy.idle_ms > 0 &&
+        now - s.empty_since >= d.policy.idle_ms as u64
+}
+
+fn terminate(child: &process.Child) {
+    if process.kill_group(child, 9).is_err() { let _ = process.kill(child, 9) }
+}
+
+// Returns false on an unrequested failure. A clean exit *after* readiness
+// is a completed game, not a crash. An exit before readiness always fails.
+async fn monitor(i: usize, child: &mut process.Child, feed: &file.File, capture: &mut file.File, channel: Option<&mut udp.Udp>) -> bool {
+    var killing: u64 = 0
+    loop {
+        drain_log(i, capture)
+        match process.try_wait(child) {
+            Ok(Some(status)) => {
+                if CLOSING || SERVERS[i].stopping { return true }
+                if running(i) && process.success(&status) { return true }
+                let line = fmt.text(n = 128, "process exited {} (code {}, signal {})", if running(i) { "unexpectedly" } else { "before readiness" }, status.code, status.signal)
+                record(i, line.bytes())
+                return false
+            }
+            Ok(None) => {}
+            // A wait failure can mean this is no longer our child. Never
+            // signal a PID or process group whose ownership is uncertain.
+            Err(e) => { report(i, "waiting for process", e); return false }
+        }
+        let now = now_ms()
+        if channel.is_some() && (now >= LEASE_UNTIL || control.SIGNALS.load() != 0) { request_stop(i, true) }
+        if CLOSING && control.forced() || FORCE_CHILD || channel.is_some() && control.SIGNALS.load() > 1 {
+            terminate(child)
+            return true
+        }
+        if CLOSING || SERVERS[i].stopping || idle(i, now) {
+            if killing == 0 {
+                SERVERS[i].state = State.Stopping
+                SERVERS[i].stopping = true
+                SERVERS[i].console = []
+                SERVERS[i].console.extend(&LIVE[i].stop)
+                killing = now + LIVE[i].policy.stop_ms as u64
+            } else if now >= killing {
+                terminate(child)
+                return true
+            }
+        } else if !running(i) {
+            if now >= SERVERS[i].deadline {
+                record(i, "server did not open its port before start_timeout_ms")
+                terminate(child)
+                return false
+            }
+            if await accepting(i) && !CLOSING && !SERVERS[i].stopping {
+                bind_directory(i)
+                SERVERS[i].state = State.Running
+                SERVERS[i].empty_since = now_ms()
+                fmt.eprintln("rift: server {} ready on {} (pid {})", &LIVE[i].name, &LIVE[i].address, SERVERS[i].pid)
+            }
+        }
+        write_pending(i, feed)
+        if let Some(u) = channel { let _ = await answer(u) } else { await timer.after(20.ms()) }
+    }
+}
+
+async fn once(i: usize) -> bool {
+    if LIVE[i].policy.keep_ms != 0 {
+        match owner_present(i) {
+            Ok(true) => return await reconnect(i),
+            Err(e) => { report(i, "checking keeper ownership", e); return false }
+            Ok(false) => {}
+        }
+    }
+    if !port_free(i) {
+        record(i, "backend port is occupied")
+        return false
+    }
+    let prepared = await provision(i)
+    if CLOSING || SERVERS[i].stopping { return true }
+    if now_ms() >= SERVERS[i].deadline {
+        record(i, "provisioning exceeded start_timeout_ms")
+        return false
+    }
+    if let Err(e) = prepared {
+        report(i, "preparing server directory", e)
+        return false
+    }
+    if !port_free(i) { record(i, "backend port is occupied"); return false }
+    if LIVE[i].policy.keep_ms != 0 { return await start_keeper(i) }
+    await run_child(i, None)
+}
+
+async fn run_child(i: usize, channel: Option<&mut udp.Udp>) -> bool {
+    let (process_, write, read) = match start(i) {
+        Ok(parts) => parts,
+        Err(e) => { report(i, "cannot start server", e); return false }
+    }
+    var child = process_
+    var capture = read
+    SERVERS[i].pid = process.id(&child)
+    let clean = await monitor(i, &mut child, &write, &mut capture, channel)
+    SERVERS[i].state = State.Stopping
+    let _ = file.close(write)
+    // try_wait caches the exit status. Consume a completed handle before
+    // wait_async can look up a pidfd for a recycled numeric PID.
+    let result = match process.try_wait(&mut child) {
+        Ok(None) => await process.wait_async(child),
+        _ => process.wait(child),
+    }
+    drain_log(i, &mut capture)
+    let _ = file.close(capture)
+    SERVERS[i].pid = 0
+    if let Err(e) = result { report(i, "cannot reap process", e); return false }
+    clean
+}
+
+#[pool(dynamic, stack = managed)]
+async fn supervise(i: usize, needs_lock: bool) {
+    if !needs_lock { await work(i) } else {
+        let lock = claim(i)
+        CLAIMING -= 1
+        match lock {
+            Ok(f) => { await work(i); let _ = file.close(f) }
+            Err(e) => { report(i, "cannot claim kept server", e); CLAIM_FAILED = true }
+        }
+    }
+    if !RELEASED[i] { WORKERS -= 1 }
+}
+
+async fn work(i: usize) {
+    while STARTUP == 0 && !CLOSING { await timer.after(5.ms()) }
+    if STARTUP != 1 { return }
+    loop {
+        let s = &mut SERVERS[i]
+        if s.removing {
+            await remove_disposable(i)
+            if absent(&LIVE[i].directory) && persist(i, Change.Purge) {
+                s.removing = false
+            } else {
+                if CLOSING { break }
+                await timer.after(1.s())
+                continue
+            }
+        }
+        if CLOSING { break }
+        if s.retry_at != 0 && now_ms() >= s.retry_at {
+            s.start = true
+            s.attempts += 1
+            s.retry_at = 0
+        }
+        if !s.active || s.disabled || !s.start || paused(i) {
+            await timer.after(40.ms())
+            continue
+        }
+        s.start = false
+        s.state = State.Starting
+        s.deadline = now_ms() + LIVE[i].policy.start_ms as u64
+        s.error = []
+        let clean = await once(i)
+        s.state = State.Stopping
+        await finish_limits(i)
+        await clean_workdir(i)
+        s.console = []
+        if clean || CLOSING || s.stopping {
+            s.state = State.Stopped
+        } else {
+            s.state = State.Failed
+            if s.attempts < LIVE[i].policy.retries {
+                s.retry_at = now_ms() + LIVE[i].policy.retry_ms as u64
+            }
+        }
+        s.stopping = false
+    }
+}

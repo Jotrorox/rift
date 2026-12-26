@@ -1,0 +1,126 @@
+// The session and script tasks exchange bounded messages. One reservation
+// belongs to a single awaiting session. Its closer also runs on cancellation,
+// so a timeout cannot leak a slot or invoke an abandoned question later.
+use auth
+use config
+use plugins
+use exec.event
+use players
+
+pub enum Ask { Route, Login, Join, Leave, Transfer, Switch, Chat, Command, Kick, Status, Suggest }
+
+pub struct Question {
+    pub ask: Ask,
+    pub listener: usize,
+    pub protocol: i32,
+    pub host: [u8; ..255],
+    pub ip: [u8; ..47],
+    pub name: [u8; ..16],
+    pub uuid: [u8; ..36],
+}
+
+pub struct Answer {
+    pub backend: usize,
+    pub text: [u8; ..1024],
+    pub handled: bool,
+    pub failed: bool,
+}
+
+const SLOTS: usize = 64
+const FREE: u8 = 0
+const ASKED: u8 = 1
+const ANSWERED: u8 = 2
+struct Slot {
+    state: u8, turn: u64, who: u32,
+    q: Question, player: usize, target: usize, line: [u8; ..2048], a: Answer,
+}
+const NO_QUESTION: Question = Question { ask: Ask.Route, listener: 0, protocol: 0, host: [], ip: [], name: [], uuid: [] }
+const NO_ANSWER: Answer = Answer { backend: config.NONE, text: [], handled: false, failed: false }
+const FAILURE: Answer = Answer { failed: true, ..NO_ANSWER }
+static var ASKS: [Slot; SLOTS] = [Slot { state: FREE, turn: 0, who: 0, q: NO_QUESTION, player: config.NONE, target: config.NONE, line: [], a: NO_ANSWER }; SLOTS]
+static var TURN: u64 = 0
+static var WAITING: u32 = 0
+
+fn free_slot() -> usize {
+    for i in 0..SLOTS { if ASKS[i].state == FREE { return i } }
+    SLOTS
+}
+
+fn next_slot() -> usize {
+    var i = SLOTS
+    for k in 0..SLOTS {
+        if ASKS[k].state == ASKED && (i == SLOTS || ASKS[k].turn < ASKS[i].turn) { i = k }
+    }
+    i
+}
+
+affine struct Reservation { slot: usize }
+
+fn close(r: Reservation) {
+    let Reservation { slot } = r
+    ASKS[slot].state = FREE
+    event.wake_set(WAITING)
+    WAITING = 0
+}
+
+fn submit(i: usize, q: Question, player: usize, target: usize, line: &[u8]) {
+    TURN += 1
+    let s = &mut ASKS[i]
+    s.state = ASKED
+    s.turn = TURN
+    s.who = event.me()
+    s.q = q
+    s.player = player
+    s.target = target
+    s.line.clear()
+    s.line.extend(line)
+    event.wake_set(OWNER)
+}
+
+async fn enqueue(q: Question, player: usize, target: usize, line: &[u8]) -> Answer {
+    if OWNER == 0 || q.listener >= config.NLISTENERS || line.len() > 2048 { return FAILURE }
+    var i = free_slot()
+    while i == SLOTS {
+        WAITING |= event.me()
+        await event.pending()
+        i = free_slot()
+    }
+    let guard = Reservation { slot: i }
+    submit(i, q, player, target, line)
+    while ASKS[i].state != ANSWERED { await event.pending() }
+    let a = ASKS[i].a
+    close(guard)
+    if a.failed || (a.handled && (q.ask != Ask.Login || a.backend == config.NONE)) { return a }
+    let kind = match q.ask {
+        Ask.Route => ROUTE,
+        Ask.Login => LOGIN,
+        Ask.Join => JOIN,
+        Ask.Leave => LEAVE,
+        Ask.Transfer => TRANSFER,
+        Ask.Switch => SWITCH,
+        Ask.Kick => KICK,
+        Ask.Chat => CHAT,
+        Ask.Command => COMMAND,
+        Ask.Status | Ask.Suggest => return FAILURE,
+    }
+    if !plugins.enabled(kind) && !(kind == LOGIN && plugins.enabled(INITIAL)) && !(kind == COMMAND && plugins.enabled(CHAT)) { return a }
+    let ctx = plugins.Context {
+        kind: kind, slot: player, listener: q.listener, protocol: q.protocol,
+        name: &q.name, uuid: &q.uuid, host: &q.host, ip: &q.ip,
+        target: if a.backend != config.NONE { a.backend } else { target }, line: line,
+    }
+    let result = await plugins.dispatch(&ctx)
+    if !result.failed && !result.handled { return a }
+    Answer { failed: result.failed, handled: result.handled, backend: result.backend, text: result.text }
+}
+
+pub async fn ask(q: Question) -> Answer { await enqueue(q, config.NONE, config.NONE, "") }
+
+pub async fn login(q: Question, backend: usize) -> Answer { await enqueue(q, config.NONE, backend, "") }
+
+pub async fn hook(ask: Ask, player: usize, backend: usize, line: &[u8]) -> Answer {
+    if player >= players.limit() || !players.SLOTS[player].active { return FAILURE }
+    let p = &players.SLOTS[player]
+    let q = Question { ask: ask, listener: p.listener, protocol: p.protocol, host: p.host, ip: p.peer, name: p.name, uuid: auth.dashed(&p.uuid) }
+    await enqueue(q, player, backend, line)
+}

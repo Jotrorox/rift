@@ -1,0 +1,478 @@
+// Parse a styled string into runs before writing it. This lets gradients count
+// Unicode characters, skipping markup, and keeps JSON and legacy output in sync.
+use encoding.num
+use str
+use str.utf8
+use wire
+
+static COLORS: [&[u8]; 16] = [
+    "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple",
+    "gold", "gray", "dark_gray", "blue", "green", "aqua", "red", "light_purple",
+    "yellow", "white",
+]
+static RGB: [u32; 16] = [
+    0, 0x0000aa, 0x00aa00, 0x00aaaa, 0xaa0000, 0xaa00aa, 0xffaa00, 0xaaaaaa,
+    0x555555, 0x5555ff, 0x55ff55, 0x55ffff, 0xff5555, 0xff55ff, 0xffff55, 0xffffff,
+]
+static DECOR: [&[u8]; 5] = ["obfuscated", "bold", "strikethrough", "underlined", "italic"]
+static CODES: [u8; 21] = "0123456789abcdefklmno"
+const AUTO: u32 = 0x1000000
+const LIMIT_TEXT: usize = 262144
+
+struct Decor { rgb: u32, yes: u8, no: u8 }
+const UNSET: Decor = Decor { rgb: AUTO, yes: 0, no: 0 }
+
+struct Part { start: usize, to: usize }
+const BLANK: Part = Part { start: 0, to: 0 }
+
+struct Style { deco: Decor, fade: usize, click: Part, hover: Part, font: Part, insert: Part }
+const PLAIN: Style = Style { deco: UNSET, fade: 0, click: BLANK, hover: BLANK, font: BLANK, insert: BLANK }
+
+struct Layer { tag: Part, style: Style }
+struct Fade { stops: [u32; ..8], phase: f64, reversed: bool, size: usize, at: usize }
+const NO_FADE: Fade = Fade { stops: [], phase: 0.0, reversed: false, size: 0, at: 0 }
+struct Run { style: Style, words: Part }
+struct Drawing { words: [u8; >..], runs: [Run; >..], fades: [Fade; >..] }
+
+fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+fn color(s: &[u8]) -> Option<u32> {
+    if s.len() == 7 && s[0] == b'#' && str.find(s, b'_').is_none() {
+        if let Some(rgb) = num.parse_radix(&s[1..7], 16) { return Some(rgb as u32) }
+    }
+    for i in 0..16 { if equal(COLORS[i], s) { return Some(RGB[i]) } }
+    if equal(s, "grey") { return Some(RGB[7]) }
+    if equal(s, "dark_grey") { return Some(RGB[8]) }
+    None
+}
+
+fn nearest(rgb: u32) -> usize {
+    let r = ((rgb >> 16) & 255) as i32
+    let g = ((rgb >> 8) & 255) as i32
+    let b = (rgb & 255) as i32
+    var best: usize = 0
+    var score: i32 = 2147483647
+    for i in 0..16 {
+        let v = RGB[i]
+        let red = (v >> 16) as i32
+        let mean = (r + red) / 2
+        let dr = r - red
+        let dg = g - ((v >> 8) & 255) as i32
+        let db = b - (v & 255) as i32
+        let d = (((512 + mean) * dr * dr) >> 8) + 4 * dg * dg + (((767 - mean) * db * db) >> 8)
+        if d < score {
+            score = d
+            best = i
+        }
+    }
+    best
+}
+
+fn flag(s: &[u8]) -> u8 {
+    for i in 0..5 { if equal(DECOR[i], s) { return 1 << i } }
+    if equal(s, "obf") { return 1 }
+    if equal(s, "b") { return 2 }
+    if equal(s, "st") { return 4 }
+    if equal(s, "u") { return 8 }
+    if equal(s, "i") || equal(s, "em") { return 16 }
+    0
+}
+
+fn paint(d: &mut Decor, tag: &[u8]) -> bool {
+    if let Some(rgb) = color(tag) {
+        d.rgb = rgb
+        return true
+    }
+    var name = tag
+    if str.starts_with(tag, "color:") { name = &tag[6..tag.len()] }
+    if str.starts_with(tag, "c:") { name = &tag[2..tag.len()] }
+    if name.len() != tag.len() {
+        d.rgb = match color(name) { Some(rgb) => rgb, None => return false }
+        return true
+    }
+    var value = true
+    if name.len() > 0 && name[0] == b'!' {
+        value = false
+        name = &name[1..name.len()]
+    }
+    if let Some(colon) = str.find(name, b':') {
+        let suffix = &name[colon + 1..name.len()]
+        if equal(suffix, "false") {
+            value = false
+        } else if !equal(suffix, "true") { return false }
+        name = &name[0..colon]
+    }
+    let bit = flag(name)
+    if bit == 0 { return false }
+    d.yes = (d.yes & ~bit) | (if value { bit } else { 0 })
+    d.no = (d.no & ~bit) | (if value { 0 } else { bit })
+    true
+}
+
+fn overlay(s: &mut Style, d: Decor) {
+    if d.rgb != AUTO {
+        s.deco.rgb = d.rgb
+        s.fade = 0
+    }
+    s.deco.yes = (s.deco.yes & ~d.no) | d.yes
+    s.deco.no = (s.deco.no & ~d.yes) | d.no
+}
+
+fn quote(out: &mut [u8; >..], s: &[u8]) {
+    out.push(b'"')
+    wire.put_escaped(out, s)
+    out.push(b'"')
+}
+
+fn mix(f: &Fade, t: f64) -> u32 {
+    let count = f.stops.len()
+    let x = if f.reversed { 1.0 - t } else { t }
+    let pos = (x + f.phase) * (count - 1) as f64
+    let low = pos.floor()
+    let v = pos - low
+    let a = f.stops[low as usize % count]
+    let b = f.stops[(low as usize + 1) % count]
+    var rgb: u32 = 0
+    for i in 0..3 {
+        let shift: u32 = i * 8
+        let start = ((a >> shift) & 255) as f64
+        let to = ((b >> shift) & 255) as f64
+        rgb |= ((start + (to - start) * v).round() as u32) << shift
+    }
+    rgb
+}
+
+fn fade_spec(name: &[u8], args: &[u8]) -> Option<Fade> {
+    var f = NO_FADE
+    if equal(name, "rainbow") {
+        f.stops = [0xff0000, 0xffff00, 0x00ff00, 0x00ffff, 0x0000ff, 0xff00ff, 0xff0000]
+        var phase = args
+        if phase.len() > 0 && phase[0] == b'!' {
+            f.reversed = true
+            phase = &phase[1..phase.len()]
+        }
+        if phase.len() > 0 {
+            let v = match num.to_f64(phase) { Some(x) => x, None => return None }
+            if v < -1.0 || v > 1.0 { return None }
+            f.phase = if v < 0.0 { v + 1.0 } else { v }
+        }
+        return Some(f)
+    }
+    var i: usize = 0
+    while i < args.len() {
+        let j = str.find_from(args, b':', i).unwrap_or(args.len())
+        let part = &args[i..j]
+        if let Some(rgb) = color(part) {
+            if f.stops.len() == 8 { return None }
+            f.stops.push(rgb)
+        } else {
+            if j != args.len() { return None }
+            let v = match num.to_f64(part) { Some(x) => x, None => return None }
+            if v < -1.0 || v > 1.0 { return None }
+            f.phase = v.abs()
+            f.reversed = v < 0.0
+        }
+        i = j + 1
+    }
+    if f.stops.len() < 2 { None } else { Some(f) }
+}
+
+fn add_run(d: &mut Drawing, style: Style, value: &[u8]) {
+    if value.len() == 0 { return }
+    let begin = d.words.len()
+    d.words.extend(value)
+    d.runs.push(Run { style: style, words: Part { start: begin, to: d.words.len() } })
+    if style.fade != 0 { d.fades[style.fade - 1].size += utf8.count(value).unwrap_or(0) }
+}
+
+fn legacy(d: &mut Drawing, text: &[u8]) {
+    var style = PLAIN
+    var start: usize = 0
+    var i: usize = 0
+    while i < text.len() {
+        let at = i
+        if text[i] == 0xc2 && i + 1 < text.len() && text[i + 1] == 0xa7 {
+            i += 2
+        } else if text[i] == b'&' {
+            i += 1
+        } else {
+            i += 1
+            continue
+        }
+        if i >= text.len() { break }
+        let code = lower(text[i])
+        var next = style
+        if code == b'r' {
+            next = PLAIN
+        } else if code == b'#' && i + 7 <= text.len() {
+            let rgb = match color(&text[i..i + 7]) { Some(v) => v, None => continue }
+            next = PLAIN
+            next.deco.rgb = rgb
+            i += 6
+        } else if let Some(k) = str.find(&CODES, code) {
+            if k < 16 {
+                next = PLAIN
+                next.deco.rgb = RGB[k]
+            } else {
+                next.deco.yes |= 1 << (k - 16)
+            }
+        } else { continue }
+        add_run(d, style, &text[start..at])
+        style = next
+        i += 1
+        start = i
+    }
+    add_run(d, style, &text[start..text.len()])
+}
+
+fn tag_end(s: &[u8], start: usize) -> Option<usize> {
+    var q: u8 = 0
+    var i = start
+    while i < s.len() && i - start <= 4096 {
+        let c = s[i]
+        if c == 92 && q != 0 {
+            i += 2
+            continue
+        }
+        if q != 0 {
+            if c == q { q = 0 }
+        } else if c == 39 || c == 34 {
+            q = c
+        } else if c == b'>' { return Some(i) } else if c == b'<' || c <= 32 { return None }
+        i += 1
+    }
+    None
+}
+
+fn unquoted(s: &[u8]) -> &[u8] {
+    if s.len() >= 2 && (s[0] == 34 || s[0] == 39) && s[0] == s[s.len() - 1] { return &s[1..s.len() - 1] }
+    s
+}
+
+fn permitted_click(s: &[u8]) -> bool {
+    let i = match str.find(s, b':') { Some(k) => k, None => return false }
+    let action = &s[0..i]
+    let v = unquoted(&s[i + 1..s.len()])
+    if v.len() == 0 || v.len() > 2048 { return false }
+    for c in v { if c < 32 || c == 127 { return false } }
+    if equal(action, "open_url") { return str.starts_with(v, "https://") || str.starts_with(v, "http://") }
+    if equal(action, "run_command") { return v[0] == b'/' }
+    equal(action, "suggest_command") || equal(action, "copy_to_clipboard")
+}
+
+fn tag_match(open: &[u8], close: &[u8]) -> bool {
+    if equal(open, close) { return true }
+    let name = &open[0..str.find(open, b':').unwrap_or(open.len())]
+    if equal(name, close) { return true }
+    if (equal(close, "color") || equal(close, "c") || color(close).is_some()) &&
+        (equal(name, "color") || equal(name, "c") || color(name).is_some()) { return true }
+    let decoration = flag(close)
+    decoration != 0 && (flag(name) == decoration || name.len() > 1 && name[0] == b'!' && flag(&name[1..name.len()]) == decoration)
+}
+
+fn mini(d: &mut Drawing, cfg: &Settings, text: &[u8]) -> bool {
+    var levels: [Layer; ..32] = []
+    var style = PLAIN
+    var start: usize = 0
+    var i: usize = 0
+    while i < text.len() {
+        let at = i
+        let c = text[i]
+        i += 1
+        if c == 92 && i < text.len() && (text[i] == 92 || text[i] == b'<') {
+            add_run(d, style, &text[start..at])
+            start = i
+            i += 1
+            continue
+        }
+        if c != b'<' { continue }
+        let end = match tag_end(text, i) { Some(v) => v, None => continue }
+        let tag = &text[i..end]
+        if tag.len() == 0 { continue }
+        add_run(d, style, &text[start..at])
+        start = end + 1
+        i = start
+        if tag[0] == b'/' {
+            var found = false
+            while let Some(prev) = levels.pop() {
+                style = prev.style
+                if tag_match(&text[prev.tag.start..prev.tag.to], &tag[1..tag.len()]) {
+                    found = true
+                    break
+                }
+            }
+            if !found { return false }
+            continue
+        }
+        if equal(tag, "reset") {
+            levels.clear()
+            style = PLAIN
+            continue
+        }
+        if equal(tag, "br") || equal(tag, "newline") {
+            add_run(d, style, "\n")
+            continue
+        }
+        if levels.len() == 32 { return false }
+        levels.push(Layer { style: style, tag: Part { start: at + 1, to: end } })
+        let n = str.find(tag, b':').unwrap_or(tag.len())
+        let name = &tag[0..n]
+        let args = Part { start: (at + n + 2).min(end), to: end }
+        let v = &text[args.start..args.to]
+        var deco = UNSET
+        if paint(&mut deco, tag) {
+            overlay(&mut style, deco)
+        } else if equal(name, "gradient") || equal(name, "transition") || equal(name, "rainbow") {
+            let f = match fade_spec(name, v) { Some(f) => f, None => return false }
+            if equal(name, "transition") {
+                style.fade = 0
+                style.deco.rgb = mix(&f, 0.0)
+            } else {
+                d.fades.push(f)
+                style.fade = d.fades.len()
+            }
+        } else if equal(name, "click") && permitted_click(v) {
+            style.click = args
+        } else if equal(name, "hover") && str.starts_with(v, "show_text:") {
+            style.hover = Part { start: args.start + 10, to: end }
+        } else if equal(name, "insert") && v.len() > 0 {
+            style.insert = args
+        } else if equal(name, "font") && v.len() > 0 {
+            style.font = args
+        } else if let Some(theme) = find_style(cfg, tag) {
+            overlay(&mut style, theme)
+        } else { return false }
+    }
+    add_run(d, style, &text[start..text.len()])
+    true
+}
+
+fn section(out: &mut [u8; >..], code: u8) {
+    out.push(0xc2)
+    out.push(0xa7)
+    out.push(code)
+}
+
+fn legacy_style(out: &mut [u8; >..], prev: &mut Decor, now: Decor) {
+    if prev.rgb == now.rgb && prev.yes == now.yes { return }
+    let reset = prev.rgb != now.rgb || prev.yes & ~now.yes != 0
+    if reset {
+        section(out, if now.rgb == AUTO { b'r' } else { CODES[nearest(now.rgb)] })
+    }
+    let add = if reset { now.yes } else { now.yes & ~prev.yes }
+    for i in 0..5 { if add & (1 << i) != 0 { section(out, CODES[16 + i]) } }
+    prev.rgb = now.rgb
+    prev.yes = now.yes
+}
+
+fn json_style(out: &mut [u8; >..], s: &Style, source: &[u8], protocol: i32) {
+    let rgb = s.deco.rgb
+    if rgb != AUTO {
+        out.extend(",\"color\":")
+        let index = nearest(rgb)
+        if RGB[index] == rgb || protocol < 735 {
+            quote(out, COLORS[index])
+        } else {
+            out.extend("\"#")
+            str.push_hex(out, rgb, 6)
+            out.push(b'"')
+        }
+    }
+    for i in 0..5 {
+        let bit: u8 = 1 << i
+        if (s.deco.yes | s.deco.no) & bit == 0 { continue }
+        out.push(b',')
+        quote(out, DECOR[i])
+        out.extend(if s.deco.yes & bit != 0 { ":true" } else { ":false" })
+    }
+    if s.click.to != 0 {
+        let click = &source[s.click.start..s.click.to]
+        let split = str.find(click, b':').unwrap_or(0)
+        let action = &click[0..split]
+        let value = unquoted(&click[split + 1..click.len()])
+        if protocol >= 573 || !equal(action, "copy_to_clipboard") {
+            out.extend(if protocol >= 770 { ",\"click_event\":{\"action\":" } else { ",\"clickEvent\":{\"action\":" })
+            quote(out, action)
+            if protocol < 770 || equal(action, "copy_to_clipboard") {
+                out.extend(",\"value\":")
+            } else if equal(action, "open_url") {
+                out.extend(",\"url\":")
+            } else {
+                out.extend(",\"command\":")
+            }
+            quote(out, value)
+            out.push(b'}')
+        }
+    }
+    if s.hover.to != 0 {
+        if protocol >= 770 {
+            out.extend(",\"hover_event\":{\"action\":\"show_text\",\"value\":")
+        } else if protocol >= 735 {
+            out.extend(",\"hoverEvent\":{\"action\":\"show_text\",\"contents\":")
+        } else {
+            out.extend(",\"hoverEvent\":{\"action\":\"show_text\",\"value\":")
+        }
+        quote(out, unquoted(&source[s.hover.start..s.hover.to]))
+        out.push(b'}')
+    }
+    if s.insert.to != 0 {
+        out.extend(",\"insertion\":")
+        quote(out, unquoted(&source[s.insert.start..s.insert.to]))
+    }
+    if s.font.to != 0 && protocol >= 735 {
+        out.extend(",\"font\":")
+        quote(out, unquoted(&source[s.font.start..s.font.to]))
+    }
+}
+
+fn draw(out: &mut [u8; >..], d: &mut Drawing, source: &[u8], protocol: i32, as_legacy: bool) -> bool {
+    var prev = UNSET
+    let base = out.len()
+    if !as_legacy {
+        if d.runs.len() == 0 {
+            out.extend("{\"text\":\"\"}")
+            return true
+        }
+        out.extend("{\"text\":\"\",\"extra\":[")
+    }
+    for run in d.runs {
+        var style = run.style
+        var i = run.words.start
+        while i < run.words.to {
+            let start = i
+            if style.fade > 0 {
+                let f = &mut d.fades[style.fade - 1]
+                style.deco.rgb = mix(f, if f.size <= 1 { 0.0 } else { f.at as f64 / (f.size - 1) as f64 })
+                f.at += 1
+                i += utf8.len_of(d.words[i])
+            } else {
+                i = run.words.to
+            }
+            let s = &d.words[start..i]
+            if as_legacy {
+                legacy_style(out, &mut prev, style.deco)
+                out.extend(s)
+            } else {
+                if start > 0 { out.push(b',') }
+                out.extend("{\"text\":")
+                quote(out, s)
+                json_style(out, &style, source, protocol)
+                out.push(b'}')
+            }
+            if out.len() - base > LIMIT_TEXT { return false }
+        }
+    }
+    if !as_legacy { out.extend("]}") }
+    true
+}
+
+fn styled(out: &mut [u8; >..], cfg: &Settings, text: &[u8], protocol: i32, is_mini: bool, as_legacy: bool) -> bool {
+    if text.len() > 32767 || !utf8.valid(text) { return false }
+    var d = Drawing { words: [], runs: [], fades: [] }
+    if is_mini {
+        if !mini(&mut d, cfg, text) { return false }
+    } else {
+        legacy(&mut d, text)
+    }
+    draw(out, &mut d, text, protocol, as_legacy)
+}

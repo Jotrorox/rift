@@ -1,0 +1,384 @@
+// Merge the proxy's roster with the backend's own list. Backend entries
+// retain their game mode, latency and profile. Header/footer and display
+// names are sent only when their rendered wire value changes.
+use cluster
+use config
+use link
+use lua
+use lua.HostValue
+use managed
+use permissions
+use players
+use str
+use wire
+
+struct TabOverride { owner: usize, head: bool, foot: bool, header: [u8; ..4096], footer: [u8; ..4096] }
+const OVERRIDES: usize = 512
+static var CUSTOM: [TabOverride; OVERRIDES] = [TabOverride { owner: 0, head: false, foot: false, header: [], footer: [] }; OVERRIDES]
+static var NCUSTOM: usize = 0
+
+fn free_custom(slot: usize) {
+    let owner = VIEWS[slot].custom
+    if owner > 0 {
+        CUSTOM[owner - 1].owner = 0
+        VIEWS[slot].custom = 0
+        NCUSTOM -= 1
+    }
+}
+
+fn custom_tab(slot: usize, m: &mut lua.VM, first: HostValue, second: HostValue) -> Result<bool, lua.Error> {
+    var head = first
+    var foot = second
+    if table(m, first) && absent(second) && fields(m, first, &["header", "footer"])? {
+        head = lua.get_field(m, first, "header")?
+        foot = lua.get_field(m, first, "footer")?
+    }
+    if absent(head) && absent(foot) {
+        free_custom(slot)
+        players.wake(slot)
+        return Ok(true)
+    }
+    var data: [u8; >..] = []
+    if !absent(head) && !text_value(m, head, &mut data)? { return Ok(false) }
+    let n = data.len()
+    if !absent(foot) && !text_value(m, foot, &mut data)? { return Ok(false) }
+    if !tab_list(slot, &data[0..n], &data[n..data.len()]) { return Ok(false) }
+    let item = &mut CUSTOM[VIEWS[slot].custom - 1]
+    item.head = !absent(head)
+    item.foot = !absent(foot)
+    Ok(true)
+}
+
+pub fn tab_list(slot: usize, header: &[u8], footer: &[u8]) -> bool {
+    if slot >= players.MAX || !players.SLOTS[slot].joined || header.len() > 4096 || footer.len() > 4096 { return false }
+    if VIEWS[slot].custom == 0 {
+        for i in 0..OVERRIDES {
+            if CUSTOM[i].owner == 0 {
+                CUSTOM[i].owner = slot + 1
+                VIEWS[slot].custom = i + 1
+                NCUSTOM += 1
+                break
+            }
+        }
+    }
+    if VIEWS[slot].custom == 0 { return false }
+    let entry = &mut CUSTOM[VIEWS[slot].custom - 1]
+    entry.head = true
+    entry.foot = true
+    entry.header.clear()
+    entry.footer.clear()
+    entry.header.extend(header)
+    entry.footer.extend(footer)
+    players.wake(slot)
+    true
+}
+
+fn visible(viewer: &players.Player, name: &[u8], server: &[u8]) -> bool {
+    !permissions.has_visibility() || permissions.visible(&viewer.name, &config.BACKENDS[viewer.backend].name, name, server)
+}
+
+fn counts(viewer: &players.Player) -> (usize, usize) {
+    let backend = &config.BACKENDS[viewer.backend].name
+    if !permissions.has_visibility() {
+        return (players.count(config.NONE) + cluster.count(), players.count(viewer.backend) + cluster.remote_count(backend))
+    }
+    var total: usize = 0
+    var here: usize = 0
+    for i in 0..players.limit() {
+        let p = &players.SLOTS[i]
+        if !p.joined || !visible(viewer, &p.name, &config.BACKENDS[p.backend].name) { continue }
+        total += 1
+        if p.backend == viewer.backend { here += 1 }
+    }
+    for i in 0..cluster.count() {
+        if let Some(p) = cluster.remote(i) {
+            if !visible(viewer, &p.name, &p.backend) { continue }
+            total += 1
+            if equal(backend, &p.backend) { here += 1 }
+        }
+    }
+    (total, here)
+}
+
+fn tab_line(out: &mut [u8; >..], p: &players.Player, source: &[u8], total: usize, here: usize) {
+    let server = &config.BACKENDS[p.backend].name
+    var value: [u8; >..] = []
+    var i: usize = 0
+    while i < source.len() {
+        if source[i] == b'{' {
+            let tail = &source[i..source.len()]
+            if str.starts_with(tail, "{player}") { value.extend(&p.name); i += 8; continue }
+            if str.starts_with(tail, "{server}") { value.extend(server); i += 8; continue }
+            if str.starts_with(tail, "{online}") { str.push_u32(&mut value, total as u32); i += 8; continue }
+            if str.starts_with(tail, "{server_online}") { str.push_u32(&mut value, here as u32); i += 15; continue }
+        }
+        value.push(source[i])
+        i += 1
+    }
+    put_text(out, &value, p.protocol, p.protocol >= 765, &p.locale)
+}
+
+fn blank_header(c: &mut link.Link, protocol: i32) -> Result<(), link.Fault> {
+    var packet: [u8; >..] = []
+    wire.put_varint(&mut packet, tab_ids(protocol).header)
+    put_literal(&mut packet, "", protocol >= 765)
+    put_literal(&mut packet, "", protocol >= 765)
+    link.queue(c, &packet)
+}
+
+fn update_header(slot: usize, c: &mut link.Link, force: bool) -> Result<(), link.Fault> {
+    let cfg = &CONFIGS[CURRENT]
+    let p = &players.SLOTS[slot]
+    let state = &mut VIEWS[slot]
+    let index = state.custom
+    if !cfg.tabs.enabled && index == 0 {
+        if state.owns {
+            blank_header(c, p.protocol)?
+            state.owns = false
+        }
+        return Ok(())
+    }
+    let (total, here) = counts(p)
+    var packet: [u8; >..] = []
+    wire.put_varint(&mut packet, tab_ids(p.protocol).header)
+    if index == 0 || !CUSTOM[index - 1].head {
+        tab_line(&mut packet, p, view(cfg, cfg.tabs.header), total, here)
+    } else {
+        tab_line(&mut packet, p, &CUSTOM[index - 1].header, total, here)
+    }
+    if index == 0 || !CUSTOM[index - 1].foot {
+        tab_line(&mut packet, p, view(cfg, cfg.tabs.footer), total, here)
+    } else {
+        tab_line(&mut packet, p, &CUSTOM[index - 1].footer, total, here)
+    }
+    let hash = str.hash(&packet)
+    if force || !state.owns || state.header != hash {
+        link.queue(c, &packet)?
+        state.header = hash
+        state.owns = true
+    }
+    Ok(())
+}
+
+fn make_name(out: &mut [u8; >..], name: &[u8], server: &[u8], cfg: &Settings) -> i32 {
+    let rank = permissions.tab_name(name, server)
+    let format = view(cfg, cfg.tabs.format)
+    if format.len() == 0 && rank.prefix.len() == 0 && rank.suffix.len() == 0 { return 0 }
+    out.extend("legacy:")
+    if format.len() == 0 {
+        out.extend(&rank.prefix)
+        out.extend(name)
+        out.extend(&rank.suffix)
+        return rank.weight
+    }
+    var i: usize = 0
+    while i < format.len() {
+        if format[i] == b'{' {
+            let tail = &format[i..format.len()]
+            if str.starts_with(tail, "{name}") { out.extend(name); i += 6; continue }
+            if str.starts_with(tail, "{server}") { out.extend(server); i += 8; continue }
+            if str.starts_with(tail, "{prefix}") { out.extend(&rank.prefix); i += 8; continue }
+            if str.starts_with(tail, "{suffix}") { out.extend(&rank.suffix); i += 8; continue }
+            if str.starts_with(tail, "{group}") {
+                out.extend(&rank.group)
+                i += 7
+                continue
+            }
+        }
+        out.push(format[i])
+        i += 1
+    }
+    rank.weight
+}
+
+fn update_player(c: &mut link.Link, viewer: &players.Player, name: &[u8], props: &[u8], uuid: &[u8; 16], add: bool, display: &[u8], weight: i32) -> Result<(), link.Fault> {
+    let protocol = viewer.protocol
+    let modern = protocol >= 761
+    var packet: [u8; >..] = []
+    wire.put_varint(&mut packet, tab_ids(protocol).info)
+    // Since 1.21.2 the client sorts by list order. Always send the field
+    // on updates, including when a previous weight needs to be cleared.
+    let ordered = protocol >= 768 && (!add || weight != 0)
+    if modern {
+        var flags: u8 = if add { 9 | 32 } else { 32 }
+        if ordered { flags |= 64 }
+        packet.push(flags)
+    } else {
+        packet.push(if add { 0 } else { 3 })
+    }
+    packet.push(1)
+    packet.extend(uuid)
+    if add {
+        wire.put_string(&mut packet, name)
+        if props.len() == 0 { packet.push(0) } else { packet.extend(props) }
+        if modern {
+            packet.push(1) // listed
+        } else {
+            packet.push(0) // survival
+            packet.push(0) // latency
+        }
+    }
+    packet.push(if display.len() > 0 { 1 } else { 0 })
+    if display.len() > 0 { put_text(&mut packet, display, protocol, protocol >= 765, &viewer.locale) }
+    if ordered { wire.put_varint(&mut packet, weight) }
+    if add && protocol >= 759 && protocol < 761 { packet.push(0) } // no chat key
+    link.queue(c, &packet)
+}
+
+fn removals(c: &mut link.Link, protocol: i32, uuids: &[u8]) -> Result<(), link.Fault> {
+    if uuids.len() == 0 { return Ok(()) }
+    let ids = tab_ids(protocol)
+    var packet: [u8; >..] = []
+    if protocol >= 761 {
+        wire.put_varint(&mut packet, ids.remove)
+    } else {
+        wire.put_varint(&mut packet, ids.info)
+        packet.push(4)
+    }
+    wire.put_varint(&mut packet, (uuids.len() / 16) as i32)
+    packet.extend(uuids)
+    link.queue(c, &packet)
+}
+
+fn shared_group(cfg: &Settings, a: usize, b: usize) -> bool {
+    if !cfg.tabs.group { return false }
+    let group = managed.group_name(a)
+    if group.len() == 0 || !equal(&group, &managed.group_name(b)) { return false }
+    if cfg.tabs.groups.len() == 0 { return true }
+    for g in cfg.tabs.groups { if equal(view(cfg, g), &group) { return true } }
+    false
+}
+
+fn sync_entry(slot: usize, c: &mut link.Link, uuid: &[u8; 16], name: &[u8], server: &[u8], props: &[u8], elsewhere: bool) -> Result<(), link.Fault> {
+    let viewer = &players.SLOTS[slot]
+    let cfg = &CONFIGS[CURRENT]
+    if !elsewhere && !cfg.tabs.all || !visible(viewer, name, server) { return Ok(()) }
+    var id = find_record(slot, uuid, false)
+    let add = id == 0
+    if add {
+        if !elsewhere { return Ok(()) }
+        id = find_record(slot, uuid, true)
+        if id == 0 { return Ok(()) }
+        RECORDS[id as usize - 1].remote = true
+    }
+    let e = &mut RECORDS[id as usize - 1]
+    if e.seen == CYCLE || e.remote && !elsewhere || !e.remote && !cfg.tabs.all { return Ok(()) }
+    e.seen = CYCLE
+    var display: [u8; >..] = []
+    let weight = make_name(&mut display, name, server, cfg)
+    let order: u64 = if viewer.protocol >= 768 { (weight as u32 as u64) << 1 } else { 0 }
+    let hash: u64 = if display.len() == 0 { 0 } else { (str.hash(&display) ^ order) | 1 }
+    if add || e.display != hash {
+        update_player(c, viewer, name, props, uuid, add, &display, weight)?
+        e.display = hash
+    }
+    Ok(())
+}
+
+fn sync_roster(slot: usize, c: &mut link.Link) -> Result<(), link.Fault> {
+    let viewer = &players.SLOTS[slot]
+    let cfg = &CONFIGS[CURRENT]
+    let append = cfg.tabs.network || cfg.tabs.group
+    CYCLE +%= 1
+    if CYCLE == 0xffffffff { CYCLE = 1 }
+    if append || cfg.tabs.all {
+        for i in 0..players.limit() {
+            let p = &players.SLOTS[i]
+            if !p.joined { continue }
+            let elsewhere = p.backend != viewer.backend && (cfg.tabs.network || shared_group(cfg, viewer.backend, p.backend))
+            sync_entry(slot, c, &p.uuid, &p.name, &config.BACKENDS[p.backend].name, &SKINS[i], elsewhere)?
+        }
+        for i in 0..cluster.count() {
+            if let Some(p) = cluster.remote(i) {
+                let same = equal(&p.backend, &config.BACKENDS[viewer.backend].name)
+                var elsewhere = !same && cfg.tabs.network
+                if !same && cfg.tabs.group {
+                    if let Some(at) = config.backend(&p.backend) { elsewhere = shared_group(cfg, viewer.backend, at) }
+                }
+                sync_entry(slot, c, &p.uuid, &p.name, &p.backend, "", elsewhere)?
+            }
+        }
+    }
+    var gone: [u8; >..] = []
+    var prev: u32 = 0
+    var id = VIEWS[slot].head
+    while id != 0 {
+        let e = &mut RECORDS[id as usize - 1]
+        let next = e.next
+        if e.seen != CYCLE && e.remote {
+            gone.extend(&e.uuid)
+            forget(slot, id, prev)
+        } else {
+            if e.seen != CYCLE && e.display != 0 {
+                update_player(c, viewer, "", "", &e.uuid, false, "", 0)?
+                e.display = 0
+            }
+            prev = id
+        }
+        id = next
+    }
+    removals(c, viewer.protocol, &gone)
+}
+
+// The caller owns the link and flushes once after draining the mailbox.
+pub fn refresh(slot: usize, c: &mut link.Link, force: bool) -> Result<(), link.Fault> {
+    if slot >= players.MAX || !players.SLOTS[slot].joined { return Ok(()) }
+    HIDDEN_UNTIL = 0
+    update_header(slot, c, force)?
+    sync_roster(slot, c)?
+    refresh_bars(slot, c, false)?
+    show_pending(slot, c)
+}
+
+// Older clients keep the tab list and the header across Respawn.
+pub fn clear_tab(slot: usize, protocol: i32, c: &mut link.Link) -> Result<(), link.Fault> {
+    if slot >= players.MAX { return Ok(()) }
+    var gone: [u8; >..] = []
+    var id = VIEWS[slot].head
+    while id != 0 {
+        let e = &RECORDS[id as usize - 1]
+        gone.extend(&e.uuid)
+        id = e.next
+    }
+    removals(c, protocol, &gone)?
+    drop_records(slot)
+    refresh_bars(slot, c, true)?
+    blank_header(c, protocol)
+}
+
+pub fn active() -> bool {
+    let cfg = &CONFIGS[CURRENT]
+    cfg.tabs.enabled || cfg.tabs.network || cfg.tabs.group || cfg.tabs.all || NCUSTOM > 0 || NSCREENS > 0
+}
+
+pub fn filter(slot: usize, protocol: i32, packet: &[u8]) -> bool {
+    if slot >= players.MAX { return false }
+    var r = wire.reader()
+    let id = wire.varint(packet, &mut r)
+    if r.bad || id < 0 { return false }
+    let ids = tab_ids(protocol)
+    if id == ids.header { return VIEWS[slot].owns || CONFIGS[CURRENT].tabs.enabled || VIEWS[slot].custom > 0 }
+    if id == ids.info || id == ids.remove { observe(slot, protocol, packet, &mut r, id == ids.remove) }
+    screen_backend(slot, protocol, packet, id, &mut r)
+}
+
+pub fn switched(slot: usize) {
+    if slot >= players.MAX { return }
+    discard_screen(slot, "switch")
+    forget_bars(slot, false)
+    EXPECT_ACK[slot] = false
+    RETIRED[slot] = 0
+    CREATIVE_UNTIL[slot] = 0
+    INVENTORY_AT[slot] = 0
+    drop_records(slot)
+    HIDDEN_UNTIL = 0
+}
+
+pub fn leave(slot: usize) {
+    if slot >= players.MAX { return }
+    discard_screen(slot, "quit")
+    switched(slot)
+    free_custom(slot)
+    forget_bars(slot, true)
+    SKINS[slot].clear()
+}

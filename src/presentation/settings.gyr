@@ -1,0 +1,136 @@
+use str
+use str.utf8
+use lua
+use lua.HostValue
+use players
+
+const STORAGE: usize = 1048576
+const MAX_STYLES: usize = 128
+const MAX_MESSAGES: usize = 1024
+
+struct StyleName { name: Part, style: Decor }
+struct Message { lang: Part, key: Part, text: Part }
+struct Settings {
+    bytes: [u8; ..STORAGE],
+    themes: [StyleName; ..MAX_STYLES],
+    messages: [Message; ..MAX_MESSAGES],
+    default_lang: Part,
+    status: [Entry; ..MAX_ENTRIES],
+    tabs: Tabs,
+}
+const EMPTY_SETTINGS: Settings = Settings { bytes: [], themes: [], messages: [], default_lang: BLANK, status: [], tabs: NO_TABS }
+static var CONFIGS: [Settings; 2] = [EMPTY_SETTINGS; 2]
+static var CURRENT: usize = 0
+
+fn view(cfg: &Settings, p: Part) -> &[u8] { &cfg.bytes[p.start..p.to] }
+fn save(cfg: &mut Settings, s: &[u8]) -> Option<Part> {
+    if cfg.bytes.len() + s.len() > STORAGE { return None }
+    let at = cfg.bytes.len()
+    cfg.bytes.extend(s)
+    Some(Part { start: at, to: cfg.bytes.len() })
+}
+
+fn find_style(cfg: &Settings, name: &[u8]) -> Option<Decor> {
+    for f in cfg.themes {
+        if equal(view(cfg, f.name), name) { return Some(f.style) }
+    }
+    let rgb: u32 = if equal(name, "heading") { RGB[6] } else if equal(name, "good") { RGB[10] } else if equal(name, "bad") { RGB[12] } else if equal(name, "muted") { RGB[7] } else if equal(name, "accent") { RGB[11] } else if equal(name, "info") { RGB[14] } else if equal(name, "plain") { AUTO } else { return None }
+    Some(Decor { rgb: rgb, ..UNSET })
+}
+
+fn themes(m: &mut lua.VM, t: HostValue, cfg: &mut Settings) -> Result<bool, lua.Error> {
+    if absent(t) { return Ok(true) }
+    if !fields(m, t, &["styles"])? { return Ok(bad("text.theme must contain a styles table")) }
+    let names = lua.get_field(m, t, "styles")?
+    if !table(m, names) { return Ok(bad("text.theme.styles must be a table")) }
+    var at = HostValue.Nil
+    while let Some((key, val)) = lua.table_next(m, names, at)? {
+        at = key
+        let name = lua.value_bytes(m, key)?
+        let code = lua.value_bytes(m, val)?
+        if !identifier(name, 64) || code.len() > 256 || cfg.themes.len() == MAX_STYLES { return Ok(bad("invalid text style or too many styles")) }
+        var style = UNSET
+        var i: usize = 0
+        while i < code.len() {
+            let end = match tag_end(code, i + 1) { Some(j) => j, None => return Ok(bad("text.theme.styles expects color and decoration tags")) }
+            if code[i] != b'<' || !paint(&mut style, &code[i + 1..end]) { return Ok(bad("text.theme.styles expects color and decoration tags")) }
+            i = end + 1
+        }
+        let label = match save(cfg, name) { Some(p) => p, None => return Ok(bad("text settings too large")) }
+        cfg.themes.push(StyleName { name: label, style: style })
+    }
+    Ok(true)
+}
+
+fn catalogue(m: &mut lua.VM, t: HostValue, cfg: &mut Settings, lang: Part) -> Result<bool, lua.Error> {
+    if !table(m, t) { return Ok(bad("text messages must map keys to markup")) }
+    var at = HostValue.Nil
+    while let Some((key, val)) = lua.table_next(m, t, at)? {
+        at = key
+        let k = lua.value_bytes(m, key)?
+        let source = lua.value_bytes(m, val)?
+        if !identifier(k, 128) || !utf8.valid(source) || source.len() > 8192 || cfg.messages.len() == MAX_MESSAGES {
+            return Ok(bad("invalid text message or too many messages"))
+        }
+        let label = match save(cfg, k) { Some(p) => p, None => return Ok(bad("text settings too large")) }
+        let text = match save(cfg, source) { Some(p) => p, None => return Ok(bad("text settings too large")) }
+        cfg.messages.push(Message { lang: lang, key: label, text: text })
+    }
+    Ok(true)
+}
+
+fn read_text(m: &mut lua.VM, t: HostValue, cfg: &mut Settings) -> Result<bool, lua.Error> {
+    if absent(t) { return Ok(true) }
+    if !fields(m, t, &["messages", "languages", "default_language", "theme"])? { return Ok(bad("invalid text table or unknown field")) }
+    let theme = lua.get_field(m, t, "theme")?
+    if !themes(m, theme, cfg)? { return Ok(false) }
+    let base = lua.get_field(m, t, "default_language")?
+    if !absent(base) {
+        let tag = locale(lua.value_bytes(m, base)?)
+        if tag.len() == 0 { return Ok(bad("invalid text.default_language")) }
+        cfg.default_lang = match save(cfg, &tag) { Some(p) => p, None => return Ok(bad("text settings too large")) }
+    }
+    let defaults = lua.get_field(m, t, "messages")?
+    if !absent(defaults) && !catalogue(m, defaults, cfg, BLANK)? { return Ok(false) }
+    let languages = lua.get_field(m, t, "languages")?
+    if !absent(languages) {
+        if !table(m, languages) { return Ok(bad("text.languages must be a table")) }
+        var at = HostValue.Nil
+        while let Some((key, entries)) = lua.table_next(m, languages, at)? {
+            at = key
+            let tag = locale(lua.value_bytes(m, key)?)
+            if tag.len() == 0 { return Ok(bad("invalid language in text.languages")) }
+            let language = match save(cfg, &tag) { Some(p) => p, None => return Ok(bad("text settings too large")) }
+            if !catalogue(m, entries, cfg, language)? { return Ok(false) }
+        }
+    }
+    Ok(true)
+}
+
+pub fn reset() {
+    let candidate = &mut CONFIGS[1 - CURRENT]
+    candidate.bytes.clear()
+    candidate.themes.clear()
+    candidate.messages.clear()
+    candidate.default_lang = BLANK
+    candidate.status.clear()
+    candidate.tabs = NO_TABS
+}
+
+// Build the next tables in the inactive arena. The scripting task commits
+// only after every subsystem has accepted the whole candidate.
+pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    reset()
+    let cfg = &mut CONFIGS[1 - CURRENT]
+    let text = lua.get_field(m, t, "text")?
+    let status = lua.get_field(m, t, "server_list")?
+    let tab = lua.get_field(m, t, "tab_list")?
+    if !read_text(m, text, cfg)? { return Ok(false) }
+    if !read_status(m, status, cfg)? { return Ok(false) }
+    read_tab(m, tab, cfg)
+}
+
+pub fn commit() {
+    CURRENT = 1 - CURRENT
+    players.refresh()
+}

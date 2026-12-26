@@ -1,0 +1,89 @@
+// Public plugin inventory. The script owner publishes these only after
+// validation. Names are restricted to ASCII letters, digits, dot, - and _.
+use str
+
+pub const MAX_PLUGINS: usize = 32
+pub static var PLUGINS: [[u8; ..128]; MAX_PLUGINS] = [[]; MAX_PLUGINS]
+pub static var NPLUGINS: usize = 0
+pub const MAX_COMPONENTS: usize = 3
+pub struct ComponentStatus {
+    pub name: [u8; ..32], pub running: bool,
+    pub callbacks: u64, pub failures: u64,
+    pub background: bool, pub worker_running: bool,
+    pub jobs: u64, pub jobs_pending: usize, pub job_errors: u64,
+}
+const EMPTY_COMPONENT: ComponentStatus = ComponentStatus { name: [], running: false, callbacks: 0, failures: 0, background: false, worker_running: false, jobs: 0, jobs_pending: 0, job_errors: 0 }
+pub static var COMPONENTS: [ComponentStatus; MAX_COMPONENTS] = [EMPTY_COMPONENT; MAX_COMPONENTS]
+pub static var NCOMPONENTS: usize = 0
+pub const MAX_HTTP: usize = 32
+pub static var HTTP: [[u8; ..32]; ..MAX_HTTP] = []
+pub static var TIMERS: usize = 0
+pub static var CALLBACKS: u64 = 0
+pub static var FAILURES: u64 = 0
+
+pub fn plugins(out: &mut [u8; >..]) {
+    out.extend("{\"plugins\":[")
+    for i in 0..NPLUGINS {
+        if i > 0 { out.push(b',') }
+        out.push(b'"')
+        out.extend(&PLUGINS[i])
+        out.push(b'"')
+    }
+    out.extend("],\"commands\":[")
+    for i in 0..NCOMMANDS {
+        if i > 0 { out.push(b',') }
+        out.push(b'"')
+        out.extend(&COMMANDS[i])
+        out.push(b'"')
+    }
+    out.extend("],\"console_commands\":[")
+    var comma = false
+    for i in 0..NCOMMANDS {
+        if !COMMAND_INFO[i].console { continue }
+        if comma { out.push(b',') }
+        comma = true
+        out.push(b'"')
+        out.extend(&COMMANDS[i])
+        out.push(b'"')
+    }
+    out.extend("],\"http\":[")
+    for i in 0..HTTP.len() {
+        if i != 0 { out.push(b',') }
+        out.push(b'"')
+        out.extend(&HTTP[i])
+        out.push(b'"')
+    }
+    out.extend("],\"components\":[")
+    for i in 0..NCOMPONENTS {
+        let c = &COMPONENTS[i]
+        if i > 0 { out.push(b',') }
+        out.extend("{\"name\":\"")
+        out.extend(&c.name)
+        out.extend("\",\"running\":")
+        out.extend(if c.running { "true" } else { "false" })
+        out.extend(",\"callbacks\":")
+        str.push_u64(out, c.callbacks)
+        out.extend(",\"failures\":")
+        str.push_u64(out, c.failures)
+        out.extend(",\"background\":")
+        out.extend(if c.background { "true" } else { "false" })
+        out.extend(",\"worker_running\":")
+        out.extend(if c.worker_running { "true" } else { "false" })
+        out.extend(",\"jobs\":")
+        str.push_u64(out, c.jobs)
+        out.extend(",\"jobs_pending\":")
+        str.push_u64(out, c.jobs_pending as u64)
+        out.extend(",\"job_errors\":")
+        str.push_u64(out, c.job_errors)
+        out.push(b'}')
+    }
+    out.extend("],\"timers\":")
+    str.push_u64(out, TIMERS as u64)
+    out.extend(",\"callbacks\":")
+    str.push_u64(out, CALLBACKS)
+    out.extend(",\"failures\":")
+    str.push_u64(out, FAILURES)
+    out.extend(",\"event_drops\":")
+    str.push_u64(out, EVENT_DROPS)
+    out.push(b'}')
+}

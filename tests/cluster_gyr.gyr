@@ -1,0 +1,47 @@
+use cluster
+use lua
+use str
+
+fn cluster_settings(source: &[u8]) -> bool {
+    var m = lua.create()
+    var out: [u8; >..<] = []
+    lua.init(&mut m, &lua.DEFAULT_LIMITS).unwrap()
+    let _ = lua.exec_values(&mut m, source, &mut out).unwrap()
+    let t = lua.result_value(&mut m, 0).unwrap()
+    let valid = cluster.configure(&mut m, t).unwrap_or(false)
+    lua.close(&mut m, &mut out).unwrap()
+    valid
+}
+
+#[test]
+fn cluster_configuration_is_explicit() {
+    assert(!cluster_settings("return {cluster=true}"))
+    assert(!cluster_settings("return {cluster={}}"))
+    assert(!cluster_settings("return {cluster={name='mystery'}}"))
+    assert(!cluster_settings("return {cluster={peer='bad name',listen='127.0.0.1:7000'}}"))
+    assert(!cluster_settings("return {cluster={peer='proxy',listen='127.0.0.1:0'}}"))
+    assert(!cluster_settings("return {cluster={peer='proxy',listen='127.0.0.1:7000'}}"))
+    assert(cluster_settings("return {cluster=false}"))
+    cluster.commit()
+    assert(cluster_settings("return {}"))
+}
+
+#[test]
+fn cluster_local_mode_has_no_remote_players_or_shared_store() {
+    assert(cluster_settings("return {}"))
+    cluster.commit()
+    assert(cluster.count() == 0 && cluster.remote_count("demo") == 0)
+    assert(cluster.remote(0).is_none() && !cluster.has("alex"))
+    assert(!cluster.action("message", "ALL", "test"))
+    assert(!cluster.action("transfer", "alex", "demo"))
+    assert(!cluster.set("control.maintenance", "on"))
+    assert(!cluster.set("greeting", "hello") && cluster.get("greeting").is_none())
+    var out: [u8; >..<] = []
+    assert(cluster.command("cluster", &mut out))
+    assert(str.contains(&out, "\"enabled\":false"))
+    out.clear()
+    assert(cluster.command("cluster players", &mut out) && str.eq(&out, "[]"))
+    out.clear()
+    assert(!cluster.command("cluster maintenance on", &mut out))
+    assert(!cluster.command("cluster set x y", &mut out))
+}

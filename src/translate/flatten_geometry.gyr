@@ -1,0 +1,221 @@
+// In 1.12 the client derives several block properties from neighbours.
+// The 1.13 client gets fully specified states. A two-block border is
+// enough to update the adjacent column's edge when this column changes.
+// The scratch grid is used only during synchronous packet conversion.
+const FLATTEN_EDGE: usize = 20
+const FLATTEN_LAYER: usize = 400
+const FLATTEN_UNSEEN: u16 = 16383
+static var FLATTEN_GRID: [u16; 104000] = [FLATTEN_UNSEEN; 104000]
+
+const FLATTEN_FENCE: u8 = 1
+const FLATTEN_NETHER: u8 = 2
+const FLATTEN_PANE: u8 = 3
+const FLATTEN_WALL: u8 = 4
+const FLATTEN_GATE: u8 = 5
+const FLATTEN_STAIRS: u8 = 6
+const FLATTEN_WIRE: u8 = 7
+const FLATTEN_REPEATER: u8 = 8
+const FLATTEN_OBSERVER: u8 = 9
+const FLATTEN_DOOR: u8 = 10
+const FLATTEN_PLANT: u8 = 11
+const FLATTEN_CHEST: u8 = 12
+const FLATTEN_TRAPPED: u8 = 13
+const FLATTEN_MELON: u8 = 14
+const FLATTEN_PUMPKIN: u8 = 15
+const FLATTEN_CHORUS: u8 = 16
+const FLATTEN_FLOWER: u8 = 17
+const FLATTEN_FIRE: u8 = 18
+const FLATTEN_SNOWY: u8 = 19
+const FLATTEN_TRIPWIRE: u8 = 20
+const FLATTEN_HOOK: u8 = 21
+const FLATTEN_VINE: u8 = 22
+
+// Directions are paired so reversing a direction flips its lowest bit.
+const FLATTEN_CW: [usize; 6] = [0, 1, 5, 4, 2, 3]
+const FLATTEN_HORIZONTAL: [usize; 4] = [2, 5, 3, 4]
+const FLATTEN_SIDE_BITS: [u16; 6] = [32, 2, 8, 4, 1, 16]
+
+struct FlattenShape {
+    base: u16,
+    kind: u8,
+    faces: u8,
+    flags: u16,
+    facing: usize,
+    upper: bool,
+}
+
+fn flatten_grid(x: usize, y: usize, z: usize) -> usize {
+    (y + 2) * FLATTEN_LAYER + (z + 2) * FLATTEN_EDGE + x + 2
+}
+
+fn flatten_side(i: usize, direction: usize) -> usize {
+    match direction {
+        0 => i - FLATTEN_LAYER,
+        1 => i + FLATTEN_LAYER,
+        2 => i - FLATTEN_EDGE,
+        3 => i + FLATTEN_EDGE,
+        4 => i - 1,
+        _ => i + 1,
+    }
+}
+
+fn flatten_geo_word(p: usize) -> u16 {
+    ((FLATTEN_WORLD_DATA[p] as u16) << 8) | FLATTEN_WORLD_DATA[p + 1] as u16
+}
+
+fn flatten_shape(state: u16) -> FlattenShape {
+    let p = FLATTEN_GEOMETRY.base + (if state as usize >= FLATTEN_GEOMETRY.n { 0 } else { state as usize * 8 })
+    let flags = flatten_geo_word(p + 6)
+    let facing = ((flags >> 11) & 7) as usize
+    FlattenShape {
+        base: flatten_geo_word(p), kind: FLATTEN_WORLD_DATA[p + 4], faces: FLATTEN_WORLD_DATA[p + 5], flags: flags,
+        facing: if facing >= 6 { 2 } else { facing }, upper: flags & 16384 != 0,
+    }
+}
+
+fn flatten_nearby(i: usize, d: usize) -> FlattenShape {
+    flatten_shape(FLATTEN_GRID[flatten_side(i, d)])
+}
+
+fn flatten_dependent(state: u16) -> bool {
+    if state as usize >= FLATTEN_GEOMETRY.n { return false }
+    let kind = FLATTEN_WORLD_DATA[FLATTEN_GEOMETRY.base + state as usize * 8 + 4]
+    kind != 0 && kind != FLATTEN_REPEATER && kind != FLATTEN_OBSERVER && kind != FLATTEN_FLOWER && kind != FLATTEN_HOOK
+}
+
+fn flatten_attaches(kind: u8, other: FlattenShape, d: usize) -> bool {
+    if other.kind == kind { return true }
+    if other.faces & (1 << (d ^ 1)) != 0 && other.flags & 8 == 0 { return true }
+    kind != FLATTEN_PANE && other.kind == FLATTEN_GATE && other.facing / 2 != d / 2
+}
+
+fn flatten_barrier(i: usize, info: FlattenShape, offset: u16) -> u16 {
+    var detached: u16 = 0
+    for d in 2..6 {
+        if !flatten_attaches(info.kind, flatten_nearby(i, d), d) { detached |= FLATTEN_SIDE_BITS[d] }
+    }
+    if info.kind == FLATTEN_WALL {
+        let straight = detached == 17 || detached == 12
+        if straight && flatten_nearby(i, 1).flags & 32 != 0 { detached |= 2 }
+        detached <<= 1
+        if detached & 2 != 0 { detached = (detached & ~2) | 1 }
+    }
+    info.base + (detached | (offset & 2))
+}
+
+fn flatten_stair_shape(i: usize, info: FlattenShape) -> u16 {
+    let d = info.facing
+    for side in 0..2 {
+        let other = flatten_nearby(i, d ^ side)
+        if other.kind != FLATTEN_STAIRS || info.upper != other.upper || other.facing / 2 == d / 2 { continue }
+        let across = flatten_nearby(i, other.facing ^ (side ^ 1))
+        if across.kind == FLATTEN_STAIRS && across.facing == d && across.upper == info.upper { continue }
+        let left = other.facing == (FLATTEN_CW[d] ^ 1)
+        if side == 0 { return if left { 3 } else { 4 } }
+        return if left { 1 } else { 2 }
+    }
+    0
+}
+
+fn flatten_normal(info: FlattenShape) -> bool { info.flags & 7 == 3 }
+
+fn flatten_solid(info: FlattenShape) -> bool { info.faces & 2 != 0 && info.flags & 2 != 0 }
+
+fn flatten_wire_side(i: usize, d: usize) -> u16 {
+    let side = flatten_side(i, d)
+    let other = flatten_shape(FLATTEN_GRID[side])
+    let connects = if other.kind == FLATTEN_WIRE { true } else if other.kind == FLATTEN_REPEATER { other.facing / 2 == d / 2 } else if other.kind == FLATTEN_OBSERVER { other.facing == d } else { other.flags & 4 != 0 }
+    if connects || !flatten_normal(other) && flatten_nearby(side, 0).kind == FLATTEN_WIRE { return 1 }
+    if !flatten_normal(flatten_nearby(i, 1)) && (flatten_solid(other) || other.flags & 128 != 0) &&
+        flatten_nearby(side, 1).kind == FLATTEN_WIRE {
+        return if other.flags & 1 != 0 { 0 } else { 1 }
+    }
+    2
+}
+
+fn flatten_faces(i: usize, info: FlattenShape, offset: u16) -> u16 {
+    if info.kind == FLATTEN_VINE {
+        return info.base + ((offset & ~2) | (if flatten_nearby(i, 1).faces & 1 == 0 { 2 } else { 0 }))
+    }
+    if info.kind == FLATTEN_TRIPWIRE {
+        var rest = offset & ~27
+        for d in 2..6 {
+            let other = flatten_nearby(i, d)
+            let hook = other.kind == FLATTEN_HOOK && other.facing == (d ^ 1)
+            if !hook && other.kind != FLATTEN_TRIPWIRE { rest |= if d == 3 { 2 } else { FLATTEN_SIDE_BITS[d] } }
+        }
+        return info.base + rest
+    }
+    var value: u16 = 0
+    if info.kind == FLATTEN_CHORUS {
+        for d in 0..6 {
+            let near = flatten_nearby(i, d)
+            if near.kind != FLATTEN_CHORUS && near.kind != FLATTEN_FLOWER && (d != 0 || near.flags & 1024 == 0) {
+                value |= FLATTEN_SIDE_BITS[d]
+            }
+        }
+        return info.base + value
+    }
+    let below = flatten_nearby(i, 0)
+    let grounded = flatten_solid(below) || below.flags & 16 != 0
+    for d in 1..6 {
+        if grounded || flatten_nearby(i, d).flags & 16 == 0 { value |= FLATTEN_SIDE_BITS[d] }
+    }
+    info.base + (offset & ~31) + value
+}
+
+fn flatten_join(i: usize) -> u16 {
+    let state = FLATTEN_GRID[i]
+    if !flatten_dependent(state) { return state }
+    let info = flatten_shape(state)
+    let offset = state - info.base
+    let facing = info.facing
+    match info.kind {
+        FLATTEN_FENCE | FLATTEN_NETHER | FLATTEN_PANE | FLATTEN_WALL => flatten_barrier(i, info, offset),
+        FLATTEN_GATE => {
+            let d: usize = if facing < 4 { 4 } else { 2 }
+            let wall = flatten_nearby(i, d).kind == FLATTEN_WALL || flatten_nearby(i, d + 1).kind == FLATTEN_WALL
+            info.base + (offset & ~4) + (if wall { 0 } else { 4 })
+        }
+        FLATTEN_STAIRS => info.base + offset / 10 * 10 + flatten_stair_shape(i, info) * 2 + offset % 2,
+        FLATTEN_WIRE => {
+            let a = flatten_wire_side(i, 5) * 3 + flatten_wire_side(i, 2)
+            let b = flatten_wire_side(i, 3) * 3 + flatten_wire_side(i, 4)
+            info.base + (a * 16 + offset / 9 % 16) * 9 + b
+        }
+        FLATTEN_DOOR => {
+            let d: usize = if info.upper { 0 } else { 1 }
+            let other = flatten_nearby(i, d)
+            if info.base != other.base || info.upper == other.upper { return state }
+            let foreign = FLATTEN_GRID[flatten_side(i, d)] - info.base
+            let mask: u16 = if info.upper { 50 } else { 5 }
+            info.base + ((offset & ~mask) | (foreign & mask))
+        }
+        FLATTEN_PLANT => {
+            let below = flatten_nearby(i, 0)
+            if info.upper && below.kind == FLATTEN_PLANT && !below.upper { below.base } else { state }
+        }
+        FLATTEN_CHEST | FLATTEN_TRAPPED => {
+            let d = FLATTEN_CW[facing]
+            let a = flatten_nearby(i, d)
+            let b = flatten_nearby(i, d ^ 1)
+            let left = a.kind == info.kind && a.facing == facing
+            let right = b.kind == info.kind && b.facing == facing
+            info.base + offset / 6 * 6 + (if left { 2 } else if right { 4 } else { 0 }) + offset % 2
+        }
+        FLATTEN_MELON | FLATTEN_PUMPKIN => {
+            if state >= 4252 && offset != 7 { return state }
+            let melon = info.kind == FLATTEN_MELON
+            let flag: u16 = if melon { 256 } else { 512 }
+            for d in &FLATTEN_HORIZONTAL {
+                if flatten_nearby(i, d).flags & flag != 0 {
+                    return (if melon { 4248 } else { 4244 }) + (d - 2) as u16
+                }
+            }
+            if melon { 4267 } else { 4259 }
+        }
+        FLATTEN_SNOWY => info.base + (if flatten_nearby(i, 1).flags & 64 == 0 { 1 } else { 0 }),
+        FLATTEN_CHORUS | FLATTEN_FIRE | FLATTEN_TRIPWIRE | FLATTEN_VINE => flatten_faces(i, info, offset),
+        _ => state,
+    }
+}

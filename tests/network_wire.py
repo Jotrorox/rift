@@ -526,7 +526,7 @@ def check(binary):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/rift")
+    parser.add_argument("--binary", type=Path, default=ROOT / "rift")
     args = parser.parse_args()
     if not __debug__:
         parser.error("assertions must be enabled")

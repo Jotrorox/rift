@@ -1,0 +1,183 @@
+// Snapshots are private, self-contained files. Never trust a user-supplied
+// pathname or prune unrelated files that happen to live in the repository.
+use fmt
+use hal.host.Errno
+use os.dir
+use os.file
+use os.path
+use os.sys
+use os.temp
+use str
+
+fn bucket(i: usize) -> [u8; ..1024] {
+    var p: [u8; ..1024] = []
+    p.extend(&BACKUP.directory)
+    p.push(b'/')
+    p.extend(&LIVE[i].name)
+    p
+}
+
+fn archive_path(i: usize, id: u64) -> [u8; ..1024] {
+    var p = bucket(i)
+    p.push(b'/')
+    let ending = fmt.text(n = 32, "{}.rfb", id)
+    p.extend(ending.bytes())
+    p
+}
+
+fn repository(i: usize, create: bool) -> Result<bool, Errno> {
+    let folder = bucket(i)
+    if file.lstat(&BACKUP.directory)?.kind != file.Kind.Dir { return Err(INVALID) }
+    if absent(&folder) {
+        if !create { return Ok(false) }
+        dir.create(&folder)?
+        file.chmod(&folder, 0x1C0)?
+    }
+    if file.lstat(&folder)?.kind != file.Kind.Dir { return Err(INVALID) }
+    Ok(true)
+}
+
+fn snapshot_info(i: usize, id: u64) -> Option<Snapshot> {
+    let f = match regular(&archive_path(i, id), sys.O_RDONLY) { Ok(f) => f, Err(_) => return None }
+    let summary = metadata(i, id, &f)
+    let _ = file.close(f)
+    match summary { Ok(s) => Some(s), Err(_) => None }
+}
+
+// A bounded, newest-first cache avoids walking large worlds or hashing
+// multi-gigabyte archives in the operator request path. Restore verifies
+// every byte before changing the game directory.
+fn scan_snapshots(i: usize, prune: bool) -> Result<(), Errno> {
+    if !repository(i, false)? { CATALOG[i] = []; return Ok(()) }
+    var folder = dir.open(&bucket(i))?
+    var name: [u8; 256] = [0; 256]
+    var found: [Snapshot; ..128] = []
+    var result: Result<(), Errno> = Ok(())
+    var inspected: usize = 0
+    loop {
+        let item = match dir.next(&mut folder, &mut name) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        inspected += 1
+        if inspected > 512 { result = Err(TOO_LARGE); break }
+        let n = item.len
+        if n <= 4 || n > 20 || !str.ends_with(&name[0..n], ".rfb") || name[0] == b'0' { continue }
+        let id = str.parse_u64(&name[0..n - 4]).unwrap_or(0)
+        if id == 0 { continue }
+        let expected = fmt.text(n = 32, "{}.rfb", id)
+        if !str.eq(expected.bytes(), &name[0..n]) { continue }
+        let s = match snapshot_info(i, id) { Some(s) => s, None => continue }
+        var index = found.len()
+        if index == 128 { result = Err(TOO_LARGE); break }
+        found.push(s)
+        while index > 0 && found[index - 1].id < id {
+            found[index] = found[index - 1]
+            index -= 1
+        }
+        found[index] = s
+    }
+    dir.close(folder)?
+    result?
+    CATALOG[i] = []
+    for j, s in found {
+        if j < BACKUP.keep { CATALOG[i].push(s) } else if prune && file.remove(&archive_path(i, s.id)).is_err() {
+            backup_error(i, "snapshot saved, cannot remove older backup")
+        }
+    }
+    Ok(())
+}
+
+fn make_archive(i: usize, out: &mut [u8; ..1024]) -> Result<file.File, Errno> {
+    var name: [u8; >..] = []
+    let f = temp.create_file_in(&bucket(i), ".rift-write-", &mut name)?
+    out.extend(&name)
+    Ok(f)
+}
+
+async fn take_snapshot(i: usize, now: u64) -> Result<(), Errno> {
+    if !world_offline(i) || !owned(i) || !port_free(i) { return Err(CONFLICT) }
+    let _ = repository(i, true)?
+    var id = now
+    if CATALOG[i].len() > 0 { id = id.max(CATALOG[i][0].id + 1) }
+    let destination = archive_path(i, id)
+    if !absent(&destination) { return Err(CONFLICT) }
+    var staged: [u8; ..1024] = []
+    var writer = make_archive(i, &mut staged)?
+    var result = await encode_snapshot(i, id, &mut writer)
+    if result.is_ok() { result = await verify_snapshot(i, id, &writer) }
+    let closed = file.close(writer)
+    if result.is_ok() { result = closed }
+    if result.is_ok() && (CLOSING || !owned(i) || !port_free(i) || !absent(&destination)) { result = Err(CONFLICT) }
+    if result.is_ok() { result = file.rename(&staged, &destination) }
+    if result.is_err() { let _ = file.remove(&staged); return result }
+    scan_snapshots(i, true)
+}
+
+fn rollback_path(i: usize) -> [u8; ..1024] {
+    var result: [u8; ..1024] = []
+    result.extend(path.dirname(&LIVE[i].directory))
+    result.extend("/.rift-rollback-")
+    result.extend(&LIVE[i].name)
+    result
+}
+
+// The only crash window that could leave the original path absent is
+// between the two sibling renames. Put the original back in that case.
+// If both are present keep the old copy for explicit operator inspection.
+fn recover_restore(i: usize) -> bool {
+    let old = rollback_path(i)
+    if absent(&old) { return true }
+    let folder = &LIVE[i].directory
+    if !owned_at(i, &old) { return false }
+    if !absent(folder) {
+        backup_error(i, "previous restore left a rollback directory, inspect it before restoring again")
+        return owned(i)
+    }
+    world_offline(i) && port_free(i) && file.rename(&old, folder).is_ok()
+}
+
+fn restore_stage(i: usize) -> Result<[u8; ..1024], Errno> {
+    var name: [u8; >..] = []
+    temp.create_dir_in(path.dirname(&LIVE[i].directory), ".rift-restore-", &mut name)?
+    var stage: [u8; ..1024] = []
+    stage.extend(&name)
+    Ok(stage)
+}
+
+fn install_restore(i: usize, stage: &[u8], old: &[u8]) -> Result<(), Errno> {
+    let destination = &LIVE[i].directory
+    if CLOSING || !world_offline(i) || !owned(i) || !owned_at(i, stage) || !absent(old) || !port_free(i) { return Err(CONFLICT) }
+    file.rename(destination, old)?
+    if let Err(e) = file.rename(stage, destination) {
+        if !absent(destination) || file.rename(old, destination).is_err() {
+            SERVERS[i].disabled = true
+            record(i, "restore could not roll back, inspect the sibling rollback directory")
+        }
+        return Err(e)
+    }
+    Ok(())
+}
+
+async fn restore_snapshot(i: usize, id: u64) -> Result<(), Errno> {
+    if !owned(i) || !port_free(i) || !repository(i, false)? { return Err(CONFLICT) }
+    let old = rollback_path(i)
+    if !absent(&old) { return Err(CONFLICT) }
+    var archive = regular(&archive_path(i, id), sys.O_RDONLY)?
+    let stage = match restore_stage(i) {
+        Ok(p) => p,
+        Err(e) => { let _ = file.close(archive); return Err(e) }
+    }
+    var result = await decode_snapshot(i, id, &stage, &mut archive)
+    let _ = file.close(archive)
+    if result.is_ok() { result = install_restore(i, &stage, &old) }
+    if result.is_err() {
+        let _ = await remove_tree(&stage, false)
+        return result
+    }
+    if !owned_at(i, &old) || (await remove_tree(&old, true)).is_err() {
+        backup_error(i, "restore complete, inspect the retained rollback directory")
+    }
+    Ok(())
+}

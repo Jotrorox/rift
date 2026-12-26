@@ -1,0 +1,171 @@
+// Replicated operator settings. Commands are accepted asynchronously and
+// visible only after the consensus owner has applied the committed entry.
+use bus
+use bytes
+use config
+use control
+use permissions
+use str
+use str.utf8
+
+const KEYS: usize = 128
+const VALUE: usize = 1024
+const CHANGE: usize = VALUE + 69
+const ASSIGN: u8 = 1
+const ACCESS: u8 = 2
+const ADMISSION: u8 = 3
+const VERSION: [u8] = "RCS4"
+static var COMPACT_NOW: bool = false
+struct Entry { key: [u8; ..64], value: [u8; ..VALUE] }
+static var STATE: [Entry; ..KEYS] = []
+static var REQUESTS: [[u8; ..CHANGE]; ..64] = []
+static var LEADER: usize = 0
+static var TERM: u64 = 0
+static var APPLIED: u64 = 0
+static var COMPACTED: u64 = 0
+
+pub fn get(key: &[u8]) -> Option<&[u8]> {
+    for i in 0..STATE.len() {
+        if str.eq(&STATE[i].key, key) { return Some(&STATE[i].value) }
+    }
+    None
+}
+
+fn state_json(out: &mut [u8; >..]) {
+    out.push(b'{')
+    for i in 0..STATE.len() {
+        if i != 0 { out.push(b',') }
+        quoted(out, &STATE[i].key)
+        out.push(b':')
+        quoted(out, &STATE[i].value)
+    }
+    out.push(b'}')
+}
+
+fn valid_change(key: &[u8], value: &[u8]) -> bool {
+    if !bus.valid_name(key) || !utf8.valid(value) || value.len() > VALUE { return false }
+    if str.starts_with(key, "control.") {
+        if !str.eq(key, "control.maintenance") && !(str.starts_with(key, "control.cordon.") && key.len() > 15) { return false }
+        if !str.eq(value, "on") && !str.eq(value, "off") { return false }
+    }
+    true
+}
+
+pub fn set(key: &[u8], value: &[u8]) -> bool {
+    !str.starts_with(key, "control.") && propose(key, value)
+}
+
+fn propose(key: &[u8], value: &[u8]) -> bool {
+    if LIVE.store.len() == 0 || !recent_quorum() || !valid_change(key, value) { return false }
+    if LEADER != LIVE.id {
+        let peer = match member(label(LEADER)) { Some(x) => x, None => return false }
+        return bus.send_action(peer, "propose", key, value)
+    }
+    enqueue(key, value)
+}
+
+fn enqueue(key: &[u8], value: &[u8]) -> bool {
+    if LIVE.store.len() == 0 || LEADER != LIVE.id || !recent_quorum() || REQUESTS.len() == 64 || !valid_change(key, value) { return false }
+    // Reserve room conservatively for other queued insertions.
+    if value.len() != 0 && STATE.len() + REQUESTS.len() >= KEYS && get(key).is_none() { return false }
+    var buf: [u8; >..] = []
+    buf.push(ASSIGN)
+    bus.put_string(&mut buf, key)
+    bus.put_string(&mut buf, value)
+    var entry: [u8; ..CHANGE] = []
+    entry.extend(&buf)
+    REQUESTS.push(entry)
+    true
+}
+
+fn restore_control(key: &[u8], value: &[u8]) {
+    let enabled = str.eq(value, "on")
+    if str.eq(key, "control.maintenance") { control.MAINTENANCE = enabled }
+    if str.starts_with(key, "control.cordon.") {
+        if let Some(i) = config.backend(&key[15..key.len()]) { control.CORDON[i] = enabled }
+    }
+}
+
+fn update(key: &[u8], value: &[u8]) {
+    var at = STATE.len()
+    for i in 0..STATE.len() {
+        if str.eq(&STATE[i].key, key) { at = i; break }
+    }
+    if value.len() == 0 {
+        if at != STATE.len() {
+            let last = STATE.pop().unwrap()
+            if at < STATE.len() { STATE[at] = last }
+        }
+        return
+    }
+    if at == STATE.len() {
+        // Simultaneous proposals can fill the last free slot. All replicas
+        // reject the same overflow entry after nonblocking admission.
+        if STATE.len() == KEYS { return }
+        STATE.push(Entry { key: [], value: [] })
+        STATE[at].key.extend(key)
+    }
+    STATE[at].value.clear()
+    STATE[at].value.extend(value)
+    restore_control(key, value)
+}
+
+fn put_number(buf: &mut [u8; >..], n: u64) {
+    var word: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut word, 0, n)
+    buf.extend(&word)
+}
+
+fn apply_change(data: &[u8], index: u64) -> Result<(), bytes.Error> {
+    var r = bytes.reader(data)
+    match r.read_u8()? {
+        ASSIGN => {
+            let key = bus.read_string(&mut r)?
+            let value = bus.read_string(&mut r)?
+            if !valid_change(key, value) || !r.is_done() { return Err(bytes.Error.Tag) }
+            update(key, value)
+        }
+        ACCESS => {
+            let base = r.read_u64be()?
+            if base != permissions.revision() || !restore_permissions(r.rest()) ||
+                permissions.revision() != base + 1 { return Err(bytes.Error.Tag) }
+            COMPACT_NOW = true
+        }
+        ADMISSION => return apply_admission(r.rest(), index),
+        _ => return Err(bytes.Error.Tag),
+    }
+    Ok(())
+}
+
+fn restore_checkpoint(data: &[u8]) -> Result<(), bytes.Error> {
+    var r = bytes.reader(data)
+    if !str.eq(r.read_bytes(4)?, &VERSION) { return Err(bytes.Error.Tag) }
+    let keys = r.read_u8()? as usize
+    if keys > KEYS { return Err(bytes.Error.Tag) }
+    STATE.clear()
+    for _ in 0..keys {
+        let key = bus.read_string(&mut r)?
+        let value = bus.read_string(&mut r)?
+        if !valid_change(key, value) || value.len() == 0 || get(key).is_some() { return Err(bytes.Error.Tag) }
+        update(key, value)
+    }
+    let size = r.read_u32be()? as usize
+    if size != 0 && !restore_permissions(r.read_bytes(size)?) { return Err(bytes.Error.Tag) }
+    if coordinated() { restore_admission(&mut r)? }
+    if !r.is_done() { return Err(bytes.Error.Tag) }
+    Ok(())
+}
+
+fn checkpoint(buf: &mut [u8; >..]) {
+    buf.extend(&VERSION)
+    buf.push(STATE.len() as u8)
+    for i in 0..STATE.len() {
+        bus.put_string(buf, &STATE[i].key)
+        bus.put_string(buf, &STATE[i].value)
+    }
+    var size: [u8; 4] = [0; 4]
+    bytes.set_u32be(&mut size, 0, PERMISSION_IMAGE.len() as u32)
+    buf.extend(&size)
+    buf.extend(&PERMISSION_IMAGE)
+    if coordinated() { admission_image(buf) }
+}

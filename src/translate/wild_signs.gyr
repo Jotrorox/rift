@@ -1,0 +1,98 @@
+// Keep opaque block entity fields and modified UTF-8 bytes intact.
+// Since 1.20 the two sides each have a separate message list and style.
+fn wild_line(line: usize, filtered: bool) -> &[u8] {
+    if filtered {
+        return match line {
+            0 => "FilteredText1",
+            1 => "FilteredText2",
+            2 => "FilteredText3",
+            _ => "FilteredText4",
+        }
+    }
+    match line {
+        0 => "Text1",
+        1 => "Text2",
+        2 => "Text3",
+        _ => "Text4",
+    }
+}
+
+fn wild_old_sign_key(key: &[u8]) -> bool {
+    if wild_equal(key, "Color") || wild_equal(key, "GlowingText") { return true }
+    for i in 0..4 {
+        if wild_equal(key, wild_line(i, false)) || wild_equal(key, wild_line(i, true)) { return true }
+    }
+    false
+}
+
+fn wild_side(r: &mut Reader, list: &[Field], front: bool) {
+    tag_name(r.out, 10, if front { "front_text" } else { "back_text" })
+    var filtered = false
+    for j in 0..2 {
+        if j == 1 && !filtered { break }
+        tag_name(r.out, 9, if j == 0 { "messages" } else { "filtered_messages" })
+        r.out.push(8)
+        put_bits(r.out, 4)
+        for i in 0..4 {
+            let raw = field(r, list, wild_line(i, false))
+            let clean = field(r, list, wild_line(i, true))
+            if front && clean.kind == 8 { filtered = true }
+            if j == 1 && clean.kind == 8 {
+                put_nbt_string(r.out, field_text(r, clean))
+            } else if front && raw.kind == 8 {
+                put_nbt_string(r.out, field_text(r, raw))
+            } else { put_nbt_string(r.out, "\"\"") }
+        }
+    }
+    let color = field(r, list, "Color")
+    if front && color.kind == 8 { copy_field(r, color, "color") } else { name_field(r.out, "color", "black") }
+    put_flag(r.out, "has_glowing_text", front && field_flag(r, field(r, list, "GlowingText"), false))
+    r.out.push(0)
+}
+
+fn wild_messages(r: &mut Reader, list: Field, filtered: bool) {
+    if list.kind != 9 { return }
+    let at = r.at
+    r.at = list.value
+    if byte(r) != 8 || int32(r) != 4 {
+        r.bad = true
+        return
+    }
+    for i in 0..4 {
+        let text = nbt_string(r)
+        if r.bad { return }
+        name_field(r.out, wild_line(i, filtered), text)
+    }
+    if r.at != list.stop { r.bad = true }
+    r.at = at
+}
+
+fn wild_sign(r: &mut Reader) {
+    let _ = byte(r)
+    let _ = nbt_string(r)
+    let start = r.at
+    var tags: Fields = []
+    fields(r, &mut tags)
+    if r.bad { return }
+    flush_to(r, start)
+    for i in 0..tags.len() {
+        let f = tags[i]
+        let key = field_key(r, f)
+        if wild_old_sign_key(key) || wild_equal(key, "front_text") || wild_equal(key, "back_text") || wild_equal(key, "is_waxed") { continue }
+        r.out.extend(&r.bytes[f.start..f.stop])
+    }
+    if r.source < 763 {
+        wild_side(r, &tags, true)
+        wild_side(r, &tags, false)
+        put_flag(r.out, "is_waxed", false)
+    } else {
+        var front: Fields = []
+        children(r, field(r, &tags, "front_text"), &mut front)
+        wild_messages(r, field(r, &front, "messages"), false)
+        wild_messages(r, field(r, &front, "filtered_messages"), true)
+        copy_field(r, field(r, &front, "color"), "Color")
+        copy_field(r, field(r, &front, "has_glowing_text"), "GlowingText")
+    }
+    r.out.push(0)
+    r.mark = r.at
+}

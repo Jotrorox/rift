@@ -1,0 +1,219 @@
+use link.Fault
+use str
+use wire
+
+const SPRING_DEFAULTS: [u8] = comptime io.read_bytes("data/translation/spring.nbt")
+static SPRING_REGISTRIES: [&[u8]; 8] = [
+    "minecraft:cat_variant", "minecraft:chicken_variant", "minecraft:cow_variant", "minecraft:frog_variant",
+    "minecraft:pig_variant", "minecraft:wolf_sound_variant", "minecraft:test_environment", "minecraft:test_instance",
+]
+static SPRING_CATS: [&[u8]; 11] = [
+    "minecraft:tabby", "minecraft:black", "minecraft:red", "minecraft:siamese", "minecraft:british_shorthair",
+    "minecraft:calico", "minecraft:persian", "minecraft:ragdoll", "minecraft:white", "minecraft:jellie", "minecraft:all_black",
+]
+static SPRING_FROGS: [&[u8]; 3] = ["minecraft:temperate", "minecraft:warm", "minecraft:cold"]
+
+fn spring_group(key: &[u8]) -> u8 {
+    for i in 0..SPRING_REGISTRIES.len() {
+        if str.eq(key, SPRING_REGISTRIES[i]) { return 1 << (i as u8) }
+    }
+    0
+}
+
+fn spring_config(t: &mut State, source: i32, to: i32, down: bool, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if !down { out.extend(packet); return Ok(()) }
+    if to == 770 && (id == 3 || id == 13) {
+        for i in 0..SPRING_REGISTRIES.len() {
+            if (t.registries & (1 << (i as u8))) == 0 {
+                if !registry_default(out, SPRING_REGISTRIES[i], false, &SPRING_DEFAULTS) { return Err(Fault.Invalid) }
+                cuts.push(out.len())
+            }
+        }
+        t.registries = 255
+    }
+    if id == 3 {
+        t.registries = 0
+        t.serial = 0
+        discard(t)
+    }
+    if id != 7 && id != 13 {
+        out.extend(packet)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    if id == 7 {
+        let reg = string(&mut r)
+        if r.bad { return Err(Fault.Invalid) }
+        let group = spring_group(reg)
+        t.registries |= group
+        let remove = to == 769 && group != 0
+        if !remove { out.push(7) }
+        spring_registry(t, &mut r, reg)
+        if remove {
+            if !done(&r) { return Err(Fault.Invalid) }
+            return Ok(())
+        }
+    } else {
+        out.push(13)
+        spring_tags(t, &mut r)
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn spring_registry(t: &mut State, r: &mut Reader, reg: &[u8]) {
+    let biomes = str.eq(reg, "minecraft:worldgen/biome")
+    let wolf = str.eq(reg, "minecraft:wolf_variant")
+    let material = str.eq(reg, "minecraft:trim_material")
+    let pattern = str.eq(reg, "minecraft:trim_pattern")
+    let cat = str.eq(reg, "minecraft:cat_variant")
+    let frog = str.eq(reg, "minecraft:frog_variant")
+    let offset: usize = if cat { 0 } else { 22 }
+    let names = if cat { &SPRING_CATS[0..11] } else { &SPRING_FROGS[0..3] }
+    if cat || frog {
+        while t.saved.len() < 28 { t.saved.push(255) }
+        for j in offset..(offset + names.len() * 2) { t.saved[j] = 255 }
+    }
+    if biomes {
+        for j in 0..31 { t.registry_indices[j] = 0 }
+        for j in 0..20 { t.biome_tags[j] = 0 }
+    }
+    for i in 0..count(r) {
+        let key = string(r)
+        if r.bad { return }
+        if i < 65535 && (cat || frog) {
+            for j in 0..names.len() {
+                if str.eq(key, names[j]) {
+                    t.saved[offset + 2 * j] = (i >> 8) as u8
+                    t.saved[offset + 2 * j + 1] = i as u8
+                }
+            }
+        }
+        if i < 65535 && biomes {
+            for j in 0..SPRING_BIOMES.len() {
+                if str.eq(key, SPRING_BIOMES[j]) {
+                    if j < 31 { t.registry_indices[j] = (i + 1) as u16 } else { t.biome_tags[j - 31] = (i + 1) as u16 }
+                }
+            }
+        }
+        if flag(r) {
+            if wolf || material || pattern {
+                if byte(r) != 10 { r.bad = true }
+                var entries: Fields = []
+                fields(r, &mut entries)
+                if r.bad { return }
+                if wolf { spring_wolf(r, key, &entries) } else { spring_ingredient(r, key, &entries, pattern) }
+            } else { nbt(r) }
+        }
+        if r.bad { return }
+    }
+}
+
+fn spring_wolf_biomes(name: &[u8]) -> &[u8] {
+    if str.eq(name, "minecraft:ashen") { return "minecraft:snowy_taiga" }
+    if str.eq(name, "minecraft:black") { return "minecraft:old_growth_pine_taiga" }
+    if str.eq(name, "minecraft:chestnut") { return "minecraft:old_growth_spruce_taiga" }
+    if str.eq(name, "minecraft:rusty") { return "#minecraft:is_jungle" }
+    if str.eq(name, "minecraft:snowy") { return "minecraft:grove" }
+    if str.eq(name, "minecraft:spotted") { return "#minecraft:is_savanna" }
+    if str.eq(name, "minecraft:striped") { return "#minecraft:is_badlands" }
+    if str.eq(name, "minecraft:woods") { return "minecraft:forest" }
+    "minecraft:taiga"
+}
+
+fn spring_wolf(r: &mut Reader, key: &[u8], entries: &[Field]) {
+    let up = r.target == 770
+    var assets: Fields = []
+    if !up { children(r, field(r, entries, "assets"), &mut assets) }
+    for i in 0..entries.len() {
+        let f = entries[i]
+        let name = field_key(r, f)
+        if str.eq(name, "wild_texture") || str.eq(name, "tame_texture") || str.eq(name, "angry_texture") || str.eq(name, "biomes") || str.eq(name, "assets") {
+            flush_to(r, f.start)
+            r.mark = f.stop
+        }
+    }
+    flush_to(r, r.at - 1)
+    if up {
+        tag_name(r.out, 10, "assets")
+        copy_field(r, field(r, entries, "wild_texture"), "wild")
+        copy_field(r, field(r, entries, "angry_texture"), "angry")
+        copy_field(r, field(r, entries, "tame_texture"), "tame")
+        r.out.push(0)
+    } else {
+        copy_field(r, field(r, &assets, "wild"), "wild_texture")
+        copy_field(r, field(r, &assets, "angry"), "angry_texture")
+        copy_field(r, field(r, &assets, "tame"), "tame_texture")
+        name_field(r.out, "biomes", spring_wolf_biomes(key))
+    }
+}
+
+fn spring_material(name: &[u8]) -> &[u8] {
+    if str.eq(name, "minecraft:amethyst") { return "minecraft:amethyst_shard" }
+    if str.eq(name, "minecraft:copper") { return "minecraft:copper_ingot" }
+    if str.eq(name, "minecraft:gold") { return "minecraft:gold_ingot" }
+    if str.eq(name, "minecraft:iron") { return "minecraft:iron_ingot" }
+    if str.eq(name, "minecraft:netherite") { return "minecraft:netherite_ingot" }
+    if str.eq(name, "minecraft:lapis") { return "minecraft:lapis_lazuli" }
+    if str.eq(name, "minecraft:resin") { return "minecraft:resin_brick" }
+    if str.eq(name, "minecraft:diamond") || str.eq(name, "minecraft:emerald") || str.eq(name, "minecraft:quartz") || str.eq(name, "minecraft:redstone") { return name }
+    "minecraft:iron_ingot"
+}
+
+fn spring_ingredient(r: &mut Reader, key: &[u8], entries: &[Field], pattern: bool) {
+    let name = if pattern { "template_item" } else { "ingredient" }
+    let f = field(r, entries, name)
+    if r.target == 770 {
+        if f.kind != 0 { flush_to(r, f.start); r.mark = f.stop }
+    } else if f.kind == 0 {
+        flush_to(r, r.at - 1)
+        if !pattern { name_field(r.out, name, spring_material(key)) } else {
+            var template: [u8; >..] = []
+            if str.starts_with(key, "minecraft:") && key.len() <= 256 { template.extend(key) } else { template.extend("minecraft:sentry") }
+            template.extend("_armor_trim_smithing_template")
+            name_field(r.out, name, &template)
+        }
+    }
+}
+
+fn spring_tags(t: &State, r: &mut Reader) {
+    let p = r.at
+    let size = count(r)
+    let prefix = reserve(r, p)
+    var seen = false
+    var indices: [u16; 45] = [0; 45]
+    for i in 0..45 { indices[i] = if i < 31 { t.registry_indices[i] } else { t.biome_tags[i - 31] } }
+    var kept: usize = 0
+    for _i in 0..size {
+        let pos = r.at
+        let reg = string(r)
+        let cats = str.eq(reg, "minecraft:cat_variant")
+        seen = seen || cats
+        if spring_group(reg) != 0 && (r.target == 770 || !cats) {
+            for _j in 0..count(r) {
+                let _ = string(r)
+                for _k in 0..count(r) { let _ = vint(r); if r.bad { return } }
+                if r.bad { return }
+            }
+            replace(r, pos, &[])
+            continue
+        }
+        if r.target == 770 { tag_list(r, reg, &SPRING_TAGS_770, &indices) } else { tag_list(r, reg, &SPRING_TAGS_769) }
+        if r.bad { return }
+        kept += 1
+    }
+    if r.target == 769 && !seen {
+        flush_to(r, r.at)
+        wire.put_string(r.out, "minecraft:cat_variant")
+        r.out.push(2)
+        for i in 1..3 {
+            let tag = &SPRING_TAGS_769[i]
+            wire.put_string(r.out, tag.key)
+            r.out.push(tag.entries.len() as u8)
+            for j in 0..tag.entries.len() { r.out.push(tag.entries[j] as u8) }
+        }
+        kept += 1
+    }
+    finish_count(r, prefix, kept)
+}

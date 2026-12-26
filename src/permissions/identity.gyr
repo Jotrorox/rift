@@ -1,0 +1,195 @@
+use fmt
+use players
+use str
+
+fn bucket(key: &[u8]) -> usize {
+    var lower: [u8; ..32] = []
+    for c in key { lower.push(str.lower(c)) }
+    (str.hash(&lower) as usize) & (BUCKETS - 1)
+}
+
+fn link_user(index: &mut Index, key: &[u8], i: usize) {
+    if key.len() == 0 { return }
+    let b = bucket(key)
+    index.next[i] = index.heads[b]
+    index.heads[b] = (i + 1) as u16
+}
+
+fn unlink_user(index: &mut Index, key: &[u8], i: usize) {
+    if key.len() == 0 { return }
+    let b = bucket(key)
+    var cursor = index.heads[b] as usize
+    var prev: usize = 0
+    while cursor != 0 {
+        if cursor == i + 1 {
+            if prev == 0 { index.heads[b] = index.next[i] } else { index.next[prev - 1] = index.next[i] }
+            return
+        }
+        prev = cursor
+        cursor = index.next[cursor - 1] as usize
+    }
+}
+
+fn user(s: &State, player: &[u8]) -> usize {
+    if let Some(id) = uuid(player) {
+        var cursor = s.ids.heads[bucket(&id)] as usize
+        while cursor != 0 {
+            let i = cursor - 1
+            if equal(&s.users[i].uuid, &id) { return GROUPS + i }
+            cursor = s.ids.next[i] as usize
+        }
+    } else if valid_username(player) {
+        var cursor = s.names.heads[bucket(player)] as usize
+        while cursor != 0 {
+            let i = cursor - 1
+            if str.eq_ignore_case(&s.users[i].name, player) { return GROUPS + i }
+            cursor = s.names.next[i] as usize
+        }
+    }
+    NO
+}
+
+fn rename(s: &mut State, owner: usize, name: &[u8]) {
+    let i = owner - GROUPS
+    unlink_user(&mut s.names, &s.users[i].name, i)
+    s.users[i].name = []
+    s.users[i].name.extend(name)
+    link_user(&mut s.names, name, i)
+}
+
+// A UUID and an unbound name can both have been granted permissions before
+// the first login. Combine disjoint edits. Ambiguous grants require an
+// operator decision and must not silently overwrite one another.
+fn merge_alias(s: &mut State, alias: usize, owner: usize) -> bool {
+    let u = &mut s.users[owner - GROUPS]
+    let old = &mut s.users[alias - GROUPS]
+    if old.primary.len() != 0 {
+        if u.primary.len() != 0 { return false }
+        u.primary = old.primary
+        u.source = old.source
+        old.primary = []
+        old.source = STORE
+    }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].owner != alias { continue }
+        var n = s.nodes[i]
+        n.owner = owner
+        if node_index(s, &n) != NO { return false }
+        s.nodes[i] = n
+    }
+    true
+}
+
+// Fill the discarded slot with the last identity. Update both lookup
+// chains and any node owners when moving a row in the staged bank.
+fn remove_alias(s: &mut State, alias: usize, owner: usize) -> usize {
+    let i = alias - GROUPS
+    let last = s.users.len() - 1
+    unlink_user(&mut s.names, &s.users[i].name, i)
+    if i != last {
+        unlink_user(&mut s.names, &s.users[last].name, last)
+        unlink_user(&mut s.ids, &s.users[last].uuid, last)
+        s.users[i] = s.users[last]
+        link_user(&mut s.names, &s.users[i].name, i)
+        link_user(&mut s.ids, &s.users[i].uuid, i)
+        for j in 0..s.nodes.len() {
+            if s.nodes[j].owner == last + GROUPS { s.nodes[j].owner = alias }
+        }
+    }
+    let _ = s.users.pop()
+    if owner == last + GROUPS { alias } else { owner }
+}
+
+fn recycle(s: &State) -> usize {
+    // At capacity, evict only an offline name cache entry. The banks'
+    // indexes may differ during reload, so check the candidate's nodes.
+    var used: [bool; USERS] = [false; USERS]
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].owner >= GROUPS { used[s.nodes[i].owner - GROUPS] = true }
+    }
+    for i in 0..s.users.len() {
+        let u = &s.users[i]
+        if used[i] || u.primary.len() != 0 || players.find(&u.name).is_some() { continue }
+        return GROUPS + i
+    }
+    NO
+}
+
+fn bind_identity(s: &mut State, name: &[u8], id: [u8; ..32], by_id: usize, by_name: usize) -> bool {
+    var owner = by_id
+    if owner == NO && by_name != NO && s.users[by_name - GROUPS].uuid.len() == 0 { owner = by_name }
+    if owner == NO {
+        owner = if s.users.len() == USERS { recycle(s) } else { ensure_user(s, &id) }
+        if owner == NO { return false }
+    }
+    if by_name != NO && by_name != owner {
+        if s.users[by_name - GROUPS].uuid.len() == 0 {
+            if !merge_alias(s, by_name, owner) {
+                fmt.eprintln("rift: conflicting permission grants on '{}' and UUID '{}'", name, &id)
+                return false
+            }
+            owner = remove_alias(s, by_name, owner)
+        } else { rename(s, by_name, "") }
+    }
+    let i = owner - GROUPS
+    if !equal(&s.users[i].uuid, &id) {
+        unlink_user(&mut s.ids, &s.users[i].uuid, i)
+        s.users[i].uuid = id
+        link_user(&mut s.ids, &id, i)
+    }
+    rename(s, owner, name)
+    true
+}
+
+fn durable_user(s: &State, owner: usize) -> bool {
+    if owner == NO { return false }
+    let u = &s.users[owner - GROUPS]
+    (u.source != CONFIG && u.primary.len() != 0) || has_runtime(s, owner)
+}
+
+// A player's authoritative UUID follows name changes. Never transfer an
+// old UUID's grants to a new owner of the same username. Ordinary players
+// with no saved grants only need an in-memory cache entry.
+pub fn remember(name: &[u8], id: &[u8]) -> bool {
+    if !ready() || !valid_username(name) { return false }
+    let normal = match uuid(id) { Some(u) => u, None => return false }
+    let live = current()
+    let owner = user(live, &normal)
+    let by_name = user(live, name)
+    if owner != NO && owner == by_name && equal(&live.users[owner - GROUPS].name, name) { return true }
+    if live.replicated {
+        // Login aliases are local to the authenticated session on this
+        // proxy. Only UUID grants may enter the replicated log.
+        CACHED = false
+        return bind_identity(&mut STATES[LIVE], name, normal, owner, by_name)
+    }
+    let merge = owner != NO && by_name != NO && live.users[by_name - GROUPS].uuid.len() == 0
+    if merge || durable_user(live, owner) || durable_user(live, by_name) {
+        let candidate = &mut STATES[1 - LIVE]
+        copy_state(candidate, live)
+        if !bind_identity(candidate, name, normal, owner, by_name) { return false }
+        var line: [u8; >..] = []
+        fmt.push(&mut line, "bind {} {}", name, &normal)
+        var out: [u8; >..] = []
+        return publish(candidate, "system:login", &line, &mut out)
+    }
+    CACHED = false
+    bind_identity(&mut STATES[LIVE], name, normal, owner, by_name)
+}
+
+// A newly selected store may contain grants by name, by UUID, or both.
+// Reconnect them to already authenticated sessions before committing it.
+fn bind_online(s: &mut State) -> bool {
+    for slot in 0..players.limit() {
+        let p = &players.SLOTS[slot]
+        if !p.active { continue }
+        var id: [u8; ..32] = []
+        let hex = "0123456789abcdef"
+        for i in 0..16 {
+            id.push(hex[(p.uuid[i] >> 4) as usize])
+            id.push(hex[(p.uuid[i] & 15) as usize])
+        }
+        if !bind_identity(s, &p.name, id, user(s, &id), user(s, &p.name)) { return false }
+    }
+    true
+}

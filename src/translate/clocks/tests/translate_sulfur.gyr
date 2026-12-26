@@ -1,0 +1,148 @@
+use presentation.catalog
+use str
+use translate
+use wire
+
+fn release_profile() -> [u8; >..] {
+    var packet: [u8; >..] = [2]
+    for i in 0..16 { packet.push(i as u8) }
+    wire.put_string(&mut packet, "Aster")
+    packet.push(1)
+    wire.put_string(&mut packet, "textures")
+    wire.put_string(&mut packet, "value")
+    packet.push(1)
+    wire.put_string(&mut packet, "signature")
+    packet
+}
+
+#[test]
+fn translation_sulfur_login() {
+    var up = translate.new(776, 775)
+    var down = translate.new(775, 776)
+    assert(translate.supports(776, 775) && translate.supports(775, 776))
+    assert(translate.supports(775, 774))
+    var login = release_profile()
+    var first: [u8; >..] = []
+    var second: [u8; >..] = []
+    translate.rewrite(&mut up, &login, true, translate.LOGIN, &mut first).unwrap()
+    translate.rewrite(&mut up, &login, true, translate.LOGIN, &mut second).unwrap()
+    let n = login.len()
+    assert(first.len() == n + 16 && str.eq(&first[0..n], &login))
+    assert(first[n + 6] >> 4 == 4 && first[n + 8] >> 6 == 2)
+    assert(!str.eq(&first, &second))
+    var old: [u8; >..] = []
+    translate.rewrite(&mut down, &first, true, translate.LOGIN, &mut old).unwrap()
+    assert(str.eq(&old, &login))
+    var bad: [u8; >..] = []
+    assert(translate.rewrite(&mut down, &login, true, translate.LOGIN, &mut bad).is_err())
+    assert(translate.rewrite(&mut up, &first, true, translate.LOGIN, &mut bad).is_err())
+}
+
+fn release_join(v: i32, zero: bool = false) -> [u8; >..] {
+    var packet: [u8; >..] = [49]
+    let entity: u8 = if zero && v >= 776 { 224 } else { 0 }
+    packet.extend(&[entity, 0, 0, if zero { 0 } else { 1 }, 0, 0, 20, 10, 6, 0, 1, 0, 0])
+    wire.put_string(&mut packet, "minecraft:overworld")
+    packet.extend(&[0, 0, 0, 0, 0, 0, 0, 1, 1, if v == 777 { 0 } else { 255 }, 0, 1, 0, 0, 63])
+    if v >= 776 { packet.push(0) }
+    packet.push(0)
+    packet
+}
+
+#[test]
+fn translation_sulfur_world_and_ids() {
+    var up = translate.new(776, 775)
+    var down = translate.new(775, 776)
+    var a = release_join(775, true)
+    var b = release_join(776, true)
+    check_translation(&mut up, true, &a, &b)
+    var c = release_join(776)
+    var d = release_join(775)
+    check_translation(&mut down, true, &c, &d)
+    check_translation(&mut up, true, &[107, 0, 2, 9, 0], &[107, 128, 128, 128, 128, 14, 2, 9, 128, 128, 128, 128, 14])
+    check_translation(&mut up, true, &[101, 0, 0], &[101, 128, 128, 128, 128, 14, 0])
+    check_translation(&mut up, false, &[1, 128, 128, 128, 128, 14, 1], &[1, 0, 1])
+    check_translation(&mut up, false, &[62, 0], &[])
+    check_translation(&mut up, false, &[62, 129, 128, 128, 128, 14], &[62, 0])
+    check_translation(&mut up, false, &[62, 9], &[62, 8])
+    check_translation(&mut down, false, &[62, 8], &[62, 9])
+    reject_translation(&mut up, false, &[62, 128])
+}
+
+#[test]
+fn translation_sulfur_items() {
+    for source in 775..777 {
+        let target = 1551 - source
+        var state = translate.new(target, source)
+        var packet: [u8; >..] = [18, 0, 0]
+        var expected: [u8; >..] = [18, 0, 0]
+        wire.put_varint(&mut packet, 1506)
+        wire.put_varint(&mut expected, 1506)
+        for id in 0..1506 {
+            let other = catalog.remap_item(775, 776, id).unwrap()
+            packet.push(1)
+            wire.put_varint(&mut packet, if source == 775 { id } else { other })
+            packet.extend(&[0, 0])
+            expected.push(1)
+            wire.put_varint(&mut expected, if source == 775 { other } else { id })
+            expected.extend(&[0, 0])
+        }
+        packet.push(0)
+        expected.push(0)
+        check_translation(&mut state, true, &packet, &expected)
+    }
+    var old = translate.new(775, 776)
+    check_copper_item(&mut old, "sulfur", "sandstone")
+    check_copper_item(&mut old, "sulfur_cube_spawn_egg", "slime_spawn_egg")
+    // Omit swallowed content even when the discarded template contains
+    // a nested bundle, and keep the following component intact.
+    check_translation(&mut old, true, &[96, 1, 1, 2, 0, 78, 26, 1, 1, 0, 50, 1, 26, 1, 0, 0, 82, 1], &[96, 1, 1, 1, 0, 81, 1])
+    check_translation(&mut old, true, &[96, 1, 1, 1, 0, 75, 2, 0, 1, 26, 2, 0, 0], &[96, 1, 1, 1, 0, 75, 2, 0, 1, 198, 1, 2, 0, 0])
+    check_translation(&mut old, true, &[96, 1, 1, 1, 0, 60, 48, 10, 0], &[96, 1, 1, 0, 0])
+    reject_translation(&mut old, true, &[96, 1, 1, 1, 0, 78, 26])
+}
+
+#[test]
+fn translation_sulfur_beds() {
+    var down = translate.new(775, 776)
+    var up = translate.new(776, 775)
+    var a = release_join(775)
+    var b = release_join(776)
+    check_translation(&mut down, true, &b, &a)
+    // One section with a two-entry local palette. Only cell 33 is a bed.
+    var raw: [u8; >..] = [45, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var section: [u8; >..] = [0, 1, 0, 0, 4, 2, 0, 139, 15]
+    for i in 0..2048 { section.push(if i == 23 { 16 } else { 0 }) }
+    section.extend(&[0, 0])
+    wire.put_varint(&mut raw, section.len() as i32)
+    raw.extend(&section)
+    var expected: [u8; >..] = []
+    expected.extend(&raw)
+    expected.extend(&[1, 18, 255, 192, 25, 0, 0, 0, 0, 0, 0, 0])
+    raw.extend(&[0, 0, 0, 0, 0, 0, 0])
+    check_translation(&mut down, true, &raw, &expected)
+    check_translation(&mut up, true, &expected, &raw)
+    check_translation(&mut up, true, &[6, 0, 0, 0, 1, 0, 0, 0, 2, 25, 10, 0], &[])
+    check_translation(&mut down, true, &[6, 0, 0, 0, 1, 0, 0, 0, 2, 40, 10, 0], &[6, 0, 0, 0, 1, 0, 0, 0, 2, 41, 10, 0])
+    var parts: [usize; >..] = []
+    var out: [u8; >..] = []
+    translate.batch(&mut down, &[8, 0, 0, 0, 1, 0, 0, 0, 2, 139, 15], true, translate.PLAY, &mut out, &mut parts).unwrap()
+    assert(parts.len() == 1 && parts[0] == 11)
+    assert(str.eq(&out[11..out.len()], &[6, 0, 0, 0, 1, 0, 0, 0, 2, 25, 10, 0]))
+}
+
+#[test]
+fn translation_sulfur_mobs_and_team() {
+    var down = translate.new(775, 776)
+    var up = translate.new(776, 775)
+    check_copper_mob(&mut down, 130, 117)
+    check_translation(&mut down, true, &[99, 42, 16, 8, 1, 17, 8, 0, 18, 1, 3, 19, 1, 4, 20, 8, 1, 255], &[99, 42, 16, 1, 3, 255])
+    check_copper_mob(&mut up, 117, 117)
+    check_translation(&mut up, true, &[99, 42, 16, 1, 3, 255], &[99, 42, 18, 1, 3, 255])
+    let old: [u8; 20] = [109, 1, 65, 2, 8, 0, 1, 97, 3, 2, 1, 4, 8, 0, 1, 98, 8, 0, 1, 99]
+    let new: [u8; 21] = [109, 1, 65, 2, 8, 0, 1, 97, 8, 0, 1, 98, 8, 0, 1, 99, 2, 1, 1, 4, 3]
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut down, true, &[99, 42, 3, 16, 7, 0, 1, 2, 3, 255], &[99, 42, 3, 16, 4, 255])
+    check_translation(&mut down, true, &[131, 1, 42, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[131, 1, 42, 0])
+}

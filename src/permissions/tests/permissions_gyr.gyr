@@ -1,0 +1,346 @@
+// The command, Lua and session paths must all consult the same committed
+// permission state. Tests use an in-memory store and a fresh process each.
+use config
+use lua
+use permissions
+use players
+use str
+
+fn perms_load(source: &[u8]) -> bool {
+    var vm = lua.create()
+    var output: [u8; >..] = []
+    lua.init(&mut vm, &lua.DEFAULT_LIMITS).unwrap()
+    let _ = lua.exec_values(&mut vm, source, &mut output).unwrap()
+    let t = lua.result_value(&mut vm, 0).unwrap()
+    let ok = permissions.configure(&mut vm, t).unwrap_or(false)
+    if ok { permissions.commit() }
+    lua.close(&mut vm, &mut output).unwrap()
+    ok
+}
+
+fn perms_run(line: &[u8]) -> bool {
+    var out: [u8; >..] = []
+    permissions.command("", "", line, &mut out)
+}
+
+fn perms_batch(lines: &[&[u8]], ok: bool) {
+    for line in lines { assert(perms_run(line) == ok) }
+}
+
+fn perms_expect(line: &[u8], part: &[u8]) {
+    var out: [u8; >..] = []
+    assert(permissions.command("", "", line, &mut out))
+    assert(str.contains(&out, part))
+}
+
+fn perms_servers() {
+    config.NBACKENDS = 3
+    config.BACKENDS[0].name.extend("lobby")
+    config.BACKENDS[1].name.extend("staff")
+    config.BACKENDS[2].name.extend("closed")
+}
+
+#[test]
+fn permissions_specificity_beats_weight_but_context_breaks_ties() {
+    assert(perms_load("return {permissions={groups={default={weight=999,permissions={['build.*']=false}},trusted={weight=20,inherits={'helpers'},permissions={['build.*']=true}},helpers={weight=10,permissions={['build.write']=false,['build.read']=true},inherits={'trusted'}}},users={Alice={inherits={'trusted'},permissions={['build.read']=false,['build.*']=true}}}}}"))
+    perms_verify_specificity()
+    assert(perms_run("group trusted permission set build.read true server=hub"))
+    assert(permissions.has("Alice", "build.read", "HUB"))
+    assert(!permissions.has("Alice", "build.read", "other"))
+    perms_expect("trace Alice build.read server=hub", "won: trusted")
+    assert(str.eq(&permissions.meta("Alice", "primary_group", ""), "trusted"))
+    assert(perms_run("user Alice parent deny helpers"))
+    assert(!permissions.in_group("Alice", "helpers", ""))
+    assert(permissions.has("Alice", "build.write", ""))
+}
+
+fn perms_verify_specificity() {
+    assert(permissions.in_group("ALICE", "helpers", ""))
+    assert(permissions.has("Alice", "GROUP.HELPERS", ""))
+    assert(permissions.has("Alice", "BUILD.BREAK", ""))
+    assert(!permissions.check("Alice", "build.write", "").unwrap())
+    assert(!permissions.check("Alice", "build.read", "").unwrap())
+    assert(permissions.check("Alice", "build", "").is_none())
+    assert(permissions.check("Alice", "build..read", "").is_none())
+}
+
+#[test]
+fn permissions_scoped_paths_carry_expiry_and_avoid_cycles() {
+    assert(perms_load("return {permissions={groups={vip={permissions={fly=true},inherits={'member'}},member={inherits={'vip'}}},users={Bob={inherits={vip={value=true,contexts={server='games'},expires_at=2000}}}}}}"))
+    var before: [u8; >..] = []
+    assert(permissions.compiled_at("Bob", 1999, &mut before))
+    assert(str.contains(&before, "\"key\":\"fly\",\"v\":true,\"ctx\":{\"server\":\"games\"},\"rank\":1,\"exp\":2000"))
+    assert(str.count_str(&before, "\"key\":\"member\"") == 1)
+    var after: [u8; >..] = []
+    assert(permissions.compiled_at("Bob", 2000, &mut after))
+    assert(!str.contains(&after, "fly") && !str.contains(&after, "vip"))
+    assert(str.contains(&after, "\"key\":\"default\""))
+    assert(perms_run("user Bob parent deny default"))
+    assert(!permissions.in_group("Bob", "default", ""))
+}
+
+#[test]
+fn permissions_access_rules_use_the_current_server_and_bound_uuid() {
+    perms_servers()
+    assert(perms_load("return {permissions={groups={vip={}},users={Alice={inherits={'vip'}}},access={staff={groups={'vip'},allow={'Cora'},deny={'Bob'},permission='staff.enter'},closed={allow={}}}}}"))
+    assert(permissions.remember("Alice", "00000000-0000-0000-0000-000000000001"))
+    assert(permissions.allowed("00000000000000000000000000000001", "staff", ""))
+    assert(permissions.allowed("Cora", "staff", ""))
+    assert(!permissions.allowed("Cora", "closed", "lobby"))
+    assert(perms_run("user Bob permission set *"))
+    assert(!permissions.allowed("bOB", "staff", "lobby"))
+    assert(perms_run("user Dave permission set staff.enter server=lobby"))
+    assert(!permissions.allowed("Dave", "staff", ""))
+    assert(permissions.allowed("Dave", "staff", "lobby"))
+    assert(permissions.remember("Alicia", "00000000000000000000000000000001"))
+    assert(permissions.remember("Alice", "00000000000000000000000000000002"))
+    assert(permissions.allowed("Alicia", "staff", ""))
+    assert(!permissions.allowed("Alice", "staff", ""))
+}
+
+#[test]
+fn permissions_player_edits_require_verb_and_grant() {
+    assert(perms_load("return {permissions={users={Alice={permissions={['rift.perms.user.permission.set']=true,['kit.start']=true}}}}}"))
+    var out: [u8; >..] = []
+    assert(permissions.command("Alice", "lobby", "user Bob permission set kit.start", &mut out))
+    let previous = permissions.revision()
+    assert(!permissions.command("Alice", "lobby", "user Bob permission set kit.all", &mut out))
+    assert(!permissions.command("Alice", "lobby", "user Bob permission set *", &mut out))
+    assert(!permissions.command("Bob", "lobby", "group staff create", &mut out))
+    assert(!permissions.command("Alice", "lobby", "import lp.json", &mut out))
+    assert(permissions.revision() == previous)
+    assert(permissions.has("Bob", "kit.start", ""))
+    assert(!permissions.has("Bob", "kit.all", ""))
+    assert(perms_run("user Alice permission set rift.perms.escalate"))
+    assert(permissions.command("Alice", "lobby", "user Bob permission set kit.all", &mut out))
+    assert(permissions.has("Bob", "kit.all", ""))
+    perms_expect("log --actor Alice --limit 1", "Alice user Bob permission set kit.all")
+}
+
+#[test]
+fn permissions_tracks_and_metadata_are_contextual() {
+    perms_batch(&[
+        "group helper create 10 Helper",
+        "group staff create 20 Server Staff",
+        "group staff meta setprefix 42 \"[On duty] \"",
+        "group staff meta setsuffix 1 \" ✦\"",
+        "group staff meta set kit staff",
+        "track ranks create default staff",
+        "track ranks insert helper 2",
+    ], true)
+    perms_expect("track ranks info", "default -> helper -> staff")
+    assert(perms_run("user Alice promote ranks server=staff"))
+    assert(permissions.in_group("Alice", "helper", "staff"))
+    assert(!permissions.in_group("Alice", "helper", "lobby"))
+    assert(perms_run("user Alice promote ranks server=staff"))
+    assert(!permissions.in_group("Alice", "helper", "staff"))
+    perms_check_staff_decoration()
+    perms_verify_demotion()
+}
+
+fn perms_verify_demotion() {
+    assert(!perms_run("user Alice promote ranks server=staff"))
+    assert(perms_run("user Alice demote ranks server=staff"))
+    assert(perms_run("user Alice demote ranks server=staff"))
+    assert(!permissions.in_group("Alice", "staff", "staff"))
+    assert(!perms_run("user Alice demote ranks server=staff"))
+}
+
+#[test]
+fn permissions_do_not_publish_partial_reloads_or_invalid_commands() {
+    perms_servers()
+    assert(perms_load("return {permissions={groups={default={permissions={fly=true}}}}}"))
+    assert(perms_run("user Alice permission set keep"))
+    let prior = permissions.revision()
+    assert(perms_run("user Alice permission set keep"))
+    perms_batch(&[
+        "user Alice permission set bad..node",
+        "user Alice permission settemp other true 18446744073709551615y",
+        "user Alice permission set bad.*.wildcard",
+        "user Alice permission set bad --expiry 1",
+        "group default delete",
+        "group default permission unset fly",
+        "user Alice meta set foo \"unterminated",
+    ], false)
+    let invalid: [&[u8]; 6] = [
+        "return {permissions={access={staff={typo=true}}}}",
+        "return {permissions={access={unknown={deny={'Alice'}}}}}",
+        "return {permissions={access={staff={allow={[3]='Alice'}}}}}",
+        "return {permissions={groups={default={permissions={fly=1}}}}}",
+        "return {permissions={tracks={ranks={'default','typo'}}}}",
+        "return {permissions={users={Alice={permissions={bad={value=true,contexts={server={'x','y'}}}}}}}}",
+    ]
+    for input in invalid { assert(!perms_load(input)) }
+    assert(permissions.revision() == prior && permissions.has("Alice", "fly", ""))
+    assert(perms_load("return {permissions={}}"))
+    assert(!permissions.has("Alice", "fly", "") && permissions.has("Alice", "keep", ""))
+}
+
+#[test]
+fn permissions_visibility_and_world_do_not_survive_slot_reuse() {
+    perms_servers()
+    var name: [u8; ..16] = []
+    name.extend("Alice")
+    let slot = players.reserve(name, [1; 16]).unwrap()
+    players.joined(slot, 0)
+    assert(perms_run("user Alice permission set enter dimension=minecraft:the_end gamemode=creative"))
+    assert(perms_run("user Alice meta set rift.visible-to vanish.see server=lobby"))
+    assert(perms_run("user Bob permission set vanish.see server=staff"))
+    assert(permissions.has_visibility())
+    assert(!permissions.visible("", "", "Alice", "lobby"))
+    assert(permissions.visible("Alice", "lobby", "Alice", "lobby"))
+    assert(!permissions.visible("Bob", "lobby", "Alice", "lobby"))
+    assert(permissions.visible("Bob", "staff", "Alice", "lobby"))
+    assert(!permissions.has("Alice", "enter", "lobby"))
+    permissions.world("Alice", "minecraft:the_end", "survival")
+    assert(!permissions.has("Alice", "enter", "lobby"))
+    permissions.gamemode("Alice", "creative")
+    assert(permissions.has("Alice", "enter", "lobby"))
+    assert(!permissions.has("Alice", "enter", "staff"))
+    players.release(slot)
+    let reused = players.reserve(name, [2; 16]).unwrap()
+    assert(reused == slot)
+    players.joined(reused, 0)
+    assert(!permissions.has("Alice", "enter", "lobby"))
+    players.release(reused)
+}
+
+fn perms_check_staff_decoration() {
+    assert(str.eq(&permissions.meta("Alice", "prefix", "staff"), "[On duty] "))
+    assert(str.eq(&permissions.meta("Alice", "suffix", "staff"), " ✦"))
+    assert(str.eq(&permissions.meta("Alice", "kit", "staff"), "staff"))
+    assert(permissions.meta("Alice", "kit", "lobby").len() == 0)
+}
+
+#[test]
+fn permissions_reconcile_name_and_uuid_grants_atomically() {
+    let owner = "abcdef00-1234-5678-ab90-0000ff112233"
+    assert(perms_run("user ABCDEF0012345678AB900000FF112233 permission set by.uuid"))
+    assert(perms_run("user Alice permission set by.name"))
+    assert(permissions.remember("Alice", owner))
+    assert(permissions.has("alice", "by.uuid", "") && permissions.has(owner, "by.name", ""))
+    let prior = permissions.revision()
+    assert(permissions.remember("Alice", owner))
+    assert(permissions.revision() == prior)
+    assert(permissions.remember("Renamed", owner))
+    assert(!permissions.has("Alice", "by.name", ""))
+    assert(permissions.remember("Alice", "abcdef0012345678ab900000ff112234"))
+    assert(!permissions.has("Alice", "by.uuid", ""))
+    assert(permissions.has("RENAMED", "by.name", ""))
+    perms_expect("log --actor system:login --limit 1", "bind Renamed abcdef0012345678ab900000ff112233")
+}
+
+#[test]
+fn permissions_reject_conflicting_identities_and_config_overrides() {
+    let id = "00000000-0000-0000-0000-000000000001"
+    assert(perms_run("user Alice permission set fly true"))
+    assert(perms_run("user 00000000000000000000000000000001 permission set fly false"))
+    let prior = permissions.revision()
+    assert(!permissions.remember("Alice", id))
+    assert(!perms_load("return {permissions={users={Alice={permissions={fly=false}}}}}"))
+    assert(permissions.revision() == prior && permissions.has("Alice", "fly", ""))
+    assert(!permissions.check(id, "fly", "").unwrap())
+    assert(perms_run("user Alice permission unset fly"))
+    assert(permissions.remember("Alice", id))
+    assert(!permissions.check("Alice", "fly", "").unwrap())
+}
+
+#[test]
+fn permissions_separate_operator_names_from_player_audit_records() {
+    var out: [u8; >..] = []
+    assert(permissions.operator("Alice", "user Bob permission set kits", &mut out))
+    assert(!permissions.operator("", "user Bob permission set unchecked", &mut out))
+    perms_expect("log --actor Alice", "No matching changes.")
+    perms_expect("log --actor operator:Alice", "operator:Alice user Bob permission set kits")
+    let prior = permissions.revision()
+    assert(perms_run("sweep"))
+    assert(permissions.revision() == prior)
+}
+
+#[test]
+fn permissions_world_changes_refresh_other_viewers() {
+    perms_servers()
+    perms_batch(&[
+        "group hidden create 10",
+        "group hidden meta set rift.visible-to vanish.see",
+        "group hidden meta setprefix 20 Ghost",
+        "user Alice parent add hidden dimension=minecraft:the_end gamemode=creative",
+    ], true)
+    var a: [u8; ..16] = []
+    var b: [u8; ..16] = []
+    a.extend("Alice")
+    b.extend("Viewer")
+    let owner = players.reserve(a, [1; 16]).unwrap()
+    let viewer = players.reserve(b, [2; 16]).unwrap()
+    players.joined(owner, 0)
+    players.joined(viewer, 0)
+    assert(!players.pending(viewer))
+    permissions.world("Alice", "minecraft:the_end", "creative")
+    assert(players.pending(viewer))
+    assert(!permissions.visible("Viewer", "lobby", "Alice", "lobby"))
+    assert(str.eq(&permissions.meta("Alice", "prefix", "lobby"), "Ghost"))
+    var out: [u8; >..] = []
+    let _ = players.take(viewer, &mut out)
+    permissions.gamemode("Alice", "creative")
+    assert(!players.pending(viewer))
+    permissions.gamemode("Alice", "survival")
+    assert(players.pending(viewer))
+    assert(permissions.visible("Viewer", "lobby", "Alice", "lobby"))
+    assert(permissions.meta("Alice", "prefix", "lobby").len() == 0)
+    players.release(owner)
+    players.release(viewer)
+}
+
+#[test]
+fn permissions_reload_matches_online_aliases_to_configured_uuids() {
+    perms_servers()
+    var name: [u8; ..16] = []
+    name.extend("Alias")
+    let player = players.reserve(name, [0x12; 16]).unwrap()
+    players.joined(player, 0)
+    assert(perms_load("return {permissions={users={['12121212121212121212121212121212']={permissions={alpha=true}}}}}"))
+    assert(permissions.has("Alias", "alpha", "lobby"))
+    assert(perms_load("return {permissions={users={['12121212121212121212121212121212']={permissions={beta=true}}}}}"))
+    assert(!permissions.has("Alias", "alpha", "lobby"))
+    assert(permissions.has("Alias", "beta", "lobby"))
+    players.release(player)
+    assert(permissions.remember("Alias", "13131313131313131313131313131313"))
+    assert(!permissions.has("Alias", "beta", "lobby"))
+    assert(permissions.has("12121212121212121212121212121212", "beta", "lobby"))
+}
+
+#[test]
+fn permissions_name_merge_preserves_a_moved_identity_and_hash_chains() {
+    let owner = "abcdef00-1234-5678-ab90-0000ff112233"
+    assert(perms_run("user Alice permission set before"))
+    assert(perms_run("user Bob permission set second"))
+    assert(perms_run("user abcdef0012345678ab900000ff112233 permission set after"))
+    assert(permissions.remember("Alice", owner))
+    assert(permissions.has("Alice", "before", ""))
+    assert(permissions.has(owner, "after", ""))
+    assert(permissions.has("Bob", "second", ""))
+    perms_expect("doctor", "2 users, 3 nodes")
+    assert(perms_run("user Charlie permission set third"))
+    assert(permissions.has("Bob", "second", "") && permissions.has("Charlie", "third", ""))
+}
+
+#[test]
+fn permissions_doctor_reports_inactive_group_references() {
+    perms_servers()
+    assert(perms_load("return {permissions={access={staff={groups={'helper'}}}}}"))
+    perms_batch(&[
+        "group helper create",
+        "user Alice parent add helper",
+        "user Alice parent switchprimarygroup helper",
+        "track ranks create default helper",
+    ], true)
+    assert(permissions.allowed("Alice", "staff", "lobby"))
+    assert(perms_run("group helper delete"))
+    assert(!permissions.allowed("Alice", "staff", "lobby"))
+    perms_expect("doctor", "4 missing groups")
+    perms_expect("doctor", "Alice has missing primary group helper")
+    perms_expect("doctor", "Access to staff refers to missing group helper")
+    assert(perms_run("group helper create"))
+    assert(permissions.allowed("Alice", "staff", "lobby"))
+    perms_expect("doctor", "0 missing groups")
+}

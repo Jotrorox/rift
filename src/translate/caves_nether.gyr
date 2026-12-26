@@ -1,0 +1,162 @@
+// Play-state boundary between the last Buzzy Bees release (578) and
+// the first Nether release (735). Each direction owns its source IDs.
+use link.Fault
+use wire
+
+fn caves_lightning(t: &mut State, r: &mut Reader) -> Result<(), Fault> {
+    let entity = vint(r)
+    if r.source == 578 {
+        if byte(r) != 1 { return Err(Fault.Invalid) }
+    } else {
+        skip(r, 16)
+        let id = vint(r)
+        if r.bad { return Err(Fault.Invalid) }
+        if id != 41 {
+            r.at = 0
+            r.out.push(0)
+            caves_spawn(t, r, 0)
+            return caves_finish(r)
+        }
+    }
+    let position = r.at
+    skip(r, 24)
+    if r.source == 735 { skip(r, 12) }
+    if !done(r) { return Err(Fault.Invalid) }
+    untrack(t, entity)
+    r.out.push(if r.target == 578 { 2 } else { 0 })
+    wire.put_varint(r.out, entity)
+    if r.target == 578 {
+        r.out.push(1)
+    } else {
+        // The global entity has no UUID. Reserve a separate prefix
+        // from the experience-orb bridge and include its entity ID.
+        r.out.extend(&[82, 105, 102, 116, 0, 0, 64, 0, 128, 0, 0, 1])
+        put_bits(r.out, entity as u32)
+        r.out.push(41)
+    }
+    r.out.extend(&r.bytes[position..position + 24])
+    if r.target == 735 { r.out.extend(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) }
+    Ok(())
+}
+
+fn caves_equipment(r: &mut Reader, dest: i32, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let entity = vint(r)
+    var seen: u8 = 0
+    while !r.bad {
+        let key = if r.source == 578 { vint(r) } else { byte(r) as i32 }
+        let index = key & 127
+        if key < 0 || r.source == 578 && key > 5 || index > 5 || r.bad { return Err(Fault.Invalid) }
+        let bit: u8 = 1 << (index as u8)
+        if seen & bit != 0 { return Err(Fault.Invalid) }
+        if seen != 0 { cuts.push(r.out.len()) }
+        seen |= bit
+        wire.put_varint(r.out, dest)
+        wire.put_varint(r.out, entity)
+        r.out.push(index as u8)
+        r.mark = r.at
+        slot(r)
+        flush_to(r, r.at)
+        if key & 128 == 0 { break }
+    }
+    if !done(r) { Err(Fault.Invalid) } else { Ok(()) }
+}
+
+fn caves_legacy_stats(r: &mut Reader) {
+    let n = count(r)
+    let pos = reserve(r, 0)
+    var kept: usize = 0
+    for _i in 0..n {
+        let start = r.at
+        let key = vint(r)
+        let before = r.at
+        let id = vint(r)
+        if key < 0 || key > 8 || id < 0 || r.bad { r.bad = true; return }
+        let registry = if key == 0 { Registry.Block } else if key <= 5 { Registry.Item } else if key == 8 { Registry.Stat } else { Registry.Entity }
+        let mapped = caves_id(r.source, registry, id)
+        if mapped < 0 {
+            if key != 8 { r.bad = true; return }
+            let _ = vint(r)
+            replace(r, start, &[])
+            continue
+        }
+        if mapped != id { replace_id(r, before, mapped) }
+        let _ = vint(r)
+        kept += 1
+    }
+    finish_count(r, pos, kept)
+}
+
+fn caves_nether_combined(r: &mut Reader, id: i32) {
+    // These combined packets predate the split into separate message
+    // kinds. Normalize to the old IDs for their common field layouts.
+    let old = if r.source == 578 { id } else { id + 1 }
+    if old == 16 {
+        skip(r, 8)
+        for _i in 0..count(r, 65536) {
+            skip(r, 2)
+            let _ = registry_id(r, Registry.BlockState)
+            if r.bad { return }
+        }
+    } else if old == 51 {
+        let action = vint(r)
+        if action == 1 || action == 2 {
+            let _ = vint(r)
+            skip(r, 4)
+            if action == 2 { caves_text(r) }
+        } else if action != 0 { r.bad = true }
+    } else if old == 80 {
+        let action = vint(r)
+        if action < 0 || action > 5 { r.bad = true } else if action <= 2 { caves_text(r) } else if action == 3 { skip(r, 12) }
+    } else { r.at = r.end }
+}
+
+fn caves_nether(t: &mut State, r: &mut Reader, down: bool, id: i32, kind: i32, dest: i32, cuts: &mut [usize; >..], scratch: &mut [u8; >..<]) -> Result<(), Fault> {
+    if !down { return caves_player_input(t, r, kind, dest) }
+    if r.source == 578 && id == 2 || r.source == 735 && id == 0 { return caves_lightning(t, r) }
+    if dest < 0 { return Err(Fault.Invalid) }
+    match kind {
+        34 => { return caves_chunk_old(t, r, dest, cuts, scratch) }
+        36 => { return caves_effect(r, dest) }
+        37 => { return caves_light_old(t, r, dest) }
+        38 | 61 => {
+            if r.source == 578 { return caves_dimension_up(t, r, kind == 38, dest) }
+            return caves_dimension_down(t, r, kind == 38, dest, cuts, scratch)
+        }
+        80 => { return caves_equipment(r, dest, cuts) }
+        99 => { return caves_legacy_attributes(t, r, dest, scratch) }
+        102 => { return caves_tags(r, dest) }
+        _ => {}
+    }
+    wire.put_varint(r.out, dest)
+    match kind {
+        0 | 2 => caves_spawn(t, r, kind),
+        7 => caves_legacy_stats(r),
+        8 | 11 | 12 => caves_block(r, kind),
+        10 => { skip(r, 9); let _ = caves_legacy_tag(r, false) }
+        13 => caves_boss(r),
+        15 => caves_chat(r),
+        17 => caves_suggestions(r),
+        18 => caves_commands(r),
+        19 => { if byte(r) as i32 + 1 == t.slots[4] { t.slots[4] = 0 } }
+        20 | 22 | 23 | 40 | 98 | 101 => caves_items(t, r, kind),
+        21 => caves_legacy_enchant(t, r),
+        26 => caves_text(r),
+        35 => honey_event(r),
+        39 => caves_legacy_map(r),
+        46 => caves_legacy_window(t, r),
+        50 => {
+            skip(r, 1)
+            t.slots[5] = int32(r)
+            t.slots[6] = int32(r)
+            t.slots[7] = 1
+        }
+        54 => caves_player_info(r),
+        58 => client_packet(t, r, 70, cuts),
+        77 => caves_metadata(t, r),
+        83 | 85 => caves_score_text(r, kind == 85),
+        91 | 92 => caves_sound(r, kind == 91),
+        94 => { caves_text(r); caves_text(r) }
+        _ => { if kind < 0 { caves_nether_combined(r, id) } else { r.at = r.end } }
+    }
+    caves_finish(r)
+}

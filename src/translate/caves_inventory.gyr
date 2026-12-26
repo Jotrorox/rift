@@ -1,0 +1,138 @@
+// Remember substitutions in server-issued inventory slots. No ID is
+// recovered from a client-supplied tag. A click can match only its own
+// window and slot, once, with the same translated stack and count.
+// A record is window, slot, two-byte ID and edit flags, count, plus a
+// 16-byte digest for stacks with custom NBT. The 512-byte per-edge cache
+// holds 102 ordinary stand-ins. Eviction falls back to the visible item.
+use crypto.sha256
+use str
+
+fn caves_record_size(t: &State, pos: usize) -> usize {
+    if t.saved[pos + 2] & 32 != 0 { 5 } else { 21 }
+}
+
+fn caves_drop_record(t: &mut State, pos: usize) {
+    let n = caves_record_size(t, pos)
+    for i in pos + n..t.saved.len() { t.saved[i - n] = t.saved[i] }
+    for _i in 0..n { let _ = t.saved.pop() }
+}
+
+fn caves_find_record(t: &State, window: u8, slot: usize) -> usize {
+    var pos: usize = 0
+    while pos < t.saved.len() {
+        if t.saved[pos] == window && t.saved[pos + 1] as usize == slot { break }
+        pos += caves_record_size(t, pos)
+    }
+    pos
+}
+
+fn caves_clear_window(t: &mut State, window: u8) {
+    var pos: usize = 0
+    while pos < t.saved.len() {
+        if t.saved[pos] == window { caves_drop_record(t, pos) } else { pos += caves_record_size(t, pos) }
+    }
+}
+
+fn caves_forget_slot(t: &mut State, window: u8, index: usize) {
+    let pos = caves_find_record(t, window, index)
+    if pos < t.saved.len() { caves_drop_record(t, pos) }
+}
+
+fn caves_observe_slot(t: &mut State, r: &mut Reader, window: u8, index: usize) {
+    if r.target >= r.source || window == 255 || index >= 256 { slot(r); return }
+    caves_forget_slot(t, window, index)
+    flush_to(r, r.at)
+    let start = r.out.len()
+    let record = caves_stack(r, 0)
+    if record == 0 || r.bad { return }
+    flush_to(r, r.at)
+    let custom = record & CAVES_TAGLESS == 0
+    let size: usize = if custom { 21 } else { 5 }
+    while t.saved.len() + size > 512 { caves_drop_record(t, 0) }
+    t.saved.extend(&[window, index as u8, (record >> 8) as u8, record as u8, (record >> 16) as u8])
+    if custom {
+        let digest = sha256.digest_of(&r.out[start..r.out.len()])
+        t.saved.extend(&digest[0..16])
+    }
+}
+
+fn caves_plain_tag(raw: &[u8], label: &[u8]) -> bool {
+    if label.len() == 0 || label.len() > 160 { return false }
+    var expected: [u8; ..192] = [10, 0, 0, 10, 0, 7]
+    expected.extend("display")
+    expected.extend(&[8, 0, 4])
+    expected.extend("Name")
+    expected.extend(&[0, label.len() as u8])
+    expected.extend(label)
+    expected.extend(&[0, 0])
+    str.eq(raw, &expected)
+}
+
+fn caves_pick_slot(t: &mut State, r: &mut Reader, window: u8, index: usize, allow: bool) {
+    let pos = caves_find_record(t, window, index)
+    if pos == t.saved.len() { slot(r); return }
+    let record = (t.saved[pos + 2] as i32 << 8) | t.saved[pos + 3] as i32
+    let original = record & CAVES_ITEM_ID
+    let start = r.at
+    var exact = false
+    if allow && flag(r) {
+        let id = vint(r)
+        let amount = byte(r)
+        let tag = r.at
+        nbt(r, true)
+        if !r.bad && amount == t.saved[pos + 4] && caves_item_id(r.target, original) == id {
+            if record & CAVES_TAGLESS != 0 {
+                exact = caves_plain_tag(&r.bytes[tag..r.at], caves_label(r.target, original))
+            } else {
+                let digest = sha256.digest_of(&r.bytes[start..r.at])
+                exact = str.eq(&digest[0..16], &t.saved[pos + 5..pos + 21])
+            }
+        }
+    }
+    caves_drop_record(t, pos)
+    r.at = start
+    if !r.bad { let _ = caves_stack(r, if exact { record } else { 0 }) }
+}
+
+fn caves_inventory(t: &mut State, r: &mut Reader, content: bool) {
+    let window = byte(r)
+    if r.source >= 756 { let _ = vint(r) }
+    if content {
+        let n = if r.source >= 756 { count(r, 32767) } else { int16(r) as usize }
+        if n > 32767 || n > r.end - r.at { r.bad = true; return }
+        caves_clear_window(t, window)
+        for i in 0..n {
+            caves_observe_slot(t, r, window, i)
+            if r.bad { return }
+        }
+        if r.source >= 756 { slot(r) }
+    } else {
+        let index = int16(r) as usize
+        if window == 254 { caves_observe_slot(t, r, 0, caves_player_slot(index)) } else { caves_observe_slot(t, r, window, index) }
+    }
+}
+
+fn caves_click(t: &mut State, r: &mut Reader) {
+    let window = byte(r)
+    if r.source >= 756 { let _ = vint(r) }
+    let index = int16(r) as usize
+    let button = byte(r)
+    if r.source < 755 {
+        let p = r.at
+        skip(r, 2)
+        if r.target >= 755 { replace(r, p, &[]) }
+    }
+    let mode = vint(r)
+    if r.source >= 755 {
+        for _i in 0..count(r, 128) {
+            let other = int16(r) as usize
+            if other != index { caves_forget_slot(t, window, other) }
+            slot(r)
+            if r.bad { return }
+        }
+    } else if r.target >= 755 { replace(r, r.at, &[0]) }
+    caves_pick_slot(t, r, window, index, (mode == 0 || mode == 1) && button <= 1)
+    if mode == 2 && button <= 8 { caves_forget_slot(t, 0, 36 + button as usize) }
+    if mode == 2 && button == 40 { caves_forget_slot(t, 0, 45) }
+    if mode == 5 || mode == 6 { caves_clear_window(t, window) }
+}

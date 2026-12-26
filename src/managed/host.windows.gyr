@@ -1,0 +1,11 @@
+use hal.host.Errno
+use os.process
+
+// Windows checks reparse points via lstat before opening a file.
+const NOFOLLOW: i32 = 0
+
+const SUPPORTS_KEEP: bool = false
+const CGROUPS: bool = false
+
+fn protect_child(i: usize, cmd: &mut process.Command) -> Result<(), Errno> { Ok(()) }
+async fn finish_limits(i: usize) {}

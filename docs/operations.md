@@ -1,258 +1,203 @@
 # Day-to-day operations
 
-This page covers routine work on a running Rift: reloading the configuration,
-maintenance windows, draining backends, moving players, and what happens when
-a backend kicks a player or fails. For other tasks, start here:
+The commands below assume a configured [local admin listener](admin.md) and
+its token in the current shell. On the [dashboard](http.md), use **Overview**
+for the admission state and routes, **Players** for connections and
+**Operations** for maintenance, reload and shutdown.
 
-| I want to… | Page |
-| --- | --- |
-| Install Rift and start it for the first time | [Install](install.md) |
-| Run commands against a running proxy | [Admin CLI](admin.md) |
-| Run Rift under systemd or Docker | [Deployment](deployment.md) |
-| Read metrics and logs, or find why a connection failed | [Monitoring and logs](monitoring.md) |
-| Set rate limits, run behind a load balancer, protect secrets | [Limits, PROXY protocol and secrets](hardening.md) |
-| Stop, upgrade or roll back Rift | [Shutdown, upgrade and rollback](upgrading.md) |
-| Manage Rift from a browser | [Web dashboard](http.md) |
-| Let Rift start and stop Minecraft servers | [Managed servers](managed-servers.md) |
-| Run several proxies that all accept players | [Clustering](clustering.md) |
-
-The commands below use the [admin CLI](admin.md) and the paths of the
-[systemd setup](deployment.md#run-under-systemd).
-
-## Reload the configuration
-
-A reload applies a new `rift.lua` and keeps every session. Save a candidate in
-the same directory, validate it as the service user, then replace the live
-file atomically. Keep a backup for rollback:
+## Inspect the proxy
 
 ```sh
-sudo cp -p /etc/rift/rift.lua /etc/rift/rift.lua.previous
-sudo cp -p /etc/rift/rift.lua /etc/rift/rift.lua.next
-sudoedit /etc/rift/rift.lua.next
-sudo -u rift /usr/local/bin/rift check /etc/rift/rift.lua.next
-# Continue only after validation succeeds.
-sudo mv /etc/rift/rift.lua.next /etc/rift/rift.lua
-sudo systemctl reload rift
-sudo journalctl -u rift --since '1 minute ago' --no-pager
+rift admin status
+rift admin players
+rift admin servers
 ```
 
-> [!WARNING]
-> A successful `systemctl reload` does not prove Rift accepted the reload:
-> `ExecReload` checks the file, then sends SIGHUP, and signal delivery is
-> asynchronous. Confirm `rift: configuration reloaded` or an increase in
-> `rift_reloads_total`.
+Check `ready` before sending traffic to this process. If it is false,
+`admission` tells you why. For example, `connection_limit` means the active
+connection count has reached its limit and `no_backend` means there are
+no available destinations. The [readiness probe](http.md#public-status)
+exposes the same decision without player data or the detailed reason.
 
-`rift admin reload` runs the same validated reload. Outside systemd, use
-`kill -HUP <pid>` on Unix or Ctrl-Break on Windows.
+For a specific route, compare the listener and hostname with the selected
+backend in `status`. Look at `available`, `healthy`, `draining`, `players` and
+`queued`. A reachable backend can be draining. A managed server that can
+start on demand may be available while its process is stopped. Check
+`servers` for its process state, pending work and last error.
 
-### When a reload is rejected
+## Drain a backend and move players
 
-The old snapshot stays active. Inspect the error, restore the backup or fix
-the file, and reload again. `rift check` validates a candidate in isolation
-and cannot detect changes incompatible with an already running process.
+To service just the `games` backend, leave the rest of the proxy open.
 
-One case differs: if the configuration applies but its plugins cannot be
-activated, the error says so. The new revision is live, the previous plugins
-keep running, and the reload counts as a failure in the metrics. Fix the
-plugin and reload again.
+```sh
+rift admin drain games on
+rift admin players
+rift admin message Alice 'Moving you to the lobby for maintenance.'
+rift admin transfer Alice lobby
+rift admin players
+rift admin status
+```
 
-### What a reload changes
+Draining blocks new attachments and leaves current players connected.
+Draining a service group also prevents its members from receiving new
+attachments through that group. Wait for players to leave or transfer them
+to another available server. A player target can be a name, dashed UUID or
+quoted local connection ID such as `'#42'`.
 
-| Change | Reload behavior |
-| --- | --- |
-| Routes, backend addresses, fallback, hooks | New connections use the new snapshot; existing sessions keep their sockets and routing |
-| Connection/login limits, configured maintenance/draining | Apply to new admission/attachments; current sessions continue |
-| Health probes, status cache, `server_list` (favicon files are reread) | Rebuilt after successful reload |
-| `tab_list` | Applied to connected players within half a second |
-| Shutdown deadline | New value applies to the later shutdown drain |
-| `web`, `status`, standalone `metrics`, web bearer token | Can enable, disable or move live; replacement sockets bind before commit |
-| Gameplay listeners, operational `admin` bind/token variable/permissions | Restart required; incompatible reload rejects the entire candidate |
-| `managed_servers` definitions or addresses of managed backends | Restart required; running processes and their lifecycle policy remain attached to the original definition. A server with `keep_running` survives that restart with the process it has; stop and start it to apply a changed command or environment |
-| `service_groups`, `templates` and scaling policies | Apply live while each registered instance keeps its process definition, storage policy and an in-range port; otherwise the reload names the instance to remove first. Create and remove instances with admin or web operations |
-| `instance_database`, `database` | Bundled SQLite file, default `rift.sqlite3` beside the config, or a [PostgreSQL or MariaDB database](database.md); restores registrations before scaling. Changing the path or backend requires a restart |
-| `nodes` | Apply live: added nodes may log in, removed ones lose their session, and labels, `memory_mb`, `max_instances` and `token_env` change in place. A node that still runs servers cannot be removed or change its `address`. See [change nodes while Rift runs](nodes.md#change-nodes-while-rift-runs) |
-| `messaging` | Restart required; agents keep their servers running while the controller restarts and are adopted again. See [multiple hosts](nodes.md) |
-| Runtime service instances | SQLite preserves names, groups, nodes, ports, storage ownership and explicit stops across reloads and proxy restarts |
+An accepted transfer queues the request. The session checks access, hooks
+and capacity before attaching the new backend. If the destination refuses
+the move during preflight, the old connection can continue. A failure during
+the client's world transition can end the session. Verify the destination
+with `rift admin players` before stopping the old backend.
 
-- A connection Rift already accepted keeps its original snapshot while its
-  login completes.
-- A route edit never transfers a connected player. Explicit
-  [transfers](#transfer-a-player) are separate operations.
-- Lowering `max_connections` preserves sessions and rejects new admission
-  until the total falls below the new limit.
+For a [managed server](managed-servers.md), wait for `reservations` to reach
+zero. This count includes attached players and pending connections. A
+manual stop pauses automatic startup. Use these commands in stages.
 
-## Run a maintenance window
+```sh
+rift admin stop games
+rift admin servers
+# Wait for "stopped" before doing the maintenance.
+rift admin start games
+rift admin servers
+rift admin logs games
+# Wait for "running" and check the backend before reopening it.
+rift admin drain games off
+rift admin status
+```
 
-With the relevant [admin permissions](admin.md#permissions), block new logins,
-drain a backend and move its players:
+Take a [backup](admin.md#back-up-a-managed-server) before a change that
+could affect world data. Backup and restore jobs require a stopped,
+persistent server and a configured repository. Verify that the job has
+returned to `idle` and check `last_error` before starting the process.
+
+## Pause logins on the whole proxy
 
 ```sh
 rift admin maintenance on
-rift admin drain survival on
 rift admin status
-# Use an online player's connection ID from status and a configured backend name.
-rift admin transfer 42 lobby
-rift admin status
-```
-
-Wait for the backend's player count to reach zero, or transfer the remaining
-players, before you stop it. After the work, check the backend's health and
-reopen admission:
-
-```sh
-rift admin drain survival off
+# Complete the work, then reopen admission.
 rift admin maintenance off
 rift admin status
 ```
 
-These commands set runtime overrides of two configuration fields:
+Existing players remain connected and Minecraft server-list pings continue.
+A successful configuration reload reapplies the Lua maintenance and drain
+settings. To keep a restriction across reloads or restarts, include the
+desired state in the table returned by the configuration.
 
 ```lua
-maintenance = false,
-draining = {}, -- For example, { "survival" } blocks new attachments to survival.
+maintenance = true,
+draining = { "games" },
 ```
 
-- An override survives reloads until another admin command changes it or the
-  process restarts. `off` is itself an override, not a reset to the configured
-  value.
-- To keep a policy across restarts, change `maintenance` or `draining` in the
-  Lua file and reload.
+## Publish or undo configuration changes
 
-## Maintenance mode
+Use **Configuration** in the dashboard or the
+[CLI configuration editor](admin.md#edit-or-restore-a-configuration) to
+validate a draft against the running process, retain the previous source
+and detect conflicting edits. In the CLI, `rift admin config` returns the
+file on disk. Its SHA-256 `revision` identifies the bytes in that file.
+The numeric `generation` from `rift admin status` identifies the current
+live configuration in this process.
 
-Maintenance refuses new logins. Connected players stay, and the server list
-still answers.
-
-To let staff in during maintenance, name a permission node:
-
-```lua
-maintenance_permission = "rift.maintenance.bypass", -- Omit to turn everyone away.
-```
-
-- Players for whom the node resolves to `true` (granted directly, through a
-  group or by a wildcard such as `rift.*`) log in as usual. Everyone else gets
-  the maintenance message.
-- Only global grants count, as for
-  [server access](permissions.md#server-access) at login.
-- Without the option, Rift refuses logins before the player is identified.
-  With it, Rift reads the login and, in online mode, authenticates it first,
-  so each refused login costs a Mojang session lookup. The login rate limit
-  still applies beforehand.
-
-> [!WARNING]
-> In offline mode names are unverified, so anyone claiming a staff name
-> passes.
-
-## Drain a backend
-
-Draining a backend keeps the players already attached and prevents new
-attachments to it, including fallback and explicit transfers. Eligible
-configured fallbacks accept the new players instead.
-
-## Transfer a player
-
-`rift admin transfer <connection-id> <backend>` moves one online player.
-
-- Transfers work on Minecraft 1.8.9–26.3 (50 explicitly mapped release
-  protocols). Rift keeps the client socket while it attaches the target
-  backend and checks the same UUID and name.
-- Completion requires the replacement world's Join Game, with a 30-second
-  transition cap.
-- A sleeping managed destination may first take up to its configured startup
-  deadline to become ready. The original session keeps forwarding during that
-  wait.
-- The target must permit the player under both the session's original access
-  rules and the configuration current when the administrator asks.
-- A successful transfer does not move inventories between independent servers.
-
-| Case | Result |
-| --- | --- |
-| Other client version or invalid target | Rejected without moving the player |
-| Replacement login denied or failed | The original backend stays attached |
-| Failure after the client transition began | Rift disconnects the player, to avoid continuing a damaged session |
-
-## Stop a managed backend for maintenance
-
-For a [managed backend](managed-servers.md), check both players and
-attachments before stopping:
+If another deployment tool manages the file, keep a separate copy of the
+previous version. Direct file edits bypass the editor's archive. Validate
+the candidate in its destination directory with the same environment and
+file access as the service. In this example the live file is `rift.lua`.
 
 ```sh
-rift admin servers
-rift admin stop survival
-rift admin servers
-# After maintenance, re-enable automatic wake and start the process:
-rift admin start survival
-rift admin servers
+rift check rift.lua.next &&
+    rift admin config validate rift.lua.next &&
+    mv rift.lua.next rift.lua &&
+    rift admin reload
+rift admin status
 ```
 
-- `reservations` counts pending and established backend attachments, including
-  connections whose protocol does not support player tracking. Tracked players
-  also have an attachment, so the counts overlap.
-- A manual stop refuses an occupied server and pauses automatic wake, so an
-  incoming connection cannot undo maintenance.
-- `start` re-enables automatic wake according to the configured policy. Idle
-  shutdown leaves automatic wake available.
-- An acknowledgement means Rift accepted the request. Verify `running` or
-  `stopped` in the next `servers` response; shutdown failures are reported
-  there too.
+`rift check` validates a fresh startup. The running proxy additionally checks
+whether it can apply the change live. The second command needs the `config`
+grant and the reload needs `reload`. If a reload fails, the previous
+configuration stays live. Look for the error in the proxy log and repair
+the file on disk before restarting.
 
-## Backend kicks and failures
+Start with `rift --config rift.lua --watch` to reload automatically after
+the main file changes. Rift polls every 250 ms and waits for two matching
+file timestamps and sizes. It retries a rejected edit after the next file
+change. With watching enabled, omit the manual reload after replacing the
+file. Use `rift admin reload` for changes confined to a Lua module, plugin
+or certificate file.
 
-These rules need a [network configuration](../examples/online.lua). Access
-rules, backend bans and draining still apply.
-
-| Event | What Rift does |
+| Change | How it takes effect |
 | --- | --- |
-| Backend transport failure | Tries the configured hubs and fallbacks |
-| A backend kicks a player in play (a round ending, a ban, Paper's `/stop`) | Moves the player to a hub or fallback the same way and shows the kick in chat as `connection.kicked` ("You were kicked from survival: …") |
-| Nowhere to go, or the kick came from the only hub | The player receives the backend's kick unchanged |
-| Kick during login, configuration or an ongoing transfer | Final |
-| Kick without a network configuration, or on a Minecraft version without server switching | Final |
+| Routes, unmanaged backend addresses, access settings, limits, Lua hooks and plugins | Reload. Existing sockets stay connected. A route change alone does not move players. |
+| Web grants, operator token variable names and renewed TLS files | Reload. The running process must already have the new variables. |
+| Gameplay, admin, web, status or metrics listening addresses, or switching web TLS on or off | Restart. |
+| Online authentication mode, removing a backend, managed server definitions, managed state or backup policy | Restart. |
+| Wasm component declarations, messaging or cluster settings, replicated permission or capacity rules shared by peers | Plan a coordinated restart of affected processes. |
 
-Set `network.on_kick = "disconnect"` to keep every backend kick final:
+## Recover from a backend failure
+
+Configure recovery paths in the root Lua table. This example sends a
+failed initial connection to `games` to the lobby. Players who lose a
+backend during play also have a hub to return to.
 
 ```lua
-rift.config.network = { hubs = { "lobby" }, on_kick = "disconnect" }
+network = { hubs = { "lobby" } },
+fallbacks = { games = { "lobby" } },
 ```
 
-A [`kick` hook](extensions.md#callbacks-and-decisions) decides per kick before
-this rule: it can name the server to send the player to or the text to
-disconnect them with.
+During play, Rift tries the configured hubs, then fallbacks for the old
+server. The current server is skipped. Draining and access rules still
+apply. A backend policy refusal can end the attempt. If no replacement
+succeeds after a kick, Rift preserves the original disconnect message.
+Set `network.on_kick = "disconnect"` to disable automatic kick recovery.
+A configured kick hook can supply a specific destination or message.
+Check [monitoring](monitoring.md) for backend failures, switches and
+successful recoveries.
 
-## Sizing
+## Recover a component
 
-The default connection cap is 1024; it is not a measured player-capacity
-claim. Monitor your own traffic before increasing limits. Packet buffers grow
-with packet sizes; memory, CPU, file descriptors and backend capacity all
-constrain safe player counts.
+Use `rift admin plugins` to check component names, `running`, `callbacks`
+and `failures`. Inspect the proxy log if a component trapped. To restart
+an unchanged component named `guard`, run the following.
 
-## Operate a cluster
+```sh
+rift admin plugins restart guard
+rift admin plugins
+```
 
-In a [cluster](clustering.md) every command above works on any peer, with
-these differences:
+This requires the `plugins` grant. A decision hook on an unavailable worker
+can deny new actions until the component recovers. Wait for any configuration
+update to finish first. See [plugins](plugins.md) for the worker lifecycle.
 
-- **Reloads become deployments.** Reloading an edited `rift.lua` on one peer
-  (or saving in the dashboard) deploys it: every peer writes the new
-  revision to its own `rift.lua` and reloads. Edit one peer, not each host.
-  A reload that a peer cannot apply leaves it on its previous configuration;
-  `rift admin cluster` shows which peer and why.
-- **Leader work is forwarded.** Starts and stops of managed servers,
-  instance creation and removal, moves, backups, restores, warming and git
-  syncs run on the leader, whichever peer you ask. The answer comes back
-  through the peer you asked, and the audit log records it under your name.
-- **Transfers and kicks** reach players on every peer. `rift admin status`
-  shows each player's `peer`.
-- **Maintenance and drains from the admin CLI are per peer.**
-  `rift admin maintenance on` and `rift admin drain <backend> on` change only
-  the peer you run them on. For the whole network, set `maintenance` or
-  `draining` in `rift.lua` and reload: those settings are shared and reach
-  every peer as a deployment. A backend that asks to drain on
-  `rift.server.state` drains on every peer.
+## Operate several proxies
 
-To restart one peer without disconnecting its 1.20.5+ players, stop it
-normally (`systemctl stop rift`, or `rift admin cluster leave <peer>` from any
-peer). It hands its leadership away, sends those players to other peers with
-the Transfer packet and gives older clients a reconnect message; see
-[rolling restarts](clustering.md#rolling-restarts). Restart peers one at a
-time and wait until `rift admin cluster status --leader` shows the restarted
-peer up and not behind before the next.
+`status`, `players`, `maintenance`, `drain`, `reload` and `shutdown` operate
+on the local proxy. Publish configuration changes to each intended host.
+For [cluster](clustering.md) operations, use `rift admin cluster` for peers
+and quorum, `rift admin cluster players` for remote players and
+`rift admin cluster transfer Alice lobby` for a network transfer.
+
+With replicated state configured, `rift admin cluster maintenance on` and
+`rift admin cluster cordon games` submit changes to the cluster. Check
+`rift admin cluster state` and each proxy's status before proceeding.
+Reverse the change with `cluster uncordon games` and `cluster maintenance off`.
+A queued response acknowledges submission. Check the effective state again
+after a reload.
+
+## Shut down
+
+Remove the process from new traffic and notify players before shutdown.
+Use `rift admin shutdown`, SIGINT or SIGTERM. Rift stops admitting connections
+and waits up to `shutdown.timeout_ms` for active connections to finish.
+The default is 30 seconds. A further interrupt or termination signal ends
+the wait early. Rift then shuts down plugin workers and ordinarily stops
+managed processes. Allow time for this cleanup in the service manager.
+Check the process exit before launching a replacement that uses the same
+ports and state files.
+
+On Linux and macOS, a named persistent server with [`keep_running`](managed-servers.md#keep-a-world-online-during-a-proxy-restart)
+can stay online across proxy restarts. A separate keeper process owns
+the game. Restart the proxy with the same server definition before
+`keep_timeout_ms` expires. To shut down the game too, stop it explicitly
+before shutting down the proxy.

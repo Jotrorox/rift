@@ -1,0 +1,119 @@
+// A grant is a language of subjects. A subscription must be contained in
+// that language, not just intersect one of its strings.
+use str
+use crypto.hkdf
+use crypto.sha256
+
+pub const SUBJECT: usize = 255
+pub const NAME: usize = 64
+const GRANTS: usize = 32
+const IDENTITIES: usize = 32
+
+pub fn valid_name(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > NAME { return false }
+    for c in name {
+        if !str.is_alnum(c) && c != b'_' && c != b'-' && c != b'.' { return false }
+    }
+    true
+}
+
+pub fn valid_subject(s: &[u8], pattern: bool) -> bool {
+    if s.len() == 0 || s.len() > SUBJECT { return false }
+    var token: usize = 0
+    for i, c in s {
+        if c < 33 || c > 126 { return false }
+        if c == b'.' {
+            if i == token { return false }
+            token = i + 1
+        } else if c == b'*' || c == b'>' {
+            if !pattern || i != token { return false }
+            if i + 1 != s.len() && (c == b'>' || s[i + 1] != b'.') { return false }
+        }
+    }
+    token < s.len()
+}
+
+// Input has already passed valid_subject. A terminal '>' needs at least
+// one remaining token, even in a grant covering a wildcard subscription.
+pub fn covers(grant: &[u8], requested: &[u8]) -> bool {
+    var a = str.split(grant, b'.')
+    var b = str.split(requested, b'.')
+    while let Some(lhs) = a.next() {
+        let rhs = match b.next() { Some(v) => v, None => return false }
+        if str.eq(lhs, ">") { return true }
+        if str.eq(rhs, ">") || (!str.eq(lhs, "*") && !str.eq(lhs, rhs)) { return false }
+    }
+    b.next().is_none()
+}
+
+// A wildcard that could expose privileged requests requires control, even
+// if the subscription normally only carries data from user plugins.
+fn intersects(a: &[u8], b: &[u8]) -> bool {
+    var left = str.split(a, b'.')
+    var right = str.split(b, b'.')
+    while let Some(x) = left.next() {
+        let y = match right.next() { Some(v) => v, None => return false }
+        if str.eq(x, ">") || str.eq(y, ">") { return true }
+        if !str.eq(x, "*") && !str.eq(y, "*") && !str.eq(x, y) { return false }
+    }
+    right.next().is_none()
+}
+
+fn under(subject: &[u8], prefix: &[u8]) -> bool {
+    str.eq(subject, prefix) || (subject.len() > prefix.len() && subject[prefix.len()] == b'.' && str.starts_with(subject, prefix))
+}
+
+struct Principal {
+    name: [u8; ..NAME],
+    token: [u8; 32],
+    publish: [[u8; ..SUBJECT]; ..GRANTS],
+    subscribe: [[u8; ..SUBJECT]; ..GRANTS],
+    control: bool,
+    players: bool,
+}
+const ANONYMOUS: Principal = Principal { name: [], token: [0; 32], publish: [], subscribe: [], control: false, players: false }
+
+fn authenticate(token: &[u8]) -> Option<usize> {
+    let digest = sha256.digest_of(token)
+    var principal: Option<usize> = None
+    for i in 0..LIVE.principals.len() {
+        if hkdf.ct_eq(&LIVE.principals[i].token, &digest) { principal = Some(i) }
+    }
+    principal
+}
+
+fn authorized(grants: &[[u8; ..SUBJECT]], subject: &[u8]) -> bool {
+    for i in 0..grants.len() {
+        if covers(&grants[i], subject) { return true }
+    }
+    false
+}
+
+fn can_subscribe(p: &Principal, pattern: &[u8]) -> bool {
+    if !valid_subject(pattern, true) || !authorized(&p.subscribe, pattern) { return false }
+    if p.control { return true }
+    let restricted: [&[u8]; 12] = [
+        "rift.control", "rift.control.>", "rift.players", "rift.players.>",
+        "rift.network", "rift.network.>", "rift.perms", "rift.perms.>",
+        "rift.node", "rift.node.>", "rift.server", "rift.server.>",
+    ]
+    for i in 0..restricted.len() {
+        if intersects(pattern, restricted[i]) { return false }
+    }
+    true
+}
+
+fn can_publish(p: &Principal, subject: &[u8], reply: &[u8]) -> bool {
+    if !valid_subject(subject, false) || !authorized(&p.publish, subject) { return false }
+    if reply.len() > 0 && (!str.starts_with(reply, "_INBOX.") || !can_subscribe(p, reply) || !valid_subject(reply, false)) { return false }
+    if under(subject, "rift.events") || under(subject, "rift.node") || under(subject, "rift.server") { return false }
+    if under(subject, "rift.perms") && !under(subject, "rift.perms.subject") && !str.eq(subject, "rift.perms.revision") { return false }
+    if under(subject, "rift.control") && !p.control { return false }
+    if under(subject, "rift.players") && !p.players { return false }
+    true
+}
+
+// Service requests are handled by the receiving proxy.
+fn federated(subject: &[u8]) -> bool {
+    !under(subject, "rift") || under(subject, "rift.events.players") || under(subject, "rift.events.lifecycle")
+}

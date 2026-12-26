@@ -1,0 +1,137 @@
+// Network NBT. Each stack frame is either a list (one type, fixed count)
+// or an open compound (a type and a name per element until TAG_End).
+// Iteration bounds native stack use even for deeply nested data.
+use str
+
+struct Level { kind: u8, left: usize }
+
+fn nbt(r: &mut Reader, named: bool = false) {
+    var unused: [u8; >..] = []
+    var mark: usize = 0
+    walk_nbt(r, named, false, &mut mark, &mut unused)
+}
+
+fn walk_nbt(r: &mut Reader, named: bool, registry: bool, mark: &mut usize, out: &mut [u8; >..], dimensions: bool = false, surface: bool = false) {
+    var overworld = surface
+    var clouds = false
+    let root = byte(r)
+    if root == 0 { return }
+    if named { let _ = nbt_string(r) }
+    var levels: [Level; ..513] = []
+    levels.push(Level { kind: root, left: 1 })
+    while !r.bad && levels.len() > 0 {
+        let i = levels.len() - 1
+        let start = r.at
+        var k = levels[i].kind
+        let compound = k == 0
+        var dimension_tag = false
+        var effects = false
+        var height = false
+        if compound {
+            k = byte(r)
+            if k == 0 {
+                if !r.bad && dimensions && r.source == 770 && overworld && !clouds && levels.len() == 2 {
+                    out.extend(&r.bytes[mark..start])
+                    tag_name(out, 3, "cloud_height")
+                    out.extend(&[0, 0, 0, 192])
+                    mark = start
+                }
+                let _ = levels.pop()
+                continue
+            }
+            let key = nbt_string(r)
+            if registry && (r.source == 757 || r.source == 758) { dimension_tag = str.eq(key, "infiniburn") }
+            if dimensions && levels.len() == 2 {
+                effects = str.eq(key, "effects")
+                height = str.eq(key, "cloud_height")
+                clouds = clouds || height
+            }
+        } else {
+            if levels[i].left == 0 {
+                let _ = levels.pop()
+                continue
+            }
+            levels[i].left -= 1
+        }
+        match k {
+            1 => skip(r, 1),
+            2 => skip(r, 2),
+            3 | 5 => {
+                skip(r, 4)
+                if height && r.target == 770 && !r.bad {
+                    out.extend(&r.bytes[mark..start])
+                    mark = r.at
+                }
+            }
+            4 | 6 => skip(r, 8),
+            7 | 11 | 12 => {
+                let n = int32(r)
+                let width: usize = if k == 7 { 1 } else if k == 11 { 4 } else { 8 }
+                if n < 0 || n as usize > (r.end - r.at) / width { r.bad = true } else { skip(r, n as usize * width) }
+            }
+            8 => {
+                let pos = r.at
+                let value = nbt_string(r)
+                if effects && !r.bad { overworld = str.eq(value, "minecraft:overworld") }
+                if dimension_tag && !r.bad {
+                    infiniburn(r, value, pos, mark, out)
+                } else if registry && r.source >= 776 && r.target == 775 && !r.bad && str.eq(value, "minecraft:music.overworld.sulfur_caves") {
+                    out.extend(&r.bytes[mark..pos])
+                    put_nbt_string(out, "minecraft:music.overworld.dripstone_caves")
+                    mark = r.at
+                } else if registry && compound && !r.bad && (r.source == 767 && r.target == 768 || r.source == 768 && r.target == 767) {
+                    trials_pack_string(r, value, start, pos, mark, out)
+                } else if registry && (r.source == 772 || r.target == 770) && !r.bad {
+                    rename_registry(r, value, start, pos, compound, mark, out)
+                }
+            }
+            9 => {
+                let tag = byte(r)
+                let n = int32(r)
+                if n < 0 || n as usize > r.end - r.at || levels.len() >= 513 || tag > 12 || tag == 0 && n > 0 {
+                    r.bad = true
+                } else if n > 0 { levels.push(Level { kind: tag, left: n as usize }) }
+            }
+            10 => if levels.len() >= 513 { r.bad = true } else { levels.push(Level { kind: 0, left: 0 }) },
+            _ => { r.bad = true }
+        }
+    }
+}
+
+fn put_nbt_string(out: &mut [u8; >..], s: &[u8]) {
+    out.push((s.len() >> 8) as u8)
+    out.push(s.len() as u8)
+    out.extend(s)
+}
+
+// 1.21.7 introduced a disc and its sound. Registry NBT uses names, not
+// numeric IDs. An unknown sound event in a compound can be sent inline.
+fn rename_registry(r: &Reader, value: &[u8], start: usize, pos: usize, compound: bool, mark: &mut usize, out: &mut [u8; >..]) {
+    if r.target == 770 && str.eq(value, "minecraft:music_disc_tears") {
+        out.extend(&r.bytes[mark..pos])
+        put_nbt_string(out, "minecraft:music_disc_pigstep")
+        mark = r.at
+    } else if r.target == 770 && str.eq(value, "minecraft:happy_ghast") {
+        out.extend(&r.bytes[mark..pos])
+        put_nbt_string(out, "minecraft:ghast")
+        mark = r.at
+    } else if r.target == 770 && str.eq(value, "minecraft:dried_ghast") {
+        out.extend(&r.bytes[mark..pos])
+        put_nbt_string(out, "minecraft:heavy_core")
+        mark = r.at
+    } else if str.eq(value, "minecraft:music_disc_lava_chicken") {
+        out.extend(&r.bytes[mark..pos])
+        put_nbt_string(out, "minecraft:music_disc_creator")
+        mark = r.at
+    } else if compound && (str.eq(value, "minecraft:music_disc.lava_chicken") ||
+        r.target == 770 && str.eq(value, "minecraft:music_disc.tears")) {
+        out.extend(&r.bytes[mark..start])
+        out.push(10)
+        out.extend(&r.bytes[start + 1..pos])
+        out.push(8)
+        put_nbt_string(out, "sound_id")
+        put_nbt_string(out, value)
+        out.push(0)
+        mark = r.at
+    }
+}

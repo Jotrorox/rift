@@ -1,0 +1,243 @@
+// Snapshot stream, big endian. One fixed-size header binds the archive to
+// this instance. Each record holds a type, relative path and exact length,
+// then the file's bytes. A fixed-size footer makes listing inexpensive.
+// SHA-256 covers the entire stream except the digest itself.
+use bytes
+use crypto.sha256
+use hal.host.Errno
+use hal.timer
+use os.dir
+use os.file
+use os.path
+use os.sys
+use str
+use str.utf8
+
+const HEADER: usize = 48
+const FOOTER: usize = 52
+const TOO_LARGE: Errno = Errno { code: sys.E2BIG }
+const DAMAGED: Errno = Errno { code: sys.EIO }
+static var ARCHIVE_BUFFER: [u8; 65536] = [0; 65536]
+
+fn header(i: usize, id: u64) -> [u8; HEADER] {
+    var hash = sha256.new()
+    sha256.update(&mut hash, &marker(i))
+    sha256.update(&mut hash, &LIVE[i].directory)
+    let digest = sha256.finish(&mut hash)
+    var data: [u8; HEADER] = [0; HEADER]
+    let magic: &[u8] = "RIFTBK01"
+    for j in 0..8 { data[j] = magic[j] }
+    bytes.set_u64be(&mut data, 8, id)
+    for j in 0..32 { data[16 + j] = digest[j] }
+    data
+}
+
+fn footer(summary: Snapshot) -> [u8; 20] {
+    var data: [u8; 20] = [0; 20]
+    bytes.set_u32be(&mut data, 0, 0x454E4421)
+    bytes.set_u64be(&mut data, 4, summary.size)
+    bytes.set_u32be(&mut data, 12, summary.files)
+    bytes.set_u32be(&mut data, 16, summary.entries)
+    data
+}
+
+fn metadata(i: usize, id: u64, archive: &file.File) -> Result<Snapshot, Errno> {
+    let n = file.size(archive)?
+    if n < (HEADER + FOOTER) as u64 { return Err(DAMAGED) }
+    var start: [u8; HEADER] = [0; HEADER]
+    file.read_exact_at(archive, &mut start, 0)?
+    if !str.eq(&start, &header(i, id)) { return Err(INVALID) }
+    var end: [u8; 20] = [0; 20]
+    file.read_exact_at(archive, &mut end, n - FOOTER as u64)?
+    let summary = Snapshot {
+        id: id, size: bytes.get_u64be(&end, 4),
+        files: bytes.get_u32be(&end, 12), entries: bytes.get_u32be(&end, 16),
+    }
+    if !str.eq(&end, &footer(summary)) || summary.files > summary.entries || summary.files == 0 { return Err(DAMAGED) }
+    if summary.size > BACKUP.bytes || summary.entries as usize > BACKUP.files { return Err(TOO_LARGE) }
+    let body = n - (HEADER + FOOTER) as u64
+    if body < summary.size + summary.entries as u64 * 13 || body > summary.size + summary.entries as u64 * 1036 {
+        return Err(DAMAGED)
+    }
+    Ok(summary)
+}
+
+fn safe_relative(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 1023 || !utf8.valid(name) || path.is_abs(name) { return false }
+    for c in name { if c < 32 || c == b'\\' || c == b':' { return false } }
+    var parts = str.split(name, b'/')
+    var depth: usize = 0
+    while let Some(part) = parts.next() {
+        if part.len() == 0 || str.ends_with(part, ".") || str.ends_with(part, " ") { return false }
+        depth += 1
+        if depth > dir.WALK_DEPTH_MAX { return false }
+    }
+    true
+}
+
+fn put_record(f: &mut file.File, hash: &mut sha256.Soft, data: &[u8]) -> Result<(), Errno> {
+    file.write(f, data)?
+    sha256.update(hash, data)
+    Ok(())
+}
+
+fn read_record_bytes(f: &mut file.File, hash: &mut sha256.Soft, data: &mut [u8]) -> Result<(), Errno> {
+    if file.read_all(f, data)? != data.len() { return Err(DAMAGED) }
+    sha256.update(hash, data)
+    Ok(())
+}
+
+// The single backup worker owns this buffer. Yield during large region
+// files as well as between runs of small files.
+async fn copy_payload(input: &mut file.File, output: &mut file.File, hash: &mut sha256.Soft, size: u64) -> Result<(), Errno> {
+    var left = size
+    var turns: usize = 0
+    while left != 0 {
+        let n = left.min(ARCHIVE_BUFFER.len() as u64) as usize
+        if file.read_all(input, &mut ARCHIVE_BUFFER[0..n])? != n { return Err(DAMAGED) }
+        put_record(output, hash, &ARCHIVE_BUFFER[0..n])?
+        left -= n as u64
+        turns += 1
+        if turns % 4 == 0 {
+            await timer.after(1.ms())
+            if CLOSING { return Err(STOPPED) }
+        }
+    }
+    Ok(())
+}
+
+fn entry_header(kind: u8, name: &[u8], size: u64) -> [u8; 12] {
+    var data: [u8; 12] = [0; 12]
+    data[0] = kind
+    bytes.set_u16be(&mut data, 2, name.len() as u16)
+    bytes.set_u64be(&mut data, 4, size)
+    data
+}
+
+async fn store_entry(i: usize, walk: &dir.Walker, kind: dir.Kind, archive: &mut file.File,
+    hash: &mut sha256.Soft, meta: &mut Snapshot) -> Result<(), Errno> {
+    let source = dir.walk_path(walk)
+    let root = &LIVE[i].directory
+    let name = &source[root.len() + 1..source.len()]
+    // Both the staging and rollback paths must also fit a directory walk.
+    if !safe_relative(name) || path.dirname(root).len() + name.len() + 50 >= 1024 { return Err(INVALID) }
+    if meta.entries as usize >= BACKUP.files { return Err(TOO_LARGE) }
+    meta.entries += 1
+    if kind == dir.Kind.Dir {
+        put_record(archive, hash, &entry_header(1, name, 0))?
+        return put_record(archive, hash, name)
+    }
+    if kind != dir.Kind.File { return Err(INVALID) }
+    let info = file.lstat(source)?
+    if info.kind != file.Kind.File { return Err(INVALID) }
+    if info.size > BACKUP.bytes - meta.size { return Err(TOO_LARGE) }
+    meta.files += 1
+    meta.size += info.size
+    put_record(archive, hash, &entry_header(if info.mode & 0x49 == 0 { 2 } else { 3 }, name, info.size))?
+    put_record(archive, hash, name)?
+    var input = regular(source, sys.O_RDONLY)?
+    let copied = await copy_payload(&mut input, archive, hash, info.size)
+    let check = file.fstat(&input)
+    let _ = file.close(input)
+    copied?
+    let after = check?
+    if info.size != after.size || info.mtime != after.mtime { return Err(DAMAGED) }
+    Ok(())
+}
+
+async fn encode_snapshot(i: usize, id: u64, archive: &mut file.File) -> Result<(), Errno> {
+    var meta = Snapshot { id: id, size: 0, files: 0, entries: 0 }
+    var hash = sha256.new()
+    put_record(archive, &mut hash, &header(i, id))?
+    var walk = dir.walk(&LIVE[i].directory)?
+    var result: Result<(), Errno> = Ok(())
+    loop {
+        let entry = match dir.walk_next(&mut walk) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        result = await store_entry(i, &walk, entry.kind, archive, &mut hash, &mut meta)
+        if result.is_err() { break }
+        if meta.entries % 24 == 0 { await timer.after(1.ms()) }
+        if CLOSING { result = Err(STOPPED); break }
+    }
+    dir.walk_close(walk)?
+    result?
+    put_record(archive, &mut hash, &footer(meta))?
+    file.write(archive, &sha256.finish(&mut hash))?
+    await file.sync_async(archive)
+}
+
+// Verify the staged file before it can replace any older retained backup.
+async fn verify_snapshot(i: usize, id: u64, archive: &file.File) -> Result<(), Errno> {
+    let _ = metadata(i, id, archive)?
+    let end = file.size(archive)? - 32
+    var offset: u64 = 0
+    var hash = sha256.new()
+    while offset < end {
+        let n = (end - offset).min(ARCHIVE_BUFFER.len() as u64) as usize
+        file.read_exact_at(archive, &mut ARCHIVE_BUFFER[0..n], offset)?
+        sha256.update(&mut hash, &ARCHIVE_BUFFER[0..n])
+        offset += n as u64
+        if offset % 262144 == 0 { await timer.after(1.ms()) }
+        if CLOSING { return Err(STOPPED) }
+    }
+    var expected: [u8; 32] = [0; 32]
+    file.read_exact_at(archive, &mut expected, end)?
+    if !str.eq(&expected, &sha256.finish(&mut hash)) { return Err(DAMAGED) }
+    Ok(())
+}
+
+async fn read_entry(root: &[u8], archive: &mut file.File, hash: &mut sha256.Soft,
+    remaining: &mut Snapshot) -> Result<(), Errno> {
+    var prefix: [u8; 12] = [0; 12]
+    read_record_bytes(archive, hash, &mut prefix)?
+    let kind = prefix[0]
+    let n = bytes.get_u16be(&prefix, 2) as usize
+    let size = bytes.get_u64be(&prefix, 4)
+    if prefix[1] != 0 || n == 0 || n > 1023 || size > remaining.size { return Err(DAMAGED) }
+    var name: [u8; 1024] = [0; 1024]
+    read_record_bytes(archive, hash, &mut name[0..n])?
+    if !safe_relative(&name[0..n]) { return Err(INVALID) }
+    var dest: [u8; ..1024] = []
+    joined_path(&mut dest, root, &name[0..n])?
+    if kind == 1 {
+        if size != 0 { return Err(DAMAGED) }
+        return dir.create(&dest)
+    }
+    if (kind != 2 && kind != 3) || remaining.files == 0 { return Err(DAMAGED) }
+    remaining.files -= 1
+    remaining.size -= size
+    var output = regular(&dest, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL)?
+    let copied = await copy_payload(archive, &mut output, hash, size)
+    let synced = if copied.is_ok() { await file.sync_async(&output) } else { copied }
+    let done = file.close(output)
+    synced?
+    done?
+    if kind == 3 { file.chmod(&dest, 0x1C0)? }
+    Ok(())
+}
+
+async fn decode_snapshot(i: usize, id: u64, root: &[u8], archive: &mut file.File) -> Result<(), Errno> {
+    let meta = metadata(i, id, archive)?
+    var hash = sha256.new()
+    var start: [u8; HEADER] = [0; HEADER]
+    read_record_bytes(archive, &mut hash, &mut start)?
+    if !str.eq(&start, &header(i, id)) { return Err(INVALID) }
+    var remaining = meta
+    for j in 0..meta.entries as usize {
+        await read_entry(root, archive, &mut hash, &mut remaining)?
+        if j % 24 == 23 { await timer.after(1.ms()) }
+        if CLOSING { return Err(STOPPED) }
+    }
+    if remaining.files != 0 || remaining.size != 0 { return Err(DAMAGED) }
+    var end: [u8; 20] = [0; 20]
+    read_record_bytes(archive, &mut hash, &mut end)?
+    if !str.eq(&end, &footer(meta)) { return Err(DAMAGED) }
+    var expected: [u8; 33] = [0; 33]
+    if file.read_all(archive, &mut expected)? != 32 || !str.eq(&expected[0..32], &sha256.finish(&mut hash)) {
+        return Err(DAMAGED)
+    }
+    Ok(())
+}

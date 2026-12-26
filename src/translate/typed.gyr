@@ -1,0 +1,134 @@
+// 1.21.9 moved the id of entity, block entity and beehive component
+// data out of NBT into a registry field. Keep one table in 1.21.11
+// order so names, including those new to 1.21.11, survive a downgrade.
+use str
+use wire
+
+static TYPED_ENTITY_TYPE: [&[u8]; 157] = [
+    "minecraft:acacia_boat", "minecraft:acacia_chest_boat", "minecraft:allay", "minecraft:area_effect_cloud", "minecraft:armadillo",
+    "minecraft:armor_stand", "minecraft:arrow", "minecraft:axolotl", "minecraft:bamboo_chest_raft", "minecraft:bamboo_raft",
+    "minecraft:bat", "minecraft:bee", "minecraft:birch_boat", "minecraft:birch_chest_boat", "minecraft:blaze",
+    "minecraft:block_display", "minecraft:bogged", "minecraft:breeze", "minecraft:breeze_wind_charge", "minecraft:camel",
+    "minecraft:camel_husk", "minecraft:cat", "minecraft:cave_spider", "minecraft:cherry_boat", "minecraft:cherry_chest_boat",
+    "minecraft:chest_minecart", "minecraft:chicken", "minecraft:cod", "minecraft:copper_golem", "minecraft:command_block_minecart",
+    "minecraft:cow", "minecraft:creaking", "minecraft:creeper", "minecraft:dark_oak_boat", "minecraft:dark_oak_chest_boat",
+    "minecraft:dolphin", "minecraft:donkey", "minecraft:dragon_fireball", "minecraft:drowned", "minecraft:egg",
+    "minecraft:elder_guardian", "minecraft:enderman", "minecraft:endermite", "minecraft:ender_dragon", "minecraft:ender_pearl",
+    "minecraft:end_crystal", "minecraft:evoker", "minecraft:evoker_fangs", "minecraft:experience_bottle", "minecraft:experience_orb",
+    "minecraft:eye_of_ender", "minecraft:falling_block", "minecraft:fireball", "minecraft:firework_rocket", "minecraft:fox",
+    "minecraft:frog", "minecraft:furnace_minecart", "minecraft:ghast", "minecraft:happy_ghast", "minecraft:giant",
+    "minecraft:glow_item_frame", "minecraft:glow_squid", "minecraft:goat", "minecraft:guardian", "minecraft:hoglin",
+    "minecraft:hopper_minecart", "minecraft:horse", "minecraft:husk", "minecraft:illusioner", "minecraft:interaction",
+    "minecraft:iron_golem", "minecraft:item", "minecraft:item_display", "minecraft:item_frame", "minecraft:jungle_boat",
+    "minecraft:jungle_chest_boat", "minecraft:leash_knot", "minecraft:lightning_bolt", "minecraft:llama", "minecraft:llama_spit",
+    "minecraft:magma_cube", "minecraft:mangrove_boat", "minecraft:mangrove_chest_boat", "minecraft:mannequin", "minecraft:marker",
+    "minecraft:minecart", "minecraft:mooshroom", "minecraft:mule", "minecraft:nautilus", "minecraft:oak_boat",
+    "minecraft:oak_chest_boat", "minecraft:ocelot", "minecraft:ominous_item_spawner", "minecraft:painting", "minecraft:pale_oak_boat",
+    "minecraft:pale_oak_chest_boat", "minecraft:panda", "minecraft:parched", "minecraft:parrot", "minecraft:phantom",
+    "minecraft:pig", "minecraft:piglin", "minecraft:piglin_brute", "minecraft:pillager", "minecraft:polar_bear",
+    "minecraft:splash_potion", "minecraft:lingering_potion", "minecraft:pufferfish", "minecraft:rabbit", "minecraft:ravager",
+    "minecraft:salmon", "minecraft:sheep", "minecraft:shulker", "minecraft:shulker_bullet", "minecraft:silverfish",
+    "minecraft:skeleton", "minecraft:skeleton_horse", "minecraft:slime", "minecraft:small_fireball", "minecraft:sniffer",
+    "minecraft:snowball", "minecraft:snow_golem", "minecraft:spawner_minecart", "minecraft:spectral_arrow", "minecraft:spider",
+    "minecraft:spruce_boat", "minecraft:spruce_chest_boat", "minecraft:squid", "minecraft:stray", "minecraft:strider",
+    "minecraft:tadpole", "minecraft:text_display", "minecraft:tnt", "minecraft:tnt_minecart", "minecraft:trader_llama",
+    "minecraft:trident", "minecraft:tropical_fish", "minecraft:turtle", "minecraft:vex", "minecraft:villager",
+    "minecraft:vindicator", "minecraft:wandering_trader", "minecraft:warden", "minecraft:wind_charge", "minecraft:witch",
+    "minecraft:wither", "minecraft:wither_skeleton", "minecraft:wither_skull", "minecraft:wolf", "minecraft:zoglin",
+    "minecraft:zombie", "minecraft:zombie_horse", "minecraft:zombie_nautilus", "minecraft:zombie_villager", "minecraft:zombified_piglin",
+    "minecraft:player", "minecraft:fishing_bobber",
+]
+static TYPED_BLOCK_ENTITY_TYPE: [&[u8]; 49] = [
+    "minecraft:furnace", "minecraft:chest", "minecraft:trapped_chest", "minecraft:ender_chest", "minecraft:jukebox",
+    "minecraft:dispenser", "minecraft:dropper", "minecraft:sign", "minecraft:hanging_sign", "minecraft:mob_spawner",
+    "minecraft:creaking_heart", "minecraft:piston", "minecraft:brewing_stand", "minecraft:enchanting_table", "minecraft:end_portal",
+    "minecraft:beacon", "minecraft:skull", "minecraft:daylight_detector", "minecraft:hopper", "minecraft:comparator",
+    "minecraft:banner", "minecraft:structure_block", "minecraft:end_gateway", "minecraft:command_block", "minecraft:shulker_box",
+    "minecraft:bed", "minecraft:conduit", "minecraft:barrel", "minecraft:smoker", "minecraft:blast_furnace",
+    "minecraft:lectern", "minecraft:bell", "minecraft:jigsaw", "minecraft:campfire", "minecraft:beehive",
+    "minecraft:sculk_sensor", "minecraft:calibrated_sculk_sensor", "minecraft:sculk_catalyst", "minecraft:sculk_shrieker", "minecraft:chiseled_bookshelf",
+    "minecraft:shelf", "minecraft:brushable_block", "minecraft:decorated_pot", "minecraft:crafter", "minecraft:trial_spawner",
+    "minecraft:vault", "minecraft:test_block", "minecraft:test_instance_block", "minecraft:copper_golem_statue",
+]
+
+fn data_name(source: i32, id: i32, block: bool) -> &[u8] {
+    if id < 0 { return "" }
+    if block {
+        if id as usize >= TYPED_BLOCK_ENTITY_TYPE.len() { return "" }
+        return TYPED_BLOCK_ENTITY_TYPE[id as usize]
+    }
+    let raw = if source == 773 { mount_id(773, Registry.Entity, id) } else { id }
+    if raw < 0 || raw as usize >= TYPED_ENTITY_TYPE.len() { return "" }
+    TYPED_ENTITY_TYPE[raw as usize]
+}
+
+fn data_id(target: i32, name: &[u8], block: bool) -> i32 {
+    let names: &[&[u8]] = if block { &TYPED_BLOCK_ENTITY_TYPE } else { &TYPED_ENTITY_TYPE }
+    for i in 0..names.len() {
+        let key = names[i]
+        if str.eq(name, key) || str.eq(name, &key[10..key.len()]) {
+            if block || target == 774 { return i as i32 }
+            if i == 20 || i == 88 || i == 97 || i == 152 { return -1 }
+            return mount_id(774, Registry.Entity, i as i32)
+        }
+    }
+    -1
+}
+
+fn typed_data(r: &mut Reader, block: bool, sized: bool) -> bool {
+    let start = r.at
+    let end = r.end
+    if sized {
+        let n = count(r)
+        r.end = r.at + n
+    }
+    let id = if r.source >= 773 { vint(r) } else { -1 }
+    if byte(r) != 10 { r.bad = true }
+    var entries: Fields = []
+    fields(r, &mut entries)
+    if sized && !done(r) { r.bad = true }
+    r.end = end
+    if r.bad { return false }
+    var data: [u8; >..] = []
+    if r.source < 773 {
+        let name = field_text(r, field(r, &entries, "id"))
+        let mapped = data_id(r.target, name, block)
+        if mapped < 0 { return false }
+        wire.put_varint(&mut data, mapped)
+        data.push(10)
+    } else {
+        let name = data_name(r.source, id, block)
+        if name.len() == 0 {
+            r.bad = true
+            return false
+        }
+        data.push(10)
+        name_field(&mut data, "id", name)
+    }
+    for i in 0..entries.len() {
+        let f = entries[i]
+        if !str.eq(field_key(r, f), "id") { data.extend(&r.bytes[f.start..f.stop]) }
+    }
+    data.push(0)
+    flush_to(r, start)
+    if sized { wire.put_varint(r.out, data.len() as i32) }
+    r.out.extend(&data)
+    r.mark = r.at
+    true
+}
+
+fn hive_bees(r: &mut Reader) {
+    let start = r.at
+    let n = count(r)
+    let pos = reserve(r, start)
+    var kept: usize = 0
+    for _i in 0..n {
+        let entry = r.at
+        let keep = typed_data(r, false, false)
+        let _ = vint(r)
+        let _ = vint(r)
+        if r.bad { return }
+        if keep { kept += 1 } else { replace(r, entry, &[]) }
+    }
+    finish_count(r, pos, kept)
+}

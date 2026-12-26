@@ -1,0 +1,9 @@
+[project]
+name = "rift-component"
+
+[target]
+host = "native"
+
+[deps]
+wasm = { lib = "wasm" }
+component_io = { path = "protocol" }

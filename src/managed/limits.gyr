@@ -1,0 +1,74 @@
+// Process confinement and resource limits are opt-in. A requested limit
+// must be in force before the command can run. Unsupported hosts reject
+// these settings instead of starting an unrestricted child.
+use fmt
+use lua
+use lua.HostValue
+use os.process
+use os.signal
+use str
+
+struct Limits {
+    isolate: bool,
+    grants: [u8; ..4096],
+    cgroup: [u8; ..1024],
+    memory_mb: usize,
+    pids: usize,
+}
+const UNLIMITED: Limits = Limits { isolate: false, grants: [], cgroup: [], memory_mb: 0, pids: 0 }
+
+fn add_grants(m: &mut lua.VM, t: HostValue, field: &[u8], write: bool, limits: &mut Limits) -> Result<usize, lua.Error> {
+    let list = lua.get_field(m, t, field)?
+    if missing(list) { return Ok(0) }
+    let n = count_array(m, list, 32, field)?
+    for j in 0..n {
+        let v = lua.table_get(m, list, HostValue.Integer(j as i64 + 1))?
+        let p = resolved(lua.value_bytes(m, v)?)?
+        if p.len() + limits.grants.len() + 2 > 4096 { return Err(invalid("too many isolation path bytes", field)) }
+        limits.grants.push(if write { b'w' } else { b'r' })
+        limits.grants.extend(&p)
+        limits.grants.push(0)
+    }
+    Ok(n)
+}
+
+fn read_limits(m: &mut lua.VM, t: HostValue, d: &mut Spec) -> Result<(), lua.Error> {
+    let spec = &mut d.limits
+    match lua.get_field(m, t, "isolation")? {
+        HostValue.Nil => {}
+        HostValue.Bool(b) => { spec.isolate = b }
+        v => {
+            if let Ok(mode) = lua.value_bytes(m, v) {
+                if str.eq(mode, "required") || str.eq(mode, "landlock") { spec.isolate = true } else if !str.eq(mode, "off") { return Err(invalid("unknown isolation mode", &d.name)) }
+            } else {
+                fields(m, v, "read write")?
+                spec.isolate = true
+                let read = add_grants(m, v, "read", false, spec)?
+                let write = add_grants(m, v, "write", true, spec)?
+                if read + write > 32 { return Err(invalid("isolation allows at most 32 extra paths", &d.name)) }
+            }
+        }
+    }
+    if spec.isolate && process.landlock_abi().unwrap_or(0) < 3 {
+        return Err(invalid("isolation requires Linux with Landlock ABI 3 or later", &d.name))
+    }
+    let limits = lua.get_field(m, t, "limits")?
+    if missing(limits) { return Ok(()) }
+    if !CGROUPS { return Err(invalid("server limits require Linux cgroup v2", &d.name)) }
+    fields(m, limits, "cgroup memory_mb pids")?
+    let root = value(m, limits, "cgroup", "")?
+    if root.len() == 0 || root[0] != b'/' || root.len() > 900 { return Err(invalid("limits.cgroup must be an absolute delegated parent", &d.name)) }
+    spec.memory_mb = count(m, limits, "memory_mb", 0, 64, 16777216)?
+    spec.pids = count(m, limits, "pids", 0, 1, 4194304)?
+    if spec.memory_mb == 0 && spec.pids == 0 { return Err(invalid("limits require memory_mb or pids", &d.name)) }
+    let label = fmt.text(n = 70, "rift-{}-{}", signal.id(), &d.name)
+    if joined_path(&mut spec.cgroup, &root, label.bytes()).is_err() {
+        return Err(invalid("invalid cgroup path", &d.name))
+    }
+    Ok(())
+}
+
+fn same_limits(a: &Limits, b: &Limits) -> bool {
+    a.isolate == b.isolate && a.memory_mb == b.memory_mb && a.pids == b.pids &&
+        str.eq(&a.grants, &b.grants) && str.eq(&a.cgroup, &b.cgroup)
+}

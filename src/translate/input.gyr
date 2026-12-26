@@ -1,0 +1,69 @@
+// Canonical serverbound packet IDs here use the 1.21.6 layout. 1.21.5
+// has no Change Game Mode, so Chat Ack and subsequent IDs shift by one.
+use link.Fault
+use wire
+
+fn modern_input(t: &mut State, source: i32, to: i32, sent: i32, body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let id = if source == 770 && sent >= 4 { sent + 1 } else { sent }
+    let target = if to == 770 && id > 4 { id - 1 } else { id }
+    if source == 770 || to == 770 {
+        if id > 65 || source == 770 && id == 65 { return Err(Fault.Invalid) }
+        if id == 65 { return Ok(()) } // custom dialog click
+        if id == 3 && (body.len() != 1 || body[0] > 3) { return Err(Fault.Invalid) }
+        if id == 4 {
+            var r = wire.reader()
+            let mode = wire.varint(body, &mut r)
+            if r.bad || r.at != body.len() { return Err(Fault.Invalid) }
+            out.push(5)
+            match mode {
+                0 => wire.put_string(out, "gamemode survival"),
+                1 => wire.put_string(out, "gamemode creative"),
+                2 => wire.put_string(out, "gamemode adventure"),
+                3 => wire.put_string(out, "gamemode spectator"),
+                _ => return Err(Fault.Invalid),
+            }
+            return Ok(())
+        }
+        if id == 41 {
+            var r = wire.reader()
+            let who = wire.varint(body, &mut r)
+            let action = wire.varint(body, &mut r)
+            let data = wire.varint(body, &mut r)
+            if r.bad || r.at != body.len() || action < 0 || action > (if source == 770 { 8 } else { 6 }) {
+                return Err(Fault.Invalid)
+            }
+            // New servers already see the shift key in Player Input.
+            if source == 770 && action < 2 { return Ok(()) }
+            wire.put_varint(out, target)
+            wire.put_varint(out, who)
+            wire.put_varint(out, if source == 770 { action - 2 } else { action + 2 })
+            wire.put_varint(out, data)
+            return Ok(())
+        }
+        if id == 42 {
+            if body.len() != 1 || body[0] >= 128 { return Err(Fault.Invalid) }
+            wire.put_varint(out, target)
+            out.push(body[0])
+            let held = body[0] & 32 != 0
+            if to == 770 && held != t.sneaking {
+                cuts.push(out.len())
+                out.push(40)
+                wire.put_varint(out, t.player)
+                out.push(if held { 0 } else { 1 })
+                out.push(0)
+                t.sneaking = held
+            }
+            return Ok(())
+        }
+    }
+    wire.put_varint(out, target)
+    if id != 17 && id != 55 {
+        out.extend(body)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    server_packet(&mut r, id)
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}

@@ -1,0 +1,176 @@
+// Pure subject and queue checks. The independent-client suite in bus_gyr.py
+// drives the TLS handshake, framed operations, grants and disk checkpoints.
+use bus
+use bytes
+use lua
+use mem
+use str
+
+fn broker_settings(source: &[u8]) -> bool {
+    var m = lua.create()
+    var output: [u8; >..] = []
+    lua.init(&mut m, &lua.DEFAULT_LIMITS).unwrap()
+    let _ = lua.exec_values(&mut m, source, &mut output).unwrap()
+    let t = lua.result_value(&mut m, 0).unwrap()
+    let accepted = bus.configure(&mut m, t).unwrap_or(false)
+    lua.close(&mut m, &mut output).unwrap()
+    accepted
+}
+
+#[test]
+fn bus_subject_syntax_and_containment() {
+    assert(bus.valid_name("workers.eu_2-a"))
+    assert(!bus.valid_name("bad/name"))
+    assert(!bus.valid_subject("", true))
+    assert(!bus.valid_subject(".game", false))
+    assert(!bus.valid_subject("game.", false))
+    assert(!bus.valid_subject("a..b", true))
+    assert(!bus.valid_subject("a*.b", true))
+    assert(!bus.valid_subject("game.>.b", true))
+    assert(!bus.valid_subject("game.**", true))
+    assert(!bus.valid_subject("game.*", false))
+    assert(!bus.valid_subject("game.\n", true))
+    assert(bus.valid_subject("game.*.>", true))
+    assert(bus.valid_subject("game:start", false))
+    assert(bus.covers(">", "game"))
+    assert(bus.covers("game.>", "game.*.start"))
+    assert(bus.covers("game.>", "game.>"))
+    assert(bus.covers("game.*.>", "game.world.*"))
+    assert(!bus.covers("game.*.>", "game.world"))
+    assert(!bus.covers("game.>", "game"))
+    assert(!bus.covers("game.*", "game.>"))
+    assert(!bus.covers("game.one", "game.*"))
+    assert(!bus.covers("game.one", "Game.one"))
+}
+
+#[test]
+fn bus_config_checks_limits_before_commit() {
+    assert(broker_settings("return {messaging=false}"))
+    assert(!broker_settings("return {messaging={max_connections=129}}"))
+    assert(!broker_settings("return {messaging={max_payload_bytes=0}}"))
+    assert(!broker_settings("return {messaging={unexpected=true}}"))
+    assert(!broker_settings("return {messaging={listen='127.0.0.1:8989'}}"))
+    assert(!broker_settings("return {messaging={storage_path='bus.bin'}}"))
+    assert(!broker_settings("return {messaging={subscriptions={{subject='a.*',scope='other'}}}}"))
+    assert(!broker_settings("return {messaging={subscriptions={{subject='x',queue='!'}}}}"))
+    assert(!broker_settings("return {messaging={subscriptions={{subject='a.>'},{subject='.'}}}}"))
+    assert(broker_settings("return {messaging={subscriptions={{subject='a.>',scope='local'}}}}"))
+    bus.commit()
+    assert(!broker_settings("return {messaging={subscriptions={{subject='other'}}}}"))
+    assert(broker_settings("return {messaging={subscriptions={{subject='a.>',scope='local'}}}}"))
+}
+
+fn field(m: &mut lua.VM, t: lua.HostValue, key: &[u8], expected: &[u8]) -> bool {
+    let v = lua.get_field(m, t, key).unwrap()
+    str.eq(lua.value_bytes(m, v).unwrap(), expected)
+}
+
+#[test]
+fn bus_script_subscriptions_share_payloads_and_survive_reload() {
+    assert(broker_settings("return {messaging={subscription_capacity=2,subscriptions={{subject='game.>'}}}}"))
+    bus.commit()
+    bus.bind()
+    assert(bus.subscribe_script("game.>", ""))
+    assert(bus.subscribe_script("game.*", "work"))
+    assert(bus.subscribe_script("game.*", "work"))
+    assert(!bus.subscribe_script("game..bad", ""))
+    assert(bus.publish("game.one", "a\x00b", "answer") == 2)
+    var m = lua.create()
+    lua.init(&mut m, &lua.DEFAULT_LIMITS).unwrap()
+    let first = bus.receive(&mut m).unwrap()
+    assert(field(&mut m, first, "subject", "game.one"))
+    assert(field(&mut m, first, "payload", "a\x00b"))
+    assert(field(&mut m, first, "reply", "answer"))
+    assert(field(&mut m, first, "subscription", "game.>"))
+    assert(field(&mut m, first, "queue_group", ""))
+    let second = bus.receive(&mut m).unwrap()
+    assert(field(&mut m, second, "payload", "a\x00b"))
+    assert(field(&mut m, second, "subscription", "game.*"))
+    assert(field(&mut m, second, "queue_group", "work"))
+    assert(!bus.pending())
+    assert(bus.publish("game.two", "persist", "") == 2)
+    bus.bind()
+    assert(field(&mut m, bus.receive(&mut m).unwrap(), "payload", "persist"))
+    assert(!bus.pending())
+    for i in 0..3 {
+        assert(bus.publish("game.test", &[i as u8], "") == 1)
+    }
+    assert(field(&mut m, bus.receive(&mut m).unwrap(), "payload", &[2]))
+    assert(!bus.pending())
+    bus.unbind()
+    assert(bus.publish("game.one", "", "") == 0)
+    var output: [u8; >..] = []
+    bus.snapshot(&mut output)
+    assert(str.contains(&output, "\"queue_bytes\":0"))
+    assert(str.contains(&output, "\"slow_consumers\":1"))
+    lua.close(&mut m, &mut output).unwrap()
+}
+
+#[test]
+fn bus_peer_interests_and_scoped_delivery() {
+    assert(broker_settings("return {messaging={subscriptions={{subject='game.*',scope='local',queue='local'}}}}"))
+    bus.commit()
+    bus.bind()
+    var wire = mem.empty<u8>()
+    assert(bus.interests(&mut wire))
+    assert(mem.values(&wire).len() == 0)
+    assert(bus.subscribe_script("game.*", "remote"))
+    assert(bus.interests(&mut wire))
+    var packet: [u8; >..<] = []
+    packet.extend(mem.values(&wire))
+    assert(bus.install(0, &packet).is_ok())
+    bus.online(0, 0)
+    // The local queue member wins over a remote copy in the same group.
+    assert(bus.publish("game.test", "abc", "") == 2)
+    mem.clear(&mut wire)
+    assert(!bus.outgoing(0, &mut wire))
+    bus.unbind()
+    assert(bus.publish("game.test", "abc", "") == 1)
+    assert(bus.outgoing(0, &mut wire))
+    packet.clear()
+    packet.extend(mem.values(&wire))
+    assert(bytes.get_u64be(&packet, 0) > 0)
+    // Its old subscription identifier no longer exists on this side.
+    assert(!bus.incoming(&packet).unwrap())
+    assert(bus.incoming(&packet[0..9]).is_err())
+    assert(bus.install(0, &packet[0..7]).is_err())
+    bus.offline(0)
+    bus.forget(0)
+    assert(bus.publish("game.test", "", "") == 0)
+    let _ = mem.release(wire)
+}
+
+fn append_interest(out: &mut [u8; >..], id: u64) {
+    var key: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut key, 0, id)
+    out.extend(&key)
+    bus.put_string(out, "game.*")
+    bus.put_string(out, "workers")
+}
+
+#[test]
+fn bus_federation_refresh_preserves_round_robin_and_rejects_duplicate_ids() {
+    assert(broker_settings("return {}"))
+    bus.commit()
+    var packet: [u8; >..] = []
+    append_interest(&mut packet, 7)
+    append_interest(&mut packet, 8)
+    var duplicate: [u8; >..] = []
+    append_interest(&mut duplicate, 7)
+    append_interest(&mut duplicate, 7)
+    bus.online(0, 0)
+    var wire = mem.empty<u8>()
+    for i in 0..6 {
+        assert(bus.install(0, &packet).is_ok())
+        assert(bus.install(0, &duplicate).is_err())
+        assert(bus.publish("game.request", "payload", "") == 1)
+        mem.clear(&mut wire)
+        assert(bus.outgoing(0, &mut wire))
+        var header: [u8; ..8] = []
+        header.extend(&mem.values(&wire)[0..8])
+        assert(bytes.get_u64be(&header, 0) == 7 + (i % 2) as u64)
+    }
+    bus.offline(0)
+    bus.forget(0)
+    let _ = mem.release(wire)
+}

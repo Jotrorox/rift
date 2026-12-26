@@ -1,0 +1,163 @@
+// The host owns the store path. Namespace, key and value are length-prefixed
+// fields inside a single bounded snapshot, never file paths. Initialization
+// remains private until the proxy explicitly activates this component.
+use component_io as ipc
+use os.file
+use os.sys
+use str
+use str.utf8
+use wasm
+use wasm.rift
+use wasm.wasi
+
+const RECORDS: usize = 128
+const VERSION: u8 = 1
+struct Record { space: [u8; ..64], key: [u8; ..128], value: [u8; ..4096] }
+const BLANK: Record = Record { space: [], key: [], value: [] }
+static var DB: [Record; RECORDS] = [BLANK; RECORDS]
+static var COUNT: usize = 0
+static var PATH: [u8; ..4096] = []
+static var DIRTY: bool = false
+static var LIVE: bool = false
+static var SNAPSHOT: ipc.Frame = ipc.EMPTY
+
+fn valid(space: &[u8], key: &[u8]) -> bool {
+    space.len() > 0 && space.len() <= 64 && key.len() > 0 && key.len() <= 128 && utf8.valid(space) && utf8.valid(key)
+}
+
+fn lookup(space: &[u8], key: &[u8]) -> usize {
+    for i in 0..COUNT {
+        if str.eq(&DB[i].space, space) && str.eq(&DB[i].key, key) { return i }
+    }
+    COUNT
+}
+
+fn restore(path: &[u8]) -> bool {
+    if path.len() == 0 || path.len() > 4096 { return false }
+    PATH.extend(path)
+    let st = match file.lstat(path) { Ok(st) => st, Err(e) => return e.code == sys.ENOENT }
+    if st.kind != file.Kind.File || st.size < 4 || st.size > 65537 { return false }
+    var f = match file.open(path) { Ok(f) => f, Err(_) => return false }
+    let bytes = file.read_all(&mut f, &mut SNAPSHOT.data).unwrap_or(0)
+    let _ = file.close(f)
+    if bytes as u64 != st.size || bytes != ipc.size(&SNAPSHOT) + 2 { return false }
+    SNAPSHOT.end = bytes
+    var r = ipc.reader()
+    if ipc.byte(&SNAPSHOT, &mut r) != VERSION { return false }
+    let n = ipc.byte(&SNAPSHOT, &mut r) as usize
+    if n > RECORDS { return false }
+    for i in 0..n {
+        let space = ipc.read(&SNAPSHOT, &mut r)
+        let key = ipc.read(&SNAPSHOT, &mut r)
+        let value = ipc.read(&SNAPSHOT, &mut r)
+        if !valid(space, key) || value.len() > 4096 || lookup(space, key) != COUNT { return false }
+        DB[i].space.extend(space)
+        DB[i].key.extend(key)
+        DB[i].value.extend(value)
+        COUNT += 1
+    }
+    ipc.done(&SNAPSHOT, &r)
+}
+
+fn save() -> bool {
+    ipc.start(&mut SNAPSHOT, VERSION)
+    ipc.put(&mut SNAPSHOT, COUNT as u8)
+    for i in 0..COUNT {
+        ipc.bytes(&mut SNAPSHOT, &DB[i].space)
+        ipc.bytes(&mut SNAPSHOT, &DB[i].key)
+        ipc.bytes(&mut SNAPSHOT, &DB[i].value)
+    }
+    if !ipc.finish(&mut SNAPSHOT) { return false }
+    if !LIVE { DIRTY = true; return true }
+    file.write_atomic_mode(&PATH, &SNAPSHOT.data[0..SNAPSHOT.end], 0x180).is_ok()
+}
+
+fn activate() -> bool {
+    LIVE = true
+    !DIRTY || save()
+}
+
+fn change(i: usize, space: &[u8], key: &[u8], value: &[u8], delete: bool) -> bool {
+    if i == RECORDS || value.len() > 4096 { return false }
+    let old = DB[i]
+    let n = COUNT
+    if delete {
+        COUNT -= 1
+        DB[i] = DB[COUNT]
+    } else {
+        if i == COUNT {
+            COUNT += 1
+            DB[i] = BLANK
+            DB[i].space.extend(space)
+            DB[i].key.extend(key)
+        }
+        DB[i].value.clear()
+        DB[i].value.extend(value)
+    }
+    if save() { return true }
+    DB[i] = old
+    COUNT = n
+    false
+}
+
+fn list_keys(space: &[u8], prefix: &[u8], w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
+    var ids: [usize; ..RECORDS] = []
+    for i in 0..COUNT {
+        if !str.eq(&DB[i].space, space) || !str.starts_with(&DB[i].key, prefix) { continue }
+        var k = ids.len()
+        ids.push(i)
+        while k > 0 && str.cmp(&DB[ids[k - 1]].key, &DB[i].key) == str.Ordering.Greater {
+            ids[k] = ids[k - 1]
+            k -= 1
+        }
+        ids[k] = i
+    }
+    let list = wasi.set_case(w, reply, "ok")?
+    wasi.set_list(w, list, ids.len())?
+    for k in 0..ids.len() {
+        let item = wasi.at_item(w, list, k)?
+        wasi.set_text(w, wasi.at_item(w, item, 0)?, &DB[ids[k]].key)?
+        wasi.set_bytes(w, wasi.at_item(w, item, 1)?, &DB[ids[k]].value)?
+    }
+    Ok(())
+}
+
+fn reject(w: &mut wasi.Writer, reply: wasi.Slot, msg: &[u8]) -> Result<(), wasm.Error> {
+    wasi.set_text(w, wasi.set_case(w, reply, "err")?, msg)
+}
+
+fn store(id: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
+    let space = wasi.text(wasi.item(args, 0)?)?
+    let key = wasi.text(wasi.item(args, 1)?)?
+    if id == rift.STORE_LIST { return list_keys(space, key, w, reply) }
+    if !valid(space, key) { return reject(w, reply, "invalid namespace or key") }
+    let i = lookup(space, key)
+    let existed = i != COUNT
+    if id == rift.STORE_GET {
+        let ok = wasi.set_case(w, reply, "ok")?
+        if existed { wasi.set_bytes(w, wasi.set_case(w, ok, "some")?, &DB[i].value)? }
+        return Ok(())
+    }
+    var value: [u8; >..] = []
+    var result: i64 = 0
+    if id == rift.STORE_INCREMENT {
+        if existed {
+            result = match str.parse_i64(&DB[i].value) { Some(n) => n, None => return reject(w, reply, "not an integer") }
+        }
+        let delta = wasi.signed(wasi.item(args, 2)?)?
+        let sum = result +% delta
+        if (delta > 0 && sum < result) || (delta < 0 && sum > result) { return reject(w, reply, "integer overflow") }
+        result = sum
+        str.push_i64(&mut value, result)
+    } else if id == rift.STORE_SET {
+        let data = wasi.blob_bytes(wasi.item(args, 2)?)?
+        if data.len() > 4096 { return reject(w, reply, "store value exceeds 4096 bytes") }
+        value.extend(data)
+    }
+    let delete = id == rift.STORE_DELETE
+    if (existed || !delete) && !change(i, space, key, &value, delete) { return reject(w, reply, "cannot persist store or store full") }
+    let ok = wasi.set_case(w, reply, "ok")?
+    if delete { return wasi.set_bool(w, ok, existed) }
+    if id == rift.STORE_INCREMENT { return wasi.set_signed(w, ok, result) }
+    Ok(())
+}

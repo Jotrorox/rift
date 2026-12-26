@@ -1,0 +1,289 @@
+use str
+
+enum Issue { Syntax, Denied, Exists, Missing, Limit, Configured, Default, TrackEnd, Group, Multiple }
+type Edit = Result<bool, Issue>
+
+fn reason(e: Issue) -> &flash [u8] {
+    match e {
+        Issue.Syntax => "Invalid arguments. Use perms help for the command syntax.",
+        Issue.Denied => "You cannot grant a permission or group you do not hold.",
+        Issue.Exists => "That entry already exists.",
+        Issue.Missing => "The requested subject or track does not exist.",
+        Issue.Limit => "Permission store limit reached.",
+        Issue.Configured => "This entry is managed by the Lua configuration.",
+        Issue.Default => "The default group cannot be deleted.",
+        Issue.TrackEnd => "There is no next group in that direction.",
+        Issue.Group => "Unknown or invalid group.",
+        Issue.Multiple => "The user is in more than one group on this track.",
+    }
+}
+
+fn save_node(s: &mut State, n: Node) -> Edit {
+    let i = node_index(s, &n)
+    if i != NO {
+        let cur = &s.nodes[i]
+        if cur.source == CONFIG { return Err(Issue.Configured) }
+        if cur.allow == n.allow && cur.exp == n.exp && cur.source == n.source && equal(&cur.text, &n.text) {
+            return Ok(false)
+        }
+    }
+    if !put(s, n) { return Err(Issue.Limit) }
+    Ok(true)
+}
+
+fn allowed_grant(actor: &[u8], n: &Node) -> bool {
+    if actor.len() == 0 || !n.allow { return true }
+    let s = current()
+    if !compile_subject(s, user(s, actor), now()) { return false }
+    if n.kind == PERM { return winner(s, &n.key, &n.ctx).allow }
+    if n.kind == PARENT { return member(s, &n.key, &n.ctx) }
+    true
+}
+
+fn clear_nodes(s: &mut State, owner: usize, ctx: &Context, all_contexts: bool, kind: u8) -> Edit {
+    var keep: usize = 0
+    var changed = false
+    for i in 0..s.nodes.len() {
+        let n = &s.nodes[i]
+        let wanted = kind == 255 || n.kind == kind || (kind == META && (n.kind == PREFIX || n.kind == SUFFIX))
+        if n.owner == owner && wanted && (all_contexts || equal(&n.ctx.text, &ctx.text)) {
+            if n.source == CONFIG { return Err(Issue.Configured) }
+            changed = true
+            continue
+        }
+        if keep != i { s.nodes[keep] = s.nodes[i] }
+        keep += 1
+    }
+    while s.nodes.len() > keep { let _ = s.nodes.pop() }
+    Ok(changed)
+}
+
+fn change_node(s: &mut State, owner: usize, actor: &[u8], a: &Args) -> Edit {
+    var kind = if is(a, 2, "permission") { PERM } else if is(a, 2, "parent") { PARENT } else { META }
+    if kind == META && !is(a, 2, "meta") { return Err(Issue.Syntax) }
+    if is(a, 3, "clear") {
+        var ctx = GLOBAL
+        if !context_args(a, 4, &mut ctx) { return Err(Issue.Syntax) }
+        return clear_nodes(s, owner, &ctx, a.spans.len() == 4, kind)
+    }
+    var remove = false
+    var temporary = false
+    var replace = false
+    if kind == PARENT {
+        if is(a, 3, "switchprimarygroup") && owner >= GROUPS && a.spans.len() == 5 {
+            let name = arg(a, 4)
+            let u = &mut s.users[owner - GROUPS]
+            if u.source == CONFIG { return Err(Issue.Configured) }
+            if group(s, name) == NO { return Err(Issue.Group) }
+            if str.eq_ignore_case(&u.primary, name) { return Ok(false) }
+            u.primary = normalized(name)
+            u.source = STORE
+            return Ok(true)
+        }
+        remove = is(a, 3, "remove") || is(a, 3, "removetemp")
+        temporary = is(a, 3, "addtemp") || is(a, 3, "removetemp")
+        replace = is(a, 3, "set")
+        if !replace && !remove && !temporary && !is(a, 3, "add") && !is(a, 3, "deny") { return Err(Issue.Syntax) }
+    } else {
+        if kind == META {
+            if is(a, 3, "setprefix") || is(a, 3, "addprefix") || is(a, 3, "settempprefix") || is(a, 3, "removeprefix") { kind = PREFIX }
+            if is(a, 3, "setsuffix") || is(a, 3, "addsuffix") || is(a, 3, "settempsuffix") || is(a, 3, "removesuffix") { kind = SUFFIX }
+        }
+        if kind == PREFIX || kind == SUFFIX {
+            remove = is(a, 3, "removeprefix") || is(a, 3, "removesuffix")
+            temporary = is(a, 3, "settempprefix") || is(a, 3, "settempsuffix")
+        } else {
+            remove = is(a, 3, "unset") || is(a, 3, "unsettemp")
+            temporary = is(a, 3, "settemp") || is(a, 3, "unsettemp")
+            if !remove && !temporary && !is(a, 3, "set") { return Err(Issue.Syntax) }
+        }
+    }
+    var n = node(owner, kind, STORE)
+    if kind == PREFIX || kind == SUFFIX {
+        n.priority = match str.parse_i32(arg(a, 4)) { Some(p) => p, None => return Err(Issue.Syntax) }
+    } else {
+        if !key_valid(kind, arg(a, 4)) { return Err(Issue.Syntax) }
+        n.key = lower_text(arg(a, 4))
+    }
+    if remove {
+        if !context_args(a, 5, &mut n.ctx) { return Err(Issue.Syntax) }
+        let i = node_index(s, &n)
+        if i == NO || (temporary && s.nodes[i].exp == 0) { return Ok(false) }
+        if s.nodes[i].source == CONFIG { return Err(Issue.Configured) }
+        remove_node(s, i)
+        return Ok(true)
+    }
+    var pos: usize = 5
+    if kind == PERM {
+        if is(a, 5, "false") || is(a, 5, "true") { n.allow = is(a, 5, "true"); pos = 6 } else if temporary { return Err(Issue.Syntax) }
+    } else if kind == PARENT {
+        n.allow = !is(a, 3, "deny")
+        if group(s, &n.key) == NO { return Err(Issue.Group) }
+    } else {
+        if a.spans.len() < 6 || arg(a, 5).len() > MAX_TEXT { return Err(Issue.Syntax) }
+        n.text.extend(arg(a, 5))
+        pos = 6
+    }
+    if temporary {
+        n.exp = match expiry(arg(a, pos), now()) { Some(e) => e, None => return Err(Issue.Syntax) }
+        pos += 1
+    }
+    if !write_options(a, pos, &mut n) { return Err(Issue.Syntax) }
+    if !allowed_grant(actor, &n) { return Err(Issue.Denied) }
+    if replace { let _ = clear_nodes(s, owner, &n.ctx, false, PARENT)? }
+    save_node(s, n)
+}
+
+fn edit_group(s: &mut State, a: &Args) -> Edit {
+    let name = arg(a, 1)
+    if !valid_name(name) { return Err(Issue.Syntax) }
+    let i = group(s, name)
+    if is(a, 2, "create") {
+        if i != NO { return Err(Issue.Exists) }
+        let g = ensure_group(s, name, STORE)
+        if g == NO { return Err(Issue.Limit) }
+        if a.spans.len() > 3 {
+            s.groups[g].weight = match str.parse_i32(arg(a, 3)) { Some(n) => n, None => return Err(Issue.Syntax) }
+        }
+        s.groups[g].display = match join_args(a, 4) { Some(d) => d, None => return Err(Issue.Syntax) }
+        return Ok(true)
+    }
+    if i == NO { return Err(Issue.Missing) }
+    if is(a, 2, "delete") && i == 0 { return Err(Issue.Default) }
+    if s.groups[i].source == CONFIG { return Err(Issue.Configured) }
+    if is(a, 2, "delete") && a.spans.len() == 3 {
+        remove_group(s, i)
+    } else if is(a, 2, "setweight") && a.spans.len() == 4 {
+        let weight = match str.parse_i32(arg(a, 3)) { Some(n) => n, None => return Err(Issue.Syntax) }
+        if s.groups[i].weight == weight { return Ok(false) }
+        s.groups[i].weight = weight
+        s.groups[i].source = STORE
+    } else if is(a, 2, "setdisplayname") {
+        let display = match join_args(a, 3) { Some(n) => n, None => return Err(Issue.Syntax) }
+        if equal(&s.groups[i].display, &display) { return Ok(false) }
+        s.groups[i].display = display
+        s.groups[i].source = STORE
+    } else { return Err(Issue.Syntax) }
+    Ok(true)
+}
+
+fn edit_track(s: &mut State, a: &Args) -> Edit {
+    let name = arg(a, 1)
+    if !valid_name(name) { return Err(Issue.Syntax) }
+    let pos = track(s, name)
+    if is(a, 2, "create") {
+        if pos != NO { return Err(Issue.Exists) }
+        if s.tracks.len() == TRACKS { return Err(Issue.Limit) }
+        var t = Track { name: normalized(name), groups: [], source: STORE }
+        for i in 3..a.spans.len() {
+            if !unique_group(&t, arg(a, i)) || group(s, arg(a, i)) == NO { return Err(Issue.Group) }
+            t.groups.push(normalized(arg(a, i)))
+        }
+        s.tracks.push(t)
+        return Ok(true)
+    }
+    if pos == NO { return Err(Issue.Missing) }
+    let t = &mut s.tracks[pos]
+    if t.source == CONFIG { return Err(Issue.Configured) }
+    if is(a, 2, "delete") && a.spans.len() == 3 {
+        remove_track(s, pos)
+        return Ok(true)
+    }
+    if is(a, 2, "clear") && a.spans.len() == 3 {
+        if t.groups.len() == 0 { return Ok(false) }
+        t.groups = []
+    } else if is(a, 2, "remove") && a.spans.len() == 4 {
+        var i: usize = 0
+        while i < t.groups.len() && !str.eq_ignore_case(&t.groups[i], arg(a, 3)) { i += 1 }
+        if i == t.groups.len() { return Ok(false) }
+        for j in i + 1..t.groups.len() { t.groups[j - 1] = t.groups[j] }
+        let _ = t.groups.pop()
+    } else if (is(a, 2, "append") && a.spans.len() == 4) || (is(a, 2, "insert") && a.spans.len() == 5) {
+        let g = arg(a, 3)
+        if !unique_group(t, g) || group(s, g) == NO { return Err(Issue.Group) }
+        var index = t.groups.len() + 1
+        if is(a, 2, "insert") {
+            index = str.parse_u32(arg(a, 4)).unwrap_or(0) as usize
+            if index == 0 || index > t.groups.len() + 1 { return Err(Issue.Syntax) }
+        }
+        t.groups.push(normalized(g))
+        for j in (index..t.groups.len()).rev() { t.groups[j] = t.groups[j - 1] }
+        t.groups[index - 1] = normalized(g)
+    } else { return Err(Issue.Syntax) }
+    s.tracks[pos].source = STORE
+    Ok(true)
+}
+
+fn move_track(s: &mut State, owner: usize, actor: &[u8], a: &Args) -> Edit {
+    let ti = track(s, arg(a, 3))
+    if ti == NO { return Err(Issue.Missing) }
+    var ctx = GLOBAL
+    if !context_args(a, 4, &mut ctx) { return Err(Issue.Syntax) }
+    let t = &s.tracks[ti]
+    let at = now()
+    var old = NO
+    var index = NO
+    var default_at = NO
+    for i in 0..t.groups.len() {
+        if equal(&t.groups[i], "default") { default_at = i; continue }
+        var n = node(owner, PARENT, STORE)
+        n.key.extend(&t.groups[i])
+        n.ctx = ctx
+        let j = node_index(s, &n)
+        if j == NO || !s.nodes[j].allow || (s.nodes[j].exp != 0 && s.nodes[j].exp <= at) { continue }
+        if old != NO { return Err(Issue.Multiple) }
+        old = j
+        index = i
+    }
+    if index == NO { index = default_at }
+    if is(a, 2, "promote") {
+        index = if index == NO { 0 } else { index + 1 }
+        if index >= t.groups.len() { return Err(Issue.TrackEnd) }
+    } else {
+        if index == NO || index == 0 { return Err(Issue.TrackEnd) }
+        index -= 1
+    }
+    var target = node(owner, PARENT, STORE)
+    target.key.extend(&t.groups[index])
+    target.ctx = ctx
+    if group(s, &target.key) == NO { return Err(Issue.Group) }
+    if !allowed_grant(actor, &target) { return Err(Issue.Denied) }
+    if old != NO {
+        if s.nodes[old].source == CONFIG { return Err(Issue.Configured) }
+        remove_node(s, old)
+    }
+    if index == default_at { return Ok(true) }
+    save_node(s, target)
+}
+
+fn sweep(s: &mut State, at: u64) -> bool {
+    var keep: usize = 0
+    for i in 0..s.nodes.len() {
+        let n = &s.nodes[i]
+        if n.source != CONFIG && n.exp != 0 && n.exp <= at { continue }
+        if keep != i { s.nodes[keep] = s.nodes[i] }
+        keep += 1
+    }
+    let changed = keep != s.nodes.len()
+    while s.nodes.len() > keep { let _ = s.nodes.pop() }
+    changed
+}
+
+fn edit(s: &mut State, actor: &[u8], a: &Args) -> Edit {
+    if is(a, 0, "sweep") && a.spans.len() == 1 { return Ok(sweep(s, now())) }
+    if is(a, 0, "track") { return edit_track(s, a) }
+    let is_group = is(a, 0, "group")
+    if !is_group && !is(a, 0, "user") { return Err(Issue.Syntax) }
+    if is_group && (is(a, 2, "create") || is(a, 2, "delete") || is(a, 2, "setdisplayname") || is(a, 2, "setweight")) {
+        return edit_group(s, a)
+    }
+    let owner = if is_group { group(s, arg(a, 1)) } else { ensure_user(s, arg(a, 1)) }
+    if owner == NO { return Err(Issue.Missing) }
+    if is(a, 2, "clear") {
+        var ctx = GLOBAL
+        if !context_args(a, 3, &mut ctx) { return Err(Issue.Syntax) }
+        return clear_nodes(s, owner, &ctx, a.spans.len() == 3, 255)
+    }
+    if !is_group && (is(a, 2, "promote") || is(a, 2, "demote")) { return move_track(s, owner, actor, a) }
+    change_node(s, owner, actor, a)
+}

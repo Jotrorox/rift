@@ -1,0 +1,232 @@
+// One backup or restore job at a time. The public listing is a synchronous
+// view of the last complete on-disk catalogs and current operation.
+use config
+use fmt
+use hal.host.Errno
+use hal.timer
+use lua
+use os
+use os.clock
+use os.dir
+use os.file
+use os.path
+use os.sys
+use str
+use wire
+
+enum Job { Idle, Backup, Restore }
+struct BackupPolicy {
+    directory: [u8; ..1024],
+    keep: usize,
+    interval: usize,
+    bytes: u64,
+    files: usize,
+}
+const NO_BACKUPS: BackupPolicy = BackupPolicy { directory: [], keep: 7, interval: 0, bytes: 0, files: 0 }
+const KEEP_MAX: usize = 64
+static var BACKUP: BackupPolicy = NO_BACKUPS
+static var NEXT_BACKUP: BackupPolicy = NO_BACKUPS
+static var JOB: Job = Job.Idle
+static var OWNER: usize = config.NONE
+static var REQUESTED: u64 = 0
+static var BACKUP_ERRORS: [[u8; ..192]; MAX] = [[]; MAX]
+static var DUE: [u64; MAX] = [0; MAX]
+
+struct Snapshot { id: u64, size: u64, files: u32, entries: u32 }
+static var CATALOG: [[Snapshot; ..KEEP_MAX]; MAX] = [[]; MAX]
+
+fn check_backups(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
+    let t = lua.get_field(m, root, "backups")?
+    NEXT_BACKUP = NO_BACKUPS
+    let d = &mut NEXT_BACKUP
+    if !missing(t) {
+        fields(m, t, "directory keep interval_ms max_bytes max_files")?
+        d.directory = resolved(&value(m, t, "directory", "backups")?)?
+        if d.directory.len() > 900 { return Err(invalid("backup path exceeds 900 bytes", "")) }
+        d.keep = count(m, t, "keep", 7, 1, KEEP_MAX)?
+        d.interval = count(m, t, "interval_ms", 0, 0, 30 * DAY)?
+        if d.interval > 0 && d.interval < 60000 { return Err(invalid("backup interval must be zero or at least one minute", "")) }
+        d.bytes = count(m, t, "max_bytes", 68719476736, 1, 1099511627776)? as u64
+        d.files = count(m, t, "max_files", 100000, 1, 1000000)?
+        if contains(&d.directory, &NEXT_STATE) { return Err(invalid("keep managed_state outside backups", "")) }
+        for i in 0..config.NBACKENDS {
+            let item = &NEXT[i]
+            if item.name.len() == 0 { continue }
+            let folder = &item.directory
+            if contains(folder, &d.directory) || contains(&d.directory, folder) {
+                return Err(invalid("backup and server directories must be separate", &item.name))
+            }
+            if item.policy.storage != Storage.Persistent { continue }
+            if config.PATH.len() > 0 {
+                let script = resolved(path.basename(&config.PATH))?
+                if contains(folder, &script) || contains(&d.directory, &script) {
+                    return Err(invalid("keep configuration outside restore and backup directories", &item.name))
+                }
+            }
+            for j in 0..config.NBACKENDS {
+                if j != i && contains(folder, &NEXT[j].directory) || uses_assets(folder, &NEXT[j].recipe) {
+                    return Err(invalid("restore directory contains another server or template", &item.name))
+                }
+            }
+        }
+    }
+    if CONFIGURED && (!str.eq(&d.directory, &BACKUP.directory) || d.keep != BACKUP.keep || d.interval != BACKUP.interval ||
+        d.bytes != BACKUP.bytes || d.files != BACKUP.files) {
+        return Err(invalid("changing backups requires a restart", ""))
+    }
+    Ok(())
+}
+
+fn job_name(i: usize) -> &[u8] {
+    if OWNER != i { return "idle" }
+    match JOB {
+        Job.Idle => "idle",
+        Job.Backup => "backup",
+        Job.Restore => "restore",
+    }
+}
+
+fn backup_eligible(i: usize) -> bool {
+    if BACKUP.directory.len() == 0 || !owns(i) || CLOSING || JOB != Job.Idle { return false }
+    let s = &SERVERS[i]
+    LIVE[i].policy.storage == Storage.Persistent && s.active && s.state == State.Stopped &&
+        !s.start && !s.stopping && !s.removing && s.pid == 0 && s.reservations == 0 && s.retry_at == 0 &&
+        world_offline(i) && owned(i)
+}
+
+pub fn backups(name: &[u8], out: &mut [u8; >..]) -> bool {
+    if name.len() > 0 && !owns(config.backend(name).unwrap_or(config.NONE)) { return reject(out, "Unknown managed server.") }
+    let enabled = BACKUP.directory.len() != 0
+    fmt.push(out, "{{\"enabled\":{},\"keep\":{},\"servers\":[", enabled, BACKUP.keep)
+    var comma = false
+    for i in 0..config.NBACKENDS {
+        let d = &LIVE[i]
+        if !enabled || !owns(i) || d.policy.storage != Storage.Persistent { continue }
+        if name.len() > 0 && !str.eq(name, &d.name) { continue }
+        if comma { out.push(b',') }
+        comma = true
+        fmt.push(out, "{{\"name\":\"{}\",\"eligible\":{},\"job\":\"{}\",\"last_error\":\"", &d.name, backup_eligible(i), job_name(i))
+        wire.put_escaped(out, &BACKUP_ERRORS[i])
+        out.extend("\",\"snapshots\":[")
+        for j, entry in CATALOG[i] {
+            if j != 0 { out.push(b',') }
+            fmt.push(out, "{{\"id\":\"{}\",\"created\":{},\"bytes\":{},\"files\":{}}}", entry.id, entry.id / 1000, entry.size, entry.files)
+        }
+        out.extend("]}")
+    }
+    out.extend("]}")
+    true
+}
+
+fn backup_error(i: usize, message: &[u8]) {
+    BACKUP_ERRORS[i] = []
+    BACKUP_ERRORS[i].extend(&message[0..message.len().min(192)])
+    fmt.eprintln("rift: server {}: {}", &LIVE[i].name, &BACKUP_ERRORS[i])
+}
+
+fn backup_request(i: usize, restore: bool, which: &[u8], out: &mut [u8; >..]) -> bool {
+    if BACKUP.directory.len() == 0 { return reject(out, "Backups are disabled.") }
+    if STARTUP != 1 { return reject(out, "The backup repository is starting.") }
+    if JOB != Job.Idle { return reject(out, "A backup or restore is already in progress.") }
+    if !backup_eligible(i) { return reject(out, "Stop the persistent server and verify its ownership marker first.") }
+    if !port_free(i) { return reject(out, "The server port is occupied.") }
+    if restore {
+        if CATALOG[i].len() == 0 { return reject(out, "No backup available for this server.") }
+        if which.len() == 0 || str.eq(which, "latest") {
+            REQUESTED = CATALOG[i][0].id
+        } else {
+            var found = false
+            for entry in CATALOG[i] {
+                let id = fmt.text(n = 24, "{}", entry.id)
+                if str.eq(id.bytes(), which) { REQUESTED = entry.id; found = true; break }
+            }
+            if !found { return reject(out, "Unknown backup ID.") }
+        }
+        if !absent(&rollback_path(i)) { return reject(out, "An earlier restore still has a rollback directory.") }
+    } else if which.len() != 0 { return reject(out, "Use backup NAME.") }
+    OWNER = i
+    JOB = if restore { Job.Restore } else { Job.Backup }
+    BACKUP_ERRORS[i] = []
+    out.extend(if restore { "Restore requested." } else { "Backup requested." })
+    true
+}
+
+// Prepared directories get a binding only after their first healthy
+// launch. Never replace an unrelated marker in an existing directory.
+fn bind_directory(i: usize) {
+    let d = &LIVE[i]
+    if BACKUP.directory.len() == 0 || d.recipe.name.len() != 0 || owned(i) { return }
+    let name = match file_path(&d.directory, ".rift-instance") {
+        Ok(p) => p,
+        Err(_) => { backup_error(i, "cannot create backup ownership record"); return }
+    }
+    if let Ok(f) = regular(&name, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL) {
+        var writer = f
+        let sent = file.write(&mut writer, &marker(i))
+        let done = file.close(writer)
+        if sent.is_ok() && done.is_ok() { return }
+    }
+    backup_error(i, "cannot create backup ownership record")
+}
+
+fn backup_lock() -> Result<file.File, Errno> {
+    let folder = &BACKUP.directory
+    dir.create_all(folder)?
+    if file.lstat(folder)?.kind != file.Kind.Dir { return Err(INVALID) }
+    let label = file_path(folder, ".rift-backups.lock")?
+    let lock = regular(&label, sys.O_CREAT | sys.O_RDWR)?
+    if file.try_lock(&lock).unwrap_or(false) { return Ok(lock) }
+    let _ = file.close(lock)
+    Err(Errno { code: sys.EAGAIN })
+}
+
+fn load_backups() -> bool {
+    for i in 0..config.NBACKENDS {
+        if !owns(i) || LIVE[i].policy.storage != Storage.Persistent { continue }
+        if !recover_restore(i) || scan_snapshots(i, false).is_err() {
+            backup_error(i, "cannot safely open backups or recover a previous restore")
+            return false
+        }
+        if CATALOG[i].len() > 0 { DUE[i] = CATALOG[i][0].id + BACKUP.interval as u64 }
+    }
+    true
+}
+
+fn schedule_backup(now: u64) {
+    if BACKUP.interval == 0 { return }
+    for i in 0..config.NBACKENDS {
+        if now < DUE[i] || !backup_eligible(i) { continue }
+        var reply: [u8; >..] = []
+        if !backup_request(i, false, "", &mut reply) {
+            backup_error(i, &reply)
+            DUE[i] = now + 60000
+        }
+        return
+    }
+}
+
+async fn backup_worker() {
+    var scan_at: u64 = 0
+    while !CLOSING {
+        let now = clock.realtime_ns() / 1000000
+        if JOB == Job.Idle && now >= scan_at {
+            schedule_backup(now)
+            scan_at = now + 5000
+        }
+        if JOB == Job.Idle { await timer.after(50.ms()); continue }
+        let i = OWNER
+        let result = if JOB == Job.Backup { await take_snapshot(i, now) } else { await restore_snapshot(i, REQUESTED) }
+        if let Err(e) = result {
+            let reason = if e.code == sys.E2BIG { "configured size or entry limit exceeded" } else if e.code == sys.EIO { "snapshot verification or file I/O failed" } else if e.code == sys.EINVAL { "unsupported file, unsafe path or wrong snapshot identity" } else { os.strerror(e) }
+            let text = fmt.text(n = 192, "{} failed: {}", job_name(i), reason)
+            backup_error(i, text.bytes())
+            DUE[i] = now + 900000
+        } else {
+            DUE[i] = clock.realtime_ns() / 1000000 + BACKUP.interval as u64
+            fmt.eprintln("rift: {} complete for {}", job_name(i), &LIVE[i].name)
+        }
+        OWNER = config.NONE
+        JOB = Job.Idle
+    }
+    WORKERS -= 1
+}

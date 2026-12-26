@@ -1,0 +1,197 @@
+// 1.16.2 moved the chunk update and split the serverbound recipe book
+// action. Other packet IDs are normalized to 1.16.1 for shared codecs.
+use link.Fault
+use wire
+
+fn nether(t: &mut State, source: i32, to: i32, down: bool, raw: i32, body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let up = source < 751
+    let id = if down {
+        if up || raw < 15 || raw > 59 { raw } else if raw == 59 { 15 } else { raw + 1 }
+    } else if up || raw <= 30 { raw } else { raw - 1 }
+    let mapped = if down {
+        if !up || id < 15 || id > 59 { id } else if id == 15 { 59 } else { id - 1 }
+    } else if !up || id <= 30 { id } else { id + 1 }
+    if down && id == 63 {
+        if body.len() != 1 { return Err(Fault.Invalid) }
+        if body[0] < 9 { t.selected = body[0] as i32 }
+    }
+    if !down && id == 36 {
+        if body.len() != 2 { return Err(Fault.Invalid) }
+        if body[0] == 0 && body[1] < 9 { t.selected = body[1] as i32 }
+    }
+    let parse = if down {
+        match id {
+            0 | 2 | 6 | 7 | 11 | 15 | 20 | 22 | 23 | 33 | 34 | 35 | 37 | 39 | 54 | 55 => true,
+            58 | 68 | 71 | 80 | 81 | 87 | 90 | 91 => true,
+            _ => false,
+        }
+    } else { id == 9 || id == 12 || id == 30 || id == 39 }
+    if !parse {
+        wire.put_varint(out, mapped)
+        out.extend(body)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    if down && id == 15 { nether_changes(&mut r, cuts) } else if !down && id == 30 { recipe_input(t, &mut r, raw, cuts) } else {
+        wire.put_varint(out, mapped)
+        if down { nether_packet(t, &mut r, id, cuts) } else if id == 12 { edit_book(t, &mut r) } else { honey_input(&mut r, if id == 39 { 38 } else { id }) }
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn nether_packet(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]) {
+    match id {
+        0 | 2 => nether_spawn(t, r, id),
+        6 => client_packet(t, r, 3, cuts),
+        7 => {
+            skip(r, 8)
+            let _ = registry_id(r, Registry.BlockState)
+            let _ = vint(r)
+            let _ = flag(r)
+        }
+        11 => client_packet(t, r, 8, cuts),
+        20 => {
+            skip(r, 1)
+            let n = int16(r)
+            if n > 32767 { r.bad = true }
+            for _i in 0..n {
+                slot(r)
+                if r.bad { return }
+            }
+        }
+        22 => {
+            skip(r, 3)
+            slot(r)
+        }
+        23 => {
+            item_id(r)
+            let _ = vint(r)
+        }
+        33 => nether_chunk(t, r),
+        34 => honey_event(r),
+        35 => {
+            let kind = int32(r)
+            let _ = flag(r)
+            skip(r, 44)
+            classic_particle(r, kind)
+        }
+        37 | 58 => nether_world(t, r, id == 37),
+        39 => trades(r),
+        54 => nether_books(t, r),
+        55 => client_packet(t, r, 70, cuts),
+        68 => {
+            let entity = vint(r)
+            let class = metadata_class(t, entity)
+            while !r.bad {
+                let p = r.at
+                let index = byte(r)
+                if index == 255 { break }
+                let kind = vint(r)
+                if class == 1 && (index == 15 || index == 16) {
+                    if kind != 7 { r.bad = true }
+                    r.bytes[p] = 31 - index
+                }
+                if class == 2 && index == 10 && kind == 1 { let _ = registry_id(r, Registry.BlockState) } else { classic_value(r, kind) }
+            }
+        }
+        71 => {
+            let _ = vint(r)
+            loop {
+                let part = byte(r)
+                slot(r)
+                if r.bad || part & 128 == 0 { break }
+            }
+        }
+        80 | 81 => {
+            let _ = registry_id(r, Registry.Sound)
+            let _ = vint(r)
+            if id == 80 { let _ = vint(r) } else { skip(r, 12) }
+            skip(r, 8)
+        }
+        87 => advancements(r),
+        90 => old_recipes(r),
+        91 => {
+            let extra: &[Tag] = if r.target >= 751 { &NETHER_TAGS_751 } else { &NETHER_TAGS_736 }
+            tag_list(r, "minecraft:block", extra)
+            tag_list(r, "minecraft:item", extra)
+            tag_list(r, "minecraft:fluid", &[])
+            tag_list(r, "minecraft:entity_type", &[])
+        }
+        _ => { r.bad = true }
+    }
+}
+
+fn nether_spawn(t: &mut State, r: &mut Reader, id: i32) {
+    let entity = vint(r)
+    skip(r, 16)
+    let kind = registry_id(r, Registry.Entity)
+    untrack(t, entity)
+    if kind == 60 || r.source >= 751 && kind == 61 {
+        if !track(t, entity, 1) { r.bad = true }
+    } else if kind >= 45 && kind <= 51 {
+        if !track(t, entity, 2) { r.bad = true }
+    }
+    if id == 2 { skip(r, 33) } else {
+        skip(r, 26)
+        let p = r.at
+        let value = int32(r)
+        if kind == 26 { number(r, p, nether_state(r.source < 751, value)) }
+        skip(r, 6)
+    }
+}
+
+fn nether_books(t: &mut State, r: &mut Reader) {
+    let action = vint(r)
+    if action < 0 || action > 2 { r.bad = true }
+    let p = r.at
+    let n: usize = if r.source < 751 { 4 } else { 8 }
+    for i in 0..n {
+        t.books[i] = if flag(r) { 1 } else { 0 }
+    }
+    if r.target < 751 { replace(r, p, &t.books[0..4]) } else { replace(r, p, &t.books) }
+    advancement_keys(r)
+    if action == 0 { advancement_keys(r) }
+}
+
+fn recipe_input(t: &mut State, r: &mut Reader, raw: i32, cuts: &mut [usize; >..]) {
+    if r.source >= 751 {
+        r.out.push(30)
+        if raw == 31 {
+            r.out.push(0)
+            let _ = string(r)
+            return
+        }
+        let book = vint(r)
+        if book < 0 || book > 3 {
+            r.bad = true
+            return
+        }
+        let p = book as usize * 2
+        t.books[p] = if flag(r) { 1 } else { 0 }
+        t.books[p + 1] = if flag(r) { 1 } else { 0 }
+        r.out.push(1)
+        r.out.extend(&t.books)
+    } else {
+        let kind = vint(r)
+        if kind == 0 {
+            r.out.push(31)
+            r.mark = r.at
+            let _ = string(r)
+            return
+        }
+        if kind != 1 {
+            r.bad = true
+            return
+        }
+        for book in 0..4 {
+            if book > 0 { cuts.push(r.out.len()) }
+            r.out.push(30)
+            r.out.push(book as u8)
+            r.out.push(if flag(r) { 1 } else { 0 })
+            r.out.push(if flag(r) { 1 } else { 0 })
+        }
+    }
+    r.mark = r.at
+}

@@ -1,0 +1,241 @@
+// Inventory menus use an ID outside vanilla's 1..100 cycle. Every newly
+// opened menu gets a different window and, where supported, a state ID.
+use lua
+use lua.HostValue
+use players
+use str
+use str.utf8
+use wire
+
+static CLICKS: [&[u8]; 9] = [
+    "left", "right", "shift_left", "shift_right", "number_key",
+    "offhand", "middle", "drop", "drop_all",
+]
+
+fn click_mask(m: &mut lua.VM, v: HostValue) -> Result<Option<u16>, lua.Error> {
+    if absent(v) { return Ok(Some(15)) }
+    if let Ok(raw) = lua.value_bytes(m, v) { return Ok(if equal(raw, "all") { Some(511) } else { None }) }
+    let count = match array_len(m, v, 9)? { Some(n) => n, None => return Ok(None) }
+    var mask: u16 = 0
+    for i in 0..count {
+        let item = element(m, v, i)?
+        let raw = match lua.value_bytes(m, item) { Ok(s) => s, Err(_) => return Ok(None) }
+        var bit: u16 = 0
+        for j in 0..9 { if equal(CLICKS[j], raw) { bit = 1 << (j as u32) } }
+        if bit == 0 { return Ok(None) }
+        mask |= bit
+    }
+    Ok(Some(mask))
+}
+
+fn menu_action(m: &mut lua.VM, t: HostValue, s: &mut Screen) -> Result<Option<Button>, lua.Error> {
+    if !fields(m, t, &["item", "count", "name", "lore", "glint", "model", "item_model",
+        "head", "color", "details", "tooltip", "id", "payload", "clicks",
+        "close", "empty", "slot", "slots"])? { return Ok(None) }
+    let id = lua.get_field(m, t, "id")?
+    let data = lua.get_field(m, t, "payload")?
+    let clicks = lua.get_field(m, t, "clicks")?
+    var button = NO_BUTTON
+    button.close = match bool_field(m, t, "close", false)? { Some(b) => b, None => return Ok(None) }
+    if !absent(id) {
+        button.id = match named_part(m, s, id) { Some(p) => p, None => return Ok(None) }
+        button.payload = match payload(m, data, s, 4096)? { Some(p) => p, None => return Ok(None) }
+    } else if !absent(data) || !absent(clicks) && !button.close { return Ok(None) }
+    button.clicks = match click_mask(m, clicks)? { Some(mask) => mask, None => return Ok(None) }
+    Ok(Some(button))
+}
+
+// Resolve both placement forms before encoding anything. Explicit slot
+// entries override layout cells, including a request to empty the cell.
+fn place(m: &mut lua.VM, t: HostValue, layout: HostValue, rows: usize, columns: usize,
+    cells: &mut [HostValue; 54]) -> Result<bool, lua.Error> {
+    let keys = lua.get_field(m, t, "keys")?
+    if !absent(keys) && !table(m, keys) { return Ok(false) }
+    if !absent(layout) {
+        if array_len(m, layout, 6)?.unwrap_or(0) != rows { return Ok(false) }
+        for y in 0..rows {
+            let item = element(m, layout, y)?
+            let line = match lua.value_bytes(m, item) { Ok(s) => s, Err(_) => return Ok(false) }
+            var at: usize = 0
+            for x in 0..columns {
+                let (cp, width) = match utf8.decode(&line[at..line.len()]) { Some(v) => v, None => return Ok(false) }
+                if cp != 32 {
+                    if absent(keys) { return Ok(false) }
+                    let button = lua.get_field(m, keys, &line[at..at + width])?
+                    if !table(m, button) { return Ok(false) }
+                    cells[y * columns + x] = button
+                }
+                at += width
+            }
+            if at != line.len() { return Ok(false) }
+        }
+    }
+    explicit_slots(m, t, rows * columns, cells, false)
+}
+
+fn explicit_slots(m: &mut lua.VM, t: HostValue, size: usize, cells: &mut [HostValue; 54], retain_empty: bool) -> Result<bool, lua.Error> {
+    let slots = lua.get_field(m, t, "slots")?
+    if absent(slots) { return Ok(true) }
+    let count = match array_len(m, slots, 128)? { Some(n) => n, None => return Ok(false) }
+    let last = (size - 1) as i32
+    for i in 0..count {
+        let entry = element(m, slots, i)?
+        if !table(m, entry) { return Ok(false) }
+        let one = lua.get_field(m, entry, "slot")?
+        let many = lua.get_field(m, entry, "slots")?
+        if absent(one) == absent(many) { return Ok(false) }
+        let n = if absent(one) { array_len(m, many, 54)?.unwrap_or(0) } else { 1 }
+        if n == 0 { return Ok(false) }
+        let clear = match bool_field(m, entry, "empty", false)? { Some(b) => b, None => return Ok(false) }
+        if clear && !fields(m, entry, &["slot", "slots", "empty"])? { return Ok(false) }
+        for j in 0..n {
+            let key = if absent(one) { element(m, many, j)? } else { one }
+            let slot = integer(key, -1, 0, last).unwrap_or(-1)
+            if slot < 0 { return Ok(false) }
+            cells[slot as usize] = if clear && !retain_empty { HostValue.Nil } else { entry }
+        }
+    }
+    Ok(true)
+}
+
+fn utf16_size(value: &[u8]) -> Option<usize> {
+    var count: usize = 0
+    var i: usize = 0
+    while i < value.len() {
+        let (cp, n) = match utf8.decode(&value[i..value.len()]) { Some(v) => v, None => return None }
+        count += if cp >= 0x10000 { 2 } else { 1 }
+        i += n
+    }
+    Some(count)
+}
+
+fn rename_ok(value: &[u8], protocol: i32) -> bool {
+    if value.len() > 200 || utf16_size(value).unwrap_or(1000) > (if protocol < 755 { 35 } else { 50 }) { return false }
+    for i in 0..value.len() {
+        let c = value[i]
+        if c < 32 || c == 127 || c == 194 && i + 1 < value.len() && value[i + 1] == 167 { return false }
+    }
+    true
+}
+
+fn anvil_defaults(m: &mut lua.VM, t: HostValue, s: &mut Screen, p: &players.Player, cells: &mut [HostValue; 54]) -> Result<bool, lua.Error> {
+    let initial = lua.get_field(m, t, "text")?
+    let typing = lua.get_field(m, t, "typing")?
+    s.typing = match typing { HostValue.Bool(b) => b, HostValue.Nil => false, _ => return Ok(false) }
+    if !s.anvil { return Ok(absent(initial) && absent(typing)) }
+    if !absent(initial) {
+        let value = match lua.value_bytes(m, initial) { Ok(raw) => raw, Err(_) => return Ok(false) }
+        if !rename_ok(value, p.protocol) { return Ok(false) }
+        s.text.extend(value)
+    }
+    for i in 0..3 {
+        if i == 1 || !absent(cells[i]) { continue }
+        let button = lua.new_table(m)?
+        let paper = lua.new_string(m, "paper")?
+        lua.set_field(m, button, "item", paper)?
+        let label = lua.new_string(m, &s.text)?
+        lua.set_field(m, button, "name", label)?
+        if i == 2 {
+            let action = lua.new_string(m, "submit")?
+            lua.set_field(m, button, "id", action)?
+        }
+        cells[i] = button
+    }
+    Ok(true)
+}
+
+fn slot_prefix(out: &mut [u8; >..], protocol: i32, packet: i32, window: u8, version: i32, slot: u16) {
+    wire.put_varint(out, packet)
+    out.push(window)
+    if protocol >= 756 { wire.put_varint(out, version) }
+    be16(out, slot)
+}
+
+fn menu_slots(m: &mut lua.VM, s: &mut Screen, p: &players.Player, cells: &[HostValue; 54],
+    count: usize, ids: &ScreenIds) -> Result<bool, lua.Error> {
+    var positions: [Part; 54] = [BLANK; 54]
+    var packet: [u8; >..<] = []
+    for i in 0..count {
+        packet.clear()
+        slot_prefix(&mut packet, p.protocol, ids.slot, s.window, s.version, i as u16)
+        let offset = packet.len()
+        let button = cells[i]
+        if absent(button) { empty_stack(&mut packet, p.protocol); s.buttons.push(NO_BUTTON) } else {
+            var previous: usize = i
+            for j in 0..i {
+                if !(s.anvil && j == 0) && lua.same_value(m, cells[j], button)? { previous = j; break }
+            }
+            if previous < i {
+                let part = positions[previous]
+                packet.extend(&s.packets[part.start..part.to])
+                s.buttons.push(s.buttons[previous])
+            } else {
+                let action = match menu_action(m, button, s)? { Some(b) => b, None => return Ok(false) }
+                s.buttons.push(action)
+                let label: &[u8] = if s.anvil && i == 0 { &s.text } else { "" }
+                if !stack(m, button, p, label, &mut packet)? { return Ok(false) }
+            }
+        }
+        if !append_packet(s, &packet) { return Ok(false) }
+        positions[i] = Part { start: s.packets.len() - packet.len() + offset, to: s.packets.len() }
+        // Sending an anvil's left item again resets the client's text field.
+        if s.anvil && i == 0 { s.redraw = s.packets.len() }
+    }
+    if s.anvil {
+        packet.clear()
+        wire.put_varint(&mut packet, ids.data)
+        packet.push(s.window)
+        be32(&mut packet, 0)
+        if !append_packet(s, &packet) { return Ok(false) }
+    }
+    packet.clear()
+    if ids.cursor >= 0 { wire.put_varint(&mut packet, ids.cursor) } else { slot_prefix(&mut packet, p.protocol, ids.slot, 255, s.version, 65535) }
+    empty_stack(&mut packet, p.protocol)
+    Ok(append_packet(s, &packet))
+}
+
+fn menu_spec(m: &mut lua.VM, t: HostValue, s: &mut Screen, p: &players.Player) -> Result<bool, lua.Error> {
+    if !fields(m, t, &["id", "type", "rows", "title", "layout", "keys", "slots", "state", "text", "typing"])? { return Ok(false) }
+    let id = lua.get_field(m, t, "id")?
+    s.id = match named_part(m, s, id) { Some(v) => v, None => return Ok(false) }
+    let state = lua.get_field(m, t, "state")?
+    s.state = match payload(m, state, s, 16384)? { Some(v) => v, None => return Ok(false) }
+    let kind = lua.get_field(m, t, "type")?
+    let name: &[u8] = if absent(kind) { "chest" } else {
+        match lua.value_bytes(m, kind) { Ok(raw) => raw, Err(_) => return Ok(false) }
+    }
+    let height = lua.get_field(m, t, "rows")?
+    let layout = lua.get_field(m, t, "layout")?
+    let ids = screen_ids(p.protocol)
+    if ids.open < 0 { return Ok(false) }
+    let types = item_ids(p.protocol)
+    if !equal(name, "chest") && !absent(height) { return Ok(false) }
+    let (registry, rows, columns): (i32, usize, usize) = if equal(name, "chest") {
+        let derived = if absent(layout) { 3 } else { array_len(m, layout, 6)?.unwrap_or(0) as i32 }
+        let n = integer(height, derived, 1, 6).unwrap_or(0)
+        if n <= 0 { return Ok(false) }
+        (n - 1, n as usize, 9)
+    } else if equal(name, "hopper") { (types.hopper, 1, 5) } else if equal(name, "dispenser") { (types.dispenser, 3, 3) } else if equal(name, "anvil") { s.anvil = true; (types.anvil, 1, 3) } else { return Ok(false) }
+
+    var packet: [u8; >..] = []
+    wire.put_varint(&mut packet, ids.open)
+    packet.push(s.window)
+    if p.protocol >= 477 { wire.put_varint(&mut packet, registry) } else {
+        var legacy: [u8; ..32] = []
+        legacy.extend("minecraft:")
+        legacy.extend(name)
+        wire.put_string(&mut packet, &legacy)
+    }
+    let title = lua.get_field(m, t, "title")?
+    if absent(title) { wire.put_text(&mut packet, "", p.protocol >= 765) } else {
+        var text: [u8; >..] = []
+        if !component(m, title, p, &mut text, false)? || !put_json(&mut packet, &text, p.protocol >= 765) { return Ok(false) }
+    }
+    if p.protocol < 477 { packet.push(if s.anvil { 0 } else { (rows * columns) as u8 }) }
+    if !append_packet(s, &packet) { return Ok(false) }
+    s.redraw = s.packets.len()
+
+    var cells: [HostValue; 54] = [HostValue.Nil; 54]
+    if !place(m, t, layout, rows, columns, &mut cells)? || !anvil_defaults(m, t, s, p, &mut cells)? { return Ok(false) }
+    menu_slots(m, s, p, &cells, rows * columns, &ids)
+}

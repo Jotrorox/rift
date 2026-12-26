@@ -1,162 +1,97 @@
-# Authentication and forwarding
+# Authentication and player forwarding
 
-In online mode, Rift verifies each player's account with Mojang, handles
-client encryption and forwards the verified identity to your backends. Set it
-up before you open a network to the public. This page also covers backends
-older than 1.13, offline mode and signed chat.
+Rift makes two separate connections. A public client authenticates to
+Rift. Rift then logs into a private backend and forwards the verified
+profile. The backend must accept proxy logins and use a forwarding mode
+that matches Rift's configuration.
 
-## Enable online mode
+## Online mode
 
-[`examples/online.lua`](../examples/online.lua) is a complete authenticated
-lobby/survival network to start from.
-
-1. Enable both settings in `rift.lua`:
-
-   ```lua
-   rift.config.authentication = { online_mode = true, timeout_ms = 10000 }
-   rift.config.forwarding = { mode = "velocity", secret_env = "RIFT_FORWARDING_SECRET" }
-   ```
-
-2. Set `RIFT_FORWARDING_SECRET` in Rift's environment.
-3. On each Paper backend, keep `online-mode=false` in `server.properties` and
-   `settings.bungeecord=false` in `spigot.yml`, then configure
-   `config/paper-global.yml`:
-
-   ```yaml
-   proxies:
-     velocity:
-       enabled: true
-       online-mode: true
-       secret: "the same secret as RIFT_FORWARDING_SECRET"
-   ```
-
-4. Restart Paper.
-
-A failed verification never falls back to offline authentication.
-
-## Settings
-
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `authentication.online_mode` | `false` | Verify accounts with Mojang. Must be enabled together with `forwarding`. |
-| `authentication.timeout_ms` | `10000` | Time limit for the request to Mojang's session server, 1–60000. |
-| `authentication.signed_chat` | `true` | Whether backends get what they need to verify chat signatures. See [signed chat](#signed-chat). |
-| `forwarding.mode` | none | `"velocity"`, `"bungeeguard"` or `"bungeecord"`. Omit `forwarding` to disable it. |
-| `forwarding.secret_env` | `RIFT_FORWARDING_SECRET` | Environment variable with the Velocity secret or BungeeGuard token, 1–1024 bytes. `"bungeecord"` has no secret and rejects this field. |
-
-[`rift check --strict`](install.md#strict-checks) verifies that the secret is
-set before you start Rift.
-
-## Forwarding modes
-
-Online mode works on every supported version, 1.8.9 through 26.3. Which
-forwarding mode you can use depends on your oldest backend:
-
-| Mode | Backends | Sends |
-| --- | --- | --- |
-| `velocity` | 1.13 or newer | Velocity modern forwarding, signed with the secret. Clients older than 1.13 are turned away at login. |
-| `bungeeguard` | every version | BungeeCord forwarding, which every Spigot derivative reads, plus a token. |
-| `bungeecord` | every version | The same data without a token. |
-
-For a network with versions older than 1.13, use BungeeGuard:
+Start with [examples/online.lua](../examples/online.lua). Put the matching
+forwarding secret in the proxy's service environment. Keep the value out
+of Lua, shell history and command arguments. Supply it when validating a
+configuration as well as when starting the proxy.
 
 ```lua
-rift.config.forwarding = { mode = "bungeeguard", secret_env = "RIFT_FORWARDING_SECRET" }
+authentication = { online_mode = true, timeout_ms = 10000 },
+forwarding = { mode = "velocity", secret_env = "RIFT_FORWARDING_SECRET" },
 ```
 
-Set `settings.bungeecord: true` in each backend's `spigot.yml` and install the
-[BungeeGuard](https://github.com/lucko/BungeeGuard) plugin with the same token
-in `allowed-tokens`.
+```sh
+./rift check examples/online.lua
+./rift --config examples/online.lua --watch
+```
 
-> [!WARNING]
-> With `mode = "bungeecord"`, anyone who can reach a backend can join as any
-> player. Use it only when backends accept connections from Rift alone.
+Configure the game server's own online login to be off on the private
+backend port. Enable its matching proxy forwarding support, including
+the online profile flag when available. Restrict the port so only the
+proxy can reach it. A backend that requests its own encryption exchange
+will be refused. Test the first login and a transfer with a known player
+and verify their UUID, inventory and permissions on both servers.
 
-## Offline mode
+Rift checks the system trust store, generates a process key at startup
+and uses the Minecraft encryption exchange for each online login. It
+asks the Mojang session service to verify the player name and server hash
+over HTTPS. A missing session, mismatched name, invalid profile or failed
+request results in a disconnect. The player name and UUID are reserved
+before the login hook or backend login. A backend must preserve the
+authenticated UUID. For login coordination across multiple proxies, see
+[cluster claims](clustering.md).
 
-Without `authentication` and `forwarding`, Rift runs in offline mode. It is
-the default and what `rift init` generates; `rift check` warns about it.
+`timeout_ms` accepts 100–120,000 milliseconds. The client challenge has
+this deadline. A separate deadline covers waiting for one of four
+session-service workers and receiving its HTTP response. Rate limits
+can reject a login before the encryption exchange. Changing
+`online_mode` requires a restart.
 
-> [!WARNING]
-> Offline mode does not verify names. Anyone who can reach a listener can join
-> under any name, including an operator's.
+## Forwarding choices
 
-- Keep backend ports private.
-- Offline backends need `online-mode=false`, forwarding disabled and
-  `enforce-secure-profile=false`.
-- Plugin player hooks require online mode.
-
-## Signed chat
-
-`authentication.signed_chat` (default `true`) decides whether backends learn
-the material they verify a player's chat signatures with. A backend without it
-takes the player's chat as unsigned. That happens in two ways:
-
-- **For every player**, when you set `signed_chat = false`.
-- **For one player**, when a [`chat` hook](plugin-events.md#chat) denies one of
-  their messages, until they reconnect.
-  See [how the chat hook drops a message](#how-the-chat-hook-drops-a-message).
-
-A player with unsigned chat is shown to others as not secure (the client's
-unsigned-message marker) and cannot be reported, because nothing they say is
-signed towards the backend. Clients before 1.19 and offline-mode networks are
-unaffected; they sign nothing.
-
-### What Rift withholds
-
-With `signed_chat = false`, on every backend attachment, translated or not:
-
-| Client | Withheld |
+| `forwarding.mode` | Behavior |
 | --- | --- |
-| 1.19–1.19.2 | The chat key: the backend's Login Start is rewritten without it, and Velocity forwarding answers with version 1, as for a player who has no key. Rift still checks the client's signature over the login challenge. |
-| 1.19.3 and newer | Every serverbound Player Session packet (chat session update), at login and whenever the client renews its key. |
+| `velocity` | The backend must send a `velocity:player_info` request at login. Rift signs the response with the shared secret. Requires protocol 393 or later. |
+| `bungeeguard` | Rift forwards the profile in the backend hostname and adds a `bungeeguard-token` property. Install and configure a matching verifier on the backend. |
+| `bungeecord` | Legacy hostname forwarding without a shared token. Restrict the backend to a trusted network. |
+| `off` | Default for offline tests. Online authentication requires a forwarding mode. |
 
-Chat messages, commands, their signatures and last-seen acknowledgements are
-forwarded as before, but the backend neither verifies them nor tracks a
-signature chain. That makes it safe for Rift to drop a single message or
-command. With signed chat, a backend that misses one signed message rejects
-every later one.
+The Velocity and BungeeGuard modes require a secret of 1–1,024 bytes.
+The default variable name is `RIFT_FORWARDING_SECRET`. BungeeGuard
+requires a UTF-8 token. Choose a long random value and give all
+participating servers the same value. To change an environment variable
+in a process launched by a service manager, restart with the new
+environment.
 
-Changing the setting applies to connections made afterwards and restarts
-every persistent plugin, as a change of `online_mode` does.
+Rift handles Velocity forwarding versions 1–4 according to the requested
+version, Minecraft protocol and available profile key. A cross-version
+login does not reuse a chat key with a different signature format.
+Legacy forwarding keeps the original virtual hostname before any mod
+markers. It encodes the extra data separately and removes existing guard
+tokens before supplying the configured value.
 
-### Backends must not require signed chat
+The [BungeeCord messaging bridge](bungeecord.md) is a separate, opt-in
+feature. Enabling forwarding alone does not grant servers access to those
+play-state commands.
 
-| Backend | What to do |
-| --- | --- |
-| Vanilla and Spigot | They enforce `enforce-secure-profile` only with `online-mode=true`, which a backend behind a proxy does not have. From 1.19.1 on the setting has no effect there; a 1.19 backend must keep `enforce-secure-profile=false` (see [translation](translation.md)). |
-| Paper | Set `enforce-secure-profile=false` in `server.properties`. Paper also enforces it when its proxy settings say the proxy is in online mode (`proxies.velocity.online-mode: true`, or `proxies.bungee-cord.online-mode` with `settings.bungeecord`). Otherwise players cannot chat: the server answers each message with "Chat disabled due to missing profile public key". Read from the bytecode of Paper 1.21.11 build 132, not from a run. |
-| Pumpkin 0.2.0 | Nothing with its default `allow_chat_reports = false`: it ignores Player Session packets and message signatures and broadcasts chat unsigned, although it announces secure-chat enforcement (run against the pinned release in `tests/servers.json`, 0.2.0+26.3-26.51, protocol 777). `allow_chat_reports = true`, which Pumpkin permits only with its own `online_mode`, kicks a player whose message has no signature, and one without a session for an expired key. It does not work with `signed_chat = false` (read from the source, not run). |
+## Offline mode and testing
 
-### How the chat hook drops a message
+With `authentication` omitted, Rift derives the offline UUID from
+`OfflinePlayer:` followed by the name. An incoming Login Start UUID
+does not establish identity. Anyone who can reach the listener can choose
+a name. Keep offline deployments on a trusted network. The first offline
+backend can use a different UUID convention, but transfers must preserve
+the UUID already shown to the client.
 
-A plugin or the configuration script sees each chat message and backend
-command first. Rift holds the packet. On a deny, it sends the backend only the
-last-seen acknowledgement the packet carried, as it does for a proxy command.
+The test suite can direct session lookups to
+`RIFT_TEST_SESSION_URL=http://127.0.0.1:PORT/PATH`. This replaces the
+external identity check with a local test service and prints a startup
+warning. Leave the variable **unset** in a deployment. The standard tests
+use generated keys, an independent encrypted client and a synthetic
+session response. They do not contact a player's account.
 
-With `signed_chat = true`, a packet the hook lets through reaches the backend
-as the client signed it. Unsigned chat begins for one player when the hook
-first denies a packet of theirs that the backend would have verified:
+## Chat
 
-1. Rift drops the packet. The session stops giving out the player's signing
-   material: the chat key and every later Player Session packet are withheld
-   as in the table above.
-2. The backend still has the old material and a chain that misses a link, so
-   Rift closes that backend connection and logs the player in to the same
-   server again, the way it recovers a player after an outage. The player
-   sees the world load once, as for a server switch.
-3. Until the player reconnects to the proxy, every backend takes their chat
-   as unsigned. Their Paper backends need `enforce-secure-profile=false`.
-
-The new login in step 2 is not a transfer: no `before_transfer` or
-`after_transfer` runs and no queue slot is taken. If the server cannot be
-reached, the player moves to a hub like after any outage. Signed packets the
-client sends between the drop and the new login never reach the old backend.
-
-In two cases Rift does not ask the hook about packets the backend verifies,
-and they pass unseen:
-
-- The client is on a protocol without switching support (see
-  [network protocol](network-protocol.md)), so Rift cannot attach a backend
-  again.
-- The packet arrives while a switch is under way.
+Rift handles proxy commands, preserves backend acknowledgements and
+passes signed chat or argument signatures through on the native protocol.
+A plugin cannot manufacture a player's signed message. Verify policies
+that require secure chat with the chosen client and backend versions.
+See the [protocol guide](network-protocol.md#proxy-commands) for command
+handling and the [translation table](translation.md) for limitations.

@@ -1,0 +1,204 @@
+use link
+use wire
+
+// 1.19 sequences acknowledge a prefix of predicted actions. 1.18.2
+// instead acknowledges each digging action at a specific block. The
+// private first page holds a bounded FIFO followed by any non-vanilla
+// chat and dimension data. Native pairs pay no allocation for it.
+const WILD_PENDING: usize = 64
+const WILD_QUEUE_BYTES: usize = WILD_PENDING * 13
+const WILD_NEIGHBOR: u8 = 3
+
+struct WildPrediction { position: i64, sequence: i32, action: u8 }
+type WildAnswers = [WildPrediction; ..WILD_PENDING]
+
+fn wild_private(t: &mut State) -> bool {
+    if t.cached == 0 {
+        let blank: [u8; WILD_QUEUE_BYTES] = [0; WILD_QUEUE_BYTES]
+        if store(t, &blank).is_err() { return false }
+    }
+    private_page(t).len() >= WILD_QUEUE_BYTES
+}
+
+fn wild_prediction(page: &[u8], slot: usize) -> WildPrediction {
+    let at = slot * 13
+    var position: u64 = 0
+    var sequence: u32 = 0
+    for i in 0..8 { position = (position << 8) | page[at + i] as u64 }
+    for i in 8..12 { sequence = (sequence << 8) | page[at + i] as u32 }
+    WildPrediction { position: position as i64, sequence: sequence as i32, action: page[at + 12] }
+}
+
+fn wild_remember(page: &mut [u8], slot: usize, p: WildPrediction) {
+    let at = slot * 13
+    for i in 0..8 { page[at + i] = (p.position >> ((7 - i) * 8) as i32) as u8 }
+    for i in 0..4 { page[at + 8 + i] = (p.sequence >> ((3 - i) * 8) as i32) as u8 }
+    page[at + 12] = p.action
+}
+
+fn wild_advance(t: &mut State, sequence: i32) -> bool {
+    if sequence <= t.serial { return false }
+    t.serial = sequence
+    if t.debug_ticks == 0 { return true }
+    let page = private_page(t)
+    if page.len() < WILD_QUEUE_BYTES { return false }
+    var kept: usize = 0
+    for i in 0..t.debug_ticks as usize {
+        let entry = wild_prediction(page, i)
+        if entry.sequence <= sequence { continue }
+        if kept != i { wild_remember(page, kept, entry) }
+        kept += 1
+    }
+    t.debug_ticks = kept as u8
+    true
+}
+
+fn wild_ack_now(t: &mut State, r: &mut Reader, sequence: i32) {
+    if !wild_advance(t, sequence) { return }
+    var id: [u8; ..5] = []
+    link.small_varint(&mut id, sequence)
+    var ack: [u8; ..6] = [5]
+    ack.extend(&id)
+    if respond(t, &ack).is_err() { r.bad = true }
+}
+
+fn wild_wait(t: &mut State, r: &mut Reader, p: WildPrediction) {
+    if p.sequence > 0 && p.sequence <= t.serial { return }
+    if !wild_private(t) {
+        r.bad = true
+        return
+    }
+    let page = private_page(t)
+    let size = t.debug_ticks as usize
+    if r.source == 758 {
+        for i in 0..size {
+            let item = wild_prediction(page, i)
+            if item.position == p.position && item.action == p.action { return }
+        }
+        if size == WILD_PENDING {
+            for i in 1..size { wild_remember(page, i - 1, wild_prediction(page, i)) }
+            t.debug_ticks -= 1
+        }
+    } else if size == WILD_PENDING {
+        // Unanswered predictions must not accumulate indefinitely.
+        wild_ack_now(t, r, wild_prediction(page, 0).sequence)
+    }
+    if t.debug_ticks as usize >= WILD_PENDING { r.bad = true; return }
+    wild_remember(page, t.debug_ticks as usize, p)
+    t.debug_ticks += 1
+}
+
+fn wild_neighbor(position: i64, face: i32) -> i64 {
+    let x = wild_x(position)
+    let y = wild_y(position)
+    let z = wild_z(position)
+    match face {
+        0 => wild_pack(x, y - 1, z),
+        1 => wild_pack(x, y + 1, z),
+        2 => wild_pack(x, y, z - 1),
+        3 => wild_pack(x, y, z + 1),
+        4 => wild_pack(x - 1, y, z),
+        5 => wild_pack(x + 1, y, z),
+        _ => position,
+    }
+}
+
+fn wild_action(t: &mut State, r: &mut Reader, kind: i32) {
+    let action = vint(r)
+    let pos = r.at
+    var position: i64 = 0
+    if kind == 29 {
+        position = wild_i64(r)
+        skip(r, 1)
+    } else if kind == 49 {
+        position = wild_neighbor(wild_i64(r), vint(r))
+        skip(r, 12)
+        let _ = flag(r)
+    }
+    let end = r.at
+    let sequence = if r.source == 759 { vint(r) } else { 0 }
+    if sequence < 0 { r.bad = true }
+    if !done(r) { return }
+    if r.source == 758 {
+        // Sequence zero asks the backend for no cumulative response.
+        replace(r, end, &[0])
+        if kind != 29 { return }
+        if action == 0 {
+            var ack: [u8; ..12] = [8]
+            ack.extend(&r.bytes[pos..pos + 8])
+            ack.extend(&[0, 0, 1])
+            if respond(t, &ack).is_err() { r.bad = true }
+        } else if action == 1 || action == 2 {
+            wild_wait(t, r, WildPrediction { position: position, sequence: 0, action: action as u8 })
+        }
+    } else {
+        replace(r, end, "")
+        if sequence == 0 { return }
+        if kind == 49 || kind == 29 && action >= 0 && action <= 2 {
+            let expected = if kind == 49 { WILD_NEIGHBOR } else { action as u8 }
+            wild_wait(t, r, WildPrediction { position: position, sequence: sequence, action: expected })
+        } else { wild_ack_now(t, r, sequence) }
+    }
+}
+
+// Queue acknowledgements until the whole block update has been emitted.
+// A 1.19 client must receive the authoritative state before the sequence.
+fn wild_match(t: &mut State, r: &mut Reader, position: i64, action: u8, state: i32, replies: &mut WildAnswers) {
+    if t.debug_ticks == 0 || r.source.min(r.target) != 758 { return }
+    let page = private_page(t)
+    if page.len() < WILD_QUEUE_BYTES { r.bad = true; return }
+    var kept: usize = 0
+    for i in 0..t.debug_ticks as usize {
+        var p = wild_prediction(page, i)
+        if r.target == 759 {
+            if p.position == position && p.action == action {
+                if wild_advance(t, p.sequence) { replies.push(p) }
+                return
+            }
+        } else if p.position == position {
+            p.sequence = state
+            replies.push(p)
+            continue
+        }
+        if kept != i { wild_remember(page, kept, p) }
+        kept += 1
+    }
+    t.debug_ticks = kept as u8
+}
+
+fn wild_blocks(t: &mut State, r: &mut Reader, kind: i32, cuts: &mut [usize; >..]) {
+    var replies: WildAnswers = []
+    if kind == 67 { wild_section(t, r, &mut replies) } else if kind == 114 {
+        let pos = wild_i64(r)
+        let state = wild_id(758, 759, WILD_STATE, vint(r)).max(0)
+        let action = vint(r)
+        let _ = flag(r)
+        if !done(r) { return }
+        r.mark = r.at
+        wire.put_varint(r.out, wild_packet(759, true, 10))
+        wild_put_long(r.out, pos)
+        wire.put_varint(r.out, state)
+        if action >= 0 && action <= 2 { wild_match(t, r, pos, action as u8, state, &mut replies) }
+    } else {
+        let pos = wild_i64(r)
+        let id = wild_map(r, WILD_STATE)
+        if done(r) && t.debug_ticks > 0 {
+            wild_match(t, r, pos, WILD_NEIGHBOR, wild_id(r.source, r.target, WILD_STATE, id), &mut replies)
+        }
+    }
+    if !done(r) || replies.len() == 0 { return }
+    flush_to(r, r.at)
+    for i in 0..replies.len() {
+        let item = replies[i]
+        cuts.push(r.out.len())
+        if r.target == 758 {
+            wire.put_varint(r.out, wild_packet(758, true, 114))
+            wild_put_long(r.out, item.position)
+            wire.put_varint(r.out, item.sequence)
+            r.out.extend(&[item.action, 1])
+        } else {
+            wire.put_varint(r.out, wild_packet(759, true, 6))
+            wire.put_varint(r.out, item.sequence)
+        }
+    }
+}

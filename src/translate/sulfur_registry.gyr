@@ -1,0 +1,191 @@
+use link.Fault
+use str
+use wire
+
+const RELEASE_DEFAULTS: [u8] = comptime io.read_bytes("data/translation/releases.nbt")
+
+fn sulfur_config(t: &mut State, source: i32, to: i32, id: i32, body: &mut [u8], out: &mut [u8; >..], target: i32 = -1) -> Result<(), Fault> {
+    var r = reader(body, source, to, out)
+    wire.put_varint(out, if target < 0 { id } else { target })
+    if id == 13 { sulfur_tags(t, &mut r) } else { sulfur_registry(t, &mut r) }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn sulfur_tags(t: &State, r: &mut Reader) {
+    for _i in 0..count(r) {
+        let reg = string(r)
+        if r.target == 775 { tag_list(r, reg, &SULFUR_TAGS_775) } else { tag_list(r, reg, &SULFUR_TAGS_776, &t.registry_indices) }
+        if r.bad { return }
+    }
+}
+
+// 26.1 needs a block entity for every bed. Preserve the registry order
+// of dimension floor heights so a chunk's section index has an absolute Y.
+fn sulfur_floor(t: &State, dimension: i32, key: &[u8]) -> i32 {
+    let pos = dimension as usize * 2
+    if pos + 1 < t.saved.len() {
+        let bits = ((t.saved[pos] as u16) << 8) | t.saved[pos + 1] as u16
+        return bits as i16 as i32
+    }
+    default_floor(key)
+}
+
+fn default_floor(name: &[u8]) -> i32 {
+    if str.eq(name, "minecraft:overworld") || str.eq(name, "minecraft:overworld_caves") { -64 } else { 0 }
+}
+
+fn sulfur_registry(t: &mut State, r: &mut Reader) {
+    let reg = string(r)
+    let dimensions = str.eq(reg, "minecraft:dimension_type")
+    let biomes = str.eq(reg, "minecraft:worldgen/biome")
+    let damage = str.eq(reg, "minecraft:damage_type")
+    let enchants = str.eq(reg, "minecraft:enchantment")
+    if dimensions { t.saved.clear() }
+    if damage { for i in 0..t.registry_indices.len() { t.registry_indices[i] = 0 } }
+    let add = r.source == 775 && (biomes || damage)
+    let extra = if biomes { "minecraft:sulfur_caves" } else { "minecraft:sulfur_cube_hot" }
+    let p = r.at
+    let size = count(r)
+    let pos = if add { reserve(r, p) } else { 0 }
+    var seen = false
+    for i in 0..size {
+        let name = string(r)
+        if r.bad { return }
+        if add && str.eq(name, extra) { seen = true }
+        if damage && i < 65535 {
+            for j in 0..SULFUR_DAMAGE_TYPES.len() {
+                if str.eq(name, SULFUR_DAMAGE_TYPES[j]) { t.registry_indices[j] = (i + 1) as u16 }
+            }
+        }
+        var floor = default_floor(name)
+        if flag(r) {
+            if dimensions {
+                if byte(r) != 10 { r.bad = true }
+                var entries: Fields = []
+                fields(r, &mut entries)
+                let min_y = field(r, &entries, "min_y")
+                if min_y.kind == 3 { floor = field_bits(r, min_y) as i32 }
+            } else if enchants {
+                if byte(r) != 10 { r.bad = true }
+                entity_predicates(r, 0)
+            } else if biomes && r.source >= 776 {
+                walk_nbt(r, false, true, &mut r.mark, r.out)
+            } else { nbt(r) }
+        }
+        if r.bad { return }
+        if dimensions && r.target == 775 {
+            if t.saved.len() >= 512 || floor < -2032 || floor > 2031 || floor % 16 != 0 {
+                r.bad = true
+                return
+            }
+            t.saved.push(((floor as u16) >> 8) as u8)
+            t.saved.push(floor as u8)
+        }
+    }
+    if add {
+        flush_to(r, r.at)
+        if !seen && !registry_default(r.out, extra, false, &RELEASE_DEFAULTS) { r.bad = true }
+        finish_count(r, pos, if seen { size } else { size + 1 })
+    }
+}
+
+// Only predicates of an entity_properties condition changed their key
+// space. Other predicates can also contain a field called "type".
+fn entity_condition(r: &mut Reader) -> bool {
+    let pos = r.at
+    var entries: Fields = []
+    fields(r, &mut entries)
+    r.at = pos
+    let condition = field_text(r, field(r, &entries, "condition"))
+    str.eq(condition, "minecraft:entity_properties")
+}
+
+#[recursive(max_depth = 42)]
+fn entity_predicates(r: &mut Reader, depth: usize) {
+    if depth >= 40 || r.bad {
+        r.bad = true
+        return
+    }
+    let entity = entity_condition(r)
+    while !r.bad {
+        let start = r.at
+        let kind = byte(r)
+        if kind == 0 { return }
+        let _ = nbt_string(r)
+        let value = r.at
+        r.at = start
+        nbt(r, true)
+        if r.bad { return }
+        let end = r.at
+        let f = Field { kind: kind, start: start, value: value, stop: end }
+        if f.kind == 10 {
+            if entity && str.eq(field_key(r, f), "predicate") { entity_keys(r, f) } else {
+                r.at = f.value
+                entity_predicates(r, depth + 1)
+            }
+        } else if f.kind == 9 {
+            r.at = f.value
+            if byte(r) == 10 {
+                let n = int32(r)
+                if n < 0 { r.bad = true } else {
+                    for _j in 0..n as usize {
+                        entity_predicates(r, depth + 1)
+                        if r.bad { return }
+                    }
+                }
+            }
+        }
+        r.at = end
+        if r.bad { return }
+    }
+}
+
+fn entity_keys(r: &mut Reader, parent: Field) {
+    var entries: Fields = []
+    children(r, parent, &mut entries)
+    for i in 0..entries.len() {
+        let f = entries[i]
+        let key = field_key(r, f)
+        flush_to(r, f.start)
+        if r.bad { return }
+        if r.source == 775 {
+            if str.eq(key, "type_specific") && f.kind == 10 {
+                var details: Fields = []
+                children(r, f, &mut details)
+                let sub = field_text(r, field(r, &details, "type"))
+                if !str.starts_with(sub, "minecraft:") || sub.len() > 65000 {
+                    r.bad = true
+                    return
+                }
+                var name: [u8; >..] = []
+                name.extend("minecraft:type_specific/")
+                name.extend(&sub[10..sub.len()])
+                tag_name(r.out, 10, &name)
+                for j in 0..details.len() {
+                    let d = details[j]
+                    if !str.eq(field_key(r, d), "type") { r.out.extend(&r.bytes[d.start..d.stop]) }
+                }
+                r.out.push(0)
+            } else if str.eq(key, "type") { copy_field(r, f, "minecraft:entity_type") } else if str.starts_with(key, "minecraft:") { copy_field(r, f, key) } else {
+                if key.len() > 65525 {
+                    r.bad = true
+                    return
+                }
+                var name: [u8; >..] = []
+                name.extend("minecraft:")
+                name.extend(key)
+                copy_field(r, f, &name)
+            }
+        } else if str.eq(key, "minecraft:entity_type") { copy_field(r, f, "type") } else if str.starts_with(key, "minecraft:type_specific/") && f.kind == 10 {
+            var name: [u8; >..] = []
+            name.extend("minecraft:")
+            name.extend(&key[24..key.len()])
+            tag_name(r.out, 10, "type_specific")
+            name_field(r.out, "type", &name)
+            r.out.extend(&r.bytes[f.value..f.stop])
+        } else if str.starts_with(key, "minecraft:") { copy_field(r, f, &key[10..key.len()]) } else { copy_field(r, f, key) }
+        r.mark = f.stop
+    }
+}

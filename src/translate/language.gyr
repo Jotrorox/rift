@@ -1,0 +1,144 @@
+// Match only keys that cross the current protocol boundary. Unrelated
+// translations, including custom resource-pack keys, stay client-localized.
+// The walker shares scratch with the synchronous legacy formatting pass.
+use encoding.json
+use str
+use wire
+
+enum LanguageChange { Flatten, Legacy, BeforeNether, BeforeClocks }
+
+fn locale_quote(out: &mut [u8; >..], s: &[u8]) {
+    out.push(b'"')
+    wire.put_escaped(out, s)
+    out.push(b'"')
+}
+
+const LOCALE_ARRAY: u8 = 0
+const LOCALE_OBJECT: u8 = 1
+const LOCALE_RENAME: u8 = 2
+const LOCALE_LITERAL: u8 = 3
+const LOCALE_TEMPLATE: u8 = 4
+const LOCALE_FORMATTING: u8 = 5
+const LOCALE_EXTRA: u8 = 6
+
+struct LocaleFrame {
+    owner: json.Value,
+    children: json.Iter,
+    value: &[u8],
+    pos: usize,
+    arg: usize,
+    mode: u8,
+    comma: bool,
+}
+
+fn locale_separator(out: &mut [u8; >..], frame: &mut LocaleFrame) {
+    if frame.comma { out.push(b',') }
+    frame.comma = true
+}
+
+// The vanilla templates contain sequential %s and positional %1$s
+// arguments. Return the next component to the same iterative walker, so
+// substitutions retain their original colours, links and nested messages.
+fn locale_format_part(out: &mut [u8; >..], frame: &mut LocaleFrame) -> Option<json.Value> {
+    let message = frame.value
+    while frame.pos < message.len() {
+        let start = frame.pos
+        while frame.pos < message.len() && message[frame.pos] != b'%' { frame.pos += 1 }
+        locale_separator(out, frame)
+        if frame.pos > start {
+            locale_quote(out, &message[start..frame.pos])
+            continue
+        }
+        var index = frame.arg
+        if start + 3 < message.len() && message[start + 2] == b'$' {
+            index = (message[start + 1] - b'1') as usize
+            frame.pos += 4
+        } else {
+            frame.arg += 1
+            frame.pos += 2
+        }
+        let args = frame.owner.get("with")
+        if args.is_array() && index < args.len() { return Some(args.at(index)) }
+        locale_quote(out, &message[start..frame.pos])
+    }
+    None
+}
+
+fn localize(out: &mut [u8; >..], text: &[u8], change: LanguageChange) -> bool {
+    if !str.contains(text, "translate") && !str.contains(text, "\\u") { return false }
+    var item = match json.parse(text, &mut FLATTEN_JSON) { Ok(c) => c, Err(_) => return false }
+    let table = if change == LanguageChange.Flatten { FLATTEN_UP_KEYS } else { FLATTEN_DOWN_KEYS }
+    var frames: [LocaleFrame; ..65] = []
+    var changed = false
+    while true {
+        if item.is_object() || item.is_array() {
+            if frames.len() >= 65 { return false }
+            var value: &[u8] = ""
+            var mode = if item.is_array() { LOCALE_ARRAY } else { LOCALE_OBJECT }
+            if mode == LOCALE_OBJECT {
+                if let Some(key) = item.get("translate").text(&mut FLATTEN_ESCAPES) {
+                    if change == LanguageChange.Flatten || change == LanguageChange.Legacy {
+                        let p = flatten_locale_offset(table, key)
+                        if p != 0 {
+                            value = flatten_locale_value(p)
+                            mode = if FLATTEN_WORLD_DATA[p] == 0 { LOCALE_RENAME } else if str.find(value, b'%').is_some() { LOCALE_TEMPLATE } else { LOCALE_LITERAL }
+                        }
+                    } else if item.get("with").is_array() && item.get("with").len() == 1 {
+                        if change == LanguageChange.BeforeNether && flatten_equal(key, "chat.square_brackets") {
+                            value = "[%s]"
+                            mode = LOCALE_TEMPLATE
+                        } else if change == LanguageChange.BeforeClocks && flatten_equal(key, "build.spawn_protection") {
+                            value = "%s is under spawn protection"
+                            mode = LOCALE_TEMPLATE
+                        }
+                    }
+                    if mode != LOCALE_OBJECT { changed = true }
+                }
+            }
+            out.push(if mode == LOCALE_ARRAY { b'[' } else { b'{' })
+            frames.push(LocaleFrame { owner: item, children: item.iter(), value: value, pos: 0, arg: 0, mode: mode, comma: false })
+        } else { out.extend(item.raw()) }
+        while true {
+            if frames.len() == 0 { return changed }
+            let top = frames.len() - 1
+            let frame = &mut frames[top]
+            if frame.mode == LOCALE_FORMATTING {
+                if let Some(arg) = locale_format_part(out, frame) {
+                    item = arg
+                    break
+                }
+                frame.mode = LOCALE_EXTRA
+                frame.children = frame.owner.get("extra").iter()
+            }
+            if let Some(child) = frame.children.next() {
+                if frame.mode == LOCALE_ARRAY || frame.mode == LOCALE_EXTRA {
+                    locale_separator(out, frame)
+                } else {
+                    let key = child.key()
+                    if frame.mode >= LOCALE_LITERAL && (key.eq("with") || key.eq("type") || key.eq("fallback")) { continue }
+                    if frame.mode == LOCALE_TEMPLATE && key.eq("extra") { continue }
+                    locale_separator(out, frame)
+                    if frame.mode >= LOCALE_RENAME && key.eq("translate") {
+                        if frame.mode == LOCALE_RENAME { out.extend("\"translate\":") } else { out.extend("\"text\":") }
+                        if frame.mode == LOCALE_TEMPLATE { out.extend("\"\"") } else { locale_quote(out, frame.value) }
+                        continue
+                    }
+                    out.extend(key.raw())
+                    out.push(b':')
+                }
+                item = child
+                break
+            }
+            if frame.mode == LOCALE_TEMPLATE {
+                out.extend(",\"extra\":[")
+                frame.comma = false
+                frame.mode = LOCALE_FORMATTING
+                continue
+            }
+            if frame.mode == LOCALE_EXTRA { out.push(b']') }
+            out.push(if frame.mode == LOCALE_ARRAY { b']' } else { b'}' })
+            let _ = frames.pop()
+        }
+    }
+    changed
+}

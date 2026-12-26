@@ -1,0 +1,332 @@
+// One ordered stream of desired session states per proxy. Only one batch
+// is in flight for an owner. Re-sending it after an election is safe because
+// the applied epoch and sequence are themselves part of the checkpoint.
+use bus
+use bytes
+use config
+use control
+use hal.timer
+use os.clock
+use os.sys
+use players
+use raft
+use str
+
+const TIMEOUT_US: u64 = 3000000
+struct Intent {
+    id: u64, active: u8, pending: u8, ticket: u8, priority: i32, bypass: bool,
+    version: u64, ack: u64, request: u64, queue_until: u64, reserve_until: u64,
+    dirty: bool, identity: Identity, claim_until: u64,
+}
+const EMPTY_INTENT: Intent = Intent {
+    id: 0, active: 0, pending: 0, ticket: 0, priority: 0, bypass: false,
+    version: 0, ack: 0, request: 0, queue_until: 0, reserve_until: 0, dirty: false,
+    identity: UNCLAIMED, claim_until: 0,
+}
+struct SentSlot { slot: usize, version: u64 }
+struct Proposal { packet: [u8; ..BATCH_MAX], index: u64, term: u64 }
+const NO_PROPOSAL: Proposal = Proposal { packet: [], index: 0, term: 0 }
+
+static var DESIRED: [Intent; players.MAX] = [EMPTY_INTENT; players.MAX]
+static var DIRTY: [u16; players.MAX] = [0; players.MAX]
+static var FIRST: usize = 0
+static var CHANGED: usize = 0
+static var VERSION_ID: u64 = 0
+static var BOOT: u64 = 0
+static var REGISTERED: bool = false
+static var FLIGHT: [u8; ..BATCH_MAX] = []
+static var TRANSMITTED: [SentSlot; ..BATCH] = []
+static var RETRY_AT: u64 = 0
+static var CLEAN_AT: u64 = 0
+static var STAGED: [Proposal; OWNERS] = [NO_PROPOSAL; OWNERS]
+
+pub fn queues_enabled() -> bool { LIVE.queues }
+fn owner_ready() -> bool { REGISTERED && EPOCHS[LIVE.id] == BOOT && recent_quorum() }
+
+fn mark(slot: usize) {
+    let d = &mut DESIRED[slot]
+    VERSION_ID += 1
+    d.version = VERSION_ID
+    if d.dirty { return }
+    DIRTY[(FIRST + CHANGED) % players.MAX] = slot as u16
+    CHANGED += 1
+    d.dirty = true
+}
+
+fn prepare(slot: usize) {
+    if DESIRED[slot].id == players.SLOTS[slot].id { return }
+    let dirty = DESIRED[slot].dirty
+    DESIRED[slot] = EMPTY_INTENT
+    DESIRED[slot].id = players.SLOTS[slot].id
+    DESIRED[slot].dirty = dirty
+}
+
+fn assigned(slot: usize) -> Option<usize> {
+    let i = INDEX[LIVE.id][slot] as usize
+    if i == 0 || SEATS[i - 1].id != players.SLOTS[slot].id { None } else { Some(i - 1) }
+}
+
+pub fn queue_enter(slot: usize, group: usize, priority: i32, limit: usize) -> bool {
+    if !owner_ready() || group >= config.NBACKENDS || slot >= players.MAX ||
+        !players.SLOTS[slot].joined || LIVE.groups[group] as usize != group + 1 ||
+        limit != LIVE.queue_limit || WAITING[group + 1] >= limit { return false }
+    prepare(slot)
+    if DESIRED[slot].pending != 0 { return false }
+    DESIRED[slot].ticket = (group + 1) as u8
+    DESIRED[slot].priority = priority
+    mark(slot)
+    DESIRED[slot].request = DESIRED[slot].version
+    DESIRED[slot].queue_until = clock.monotonic_us() + TIMEOUT_US
+    true
+}
+
+pub fn queue_leave(slot: usize) {
+    if slot >= players.MAX || DESIRED[slot].ticket == 0 { return }
+    DESIRED[slot].ticket = 0
+    DESIRED[slot].request = 0
+    DESIRED[slot].queue_until = 0
+    mark(slot)
+}
+
+pub fn queue_pending(slot: usize) -> bool {
+    slot < players.MAX && DESIRED[slot].ticket != 0 && DESIRED[slot].ack < DESIRED[slot].request
+}
+
+pub fn queue_accepted(slot: usize) -> bool {
+    if slot >= players.MAX || DESIRED[slot].ticket == 0 || queue_pending(slot) { return false }
+    let i = match assigned(slot) { Some(j) => j, None => return false }
+    SEATS[i].ticket == DESIRED[slot].ticket
+}
+
+pub fn queue_position(slot: usize) -> usize {
+    if slot >= players.MAX || DESIRED[slot].ticket == 0 { return 0 }
+    let target = DESIRED[slot].ticket
+    if queue_pending(slot) { return WAITING[target as usize] + 1 }
+    let i = match assigned(slot) { Some(j) => j, None => return 0 }
+    if SEATS[i].ticket != target { return 0 }
+    var position: usize = 1
+    for j in 0..SEATS.len() {
+        if SEATS[j].ticket == target && ahead(&SEATS[j], &SEATS[i]) { position += 1 }
+    }
+    position
+}
+
+pub fn queue_waiting(group: usize) -> usize {
+    if group < config.NBACKENDS { WAITING[group + 1] } else { 0 }
+}
+
+pub fn queue_room(to: usize) -> bool {
+    if to >= config.NBACKENDS { return false }
+    LIVE.limits[to] == 0 || (owner_ready() && OCCUPIED[to + 1] < LIVE.limits[to])
+}
+
+pub fn queue_turn(slot: usize) -> bool {
+    if slot >= players.MAX || DESIRED[slot].ticket == 0 || queue_pending(slot) { return false }
+    let i = match assigned(slot) { Some(j) => j, None => return false }
+    HEAD[DESIRED[slot].ticket as usize] == i + 1 && owner_ready()
+}
+
+// Never open the backend socket on a speculative grant. A cancelled wait
+// also has a supervisor deadline, independent of the player task's lifetime.
+pub async fn reserve(slot: usize, to: usize, group: usize, capacity: usize, bypass: bool) -> bool {
+    if slot >= players.MAX || to >= config.NBACKENDS || group >= config.NBACKENDS ||
+        !players.SLOTS[slot].active || capacity != LIVE.limits[to] || group + 1 != LIVE.groups[to] as usize { return false }
+    if capacity == 0 { return true }
+    if !owner_ready() || (!bypass && (OCCUPIED[to + 1] >= capacity ||
+        (WAITING[group + 1] > 0 && !queue_turn(slot)))) { return false }
+    prepare(slot)
+    if DESIRED[slot].pending != 0 { return false }
+    let id = players.SLOTS[slot].id
+    let until = clock.monotonic_us() + TIMEOUT_US
+    DESIRED[slot].pending = (to + 1) as u8
+    DESIRED[slot].reserve_until = until
+    DESIRED[slot].bypass = bypass
+    mark(slot)
+    let request = DESIRED[slot].version
+    while DESIRED[slot].ack < request && DESIRED[slot].reserve_until == until && clock.monotonic_us() < until {
+        await timer.after(5.ms())
+    }
+    if DESIRED[slot].id != id || DESIRED[slot].reserve_until != until { return false }
+    DESIRED[slot].reserve_until = 0
+    if owner_ready() && DESIRED[slot].ack >= request && players.SLOTS[slot].active && players.SLOTS[slot].id == id {
+        if let Some(i) = assigned(slot) {
+            if SEATS[i].pending as usize == to + 1 { return true }
+        }
+    }
+    release(slot, to)
+    false
+}
+
+pub fn release(slot: usize, to: usize) {
+    if slot >= players.MAX || to >= config.NBACKENDS || DESIRED[slot].pending as usize != to + 1 { return }
+    DESIRED[slot].pending = 0
+    DESIRED[slot].reserve_until = 0
+    mark(slot)
+}
+
+pub fn joined(slot: usize, to: usize) {
+    if !LIVE.queues || slot >= players.MAX || to >= config.NBACKENDS || DESIRED[slot].id == 0 { return }
+    prepare(slot)
+    let d = &mut DESIRED[slot]
+    d.active = if LIVE.limits[to] == 0 { 0 } else { (to + 1) as u8 }
+    d.pending = 0
+    d.ticket = 0
+    d.request = 0
+    d.reserve_until = 0
+    d.queue_until = 0
+    mark(slot)
+}
+
+pub fn depart(slot: usize) {
+    if !coordinated() || slot >= players.MAX || DESIRED[slot].id == 0 { return }
+    let d = &mut DESIRED[slot]
+    d.identity = UNCLAIMED
+    d.claim_until = 0
+    d.active = 0
+    d.pending = 0
+    d.ticket = 0
+    d.request = 0
+    d.reserve_until = 0
+    d.queue_until = 0
+    mark(slot)
+}
+
+fn expire_waits(now: u64) {
+    if now < CLEAN_AT { return }
+    CLEAN_AT = now + 100000
+    for i in 0..players.limit() {
+        let d = &DESIRED[i]
+        if d.claim_until != 0 && now >= d.claim_until { depart(i); continue }
+        if d.queue_until != 0 && now >= d.queue_until && queue_pending(i) { queue_leave(i) }
+        if d.reserve_until != 0 && now >= d.reserve_until && d.pending != 0 { release(i, d.pending as usize - 1) }
+    }
+}
+
+fn batch_header(kind: u8, epoch: u64, sequence: u64) {
+    var header: [u8; HEADER] = [0; HEADER]
+    header[0] = kind
+    header[1] = LIVE.id as u8
+    bytes.set_u64be(&mut header, 2, epoch)
+    bytes.set_u64be(&mut header, 10, sequence)
+    FLIGHT.clear()
+    FLIGHT.extend(&header)
+    RETRY_AT = 0
+}
+
+fn batch() {
+    batch_header(CHANGES, BOOT, BATCHES[LIVE.id] + 1)
+    while CHANGED > 0 && TRANSMITTED.len() < BATCH {
+        let slot = DIRTY[FIRST] as usize
+        FIRST = (FIRST + 1) % players.MAX
+        CHANGED -= 1
+        let d = &mut DESIRED[slot]
+        d.dirty = false
+        var item: [u8; ITEM] = [0; ITEM]
+        bytes.set_u16be(&mut item, 0, slot as u16)
+        bytes.set_u64be(&mut item, 2, d.id)
+        item[10] = d.active
+        item[11] = d.pending
+        item[12] = d.ticket
+        bytes.set_i32be(&mut item, 13, d.priority)
+        item[17] = if d.bypass { 1 } else { 0 }
+        for i in 0..12 { item[18 + i] = d.identity.name[i] }
+        for i in 0..16 { item[30 + i] = d.identity.uuid[i] }
+        FLIGHT.extend(&item)
+        TRANSMITTED.push(SentSlot { slot: slot, version: d.version })
+    }
+}
+
+fn acknowledge() {
+    for k in 0..TRANSMITTED.len() {
+        let sent = TRANSMITTED[k]
+        let d = &mut DESIRED[sent.slot]
+        d.ack = sent.version
+        if d.request == 0 || d.request > sent.version { continue }
+        d.queue_until = 0
+        if let Some(i) = assigned(sent.slot) {
+            if SEATS[i].ticket == d.ticket { continue }
+        }
+        d.ticket = 0
+        d.request = 0
+    }
+    TRANSMITTED.clear()
+    FLIGHT.clear()
+}
+
+fn stage_batch(owner: usize, data: &[u8]) -> bool {
+    if !coordinated() || LEADER != LIVE.id || !recent_quorum() || !valid_batch(owner, data) { return false }
+    if bytes.get_u64be(data, 2) != EPOCHS[owner] { return true }
+    if data[0] == CHANGES && bytes.get_u64be(data, 10) != BATCHES[owner] + 1 { return true }
+    let s = &mut STAGED[owner]
+    if s.packet.len() > 0 && s.term == TERM && (s.index == 0 || s.index > APPLIED) {
+        return str.eq(&s.packet, data)
+    }
+    s.packet.clear()
+    s.packet.extend(data)
+    s.index = 0
+    s.term = TERM
+    true
+}
+
+fn owner_tick() {
+    let now = clock.monotonic_us()
+    expire_waits(now)
+    if !recent_quorum() { return }
+    if BOOT == 0 {
+        var seed: [u8; 8] = [0; 8]
+        sys.random(&mut seed)
+        BOOT = bytes.get_u64be(&seed, 0).max(1)
+    }
+    if EPOCHS[LIVE.id] != BOOT {
+        if REGISTERED { fatal("another process assumed this proxy's queue identity") }
+        if FLIGHT.len() == 0 || bytes.get_u64be(&FLIGHT, 2) != EPOCHS[LIVE.id] {
+            batch_header(REGISTER, EPOCHS[LIVE.id], BOOT)
+        }
+    } else {
+        if !REGISTERED {
+            REGISTERED = true
+            FLIGHT.clear()
+        }
+        if FLIGHT.len() > 0 && bytes.get_u64be(&FLIGHT, 10) <= BATCHES[LIVE.id] { acknowledge() }
+        if FLIGHT.len() == 0 && CHANGED != 0 { batch() }
+    }
+    if FLIGHT.len() == 0 || now < RETRY_AT { return }
+    RETRY_AT = now + 200000
+    if LEADER == LIVE.id {
+        let _ = stage_batch(LIVE.id, &FLIGHT)
+    } else if let Some(i) = member(label(LEADER)) {
+        let _ = bus.send_action(i, "admission", "", &FLIGHT)
+    }
+}
+
+fn submit_admission(node: &mut raft.Node) {
+    owner_tick()
+    for i in 1..LIVE.members.len() + 2 {
+        let s = &mut STAGED[i]
+        if s.packet.len() == 0 { continue }
+        if s.term != raft.term(node) || LIVE.id != raft.leader(node) || (s.index != 0 && s.index <= APPLIED) {
+            s.packet.clear()
+            continue
+        }
+        if s.index != 0 || !recent_quorum() { continue }
+        var entry: [u8; >..] = []
+        entry.push(ADMISSION)
+        entry.extend(&s.packet)
+        s.index = raft.propose(node, &entry).unwrap_or(0)
+    }
+}
+
+// The last player can release its seat in the same executor turn that
+// observes an empty gateway. Allow that release to reach the log before
+// leaving a healthy group, without extending the operator's drain deadline.
+pub async fn shutdown(until: u64) {
+    while services_draining() && !control.forced() && clock.monotonic_us() < until {
+        await timer.after(10.ms())
+    }
+    if !coordinated() || !REGISTERED { return }
+    let end = until.min(clock.monotonic_us() + TIMEOUT_US)
+    while CHANGED != 0 || FLIGHT.len() != 0 {
+        if control.forced() || !owner_ready() || clock.monotonic_us() >= end { return }
+        await timer.after(10.ms())
+    }
+}

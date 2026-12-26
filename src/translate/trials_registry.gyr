@@ -1,0 +1,221 @@
+// Configuration registries keep the backend's order and custom entries.
+// Any vanilla keys missing at the destination are appended. Registry IDs
+// for tags and for the old unsynchronized holders follow each connection.
+use str
+use wire
+
+struct TrialsEntry { key: usize, payload: usize, stop: usize }
+
+fn trials_record(p: usize) -> TrialsEntry {
+    let a = p + 3
+    let b = a + ((TRIALS_PACKS[p + 1] as usize) << 8) + TRIALS_PACKS[p + 2] as usize
+    var n: usize = 0
+    for i in b..b + 4 { n = (n << 8) | TRIALS_PACKS[i] as usize }
+    TrialsEntry { key: a, payload: b + 4, stop: b + 4 + n }
+}
+
+fn trials_name(f: TrialsEntry) -> &[u8] { &TRIALS_PACKS[f.key..f.payload - 4] }
+fn trials_payload(f: TrialsEntry) -> &[u8] { &TRIALS_PACKS[f.payload..f.stop] }
+
+fn trials_equal(key: &[u8], vanilla: &[u8]) -> bool {
+    str.eq(key, vanilla) || key.len() + 10 == vanilla.len() && str.starts_with(vanilla, "minecraft:") && str.eq(key, &vanilla[10..vanilla.len()])
+}
+
+fn trials_lookup(pos: usize, key: &[u8]) -> (i32, usize) {
+    var p = pos
+    var index: i32 = 0
+    while p > 0 && TRIALS_PACKS[p] != 0 {
+        let rec = trials_record(p)
+        if trials_equal(key, trials_name(rec)) { return (index, p) }
+        p = rec.stop
+        index += 1
+    }
+    (-1, 0)
+}
+
+fn trials_base(key: &[u8]) -> usize {
+    if trials_equal(key, "minecraft:enchantment") { return 0 }
+    if trials_equal(key, "minecraft:painting_variant") { return 42 }
+    if trials_equal(key, "minecraft:instrument") { return 72 }
+    if trials_equal(key, "minecraft:damage_type") { return 80 }
+    if trials_equal(key, "minecraft:worldgen/biome") { return 129 }
+    if trials_equal(key, "minecraft:banner_pattern") { return 194 }
+    if trials_equal(key, "minecraft:jukebox_song") { return 237 }
+    256
+}
+
+fn trials_saved(values: &[u8], index: usize, fallback: i32) -> i32 {
+    let p = index * 2
+    if p + 1 >= values.len() { return fallback }
+    let id = (values[p] as i32) << 8 | (values[p + 1] as i32)
+    if id == 65535 { -1 } else { id }
+}
+
+// Holders and tag entries use the same registry order. Before each
+// registry became synchronized, its built-in order was fixed by the game.
+fn trials_synced_id(r: &Reader, id: i32, version: i32, base: usize, order: &[i32]) -> i32 {
+    if id < 0 { return -1 }
+    if r.source < version && r.target >= version {
+        if id as usize >= order.len() { return -1 }
+        let index = id as usize
+        return trials_saved(r.enchantments, base + index, order[index])
+    }
+    if r.target < version && r.source >= version {
+        for i in 0..order.len() {
+            if trials_saved(r.enchantments, base + i, order[i]) == id { return i as i32 }
+        }
+        return -1
+    }
+    id
+}
+
+fn trials_store(t: &mut State, index: usize, id: i32) {
+    t.saved[index * 2] = (id >> 8) as u8
+    t.saved[index * 2 + 1] = id as u8
+}
+
+fn trials_init_registry(t: &mut State, base: usize) {
+    if base == 256 { return }
+    if t.saved.len() == 0 {
+        for _i in 0..512 { t.saved.push(255) }
+        for i in 0..42 { trials_store(t, i, TRIALS_ENCHANTMENT_ORDER[i]) }
+        for i in 0..30 { trials_store(t, i + 42, TRIALS_PAINTING_VARIANT_ORDER[i]) }
+        for i in 0..8 { trials_store(t, i + 72, TRIALS_INSTRUMENT_ORDER[i]) }
+        for i in 0..49 { trials_store(t, i + 80, i as i32) }
+        for i in 0..65 { trials_store(t, i + 129, i as i32) }
+        for i in 0..43 { trials_store(t, i + 194, i as i32) }
+        for i in 0..19 { trials_store(t, i + 237, i as i32) }
+    }
+    let end: usize = match base { 0 => 42, 42 => 72, 72 => 80, 80 => 129, 129 => 194, 194 => 237, _ => 256 }
+    for i in base..end { trials_store(t, i, -1) }
+}
+
+fn trials_note(t: &mut State, base: usize, index: i32, id: i32) {
+    if index < 0 || base == 256 { return }
+    if base == 0 {
+        for i in 0..42 {
+            if TRIALS_ENCHANTMENT_ORDER[i] == index { trials_store(t, i, id) }
+        }
+    } else if base == 42 {
+        for i in 0..30 {
+            if TRIALS_PAINTING_VARIANT_ORDER[i] == index { trials_store(t, i + 42, id) }
+        }
+    } else if base == 72 {
+        for i in 0..8 {
+            if TRIALS_INSTRUMENT_ORDER[i] == index { trials_store(t, i + 72, id) }
+        }
+    } else if base + (index as usize) < 256 { trials_store(t, base + index as usize, id) }
+}
+
+fn trials_default_entry(out: &mut [u8; >..], rec: TrialsEntry) {
+    wire.put_string(out, trials_name(rec))
+    out.push(1)
+    out.extend(trials_payload(rec))
+}
+
+fn trials_missing(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    if t.registries & 128 != 0 { return }
+    for i in 0..TRIALS_REGISTRIES.len() {
+        let reg = TRIALS_REGISTRIES[i]
+        let a = reg.offsets[(r.source - 766) as usize]
+        let b = reg.offsets[(r.target - 766) as usize]
+        if a != 0 || b == 0 { continue }
+        let base = trials_base(reg.name)
+        let bit: u8 = if base == 0 { 1 } else if base == 42 { 2 } else if base == 72 { 4 } else { 8 }
+        if t.registries & bit != 0 { continue }
+        trials_init_registry(t, base)
+        r.out.push(7)
+        wire.put_string(r.out, reg.name)
+        let pos = r.out.len()
+        r.out.push(0)
+        var p = b
+        var n: u8 = 0
+        while TRIALS_PACKS[p] != 0 {
+            let rec = trials_record(p)
+            trials_default_entry(r.out, rec)
+            trials_note(t, base, n as i32, n as i32)
+            n += 1
+            p = rec.stop
+        }
+        r.out[pos] = n
+        cuts.push(r.out.len())
+    }
+    t.registries |= 128
+}
+
+fn trials_registry(t: &mut State, r: &mut Reader) {
+    let name = string(r)
+    if r.bad { return }
+    var a: usize = 0
+    var b: usize = 0
+    for i in 0..TRIALS_REGISTRIES.len() {
+        let reg = TRIALS_REGISTRIES[i]
+        if trials_equal(name, reg.name) {
+            a = reg.offsets[(r.source - 766) as usize]
+            b = reg.offsets[(r.target - 766) as usize]
+            break
+        }
+    }
+    let base = trials_base(name)
+    trials_init_registry(t, base)
+    if a == 0 && b != 0 {
+        t.registries |= if base == 0 { 1 } else if base == 42 { 2 } else if base == 72 { 4 } else { 8 }
+    }
+    let drop = a != 0 && b == 0
+    let size = count(r, 65535)
+    if !drop {
+        r.out.push(7)
+        wire.put_string(r.out, name)
+    }
+    r.mark = r.at
+    let prefix = if drop { 0 } else { reserve(r, r.at) }
+    var seen: [bool; 65] = [false; 65]
+    for i in 0..size {
+        let key = string(r)
+        let data = flag(r)
+        let begin = r.at
+        if data { nbt(r) }
+        if r.bad { return }
+        let (index, target) = trials_lookup(if drop { a } else { b }, key)
+        trials_note(t, base, index, i as i32)
+        r.mark = r.at
+        if drop { continue }
+        if index >= 0 { seen[index as usize] = true }
+        wire.put_string(r.out, key)
+        let stop = r.at
+        if !data {
+            if target == 0 { r.out.push(0) } else {
+                r.out.push(1)
+                r.out.extend(trials_payload(trials_record(target)))
+            }
+            continue
+        }
+        r.out.push(1)
+        let (_, source) = trials_lookup(a, key)
+        if source != 0 && target != 0 && str.eq(&r.bytes[begin..stop], trials_payload(trials_record(source))) {
+            r.out.extend(trials_payload(trials_record(target)))
+        } else {
+            trials_element(r, name, key, begin, stop)
+        }
+        if r.bad { return }
+    }
+    if drop { return }
+    var p = b
+    var index: usize = 0
+    var total = size
+    while p != 0 && TRIALS_PACKS[p] != 0 {
+        let rec = trials_record(p)
+        if !seen[index] {
+            if total >= 65535 {
+                r.bad = true
+                return
+            }
+            trials_note(t, base, index as i32, total as i32)
+            trials_default_entry(r.out, rec)
+            total += 1
+        }
+        p = rec.stop
+        index += 1
+    }
+    finish_count(r, prefix, total)
+}

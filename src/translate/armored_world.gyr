@@ -1,0 +1,207 @@
+// Wire numbers in a 1.20.x packet are release-specific even where the
+// packet's own ID and layout did not move.
+use str
+use wire
+
+fn armored_id(r: &mut Reader, kind: ArmoredSet, base: i32 = 0) -> i32 {
+    let pos = r.at
+    let raw = vint(r)
+    if r.bad || raw < 0 { r.bad = true; return 0 }
+    if base != 0 && raw == 0 { return -1 }
+    let id = raw - base
+    let mapped = armored_map(r, kind, id)
+    if mapped < 0 { r.bad = true } else if mapped != id { replace_id(r, pos, mapped + base) }
+    id
+}
+
+fn armored_bare(s: &[u8]) -> &[u8] {
+    if str.starts_with(s, "minecraft:") { &s[10..s.len()] } else { s }
+}
+
+fn armored_tag_type(name: &[u8]) -> Option<ArmoredSet> {
+    let s = armored_bare(name)
+    if armored_equal(s, "block") { return Some(ArmoredSet.Block) }
+    if armored_equal(s, "item") { return Some(ArmoredSet.Item) }
+    if armored_equal(s, "entity_type") { return Some(ArmoredSet.Entity) }
+    if armored_equal(s, "block_entity_type") { return Some(ArmoredSet.BlockEntity) }
+    if armored_equal(s, "enchantment") { return Some(ArmoredSet.Enchantment) }
+    if armored_equal(s, "mob_effect") { return Some(ArmoredSet.Effect) }
+    if armored_equal(s, "potion") { return Some(ArmoredSet.Potion) }
+    if armored_equal(s, "particle_type") { return Some(ArmoredSet.Particle) }
+    if armored_equal(s, "sound_event") { return Some(ArmoredSet.Sound) }
+    if armored_equal(s, "decorated_pot_pattern") { return Some(ArmoredSet.Pot) }
+    None
+}
+
+fn armored_tags(r: &mut Reader) {
+    for _i in 0..count(r, 4096) {
+        let kind = armored_tag_type(string(r))
+        for _j in 0..count(r) {
+            let _ = string(r)
+            for _k in 0..count(r) {
+                if let Some(set) = kind { let _ = armored_id(r, set) } else if vint(r) < 0 { r.bad = true }
+                if r.bad { return }
+            }
+            if r.bad { return }
+        }
+        if r.bad { return }
+    }
+}
+
+fn armored_stats(r: &mut Reader) {
+    for _i in 0..count(r) {
+        let category = vint(r)
+        if category < 0 || category > 8 { r.bad = true; return }
+        let kind = if category == 0 { ArmoredSet.Block } else if category <= 5 { ArmoredSet.Item } else if category <= 7 { ArmoredSet.Entity } else { ArmoredSet.Stat }
+        let _ = armored_id(r, kind)
+        let _ = vint(r)
+        if r.bad { return }
+    }
+}
+
+// 1.20.3 introduced the style parser, 1.20.5 introduced item_slots and
+// loot parsers. All have empty property payloads. Retain the graph and
+// consume properties in the source layout before renumbering the parser.
+fn armored_commands(r: &mut Reader) {
+    let n = count(r, 65536)
+    let adjust: i32 = if r.source == 764 { 0 } else if r.source == 765 { 1 } else { 2 }
+    for _i in 0..n {
+        let flags = byte(r)
+        let kind = flags & 3
+        if flags > 31 || kind == 3 { r.bad = true; return }
+        for _j in 0..count(r) { node(r, n); if r.bad { return } }
+        if flags & 8 != 0 { node(r, n) }
+        if kind != 0 { let _ = string(r) }
+        if kind == 2 {
+            let id = armored_id(r, ArmoredSet.Parser)
+            if id < 7 { properties(r, id, 0) } else if id == (if r.source == 764 { 29 } else { 30 }) {
+                if byte(r) > 1 { r.bad = true }
+            } else if id == 40 + adjust { skip(r, 4) } else if id >= 41 + adjust && id <= 44 + adjust { let _ = string(r) }
+        }
+        if flags & 16 != 0 { let _ = string(r) }
+        if r.bad { return }
+    }
+    node(r, n)
+}
+
+fn armored_sound(r: &mut Reader) {
+    if armored_id(r, ArmoredSet.Sound, 1) == -1 {
+        let _ = string(r)
+        if flag(r) { skip(r, 4) }
+    }
+}
+
+fn armored_level_event(r: &mut Reader) {
+    let event = int32(r)
+    skip(r, 8)
+    let pos = r.at
+    let data = int32(r)
+    if !r.bad && (event == 2001 || event == 1010 && data != 0) {
+        let mapped = armored_map(r, if event == 2001 { ArmoredSet.State } else { ArmoredSet.Item }, data)
+        if mapped < 0 { r.bad = true; return }
+        for i in 0..4 { r.bytes[pos + i] = (mapped >> ((3 - i) * 8) as i32) as u8 }
+    }
+    let _ = flag(r)
+}
+
+fn armored_sections(r: &mut Reader) {
+    skip(r, 8)
+    for _i in 0..count(r, 4096) {
+        let pos = r.at
+        let packed = vint(r)
+        let state = armored_map(r, ArmoredSet.State, packed >> 12)
+        if state < 0 || r.bad { r.bad = true; return }
+        replace_id(r, pos, (state << 12) | (packed & 4095))
+    }
+}
+
+// All three releases pack four 15-bit block states per network-order
+// long. The unused high bits never straddle a long boundary.
+fn armored_global(r: &mut Reader) {
+    for _i in 0..1024 {
+        let pos = r.at
+        let hi = int32(r) as u32 as u64
+        let bits = (hi << 32) | int32(r) as u32 as u64
+        if r.bad { return }
+        var encoded: u64 = 0
+        for j in 0..4 {
+            let at = (j * 15) as u64
+            let id = ((bits >> at) & 32767) as i32
+            let state = armored_map(r, ArmoredSet.State, id)
+            if state < 0 { r.bad = true; return }
+            encoded |= (state as u64) << at
+        }
+        if encoded != bits {
+            for j in 0..8 { r.bytes[pos + j] = (encoded >> ((7 - j) * 8) as u64) as u8 }
+        }
+    }
+}
+
+fn armored_palette(r: &mut Reader, blocks: bool) {
+    let bits = byte(r) as usize
+    if bits > 32 { r.bad = true; return }
+    let width: usize = if blocks && bits < 4 { 4 } else { bits }
+    let local = bits <= (if blocks { 8 } else { 3 })
+    if local {
+        let size: usize = if bits == 0 { 1 } else { count(r, 1 << width) }
+        if size == 0 { r.bad = true; return }
+        for _i in 0..size {
+            if blocks { let _ = armored_id(r, ArmoredSet.State) } else if vint(r) < 0 { r.bad = true }
+            if r.bad { return }
+        }
+    }
+    let n = count(r)
+    if bits == 0 {
+        if n != 0 { r.bad = true }
+        return
+    }
+    let entries: usize = if blocks { 4096 } else { 64 }
+    let per_long = 64 / width
+    if n != (entries + per_long - 1) / per_long { r.bad = true; return }
+    if blocks && !local {
+        if bits == 15 { armored_global(r) } else { r.bad = true }
+    } else { skip(r, n * 8) }
+}
+
+fn armored_chunk(r: &mut Reader) {
+    skip(r, 8)
+    nbt(r)
+    let pos = r.at
+    let n = count(r)
+    let length = reserve(r, pos)
+    let end = r.end
+    r.end = r.at + n
+    var sections: usize = 0
+    while !r.bad && r.at < r.end {
+        sections += 1
+        if sections > 4096 || int16(r) > 4096 { r.bad = true; return }
+        armored_palette(r, true)
+        armored_palette(r, false)
+    }
+    if r.bad { return }
+    finish_size(r, length)
+    r.end = end
+    for _i in 0..count(r) {
+        skip(r, 3)
+        let _ = armored_id(r, ArmoredSet.BlockEntity)
+        nbt(r)
+        if r.bad { return }
+    }
+    // Skylight and block light sections have the same schema.
+    r.at = r.end
+}
+
+fn armored_map_display(r: &mut Reader) {
+    let _ = vint(r)
+    skip(r, 1)
+    let _ = flag(r)
+    if flag(r) {
+        for _i in 0..count(r) {
+            let _ = vint(r)
+            skip(r, 3)
+            armored_optional_text(r)
+            if r.bad { return }
+        }
+    }
+    if byte(r) != 0 { skip(r, 3); skip(r, count(r)) }
+}

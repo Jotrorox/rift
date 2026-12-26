@@ -1,0 +1,55 @@
+use lua
+use lua.HostValue
+use str
+use str.utf8
+
+struct Tabs { enabled: bool, header: Part, footer: Part, network: bool, group: bool, groups: [Part; ..64], all: bool, format: Part }
+const NO_TABS: Tabs = Tabs { enabled: false, header: BLANK, footer: BLANK, network: false, group: false, groups: [], all: false, format: BLANK }
+
+fn tab_text(m: &mut lua.VM, v: HostValue, cfg: &mut Settings) -> Result<Option<Part>, lua.Error> {
+    if absent(v) { return Ok(Some(BLANK)) }
+    var source: [u8; >..] = []
+    if !text_value(m, v, &mut source)? || source.len() > 4096 { return Ok(None) }
+    var check: [u8; >..] = []
+    if !render(&mut check, cfg, &source, 777, "", false) { return Ok(None) }
+    Ok(save(cfg, &source))
+}
+
+fn read_tab(m: &mut lua.VM, t: HostValue, cfg: &mut Settings) -> Result<bool, lua.Error> {
+    if absent(t) { return Ok(true) }
+    if !fields(m, t, &["header", "footer", "players", "names", "format", "groups"])? { return Ok(bad("invalid tab_list or unknown field")) }
+    let header = lua.get_field(m, t, "header")?
+    let footer = lua.get_field(m, t, "footer")?
+    cfg.tabs.enabled = !absent(header) || !absent(footer)
+    cfg.tabs.header = match tab_text(m, header, cfg)? { Some(p) => p, None => return Ok(bad("invalid tab_list.header")) }
+    cfg.tabs.footer = match tab_text(m, footer, cfg)? { Some(p) => p, None => return Ok(bad("invalid tab_list.footer")) }
+    let players = lua.get_field(m, t, "players")?
+    if !absent(players) {
+        let s = lua.value_bytes(m, players)?
+        if equal(s, "network") { cfg.tabs.network = true } else if equal(s, "group") { cfg.tabs.group = true } else if !equal(s, "server") { return Ok(bad("tab_list.players must be server, group or network")) }
+    }
+    let groups = lua.get_field(m, t, "groups")?
+    if !absent(groups) {
+        let n = match array_len(m, groups, 64)? { Some(n) => n, None => return Ok(bad("tab_list.groups must be a list of group names")) }
+        if n == 0 || !cfg.tabs.group { return Ok(bad("tab_list.groups requires players = group and at least one group name")) }
+        for i in 0..n {
+            let item = element(m, groups, i)?
+            let name = lua.value_bytes(m, item)?
+            if !identifier(name, 32) { return Ok(bad("invalid group in tab_list.groups")) }
+            let p = match save(cfg, name) { Some(p) => p, None => return Ok(bad("tab_list too large")) }
+            cfg.tabs.groups.push(p)
+        }
+    }
+    let names = lua.get_field(m, t, "names")?
+    if !absent(names) {
+        let s = lua.value_bytes(m, names)?
+        if equal(s, "all") { cfg.tabs.all = true } else if !equal(s, "network") { return Ok(bad("tab_list.names must be all or network")) }
+    }
+    let format = lua.get_field(m, t, "format")?
+    if !absent(format) {
+        let s = lua.value_bytes(m, format)?
+        if !str.contains(s, "{name}") || s.len() > 256 || !utf8.valid(s) { return Ok(bad("tab_list.format needs {name} and at most 256 bytes")) }
+        cfg.tabs.format = match save(cfg, s) { Some(p) => p, None => return Ok(bad("tab_list too large")) }
+    }
+    Ok(true)
+}

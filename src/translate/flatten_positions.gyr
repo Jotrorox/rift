@@ -1,0 +1,116 @@
+// Entity sounds in 1.14 follow the entity instead of giving a location.
+// Keep the twelve most recently spawned or teleported positions at sound
+// precision in the bytes not occupied by the sleeping-player bitset.
+use encoding.num
+use wire
+
+fn flatten_coord_get(t: &State, offset: usize) -> i32 {
+    var v: u32 = 0
+    for i in 0..4 { v = (v << 8) | t.classes[offset + i] as u32 }
+    v as i32
+}
+
+fn flatten_coord_set(t: &mut State, offset: usize, n: i32) {
+    for i in 0..4 { t.classes[offset + i] = (n >> ((3 - i) * 8) as i32) as u8 }
+}
+
+// Relative movement increments are 1/4096 of a block. Keep each axis'
+// signed remainder until it accumulates to a whole sound coordinate.
+// This edge reserves pending[0..3] for the player's own position.
+fn flatten_precise_pos(t: &mut State, p: usize, axis: usize, units: i64) {
+    let slot = 4 + (p - 64) / 16
+    let shift = (16 * axis) as u64
+    let rest = (units % 512) as i16 as u16 as u64
+    let mask: u64 = 65535 << shift
+    t.pending[slot] = ((t.pending[slot] as u64 & ~mask) | (rest << shift)) as i64
+    flatten_coord_set(t, p + 4 + axis * 4, (units / 512) as i32)
+}
+
+fn flatten_sound_pos(t: &State, entity: i32) -> usize {
+    for i in 0..12 {
+        if t.slots[12] & (1 << i) != 0 && flatten_coord_get(t, 64 + i * 16) == entity { return 64 + i * 16 }
+    }
+    0
+}
+
+fn flatten_add_pos(t: &mut State, r: &mut Reader, entity: i32) {
+    if r.source != 477 { skip(r, 24); return }
+    var p = flatten_sound_pos(t, entity)
+    if p == 0 {
+        let i = t.slots[13] as usize
+        p = 64 + 16 * i
+        t.slots[13] = (t.slots[13] + 1) % 12
+        t.slots[12] |= 1 << i
+        flatten_coord_set(t, p, entity)
+    }
+    for i in 0..3 {
+        let x = num.from_bits(flatten_u64(r))
+        if !(x >= -32000000.0 && x <= 32000000.0) { r.bad = true; return }
+        flatten_precise_pos(t, p, i, (x * 4096.0) as i64)
+    }
+}
+
+fn flatten_entity_move(t: &mut State, r: &mut Reader, id: u8) {
+    let entity = vint(r)
+    if id == 80 {
+        flatten_add_pos(t, r, entity)
+        skip(r, 2)
+    } else {
+        let p = flatten_sound_pos(t, entity)
+        for i in 0..3 {
+            let delta = int16(r) as i16 as i64
+            if p != 0 {
+                let slot = 4 + (p - 64) / 16
+                let rest = (t.pending[slot] as u64 >> (i * 16) as u64) as i16 as i64
+                let units = flatten_coord_get(t, p + 4 + 4 * i) as i64 * 512 + rest + delta
+                if units < -131072000000 || units > 131072000000 { r.bad = true; return }
+                flatten_precise_pos(t, p, i, units)
+            }
+        }
+        if id == 41 { skip(r, 2) }
+    }
+    let _ = flag(r)
+}
+
+fn flatten_entity_sound(t: &State, r: &mut Reader, start: usize) {
+    let sound = flatten_map(r.source, FLATTEN_SOUND_EVENT, vint(r))
+    let source = vint(r)
+    let entity = vint(r)
+    let pos = flatten_sound_pos(t, entity)
+    let local = t.player == entity && t.slots[2] & 2 != 0
+    if sound < 0 || !local && pos == 0 {
+        skip(r, 8)
+        flatten_omit(r, start)
+        return
+    }
+    r.out.push(77)
+    wire.put_varint(r.out, sound)
+    wire.put_varint(r.out, source)
+    for i in 0..3 {
+        let coordinate = if local {
+            (num.from_bits(t.pending[i] as u64) * 8.0) as i32
+        } else { flatten_coord_get(t, pos + 4 + 4 * i) }
+        put_bits(r.out, coordinate as u32)
+    }
+    r.mark = r.at
+    skip(r, 8)
+}
+
+// 1.13 turns the sting sound into a player-local game event. Restore the
+// closest 1.12 sound at the last known player position in eighth-blocks.
+fn flatten_sting(t: &State, r: &mut Reader) {
+    r.mark = r.at
+    if t.slots[2] & 2 == 0 { return }
+    let sting = flatten_lookup(FLATTEN_SOUND_NAMES[1], "entity.puffer_fish.sting")
+    let sound = flatten_map(393, FLATTEN_SOUND_EVENT, sting)
+    if sound < 0 { return }
+    r.out.push(73)
+    wire.put_varint(r.out, sound)
+    r.out.push(6)
+    for i in 0..3 {
+        let n = num.from_bits(t.pending[i] as u64) * 8.0
+        put_bits(r.out, n as i32 as u32)
+    }
+    put_bits(r.out, 1065353216)
+    put_bits(r.out, 1065353216)
+}

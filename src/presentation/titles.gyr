@@ -1,0 +1,94 @@
+// Title timing, subtitle and heading are three separate messages. Before
+// 1.17 they share one ID with an action code. System chat's final position
+// or overlay field selects the action bar on every supported version.
+use ids
+use lua
+use lua.HostValue
+use players
+use wire
+
+pub fn action_bar(slot: usize, text: &[u8]) -> bool {
+    if slot >= players.MAX || !players.SLOTS[slot].joined || text.len() > 4096 { return false }
+    let p = &players.SLOTS[slot]
+    let codes = match ids.find(p.protocol) { Some(c) => c, None => return false }
+    var data: [u8; >..] = []
+    wire.put_varint(&mut data, codes.system_chat)
+    put_text(&mut data, text, p.protocol, p.protocol >= 765, &p.locale)
+    data.push(if p.protocol <= 759 { 2 } else { 1 })
+    if p.protocol >= 735 && p.protocol < 759 { for _i in 0..16 { data.push(0) } }
+    players.packet(slot, false, &data)
+}
+
+fn title_id(protocol: i32) -> i32 {
+    match protocol {
+        47 | 107 | 108 | 109 | 110 | 210 | 315 | 316 => 0x45,
+        335 => 0x47,
+        338 | 340 => 0x48,
+        393 | 401 | 404 => 0x4b,
+        477 | 480 | 485 | 490 | 498 | 735 | 736 | 751 | 753 | 754 => 0x4f,
+        573 | 575 | 578 => 0x50,
+        755 | 756 => 0x59,
+        757 | 758 | 759 => 0x5a,
+        760 => 0x5d,
+        761 => 0x5b,
+        762 | 763 => 0x5f,
+        764 => 0x61,
+        765 => 0x63,
+        766 | 767 => 0x65,
+        768 | 769 => 0x6c,
+        770 | 771 | 772 => 0x6b,
+        773 | 774 => 0x70,
+        775 | 776 => 0x72,
+        777 => 0x74,
+        _ => -1,
+    }
+}
+
+pub fn title(slot: usize, text: &[u8], subtitle: &[u8], fade_in_ms: i32, stay_ms: i32, fade_out_ms: i32) -> bool {
+    if slot >= players.MAX || !players.SLOTS[slot].joined || text.len() > 4096 || subtitle.len() > 4096 { return false }
+    let p = &players.SLOTS[slot]
+    let heading = title_id(p.protocol)
+    if heading < 0 { return false }
+    let times: [i32; 3] = [fade_in_ms, stay_ms, fade_out_ms]
+    var data: [u8; >..<] = []
+    wire.put_varint(&mut data, if p.protocol < 755 { heading } else { heading + 1 })
+    if p.protocol < 755 { data.push(if p.protocol < 315 { 2 } else { 3 }) }
+    for n in times {
+        if n < 0 || n > 60000 { return false }
+        be32(&mut data, (n / 50) as u32)
+    }
+    if !players.packet(slot, false, &data) { return false }
+    for i in 0..2 {
+        data.clear()
+        wire.put_varint(&mut data, if p.protocol >= 755 && i == 0 { heading - 2 } else { heading })
+        if p.protocol < 755 { data.push(if i == 0 { 1 } else { 0 }) }
+        put_text(&mut data, if i == 0 { subtitle } else { text }, p.protocol, p.protocol >= 765, &p.locale)
+        if !players.packet(slot, false, &data) { return false }
+    }
+    true
+}
+
+fn show_title(m: &mut lua.VM, slot: usize, v: HostValue, bar: bool) -> Result<bool, lua.Error> {
+    var head = v
+    var foot = HostValue.Nil
+    var ms: [i32; 3] = [500, 3500, 1000]
+    if !bar && table(m, v) && (!absent(lua.get_field(m, v, "title")?) || !absent(lua.get_field(m, v, "subtitle")?)) {
+        if !fields(m, v, &["title", "subtitle", "fade_in_ms", "stay_ms", "fade_out_ms"])? { return Ok(false) }
+        head = lua.get_field(m, v, "title")?
+        foot = lua.get_field(m, v, "subtitle")?
+        let names: [&[u8]; 3] = ["fade_in_ms", "stay_ms", "fade_out_ms"]
+        for i in 0..3 {
+            ms[i] = match integer(lua.get_field(m, v, names[i])?, ms[i], 0, 60000) {
+                Some(n) => n,
+                None => return Ok(false),
+            }
+        }
+    }
+    if absent(head) && absent(foot) { return Ok(false) }
+    var buffer: [u8; >..] = []
+    if !absent(head) && !text_value(m, head, &mut buffer)? { return Ok(false) }
+    if bar { return Ok(action_bar(slot, &buffer)) }
+    let n = buffer.len()
+    if !absent(foot) && !text_value(m, foot, &mut buffer)? { return Ok(false) }
+    Ok(title(slot, &buffer[0..n], &buffer[n..buffer.len()], ms[0], ms[1], ms[2]))
+}

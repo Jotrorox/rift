@@ -1,0 +1,92 @@
+// String IDs in an old item tag correspond to registry entries, not
+// the IDs of a neighbouring release. Use the names at the 766 boundary.
+
+static ARMORED_NAMES_ENCHANTMENT: [&[u8]; 42] = [
+    "minecraft:protection", "minecraft:fire_protection", "minecraft:feather_falling", "minecraft:blast_protection",
+    "minecraft:projectile_protection", "minecraft:respiration", "minecraft:aqua_affinity", "minecraft:thorns",
+    "minecraft:depth_strider", "minecraft:frost_walker", "minecraft:binding_curse", "minecraft:soul_speed",
+    "minecraft:swift_sneak", "minecraft:sharpness", "minecraft:smite", "minecraft:bane_of_arthropods",
+    "minecraft:knockback", "minecraft:fire_aspect", "minecraft:looting", "minecraft:sweeping_edge",
+    "minecraft:efficiency", "minecraft:silk_touch", "minecraft:unbreaking", "minecraft:fortune",
+    "minecraft:power", "minecraft:punch", "minecraft:flame", "minecraft:infinity",
+    "minecraft:luck_of_the_sea", "minecraft:lure", "minecraft:loyalty", "minecraft:impaling",
+    "minecraft:riptide", "minecraft:channeling", "minecraft:multishot", "minecraft:quick_charge",
+    "minecraft:piercing", "minecraft:density", "minecraft:breach", "minecraft:wind_burst",
+    "minecraft:mending", "minecraft:vanishing_curse",
+]
+
+static ARMORED_NAMES_POTION: [&[u8]; 46] = [
+    "minecraft:water", "minecraft:mundane", "minecraft:thick", "minecraft:awkward",
+    "minecraft:night_vision", "minecraft:long_night_vision", "minecraft:invisibility", "minecraft:long_invisibility",
+    "minecraft:leaping", "minecraft:long_leaping", "minecraft:strong_leaping", "minecraft:fire_resistance",
+    "minecraft:long_fire_resistance", "minecraft:swiftness", "minecraft:long_swiftness", "minecraft:strong_swiftness",
+    "minecraft:slowness", "minecraft:long_slowness", "minecraft:strong_slowness", "minecraft:turtle_master",
+    "minecraft:long_turtle_master", "minecraft:strong_turtle_master", "minecraft:water_breathing", "minecraft:long_water_breathing",
+    "minecraft:healing", "minecraft:strong_healing", "minecraft:harming", "minecraft:strong_harming",
+    "minecraft:poison", "minecraft:long_poison", "minecraft:strong_poison", "minecraft:regeneration",
+    "minecraft:long_regeneration", "minecraft:strong_regeneration", "minecraft:strength", "minecraft:long_strength",
+    "minecraft:strong_strength", "minecraft:weakness", "minecraft:long_weakness", "minecraft:luck",
+    "minecraft:slow_falling", "minecraft:long_slow_falling", "minecraft:wind_charged", "minecraft:weaving",
+    "minecraft:oozing", "minecraft:infested",
+]
+
+static ARMORED_NAMES_MOB_EFFECT: [&[u8]; 39] = [
+    "minecraft:speed", "minecraft:slowness", "minecraft:haste", "minecraft:mining_fatigue",
+    "minecraft:strength", "minecraft:instant_health", "minecraft:instant_damage", "minecraft:jump_boost",
+    "minecraft:nausea", "minecraft:regeneration", "minecraft:resistance", "minecraft:fire_resistance",
+    "minecraft:water_breathing", "minecraft:invisibility", "minecraft:blindness", "minecraft:night_vision",
+    "minecraft:hunger", "minecraft:weakness", "minecraft:poison", "minecraft:wither",
+    "minecraft:health_boost", "minecraft:absorption", "minecraft:saturation", "minecraft:glowing",
+    "minecraft:levitation", "minecraft:luck", "minecraft:unluck", "minecraft:slow_falling",
+    "minecraft:conduit_power", "minecraft:dolphins_grace", "minecraft:bad_omen", "minecraft:hero_of_the_village",
+    "minecraft:darkness", "minecraft:trial_omen", "minecraft:raid_omen", "minecraft:wind_charged",
+    "minecraft:weaving", "minecraft:oozing", "minecraft:infested",
+]
+
+static ARMORED_NAMES_INSTRUMENT: [&[u8]; 8] = [
+    "minecraft:ponder_goat_horn", "minecraft:sing_goat_horn", "minecraft:seek_goat_horn", "minecraft:feel_goat_horn",
+    "minecraft:admire_goat_horn", "minecraft:call_goat_horn", "minecraft:yearn_goat_horn", "minecraft:dream_goat_horn",
+]
+
+static ARMORED_NAMES_ATTRIBUTE: [&[u8]; 22] = [
+    "minecraft:generic.armor", "minecraft:generic.armor_toughness", "minecraft:generic.attack_damage", "minecraft:generic.attack_knockback",
+    "minecraft:generic.attack_speed", "minecraft:player.block_break_speed", "minecraft:player.block_interaction_range", "minecraft:player.entity_interaction_range",
+    "minecraft:generic.fall_damage_multiplier", "minecraft:generic.flying_speed", "minecraft:generic.follow_range", "minecraft:generic.gravity",
+    "minecraft:generic.jump_strength", "minecraft:generic.knockback_resistance", "minecraft:generic.luck", "minecraft:generic.max_absorption",
+    "minecraft:generic.max_health", "minecraft:generic.movement_speed", "minecraft:generic.safe_fall_distance", "minecraft:generic.scale",
+    "minecraft:zombie.spawn_reinforcements", "minecraft:generic.step_height",
+]
+
+fn armored_name_id(names: &[&[u8]], name: &[u8]) -> i32 {
+    for i in 0..names.len() {
+        if trials_equal(name, names[i]) { return i as i32 }
+    }
+    -1
+}
+
+static ARMORED_OLD_NAMES_POTION: [&[u8]; 43] = [
+    "minecraft:empty", "minecraft:water", "minecraft:mundane", "minecraft:thick",
+    "minecraft:awkward", "minecraft:night_vision", "minecraft:long_night_vision", "minecraft:invisibility",
+    "minecraft:long_invisibility", "minecraft:leaping", "minecraft:long_leaping", "minecraft:strong_leaping",
+    "minecraft:fire_resistance", "minecraft:long_fire_resistance", "minecraft:swiftness", "minecraft:long_swiftness",
+    "minecraft:strong_swiftness", "minecraft:slowness", "minecraft:long_slowness", "minecraft:strong_slowness",
+    "minecraft:turtle_master", "minecraft:long_turtle_master", "minecraft:strong_turtle_master", "minecraft:water_breathing",
+    "minecraft:long_water_breathing", "minecraft:healing", "minecraft:strong_healing", "minecraft:harming",
+    "minecraft:strong_harming", "minecraft:poison", "minecraft:long_poison", "minecraft:strong_poison",
+    "minecraft:regeneration", "minecraft:long_regeneration", "minecraft:strong_regeneration", "minecraft:strength",
+    "minecraft:long_strength", "minecraft:strong_strength", "minecraft:weakness", "minecraft:long_weakness",
+    "minecraft:luck", "minecraft:slow_falling", "minecraft:long_slow_falling",
+]
+
+static ARMORED_OLD_NAMES_ENCHANTMENT: [&[u8]; 39] = [
+    "minecraft:protection", "minecraft:fire_protection", "minecraft:feather_falling", "minecraft:blast_protection",
+    "minecraft:projectile_protection", "minecraft:respiration", "minecraft:aqua_affinity", "minecraft:thorns",
+    "minecraft:depth_strider", "minecraft:frost_walker", "minecraft:binding_curse", "minecraft:soul_speed",
+    "minecraft:swift_sneak", "minecraft:sharpness", "minecraft:smite", "minecraft:bane_of_arthropods",
+    "minecraft:knockback", "minecraft:fire_aspect", "minecraft:looting", "minecraft:sweeping",
+    "minecraft:efficiency", "minecraft:silk_touch", "minecraft:unbreaking", "minecraft:fortune",
+    "minecraft:power", "minecraft:punch", "minecraft:flame", "minecraft:infinity",
+    "minecraft:luck_of_the_sea", "minecraft:lure", "minecraft:loyalty", "minecraft:impaling",
+    "minecraft:riptide", "minecraft:channeling", "minecraft:multishot", "minecraft:quick_charge",
+    "minecraft:piercing", "minecraft:mending", "minecraft:vanishing_curse",
+]

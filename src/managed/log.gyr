@@ -1,0 +1,80 @@
+// Merge stdout/stderr into one nonblocking pipe. Keep two log generations.
+// The supervisor alone reads the pipe. Both log readers and writers reject
+// links and special files, including a FIFO left by a previous child.
+use hal.host.Errno
+use os.file
+use os.sys
+use str
+
+const LOG_LIMIT: u64 = 32 * 1024 * 1024
+const TAIL: usize = 16384
+
+fn regular(pathname: &[u8], flags: i32) -> Result<file.File, Errno> {
+    match file.lstat(pathname) {
+        Ok(meta) => if meta.kind != file.Kind.File { return Err(Errno { code: sys.EINVAL }) },
+        Err(e) => if e.code != sys.ENOENT { return Err(e) },
+    }
+    let f = file.open_with(pathname, flags | sys.O_NONBLOCK | NOFOLLOW, 0x180)?
+    match file.fstat(&f) {
+        Ok(meta) => if meta.kind == file.Kind.File { return Ok(f) },
+        Err(_) => {}
+    }
+    let _ = file.close(f)
+    Err(Errno { code: sys.EINVAL })
+}
+
+fn append_log(i: usize, data: &[u8]) -> Result<(), Errno> {
+    let name = file_path(&LIVE[i].directory, "rift-server.log")?
+    if let Ok(meta) = file.lstat(&name) {
+        if meta.kind != file.Kind.File { return Err(Errno { code: sys.EINVAL }) }
+        if meta.size >= LOG_LIMIT {
+            let old = file_path(&LIVE[i].directory, "rift-server.log.1")?
+            // Replacing a directory or link is never necessary.
+            if let Ok(target) = file.lstat(&old) {
+                if target.kind != file.Kind.File { return Err(Errno { code: sys.EINVAL }) }
+            }
+            file.rename(&name, &old)?
+        }
+    }
+    var log = regular(&name, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND)?
+    let result = file.write(&mut log, data)
+    let closed = file.close(log)
+    result?
+    closed
+}
+
+// Bound the amount of output serviced in one executor turn. A child
+// writing faster than this is backpressured by its pipe. Read the pipe
+// handle directly, just as the component worker does on Windows.
+fn drain_log(i: usize, reader: &mut file.File) {
+    var bytes: [u8; 16384] = [0; 16384]
+    for _ in 0..16 {
+        let n = match sys_read(file.fd(reader), &mut bytes) {
+            Ok(k) => k,
+            Err(e) => { if e.code == sys.EINTR { continue }; return }
+        }
+        if n == 0 { return }
+        if append_log(i, &bytes[0..n]).is_err() && SERVERS[i].error.len() == 0 {
+            record(i, "cannot append to rift-server.log")
+        }
+    }
+}
+
+fn tail(i: usize, out: &mut [u8; >..]) -> bool {
+    let name = match file_path(&LIVE[i].directory, "rift-server.log") { Ok(p) => p, Err(_) => return false }
+    let f = match regular(&name, sys.O_RDONLY) { Ok(f) => f, Err(_) => return false }
+    var bytes: [u8; TAIL] = [0; TAIL]
+    let length = file.size(&f).unwrap_or(0)
+    let offset = if length > TAIL as u64 { length - TAIL as u64 } else { 0 }
+    let result = file.read_at(&f, &mut bytes, offset)
+    let _ = file.close(f)
+    let n = match result { Ok(n) => n, Err(_) => return false }
+    var first: usize = 0
+    if offset > 0 {
+        if let Some(newline) = str.find(&bytes[0..n], 10) {
+            if newline + 1 < n { first = newline + 1 }
+        }
+    }
+    out.extend(&bytes[first..n])
+    true
+}

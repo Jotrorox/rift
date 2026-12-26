@@ -1,0 +1,130 @@
+// Bundles of Bravery (1.21.1 ↔ 1.21.3). The state belongs to this edge:
+// slots 0..6 hold the menu, mount ID, riding, ground, sprint, joined and
+// creative-clear progress. The two boat spawn snapshots use 11..13.
+use link
+use wire
+
+fn trials_bundle_client(t: &mut State, r: &mut Reader, key: i32, target: i32, cuts: &mut [usize; >..]) {
+    match key {
+        0 => {
+            t.immediate = !t.immediate
+            r.out.push(0)
+        }
+        20 => {
+            r.out.push(20)
+            let _ = trials_window(r)
+            skip(r, 4)
+        }
+        23 => trials_cooldown(r),
+        32 | 119 => trials_sync(t, r, key == 119),
+        33 => {
+            wire.put_varint(r.out, target)
+            if r.source == 767 { trials_explosion_new(r, cuts) } else { trials_explosion_old(r) }
+        }
+        36 => {
+            wire.put_varint(r.out, target)
+            t.slots[0] = trials_window(r) + 1
+            let _ = vint(r)
+            skip(r, 4)
+        }
+        44 | 76 => {
+            wire.put_varint(r.out, target)
+            trials_spawn_info(t, r, key == 44)
+        }
+        49 => trials_minecart(r, cuts),
+        51 => {
+            wire.put_varint(r.out, target)
+            if r.source == 768 { trials_vehicle(t, r) } else { skip(r, 32) }
+        }
+        53 => {
+            wire.put_varint(r.out, target)
+            let window = vint(r)
+            if window < 0 || window > 255 { r.bad = true; return }
+            t.slots[0] = window + 1
+            let _ = vint(r)
+            nbt(r)
+        }
+        57 | 68 | 69 | 70 | 126 | 131 => trials_book(t, r, key, target, cuts),
+        66 => if r.target == 768 { trials_teleport_new(t, r, cuts) } else { trials_teleport_old(t, r, cuts) },
+        67 => trials_rotation(t, r),
+        71 | 101 => {
+            wire.put_varint(r.out, target)
+            trials_passengers(t, r, key == 71)
+        }
+        107 => {
+            wire.put_varint(r.out, target)
+            trials_time(r)
+        }
+        _ => trials_client(t, r, key, target, cuts),
+    }
+}
+
+fn trials_bundle_server(t: &mut State, r: &mut Reader, key: i32, target: i32, cuts: &mut [usize; >..]) {
+    match key {
+        0 => trials_accept(t, r, cuts),
+        2 => {
+            let _ = vint(r)
+            let _ = vint(r)
+            r.mark = r.at
+        }
+        11 => {}
+        12 => {
+            wire.put_varint(r.out, target)
+            trials_preferences(r)
+        }
+        17 => {
+            wire.put_varint(r.out, target)
+            let _ = trials_window(r, true)
+            t.slots[0] = 0
+        }
+        28 | 29 | 30 | 31 => trials_movement(t, r, key, target, cuts),
+        32 => {
+            wire.put_varint(r.out, target)
+            if r.target == 768 { trials_vehicle(t, r) } else { skip(r, 32) }
+        }
+        36 | 43 => trials_book(t, r, key, target, cuts),
+        39 => {
+            wire.put_varint(r.out, target)
+            let _ = vint(r)
+            let command = vint(r)
+            let _ = vint(r)
+            if command == 3 { t.slots[4] = 1 }
+            if command == 4 { t.slots[4] = 0 }
+        }
+        40 => trials_input(t, r),
+        41 => if r.source == 768 { trials_pong(t, r) } else { r.out.push(41); skip(r, 4) },
+        52 => {
+            wire.put_varint(r.out, target)
+            let slot = int16(r)
+            let empty = r.at < r.end && r.bytes[r.at] == 0
+            trials_stack(r, 0)
+            if r.source == 767 && done(r) { trials_clear(t, r, slot, empty) }
+        }
+        58 => {
+            wire.put_varint(r.out, target)
+            trials_use_on(r)
+        }
+        _ => trials_server(t, r, key, target, cuts),
+    }
+}
+
+fn trials_clear(t: &mut State, r: &mut Reader, slot: u16, empty: bool) {
+    // Older creative clients expect the server to acknowledge a complete
+    // destroy-all sweep. A single discarded item requires no replies.
+    if !empty || t.slots[6] != slot as i32 {
+        t.slots[6] = if empty && slot == 0 { 1 } else { 0 }
+        return
+    }
+    t.slots[6] += 1
+    if t.slots[6] <= 45 { return }
+    t.slots[6] = 0
+    var state: [u8; ..5] = []
+    link.small_varint(&mut state, t.window)
+    var echo: [u8; ..10] = [21, 0]
+    echo.extend(&state)
+    echo.extend(&[0, 0, 0])
+    for i in 1..46 {
+        echo[echo.len() - 2] = i as u8
+        if respond(t, &echo).is_err() { r.bad = true; return }
+    }
+}

@@ -1,0 +1,354 @@
+// Static entries are rendered once at load time. Lua and component hooks
+// can override selected fields for a single request.
+use cluster
+use config
+use encoding.base64
+use lua
+use lua.HostValue
+use math.crc32
+use os.clock
+use os.file
+use permissions
+use players
+use str
+use wire
+
+const MAX_ENTRIES: usize = 129
+const MAX_ICON: usize = 16384
+// One representation per text format boundary. Adjacent equal encodings
+// share their storage, including every profile for an ordinary plain MOTD.
+const PROFILE_COUNT: usize = 8
+const PROFILES: [i32; PROFILE_COUNT] = [47, 335, 573, 735, 769, 770, 771, 773]
+
+struct Entry {
+    host: Part,
+    motd: [Part; PROFILE_COUNT],
+    maintenance: [Part; PROFILE_COUNT],
+    version: Part,
+    maximum: Option<u32>,
+    protocol: Option<i32>,
+    icon: Part,
+    sample: Part,
+}
+const NO_ENTRY: Entry = Entry {
+    host: BLANK, motd: [BLANK; PROFILE_COUNT], maintenance: [BLANK; PROFILE_COUNT], version: BLANK,
+    maximum: None, protocol: None, icon: BLANK, sample: BLANK,
+}
+
+// A 64x64 IHDR alone is not an image. Check chunk framing and CRCs once
+// at load time so a truncated file can't replace a working favicon.
+fn valid_icon(raw: &[u8]) -> bool {
+    let png: [u8; 24] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 64, 0, 0, 0, 64]
+    if raw.len() < 24 || !equal(&raw[0..24], &png) { return false }
+    var r = wire.reader()
+    r.at = 8
+    var pixels = false
+    while wire.left(raw, &r) >= 12 {
+        let length = read32(raw, &mut r) as usize
+        let (start, tag_end) = wire.take(raw, &mut r, 4)
+        let (_, end) = wire.take(raw, &mut r, length)
+        let checksum = read32(raw, &mut r)
+        if r.bad || (crc32.update(0xffffffff, &raw[start..end]) ^ 0xffffffff) != checksum { return false }
+        let tag = &raw[start..tag_end]
+        if equal(tag, "IHDR") && start != 12 { return false }
+        if equal(tag, "IDAT") && length > 0 { pixels = true }
+        if equal(tag, "IEND") { return pixels && length == 0 && r.at == raw.len() }
+    }
+    false
+}
+
+fn image(url: &mut [u8; >..], value: &[u8], allow_file: bool) -> bool {
+    // At most one extra byte is read, to distinguish a 16 KiB file from one
+    // whose prefix would fit. Resolve relative paths beside the config.
+    var raw: [u8; 16385] = [0; 16385]
+    let prefix = "data:image/png;base64,"
+    var n: usize = 0
+    if str.starts_with(value, prefix) {
+        n = match base64.decode(&value[prefix.len()..value.len()], &mut raw) { Ok(size) => size, Err(_) => return false }
+    } else {
+        if !allow_file || value.len() == 0 || value.len() > 1024 || str.find(value, 0).is_some() { return false }
+        var path: [u8; ..2048] = []
+        if value[0] != 47 && !(value.len() > 1 && value[1] == b':') { path.extend(&config.BASE_DIR) }
+        path.extend(value)
+        var f = match file.open(&path) { Ok(f) => f, Err(_) => return false }
+        n = file.read_all(&mut f, &mut raw).unwrap_or(0)
+        let _ = file.close(f)
+    }
+    if n > MAX_ICON || !valid_icon(&raw[0..n]) { return false }
+    var encoded: [u8; 21848] = [0; 21848]
+    let size = match base64.encode(&raw[0..n], &mut encoded) { Ok(size) => size, Err(_) => return false }
+    url.extend(prefix)
+    url.extend(&encoded[0..size])
+    true
+}
+
+fn status_text(m: &mut lua.VM, v: HostValue, cfg: &Settings, key: &[u8], fallback: &[u8], out: &mut [u8; >..]) -> Result<bool, lua.Error> {
+    if !absent(v) { return text_value(m, v, out) }
+    if lookup(cfg, key, "").is_some() {
+        out.extend("message:")
+        out.extend(key)
+    } else { out.extend(fallback) }
+    Ok(true)
+}
+
+fn desc(m: &mut lua.VM, value: HostValue, cfg: &mut Settings, key: &[u8], fallback: &[u8], dest: &mut [Part; PROFILE_COUNT]) -> Result<bool, lua.Error> {
+    if absent(value) && dest[0].to != 0 { return Ok(true) }
+    var source: [u8; >..] = []
+    if !status_text(m, value, cfg, key, fallback, &mut source)? || source.len() > 4096 { return Ok(false) }
+    for i in 0..PROFILES.len() {
+        var encoded: [u8; >..] = []
+        if !render(&mut encoded, cfg, &source, PROFILES[i], "", false) { return Ok(false) }
+        // Most entries have just one representation across all releases.
+        if i > 0 && equal(&encoded, view(cfg, dest[i - 1])) {
+            dest[i] = dest[i - 1]
+        } else {
+            dest[i] = match save(cfg, &encoded) { Some(p) => p, None => return Ok(false) }
+        }
+    }
+    Ok(true)
+}
+
+fn as_quoted(m: &mut lua.VM, v: HostValue, cfg: &Settings, out: &mut [u8; >..]) -> Result<bool, lua.Error> {
+    var source: [u8; >..] = []
+    if !status_text(m, v, cfg, "status.version", "Rift", &mut source)? { return Ok(false) }
+    Ok(label(out, cfg, &source, 777))
+}
+
+fn label(out: &mut [u8; >..], cfg: &Settings, source: &[u8], protocol: i32) -> bool {
+    var plain: [u8; >..] = []
+    if source.len() > 1024 || !render(&mut plain, cfg, source, protocol, "", true) || plain.len() > 1024 { return false }
+    quote(out, &plain)
+    true
+}
+
+fn sample_start(out: &mut [u8; >..]) { out.extend("{\"id\":\"00000000-0000-0000-0000-000000000000\",\"name\":") }
+
+fn samples(m: &mut lua.VM, t: HostValue, cfg: &mut Settings) -> Result<Option<Part>, lua.Error> {
+    let n = match array_len(m, t, 16)? { Some(n) => n, None => return Ok(None) }
+    var lines: [u8; >..] = []
+    lines.push(b'[')
+    for i in 0..n {
+        if i != 0 { lines.push(b',') }
+        sample_start(&mut lines)
+        let item = element(m, t, i)?
+        if !as_quoted(m, item, cfg, &mut lines)? { return Ok(None) }
+        lines.push(b'}')
+    }
+    lines.push(b']')
+    Ok(save(cfg, &lines))
+}
+
+fn read_entry(m: &mut lua.VM, t: HostValue, cfg: &mut Settings, e: &mut Entry) -> Result<bool, lua.Error> {
+    if !fields(m, t, &["motd", "maintenance_motd", "version", "protocol", "max_players", "sample", "favicon", "hosts"])? {
+        return Ok(bad("invalid server_list entry or unknown field"))
+    }
+    if e.host.to != 0 && !absent(lua.get_field(m, t, "hosts")?) { return Ok(bad("only server_list may have hosts")) }
+    let motd = lua.get_field(m, t, "motd")?
+    if !desc(m, motd, cfg, "status.motd", "Rift", &mut e.motd)? { return Ok(bad("invalid or oversized server_list.motd")) }
+    let maintenance = lua.get_field(m, t, "maintenance_motd")?
+    if !desc(m, maintenance, cfg, "status.maintenance", "The network is under maintenance.", &mut e.maintenance)? {
+        return Ok(bad("invalid or oversized server_list.maintenance_motd"))
+    }
+    let ver = lua.get_field(m, t, "version")?
+    if !absent(ver) || e.version.to == 0 {
+        var version: [u8; >..] = []
+        if !as_quoted(m, ver, cfg, &mut version)? { return Ok(bad("invalid server_list.version")) }
+        e.version = match save(cfg, &version) { Some(p) => p, None => return Ok(bad("server_list too large")) }
+    }
+    match lua.get_field(m, t, "max_players")? {
+        HostValue.Nil => {}
+        HostValue.Integer(n) => {
+            if n < 0 || n > 2147483647 { return Ok(bad("server_list.max_players outside 0..2147483647")) }
+            e.maximum = Some(n as u32)
+        }
+        _ => return Ok(bad("server_list.max_players must be an integer")),
+    }
+    match lua.get_field(m, t, "protocol")? {
+        HostValue.Nil => {}
+        HostValue.Integer(n) => {
+            if n < -1 || n > 2147483647 { return Ok(bad("server_list.protocol outside -1..2147483647")) }
+            e.protocol = Some(n as i32)
+        }
+        _ => return Ok(bad("server_list.protocol must be an integer")),
+    }
+    let favicon = lua.get_field(m, t, "favicon")?
+    if !absent(favicon) {
+        var icon: [u8; >..] = []
+        if !image(&mut icon, lua.value_bytes(m, favicon)?, true) {
+            return Ok(bad("server_list.favicon must be a readable 64x64 PNG up to 16 KiB, or a PNG data URL"))
+        }
+        e.icon = match save(cfg, &icon) { Some(p) => p, None => return Ok(bad("server_list too large")) }
+    }
+    let sample = lua.get_field(m, t, "sample")?
+    if !absent(sample) {
+        e.sample = match samples(m, sample, cfg)? {
+            Some(p) => p,
+            None => return Ok(bad("server_list.sample expects up to 16 lines of text")),
+        }
+    }
+    for i in 0..PROFILES.len() {
+        let n = view(cfg, e.motd[i]).len().max(view(cfg, e.maintenance[i]).len()) +
+            view(cfg, e.version).len() + view(cfg, e.icon).len() + view(cfg, e.sample).len()
+        if n + 192 > 32767 { return Ok(bad("server_list response exceeds 32767 bytes")) }
+    }
+    Ok(true)
+}
+
+fn read_status(m: &mut lua.VM, t: HostValue, cfg: &mut Settings) -> Result<bool, lua.Error> {
+    if absent(t) { return Ok(true) }
+    var base = NO_ENTRY
+    if !read_entry(m, t, cfg, &mut base)? { return Ok(false) }
+    cfg.status.push(base)
+    let hosts = lua.get_field(m, t, "hosts")?
+    if absent(hosts) { return Ok(true) }
+    if !table(m, hosts) { return Ok(bad("server_list.hosts must be a table")) }
+    var at = HostValue.Nil
+    while let Some((key, v)) = lua.table_next(m, hosts, at)? {
+        at = key
+        let host = lua.value_bytes(m, key)?
+        if cfg.status.len() == MAX_ENTRIES || host.len() == 0 || host.len() > 255 {
+            return Ok(bad("invalid host or too many server_list.hosts"))
+        }
+        for i, c in host {
+            if c <= 32 || c >= 127 || c == b'*' && (i != 0 || !str.starts_with(host, "*.") || host.len() < 3) {
+                return Ok(bad("invalid server_list host pattern"))
+            }
+        }
+        let name = config.trim_host(host)
+        if name.len() == 0 { return Ok(bad("invalid server_list host")) }
+        for prior in cfg.status { if str.eq_ignore_case(view(cfg, prior.host), name) { return Ok(bad("duplicate server_list host")) } }
+        var e = base
+        e.host = match save(cfg, name) { Some(p) => p, None => return Ok(bad("server_list too large")) }
+        if !read_entry(m, v, cfg, &mut e)? { return Ok(false) }
+        cfg.status.push(e)
+    }
+    Ok(true)
+}
+
+pub fn has_status() -> bool { CONFIGS[CURRENT].status.len() > 0 }
+
+fn matching(cfg: &Settings, hostname: &[u8]) -> usize {
+    let host = config.trim_host(hostname)
+    var selected: usize = 0
+    var best: usize = 0
+    for i in 1..cfg.status.len() {
+        let pattern = view(cfg, cfg.status[i].host)
+        if str.starts_with(pattern, "*.") {
+            let n = pattern.len() - 1
+            if n > best && host.len() > n && str.eq_ignore_case(&host[host.len() - n..host.len()], &pattern[1..pattern.len()]) {
+                best = n
+                selected = i
+            }
+        } else if str.eq_ignore_case(host, pattern) { return i }
+    }
+    selected
+}
+
+static var HIDDEN: usize = 0
+static var HIDDEN_COUNT: usize = 0
+static var HIDDEN_REV: u64 = 0
+static var HIDDEN_UNTIL: u64 = 0
+
+pub fn visible_count(online: usize) -> usize {
+    if !permissions.has_visibility() { return online }
+    let now = clock.realtime_ns()
+    let count = online
+    if HIDDEN_REV != permissions.revision() || count != HIDDEN_COUNT || now >= HIDDEN_UNTIL {
+        HIDDEN = 0
+        HIDDEN_COUNT = count
+        HIDDEN_REV = permissions.revision()
+        HIDDEN_UNTIL = now + 250000000
+        for i in 0..players.limit() {
+            let p = &players.SLOTS[i]
+            if p.joined && !permissions.visible("", "", &p.name, &config.BACKENDS[p.backend].name) { HIDDEN += 1 }
+        }
+        for i in 0..cluster.count() {
+            if let Some(p) = cluster.remote(i) {
+                if !permissions.visible("", "", &p.name, &p.backend) { HIDDEN += 1 }
+            }
+        }
+    }
+    online - online.min(HIDDEN)
+}
+
+// Empty strings inherit their configured values. A separate has_sample
+// flag distinguishes an omitted sample list from an explicitly empty one.
+pub struct Override {
+    pub motd: [u8; ..4096],
+    pub version: [u8; ..512],
+    pub protocol: Option<i32>,
+    pub online: Option<u32>,
+    pub maximum: Option<u32>,
+    pub sample: [[u8; ..512]; ..32],
+    pub has_sample: bool,
+    pub favicon: [u8; ..49152],
+}
+
+pub const NO_OVERRIDE: Override = Override {
+    motd: [], version: [], protocol: None, online: None, maximum: None,
+    sample: [], has_sample: false, favicon: [],
+}
+
+fn response(out: &mut [u8; >..], protocol: i32, host: &[u8], maintenance: bool, online: usize, maximum: usize, patch: &Override) -> bool {
+    let cfg = &CONFIGS[CURRENT]
+    let e = if cfg.status.len() == 0 { NO_ENTRY } else { cfg.status[matching(cfg, host)] }
+    var profile: usize = 0
+    for i in 1..PROFILES.len() { if protocol >= PROFILES[i] { profile = i } }
+    out.extend("{\"version\":{\"name\":")
+    if patch.version.len() != 0 {
+        if !label(out, cfg, &patch.version, protocol) { return false }
+    } else if e.version.to > 0 { out.extend(view(cfg, e.version)) } else { out.extend("\"Rift\"") }
+    out.extend(",\"protocol\":")
+    str.push_i32(out, patch.protocol.unwrap_or(e.protocol.unwrap_or(protocol)))
+    out.extend("},\"players\":{\"online\":")
+    if let Some(n) = patch.online { str.push_u32(out, n) } else { str.push_u64(out, visible_count(online) as u64) }
+    out.extend(",\"max\":")
+    if let Some(n) = patch.maximum { str.push_u32(out, n) } else if let Some(n) = e.maximum { str.push_u32(out, n) } else { str.push_u64(out, maximum as u64) }
+    if patch.has_sample {
+        out.extend(",\"sample\":[")
+        for i, line in patch.sample {
+            if i != 0 { out.push(b',') }
+            sample_start(out)
+            if !label(out, cfg, &line, protocol) || out.len() > 32767 { return false }
+            out.push(b'}')
+        }
+        out.push(b']')
+    } else if e.sample.to > 0 {
+        out.extend(",\"sample\":")
+        out.extend(view(cfg, e.sample))
+    }
+    out.extend("},\"description\":")
+    let description = if maintenance { e.maintenance[profile] } else { e.motd[profile] }
+    if patch.motd.len() != 0 {
+        if !render(out, cfg, &patch.motd, protocol, "", false) { return false }
+    } else if description.to > 0 {
+        out.extend(view(cfg, description))
+    } else {
+        plain_json(out, if maintenance { "The network is under maintenance." } else { "Rift" })
+    }
+    if patch.favicon.len() != 0 {
+        var url: [u8; >..] = []
+        if !image(&mut url, &patch.favicon, false) { return false }
+        out.extend(",\"favicon\":")
+        quote(out, &url)
+    } else if e.icon.to > 0 {
+        out.extend(",\"favicon\":")
+        quote(out, view(cfg, e.icon))
+    }
+    out.extend(",\"enforcesSecureChat\":false}")
+    true
+}
+
+pub fn status(out: &mut [u8; >..], protocol: i32, host: &[u8], maintenance: bool, online: usize, maximum: usize) {
+    let _ = response(out, protocol, host, maintenance, online, maximum, &NO_OVERRIDE)
+}
+
+// Build separately so that the caller can fall back to an ordinary response
+// if a hook returns invalid formatting, a broken PNG or too much data.
+pub fn status_override(out: &mut [u8; >..], protocol: i32, host: &[u8], maintenance: bool, online: usize, maximum: usize, patch: &Override) -> bool {
+    if patch.protocol.unwrap_or(0) < -1 || patch.online.unwrap_or(0) > 2147483647 || patch.maximum.unwrap_or(0) > 2147483647 { return false }
+    var data: [u8; >..] = []
+    if !response(&mut data, protocol, host, maintenance, online, maximum, patch) || data.len() > 32767 { return false }
+    out.extend(&data)
+    true
+}

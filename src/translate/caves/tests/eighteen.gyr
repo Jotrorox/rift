@@ -1,0 +1,122 @@
+use str
+use translate
+use wire
+
+#[test]
+fn caves18_id_and_settings() {
+    var up = translate.new(757, 756)
+    var down = translate.new(756, 757)
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    settings(&mut old, 756)
+    settings(&mut new, 757)
+    check(&mut up, false, &new, &old)
+    check(&mut down, false, &old, &new)
+    check(&mut down, true, &[87, 12], &[])
+    check(&mut up, true, &[87, 2, 123, 125], &[88, 2, 123, 125])
+    check(&mut down, true, &[88, 2, 123, 125], &[87, 2, 123, 125])
+    reject(&mut up, false, &old)
+    reject(&mut down, true, &[104, 0])
+}
+
+#[test]
+fn caves18_item_layouts_and_sound() {
+    var up = translate.new(757, 756)
+    var down = translate.new(756, 757)
+    check(&mut up, true, &[20, 1, 7, 1, 1, 131, 8, 1, 0, 0], &[20, 1, 7, 1, 1, 132, 8, 1, 0, 0])
+    check(&mut down, true, &[22, 1, 3, 0, 7, 1, 132, 8, 1, 0], &[22, 1, 3, 0, 7, 1, 131, 8, 1, 0])
+    check(&mut up, false, &[40, 0, 36, 1, 132, 8, 1, 0], &[40, 0, 36, 1, 131, 8, 1, 0])
+    check(&mut down, false, &[8, 1, 7, 0, 7, 1, 2, 1, 0, 7, 1, 131, 8, 1, 0, 0],
+        &[8, 1, 7, 0, 7, 1, 2, 1, 0, 7, 1, 132, 8, 1, 0, 0])
+    check(&mut up, true, &[91, 159, 1, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[92, 162, 1, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+    check(&mut up, true, &[77, 42, 8, 6, 1, 131, 8, 1, 0, 255], &[77, 42, 8, 6, 1, 132, 8, 1, 0, 255])
+    reject(&mut down, false, &[8, 1, 7, 0, 7, 1, 2, 1, 0])
+    reject(&mut up, true, &[77, 42, 8, 6, 1, 131, 8, 1, 0])
+}
+
+fn caves18_recipe(new: bool) -> [u8; ..128] {
+    var recipe: [u8; ..128] = []
+    recipe.push(if new { 102 } else { 101 })
+    recipe.extend(&[1, 18])
+    recipe.extend("minecraft:smithing")
+    recipe.extend(&[1, 120])
+    for i in 0..3 {
+        if i < 2 { recipe.push(1) }
+        recipe.extend(&[1, if new { 132 } else { 131 }, 8, 1, 0])
+    }
+    recipe
+}
+
+#[test]
+fn caves18_recipes_and_tags() {
+    var up = translate.new(757, 756)
+    var down = translate.new(756, 757)
+    let old = caves18_recipe(false)
+    let new = caves18_recipe(true)
+    check(&mut up, true, &old, &new)
+    check(&mut down, true, &new, &old)
+    reject(&mut up, true, &old[0..old.len() - 1])
+    var tags: [u8; >..] = [102, 1]
+    wire.put_string(&mut tags, "minecraft:item")
+    tags.extend(&[1, 1, 120, 2, 131, 8, 155, 8])
+    var expected: [u8; >..] = [103, 1]
+    wire.put_string(&mut expected, "minecraft:item")
+    expected.extend(&[1, 1, 120, 2, 132, 8, 156, 8])
+    check(&mut down, true, &expected, &tags)
+    var merged: [u8; >..] = []
+    translate.rewrite(&mut up, &tags, true, translate.PLAY, &mut merged).unwrap()
+    expected[17] = 3
+    assert(str.starts_with(&merged, &expected))
+    assert(str.contains(&merged, "minecraft:dirt"))
+    assert(str.contains(&merged, "minecraft:terracotta"))
+}
+
+#[test]
+fn caves18_scoreboard_utf16() {
+    var down = translate.new(756, 757)
+    var start: [u8; >..] = [86]
+    var expected: [u8; >..] = [86]
+    wire.put_string(&mut start, "0123456789012345678901234567890123456789extra")
+    wire.put_string(&mut expected, "0123456789012345678901234567890123456789")
+    start.push(0)
+    expected.push(0)
+    wire.put_string(&mut start, "0123456789012😀éextra")
+    wire.put_string(&mut expected, "0123456789012😀é")
+    start.push(42)
+    expected.push(42)
+    check(&mut down, true, &start, &expected)
+    var team: [u8; >..] = []
+    var short: [u8; >..] = []
+    team.push(85)
+    short.push(85)
+    wire.put_string(&mut team, "abcdefghijklmno😀")
+    wire.put_string(&mut short, "abcdefghijklmno")
+    team.extend(&[3, 1, 1, 120])
+    short.extend(&[3, 1, 1, 120])
+    check(&mut down, true, &team, &short)
+    reject(&mut down, true, &[83, 1, 120, 4])
+}
+
+#[test]
+fn caves18_particles_and_spawner() {
+    var up = translate.new(757, 756)
+    var down = translate.new(756, 757)
+    check(&mut up, true, &[77, 42, 8, 15, 2, 255], &[77, 42, 8, 15, 3, 202, 60, 255])
+    check(&mut down, true, &[77, 42, 8, 15, 3, 234, 60, 255], &[77, 42, 8, 15, 3, 255])
+    var old: [u8; >..] = [10, 0, 0, 0, 0, 0, 0, 15, 255, 1, 10, 0, 0]
+    var new: [u8; >..] = [10, 0, 0, 0, 0, 0, 0, 15, 255, 8, 10, 0, 0]
+    text_tag(&mut old, "id", "minecraft:mob_spawner")
+    int_tag(&mut old, "x", 0)
+    int_tag(&mut old, "y", -1)
+    int_tag(&mut old, "z", 0)
+    tag(&mut old, 10, "SpawnData")
+    tag(&mut new, 10, "SpawnData")
+    tag(&mut new, 10, "entity")
+    text_tag(&mut old, "id", "minecraft:bee")
+    text_tag(&mut new, "id", "minecraft:bee")
+    old.extend(&[0, 0])
+    new.extend(&[0, 0, 0])
+    check(&mut up, true, &old, &new)
+    check(&mut down, true, &new, &old)
+    reject(&mut up, true, &old[0..old.len() - 1])
+}

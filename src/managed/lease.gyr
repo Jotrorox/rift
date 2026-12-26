@@ -1,0 +1,160 @@
+// The keeper speaks only on loopback. The session key is new on every
+// launch. Gyr's authenticated records separate requests from replies. A
+// read-only probe discovers the next sequence. Only a fresh sequence can
+// extend the lease or submit a command. A duplicate gets the same receipt.
+use bytes
+use control
+use crypto.hkdf
+use crypto.storage
+use exec.full.with_timeout
+use hal.timer
+use os.file
+use os.socket
+use os.socket.udp
+
+const ASK: &[u8] = "rift/keeper/request/v1"
+const REPLY: &[u8] = "rift/keeper/reply/v1"
+const PROBE: u8 = 0
+const HEARTBEAT: u8 = 1
+const CONSOLE: u8 = 2
+const STOP: u8 = 3
+const FORCE: u8 = 4
+const PENDING: u8 = 1
+const READY: u8 = 2
+const ENDING: u8 = 3
+const CLEAN: u8 = 4
+const FAILED: u8 = 5
+const PREFIX: usize = 41
+const FRAME: usize = PREFIX + MAX_LINE + storage.OVERHEAD
+const RECORD: usize = 74
+
+static var SECRET: [u8; 32] = [0; 32]
+static var NEXT_COMMAND: u64 = 1
+static var PREVIOUS: [u8; 32] = [0; 32]
+static var LAST_ACCEPTED: bool = false
+static var LEASE_UNTIL: u64 = 0
+static var FORCE_CHILD: bool = false
+
+fn phase() -> u8 {
+    match SERVERS[0].state {
+        State.Starting => PENDING,
+        State.Running => READY,
+        State.Stopping => ENDING,
+        State.Stopped => CLEAN,
+        State.Failed => FAILED,
+    }
+}
+
+fn apply_command(op: u8, data: &[u8]) -> bool {
+    if op == HEARTBEAT { return data.len() == 0 }
+    if op == STOP || op == FORCE {
+        if data.len() != 0 { return false }
+        if phase() == READY || phase() == PENDING || phase() == ENDING { request_stop(0, true) }
+        if op == FORCE { FORCE_CHILD = true }
+        return true
+    }
+    if op != CONSOLE || phase() != READY || data.len() < 2 || data.len() > MAX_LINE || data[data.len() - 1] != 10 { return false }
+    let queue = &mut SERVERS[0].console
+    if data.len() + queue.len() > MAX_QUEUE { return false }
+    queue.extend(data)
+    true
+}
+
+fn receipt(message: &mut [u8], received: usize) -> usize {
+    let n = storage.open_in_place(&SECRET, ASK, &mut message[0..received]).unwrap_or(0)
+    if n < PREFIX { return 0 }
+    let op = message[0]
+    let seq = bytes.get_u64be(message, 1)
+    if seq == 0 {
+        if op != PROBE || n != PREFIX { return 0 }
+    } else if seq == NEXT_COMMAND {
+        LAST_ACCEPTED = apply_command(op, &message[PREFIX..n])
+        for j in 0..32 { PREVIOUS[j] = message[9 + j] }
+        NEXT_COMMAND += 1
+        LEASE_UNTIL = now_ms() + LIVE[0].policy.keep_ms as u64
+    } else if seq != NEXT_COMMAND - 1 || !hkdf.ct_eq(&PREVIOUS, &message[9..PREFIX]) {
+        return 0
+    }
+    // Echo the client's random challenge before publishing any status.
+    message[0] = phase()
+    bytes.set_u64be(message, 1, NEXT_COMMAND)
+    bytes.set_u32be(message, PREFIX, SERVERS[0].pid as u32)
+    message[PREFIX + 4] = if seq == 0 || LAST_ACCEPTED { 1 } else { 0 }
+    let error = &SERVERS[0].error
+    for j in 0..error.len() { message[PREFIX + 5 + j] = error[j] }
+    let size = PREFIX + 5 + error.len()
+    storage.seal(&SECRET, REPLY, &message[0..size], message).unwrap_or(0)
+}
+
+async fn answer(u: &mut udp.Udp) -> bool {
+    var packet: [u8; FRAME + 1] = [0; FRAME + 1]
+    let incoming = match await with_timeout(20.ms(), udp.recv_from(u, &mut packet)) {
+        Ok(Ok(datagram)) => datagram,
+        _ => return false,
+    }
+    if incoming.len > FRAME || !local_address(incoming.peer) { return false }
+    let n = receipt(&mut packet, incoming.len)
+    if n == 0 { return false }
+    let _ = await with_timeout(20.ms(), udp.send_to(u, &packet[0..n], incoming.peer))
+    true
+}
+
+fn announce(u: &udp.Udp, binding: &[u8; 32]) -> bool {
+    SECRET = match storage.generate_key() { Ok(k) => k, Err(_) => return false }
+    let port = match udp.local_addr(u) { Ok(a) => a.port, Err(_) => return false }
+    var data: [u8; RECORD] = [0; RECORD]
+    for j in 0..8 { data[j] = BOOT_VERSION[j] }
+    for j in 0..32 { data[8 + j] = binding[j]; data[40 + j] = SECRET[j] }
+    bytes.set_u16be(&mut data, 72, port)
+    file.write_atomic_mode(&control_file(0, "session"), &data, 0x180).is_ok()
+}
+
+async fn own_world(u: &mut udp.Udp) -> bool {
+    // Do not launch a world when its controller disappeared during setup.
+    let until = now_ms() + 5000
+    while NEXT_COMMAND == 1 && now_ms() < until && control.SIGNALS.load() == 0 { let _ = await answer(u) }
+    if NEXT_COMMAND == 1 || SERVERS[0].stopping || control.SIGNALS.load() != 0 { return false }
+    let m = match file.lstat(&LIVE[0].directory) { Ok(m) => m, Err(_) => return false }
+    if m.kind != file.Kind.Dir || !port_free(0) { return false }
+    SERVERS[0].deadline = now_ms() + LIVE[0].policy.start_ms as u64
+    let clean = await run_child(0, Some(u))
+    await finish_limits(0)
+    SERVERS[0].state = if clean { State.Stopped } else { State.Failed }
+    // Return the real exit status, even to a controller that did not
+    // launch us. If it is gone, never wait indefinitely for the receipt.
+    let end = now_ms() + 1000
+    while now_ms() < end && now_ms() < LEASE_UNTIL {
+        if await answer(u) { break }
+    }
+    clean
+}
+
+pub async fn keeper() -> i32 {
+    let binding = match read_boot() { Some(v) => v, None => return 2 }
+    if private_folder(0).is_err() { return 2 }
+    let owner = match exclusive(0, "owner.lock") { Ok(f) => f, Err(_) => return 2 }
+    let world = match open_world(0) {
+        Ok(d) => d,
+        Err(_) => { let _ = file.close(owner); return 2 }
+    }
+    var status: i32 = 2
+    if file.try_lock(&world).unwrap_or(false) { status = await serve_keeper(&binding) }
+    let _ = file.close(world)
+    let _ = file.close(owner)
+    status
+}
+
+async fn serve_keeper(binding: &[u8; 32]) -> i32 {
+    let socket_ = match udp.bind(socket.localhost(0)) {
+        Ok(u) => u,
+        Err(_) => return 2,
+    }
+    var u = socket_
+    var clean = false
+    if announce(&u, binding) {
+        clean = await own_world(&mut u)
+        let _ = file.remove(&control_file(0, "session"))
+    }
+    udp.close(u)
+    if clean { 0 } else { 1 }
+}

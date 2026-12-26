@@ -1,0 +1,6 @@
+# The Gyr lockfiles record exact bytes of compile-time inputs on every OS.
+* text=auto eol=lf
+*.nbt binary
+*.wasm binary
+*.xz binary
+*.bin binary

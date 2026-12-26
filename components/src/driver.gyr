@@ -1,0 +1,249 @@
+// The guest receives typed values through the Component Model. No guest
+// pointers or lengths are interpreted by the proxy.
+use component_io as ipc
+use os.clock
+use str
+use wasm
+use wasm.rift
+use wasm.wasi
+
+const POLICY: rift.Policy = rift.Policy { callbacks: 128, timeout_ns: 500000000, ..rift.DEFAULT }
+static var NAME: [u8; ..32] = []
+static var START: u64 = 0
+
+fn finish(first: wasi.Step, p: &mut rift.Plugin, app: &wasi.App, w: &mut wasi.Writer) -> Result<(), wasm.Error> {
+    var step = first
+    while let wasi.Step.Host(id) = step {
+        serve(id, &p.instance, app, w)?
+        step = rift.resume(p, app, w)?
+    }
+    if step != wasi.Step.Done { return Err(wasm.Error.State) }
+    Ok(())
+}
+
+fn call(p: &mut rift.Plugin, app: &wasi.App, w: &mut wasi.Writer) -> Result<(), wasm.Error> {
+    wasi.set_clock(&mut p.instance.ctx, clock.monotonic_ns() - START)
+    let step = rift.call(p, app, w)?
+    finish(step, p, app, w)
+}
+
+fn payload(v: wasi.Value) -> Result<wasi.Value, wasm.Error> {
+    match wasi.payload(v)? { Some(item) => Ok(item), None => Err(wasm.Error.Signature) }
+}
+
+fn registration(p: &rift.Plugin, app: &wasi.App) -> Result<(), wasm.Error> {
+    let result = wasi.returned(&p.instance, app)?
+    if rift.phase(p) != rift.Phase.Ready {
+        ipc.start(&mut OUT, ipc.FAIL)
+        ipc.bytes(&mut OUT, wasi.text(payload(result)?)?)
+        return Ok(())
+    }
+    let commands = wasi.field(payload(result)?, "commands")?
+    let n = wasi.count(commands)?
+    if n > 64 || (n > 0 && !rift.enabled(p, "command")) { return Err(wasm.Error.Limit) }
+    ipc.start(&mut OUT, ipc.READY)
+    var mask: u32 = 0
+    let explicit = wasi.count(wasi.field(payload(result)?, "hooks")?)? != 0
+    for i, hook in &ipc.HOOKS {
+        if !explicit && (i == ipc.HTTP || i == ipc.EVENT) { continue }
+        if rift.enabled(p, hook) { mask |= (1 as u32) << (i as u32) }
+    }
+    ipc.number(&mut OUT, mask)
+    ipc.number(&mut OUT, delay(p))
+    ipc.put(&mut OUT, n as u8)
+    for i in 0..n {
+        let c = wasi.item(commands, i)?
+        ipc.bytes(&mut OUT, wasi.text(wasi.field(c, "name")?)?)
+        ipc.bytes(&mut OUT, wasi.text(wasi.field(c, "permission")?)?)
+        ipc.put(&mut OUT, if wasi.boolean(wasi.field(c, "console")?)? { 1 } else { 0 })
+        let suggest = wasi.field(c, "suggest")?
+        let kind = wasi.case(suggest)?
+        ipc.bytes(&mut OUT, kind)
+        if str.eq(kind, "fixed") { write_strings(payload(suggest)?, 32)? }
+        write_strings(wasi.field(c, "aliases")?, 16)?
+    }
+    Ok(())
+}
+
+fn write_strings(list: wasi.Value, limit: usize) -> Result<(), wasm.Error> {
+    let n = wasi.count(list)?
+    if n > limit { return Err(wasm.Error.Limit) }
+    ipc.put(&mut OUT, n as u8)
+    for i in 0..n { ipc.bytes(&mut OUT, wasi.text(wasi.item(list, i)?)?) }
+    Ok(())
+}
+
+fn option(w: &mut wasi.Writer, field: wasi.Slot, s: &[u8]) -> Result<(), wasm.Error> {
+    if s.len() > 0 { wasi.set_text(w, wasi.set_case(w, field, "some")?, s)? }
+    Ok(())
+}
+
+fn begin(p: &mut rift.Plugin, w: &mut wasi.Writer, kind: usize, r: &mut ipc.Reader) -> Result<(), wasm.Error> {
+    if kind == ipc.JOB_DONE { return job_done(p, w, r) }
+    if kind == ipc.CONSOLE {
+        let root = rift.begin(p, w, "command")?
+        let ctx = wasi.at_item(w, root, 0)?
+        wasi.set_bool(w, wasi.at_field(w, ctx, "console")?, true)?
+        wasi.set_text(w, wasi.at_field(w, ctx, "name")?, ipc.read(&IN, r))?
+        option(w, wasi.at_field(w, ctx, "command")?, ipc.read(&IN, r))?
+        return wasi.set_text(w, wasi.at_field(w, ctx, "args")?, ipc.read(&IN, r))
+    }
+    if kind == ipc.TIMER || kind >= ipc.COUNT { return Err(wasm.Error.Signature) }
+    let root = rift.begin(p, w, ipc.HOOKS[kind])?
+    let input = wasi.at_item(w, root, 0)?
+    if kind == ipc.HTTP { return http_request(w, input, r) }
+    if kind == ipc.EVENT {
+        wasi.set_text(w, wasi.at_field(w, input, "subject")?, ipc.read(&IN, r))?
+        return wasi.set_text(w, wasi.at_field(w, input, "payload-json")?, ipc.read(&IN, r))
+    }
+    if kind == ipc.STATUS { return ping(w, input, r) }
+    if kind == ipc.BUS {
+        wasi.set_unsigned(w, wasi.at_field(w, input, "handle")?, ipc.read_wide(&IN, r))?
+        wasi.set_text(w, wasi.at_field(w, input, "subject")?, ipc.read(&IN, r))?
+        wasi.set_bytes(w, wasi.at_field(w, input, "payload")?, ipc.read(&IN, r))?
+        return option(w, wasi.at_field(w, input, "reply")?, ipc.read(&IN, r))
+    }
+    let id = ipc.read_wide(&IN, r)
+    let protocol = ipc.read_number(&IN, r) as i32
+    let listener = ipc.read(&IN, r)
+    let name = ipc.read(&IN, r)
+    let uuid = ipc.read(&IN, r)
+    let host = ipc.read(&IN, r)
+    let ip = ipc.read(&IN, r)
+    let server = ipc.read(&IN, r)
+    let target = ipc.read(&IN, r)
+    let locale = ipc.read(&IN, r)
+    let command = ipc.read(&IN, r)
+    let line = ipc.read(&IN, r)
+    if kind == ipc.ROUTE {
+        wasi.set_text(w, wasi.at_field(w, input, "listener")?, listener)?
+        wasi.set_text(w, wasi.at_field(w, input, "peer-ip")?, ip)?
+        return option(w, wasi.at_field(w, input, "default-backend")?, target)
+    }
+    let ctx = if kind == ipc.CHAT || kind == ipc.DIALOG || kind == ipc.MENU { wasi.at_field(w, input, "ctx")? } else { input }
+    wasi.set_unsigned(w, wasi.at_field(w, ctx, "connection-id")?, id)?
+    wasi.set_signed(w, wasi.at_field(w, ctx, "protocol")?, protocol as i64)?
+    wasi.set_text(w, wasi.at_field(w, ctx, "listener")?, listener)?
+    wasi.set_text(w, wasi.at_field(w, ctx, "name")?, name)?
+    wasi.set_text(w, wasi.at_field(w, ctx, "uuid")?, uuid)?
+    wasi.set_text(w, wasi.at_field(w, ctx, "hostname")?, host)?
+    wasi.set_text(w, wasi.at_field(w, ctx, "peer-ip")?, ip)?
+    option(w, wasi.at_field(w, ctx, "server")?, server)?
+    option(w, wasi.at_field(w, ctx, "language")?, locale)?
+    option(w, wasi.at_field(w, ctx, if kind == ipc.LOGIN || kind == ipc.INITIAL { "default-server" } else { "target" })?, target)?
+    option(w, wasi.at_field(w, ctx, "command")?, command)?
+    if kind == ipc.COMMAND || kind == ipc.SUGGEST { wasi.set_text(w, wasi.at_field(w, ctx, "args")?, line)? }
+    if kind == ipc.SUGGEST {
+        wasi.set_text(w, wasi.at_field(w, ctx, "word")?, ipc.read(&IN, r))?
+        wasi.set_unsigned(w, wasi.at_field(w, ctx, "position")?, ipc.read_number(&IN, r) as u64)?
+    }
+    if kind == ipc.TRANSFER || kind == ipc.LEAVE || kind == ipc.KICK { option(w, wasi.at_field(w, ctx, "reason")?, line)? }
+    if kind == ipc.SWITCH {
+        let some = wasi.set_case(w, wasi.at_field(w, ctx, "success")?, "some")?
+        wasi.set_bool(w, some, true)?
+    }
+    if kind == ipc.CHAT {
+        wasi.set_text(w, wasi.at_field(w, input, "text")?, line)?
+        if command.len() > 0 {
+            let _ = wasi.set_case(w, wasi.at_field(w, input, "kind")?, "command")?
+            let args = str.trim(&line[command.len()..line.len()])
+            wasi.set_text(w, wasi.at_field(w, ctx, "args")?, args)?
+        }
+    }
+    if kind == ipc.MENU || kind == ipc.DIALOG { ui_event(w, input, kind, r)? }
+    Ok(())
+}
+
+fn ui_event(w: &mut wasi.Writer, input: wasi.Slot, kind: usize, r: &mut ipc.Reader) -> Result<(), wasm.Error> {
+    if kind == ipc.DIALOG {
+        wasi.set_text(w, wasi.at_field(w, input, "action")?, ipc.read(&IN, r))?
+        wasi.set_text(w, wasi.at_field(w, input, "values-json")?, ipc.read(&IN, r))?
+        return option(w, wasi.at_field(w, input, "payload-json")?, ipc.read(&IN, r))
+    }
+    wasi.set_text(w, wasi.at_field(w, input, "menu")?, ipc.read(&IN, r))?
+    wasi.set_text(w, wasi.at_field(w, input, "kind")?, ipc.read(&IN, r))?
+    let fields: [&[u8]; 6] = ["action", "click", "text", "reason", "payload-json", "state-json"]
+    for field in &fields { option(w, wasi.at_field(w, input, field)?, ipc.read(&IN, r))? }
+    let keys: [&[u8]; 2] = ["slot", "key"]
+    for key in &keys {
+        let n = ipc.read_number(&IN, r)
+        if n == 0xffffffff { continue }
+        let some = wasi.set_case(w, wasi.at_field(w, input, key)?, "some")?
+        wasi.set_unsigned(w, some, n as u64)?
+    }
+    Ok(())
+}
+
+fn result(p: &rift.Plugin, app: &wasi.App, kind: usize) -> Result<(), wasm.Error> {
+    ipc.start(&mut OUT, ipc.RESULT)
+    ipc.number(&mut OUT, delay(p))
+    if kind == ipc.HTTP { return http_response(wasi.returned(&p.instance, app)?) }
+    if kind == ipc.STATUS { return status(wasi.returned(&p.instance, app)?) }
+    if kind == ipc.SUGGEST { return choices(wasi.returned(&p.instance, app)?) }
+    if kind == ipc.JOIN || kind == ipc.LEAVE || kind == ipc.SWITCH || (kind >= ipc.BUS && kind != ipc.CONSOLE) {
+        ipc.put(&mut OUT, ipc.CONTINUE)
+        return Ok(())
+    }
+    let decision = wasi.returned(&p.instance, app)?
+    let tag = wasi.case(decision)?
+    if str.eq(tag, "default") || str.eq(tag, "continue") { ipc.put(&mut OUT, ipc.CONTINUE) } else if str.eq(tag, "server") || str.eq(tag, "backend") || str.eq(tag, "queue") {
+        ipc.put(&mut OUT, if str.eq(tag, "queue") { ipc.QUEUE } else { ipc.SERVER })
+        ipc.bytes(&mut OUT, wasi.text(payload(decision)?)?)
+    } else if str.eq(tag, "reject") {
+        ipc.put(&mut OUT, ipc.DENY)
+        let reason = match wasi.payload(payload(decision)?)? { Some(v) => wasi.text(v)?, None => "Connection rejected" }
+        ipc.bytes(&mut OUT, reason)
+    } else if str.eq(tag, "message") || str.eq(tag, "deny") {
+        ipc.put(&mut OUT, if str.eq(tag, "message") { ipc.MESSAGE } else { ipc.DENY })
+        var text: [u8; >..] = []
+        encode_text(payload(decision)?, &mut text)?
+        ipc.bytes(&mut OUT, &text)
+    } else if str.eq(tag, "leave-queue") { ipc.put(&mut OUT, ipc.LEAVE_QUEUE) } else { return Err(wasm.Error.Signature) }
+    Ok(())
+}
+
+fn run(code: &wasi.Linked, name: &[u8], config: &[u8]) -> Result<(), wasm.Error> {
+    NAME.extend(name)
+    START = clock.monotonic_ns()
+    // A module initializer can already call imports, reusing the input frame.
+    var settings: [u8; >..] = []
+    settings.extend(config)
+    let app = wasi.app(code)
+    var p = rift.create()
+    var buffer: [u8; >..<] = []
+    var w = wasi.writer(&mut buffer, &app)
+    let first = rift.start(&mut p, &app, &POLICY, WORKER)?
+    finish(first, &mut p, &app, &mut w)?
+    if WORKER { return jobs(&mut p, &app, &mut w, &settings) }
+    let init = rift.begin(&mut p, &mut w, "init")?
+    wasi.set_text(&mut w, wasi.at_item(&w, init, 0)?, &settings)?
+    call(&mut p, &app, &mut w)?
+    registration(&p, &app)?
+    if !send() || rift.phase(&p) != rift.Phase.Ready { return Ok(()) }
+    while receive() {
+        var r = ipc.reader()
+        let op = ipc.byte(&IN, &mut r)
+        var kind = ipc.TIMER
+        if op == ipc.STOP {
+            let stop = rift.begin(&mut p, &mut w, "shutdown")?
+            wasi.set_text(&mut w, wasi.at_item(&w, stop, 0)?, "Rift stopped")?
+            return call(&mut p, &app, &mut w)
+        } else if op == ipc.ACTIVATE {
+            if !activate() { return Err(wasm.Error.Host) }
+        } else if op == ipc.TICK {
+            if let Some(handle) = tick() {
+                let t = rift.begin(&mut p, &mut w, "timer")?
+                wasi.set_unsigned(&mut w, wasi.at_item(&w, t, 0)?, handle)?
+                call(&mut p, &app, &mut w)?
+            }
+        } else if op == ipc.CALL {
+            kind = ipc.byte(&IN, &mut r) as usize
+            begin(&mut p, &mut w, kind, &mut r)?
+            if !ipc.done(&IN, &r) { return Err(wasm.Error.Signature) }
+            call(&mut p, &app, &mut w)?
+        } else { return Err(wasm.Error.Signature) }
+        result(&p, &app, kind)?
+        if !send() { return Err(wasm.Error.Limit) }
+    }
+    Ok(())
+}

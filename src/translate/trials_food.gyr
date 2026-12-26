@@ -1,0 +1,175 @@
+// From 1.21.2 food, consumable and use_remainder are separate patches.
+// Capture deferred source offsets only. A second visit converts the optional
+// remainder stack in place without retaining any slices across a resize.
+use wire
+
+struct TrialsFood {
+    nutrition: usize,
+    end: usize,
+    seconds: usize,
+    effects: usize,
+    remainder: usize,
+}
+
+fn trials_nutrition(r: &mut Reader) {
+    let _ = vint(r)
+    skip(r, 4)
+    let _ = flag(r)
+}
+
+#[recursive(max_depth = 144)]
+fn trials_food(r: &mut Reader, depth: usize) {
+    trials_nutrition(r)
+    if r.source >= 768 { return }
+    skip(r, 4)
+    let p = r.at
+    if r.source == 767 && flag(r) {
+        let outer = r.suppress
+        r.suppress = true
+        trials_stack(r, depth + 1)
+        r.suppress = outer
+    }
+    if r.source == 766 { replace(r, p, &[0]) } else if r.target == 766 { replace(r, p, &[]) }
+    for _i in 0..count(r) {
+        mob_effect(r)
+        skip(r, 4)
+        if r.bad { return }
+    }
+}
+
+#[recursive(max_depth = 144)]
+fn trials_split_food(r: &mut Reader, item: i32, depth: usize) -> usize {
+    if r.suppress {
+        trials_food(r, depth)
+        return 0
+    }
+    trials_nutrition(r)
+    let seconds = r.at
+    skip(r, 4)
+    let has_remainder = flag(r)
+    let remainder = r.at
+    if has_remainder {
+        r.suppress = true
+        trials_stack(r, depth + 1)
+        r.suppress = false
+    }
+    if r.bad { return 0 }
+    flush_to(r, seconds)
+    r.out.push(22)
+    r.out.extend(&r.bytes[seconds..seconds + 4])
+    let drink = item == 914 || item == 998 || item == 1224 || item == 1331
+    r.out.push(if drink { 2 } else { 1 })
+    wire.put_varint(r.out, if drink { 595 } else { 596 })
+    r.out.push(1)
+    r.mark = r.at
+    let effects = count(r)
+    for _i in 0..effects {
+        flush_to(r, r.at)
+        // Each old effect carries an independent application chance.
+        r.out.extend(&[0, 1])
+        mob_effect(r)
+        skip(r, 4)
+        if r.bad { return 0 }
+    }
+    if has_remainder {
+        flush_to(r, r.at)
+        r.out.push(23)
+        trials_remainder(r, remainder, depth)
+        return 2
+    }
+    1
+}
+
+#[recursive(max_depth = 144)]
+fn trials_defer_food(r: &mut Reader, food: &mut TrialsFood, kind: i32, depth: usize) {
+    let outer = r.suppress
+    r.suppress = true
+    if kind == 21 {
+        food.nutrition = r.at
+        trials_nutrition(r)
+        food.end = r.at
+    } else if kind == 22 {
+        food.seconds = r.at
+        skip(r, 4)
+        let _ = vint(r)
+        sound_event(r)
+        let _ = flag(r)
+        food.effects = r.at
+        for _i in 0..count(r) {
+            consume_effect(r)
+            if r.bad { break }
+        }
+    } else {
+        food.remainder = r.at
+        trials_stack(r, depth + 1)
+    }
+    r.suppress = outer
+}
+
+#[recursive(max_depth = 144)]
+fn trials_remainder(r: &mut Reader, start: usize, depth: usize) {
+    let resume = r.at
+    r.at = start
+    r.mark = start
+    trials_stack(r, depth + 1)
+    flush_to(r, r.at)
+    r.at = resume
+    r.mark = resume
+}
+
+#[recursive(max_depth = 144)]
+fn trials_merge_food(r: &mut Reader, food: &TrialsFood, depth: usize) {
+    flush_to(r, r.at)
+    r.out.push(20)
+    r.out.extend(&r.bytes[food.nutrition..food.end])
+    if food.seconds == 0 { r.out.extend(&[63, 204, 204, 205]) } else {
+        r.out.extend(&r.bytes[food.seconds..food.seconds + 4])
+    }
+    if food.remainder == 0 { r.out.push(0) } else {
+        r.out.push(1)
+        trials_remainder(r, food.remainder, depth)
+    }
+    if food.effects == 0 {
+        r.out.push(0)
+        return
+    }
+    let pos = reserve(r, r.at)
+    let resume = r.at
+    r.at = food.effects
+    r.suppress = true
+    var kept: usize = 0
+    for _i in 0..count(r) {
+        if r.at >= r.end || r.bad {
+            r.bad = true
+            break
+        }
+        if r.bytes[r.at] != 0 {
+            consume_effect(r)
+            continue
+        }
+        skip(r, 1)
+        let effects = count(r)
+        let begin = r.at
+        for _j in 0..effects {
+            mob_effect(r)
+            if r.bad { break }
+        }
+        let probability = r.at
+        skip(r, 4)
+        if r.bad { break }
+        r.at = begin
+        for _j in 0..effects {
+            let effect = r.at
+            mob_effect(r)
+            if r.bad { break }
+            r.out.extend(&r.bytes[effect..r.at])
+            r.out.extend(&r.bytes[probability..probability + 4])
+            kept += 1
+        }
+        skip(r, 4)
+        if r.bad { break }
+    }
+    r.suppress = false
+    r.at = resume
+    finish_count(r, pos, kept)
+}

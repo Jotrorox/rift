@@ -1,0 +1,137 @@
+// The 1.21.5 to 1.21.8 vanilla registry differences fit in a few ranges.
+// Normalize through 1.21.6 so the two separate disc additions compose.
+enum Registry { Plain, Item, Sound, Block, BlockState, Entity, Stat, Effect }
+
+fn item(source: i32, target: i32, value: i32) -> i32 {
+    let size: i32 = if source == 770 { 1396 } else if source == 771 { 1415 } else { 1416 }
+    if value < 0 || value >= size { return -1 }
+    var id = value
+    if source == 772 {
+        // Lava Chicken -> Creator
+        if id == 1256 { id = 1253 } else if id > 1256 { id -= 1 }
+    }
+    if source == 770 {
+        id += if id >= 1250 { 19 } else if id >= 1094 { 18 } else if id >= 801 { 17 } else if id >= 619 { 1 } else { 0 }
+    }
+    if target == 772 && id >= 1256 { return id + 1 }
+    if target != 770 { return id }
+    if id == 619 { return 87 }                   // dried ghast -> heavy core
+    if id >= 802 && id <= 817 { return 800 }     // harness -> saddle
+    if id == 1111 { return 1093 }                // happy ghast -> ghast egg
+    if id == 1268 { return 1248 }                // Tears -> Pigstep
+    id - (if id > 1268 { 19 } else if id > 1111 { 18 } else if id > 817 { 17 } else if id > 619 { 1 } else { 0 })
+}
+
+// Each (first sound ID, signed offset) range ends at the next first ID.
+// These include renamed sounds, the closest available equivalent of new
+// events and intentionally_empty for sounds with no useful counterpart.
+static SOUNDS_UP: [i32; 34] = [
+    0, 0, 452, 8, 457, 9, 618, 13, 686, 17, 717, 21, 745, 22, 816, 24,
+    817, 22, 818, 23, 831, 24, 927, 25, 1179, -176, 1180, 24, 1231, -766, 1232, 23, 1273, 24,
+]
+static SOUNDS_DOWN: [i32; 72] = [
+    0, 0, 452, -278, 453, -275, 454, -279, 455, 523, 456, 522, 457, -280, 458, -281,
+    459, 519, 460, -8, 465, 766, 466, -9, 627, -15, 630, 348, 631, -13, 699, -87,
+    702, 276, 703, -17, 734, -664, 735, -658, 736, -663, 737, -664, 738, -21,
+    766, -689, 767, -22, 840, -24, 841, -23, 854, -777, 855, -24, 951, -34,
+    952, -25, 1204, -24, 1255, -23, 1296, -25, 1297, -24, 1726, -1649,
+]
+
+fn shift(ids: &[i32], value: i32) -> i32 {
+    var lo: usize = 0
+    var hi = ids.len() / 2
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if ids[mid * 2] <= value { lo = mid } else { hi = mid }
+    }
+    value + ids[lo * 2 + 1]
+}
+
+fn sound(source: i32, target: i32, value: i32) -> i32 {
+    let size: i32 = if source == 770 { 1702 } else if source == 771 { 1727 } else { 1728 }
+    if value < 0 || value >= size { return -1 }
+    var id = value
+    if source == 772 {
+        if id == 939 { id = 948 } else if id > 939 { id -= 1 }
+    } else if source == 770 { id = shift(&SOUNDS_UP, id) }
+    if target == 772 && id >= 939 { return id + 1 }
+    if target == 770 { return shift(&SOUNDS_DOWN, id) }
+    id
+}
+
+fn block_state(source: i32, target: i32, id: i32) -> i32 {
+    if id < 0 || id >= (if source == 770 { 27914 } else { 27946 }) { return -1 }
+    if id < 13826 { return id }
+    if source == 770 { return id + 32 }
+    if target != 770 { return id }
+    // Preserve waterlogging on the heavy core stand-in for a dried ghast.
+    if id < 13858 { 27742 + (id & 1) } else { id - 32 }
+}
+
+fn inserted(source: i32, target: i32, id: i32, size: i32, at: i32, fallback: i32) -> i32 {
+    if id < 0 || id >= (if source == 770 { size } else { size + 1 }) { return -1 }
+    if id < at { return id }
+    if source == 770 { return id + 1 }
+    if target != 770 { return id }
+    if id == at { fallback } else { id - 1 }
+}
+
+fn remap(r: &Reader, kind: Registry, id: i32) -> i32 {
+    if clocks_pair(r.source, r.target) { return clocks_id(r.source, kind, id) }
+    if spring_pair(r.source, r.target) { return spring_id(r.source, kind, id) }
+    if r.source == 777 || r.target == 777 { return poplar_id(r.source, r.target, kind, id) }
+    if r.source >= 766 && r.source <= 769 && r.target >= 766 && r.target <= 769 { return trials_id(r.source, r.target, kind, id) }
+    if caves_pair(r.source, r.target) { return caves_id(r.source, kind, id) }
+    if r.source >= 775 { return sulfur_id(r.source, kind, id) }
+    if (r.source < 773) != (r.target < 773) { return copper_id(r.source, r.target, kind, id) }
+    if r.source >= 773 { return mount_id(r.source, kind, id) }
+    if r.source >= 735 && r.source <= 754 { return nether_id(r.source, kind, id) }
+    if r.source >= 477 && r.source <= 578 {
+        if (r.source < 573) == (r.target < 573) { return id }
+        return honey_id(r.source, kind, id)
+    }
+    if r.source <= 404 {
+        return match kind {
+            Registry.Item => coral_id(r.source, r.target, id, false),
+            Registry.Block => coral_id(r.source, r.target, id, true),
+            Registry.BlockState => coral_state(r.source, r.target, id),
+            _ => id,
+        }
+    }
+    modern_id(r.source, r.target, kind, id)
+}
+
+fn modern_id(source: i32, target: i32, kind: Registry, id: i32) -> i32 {
+    match kind {
+        Registry.Plain | Registry.Effect => id,
+        Registry.Item => item(source, target, id),
+        Registry.Sound => sound(source, target, id),
+        Registry.Block => inserted(source, target, id, 1104, 715, 1095),
+        Registry.BlockState => block_state(source, target, id),
+        Registry.Entity => inserted(source, target, id, 150, 56, 55),
+        Registry.Stat => inserted(source, target, id, 75, 17, 12),
+    }
+}
+
+fn registry_id(r: &mut Reader, kind: Registry, holder: bool = false) -> i32 {
+    let start = r.at
+    let raw = vint(r)
+    if r.bad || raw < 0 {
+        r.bad = true
+        return 0
+    }
+    if holder && raw == 0 {
+        // An inline sound event carries the name and optional fixed range.
+        let _ = string(r)
+        if flag(r) { skip(r, 4) }
+        return 0
+    }
+    let base: i32 = if holder { 1 } else { 0 }
+    let id = raw - base
+    let mapped = remap(r, kind, id)
+    if mapped < 0 { r.bad = true } else if mapped != id { replace_id(r, start, mapped + base) }
+    id
+}
+
+fn item_id(r: &mut Reader) { let _ = registry_id(r, Registry.Item) }
+fn sound_event(r: &mut Reader) { let _ = registry_id(r, Registry.Sound, true) }

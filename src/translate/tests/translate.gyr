@@ -1,0 +1,334 @@
+use translate
+use wire
+use str
+
+#[test]
+fn translation_protocols() {
+    assert(translate.version("1.8.9").unwrap() == 47)
+    assert(translate.version("1.21.8").unwrap() == 772)
+    assert(translate.version("772").unwrap() == 772)
+    assert(translate.version("1.21.7").unwrap() == 772)
+    assert(translate.version("1.21.12").is_none())
+    assert(translate.supports(335, 340))
+    assert(!translate.supports(47, 777))
+    assert(!translate.supports(5000, 5000))
+}
+
+#[test]
+fn translation_keep_alive() {
+    var t = translate.new(335, 340)
+    var out: [u8; >..] = []
+    let value: [u8; 9] = [31, 123, 75, 4, 3, 0, 1, 2, 0]
+    translate.rewrite(&mut t, &value, true, translate.PLAY, &mut out).unwrap()
+    assert(str.eq(&out, &[31, 255, 255, 255, 255, 15]))
+    var reply: [u8; >..] = []
+    translate.rewrite(&mut t, &[12, 255, 255, 255, 255, 15], false, translate.PLAY, &mut reply).unwrap()
+    assert(str.eq(&reply, &[11, 123, 75, 4, 3, 0, 1, 2, 0]))
+    var duplicate: [u8; >..] = []
+    translate.rewrite(&mut t, &[12, 255, 255, 255, 255, 15], false, translate.PLAY, &mut duplicate).unwrap()
+    assert(duplicate.len() == 0)
+}
+
+fn check_translation(t: &mut translate.State, down: bool, packet: &[u8], expected: &[u8]) {
+    var out: [u8; >..] = []
+    translate.rewrite(t, packet, down, translate.PLAY, &mut out).unwrap()
+    assert(str.eq(&out, expected))
+}
+
+fn reject_translation(t: &mut translate.State, down: bool, packet: &[u8]) {
+    var out: [u8; >..] = []
+    assert(translate.rewrite(t, packet, down, translate.PLAY, &mut out).is_err())
+}
+
+#[test]
+fn translation_twelve_recipes_and_ids() {
+    var older = translate.new(335, 338)
+    check_translation(&mut older, true, &[43, 1, 2], &[])
+    check_translation(&mut older, true, &[44, 1, 2], &[43, 1, 2])
+    check_translation(&mut older, false, &[1, 1], &[])
+    check_translation(&mut older, false, &[2, 1], &[1, 1])
+    check_translation(&mut older, false, &[18, 1], &[17, 1])
+    check_translation(&mut older, false, &[19, 1], &[19, 1])
+    var newer = translate.new(340, 335)
+    check_translation(&mut newer, true, &[43, 2], &[44, 2])
+    check_translation(&mut newer, false, &[18, 1], &[])
+    check_translation(&mut newer, false, &[17, 1], &[18, 1])
+    check_translation(&mut newer, true, &[31, 255, 255, 255, 255, 15], &[31, 255, 255, 255, 255, 255, 255, 255, 255])
+    check_translation(&mut newer, false, &[11, 255, 255, 255, 255, 255, 255, 255, 255], &[12, 255, 255, 255, 255, 15])
+    check_translation(&mut newer, false, &[11, 0, 0, 0, 1, 255, 255, 255, 255], &[])
+    reject_translation(&mut newer, true, &[31, 128])
+    reject_translation(&mut newer, false, &[11, 0, 0, 0, 1])
+}
+
+#[test]
+fn translation_book_tracks_hand() {
+    var older = translate.new(751, 754)
+    check_translation(&mut older, true, &[63, 4], &[63, 4])
+    check_translation(&mut older, false, &[12, 0, 0, 0], &[12, 0, 0, 4])
+    check_translation(&mut older, false, &[37, 0, 8], &[37, 0, 8])
+    check_translation(&mut older, false, &[12, 1, 1, 1, 0, 1, 0], &[12, 1, 1, 1, 0, 1, 8])
+    check_translation(&mut older, false, &[12, 1, 1, 1, 10, 0, 0, 8, 0, 1, 65, 0, 1, 66, 0, 1, 1], &[12, 1, 1, 1, 10, 0, 0, 8, 0, 1, 65, 0, 1, 66, 0, 1, 40])
+    reject_translation(&mut older, false, &[12, 0, 0, 2])
+    reject_translation(&mut older, false, &[12, 0, 0])
+    reject_translation(&mut older, false, &[12, 1, 1, 1, 10, 0, 0, 8, 0, 1, 65, 0, 1, 66, 1, 1])
+    var newer = translate.new(754, 751)
+    check_translation(&mut newer, false, &[12, 0, 1, 40], &[12, 0, 1, 1])
+    check_translation(&mut newer, false, &[12, 0, 1, 8], &[12, 0, 1, 0])
+}
+
+#[test]
+fn translation_trades_and_blocks() {
+    var older = translate.new(480, 498)
+    check_translation(&mut older, true, &[92, 0, 1, 2, 3, 4, 5, 6, 7, 128, 1, 2, 1], &[])
+    check_translation(&mut older, true, &[92, 0, 1, 2, 3, 4, 5, 6, 7, 128, 1, 2, 0], &[11, 0, 1, 2, 3, 4, 5, 6, 7, 128, 1])
+    reject_translation(&mut older, true, &[92, 0, 1, 2, 3, 4, 5, 6, 7, 128, 1, 2])
+    check_translation(&mut older, true, &[39, 1, 0, 3, 2, 1, 1], &[39, 1, 0, 3, 2, 1])
+    var newer = translate.new(498, 480)
+    var old: [u8; >..] = [39, 1, 1, 1, 5, 1, 0, 1, 7, 1, 0, 0, 1]
+    var new: [u8; >..] = []
+    let blank: [u8; 20] = [0; 20]
+    old.extend(&blank)
+    new.extend(&old)
+    old.extend(&[3, 2, 1])
+    new.extend(&[0, 0, 0, 0, 3, 2, 1, 0])
+    check_translation(&mut newer, true, &old, &new)
+    check_translation(&mut older, true, &new, &old)
+    reject_translation(&mut older, true, &old)
+}
+
+#[test]
+fn translation_nested_items() {
+    var up = translate.new(772, 771)
+    // 700 with a container, pot decorations, repair materials and damage.
+    // 1256 in the damage payload is a number, not a registry ID.
+    let old: [u8; ..64] = [20, 0, 7, 0, 36, 1, 188, 5, 4, 0, 66, 3, 1, 232, 9, 0, 0, 0, 1, 231, 9, 0, 0, 65, 4, 148, 10, 1, 148, 10, 1, 29, 3, 232, 9, 5, 3, 232, 9]
+    let new: [u8; ..64] = [20, 0, 7, 0, 36, 1, 188, 5, 4, 0, 66, 3, 1, 233, 9, 0, 0, 0, 1, 231, 9, 0, 0, 65, 4, 149, 10, 1, 149, 10, 1, 29, 3, 233, 9, 5, 3, 232, 9]
+    check_translation(&mut up, true, &old, &new)
+    var down = translate.new(771, 772)
+    check_translation(&mut down, true, &new, &old)
+    for i in 0..old.len() { reject_translation(&mut up, true, &old[0..i]) }
+    reject_translation(&mut up, true, &[89, 1, 135, 11, 0, 0])
+    reject_translation(&mut up, true, &[89, 1, 1, 1, 0, 96])
+    var nested: [u8; >..] = [89]
+    for _i in 0..40 { nested.extend(&[1, 1, 1, 0, 41, 1]) }
+    nested.extend(&[1, 1, 0, 0])
+    reject_translation(&mut up, true, &nested)
+}
+
+#[test]
+fn translation_creative_and_clicks() {
+    var up = translate.new(772, 771)
+    // Creative slots length-prefix components. Inserted item 1256 maps
+    // to the stand-in (1253) while 1257 maps to 1256.
+    check_translation(&mut up, false,
+        &[55, 0, 44, 1, 188, 5, 1, 0, 66, 11, 2, 1, 232, 9, 0, 0, 1, 233, 9, 0, 0],
+        &[55, 0, 44, 1, 188, 5, 1, 0, 66, 11, 2, 1, 229, 9, 0, 0, 1, 232, 9, 0, 0])
+    reject_translation(&mut up, false, &[55, 0, 44, 1, 188, 5, 1, 0, 66, 10, 2, 1, 232, 9, 0, 0, 1, 233, 9, 0, 0])
+    check_translation(&mut up, false,
+        &[17, 0, 3, 0, 36, 0, 0, 1, 0, 36, 0, 1, 233, 9, 1, 1, 3, 18, 52, 86, 120, 0],
+        &[17, 0, 3, 0, 36, 0, 0, 1, 0, 36, 0, 1, 232, 9, 1, 1, 3, 18, 52, 86, 120, 0])
+}
+
+#[test]
+fn translation_sounds_entities_recipes() {
+    var up = translate.new(772, 771)
+    let zeros: [u8; 28] = [0; 28]
+    var sound: [u8; >..] = [110, 172, 7, 0] // 939 plus one
+    sound.extend(&zeros)
+    var newer: [u8; >..] = [110, 173, 7, 0]
+    newer.extend(&zeros)
+    check_translation(&mut up, true, &sound, &newer)
+    var inline: [u8; >..] = [110, 0]
+    wire.put_string(&mut inline, "minecraft:custom.sound")
+    inline.extend(&[1, 65, 0, 0, 0, 0])
+    inline.extend(&zeros)
+    check_translation(&mut up, true, &inline, &inline)
+    check_translation(&mut up, true,
+        &[92, 42, 8, 7, 1, 148, 10, 0, 0, 9, 18, 2, 46, 1, 148, 10, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0, 10, 30, 0, 2, 1, 1, 120, 1, 8, 0, 1, 120, 0, 11, 2, 255, 255, 1, 255],
+        &[92, 42, 8, 7, 1, 149, 10, 0, 0, 9, 18, 2, 46, 1, 149, 10, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0, 10, 30, 0, 2, 1, 1, 120, 1, 8, 0, 1, 120, 0, 11, 2, 255, 255, 1, 255])
+    check_translation(&mut up, true, &[56, 1, 0, 1, 2, 232, 9, 3, 1, 232, 9, 0, 0, 0], &[56, 1, 0, 1, 2, 233, 9, 3, 1, 233, 9, 0, 0, 0])
+    reject_translation(&mut up, true, &[92, 42, 8, 35, 255])
+    reject_translation(&mut up, true, &[92, 42, 8, 7, 0])
+}
+
+fn append_tag(out: &mut [u8; >..], name: &[u8], id: i32) {
+    wire.put_string(out, name)
+    wire.put_varint(out, 1)
+    wire.put_string(out, "minecraft:test")
+    wire.put_varint(out, 2)
+    wire.put_varint(out, id)
+    wire.put_varint(out, 3)
+}
+
+#[test]
+fn translation_configuration_tags() {
+    var up = translate.new(772, 771)
+    var source: [u8; >..] = [13, 3]
+    append_tag(&mut source, "minecraft:block", 1256)
+    append_tag(&mut source, "minecraft:item", 1256)
+    append_tag(&mut source, "minecraft:sound_event", 939)
+    var expected: [u8; >..] = [13, 3]
+    append_tag(&mut expected, "minecraft:block", 1256)
+    append_tag(&mut expected, "minecraft:item", 1257)
+    append_tag(&mut expected, "minecraft:sound_event", 940)
+    var out: [u8; >..] = []
+    translate.rewrite(&mut up, &source, true, translate.CONFIG, &mut out).unwrap()
+    assert(str.eq(&out, &expected))
+}
+
+fn nbt_s(out: &mut [u8; >..], name: &[u8]) {
+    out.push(0)
+    out.push(name.len() as u8)
+    out.extend(name)
+}
+
+fn registry_song(out: &mut [u8; >..], old: bool) {
+    out.push(7)
+    wire.put_string(out, "minecraft:jukebox_song")
+    out.push(1)
+    wire.put_string(out, "minecraft:lava_chicken")
+    out.extend(&[1, 10])
+    out.push(if old { 10 } else { 8 })
+    nbt_s(out, "sound_event")
+    if old {
+        out.push(8)
+        nbt_s(out, "sound_id")
+    }
+    nbt_s(out, "minecraft:music_disc.lava_chicken")
+    if old { out.push(0) }
+    out.push(9)
+    nbt_s(out, "items")
+    out.extend(&[8, 0, 0, 0, 2])
+    if old { nbt_s(out, "minecraft:music_disc_creator") } else { nbt_s(out, "minecraft:music_disc_lava_chicken") }
+    nbt_s(out, "minecraft:stick")
+    out.push(0)
+}
+
+#[test]
+fn translation_configuration_registry() {
+    var down = translate.new(771, 772)
+    var source: [u8; >..] = []
+    var expected: [u8; >..] = []
+    registry_song(&mut source, false)
+    registry_song(&mut expected, true)
+    var out: [u8; >..] = []
+    translate.rewrite(&mut down, &source, true, translate.CONFIG, &mut out).unwrap()
+    assert(str.eq(&out, &expected))
+    for i in 0..source.len() {
+        var prefix: [u8; >..] = []
+        assert(translate.rewrite(&mut down, &source[0..i], true, translate.CONFIG, &mut prefix).is_err())
+    }
+}
+
+fn append_dimension(out: &mut [u8; >..], modern: bool) {
+    out.extend(&[10, 0, 0, 8])
+    nbt_s(out, "infiniburn")
+    if modern { nbt_s(out, "#minecraft:infiniburn_overworld") } else { nbt_s(out, "minecraft:infiniburn_overworld") }
+    out.push(0)
+}
+
+fn world_packet(out: &mut [u8; >..], modern: bool, join: bool) {
+    if join {
+        out.extend(&[38, 0, 0, 0, 1, 0, 0, 255, 1])
+        wire.put_string(out, "minecraft:overworld")
+        append_dimension(out, modern)
+    } else { out.push(61) }
+    append_dimension(out, modern)
+    wire.put_string(out, "minecraft:overworld")
+    out.extend(&[0, 1, 2, 3, 4, 5, 6, 7])
+    if join { out.extend(&[100, 12, 10, 0, 1, 0, 0]) } else { out.extend(&[0, 255, 0, 0, 1]) }
+}
+
+#[test]
+fn translation_dimension_and_effects() {
+    var up = translate.new(758, 757)
+    var down = translate.new(757, 758)
+    for i in 0..2 {
+        var old: [u8; >..] = []
+        var new: [u8; >..] = []
+        world_packet(&mut old, false, i == 0)
+        world_packet(&mut new, true, i == 0)
+        check_translation(&mut up, true, &old, &new)
+        check_translation(&mut down, true, &new, &old)
+        for n in 0..old.len() { reject_translation(&mut up, true, &old[0..n]) }
+    }
+    check_translation(&mut up, true, &[59, 42, 128], &[59, 42, 128, 1])
+    check_translation(&mut down, true, &[101, 42, 128, 1, 3, 128, 10, 7], &[101, 42, 128, 3, 128, 10, 7])
+    reject_translation(&mut down, true, &[59, 42, 128, 2])
+    var tags: [u8; >..] = []
+    translate.rewrite(&mut up, &[103, 0], true, translate.PLAY, &mut tags).unwrap()
+    assert(tags.len() > 1000 && tags[1] == 2)
+    var old_tags: [u8; >..] = []
+    translate.rewrite(&mut down, &tags, true, translate.PLAY, &mut old_tags).unwrap()
+    assert(old_tags.len() < 100 && old_tags[1] == 1)
+}
+
+#[test]
+fn translation_window_and_removals() {
+    var up = translate.new(756, 755)
+    var down = translate.new(755, 756)
+    check_translation(&mut up, true, &[22, 255, 255, 255, 1, 135, 1, 1, 0], &[22, 255, 0, 255, 255, 1, 135, 1, 1, 0])
+    check_translation(&mut up, true, &[20, 0, 0, 1, 0], &[20, 0, 0, 1, 0, 1, 135, 1, 1, 0])
+    reject_translation(&mut up, true, &[20, 0, 255, 255])
+    check_translation(&mut down, true, &[22, 3, 9, 0, 0, 0], &[22, 3, 0, 0, 0])
+    check_translation(&mut down, false,
+        &[8, 3, 0, 5, 1, 0, 1, 0, 5, 0, 1, 1, 2, 0],
+        &[8, 3, 9, 0, 5, 1, 0, 1, 0, 5, 0, 1, 1, 2, 0])
+    check_translation(&mut up, false,
+        &[8, 3, 9, 0, 5, 1, 0, 1, 0, 5, 0, 1, 1, 2, 0],
+        &[8, 3, 0, 5, 1, 0, 1, 0, 5, 0, 1, 1, 2, 0])
+    check_translation(&mut up, true, &[58, 42], &[58, 1, 42])
+    var slots: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut down, &[20, 0, 0, 1, 0, 1, 135, 1, 1, 0], true, translate.PLAY, &mut slots, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 5)
+    assert(str.eq(&slots, &[20, 0, 0, 1, 0, 22, 255, 255, 255, 1, 135, 1, 1, 0]))
+    var removals: [u8; >..] = []
+    var boundaries: [usize; >..] = []
+    translate.batch(&mut down, &[58, 3, 11, 220, 1, 13], true, translate.PLAY, &mut removals, &mut boundaries).unwrap()
+    assert(boundaries.len() == 2 && boundaries[0] == 2 && boundaries[1] == 5)
+    assert(str.eq(&removals, &[58, 11, 58, 220, 1, 58, 13]))
+    reject_translation(&mut down, true, &[58, 3, 11, 220, 1])
+}
+
+#[test]
+fn translation_book_pages_as_modified_utf8() {
+    var up = translate.new(756, 755)
+    var down = translate.new(755, 756)
+    var text: [u8; >..] = [11, 2, 2]
+    wire.put_string(&mut text, "hello 🎁")
+    wire.put_string(&mut text, &[0, 65])
+    text.push(1)
+    wire.put_string(&mut text, "Märchen")
+    var stack: [u8; >..] = []
+    translate.rewrite(&mut up, &text, false, translate.PLAY, &mut stack).unwrap()
+    assert(str.contains(&stack, &[237, 160, 188, 237, 190, 129]))
+    assert(str.contains(&stack, &[192, 128, 65]))
+    check_translation(&mut down, false, &stack, &text)
+    for i in 0..text.len() { reject_translation(&mut up, false, &text[0..i]) }
+    for i in 0..stack.len() { reject_translation(&mut down, false, &stack[0..i]) }
+    reject_translation(&mut up, false, &[11, 2, 1, 1, 255, 0])
+    reject_translation(&mut up, false, &[11, 2, 201, 1, 0])
+}
+
+#[test]
+fn translation_status_only_rewrites_version_protocol() {
+    var packet: [u8; >..] = [0]
+    wire.put_string(&mut packet, "{ \"version\":{\"protocol\":771,\"name\":\"1.21.6\"},\"description\":{\"protocol\":771},\"other\":[true,1] }")
+    assert(translate.status_protocol(&packet).unwrap() == 771)
+    var out: [u8; >..] = []
+    assert(!translate.status(771, &packet, &mut out))
+    assert(!translate.status(47, &packet, &mut out))
+    assert(!translate.status(-1, &packet, &mut out))
+    assert(!translate.status(772, &[0, 2, 123], &mut out))
+    assert(out.len() == 0)
+    assert(translate.status(772, &packet, &mut out))
+    assert(translate.status_protocol(&out).unwrap() == 772)
+    assert(str.contains(&out, "\"description\":{\"protocol\":771}"))
+    assert(str.contains(&out, "\"other\":[true,1]"))
+    var duplicate: [u8; >..] = [0]
+    wire.put_string(&mut duplicate, "{\"version\":{\"protocol\":771,\"protocol\":771}}")
+    var unchanged: [u8; >..] = []
+    assert(!translate.status(772, &duplicate, &mut unchanged))
+    assert(unchanged.len() == 0)
+}

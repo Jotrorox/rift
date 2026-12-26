@@ -1,0 +1,170 @@
+// The 1.14 and 1.16 minor updates. These releases use the same item
+// encoding, including an optional, named NBT root.
+use link.Fault
+use str
+use wire
+
+fn slot(r: &mut Reader) {
+    if caves_pair(r.source, r.target) { caves_slot(r); return }
+    if r.source <= 404 { flat_item(r); return }
+    if flag(r) {
+        if r.source <= 578 && (r.source < 573) != (r.target < 573) ||
+            r.source >= 735 && r.source <= 754 && (r.source < 751) != (r.target < 751) { item_id(r) } else { let _ = vint(r) }
+        skip(r, 1)
+        nbt(r, true)
+    }
+}
+
+fn book(t: &mut State, source: i32, to: i32, clientbound: bool, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    if source != 754 && to != 754 {
+        out.extend(packet)
+        return Ok(())
+    }
+    // A book in the main hand is in the last slot the player or server
+    // selected. Remember both ways the selected hotbar slot can change.
+    if clientbound && id == 63 {
+        if body.len() != 1 { return Err(Fault.Invalid) }
+        if body[0] < 9 { t.selected = body[0] as i32 }
+    }
+    if !clientbound && id == 37 {
+        if body.len() != 2 { return Err(Fault.Invalid) }
+        if body[0] == 0 && body[1] < 9 { t.selected = body[1] as i32 }
+    }
+    if clientbound || id != 12 {
+        out.extend(packet)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    wire.put_varint(out, id)
+    edit_book(t, &mut r)
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn edit_book(t: &State, r: &mut Reader) {
+    slot(r)
+    let _ = flag(r)
+    let pos = r.at
+    let value = vint(r)
+    if r.source == 754 {
+        if value == 40 { replace_id(r, pos, 1) } else if value >= 0 && value <= 8 { replace_id(r, pos, 0) } else { r.bad = true }
+    } else if value < 0 || value > 1 { r.bad = true } else if r.target == 754 { replace_id(r, pos, if value == 1 { 40 } else { t.selected }) }
+}
+
+fn fourteen(t: &mut State, source: i32, to: i32, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    if (source == 477 || to == 477) && (id == 3 || id == 37 || id == 55 || id == 58 || id == 67) {
+        return villagers(t, source, to, id, packet, body, out)
+    }
+    let offers = id == 39 && (source >= 490 || to >= 490)
+    let recipes = id == 90 && source >= 490 && to < 490
+    let ack = id == 92 && source == 498 && to < 498
+    if !offers && !recipes && !ack {
+        out.extend(packet)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    if ack { return dig_ack(&mut r) }
+    if offers {
+        out.push(39)
+        trades(&mut r)
+        flush_to(&mut r, r.at)
+    } else {
+        out.push(90)
+        old_recipes(&mut r)
+    }
+    if done(&r) { Ok(()) } else { Err(Fault.Invalid) }
+}
+
+fn trades(r: &mut Reader) {
+    let _ = vint(r)
+    let n = byte(r)
+    for _i in 0..n {
+        slot(r)
+        slot(r)
+        if flag(r) { slot(r) }
+        let _ = flag(r)
+        skip(r, 20)  // uses, maximum, XP, special price and price multiplier
+        let demand = r.at
+        if r.source >= 498 { skip(r, 4) }
+        if r.source >= 498 && r.target < 498 { replace(r, demand, &[]) }
+        if r.source < 498 && r.target >= 498 { replace(r, demand, &[0, 0, 0, 0]) }
+        if r.bad { return }
+    }
+    let _ = vint(r)
+    let _ = vint(r)
+    let _ = flag(r)
+    let restock = r.at
+    if r.source >= 490 { let _ = flag(r) }
+    if r.source >= 490 && r.target < 490 { replace(r, restock, &[]) }
+    if r.source < 490 && r.target >= 490 { replace(r, restock, &[0]) }
+}
+
+fn ingredient(r: &mut Reader) {
+    for _i in 0..count(r) {
+        slot(r)
+        if r.bad { return }
+    }
+}
+
+// 1.14.3 added the repair recipe serializer. Filter only that recipe when
+// the recipient does not understand it, preserving the other declarations.
+fn old_recipes(r: &mut Reader) {
+    let before = r.at
+    let entries = count(r)
+    let pos = reserve(r, before)
+    var kept: usize = 0
+    for _i in 0..entries {
+        let start = r.at
+        let first = string(r)
+        let second = string(r)
+        let name = if r.source >= 477 { first } else { second }
+        let kind = str.strip_prefix(name, "minecraft:").unwrap_or(name)
+        if r.source >= 490 && r.target < 490 && str.eq(kind, "crafting_special_repairitem") {
+            replace(r, start, &[])
+            continue
+        }
+        if str.eq(kind, "crafting_shapeless") {
+            let _ = string(r)
+            for _j in 0..count(r) {
+                ingredient(r)
+                if r.bad { return }
+            }
+            slot(r)
+        } else if str.eq(kind, "crafting_shaped") {
+            let w = count(r, 1024)
+            let h = count(r, 1024)
+            let _ = string(r)
+            for _j in 0..w * h {
+                ingredient(r)
+                if r.bad { return }
+            }
+            slot(r)
+        } else if str.eq(kind, "stonecutting") || str.eq(kind, "smelting") || str.eq(kind, "blasting") || str.eq(kind, "smoking") || str.eq(kind, "campfire_cooking") {
+            let _ = string(r)
+            ingredient(r)
+            slot(r)
+            if !str.eq(kind, "stonecutting") {
+                skip(r, 4)
+                let _ = vint(r)
+            }
+        } else if r.source >= 735 && str.eq(kind, "smithing") {
+            // The older recipe book has no smithing category. Read and
+            // validate the whole entry before dropping it from the count.
+            let previous = r.suppress
+            if r.target < 735 { r.suppress = true }
+            ingredient(r)
+            ingredient(r)
+            slot(r)
+            r.suppress = previous
+            if r.bad { return }
+            if r.target < 735 { replace(r, start, &[]); continue }
+        } else if !str.starts_with(kind, "crafting_special_") {
+            r.bad = true
+            return
+        }
+        if r.bad { return }
+        kept += 1
+    }
+    finish_count(r, pos, kept)
+}

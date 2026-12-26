@@ -1,0 +1,653 @@
+// Item stacks, recipes and entity data share the component codecs.
+// Normalize to the 1.21.5 through 1.21.10 IDs. A negative result names a
+// component introduced in 1.21.11 that will be consumed but omitted.
+use wire
+
+fn component_id(r: &mut Reader) -> i32 {
+    let pos = r.at
+    let id = vint(r)
+    if clocks_pair(r.source, r.target) { return clocks_component(r, pos, id) }
+    if r.source >= 775 { return sulfur_component(r, pos, id) }
+    if id < 0 || id >= (if r.source == 774 { 104 } else { 96 }) {
+        r.bad = true
+        return 0
+    }
+    if r.target == 774 {
+        let shift: i32 = if id >= 87 { 8 } else if id >= 34 { 7 } else if id >= 27 { 4 } else if id >= 6 { 3 } else if id == 5 { 1 } else { 0 }
+        replace_id(r, pos, id + shift)
+    } else if r.source == 774 {
+        if id == 5 || id == 7 || id == 8 || id == 30 || id >= 38 && id <= 40 || id == 94 { return -id }
+        let shift: i32 = if id >= 95 { 8 } else if id >= 41 { 7 } else if id >= 31 { 4 } else if id >= 9 { 3 } else if id == 6 { 1 } else { 0 }
+        replace_id(r, pos, id - shift)
+        return id - shift
+    }
+    id
+}
+
+// Only 1.21.11 sends these payloads. Validate their shape without
+// emitting any edits inside fields which will be removed as a whole.
+fn weapon_component(r: &mut Reader, id: i32) {
+    match id {
+        5 => {
+            let _ = flag(r)
+            let _ = flag(r)
+            skip(r, 4)
+        }
+        7 => skip(r, 4),
+        8 | 94 => if flag(r) { let _ = vint(r) } else { let _ = string(r) },
+        30 => skip(r, 24),
+        38 | 39 => {
+            if id == 38 {
+                let _ = flag(r)
+                let _ = flag(r)
+            } else {
+                let _ = vint(r)
+                let _ = vint(r)
+                for _i in 0..3 {
+                    if flag(r) {
+                        let _ = vint(r)
+                        skip(r, 8)
+                    }
+                }
+                skip(r, 8)
+            }
+            for _i in 0..2 {
+                if flag(r) { let _ = registry_id(r, if r.source >= 775 || r.target == 775 { Registry.Sound } else { Registry.Plain }, true) }
+            }
+        }
+        40 => {
+            let _ = vint(r)
+            let _ = vint(r)
+        }
+        _ => { r.bad = true }
+    }
+}
+
+fn hashed_stack(r: &mut Reader) {
+    if !flag(r) { return }
+    item_id(r)
+    let _ = vint(r)
+    // Component hashes are over registry names. Keep the hashes as-is.
+    component_keys(r, true)
+    component_keys(r, false)
+}
+
+fn component_keys(r: &mut Reader, hashed: bool) {
+    let start = r.at
+    let n = count(r, 256)
+    let pos = if r.source == 774 || r.source >= 776 || r.target == 777 || r.target == 774 && r.source == 775 { reserve(r, start) } else { 0 }
+    var kept: usize = 0
+    for _i in 0..n {
+        let p = r.at
+        let kind = component_id(r)
+        let payload = r.at
+        if hashed { skip(r, 4) }
+        if r.bad { return }
+        if kind < 0 { replace(r, p, &[]) } else { kept += 1 }
+        if kind == 140 && r.target == 777 && !r.suppress {
+            flush_to(r, r.at)
+            r.out.push(41)
+            r.out.extend(&r.bytes[payload..r.at])
+            kept += 1
+        }
+    }
+    if r.source == 774 || r.source >= 776 || r.target == 777 || r.target == 774 && r.source == 775 { finish_count(r, pos, kept) }
+}
+
+// A patch encodes the two counts side by side before the values and the
+// removed keys. Costs and predicates only have the first list. Reserve
+// counts only when the target protocol cannot represent every component.
+#[recursive(max_depth = 144)]
+fn components(r: &mut Reader, patch: bool, untrusted: bool, depth: usize) {
+    let first = r.at
+    let added = count(r)
+    let trim = r.source == 774 || r.source < 773 && r.target >= 773 || r.source >= 775
+    let add_pos = if trim { reserve(r, first) } else { 0 }
+    let second = r.at
+    let removed = if patch { count(r) } else { 0 }
+    let del_pos = if trim && patch { reserve(r, second) } else { 0 }
+    var adds: usize = 0
+    var dels: usize = 0
+    for _i in 0..added {
+        let p = r.at
+        var kind = component_id(r)
+        let payload = r.at
+        if clocks_pair(r.source, r.target) { kind = clocks_omitted(r, kind, untrusted) }
+        if r.source >= 775 && r.target >= 775 && kind == 51 {
+            let mark = r.at
+            if untrusted { let _ = vint(r) }
+            let raw = vint(r)
+            r.at = mark
+            if r.source == 775 && raw == 25 || r.target == 775 && raw == 48 { kind = -60 }
+        }
+        if kind < 0 {
+            if untrusted { skip(r, count(r)) } else if kind == -78 {
+                // A sulfur cube's swallowed template is absent on 26.1.
+                // Consume its full patch without emitting partial edits.
+                let suppress = r.suppress
+                r.suppress = true
+                stack_template(r, depth + 1)
+                r.suppress = suppress
+            } else if kind == -160 { let _ = vint(r) } else if kind == -161 {
+                let _ = flag(r)
+                let _ = string(r)
+            } else if kind == -162 { holder_set(r, Registry.Plain) } else if kind <= -300 { poplar_omitted(r, -300 - kind) } else if kind == -60 {
+                let _ = vint(r)
+                nbt(r)
+            } else { weapon_component(r, -kind) }
+            replace(r, p, &[])
+        } else if (kind == 49 || kind == 51) && (r.source < 773) != (r.target < 773) {
+            if typed_data(r, kind == 51, untrusted) { adds += 1 } else { replace(r, p, &[]) }
+        } else {
+            if untrusted {
+                let start = r.at
+                let len = count(r)
+                let size = reserve(r, start)
+                let end = r.end
+                r.end = r.at + len
+                component(r, kind, depth + 1)
+                if !done(r) { r.bad = true }
+                finish_size(r, size)
+                r.end = end
+            } else { component(r, kind, depth + 1) }
+            adds += 1
+            if !r.bad && !r.suppress && r.target == 777 && kind == 140 {
+                flush_to(r, r.at)
+                r.out.push(41)
+                r.out.extend(&r.bytes[payload..r.at])
+                adds += 1
+            }
+        }
+        if r.bad { return }
+    }
+    for _i in 0..removed {
+        let p = r.at
+        let kind = component_id(r)
+        if r.bad { return }
+        if kind < 0 { replace(r, p, &[]) } else { dels += 1 }
+        if !r.suppress && r.target == 777 && kind == 140 {
+            flush_to(r, r.at)
+            r.out.push(41)
+            dels += 1
+        }
+    }
+    if trim {
+        if patch { finish_count(r, del_pos, dels) }
+        finish_count(r, add_pos, adds)
+    }
+}
+
+fn stack(r: &mut Reader, untrusted: bool, depth: usize) {
+    if spring_pair(r.source, r.target) { return spring_stack(r, depth, untrusted) }
+    if r.source >= 766 && r.source <= 769 && r.target >= 766 && r.target <= 769 { trials_stack(r, depth); return }
+    modern_stack(r, untrusted, depth)
+}
+
+// Nested values keep the enclosing stack's schema. Older release
+// visitors handle their own nested patches before calling component().
+#[recursive(max_depth = 144)]
+fn modern_stack(r: &mut Reader, untrusted: bool, depth: usize) {
+    if depth >= 32 || r.bad {
+        r.bad = true
+        return
+    }
+    let quantity = vint(r)
+    if quantity < 0 { r.bad = true }
+    if quantity <= 0 { return }
+    item_id(r)
+    components(r, true, untrusted, depth)
+}
+
+fn cost(r: &mut Reader) {
+    if spring_pair(r.source, r.target) { return spring_cost(r) }
+    item_id(r)
+    let _ = vint(r)
+    components(r, false, false, 0)
+}
+
+fn holder_set(r: &mut Reader, kind: Registry) {
+    let size = vint(r)
+    if size == 0 {
+        let _ = string(r)
+        return
+    }
+    if size < 0 || size as usize - 1 > r.end - r.at {
+        r.bad = true
+        return
+    }
+    for _i in 1..size {
+        let _ = registry_id(r, kind)
+        if r.bad { return }
+    }
+}
+
+fn trim_material(r: &mut Reader) {
+    if vint(r) != 0 { return }
+    if r.source == 777 || r.target == 777 { return poplar_trim(r) }
+    let _ = string(r)
+    for _i in 0..count(r) {
+        let _ = string(r)
+        let _ = string(r)
+        if r.bad { return }
+    }
+    nbt(r)
+}
+
+fn trim_pattern(r: &mut Reader) {
+    if vint(r) != 0 { return }
+    let _ = string(r)
+    nbt(r)
+    let _ = flag(r)
+}
+
+fn painting(r: &mut Reader) {
+    if vint(r) != 0 { return }
+    let _ = vint(r)
+    let _ = vint(r)
+    let _ = string(r)
+    if flag(r) { nbt(r) }
+    if flag(r) { nbt(r) }
+}
+
+fn fireworks(r: &mut Reader) {
+    let _ = vint(r)
+    skip(r, count(r) * 4)
+    skip(r, count(r) * 4)
+    let _ = flag(r)
+    let _ = flag(r)
+}
+
+fn mob_effect(r: &mut Reader) {
+    let _ = registry_id(r, Registry.Effect)
+    for _i in 0..32 {
+        let _ = vint(r)
+        let _ = vint(r)
+        for _j in 0..3 { let _ = flag(r) }
+        if !flag(r) { return }
+    }
+    r.bad = true
+}
+
+fn consume_effect(r: &mut Reader) {
+    match vint(r) {
+        0 => {
+            for _i in 0..count(r) {
+                mob_effect(r)
+                if r.bad { return }
+            }
+            skip(r, 4)
+        }
+        1 => holder_set(r, Registry.Effect),
+        2 => {}
+        3 => {
+            skip(r, 4)
+            let start = r.at
+            if r.source == 777 {
+                let _ = flag(r)
+                replace(r, start, &[])
+            } else if r.target == 777 { replace(r, start, &[0]) }
+        }
+        4 => sound_event(r),
+        _ => { r.bad = true }
+    }
+}
+
+#[recursive(max_depth = 144)]
+fn block_predicate(r: &mut Reader, depth: usize) {
+    if flag(r) { holder_set(r, Registry.Block) }
+    if flag(r) {
+        for _i in 0..count(r) {
+            let _ = string(r)
+            if flag(r) { let _ = string(r) } else {
+                if flag(r) { let _ = string(r) }
+                if flag(r) { let _ = string(r) }
+            }
+            if r.bad { return }
+        }
+    }
+    if flag(r) { nbt(r) }
+    components(r, false, false, depth)
+    if r.source >= 775 || r.target == 775 {
+        sulfur_filter(r)
+        return
+    }
+    let start = r.at
+    let size = count(r, 64)
+    let pos = if r.source == 774 { reserve(r, start) } else { 0 }
+    var kept: usize = 0
+    for _i in 0..size {
+        let p = r.at
+        if r.source == 774 && !flag(r) {
+            // An "any value" check has no equivalent on 1.21.10.
+            let id = vint(r)
+            if id < 0 || id >= 104 { r.bad = true }
+            nbt(r)
+            replace(r, p, &[])
+        } else {
+            if r.target == 774 { replace(r, p, &[1]) }
+            if r.source == 774 { replace(r, p, &[]) }
+            let kind = vint(r)
+            if kind < 0 || kind >= 14 { r.bad = true }
+            nbt(r)
+            kept += 1
+        }
+        if r.bad { return }
+    }
+    if r.source == 774 { finish_count(r, pos, kept) }
+}
+
+#[recursive(max_depth = 144)]
+fn component(r: &mut Reader, kind: i32, depth: usize) {
+    if depth > 32 || r.bad {
+        r.bad = true
+        return
+    }
+    let clocks = clocks_pair(r.source, r.target)
+    if clocks && clocks_either(kind) {
+        if clocks_holder(r, kind) { return }
+        if kind == 86 || kind == 108 || kind == 199 { let _ = vint(r); return }
+    }
+    if kind == 278 { return stack_template(r, depth) }
+    if kind >= 100 {
+        sulfur_value(r, kind - 100)
+        return
+    }
+    match kind {
+        4 | 17 | 30 => {}  // presence-only
+        18 => { let _ = flag(r) }
+        1 | 2 | 3 | 9 | 16 | 27 | 37 | 39 | 54 | 64 => { let _ = vint(r) }
+        35 | 36 | 43 => skip(r, 4),
+        7 | 31 | 62 => { let _ = string(r) }
+        24 | 56 => if clocks { clocks_tag(r, false) } else if r.source >= 775 { holder_set(r, Registry.Plain) } else { let _ = string(r) },
+        0 | 5 | 6 | 19 | 38 | 48 | 50 | 57 | 69 | 70 => nbt(r),
+        49 | 51 => {
+            if r.source >= 775 && r.target >= 775 && kind == 51 {
+                if !sulfur_block_entity(r) { r.bad = true }
+            } else if r.source >= 773 {
+                let _ = registry_id(r, if kind == 49 { Registry.Entity } else { Registry.Plain })
+            }
+            nbt(r)
+        }
+        8 => { // lore
+            for _i in 0..count(r, 256) {
+                nbt(r)
+                if r.bad { return }
+            }
+        }
+        10 | 34 | 44 => { // enchantments or suspicious stew effects
+            for _i in 0..count(r) {
+                let _ = registry_id(r, if kind == 44 { Registry.Effect } else { Registry.Plain })
+                let _ = vint(r)
+                if r.bad { return }
+            }
+        }
+        11 | 12 => {
+            for _i in 0..count(r) {
+                block_predicate(r, depth)
+                if r.bad { return }
+            }
+        }
+        13 => attributes(r, true),
+        14 => { // custom model data
+            skip(r, count(r) * 4)
+            for _i in 0..count(r) {
+                let _ = flag(r)
+                if r.bad { return }
+            }
+            for _i in 0..count(r) {
+                let _ = string(r)
+                if r.bad { return }
+            }
+            skip(r, count(r) * 4)
+        }
+        15 => {
+            let _ = flag(r)
+            component_keys(r, false)
+        }
+        20 => {
+            let _ = vint(r)
+            skip(r, 4)
+            let _ = flag(r)
+        }
+        21 | 32 => { // consumable or death protection
+            if kind == 21 {
+                skip(r, 4)
+                let pos = r.at
+                let animation = vint(r)
+                if r.source == 774 && r.target < 774 && animation == 11 { replace_id(r, pos, 5) }
+                sound_event(r)
+                let _ = flag(r)
+            }
+            for _i in 0..count(r) {
+                consume_effect(r)
+                if r.bad { return }
+            }
+        }
+        22 => if clocks { clocks_template(r, depth) } else if r.source >= 775 { stack_template(r, depth) } else { modern_stack(r, false, depth) },
+        23 => {
+            skip(r, 4)
+            if flag(r) { let _ = string(r) }
+        }
+        25 => { // tool
+            for _i in 0..count(r) {
+                holder_set(r, Registry.Block)
+                if flag(r) { skip(r, 4) }
+                if flag(r) { let _ = flag(r) }
+                if r.bad { return }
+            }
+            skip(r, 4)
+            let _ = vint(r)
+            let _ = flag(r)
+        }
+        26 => {
+            let _ = vint(r)
+            skip(r, 4)
+        }
+        28 => { // equippable
+            let _ = vint(r)
+            sound_event(r)
+            if flag(r) { let _ = string(r) }
+            if flag(r) { let _ = string(r) }
+            if flag(r) { holder_set(r, Registry.Entity) }
+            for _i in 0..4 { let _ = flag(r) }
+            if r.source == 770 {
+                flush_to(r, r.at)
+                r.out.push(0) // can_be_sheared
+                wire.put_varint(r.out, match r.target { 771 => 1297, 772 => 1298, 773 => 1329, _ => 1383 })
+            } else if r.target == 770 {
+                let p = r.at
+                let _ = flag(r)
+                let sound = vint(r)
+                if sound < 0 { r.bad = true }
+                if sound == 0 {
+                    let _ = string(r)
+                    if flag(r) { skip(r, 4) }
+                }
+                replace(r, p, &[])
+            } else {
+                let _ = flag(r)
+                sound_event(r)
+            }
+        }
+        29 => holder_set(r, Registry.Item),
+        33 => { // blocks attacks
+            skip(r, 8)
+            for _i in 0..count(r) {
+                skip(r, 4)
+                if flag(r) { holder_set(r, Registry.Plain) }
+                skip(r, 8)
+                if r.bad { return }
+            }
+            skip(r, 12)
+            if clocks { clocks_tag(r, true) } else if flag(r) {
+                if r.source >= 775 { holder_set(r, Registry.Plain) } else { let _ = string(r) }
+            }
+            if flag(r) { sound_event(r) }
+            if flag(r) { sound_event(r) }
+        }
+        40 | 41 | 66 => { // projectiles, bundles or containers
+            let limit: usize = if kind == 66 { 256 } else if r.source >= 776 && kind == 40 { 1024 } else { 8388608 }
+            for _i in 0..count(r, limit) {
+                if clocks { clocks_template(r, depth, kind == 66) } else if r.source >= 775 {
+                    if kind != 66 || flag(r) { stack_template(r, depth) }
+                } else { modern_stack(r, false, depth) }
+                if r.bad { return }
+            }
+        }
+        42 => {
+            if flag(r) { let _ = vint(r) }
+            if flag(r) { skip(r, 4) }
+            for _i in 0..count(r) {
+                mob_effect(r)
+                if r.bad { return }
+            }
+            if flag(r) { let _ = string(r) }
+        }
+        45 => {
+            for _i in 0..count(r, 100) {
+                let _ = string(r, 1024)
+                if flag(r) { let _ = string(r, 1024) }
+            }
+        }
+        46 => {
+            let _ = string(r, 32)
+            if flag(r) { let _ = string(r, 32) }
+            let _ = string(r)
+            let _ = vint(r)
+            for _i in 0..count(r) {
+                nbt(r)
+                if flag(r) { nbt(r) }
+                if r.bad { return }
+            }
+            let _ = flag(r)
+        }
+        47 => {
+            trim_material(r)
+            trim_pattern(r)
+        }
+        52 | 53 | 55 => {
+            if !clocks && r.source < 775 && !flag(r) { let _ = string(r) } else if kind == 53 { trim_material(r) } else if vint(r) == 0 {
+                sound_event(r)
+                if kind == 52 {
+                    skip(r, 8)
+                    let start = r.at
+                    if r.source == 777 {
+                        let _ = vint(r)
+                        replace(r, start, &[])
+                    } else if r.target == 777 { replace(r, start, &[0]) }
+                    nbt(r)
+                } else {
+                    nbt(r)
+                    skip(r, 4)
+                    let _ = vint(r)
+                }
+            }
+        }
+        58 => {
+            if flag(r) {
+                let _ = string(r)
+                skip(r, 8)
+            }
+            let _ = flag(r)
+        }
+        59 => fireworks(r),
+        60 => {
+            let _ = vint(r)
+            for _i in 0..count(r, 256) {
+                fireworks(r)
+                if r.bad { return }
+            }
+        }
+        61 => profile(r),
+        63 => {
+            for _i in 0..count(r) {
+                if vint(r) == 0 {
+                    let _ = string(r)
+                    let _ = string(r)
+                }
+                let _ = vint(r)
+                if r.bad { return }
+            }
+        }
+        65 => {
+            if r.source == 777 || r.target == 777 { return poplar_pot(r, depth) }
+            for _i in 0..count(r, 4) { item_id(r) }
+        }
+        67 => {
+            for _i in 0..count(r) {
+                let _ = string(r)
+                let _ = string(r)
+                if r.bad { return }
+            }
+        }
+        68 => {
+            if (r.source < 773) != (r.target < 773) {
+                hive_bees(r)
+                return
+            }
+            for _i in 0..count(r) {
+                if r.source >= 773 { let _ = registry_id(r, Registry.Entity) }
+                nbt(r)
+                let _ = vint(r)
+                let _ = vint(r)
+                if r.bad { return }
+            }
+        }
+        71 => sound_event(r),
+        86 => if r.source >= 775 || flag(r) { let _ = vint(r) } else { let _ = string(r) },
+        89 => painting(r),
+        _ => if kind >= 72 && kind <= 95 { let _ = vint(r) } else { r.bad = true },
+    }
+}
+
+// Attribute modifiers on items and updates on entities both grew three
+// possible keys in 1.21.6. A 1.21.5 receiver cannot apply the new keys.
+fn attributes(r: &mut Reader, on_item: bool) {
+    let start = r.at
+    let entries = count(r)
+    let pos = reserve(r, start)
+    var kept: usize = 0
+    for _i in 0..entries {
+        let first = r.at
+        let key = vint(r)
+        if key < 0 || key >= (if r.source == 770 { 32 } else if r.source >= 776 { 40 } else { 35 }) {
+            r.bad = true
+            return
+        }
+        let attr = if r.source.min(r.target) == 775 { sulfur_attribute(r.source, key) } else { key }
+        let drop = attr < 0 || r.target == 770 && (key == 8 || key >= 33)
+        if !drop {
+            if attr != key { replace_id(r, first, attr) }
+            if r.target == 770 && key > 8 { replace_id(r, first, key - 1) }
+            if r.source == 770 && key >= 8 { replace_id(r, first, key + 1) }
+        }
+        if on_item {
+            let _ = string(r)
+            skip(r, 8)
+            let _ = vint(r)
+            let _ = vint(r)
+            let display = r.at
+            if r.source != 770 {
+                match vint(r) {
+                    0 | 1 => {}
+                    2 => nbt(r),
+                    _ => { r.bad = true }
+                }
+            }
+            if !drop {
+                if r.target == 770 { replace(r, display, &[]) }
+                if r.source == 770 { replace(r, display, &[0]) }
+            }
+        } else {
+            skip(r, 8)
+            for _j in 0..count(r) {
+                let _ = string(r)
+                skip(r, 9)
+                if r.bad { return }
+            }
+        }
+        if r.bad { return }
+        if drop { replace(r, first, &[]) } else { kept += 1 }
+    }
+    finish_count(r, pos, kept)
+}

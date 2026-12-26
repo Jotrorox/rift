@@ -1,0 +1,155 @@
+// Iterate only the NBT levels that change. Field offsets point into the
+// validated input, preserving all other tag types and private metadata.
+use str
+
+const FLATTEN_MISSING: Field = Field { kind: 0, start: 0, value: 0, stop: 0 }
+
+fn flatten_tag(r: &mut Reader) -> Field {
+    let start = r.at
+    let kind = byte(r)
+    if kind == 0 { return FLATTEN_MISSING }
+    let _ = nbt_string(r)
+    let value = r.at
+    r.at = start
+    nbt(r, true)
+    if r.bad { return FLATTEN_MISSING }
+    Field { kind: kind, start: start, value: value, stop: r.at }
+}
+
+// Entries of a TAG_List of compounds have no type or name header.
+fn flatten_list_entry(r: &mut Reader) -> Field {
+    let start = r.at
+    while !r.bad {
+        let f = flatten_tag(r)
+        if f.kind == 0 { break }
+    }
+    Field { kind: 10, start: start, value: start, stop: r.at }
+}
+
+fn flatten_child(r: &mut Reader, root: Field, name: &[u8]) -> Field {
+    if root.kind != 10 { return FLATTEN_MISSING }
+    let at = r.at
+    r.at = root.value
+    var child = FLATTEN_MISSING
+    while !r.bad && r.at < root.stop {
+        let f = flatten_tag(r)
+        if f.kind == 0 { break }
+        if flatten_equal(field_key(r, f), name) {
+            child = f
+            break
+        }
+    }
+    r.at = at
+    child
+}
+
+fn flatten_only(root: Field, field: Field) -> bool {
+    field.kind != 0 && root.value == field.start && field.stop + 1 == root.stop
+}
+
+fn flatten_numeric(r: &Reader, f: Field, fallback: i32 = 0) -> i32 {
+    if f.kind == 1 { return r.bytes[f.value] as i8 as i32 }
+    if f.kind == 2 { return (((r.bytes[f.value] as u16) << 8) | r.bytes[f.value + 1] as u16) as i16 as i32 }
+    if f.kind == 3 { return field_bits(r, f) as i32 }
+    fallback
+}
+
+fn flatten_word(out: &mut [u8; >..], value: i32) {
+    out.push((value as u16 >> 8) as u8)
+    out.push(value as u8)
+}
+
+fn flatten_name_tag(out: &mut [u8; >..], name: &[u8]) {
+    flatten_word(out, name.len() as i32 + 10)
+    out.extend("minecraft:")
+    out.extend(name)
+}
+
+fn flatten_copy(r: &mut Reader, f: Field) {
+    r.out.extend(&r.bytes[f.start..f.stop])
+}
+
+fn flatten_length(out: &mut [u8; >..], at: usize, n: usize) {
+    out[at] = (n >> 24) as u8
+    out[at + 1] = (n >> 16) as u8
+    out[at + 2] = (n >> 8) as u8
+    out[at + 3] = n as u8
+}
+
+// Preserve both stored enchantments and ordinary glint lists. A removed
+// enchantment cannot be represented in the receiver's registry.
+fn flatten_enchant(r: &mut Reader, f: Field, stored: bool) {
+    let old = r.source == 340
+    if r.bytes[f.value] != 10 { flatten_copy(r, f); return }
+    tag_name(r.out, 9, if stored { "StoredEnchantments" } else if old { "Enchantments" } else { "ench" })
+    r.out.push(10)
+    let pos = r.out.len()
+    put_bits(r.out, 0)
+    var kept: usize = 0
+    r.at = f.value + 1
+    let size = int32(r)
+    if size < 0 { r.bad = true; return }
+    for _i in 0..size {
+        let enchantment = flatten_list_entry(r)
+        let key = flatten_child(r, enchantment, "id")
+        let current = if old { flatten_numeric(r, key, -1) } else { flatten_lookup(FLATTEN_ENCHANTS, flatten_bare(field_text(r, key))) }
+        let mapped = flatten_map(r.source, FLATTEN_ENCHANTMENT, current)
+        if r.bad { return }
+        if mapped < 0 { continue }
+        if old {
+            let name = flatten_name(FLATTEN_ENCHANTS, mapped)
+            if name.len() == 0 { continue }
+            tag_name(r.out, 8, "id")
+            flatten_name_tag(r.out, name)
+        } else {
+            tag_name(r.out, 2, "id")
+            flatten_word(r.out, mapped)
+        }
+        let level = flatten_child(r, enchantment, "lvl")
+        tag_name(r.out, 2, "lvl")
+        flatten_word(r.out, flatten_numeric(r, level, 1))
+        r.out.push(0)
+        kept += 1
+    }
+    flatten_length(r.out, pos, kept)
+}
+
+fn flatten_display(r: &mut Reader, display: Field) {
+    tag_name(r.out, 10, "display")
+    r.at = display.value
+    while !r.bad && r.at < display.stop {
+        let field = flatten_tag(r)
+        if field.kind == 0 { break }
+        let key = field_key(r, field)
+        if r.source < 404 && field.kind == 8 && flatten_equal(key, "Name") {
+            tag_name(r.out, 8, "Name")
+            flatten_text(r, field_text(r, field), r.source == 340, true)
+        } else if r.source >= 404 && field.kind == 9 && flatten_equal(key, "Lore") && r.bytes[field.value] == 8 {
+            r.at = field.value + 1
+            let lines = int32(r)
+            if lines < 0 { r.bad = true; return }
+            r.out.extend(&r.bytes[field.start..r.at])
+            for _i in 0..lines {
+                let text = nbt_string(r)
+                flatten_text(r, text, r.source == 404, true)
+                if r.bad { return }
+            }
+        } else { flatten_copy(r, field) }
+        r.at = field.stop
+    }
+    r.out.push(0)
+}
+
+fn flatten_lore(r: &mut Reader) {
+    let root = flatten_tag(r)
+    if r.bad || r.suppress || root.kind == 0 { return }
+    if root.kind != 10 { r.bad = true; return }
+    let display = flatten_child(r, root, "display")
+    if display.kind != 10 { return }
+    let lore = flatten_child(r, display, "Lore")
+    if lore.kind != 9 { return }
+    flush_to(r, display.start)
+    flatten_display(r, display)
+    r.mark = display.stop
+    r.at = root.stop
+}

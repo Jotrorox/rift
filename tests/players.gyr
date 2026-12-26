@@ -1,0 +1,105 @@
+use auth
+use fmt
+use config
+use players
+use session
+use str
+
+#[test]
+fn reservations_are_exclusive_and_mailboxes_follow_sessions() {
+    config.NBACKENDS = 2
+    var name: [u8; ..16] = []
+    name.extend("Walker")
+    var other: [u8; ..16] = []
+    other.extend("WALKER")
+    let id: [u8; 16] = [1; 16]
+    let slot = players.reserve(name, id).unwrap()
+    assert(players.reserve(other, [2; 16]).is_none())
+    assert(players.find("walker").unwrap() == slot)
+    assert(players.find("01010101-0101-0101-0101-010101010101").unwrap() == slot)
+    assert(players.count(config.NONE) == 0)
+    players.joined(slot, 0)
+    assert(players.count(0) == 1)
+    assert(players.broadcast("welcome") == 1)
+    var data: [u8; 32800] = [42; 32800]
+    data[32799] = 77
+    assert(players.packet(slot, true, &data))
+    assert(players.move_to(slot, 1))
+    players.joined(slot, 1)
+    assert(players.count(0) == 0 && players.count(1) == 1)
+    var body: [u8; >..<] = []
+    assert(matches_message(players.take(slot, &mut body).unwrap()))
+    assert(str.eq(&body, "welcome"))
+    body.clear()
+    match players.take(slot, &mut body).unwrap() {
+        players.Action.ToBackend(at) => assert(at == 0),
+        _ => assert(false),
+    }
+    assert(str.eq(&body, &data))
+    assert(players.kick(slot, "bye"))
+    assert(!players.send(slot, "late"))
+    body.clear()
+    match players.take(slot, &mut body).unwrap() {
+        players.Action.Kick => assert(str.eq(&body, "bye")),
+        _ => assert(false),
+    }
+    assert(!players.pending(slot))
+    players.release(slot)
+    assert(players.count(config.NONE) == 0)
+    let reused = players.reserve(other, id).unwrap()
+    assert(reused == slot && !players.pending(reused))
+    for _i in 0..64 { assert(players.send(reused, "message")) }
+    assert(!players.send(reused, "overflow"))
+    assert(players.kick(reused, "goodbye"))
+    players.release(reused)
+}
+fn matches_message(a: players.Action) -> bool { match a { players.Action.Message => true, _ => false } }
+
+fn numbered(i: usize, upper: bool) -> [u8; ..16] {
+    let label = fmt.text(n = 16, "{}{}", if upper { "PLAYER" } else { "Player" }, i)
+    var name: [u8; ..16] = []
+    name.extend(label.bytes())
+    name
+}
+
+fn numbered_id(i: usize) -> [u8; 16] {
+    var id: [u8; 16] = [0; 16]
+    id[0] = i as u8
+    id[1] = (i >> 8) as u8
+    id
+}
+
+#[test]
+fn directory_collisions_and_reuse() {
+    assert(players.RESERVED == 0)
+    for i in 0..players.MAX {
+        assert(players.reserve(numbered(i, false), numbered_id(i)).unwrap() == i)
+    }
+    assert(players.reserve(numbered(players.MAX, false), numbered_id(players.MAX)).is_none())
+    assert(players.find("too-long-to-be-a-real-username").is_none())
+    assert(players.find("00000000-0000-0000-0000-00000000000x").is_none())
+    for i in 0..players.MAX {
+        assert(players.find(&numbered(i, true)).unwrap() == i)
+        assert(players.find(&auth.dashed(&numbered_id(i))).unwrap() == i)
+        if i % 3 == 0 { players.release(i) }
+    }
+    for i in 0..players.MAX {
+        let id = numbered_id(i)
+        if i % 3 == 0 {
+            assert(players.find(&numbered(i, false)).is_none())
+            assert(players.find(&auth.dashed(&id)).is_none())
+            assert(players.reserve(numbered(i + players.MAX, false), numbered_id(i + players.MAX)).unwrap() == i)
+        } else {
+            assert(players.reserve(numbered(i, true), numbered_id(2 * players.MAX)).is_none())
+            assert(players.reserve(numbered(2 * players.MAX, false), id).is_none())
+        }
+    }
+    for i in 0..players.MAX {
+        let slot = players.MAX - 1 - i
+        let key = if slot % 3 == 0 { slot + players.MAX } else { slot }
+        assert(players.find(&numbered(key, false)).unwrap() == slot)
+        assert(players.find(&auth.dashed(&numbered_id(key))).unwrap() == slot)
+        players.release(slot)
+    }
+    assert(players.RESERVED == 0 && players.limit() == 0)
+}

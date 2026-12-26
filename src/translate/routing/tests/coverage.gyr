@@ -1,0 +1,62 @@
+use translate
+
+#[test]
+fn every_declared_protocol_pair_allocates_and_releases_the_expected_route() {
+    let versions: [i32; 50] = [
+        47, 107, 108, 109, 110, 210, 315, 316, 335, 338, 340, 393, 401, 404, 477, 480, 485, 490, 498, 573,
+        575, 578, 735, 736, 751, 753, 754, 755, 756, 757, 758, 759, 760, 761, 762, 763, 764, 765, 766,
+        767, 768, 769, 770, 771, 772, 773, 774, 775, 776, 777,
+    ]
+    let stages = translate.live_stages()
+    let bytes = translate.retained_bytes()
+    var translated: usize = 0
+    var native: usize = 0
+    for client in &versions {
+        var route = translate.route(client)
+        for backend in &versions {
+            let allowed = client == backend || client >= 335 && backend >= 335
+            assert(translate.supports(client, backend) == allowed)
+            assert(translate.target(&mut route, backend) == allowed)
+            assert(route.client == client)
+            if allowed && client != backend {
+                assert(route.backend == backend && translate.live_stages() > stages)
+                assert(translate.old_client(&route) == (client < 764 && backend >= 764))
+                assert(translate.old_backend(&route) == (client >= 764 && backend < 764))
+                if client.min(backend) == 335 && client.max(backend) == 777 {
+                    assert(translate.live_stages() == stages + 26)
+                }
+                translated += 1
+            } else {
+                if allowed { native += 1 }
+                assert(route.backend == client && translate.live_stages() == stages)
+            }
+        }
+        route.close()
+        assert(translate.live_stages() == stages && translate.retained_bytes() == bytes)
+    }
+    assert(native == 50 && translated == 1722)
+}
+
+#[test]
+fn relative_directions_and_release_families_use_protocol_aliases() {
+    let older = translate.client_pattern("older").unwrap()
+    let newer = translate.client_pattern("newer").unwrap()
+    let all = translate.client_pattern("all").unwrap()
+    let none = translate.client_pattern("none").unwrap()
+    assert(older | newer == all && none == 0)
+    assert(translate.accepts(none, 47, 47) && !translate.accepts(all, 47, 777))
+    assert(!translate.accepts(all, 335, 999) && !translate.accepts(none, 999, 999))
+    assert(translate.accepts(older, 765, 766) && !translate.accepts(older, 766, 765))
+    assert(translate.accepts(newer, 766, 765) && !translate.accepts(newer, 765, 766))
+    assert(translate.client_pattern("1.21.8") == translate.client_pattern("1.21.7"))
+    assert(translate.client_pattern("1.21.7") == translate.client_pattern("772"))
+    assert(translate.client_pattern("1.20.x") == translate.client_pattern("1.20-1.20.6"))
+    assert(translate.client_pattern("1.20.*-1.21.*") == translate.client_pattern("1.20-1.21.11"))
+    assert(translate.client_pattern(">=26.1") == translate.client_pattern("26.*"))
+    assert(translate.client_pattern("26.1+") == translate.client_pattern("26.*"))
+    assert(!translate.accepts(translate.client_pattern("<=1.19.x").unwrap(), 763, 775))
+    assert(translate.accepts(translate.client_pattern("<=1.19.x").unwrap(), 762, 775))
+    assert(translate.client_pattern("").is_none() && translate.client_pattern("1.21.12").is_none())
+    assert(translate.client_pattern(".*").is_none() && translate.client_pattern("1.12-").is_none())
+    assert(translate.client_pattern("26.2-26.1").is_none() && translate.client_pattern("=>1.21").is_none())
+}

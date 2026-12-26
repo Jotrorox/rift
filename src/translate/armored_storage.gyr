@@ -1,0 +1,109 @@
+// Configuration packets may interleave the legacy registry codec with
+// cookie exchanges. Use typed, length-delimited records so completing a
+// codec never discards the connection's cookies or custom dimension IDs.
+use link
+use link.Fault
+use wire
+
+const ARMORED_NAMES: u8 = 8
+const ARMORED_COOKIE: u8 = 9
+
+fn armored_append(t: &mut State, kind: u8, data: &[u8]) -> Result<(), Fault> {
+    if data.len() > link.MAX_PACKET { return Err(Fault.Invalid) }
+    var prefix: [u8; ..5] = []
+    prefix.push(kind)
+    link.small_varint(&mut prefix, data.len() as i32)
+    extend_store(t, &prefix)?
+    extend_store(t, data)
+}
+
+fn armored_record(memory: &[u8], pos: &mut wire.Reader) -> Result<(u8, usize, usize), Fault> {
+    let kind = wire.u8_(memory, pos)
+    let (a, b) = wire.string(memory, pos, link.MAX_PACKET)
+    if pos.bad { return Err(Fault.Invalid) }
+    Ok((kind, a, b))
+}
+
+fn armored_stored_dimensions(t: &State, names: &mut [u8; >..]) -> Result<(), Fault> {
+    var memory: [u8; >..] = []
+    restore(t, &mut memory)
+    var pos = wire.reader()
+    while pos.at < memory.len() {
+        let (kind, a, b) = armored_record(&memory, &mut pos)?
+        if kind == ARMORED_NAMES {
+            names.extend(&memory[a..b])
+            return Ok(())
+        }
+    }
+    Err(Fault.Invalid)
+}
+
+fn armored_save_dimensions(t: &mut State, names: &[u8]) -> Result<(), Fault> {
+    if t.slots[3] != 0 {
+        var memory: [u8; >..] = []
+        restore(t, &mut memory)
+        discard(t)
+        var pos = wire.reader()
+        while pos.at < memory.len() {
+            let at = pos.at
+            let (kind, _a, b) = armored_record(&memory, &mut pos)?
+            if kind != ARMORED_NAMES { extend_store(t, &memory[at..b])? }
+        }
+    }
+    armored_init_holders(t)
+    while t.saved.len() > ARMORED_HOLDERS { let _ = t.saved.pop() }
+    t.slots[3] = if names.len() > 512 - ARMORED_HOLDERS { 1 } else { 0 }
+    if t.slots[3] != 0 { armored_append(t, ARMORED_NAMES, names)? } else { t.saved.extend(names) }
+    Ok(())
+}
+
+fn armored_cookie(t: &mut State, r: &mut Reader, save: bool, phase: u8) -> Result<(), Fault> {
+    let key = string(r)
+    if save { skip(r, count(r, 5120)) }
+    if !done(r) { return Err(Fault.Invalid) }
+    var memory: [u8; >..] = []
+    restore(t, &mut memory)
+    var pos = wire.reader()
+    var first = memory.len()
+    var same = memory.len()
+    var begin: usize = 0
+    var end: usize = 0
+    var n: usize = 0
+    while pos.at < memory.len() {
+        let at = pos.at
+        let (kind, a, b) = armored_record(&memory, &mut pos)?
+        if kind == ARMORED_COOKIE {
+            if n == 0 { first = at }
+            n += 1
+            var item = wire.reader()
+            item.at = a
+            let (i, j) = wire.string(&memory, &mut item, 98301)
+            if item.bad || j > b { return Err(Fault.Invalid) }
+            if armored_equal(&memory[i..j], key) {
+                same = at
+                begin = j
+                end = b
+            }
+        }
+    }
+    if save {
+        // Replacing a key refreshes its age. Keep at most 64 values
+        // per connection and never share them between backend sessions.
+        let omit = if same < memory.len() || n < 64 { same } else { first }
+        if omit < memory.len() {
+            pos.at = omit
+            let (_kind, _a, b) = armored_record(&memory, &mut pos)?
+            store(t, &memory[0..omit])?
+            extend_store(t, &memory[b..memory.len()])?
+        }
+        armored_append(t, ARMORED_COOKIE, &r.bytes[0..r.at])
+    } else {
+        // One 32,767-character Minecraft key (up to 98,301 bytes),
+        // its length, the packet ID and a 5,120 byte cookie.
+        var reply: [u8; ..103440] = []
+        reply.push(if phase == CONFIG { 1 } else { 17 })
+        reply.extend(&r.bytes[0..r.at])
+        if same == memory.len() { reply.push(0) } else { reply.push(1); reply.extend(&memory[begin..end]) }
+        respond(t, &reply)
+    }
+}

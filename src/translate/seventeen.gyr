@@ -1,0 +1,231 @@
+// 1.17.1 numbers inventory state, includes the cursor with window contents,
+// sends book edits as text and combines individual entity removals.
+use link.Fault
+use str
+use str.utf8
+use wire
+
+fn seventeen(t: &mut State, source: i32, to: i32, down: bool, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let own = if down { id == 20 || id == 22 || id == 58 } else { id == 8 || id == 11 }
+    if !own {
+        out.extend(packet)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    if down && id == 58 {
+        if source == 755 {
+            out.extend(&[58, 1])
+            wire.put_varint(out, vint(&mut r))
+        } else {
+            // Validate the entire list before queueing any of its packets.
+            for i in 0..count(&mut r, 16384) {
+                if i > 0 { cuts.push(out.len()) }
+                out.push(58)
+                wire.put_varint(out, vint(&mut r))
+                if r.bad { return Err(Fault.Invalid) }
+            }
+        }
+    } else {
+        wire.put_varint(out, id)
+        if id == 11 {
+            if source == 755 { pages(&mut r, out) } else { writable_book(&mut r, out) }
+        } else { window(t, &mut r, id, out, cuts) }
+    }
+    if done(&r) { Ok(()) } else { Err(Fault.Invalid) }
+}
+
+fn window(t: &mut State, r: &mut Reader, id: i32, out: &mut [u8; >..], cuts: &mut [usize; >..]) {
+    let container = byte(r)
+    out.push(container)
+    if r.source == 756 {
+        let state = vint(r)
+        if id != 8 { t.window = state }
+    } else { wire.put_varint(out, if id == 8 { t.window } else { 0 }) }
+    if id == 20 {
+        let n = if r.source == 755 { int16(r) as usize } else { count(r, 32767) }
+        if n > 32767 || n > r.end - r.at {
+            r.bad = true
+            return
+        }
+        let items = r.at
+        for _i in 0..n {
+            slot(r)
+            if r.bad { return }
+        }
+        if r.target == 755 {
+            out.push((n >> 8) as u8)
+            out.push(n as u8)
+        } else { wire.put_varint(out, n as i32) }
+        out.extend(&r.bytes[items..r.at])
+        if r.target == 755 {
+            // 1.17 receives Set Slot for the cursor as a separate packet.
+            let p = r.at
+            slot(r)
+            cuts.push(out.len())
+            out.extend(&[22, 255, 255, 255])
+            out.extend(&r.bytes[p..r.at])
+        } else if t.cached > 0 { restore(t, out) } else if t.saved.len() == 0 { out.push(0) } else { out.extend(&t.saved) }
+        return
+    }
+    let rest = r.at
+    if id == 22 {
+        let index = int16(r)
+        let item = r.at
+        slot(r)
+        if container == 255 && index == 65535 && r.source == 755 && done(r) {
+            t.saved.clear()
+            discard(t)
+            // Forward every Set Slot immediately. More complex items can
+            // also be included when the next full window refresh arrives.
+            let bytes = &r.bytes[item..r.at]
+            if bytes.len() <= 512 { t.saved.extend(bytes) } else if bytes.len() <= 65536 && store(t, bytes).is_err() { discard(t) }
+        }
+    } else {
+        skip(r, 3) // slot, button
+        let _ = vint(r)
+        for _i in 0..count(r, 128) {
+            skip(r, 2)
+            slot(r)
+            if r.bad { return }
+        }
+        slot(r)
+    }
+    out.extend(&r.bytes[rest..r.at])
+}
+
+fn book_slot(r: &mut Reader) -> i32 {
+    let n = vint(r)
+    if n != 40 && (n < 0 || n > 8) { r.bad = true }
+    n
+}
+
+// Convert a protocol string to a length-prefixed DataOutput.writeUTF value.
+fn book_string(r: &mut Reader, limit: usize, out: &mut [u8; >..]) {
+    let s = string(r, limit)
+    var i: usize = 0
+    var units: usize = 0
+    while i < s.len() {
+        let (cp, width) = match utf8.decode(&s[i..s.len()]) {
+            Some(x) => x,
+            None => {
+                r.bad = true
+                return
+            }
+        }
+        units += if cp >= 65536 { 2 } else { 1 }
+        i += width
+    }
+    if units > limit || !wire.mutf(out, s) { r.bad = true }
+}
+
+fn writable_book(r: &mut Reader, out: &mut [u8; >..]) {
+    let index = book_slot(r)
+    let n = count(r, 200)
+    out.push(1)
+    wire.put_varint(out, 942)  // writable_book
+    out.extend(&[1, 10, 0, 0, 9])
+    put_nbt_string(out, "pages")
+    out.extend(&[8, 0, 0, 0, n as u8])
+    for _i in 0..n {
+        book_string(r, 8192, out)
+        if r.bad { return }
+    }
+    let signed = flag(r)
+    if signed {
+        out.push(8)
+        put_nbt_string(out, "title")
+        book_string(r, 128, out)
+    }
+    out.push(0)
+    out.push(if signed { 1 } else { 0 })
+    wire.put_varint(out, index)
+}
+
+fn continuation(c: u8) -> bool { c & 192 == 128 }
+
+// Modified UTF-8 represents NUL as C0 80 and encodes supplementary
+// characters as pairs of three-byte surrogate code units.
+fn plain_string(r: &mut Reader, limit: usize, out: &mut [u8; >..]) {
+    let s = nbt_string(r)
+    var value: [u8; >..] = []
+    var i: usize = 0
+    var units: usize = 0
+    while i < s.len() {
+        units += 1
+        if s[i] == 192 && i + 1 < s.len() && s[i + 1] == 128 {
+            value.push(0)
+            i += 2
+        } else if s[i] == 237 && i + 5 < s.len() && s[i + 1] & 240 == 160 &&
+            continuation(s[i + 2]) && s[i + 3] == 237 &&
+            s[i + 4] & 240 == 176 && continuation(s[i + 5]) {
+            let high = ((s[i + 1] & 15) as u32 << 6) | (s[i + 2] & 63) as u32
+            let low = ((s[i + 4] & 15) as u32 << 6) | (s[i + 5] & 63) as u32
+            let _ = utf8.push(&mut value, 65536 + (high << 10) + low)
+            units += 1
+            i += 6
+        } else {
+            let (cp, width) = match utf8.decode(&s[i..s.len()]) {
+                Some(x) => x,
+                None => {
+                    r.bad = true
+                    return
+                }
+            }
+            if cp > 65535 || cp == 0 {
+                r.bad = true
+                return
+            }
+            value.extend(&s[i..i + width])
+            i += width
+        }
+        if units > limit {
+            r.bad = true
+            return
+        }
+    }
+    wire.put_string(out, &value)
+}
+
+fn pages(r: &mut Reader, out: &mut [u8; >..]) {
+    // Read only top-level title and pages fields. Other NBT belongs to
+    // the item and is deliberately absent from a 1.17.1 Edit Book.
+    if !flag(r) || vint(r) != 942 || byte(r) != 1 || byte(r) != 10 {
+        r.bad = true
+        return
+    }
+    let _ = nbt_string(r)
+    var pages: [u8; >..] = []
+    var title: [u8; >..] = []
+    while !r.bad {
+        let start = r.at
+        let kind = byte(r)
+        if kind == 0 { break }
+        let key = nbt_string(r)
+        if str.eq(key, "pages") && kind == 9 && pages.len() == 0 {
+            let item = byte(r)
+            let n = int32(r)
+            if n < 0 || n > 200 || n > 0 && item != 8 {
+                r.bad = true
+                return
+            }
+            wire.put_varint(&mut pages, n)
+            for _i in 0..n {
+                plain_string(r, 8192, &mut pages)
+                if r.bad { return }
+            }
+        } else if str.eq(key, "title") && kind == 8 && title.len() == 0 {
+            plain_string(r, 128, &mut title)
+        } else {
+            r.at = start
+            nbt(r, true)
+        }
+    }
+    let signed = flag(r)
+    let index = book_slot(r)
+    wire.put_varint(out, index)
+    if pages.len() == 0 { out.push(0) } else { out.extend(&pages) }
+    out.push(if signed { 1 } else { 0 })
+    if signed {
+        if title.len() == 0 { out.push(0) } else { out.extend(&title) }
+    }
+}

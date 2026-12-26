@@ -1,0 +1,139 @@
+// The cluster owns authenticated transport and one expiring contribution
+// per peer. The supervisor sees the sum in the same counters it already
+// checks for idle shutdown, stop, restart and backup. A delegated backend
+// has only local demand here. It never has a launch spec or a worker.
+use config
+use control
+use lua
+use os.socket
+
+pub const SERVICE_LEASE_MS: u64 = 6000
+const FRESH_MS: u64 = 3000
+const UNREACHABLE: u8 = 0
+pub const UNEXPORTED: u8 = 1
+const BLOCKED: u8 = 2
+const SLEEPING: u8 = 3
+const WAKING: u8 = 4
+pub const SERVING: u8 = 5
+
+pub struct Demand { pub reservations: usize, pub players: usize }
+pub const NO_DEMAND: Demand = Demand { reservations: 0, players: 0 }
+
+struct Delegation { route: usize, reply: u64, fresh_until: u64, status: u8 }
+const LOCAL: Delegation = Delegation { route: 0, reply: 0, fresh_until: 0, status: UNREACHABLE }
+static var REMOTE: [Delegation; MAX] = [LOCAL; MAX]
+static var CHANGES: [u64; MAX] = [0; MAX]
+static var WAIT_MS: u64 = 0
+static var NEXT_EXPORT: [bool; MAX] = [false; MAX]
+static var EXPORTED: [bool; MAX] = [false; MAX]
+static var RECOVER_UNTIL: [u64; MAX] = [0; MAX]
+
+// Only explicitly exported worlds can bind outside loopback. Keep the
+// keeper's local control channel separate from the game's TCP address.
+pub fn private_game(a: socket.SocketAddr) -> bool {
+    if a.port == 0 { return false }
+    match a.ip {
+        socket.IpAddr.V4(b) => b[0] == 10 || b[0] == 172 && b[1] >= 16 && b[1] < 32 || b[0] == 192 && b[1] == 168,
+        socket.IpAddr.V6(b) => b[0] & 0xfe == 0xfc,
+    }
+}
+
+// Read the allowlist before validating the game binds. The cluster
+// separately checks membership, credentials and delegated destinations.
+fn read_exports(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
+    NEXT_EXPORT = [false; MAX]
+    let cluster = lua.get_field(m, root, "cluster")?
+    if missing(cluster) { return Ok(()) }
+    if let lua.HostValue.Bool(false) = cluster { return Ok(()) }
+    let services = lua.get_field(m, cluster, "services")?
+    if missing(services) { return Ok(()) }
+    let exports = lua.get_field(m, services, "exports")?
+    if missing(exports) { return Ok(()) }
+    let n = count_array(m, exports, MAX, "cluster.services.exports")?
+    for j in 0..n {
+        let name = checked_name(m, lua.table_get(m, exports, lua.HostValue.Integer(j as i64 + 1))?)?
+        let i = match config.backend(&name) {
+            Some(i) => i,
+            None => return Err(invalid("unknown server in cluster.services.exports", &name)),
+        }
+        if NEXT_EXPORT[i] { return Err(invalid("duplicate service export", &name)) }
+        NEXT_EXPORT[i] = true
+    }
+    Ok(())
+}
+
+pub fn candidate_export(i: usize) -> bool { i < MAX && NEXT_EXPORT[i] }
+pub fn candidate_plain(i: usize) -> bool { i < MAX && NEXT[i].name.len() == 0 }
+
+pub fn delegate(i: usize, peer: usize, wait_ms: u64) {
+    REMOTE[i].route = peer + 1
+    WAIT_MS = wait_ms
+}
+
+pub fn delegated(i: usize) -> bool { i < MAX && REMOTE[i].route != 0 }
+
+pub fn demand(i: usize) -> Demand {
+    Demand { reservations: SERVERS[i].reservations, players: SERVERS[i].players }
+}
+
+fn changed(i: usize) -> u64 {
+    let peer = REMOTE[i].route - 1
+    CHANGES[peer] += 1
+    CHANGES[peer]
+}
+
+pub fn demand_version(peer: usize) -> u64 { CHANGES[peer] }
+
+// A reply is fresh from the time the request was *sent*. A delayed
+// response must never extend the lifetime of an already expired lease.
+pub fn service_reply(i: usize, version: u64, sent_ms: u64, status: u8) {
+    REMOTE[i].reply = version
+    REMOTE[i].status = status
+    REMOTE[i].fresh_until = sent_ms + FRESH_MS
+}
+
+pub fn service_lost(i: usize) { REMOTE[i].fresh_until = 0 }
+
+fn remote_status(i: usize) -> u8 {
+    if now_ms() >= REMOTE[i].fresh_until { return UNREACHABLE }
+    REMOTE[i].status
+}
+
+pub fn service_status(i: usize) -> u8 {
+    if delegated(i) { return remote_status(i) }
+    if i >= MAX || !EXPORTED[i] { return UNEXPORTED }
+    if !control.READY || control.DRAINING || control.MAINTENANCE || !control.available(i) || !eligible(i) { return BLOCKED }
+    if running(i) { return SERVING }
+    if SERVERS[i].start || SERVERS[i].state == State.Starting { WAKING } else { SLEEPING }
+}
+
+pub fn service_label(i: usize) -> &[u8] {
+    match service_status(i) {
+        UNEXPORTED => "not_exported",
+        BLOCKED => "blocked",
+        SLEEPING => "sleeping",
+        WAKING => "starting",
+        SERVING => "running",
+        _ => "unreachable",
+    }
+}
+
+// Replace, never accumulate, one peer's contribution. A cordon or drain
+// keeps previously admitted players and permits their departures. Stale
+// joined-only reports after an exit cannot launch a fresh process.
+pub fn renew_service(i: usize, old: Demand, requested: Demand) -> Demand {
+    if i >= MAX || !EXPORTED[i] { return NO_DEMAND }
+    let status = service_status(i)
+    var next = requested
+    if status < SLEEPING {
+        next.reservations = next.reservations.min(old.reservations)
+        next.players = next.players.min(next.reservations)
+    }
+    if status == SLEEPING && next.players == next.reservations { next = NO_DEMAND }
+    let s = &mut SERVERS[i]
+    s.reservations = s.reservations - old.reservations + next.reservations
+    s.players = s.players - old.players + next.players
+    if s.reservations == 0 && old.reservations != 0 { s.empty_since = now_ms() }
+    if status == SLEEPING && next.reservations > next.players { s.start = true }
+    next
+}

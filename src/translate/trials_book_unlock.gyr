@@ -1,0 +1,75 @@
+use wire
+
+fn trials_upgrade_ghost(t: &State, r: &mut Reader, book: &[u8]) {
+    let menu = byte(r) as i8 as i32
+    let name = string(r)
+    r.mark = r.at
+    if !done(r) { return }
+    let id = trials_recipe_id(book, t.slots[7] as usize, name)
+    if id < 0 { return }
+    let row = (id as usize) * TRIALS_ROW
+    let start = trials_word(book, row + 4)
+    let end = trials_word(book, row + 8)
+    if start == end { return }
+    r.out.push(57)
+    wire.put_varint(r.out, menu)
+    r.out.extend(&book[start..end])
+}
+
+fn trials_upgrade_unlock(t: &mut State, r: &mut Reader, book: &mut [u8], cuts: &mut [usize; >..]) {
+    let state = vint(r)
+    if state < 0 || state > 2 { r.bad = true; return }
+    trials_book_settings(t, r)
+    let n = count(r, TRIALS_BOOK_COUNT)
+    let names = r.at
+    let rows = t.slots[7] as usize
+    var end = r.at
+    if state == 0 {
+        // Mark highlighted recipes in this call's private cache copy.
+        for _i in 0..n {
+            let _ = string(r)
+            if r.bad { return }
+        }
+        for _i in 0..count(r, TRIALS_BOOK_COUNT) {
+            let name = string(r)
+            if r.bad { return }
+            let id = trials_recipe_id(book, rows, name)
+            if id < 0 { continue }
+            let flags = trials_word(book, (id as usize) * TRIALS_ROW + 12)
+            book[flags] |= 2
+        }
+        if !done(r) { r.bad = true; return }
+        end = r.at
+        r.at = names
+    }
+    r.out.push(70)
+    r.out.extend(&t.books)
+    cuts.push(r.out.len())
+    r.out.push(if state == 2 { 69 } else { 68 })
+    r.mark = names
+    let size = reserve(r, names)
+    var emitted: usize = 0
+    for _i in 0..n {
+        let name = string(r)
+        if r.bad { return }
+        let id = trials_recipe_id(book, rows, name)
+        if id < 0 { continue }
+        if state == 2 {
+            wire.put_varint(r.out, id)
+        } else {
+            let row = (id as usize) * TRIALS_ROW
+            let start = trials_word(book, row + 4)
+            let stop = trials_word(book, row + 12)
+            if start == stop { continue }
+            wire.put_varint(r.out, id)
+            r.out.extend(&book[start..stop])
+            r.out.push(if state == 1 { book[stop] | 2 } else { book[stop] & 2 })
+        }
+        emitted += 1
+        if r.out.len() > 16777216 { r.bad = true; return }
+    }
+    if state == 0 { r.at = end }
+    r.mark = r.at
+    finish_count(r, size, emitted)
+    if state != 2 { r.out.push(if state == 0 { 1 } else { 0 }) }
+}

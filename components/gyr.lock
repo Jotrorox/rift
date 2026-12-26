@@ -1,0 +1,10 @@
+# gyr.lock: the dependencies and the files read at compile time, written by gyr. Do not edit.
+version = 1
+
+[[dep]]
+name = "component_io"
+path = "protocol"
+
+[[dep]]
+name = "wasm"
+lib = "wasm"

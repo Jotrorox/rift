@@ -1,0 +1,321 @@
+// The same JSON representation serves operator snapshots, durable state
+// and permission replicas. Persistent files omit the Lua-owned layer.
+use str
+use wire
+
+fn quote(out: &mut [u8; >..], s: &[u8]) {
+    out.push(b'"')
+    wire.put_escaped(out, s)
+    out.push(b'"')
+}
+
+fn boolean(out: &mut [u8; >..], b: bool) { out.extend(if b { "true" } else { "false" }) }
+
+fn write_contexts(out: &mut [u8; >..], ctx: &Context) {
+    out.push(b'{')
+    var it = str.fields(&ctx.text)
+    var first_key = true
+    while let Some(p) = str.next(&mut it) {
+        let (key, v) = str.split_once(p, b'=').unwrap()
+        if !first_key { out.push(b',') }
+        first_key = false
+        quote(out, key)
+        out.push(b':')
+        let prefix = &p[0..key.len() + 1]
+        if str.starts_with(str.rest(&it), prefix) {
+            out.push(b'[')
+            quote(out, v)
+            while str.starts_with(str.rest(&it), prefix) {
+                let item = str.next(&mut it).unwrap()
+                out.push(b',')
+                quote(out, &item[prefix.len()..item.len()])
+            }
+            out.push(b']')
+        } else { quote(out, v) }
+    }
+    out.push(b'}')
+}
+
+fn write_entry(s: &State, e: &Entry, out: &mut [u8; >..]) {
+    if e.index == NO {
+        out.extend("{\"k\":\"group\",\"key\":")
+        quote(out, &s.groups[e.owner].name)
+        out.extend(",\"v\":true")
+    } else {
+        let n = &s.nodes[e.index]
+        if n.kind == PERM {
+            out.extend("{\"k\":\"perm\",\"key\":")
+            quote(out, &n.key)
+            out.extend(",\"v\":")
+            boolean(out, n.allow)
+        } else if n.kind == META {
+            out.extend("{\"key\":")
+            quote(out, &n.key)
+            out.extend(",\"v\":")
+            quote(out, &n.text)
+        } else {
+            out.extend("{\"p\":")
+            str.push_i32(out, n.priority)
+            out.extend(",\"t\":")
+            quote(out, &n.text)
+        }
+    }
+    out.extend(",\"ctx\":")
+    write_contexts(out, &e.ctx)
+    out.extend(",\"rank\":")
+    str.push_u32(out, e.rank as u32)
+    if e.exp != 0 {
+        out.extend(",\"exp\":")
+        str.push_u64(out, e.exp)
+    }
+    out.push(b'}')
+}
+
+fn compiled_list(s: &State, kind: u8, out: &mut [u8; >..]) {
+    var comma = false
+    out.push(b'[')
+    for i in 0..ENTRIES.len() {
+        let e = &ENTRIES[i]
+        if e.index == NO {
+            if kind != PERM { continue }
+        } else if s.nodes[e.index].kind != kind { continue }
+        if comma { out.push(b',') }
+        write_entry(s, e, out)
+        comma = true
+    }
+    out.push(b']')
+}
+
+// The portable compiled subject retains expiry times and all contexts.
+pub fn compiled_at(player: &[u8], at: u64, out: &mut [u8; >..]) -> bool {
+    if !ready() { return false }
+    let s = current()
+    let owner = user(s, player)
+    if owner == NO && uuid(player).is_none() { return false }
+    if !compile_subject(s, owner, at) { return false }
+    out.extend("{\"revision\":")
+    str.push_u64(out, s.revision)
+    out.extend(",\"uuid\":")
+    if owner == NO { quote(out, &uuid(player).unwrap()) } else { quote(out, &s.users[owner - GROUPS].uuid) }
+    out.extend(",\"primary_group\":")
+    quote(out, &s.groups[PRIMARY].name)
+    out.extend(",\"entries\":")
+    compiled_list(s, PERM, out)
+    out.extend(",\"prefix\":")
+    compiled_list(s, PREFIX, out)
+    out.extend(",\"suffix\":")
+    compiled_list(s, SUFFIX, out)
+    out.extend(",\"meta\":")
+    compiled_list(s, META, out)
+    out.push(b'}')
+    true
+}
+
+pub fn compiled(player: &[u8], out: &mut [u8; >..]) -> bool { compiled_at(player, now(), out) }
+
+fn source_name(source: u8) -> &flash [u8] {
+    if source == CONFIG { "config" } else if source == IMPORT { "import" } else { "store" }
+}
+
+fn kind_name(kind: u8) -> &flash [u8] {
+    if kind == PERM { "permission" } else if kind == PARENT { "inherit" } else if kind == PREFIX { "prefix" } else if kind == SUFFIX { "suffix" } else { "meta" }
+}
+
+fn write_node(n: &Node, out: &mut [u8; >..]) {
+    out.extend("{\"kind\":")
+    quote(out, kind_name(n.kind))
+    if n.kind == PREFIX || n.kind == SUFFIX {
+        out.extend(",\"priority\":")
+        str.push_i32(out, n.priority)
+        out.extend(",\"text\":")
+        quote(out, &n.text)
+    } else {
+        out.extend(if n.kind == PARENT { ",\"group\":" } else { ",\"key\":" })
+        quote(out, &n.key)
+        out.extend(",\"value\":")
+        if n.kind == META { quote(out, &n.text) } else { boolean(out, n.allow) }
+    }
+    if n.ctx.count != 0 {
+        out.extend(",\"contexts\":")
+        write_contexts(out, &n.ctx)
+    }
+    if n.exp != 0 {
+        out.extend(",\"expires_at\":")
+        str.push_u64(out, n.exp)
+    }
+    out.extend(",\"source\":")
+    quote(out, source_name(n.source))
+    out.push(b'}')
+}
+
+fn has_runtime(s: &State, owner: usize) -> bool {
+    var cursor = first(owner)
+    while cursor != 0 {
+        if s.nodes[cursor - 1].source != CONFIG { return true }
+        cursor = NEXT[cursor - 1] as usize
+    }
+    false
+}
+
+fn write_nodes(s: &State, owner: usize, runtime: bool, out: &mut [u8; >..]) {
+    out.extend(",\"nodes\":[")
+    var comma = false
+    var cursor = first(owner)
+    while cursor != 0 {
+        let n = &s.nodes[cursor - 1]
+        cursor = NEXT[cursor - 1] as usize
+        if runtime && n.source == CONFIG { continue }
+        if comma { out.push(b',') }
+        write_node(n, out)
+        comma = true
+    }
+    out.extend("]}")
+}
+
+fn write_names(names: &[Name], out: &mut [u8; >..]) {
+    out.push(b'[')
+    for i in 0..names.len() {
+        if i != 0 { out.push(b',') }
+        quote(out, &names[i])
+    }
+    out.push(b']')
+}
+
+fn track_json(t: &Track, out: &mut [u8; >..]) { write_names(&t.groups, out) }
+
+fn write_access(s: &State, out: &mut [u8; >..]) {
+    out.push(b'{')
+    for i in 0..s.access.len() {
+        if i != 0 { out.push(b',') }
+        let a = &s.access[i]
+        quote(out, &a.destination)
+        out.extend(":{\"restricted\":")
+        boolean(out, a.restricted)
+        out.extend(",\"permission\":")
+        quote(out, &a.permission)
+        out.extend(",\"groups\":")
+        write_names(&a.groups, out)
+        out.extend(",\"allow\":")
+        write_names(&a.allow, out)
+        out.extend(",\"deny\":")
+        write_names(&a.deny, out)
+        out.push(b'}')
+    }
+    out.push(b'}')
+}
+
+fn change_json(a: &Change, out: &mut [u8; >..]) {
+    out.extend("{\"revision\":")
+    str.push_u64(out, a.revision)
+    out.extend(",\"time\":")
+    str.push_u64(out, a.time)
+    out.extend(",\"actor\":")
+    quote(out, &a.actor)
+    out.extend(",\"command\":")
+    quote(out, &a.line)
+    out.push(b'}')
+}
+
+fn write_state(s: &State, runtime: bool, replica: bool, out: &mut [u8; >..]) {
+    out.extend("{\"version\":1,\"revision\":")
+    str.push_u64(out, s.revision)
+    out.extend(",\"groups\":{")
+    var comma = false
+    for i in 0..s.groups.len() {
+        let g = &s.groups[i]
+        let stripped = runtime && g.source == CONFIG
+        if stripped && i != 0 && !has_runtime(s, i) { continue }
+        if comma { out.push(b',') }
+        comma = true
+        quote(out, &g.name)
+        out.extend(":{\"weight\":")
+        str.push_i32(out, if stripped { 0 } else { g.weight })
+        out.extend(",\"display_name\":")
+        if stripped { quote(out, "") } else { quote(out, &g.display) }
+        out.extend(",\"source\":")
+        quote(out, source_name(if stripped { STORE } else { g.source }))
+        write_nodes(s, i, runtime, out)
+    }
+    out.extend("},\"users\":{")
+    comma = false
+    for i in 0..s.users.len() {
+        let u = &s.users[i]
+        let stripped = runtime && u.source == CONFIG
+        if runtime && (stripped || u.primary.len() == 0) && !has_runtime(s, GROUPS + i) { continue }
+        if u.name.len() + u.uuid.len() == 0 { continue }
+        if replica && u.primary.len() == 0 && first(GROUPS + i) == 0 { continue }
+        if comma { out.push(b',') }
+        comma = true
+        if u.uuid.len() == 0 { quote(out, &u.name) } else { quote(out, &u.uuid) }
+        out.extend(":{\"name\":")
+        if replica { quote(out, "") } else { quote(out, &u.name) }
+        out.extend(",\"primary_group\":")
+        if stripped { quote(out, "") } else { quote(out, &u.primary) }
+        out.extend(",\"source\":")
+        quote(out, source_name(if stripped { STORE } else { u.source }))
+        write_nodes(s, GROUPS + i, runtime, out)
+    }
+    out.extend("},\"tracks\":{")
+    comma = false
+    for i in 0..s.tracks.len() {
+        let t = &s.tracks[i]
+        if runtime && t.source == CONFIG { continue }
+        if comma { out.push(b',') }
+        comma = true
+        quote(out, &t.name)
+        out.extend(":{\"source\":")
+        quote(out, source_name(t.source))
+        out.extend(",\"groups\":")
+        track_json(t, out)
+        out.push(b'}')
+    }
+    out.extend("},\"changes\":[")
+    for i in 0..s.log.len() {
+        if i != 0 { out.push(b',') }
+        change_json(&s.log[i], out)
+    }
+    out.push(b']')
+    if !runtime && !replica {
+        out.extend(",\"replicated\":")
+        boolean(out, s.replicated)
+        out.extend(",\"ready\":")
+        boolean(out, ready())
+        out.extend(",\"access\":")
+        write_access(s, out)
+    }
+    out.push(b'}')
+}
+
+pub fn snapshot(out: &mut [u8; >..]) { write_state(current(), false, false, out) }
+
+fn meta_view(s: &State, ctx: &Context, out: &mut [u8; >..]) {
+    out.extend("{\"primary_group\":")
+    quote(out, &s.groups[PRIMARY].name)
+    for i in 0..2 {
+        let kind = if i == 0 { PREFIX } else { SUFFIX }
+        out.push(b',')
+        quote(out, kind_name(kind))
+        out.push(b':')
+        let j = meta_index(s, kind, "", ctx)
+        if j == NO { out.extend("null") } else { quote(out, &s.nodes[j].text) }
+    }
+    out.extend(",\"meta\":{")
+    var comma = false
+    for i in 0..ENTRIES.len() {
+        let e = &ENTRIES[i]
+        if e.index == NO || !subset(&e.ctx, ctx) { continue }
+        let n = &s.nodes[e.index]
+        if n.kind != META || meta_index(s, META, &n.key, ctx) != e.index { continue }
+        var seen = false
+        for j in 0..i {
+            if ENTRIES[j].index == e.index && subset(&ENTRIES[j].ctx, ctx) { seen = true; break }
+        }
+        if seen { continue }
+        if comma { out.push(b',') }
+        comma = true
+        quote(out, &n.key)
+        out.push(b':')
+        quote(out, &n.text)
+    }
+    out.extend("}}")
+}

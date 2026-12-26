@@ -1,0 +1,196 @@
+// Vanilla 1.21.11 defaults, in uncompressed named-root NBT. The server
+// still determines every existing registry index and all custom entries.
+use str
+use wire
+
+const ENVIRONMENT: [u8] = comptime io.read_bytes("data/translation/environment.nbt")
+
+// Keep indices into the input so unknown fields can be forwarded without
+// a decode/encode cycle. Only the affected levels need a field table.
+struct Field { kind: u8, start: usize, value: usize, stop: usize }
+
+// The decoder's existing field limit also bounds transient scratch.
+// These inline tables live only in synchronous codec calls. They never
+// become part of a suspended player task or a persistent route stage.
+const MAX_FIELDS: usize = 4096
+type Fields = [Field; ..MAX_FIELDS]
+
+fn fields(r: &mut Reader, out: &mut Fields) {
+    while !r.bad {
+        let start = r.at
+        let kind = byte(r)
+        if kind == 0 { return }
+        if out.len() >= MAX_FIELDS {
+            r.bad = true
+            return
+        }
+        let _ = nbt_string(r)
+        let value = r.at
+        r.at = start
+        nbt(r, true)
+        if !r.bad { out.push(Field { kind: kind, start: start, value: value, stop: r.at }) }
+    }
+}
+
+fn children(r: &mut Reader, f: Field, out: &mut Fields) {
+    if f.kind != 10 && f.kind != 9 { return }
+    let here = r.at
+    let end = r.end
+    r.at = f.value
+    r.end = f.stop
+    if f.kind == 10 { fields(r, out) } else if byte(r) == 10 && int32(r) > 0 { fields(r, out) }
+    r.at = here
+    r.end = end
+}
+
+fn field_key(r: &Reader, f: Field) -> &[u8] {
+    if f.kind == 0 { return "" }
+    &r.bytes[f.start + 3..f.value]
+}
+
+fn field(r: &Reader, list: &[Field], key: &[u8]) -> Field {
+    for i in 0..list.len() {
+        if str.eq(field_key(r, list[i]), key) { return list[i] }
+    }
+    Field { kind: 0, start: 0, value: 0, stop: 0 }
+}
+
+fn field_text(r: &Reader, f: Field) -> &[u8] {
+    if f.kind != 8 { return "" }
+    &r.bytes[f.value + 2..f.stop]
+}
+
+fn field_flag(r: &Reader, f: Field, fallback: bool) -> bool {
+    if f.kind != 1 { return fallback }
+    r.bytes[f.value] != 0
+}
+
+fn field_bits(r: &Reader, f: Field) -> u32 {
+    if f.kind != 3 && f.kind != 5 { return 0 }
+    var n: u32 = 0
+    for i in f.value..f.stop { n = (n << 8) | r.bytes[i] as u32 }
+    n
+}
+
+fn put_bits(out: &mut [u8; >..], bits: u32) {
+    out.push((bits >> 24) as u8)
+    out.push((bits >> 16) as u8)
+    out.push((bits >> 8) as u8)
+    out.push(bits as u8)
+}
+
+fn put_flag(out: &mut [u8; >..], key: &[u8], value: bool) {
+    tag_name(out, 1, key)
+    out.push(if value { 1 } else { 0 })
+}
+
+fn copy_field(r: &mut Reader, f: Field, key: &[u8]) {
+    if f.kind == 0 { return }
+    tag_name(r.out, f.kind, key)
+    r.out.extend(&r.bytes[f.value..f.stop])
+}
+
+fn append_registry_entry(env: &mut Reader, f: Field) {
+    if f.kind != 10 && f.kind != 9 {
+        env.bad = true
+        return
+    }
+    wire.put_string(env.out, field_key(env, f))
+    env.out.extend(&[1, f.kind])
+    env.out.extend(&env.bytes[f.value..f.stop])
+}
+
+// An absent registry is supplied as its own packet. For an existing
+// registry, append new keys after the server's entries so no IDs move.
+fn environment(out: &mut [u8; >..], key: &[u8], dimension: bool = false) -> bool {
+    registry_default(out, key, dimension, &ENVIRONMENT)
+}
+
+fn registry_default(out: &mut [u8; >..], key: &[u8], dimension: bool, source: &[u8]) -> bool {
+    var data: [u8; >..] = []
+    data.extend(source)
+    var env = reader(&mut data, 774, 774, out)
+    var roots: Fields = []
+    if byte(&mut env) != 10 { return false }
+    let _ = nbt_string(&mut env)
+    fields(&mut env, &mut roots)
+    if !done(&env) { return false }
+    if dimension {
+        var entries: Fields = []
+        children(&mut env, field(&env, &roots, "dimension_defaults"), &mut entries)
+        let f = field(&env, &entries, key)
+        if f.kind != 10 || f.stop <= f.value { return false }
+        out.extend(&env.bytes[f.value..f.stop - 1])
+    } else if str.eq(key, "minecraft:timeline") || str.eq(key, "minecraft:zombie_nautilus_variant") || poplar_group(key) != 0 || spring_group(key) != 0 || clocks_group(key) != 0 {
+        var entries: Fields = []
+        children(&mut env, field(&env, &roots, key), &mut entries)
+        if entries.len() == 0 { return false }
+        out.push(7)
+        wire.put_string(out, key)
+        wire.put_varint(out, entries.len() as i32)
+        for i in 0..entries.len() { append_registry_entry(&mut env, entries[i]) }
+    } else { append_registry_entry(&mut env, field(&env, &roots, key)) }
+    !env.bad
+}
+
+fn mount_registry(t: &mut State, r: &mut Reader, registry: &[u8]) {
+    let dimensions = str.eq(registry, "minecraft:dimension_type")
+    let biomes = str.eq(registry, "minecraft:worldgen/biome")
+    let enchants = str.eq(registry, "minecraft:enchantment")
+    let damage = str.eq(registry, "minecraft:damage_type")
+    let extra = r.target == 774 && (enchants || damage)
+    let key = if enchants { "minecraft:lunge" } else { "minecraft:spear" }
+    if biomes {
+        for i in 0..t.registry_indices.len() { t.registry_indices[i] = 0 }
+    }
+    let p = r.at
+    let n = count(r)
+    let prefix = if extra { reserve(r, p) } else { 0 }
+    var found = false
+    for i in 0..n {
+        let name = string(r)
+        if r.bad { return }
+        if biomes && i < 65535 {
+            for j in 0..TAG_BIOMES.len() {
+                if str.eq(name, TAG_BIOMES[j]) { t.registry_indices[j] = (i + 1) as u16 }
+            }
+        }
+        let match_key = extra && str.eq(name, key)
+        found = found || match_key
+        if !flag(r) { continue }
+        let lunge = enchants && r.target == 773 && str.eq(name, "minecraft:lunge")
+        if !dimensions && !biomes && !lunge {
+            nbt(r)
+            if r.bad { return }
+            continue
+        }
+        let start = r.at
+        if byte(r) != 10 {
+            r.bad = true
+            return
+        }
+        var entries: Fields = []
+        fields(r, &mut entries)
+        if r.bad { return }
+        flush_to(r, start)
+        r.out.push(10)
+        if dimensions { dimension_environment(r, &entries, name) } else if biomes { biome(r, &entries) } else {
+            // Keep the enchantment slot and description. The older client
+            // has no post-piercing effect or spear-specific item predicate.
+            for j in 0..entries.len() {
+                let f = entries[j]
+                let k = field_key(r, f)
+                if str.eq(k, "effects") { continue }
+                if str.eq(k, "supported_items") { name_field(r.out, k, "#minecraft:enchantable/sword") } else { r.out.extend(&r.bytes[f.start..f.stop]) }
+            }
+        }
+        if r.bad { return }
+        r.out.push(0)
+        r.mark = r.at
+    }
+    if extra {
+        flush_to(r, r.at)
+        if !found && !environment(r.out, key) { r.bad = true }
+        finish_count(r, prefix, if found { n } else { n + 1 })
+    }
+}

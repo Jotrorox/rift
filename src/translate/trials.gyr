@@ -1,0 +1,294 @@
+// The Trial Chambers, Bundles of Bravery and Garden Awakens protocol
+// boundaries. Translate one adjacent edge at a time. Packet visitors use
+// 1.21.3 IDs so the three releases share one checked body cursor.
+use link.Fault
+use wire
+
+fn trials(t: &mut State, source: i32, to: i32, down: bool, phase: u8, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if source < 766 || source > 769 || to < 766 || to > 769 || source - to != 1 && to - source != 1 { return Err(Fault.Invalid) }
+    var key = id
+    var target = id
+    if phase == PLAY {
+        if down && source == 768 && to == 767 && t.slots[8] != 0 && id != 68 {
+            // Servers may send hundreds of one-recipe unlock packets in
+            // a burst. Publish the entire legacy list only once per burst.
+            var pending = reader(body, source, to, out)
+            trials_book(t, &mut pending, TRIALS_BOOK_FLUSH, 0, cuts)
+            if pending.bad { return Err(Fault.Invalid) }
+            cuts.push(out.len())
+        }
+        if down {
+            if id > (if source == 766 { 121 } else if source == 767 { 123 } else { 130 }) { return Err(Fault.Invalid) }
+            if source < 768 { key = trials_client_key(id) }
+            target = if to < 768 { trials_client_id(key) } else { key }
+            if to == 766 && (key == 129 || key == 130) { return Ok(()) }
+        } else {
+            if id > (if source == 769 { 61 } else if source == 768 { 59 } else { 57 }) { return Err(Fault.Invalid) }
+            if source == 769 && (id == 34 || id == 35 || id == 42) { return Ok(()) }
+            key = trials_server_key(source, id)
+            target = trials_server_id(to, key)
+        }
+        if !trials_visit(source, to, down, key) {
+            if target == id { out.extend(packet) } else {
+                wire.put_varint(out, target)
+                out.extend(body)
+            }
+            return Ok(())
+        }
+    }
+    var r = reader(body, source, to, out)
+    r.enchantments = &t.saved
+    if phase == CONFIG {
+        trials_config(t, &mut r, down, id, cuts)
+    } else if source.min(to) == 767 {
+        if down { trials_bundle_client(t, &mut r, key, target, cuts) } else { trials_bundle_server(t, &mut r, key, target, cuts) }
+    } else if down {
+        trials_client(t, &mut r, key, target, cuts)
+    } else {
+        trials_server(t, &mut r, key, target, cuts)
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    if r.bad { return Err(Fault.Invalid) }
+    // A client through 1.21.3 never acknowledges world loading. The
+    // response must cross any remaining edges in the backend direction.
+    if down && phase == PLAY && source == 769 && (key == 44 || key == 76) { respond(t, &[42])? }
+    Ok(())
+}
+
+fn trials_client_key(id: i32) -> i32 {
+    if id < 32 { return id }
+    if id < 48 { return id + 1 }
+    if id < 65 { return id + 2 }
+    if id == 65 { return 131 } // the legacy recipe unlock packet
+    if id == 83 { return 99 }
+    if id == 84 || id == 85 { return id + 4 }
+    if id < 94 { return id + 5 }
+    if id < 96 { return id + 6 }
+    id + 7
+}
+
+fn trials_client_id(key: i32) -> i32 {
+    if key < 32 { return key }
+    if key < 49 { return key - 1 }
+    if key < 67 { return key - 2 }
+    if key == 131 { return 65 }
+    if key == 99 { return 83 }
+    if key == 88 || key == 89 { return key - 4 }
+    if key < 99 { return key - 5 }
+    if key < 102 { return key - 6 }
+    key - 7
+}
+
+fn trials_server_key(source: i32, id: i32) -> i32 {
+    if source == 769 { return if id < 35 { id } else if id < 42 { id - 1 } else { id - 2 } }
+    if source < 768 { return if id < 2 { id } else if id < 10 { id + 1 } else { id + 2 } }
+    id
+}
+
+fn trials_server_id(to: i32, key: i32) -> i32 {
+    if to == 769 { return if key < 35 { key } else if key < 41 { key + 1 } else { key + 2 } }
+    if to < 768 { return if key < 2 { key } else if key < 11 { key - 1 } else { key - 2 } }
+    key
+}
+
+fn trials_visit(source: i32, to: i32, down: bool, key: i32) -> bool {
+    if source == 766 || to == 766 {
+        if !down { return key == 16 || key == 17 || key >= 28 && key <= 31 || key == 49 || key == 52 || key == 59 }
+        return match key {
+            4 | 18 | 19 | 20 | 21 | 23 | 30 | 33 | 35 | 36 | 41 | 42 | 44 | 46 | 53 | 59 | 76 => true,
+            93 | 95 | 96 | 110 | 111 | 123 | 124 | 126 | 127 | 128 => true,
+            _ => false,
+        }
+    }
+    if source.min(to) == 767 {
+        if !down {
+            return match key {
+                0 | 2 | 11 | 12 | 16 | 17 | 28 | 29 | 30 | 31 | 32 | 36 | 39 | 40 | 41 | 43 | 52 | 58 => true,
+                _ => false,
+            }
+        }
+        return match key {
+            0 | 1 | 4 | 7 | 8 | 9 | 18 | 19 | 20 | 21 | 23 | 32 | 33 | 36 | 40 | 41 | 42 | 44 | 46 => true,
+            49 | 51 | 53 | 57 | 64 | 66 | 67 | 68 | 69 | 70 | 71 | 76 | 78 | 90 | 93 | 96 | 101 | 102 => true,
+            107 | 110 | 111 | 119 | 123 | 124 | 126 | 127 | 131 => true,
+            _ => false,
+        }
+    }
+    if !down { return key == 16 || key == 32 || key == 34 || key == 49 || key == 52 }
+    match key {
+        1 | 4 | 7 | 8 | 9 | 19 | 21 | 33 | 40 | 41 | 42 | 44 | 46 | 57 | 64 | 68 | 71 | 76 | 78 => true,
+        90 | 93 | 96 | 99 | 102 | 110 | 111 | 123 | 124 | 126 | 127 => true,
+        _ => false,
+    }
+}
+
+fn trials_client(t: &mut State, r: &mut Reader, key: i32, target: i32, cuts: &mut [usize; >..]) {
+    if key == 35 {
+        trials_win(t, r, target)
+        return
+    }
+    if key == 128 {
+        trials_projectile(t, r, target)
+        return
+    }
+    if key == 7 {
+        trials_block_entity_packet(r)
+        return
+    }
+    if key == 19 || key == 21 || key == 90 || key == 102 {
+        trials_slot(t, r, key, cuts)
+        return
+    }
+    if key == 64 {
+        trials_players(r, target)
+        return
+    }
+    if key == 93 {
+        trials_metadata(t, r, cuts)
+        return
+    }
+    wire.put_varint(r.out, target)
+    match key {
+        1 => trials_spawn(t, r, cuts),
+        4 => client_packet(t, r, 3, cuts),
+        8 => client_packet(t, r, 7, cuts),
+        9 => client_packet(t, r, 8, cuts),
+        18 => {
+            let _ = trials_window(r)
+            t.slots[0] = 0
+        }
+        20 => trials_hint(t, r),
+        23 => {
+            item_id(r)
+            let _ = vint(r)
+        }
+        30 | 59 => trials_chat(r, key == 59),
+        36 => trials_mount(r),
+        53 => trials_menu(t, r),
+        95 => trials_motion(t, r),
+        33 => if r.source < 768 { trials_old_explosion(r) } else {
+            skip(r, 24)
+            if flag(r) { skip(r, 24) }
+            trials_particle(r)
+            sound_event(r)
+        },
+        40 => trials_chunk(r),
+        41 => if r.source == 766 || r.target == 766 { trials_record_event(t, r) } else { level_event(r) },
+        42 => trials_particles(r),
+        44 | 76 => {
+            if key == 44 { t.player = int32(r) }
+            t.tracked.clear()
+            t.slots[13] = 0
+            t.slots[0] = 0
+            t.slots[5] = 0
+            t.window = 0
+            t.selected = 0
+            r.at = r.end
+        }
+        46 => trials_merchant(r),
+        57 | 68 | 126 => if r.source < 768 { trials_legacy_recipes(r) } else { trials_recipe_packet(r, key) },
+        71 => client_packet(t, r, 70, cuts),
+        78 => section_changes(r),
+        96 => {
+            let _ = vint(r)
+            equipment(r)
+        }
+        99 => trials_held(t, r),
+        110 | 111 => {
+            sound_event(r)
+            let category = vint(r)
+            if category < 0 || category > 9 { r.bad = true }
+            if key == 110 { let _ = vint(r) } else { skip(r, 12) }
+            skip(r, 16)
+        }
+        123 => advancements(r),
+        124 => {
+            let _ = vint(r)
+            trials_attributes(r, false)
+        }
+        127 => trials_tags(t, r, cuts),
+        _ => { r.bad = true }
+    }
+}
+
+fn trials_server(t: &mut State, r: &mut Reader, key: i32, target: i32, cuts: &mut [usize; >..]) {
+    if key == 59 {
+        trials_use_item(t, r, target, cuts)
+        return
+    }
+    if key == 34 && r.target == 769 {
+        trials_pick(t, r)
+        return
+    }
+    wire.put_varint(r.out, target)
+    match key {
+        16 => trials_click(r),
+        17 => {
+            let _ = trials_window(r)
+            t.slots[0] = 0
+        }
+        28 | 29 | 30 | 31 => trials_look(t, r, key),
+        32 => {
+            skip(r, 32)
+            if r.source == 769 {
+                let p = r.at
+                let _ = flag(r)
+                replace(r, p, &[])
+            } else if r.target == 769 { replace(r, r.at, &[1]) }
+        }
+        34 => { let _ = vint(r) }
+        49 => { t.selected = int16(r) as i16 as i32 }
+        52 => {
+            skip(r, 2)
+            trials_stack(r, 0)
+        }
+        _ => { r.bad = true }
+    }
+}
+
+fn trials_player_mask(v: i32) -> u8 {
+    if v == 769 { 255 } else if v == 768 { 127 } else { 63 }
+}
+
+fn trials_players(r: &mut Reader, target: i32) {
+    let mask = byte(r)
+    if mask > trials_player_mask(r.source) {
+        r.bad = true
+        return
+    }
+    let kept = mask & trials_player_mask(r.target)
+    let drop = mask != 0 && kept == 0
+    if !drop { wire.put_varint(r.out, target) }
+    replace(r, 0, &[kept])
+    for _i in 0..count(r) {
+        skip(r, 16)
+        if mask & 1 != 0 {
+            let _ = string(r, 16)
+            for _j in 0..count(r) {
+                let _ = string(r, 64)
+                let _ = string(r)
+                if flag(r) { let _ = string(r, 1024) }
+                if r.bad { return }
+            }
+        }
+        if mask & 2 != 0 && flag(r) {
+            skip(r, 24)
+            skip(r, count(r))
+            skip(r, count(r))
+        }
+        if mask & 4 != 0 { let _ = vint(r) }
+        if mask & 8 != 0 { let _ = flag(r) }
+        if mask & 16 != 0 { let _ = vint(r) }
+        if mask & 32 != 0 && flag(r) { nbt(r) }
+        let order = r.at
+        if mask & 64 != 0 { let _ = vint(r) }
+        let hat = r.at
+        if mask & 128 != 0 { let _ = flag(r) }
+        if !drop {
+            if r.target < 768 { replace(r, order, &[]) } else if r.target < 769 { replace(r, hat, &[]) }
+        }
+        if r.bad { return }
+    }
+    if drop { r.mark = r.at }
+}

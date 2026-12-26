@@ -1,0 +1,66 @@
+// A world report is valid only for the session and backend which supplied
+// it. Slot reuse, disconnects and server changes cannot leak old contexts.
+use config
+use players
+use str
+use str.utf8
+
+struct Report { id: u64, backend: usize, dimension: Text, mode: [u8; ..16] }
+static var REPORTS: [Report; players.MAX] = [Report { id: 0, backend: 0, dimension: [], mode: [] }; players.MAX]
+static var REPORTING: bool = false
+
+fn bind_report(slot: usize) {
+    let p = &players.SLOTS[slot]
+    let r = &mut REPORTS[slot]
+    if r.id != p.id || r.backend != p.backend {
+        r.id = p.id
+        r.backend = p.backend
+        r.dimension = []
+        r.mode = []
+    }
+    REPORTING = true
+}
+
+fn valid_mode(mode: &[u8]) -> bool {
+    equal(mode, "survival") || equal(mode, "creative") || equal(mode, "adventure") || equal(mode, "spectator")
+}
+
+pub fn world(name: &[u8], dimension: &[u8], mode: &[u8]) {
+    let slot = match players.find(name) { Some(i) => i, None => return }
+    bind_report(slot)
+    let r = &mut REPORTS[slot]
+    let old_dimension = r.dimension
+    let old_mode = r.mode
+    r.dimension = []
+    r.mode = []
+    var test = GLOBAL
+    if utf8.valid(dimension) && add_context(&mut test, "dimension", dimension) { r.dimension.extend(dimension) }
+    if valid_mode(mode) { r.mode.extend(mode) }
+    // A changed context can affect what every viewer sees, including
+    // visibility and decorations inherited through a contextual parent.
+    if WORLD_SCOPED && (!equal(&old_dimension, &r.dimension) || !equal(&old_mode, &r.mode)) { players.refresh() }
+}
+
+pub fn gamemode(name: &[u8], mode: &[u8]) {
+    let slot = match players.find(name) { Some(i) => i, None => return }
+    bind_report(slot)
+    let old = REPORTS[slot].mode
+    REPORTS[slot].mode = []
+    if valid_mode(mode) { REPORTS[slot].mode.extend(mode) }
+    if WORLD_SCOPED && !equal(&old, &REPORTS[slot].mode) { players.refresh() }
+}
+
+fn player_context(player: &[u8], server: &[u8]) -> Option<Context> {
+    var ctx = match server_context(server) { Some(c) => c, None => return None }
+    if !WORLD_SCOPED || !REPORTING || server.len() == 0 { return Some(ctx) }
+    if let Some(slot) = players.find(player) {
+        let p = &players.SLOTS[slot]
+        let r = &REPORTS[slot]
+        if p.joined && p.id == r.id && p.backend == r.backend && p.backend < config.NBACKENDS &&
+            str.eq_ignore_case(&config.BACKENDS[p.backend].name, server) {
+            if r.mode.len() != 0 && !add_context(&mut ctx, "gamemode", &r.mode) { return None }
+            if r.dimension.len() != 0 && !add_context(&mut ctx, "dimension", &r.dimension) { return None }
+        }
+    }
+    Some(ctx)
+}

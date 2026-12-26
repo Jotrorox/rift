@@ -1,0 +1,181 @@
+use wire
+
+// Only stacks with extra component data need retaining. Keep the
+// server's bytes, never bytes from a client prediction. Slots are hints
+// because a click can move an item from the cursor to another slot.
+const SPRING_CACHE: usize = 16384
+const SPRING_COMPONENTS: usize = 4096
+
+fn spring_record(r: &mut Reader, source: &[u8], slot: u16, cache: &mut [u8; >..]) {
+    let count = vint(r)
+    if count < 0 { r.bad = true }
+    if count <= 0 { return }
+    let id = registry_id(r, Registry.Item)
+    let start = r.at
+    spring_patch(r, true, false, 0)
+    if r.bad { return }
+    let n = r.at - start
+    if n <= 2 || n > SPRING_COMPONENTS || cache.len() + n + 6 > SPRING_CACHE { return }
+    cache.extend(&[(slot >> 8) as u8, slot as u8, (id >> 8) as u8, id as u8, (n >> 8) as u8, n as u8])
+    cache.extend(&source[start..r.at])
+}
+
+fn spring_inventory(t: &mut State, r: &mut Reader, id: i32, source: &[u8]) {
+    if r.source == 770 {
+        // No cache is needed to hash a complete stack.
+        var cuts: [usize; >..] = []
+        client_packet(t, r, id, &mut cuts)
+        return
+    }
+    var cache: [u8; >..] = []
+    if id == 18 || id == 20 {
+        let window = vint(r)
+        if id == 18 || window != t.window { discard(t) }
+        t.window = window
+        let _ = vint(r)
+    }
+    if id == 18 {
+        for i in 0..count(r, 65535) {
+            spring_record(r, source, i as u16, &mut cache)
+            if r.bad { return }
+        }
+        spring_record(r, source, 65535, &mut cache)
+    } else {
+        let slot = if id == 20 { int16(r) } else if id == 101 { vint(r) as u16 } else { 65535 }
+        spring_record(r, source, slot, &mut cache)
+    }
+    if !done(r) || cache.len() == 0 { return }
+    if t.cached != 0 && cache.len() + t.cached <= SPRING_CACHE { restore(t, &mut cache) }
+    // A full shared pool costs one prediction, never the connection.
+    if store(t, &cache).is_err() { discard(t) }
+}
+
+fn spring_find(cache: &[u8], slot: u16, item: i32) -> &[u8] {
+    var p: usize = 0
+    var best: usize = 0
+    var end: usize = 0
+    var matches: usize = 0
+    while p + 6 <= cache.len() {
+        let old = ((cache[p] as u16) << 8) | cache[p + 1] as u16
+        let id = ((cache[p + 2] as i32) << 8) | cache[p + 3] as i32
+        let n = ((cache[p + 4] as usize) << 8) | cache[p + 5] as usize
+        p += 6
+        if n > cache.len() - p { break }
+        if id == item {
+            if old == slot { return &cache[p..p + n] }
+            best = p
+            end = p + n
+            matches += 1
+        }
+        p += n
+    }
+    if matches == 1 { &cache[best..end] } else { &cache[0..0] }
+}
+
+// HashOps uses CRC32C over a type tag and little-endian value. Unknown
+// persistent encodings get a zero prediction and the server resends the
+// authoritative slot if the predicted state differs.
+fn spring_crc(bytes: &[u8]) -> u32 {
+    var crc: u32 = 0xffffffff
+    for i in 0..bytes.len() {
+        crc ^= bytes[i] as u32
+        for _j in 0..8 {
+            crc = (crc >> 1) ^ (if crc & 1 != 0 { 0x82f63b78 } else { 0 })
+        }
+    }
+    crc ^ 0xffffffff
+}
+
+fn spring_hash(r: &mut Reader, id: i32, start: usize) -> u32 {
+    if r.bad { return 0 }
+    let end = r.at
+    r.at = start
+    var value: u32 = 0
+    if id == 4 || id == 19 || id == 30 { value = spring_crc(&[2, 3]) } else if id == 18 {
+        value = spring_crc(&[13, byte(r)])
+    } else if id == 1 || id == 2 || id == 3 || id == 16 || id == 35 || id == 36 || id == 37 || id == 54 {
+        let n = if id == 35 || id == 36 { int32(r) as u32 } else { vint(r) as u32 }
+        value = spring_crc(&[8, n as u8, (n >> 8) as u8, (n >> 16) as u8, (n >> 24) as u8])
+    }
+    r.at = end
+    value
+}
+
+fn spring_predict(r: &mut Reader) {
+    let n = vint(r)
+    if n < 0 { r.bad = true }
+    if n <= 0 { r.out.push(0); return }
+    let item = remap(r, Registry.Item, vint(r))
+    if item < 0 { r.bad = true; return }
+    r.out.push(1)
+    wire.put_varint(r.out, item)
+    wire.put_varint(r.out, n)
+    let added = count(r, 256)
+    let removed = count(r, 256)
+    let add = r.out.len()
+    r.out.push(0)
+    for _i in 0..added {
+        let raw = vint(r)
+        let id = spring_key(r, raw)
+        if r.bad { return }
+        if id < 0 { continue }
+        let p = r.at
+        r.suppress = true
+        spring_value(r, id, 0)
+        if spring_flag(id) < 9 { let _ = flag(r) }
+        r.suppress = false
+        if r.bad || r.out[add] >= 96 { r.bad = true; return }
+        r.out[add] += 1
+        wire.put_varint(r.out, id)
+        put_bits(r.out, spring_hash(r, id, p))
+    }
+    let del = r.out.len()
+    r.out.push(0)
+    for _i in 0..removed {
+        let id = spring_key(r, vint(r))
+        if r.bad || r.out[del] >= 96 { r.bad = true; return }
+        if id >= 0 {
+            r.out[del] += 1
+            wire.put_varint(r.out, id)
+        }
+    }
+}
+
+fn spring_recover(r: &mut Reader, cache: &[u8], slot: u16) {
+    if !flag(r) { r.out.push(0); return }
+    let item = remap(r, Registry.Item, vint(r))
+    let n = vint(r)
+    if item < 0 || n <= 0 { r.bad = true; return }
+    let added = count(r, 256)
+    for _i in 0..added {
+        let _ = spring_key(r, vint(r))
+        skip(r, 4)
+        if r.bad { return }
+    }
+    let removed = count(r, 256)
+    for _i in 0..removed {
+        let _ = spring_key(r, vint(r))
+        if r.bad { return }
+    }
+    wire.put_varint(r.out, n)
+    wire.put_varint(r.out, item)
+    let known = spring_find(cache, slot, item)
+    if (added != 0 || removed != 0) && known.len() > 0 { r.out.extend(known) } else { r.out.extend(&[0, 0]) }
+}
+
+fn spring_click(t: &mut State, r: &mut Reader) {
+    let window = vint(r)
+    let _ = vint(r)
+    skip(r, 3)
+    let _ = vint(r)
+    var cache: [u8; >..] = []
+    if r.source == 770 && window == t.window && t.cached != 0 { restore(t, &mut cache) }
+    let changed = count(r, 128)
+    for i in 0..(changed + 1) {
+        let slot: u16 = if i < changed { int16(r) } else { 65535 }
+        flush_to(r, r.at)
+        if r.source == 770 { spring_recover(r, &cache, slot) } else { spring_predict(r) }
+        if r.bad { return }
+        r.mark = r.at
+    }
+}

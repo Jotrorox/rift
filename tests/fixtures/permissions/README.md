@@ -1,17 +1,15 @@
 # Permission fixture corpus
 
-Every `*.json` file here is one language-neutral test case for Rift
-permissions. The Rust crate (`crates/rift-permissions/tests/fixtures.rs`), the
-Java client and any other port run the whole directory; a port may skip kinds
-it does not implement (for example a backend that has no LuckPerms importer),
-but must not skip a file of a kind it does implement. The JSON shapes are the
-ones in [`docs/permissions-protocol.md`](../../../docs/permissions-protocol.md).
+[The permissions integration suite](../../permissions_gyr.py) runs the
+resolution and import cases against the proxy. The [permission store
+guide](../../../docs/permissions.md) describes the configuration and
+administrator commands.
 
 Every file is an object with:
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `resolve`, `wire` or `luckperms` |
+| `kind` | `resolve` or `luckperms` |
 | `name` | The file name without the `<kind>-` prefix and `.json` |
 | `description` | Optional prose |
 
@@ -43,57 +41,19 @@ Every file is an object with:
   implementation lowercases it, and an invalid node is `null`.
 - `meta[].expect` is a meta view: `{"prefix", "suffix", "meta", "primary_group"}`,
   `null` for a missing prefix or suffix.
-- `compiled` is the exact Stage 1 output for every user, built at `now` with
-  revision 1. A port that implements compilation must produce it exactly
-  (entry order included); a port that implements only Stage 2 (the Java
-  client) runs `checks` and `meta` against these subjects instead of
-  compiling.
+- `compiled` contains the exact subject produced for each user at `now` with
+  revision 1. Entry order is significant.
 
-Expiry is exclusive: a node or entry with `expires_at` (or `exp`) `t` applies
-while `now < t`.
+Expiry is exclusive. A node or entry with `expires_at` (or `exp`) set to
+`t` applies while `now < t`.
 
-The `compiled` member is generated. After changing users, groups or the
-compiler, run
+After changing a fixture, build the proxy and verify the expected decisions,
+metadata and compiled subjects against the running server.
 
 ```sh
-RIFT_BLESS_FIXTURES=1 cargo test -p rift-permissions --test fixtures
+make build
+python3 tests/permissions_gyr.py --binary ./rift
 ```
-
-and review the diff. Blessing rewrites only the trailing `compiled` member, so
-keep it last and keep top-level members indented by two spaces.
-
-## `wire`: message round trip
-
-```json
-{"kind": "wire", "name": "hello", "type": "hello_request", "json": {...}, "expect": {...}}
-```
-
-Parse `json` as `type`, serialise the result again, and compare it with
-`expect` as JSON values (member order does not matter). Without `expect` the
-output must equal `json`. With `"error": true` parsing must fail instead.
-`change` and `changes` must additionally pass `Change::normalized`.
-
-| `type` | Shape |
-| --- | --- |
-| `compiled_subject` | compiled subject |
-| `node`, `nodes` | typed node, array of typed nodes |
-| `context_set` | context set |
-| `change`, `changes` | change, array of changes |
-| `change_event` | `rift.perms.update` payload |
-| `applied` | `rift.perms.apply` reply data |
-| `hello_request`, `hello_reply` | `rift.perms.hello` |
-| `subject_get_request` | `rift.perms.subject.get` request |
-| `subject_batch_request`, `subject_batch_reply` | `rift.perms.subject.batch` |
-| `groups_get_request`, `groups_reply` | `rift.perms.groups.get` |
-| `apply_request` | `rift.perms.apply` request |
-| `register_request` | `rift.perms.register` payload |
-| `command_request`, `command_reply` | `rift.perms.command` |
-| `context_report` | `rift.perms.context` payload |
-| `resync_request` | `rift.perms.update.resync` payload |
-| `reply` | reply envelope with arbitrary `data` |
-| `tristates` | array of `true`/`false`/`null` |
-| `meta_view` | meta view |
-| `trace` | trace result |
 
 ## `luckperms`: string node import
 

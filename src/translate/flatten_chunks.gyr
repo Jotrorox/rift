@@ -1,0 +1,185 @@
+// Both 1.13.2 and 1.14 pack entries continuously across 64-bit words.
+// Local palettes carry state IDs in VarInts. Global palettes use 14 bits.
+// The 1.12.2 boundary builds fresh palettes in flatten_sections.gyr.
+use link.Fault
+use wire
+
+struct FlattenHeights {
+    motion: [u16; 256],
+    surface: [u16; 256],
+}
+
+fn flatten_height_slot(out: &mut [u8; >..], name: &[u8]) -> usize {
+    tag_name(out, 12, name)
+    put_bits(out, 36)
+    let pos = out.len()
+    for _i in 0..288 { out.push(0) }
+    pos
+}
+
+fn flatten_height(out: &mut [u8; >..], pos: usize, heights: &[u16; 256]) {
+    var word: u64 = 0
+    var shift: u64 = 0
+    var p = pos
+    for i in 0..256 {
+        let v = heights[i] as u64
+        word |= v << shift
+        shift += 9
+        if shift >= 64 {
+            for j in 0..8 { out[p + j] = (word >> ((7 - j) * 8) as u64) as u8 }
+            p += 8
+            shift -= 64
+            word = v >> (9 - shift)
+        }
+    }
+}
+
+fn flatten_section(r: &mut Reader, section: usize, heights: &mut FlattenHeights) {
+    if r.source == 477 && int16(r) > 4096 { r.bad = true; return }
+    let at = r.out.len()
+    if r.target == 477 { r.out.extend(&[0, 0]) }
+    let sent = byte(r) as usize
+    let local = sent <= 8
+    let width: usize = if sent < 4 { 4 } else { sent }
+    if !local && width != 14 { r.bad = true; return }
+    let bits = width as u64
+    r.out.push(width as u8)
+    var palette: [u16; 256] = [0; 256]
+    var length: usize = 0
+    if local {
+        length = count(r, 1 << width)
+        if length == 0 { r.bad = true; return }
+        wire.put_varint(r.out, length as i32)
+        for i in 0..length {
+            let state = flatten_map(r.source, FLATTEN_BLOCK_STATE, vint(r))
+            if r.bad || state < 0 { r.bad = true; return }
+            palette[i] = state as u16
+            wire.put_varint(r.out, state)
+        }
+    }
+    if count(r) != width * 64 || r.end - r.at < width * 512 { r.bad = true; return }
+    wire.put_varint(r.out, width as i32 * 64)
+    let start = r.at
+    var packed: u64 = 0
+    var left: u64 = 0
+    var word: u64 = 0
+    var shift: u64 = 0
+    var occupied: u16 = 0
+    let mask: u64 = (1 << bits) - 1
+    for i in 0..4096 {
+        var index = packed
+        if left < bits {
+            let next = flatten_u64(r)
+            index |= next << left
+            packed = next >> (bits - left)
+            left += 64
+        } else { packed = packed >> bits }
+        left -= bits
+        let key = (index & mask) as usize
+        var state: usize = 0
+        if local {
+            if key >= length { r.bad = true; return }
+            state = palette[key] as usize
+        } else {
+            let mapped = flatten_map(r.source, FLATTEN_BLOCK_STATE, key as i32)
+            if mapped < 0 { r.bad = true; return }
+            state = mapped as usize
+            word |= (state as u64) << shift
+            shift += bits
+            if shift >= 64 {
+                put_bits(r.out, (word >> 32) as u32)
+                put_bits(r.out, word as u32)
+                shift -= 64
+                word = (state as u64) >> (bits - shift)
+            }
+        }
+        if r.target == 477 && state != 0 && state != 9129 && state != 9130 {
+            occupied += 1
+            let y = (section * 16 + i / 256 + 1) as u16
+            heights.surface[i % 256] = y
+            if FLATTEN_DATA[FLATTEN_MOTION.base + state / 8] & (1 << (state % 8) as u8) != 0 { heights.motion[i % 256] = y }
+        }
+    }
+    if local { r.out.extend(&r.bytes[start..r.at]) }
+    if r.target == 477 {
+        r.out[at] = (occupied >> 8) as u8
+        r.out[at + 1] = occupied as u8
+    }
+}
+
+fn flatten_chunk(t: &mut State, r: &mut Reader, id: u8, start: usize, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if id == 87 { return flatten_hold(t, r) }
+    let x = int32(r)
+    let z = int32(r)
+    var lights = FlattenLight { arrays: [0; 36], keep: [] }
+    if r.source == 477 && t.cached != 0 { flatten_collect_lights(r, x, z, &mut lights) }
+    if id == 31 {
+        if !done(r) { return Err(Fault.Invalid) }
+        if r.source == 477 { return flatten_retire_lights(t, r, &lights) }
+        return Ok(())
+    }
+    let full = flag(r)
+    let mask = vint(r)
+    if mask < 0 || mask > 65535 || r.bad { return Err(Fault.Invalid) }
+    let header = r.at
+    if r.source == 477 {
+        if r.at >= r.end || r.bytes[r.at] != 10 { return Err(Fault.Invalid) }
+        nbt(r, true)
+    }
+    let size = count(r)
+    if r.bad { return Err(Fault.Invalid) }
+    let packet = r.end
+    r.end = r.at + size
+    if r.target == 477 {
+        flatten_scan_lights(r, mask, t.sky, &mut lights)
+        if r.bad { return Err(Fault.Invalid) }
+        flatten_emit_lights(r, &lights, mask, full, t.sky, x, z, start, cuts)
+    }
+    r.out.extend(&r.bytes[0..header])
+    var heights = FlattenHeights { motion: [0; 256], surface: [0; 256] }
+    var motion: usize = 0
+    var surface: usize = 0
+    if r.target == 477 {
+        r.out.extend(&[10, 0, 0])
+        motion = flatten_height_slot(r.out, "MOTION_BLOCKING")
+        surface = flatten_height_slot(r.out, "WORLD_SURFACE")
+        r.out.push(0)
+    }
+    r.mark = r.at
+    let prefix = reserve(r, r.at)
+    for i in 0..16 {
+        if mask & (1 << i) == 0 { continue }
+        flatten_section(r, i, &mut heights)
+        if r.bad { return Err(Fault.Invalid) }
+        if r.source == 477 {
+            flatten_light_array(r, lights.arrays[19 + i], false)
+            if t.sky { flatten_light_array(r, lights.arrays[1 + i], true) }
+        } else {
+            skip(r, if t.sky { 4096 } else { 2048 })
+        }
+        if r.bad { return Err(Fault.Invalid) }
+    }
+    if r.target == 477 {
+        flatten_height(r.out, motion, &heights.motion)
+        flatten_height(r.out, surface, &heights.surface)
+    }
+    if full {
+        for _i in 0..256 {
+            let biome = int32(r)
+            let mapped = flatten_map(r.source, FLATTEN_BIOME, biome)
+            let value: u32 = if mapped < 0 { 1 } else { mapped as u32 }
+            put_bits(r.out, value)
+        }
+    }
+    if !done(r) { return Err(Fault.Invalid) }
+    r.mark = r.at
+    finish_size(r, prefix)
+    r.end = packet
+    for _i in 0..count(r) {
+        nbt(r, true)
+        if r.bad { return Err(Fault.Invalid) }
+    }
+    if !done(r) { return Err(Fault.Invalid) }
+    if r.source == 477 { flatten_retire_lights(t, r, &lights)? }
+    Ok(())
+}

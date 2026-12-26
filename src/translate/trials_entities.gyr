@@ -1,0 +1,252 @@
+use str
+use wire
+
+// Convert all tracked types to the 1.21.3 index before classifying them.
+// Only entities whose metadata actually changes consume tracking slots.
+fn trials_entity_class(r: &Reader, id: i32) -> u8 {
+    if r.source < 768 && r.target < 768 { return 0 }
+    let kind = if r.source == 768 { id } else { trials_entity_type_id(r.source, 768, id) }
+    if kind == 104 { return 1 }                       // salmon
+    if kind == 29 || kind == 30 { return 2 }         // creaking
+    if kind == 24 || kind == 27 || kind == 55 || kind == 63 || kind == 82 || kind == 116 || kind == 127 { return 7 }
+    if r.source >= 768 && r.target >= 768 { return 0 }
+    if kind == 6 || kind == 117 || kind == 129 { return 4 }
+    if kind == 34 || kind == 59 { return 5 }
+    if kind == 121 { return 6 }
+    if trials_boat_wood(kind) >= 0 { return 3 }
+    0
+}
+
+fn trials_boat_wood(kind: i32) -> i32 {
+    match kind {
+        85 | 86 | 90 | 91 => 0,
+        119 | 120 => 1,
+        12 | 13 => 2,
+        72 | 73 => 3,
+        0 | 1 => 4,
+        22 | 23 => 5,
+        32 | 33 => 6,
+        79 | 80 => 7,
+        8 | 9 => 8,
+        _ => -1,
+    }
+}
+
+fn trials_spawn(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    let entity = vint(r)
+    skip(r, 16)
+    let pos = r.at
+    let id = registry_id(r, Registry.Entity)
+    skip(r, 27)
+    let falling: i32 = if r.source < 768 { 40 } else if r.source == 768 { 50 } else { 49 }
+    if id == falling { let _ = registry_id(r, Registry.BlockState) } else { let _ = vint(r) }
+    skip(r, 6)
+    if !done(r) {
+        r.bad = true
+        return
+    }
+    untrack(t, entity)
+    let class = trials_entity_class(r, id)
+    if class == 0 { return }
+    if !track(t, entity, class) {
+        r.bad = true
+        return
+    }
+    if class == 3 && r.target < 768 {
+        flush_to(r, r.at)
+        cuts.push(r.out.len())
+        r.out.push(88)
+        wire.put_varint(r.out, entity)
+        r.out.extend(&[11, 1, trials_boat_wood(id) as u8, 255])
+    } else if class == 3 {
+        trials_remember_boat(t, r, entity, pos)
+    }
+}
+
+// Boats acquired distinct spawn type IDs in 1.21.2. The preceding
+// protocol follows the spawn with wood metadata. Keep the two most
+// recent boat spawns in the unused old painting and enchantment slots.
+fn trials_remember_boat(t: &mut State, r: &mut Reader, entity: i32, pos: usize) {
+    if t.saved.len() == 0 { trials_init_registry(t, 0) }
+    if r.end > 70 || pos >= r.end {
+        r.bad = true
+        return
+    }
+    let i = (t.slots[13] & 1) as usize
+    t.slots[13] = (t.slots[13] ^ 1) | (2 << (i as i32))
+    t.slots[11 + i] = entity
+    let p = i * 72
+    t.saved[p] = r.end as u8
+    t.saved[p + 1] = pos as u8
+    for j in 0..r.end { t.saved[p + 2 + j] = r.bytes[j] }
+}
+
+fn trials_reboat(t: &mut State, r: &mut Reader, entity: i32, wood: i32, cuts: &mut [usize; >..]) {
+    if wood < 0 || wood > 8 { return }
+    let types: [u8; 9] = [85, 119, 12, 72, 0, 22, 32, 79, 9]
+    for i in 0..2 {
+        if t.slots[11 + i] != entity || t.slots[13] & (2 << (i as i32)) == 0 { continue }
+        let p = i * 72
+        let n = t.saved[p] as usize
+        let slot = t.saved[p + 1] as usize
+        if slot >= n || n > 70 { return }
+        let old = t.saved[p + 2 + slot]
+        let chest = old == 86 || old == 120 || old == 13 || old == 73 || old == 1 || old == 23 || old == 33 || old == 80 || old == 8
+        var next = types[wood as usize]
+        if chest { next = if next == 9 { 8 } else { next + 1 } }
+        if old == next { return }
+        t.saved[p + 2 + slot] = next
+        r.out.extend(&[71, 1])
+        wire.put_varint(r.out, entity)
+        cuts.push(r.out.len())
+        r.out.push(1)
+        r.out.extend(&t.saved[p + 2..p + 2 + n])
+        cuts.push(r.out.len())
+        return
+    }
+}
+
+fn trials_variant(r: &mut Reader, painting_variant: bool) {
+    let p = r.at
+    let raw = vint(r)
+    if raw < 0 {
+        r.bad = true
+        return
+    }
+    if r.source >= 767 && raw == 0 {
+        if painting_variant {
+            skip(r, 8)
+            let _ = string(r)
+            let title = r.at
+            if r.source >= 768 {
+                for _i in 0..2 { if flag(r) { nbt(r) } }
+                if r.target == 767 { replace(r, title, &[]) }
+            } else if r.target == 768 { replace(r, title, &[0, 0]) }
+        } else {
+            for _i in 0..3 { let _ = string(r) }
+            holder_set(r, Registry.Plain)
+        }
+        if r.target == 766 { replace_id(r, p, 0) }
+        return
+    }
+    if r.source == 766 {
+        if raw == 2147483647 { r.bad = true; return }
+        var variant = raw
+        if painting_variant {
+            if raw >= 30 {
+                r.bad = true
+                return
+            }
+            variant = trials_synced_id(r, raw, 767, 42, &TRIALS_PAINTING_VARIANT_ORDER)
+        }
+        replace_id(r, p, if variant >= 0 { variant + 1 } else { 1 })
+    } else if r.target == 766 {
+        var variant = raw - 1
+        if painting_variant {
+            variant = trials_synced_id(r, raw - 1, 767, 42, &TRIALS_PAINTING_VARIANT_ORDER).max(0)
+        }
+        replace_id(r, p, variant)
+    }
+}
+
+fn trials_metadata_value(r: &mut Reader, kind: i32) {
+    match kind {
+        17 => trials_particle(r),
+        18 => {
+            for _i in 0..count(r) {
+                trials_particle(r)
+                if r.bad { return }
+            }
+        }
+        23 | 26 => trials_variant(r, kind == 26),
+        25 => if flag(r) {
+            let _ = string(r)
+            skip(r, 8)
+        },
+        29 => skip(r, 12),
+        30 => skip(r, 16),
+        _ => {
+            if kind < 0 || kind > 30 { r.bad = true } else { metadata_value(r, kind) }
+        }
+    }
+}
+
+fn trials_salmon(r: &mut Reader, start: usize, kind: i32) {
+    if r.source == 769 {
+        let size = vint(r)
+        if kind != 1 || size < 0 || size > 2 {
+            r.bad = true
+            return
+        }
+        if size == 0 { replace(r, start, "\x04\x05small") }
+        if size == 1 { replace(r, start, "\x04\x06medium") }
+        if size == 2 { replace(r, start, "\x04\x05large") }
+    } else {
+        let size = string(r)
+        if kind != 4 { r.bad = true }
+        let id: u8 = if str.eq(size, "small") { 0 } else if str.eq(size, "large") { 2 } else { 1 }
+        replace(r, start, &[1, id])
+    }
+}
+
+fn trials_metadata(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    let entity = vint(r)
+    let class = metadata_class(t, entity)
+    // Wood arrives after the boat spawn. Check the complete metadata
+    // packet before replaying the spawn with its final type.
+    let first = r.at
+    if class == 3 && r.source == 767 {
+        r.suppress = true
+        var wood: i32 = -1
+        while !r.bad {
+            let index = byte(r)
+            if index == 255 { break }
+            let kind = vint(r)
+            if index == 11 && kind == 1 { wood = vint(r) } else { trials_metadata_value(r, kind) }
+        }
+        r.suppress = false
+        if !done(r) {
+            r.bad = true
+            return
+        }
+        trials_reboat(t, r, entity, wood, cuts)
+        r.at = first
+    }
+    r.out.push(if r.target >= 768 { 93 } else { 88 })
+    while !r.bad {
+        let start = r.at
+        let index = byte(r)
+        if index == 255 || r.bad { return }
+        let tag = r.at
+        let kind = vint(r)
+        if class == 1 && index == 17 && r.target >= 768 {
+            trials_salmon(r, tag, kind)
+            continue
+        }
+        if class == 7 && index == 11 && kind == 1 {
+            let _ = registry_id(r, Registry.BlockState)
+            continue
+        }
+        let drop = class == 1 && index == 17 || class == 2 && index >= (if r.target == 767 { 16 } else { 18 }) ||
+            class == 3 && index == 11 && r.source == 767 ||
+            class == 4 && index == 10 && r.target == 767 ||
+            (class == 5 || class == 6) && index == 16 && r.target == 767
+        if drop {
+            r.suppress = true
+            trials_metadata_value(r, kind)
+            r.suppress = false
+            replace(r, start, &[])
+            continue
+        }
+        if r.bad { return }
+        if class == 3 && index >= 11 || class == 4 && index >= 10 || class == 5 && index >= 16 {
+            let inc = (class == 3) == (r.target == 767)
+            if index >= 254 && inc {
+                r.bad = true
+                return
+            }
+            r.bytes[start] = if inc { index + 1 } else { index - 1 }
+        }
+        trials_metadata_value(r, kind)
+    }
+}

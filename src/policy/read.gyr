@@ -1,0 +1,421 @@
+use config
+use fmt
+use ids
+use lua
+use lua.HostValue
+use os.env
+use players
+use proxyproto
+use str
+use wire
+use str.utf8
+use translate
+
+static var VALID: bool = true
+
+fn bad(what: &[u8]) -> bool {
+    if VALID {
+        fmt.eprintln("rift: error: configuration: {}", what)
+        config.LAST_ERROR.clear()
+        if what.len() <= 512 { config.LAST_ERROR.extend(what) }
+    }
+    VALID = false
+    false
+}
+
+fn nil(v: HostValue) -> bool { match v { HostValue.Nil => true, _ => false } }
+fn table(m: &lua.VM, v: HostValue) -> bool {
+    match lua.value_type(m, v) { Ok(name) => wire.equal(name, "table"), Err(_) => false }
+}
+
+fn fields(m: &mut lua.VM, t: HostValue, section: &[u8], known: &[u8]) -> Result<bool, lua.Error> {
+    if !table(m, t) {
+        let e = fmt.text(n = 200, "{} must be a table", section)
+        return Ok(bad(e.bytes()))
+    }
+    var key = HostValue.Nil
+    while let Some((k, _)) = lua.table_next(m, t, key)? {
+        key = k
+        let name = match lua.value_bytes(m, k) { Ok(s) => s, Err(_) => return Ok(bad("setting names must be strings")) }
+        var allowed = false
+        var words = str.split(known, b' ')
+        while let Some(word) = words.next() {
+            if wire.equal(word, name) { allowed = true; break }
+        }
+        if !allowed {
+            let e = fmt.text(n = 220, "unknown setting in {}: {}", section, name)
+            return Ok(bad(e.bytes()))
+        }
+    }
+    Ok(true)
+}
+
+// Require a dense 1-based Lua sequence, never ignore a misspelled key.
+fn length(m: &mut lua.VM, t: HostValue, max: usize) -> Result<usize, lua.Error> {
+    if !table(m, t) {
+        let _ = bad("expected a list")
+        return Ok(0)
+    }
+    var key = HostValue.Nil
+    var n: usize = 0
+    var top: usize = 0
+    while let Some((k, _)) = lua.table_next(m, t, key)? {
+        key = k
+        let i = match k { HostValue.Integer(i) => i, _ => 0 }
+        if i <= 0 || i > max as i64 {
+            let _ = bad("a list has an invalid index or is too long")
+            return Ok(0)
+        }
+        if top < i as usize { top = i as usize }
+        n += 1
+    }
+    if n != top { let _ = bad("list indices must be consecutive, starting at 1"); return Ok(0) }
+    Ok(n)
+}
+
+fn number(m: &mut lua.VM, t: HostValue, key: &[u8], otherwise: usize, min: usize, max: usize) -> Result<usize, lua.Error> {
+    let v = lua.get_field(m, t, key)?
+    if nil(v) { return Ok(otherwise) }
+    if let HostValue.Integer(n) = v {
+        if n >= min as i64 && n <= max as i64 { return Ok(n as usize) }
+    }
+    let e = fmt.text(n = 200, "{} must be an integer from {} to {}", key, min, max)
+    let _ = bad(e.bytes())
+    Ok(otherwise)
+}
+
+fn flag(m: &mut lua.VM, t: HostValue, key: &[u8], otherwise: bool) -> Result<bool, lua.Error> {
+    match lua.get_field(m, t, key)? {
+        HostValue.Nil => Ok(otherwise),
+        HostValue.Bool(b) => Ok(b),
+        _ => {
+            let e = fmt.text(n = 200, "{} must be a boolean", key)
+            let _ = bad(e.bytes())
+            Ok(otherwise)
+        }
+    }
+}
+
+fn backend(m: &lua.VM, value: HostValue) -> Option<usize> {
+    match lua.value_bytes(m, value) { Ok(s) => config.backend(s), Err(_) => None }
+}
+
+fn backends(m: &mut lua.VM, list: HostValue, out: &mut [usize; ..config.MAX_BACKENDS]) -> Result<bool, lua.Error> {
+    if nil(list) { return Ok(true) }
+    let n = length(m, list, config.MAX_BACKENDS)?
+    for i in 0..n {
+        let v = lua.table_get(m, list, HostValue.Integer(i as i64 + 1))?
+        let target = match backend(m, v) {
+            Some(b) => b,
+            None => return Ok(bad("a server list names an unknown backend")),
+        }
+        add(out, target)
+        if out.len() != i + 1 { return Ok(bad("duplicate server in a list")) }
+    }
+    Ok(VALID)
+}
+
+fn authentication(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
+    let auth = lua.get_field(m, root, "authentication")?
+    if !nil(auth) {
+        if !fields(m, auth, "authentication", "online_mode timeout_ms")? { return Ok(false) }
+        NEXT.online = flag(m, auth, "online_mode", false)?
+        NEXT.auth_ms = number(m, auth, "timeout_ms", 10000, 100, 120000)?
+    }
+    if config.REVISION > 0 && CURRENT.online != NEXT.online {
+        return Ok(bad("changing online_mode requires a restart"))
+    }
+    let forwarding = lua.get_field(m, root, "forwarding")?
+    if !nil(forwarding) {
+        if !fields(m, forwarding, "forwarding", "mode secret_env")? { return Ok(false) }
+        let v = lua.get_field(m, forwarding, "mode")?
+        let mode = match lua.value_bytes(m, v) { Ok(s) => s, Err(_) => return Ok(bad("forwarding.mode must be a string")) }
+        var needs_secret = true
+        if wire.equal(mode, "velocity") { NEXT.forwarding = Mode.Velocity } else if wire.equal(mode, "bungeeguard") { NEXT.forwarding = Mode.BungeeGuard } else if wire.equal(mode, "bungeecord") { NEXT.forwarding = Mode.BungeeCord; needs_secret = false } else if wire.equal(mode, "off") { needs_secret = false } else { return Ok(bad("forwarding.mode must be velocity, bungeeguard, bungeecord or off")) }
+        let key = lua.get_field(m, forwarding, "secret_env")?
+        if needs_secret {
+            let name: &[u8] = if nil(key) { "RIFT_FORWARDING_SECRET" } else { lua.value_bytes(m, key)? }
+            if name.len() == 0 || name.len() > 255 || str.find(name, 0).is_some() || str.find(name, b'=').is_some() {
+                return Ok(bad("invalid forwarding.secret_env name"))
+            }
+            var buf: [u8; 1025] = [0; 1025]
+            let n = env.get(name, &mut buf).unwrap_or(0)
+            if n == 0 || n > 1024 { return Ok(bad("the forwarding secret must contain 1 to 1024 bytes")) }
+            if let Mode.BungeeGuard = NEXT.forwarding {
+                if !utf8.valid(&buf[0..n]) { return Ok(bad("a BungeeGuard token must be UTF-8")) }
+            }
+            NEXT.secret.extend(&buf[0..n])
+        } else if !nil(key) { return Ok(bad("this forwarding mode does not take a secret")) }
+    }
+    if let Mode.Off = NEXT.forwarding {
+        if NEXT.online { return Ok(bad("online_mode requires player forwarding")) }
+    }
+    Ok(VALID)
+}
+
+fn rate(m: &mut lua.VM, t: HostValue, rate: &mut Rate) -> Result<bool, lua.Error> {
+    if nil(t) { return Ok(true) }
+    if let HostValue.Bool(b) = t { rate.enabled = b; return Ok(true) }
+    if !fields(m, t, "rate limit", "per_ip_per_second per_ip_burst global_per_second global_burst max_ips")? { return Ok(false) }
+    rate.enabled = true
+    rate.per_ip = number(m, t, "per_ip_per_second", 20, 1, 1000000)?
+    rate.per_ip_burst = number(m, t, "per_ip_burst", 40, 1, 1000000)?
+    rate.global = number(m, t, "global_per_second", 200, 1, 1000000)?
+    rate.global_burst = number(m, t, "global_burst", 400, 1, 1000000)?
+    rate.max_ips = number(m, t, "max_ips", 65536, 1, 65536)?
+    Ok(VALID)
+}
+
+fn limits(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let l = lua.get_field(m, t, "limits")?
+    if !nil(l) {
+        if !fields(m, l, "limits", "max_connections max_connections_per_address max_players handshake_timeout_ms connect_timeout_ms idle_timeout_ms buffer_size")? { return Ok(false) }
+        NEXT.max_connections = number(m, l, "max_connections", CONNECTIONS, 1, CONNECTIONS)?
+        NEXT.per_address = number(m, l, "max_connections_per_address", 256, 1, CONNECTIONS)?
+        NEXT.max_players = number(m, l, "max_players", CONNECTIONS, 1, CONNECTIONS)?
+        NEXT.handshake_ms = number(m, l, "handshake_timeout_ms", 5000, 100, 120000)?
+        NEXT.connect_ms = number(m, l, "connect_timeout_ms", 5000, 10, 120000)?
+        NEXT.idle_ms = number(m, l, "idle_timeout_ms", 0, 0, 3600000)?
+        NEXT.buffer_size = number(m, l, "buffer_size", 32768, 1024, 1048576)?
+    }
+    let r = lua.get_field(m, t, "rate_limit")?
+    if !rate(m, r, &mut NEXT.rate)? { return Ok(false) }
+    let logins = lua.get_field(m, t, "login_rate_limit")?
+    if !rate(m, logins, &mut NEXT.logins)? { return Ok(false) }
+    NEXT.maintenance = flag(m, t, "maintenance", false)?
+    NEXT.shutdown_ms = number(m, t, "shutdown_timeout_ms", 30000, 0, 3600000)?
+    let shutdown = lua.get_field(m, t, "shutdown")?
+    if !nil(shutdown) {
+        if !fields(m, shutdown, "shutdown", "timeout_ms")? { return Ok(false) }
+        NEXT.shutdown_ms = number(m, shutdown, "timeout_ms", NEXT.shutdown_ms, 0, 3600000)?
+    }
+    let d = lua.get_field(m, t, "draining")?
+    var names: [usize; ..config.MAX_BACKENDS] = []
+    if !backends(m, d, &mut names)? { return Ok(false) }
+    for i in 0..names.len() { NEXT.draining[names[i]] = true }
+    Ok(VALID)
+}
+
+fn ingress(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let v = lua.get_field(m, t, "proxy_protocol")?
+    if nil(v) { return Ok(true) }
+    if !fields(m, v, "proxy_protocol", "trusted_proxies listeners")? { return Ok(false) }
+    let networks = lua.get_field(m, v, "trusted_proxies")?
+    let n = length(m, networks, 128)?
+    if n == 0 { return Ok(bad("proxy_protocol requires at least one trusted proxy address or network")) }
+    for i in 0..n {
+        let item = lua.table_get(m, networks, HostValue.Integer(i as i64 + 1))?
+        let s = lua.value_bytes(m, item)?
+        match proxyproto.network(s) {
+            Some(net) => NEXT.trusted.push(net),
+            None => return Ok(bad("invalid proxy_protocol address or CIDR network")),
+        }
+    }
+    let only = lua.get_field(m, v, "listeners")?
+    if nil(only) { NEXT.proxy = [true; config.MAX_LISTENERS] } else {
+        let count = length(m, only, config.MAX_LISTENERS)?
+        if count == 0 { return Ok(bad("proxy_protocol.listeners must not be empty")) }
+        for i in 0..count {
+            let item = lua.table_get(m, only, HostValue.Integer(i as i64 + 1))?
+            let k = match config.listener(lua.value_bytes(m, item)?) {
+                Some(index) => index,
+                None => return Ok(bad("proxy_protocol names an unknown listener")),
+            }
+            NEXT.proxy[k] = true
+        }
+    }
+    Ok(VALID)
+}
+
+fn probes(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
+    let h = lua.get_field(m, root, "health_check")?
+    let alt = lua.get_field(m, root, "health")?
+    if !nil(h) && !nil(alt) { return Ok(bad("use only one of health or health_check")) }
+    let health = if nil(h) { alt } else { h }
+    if !nil(health) {
+        if !fields(m, health, "health", "interval_ms timeout_ms unhealthy_threshold healthy_threshold")? { return Ok(false) }
+        NEXT.health_ms = number(m, health, "interval_ms", 5000, 100, 3600000)?
+        NEXT.probe_ms = number(m, health, "timeout_ms", 1000, 10, 60000)?
+        NEXT.fail_threshold = number(m, health, "unhealthy_threshold", 2, 1, 100)?
+        NEXT.success_threshold = number(m, health, "healthy_threshold", 1, 1, 100)?
+    }
+    NEXT.cache_ms = number(m, root, "status_cache_ms", 0, 0, 3600000)?
+    let cache = lua.get_field(m, root, "status_cache")?
+    if !nil(cache) {
+        if !fields(m, cache, "status_cache", "ttl_ms max_entries max_response_bytes")? { return Ok(false) }
+        NEXT.cache_ms = number(m, cache, "ttl_ms", 1000, 0, 3600000)?
+        NEXT.cache_entries = number(m, cache, "max_entries", 256, 1, 1024)?
+        NEXT.cache_bytes = number(m, cache, "max_response_bytes", 65536, 1, 131072)?
+    }
+    Ok(VALID)
+}
+
+fn access(m: &mut lua.VM, t: HostValue, target: usize, allow: bool) -> Result<bool, lua.Error> {
+    if nil(t) { return Ok(true) }
+    if allow { NEXT.allow_list[target] = true }
+    let n = length(m, t, 4096 - PENDING.len())?
+    for i in 0..n {
+        let item = lua.table_get(m, t, HostValue.Integer(i as i64 + 1))?
+        let s = lua.value_bytes(m, item)?
+        if s.len() == 0 || (s.len() > 16 && s.len() != 36) { return Ok(bad("network.access expects player names or dashed UUIDs")) }
+        var rule = Rule { backend: target, allow: allow, subject: [] }
+        rule.subject.extend(s)
+        PENDING.push(rule)
+    }
+    Ok(VALID)
+}
+
+fn network(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
+    NEXT.fallback = flag(m, root, "fallback", false)?
+    let f = lua.get_field(m, root, "fallbacks")?
+    if !nil(f) {
+        if !table(m, f) { return Ok(bad("fallbacks must map servers to lists of servers")) }
+        var key = HostValue.Nil
+        while let Some((k, v)) = lua.table_next(m, f, key)? {
+            key = k
+            let i = match backend(m, k) { Some(i) => i, None => return Ok(bad("unknown source of fallbacks")) }
+            if !backends(m, v, &mut NEXT.fallbacks[i])? { return Ok(false) }
+            for j in 0..NEXT.fallbacks[i].len() {
+                if NEXT.fallbacks[i][j] == i { return Ok(bad("a server cannot be its own fallback")) }
+            }
+        }
+    }
+    let net = lua.get_field(m, root, "network")?
+    if nil(net) { return Ok(VALID) }
+    if !fields(m, net, "network", "initial hubs hub access on_kick bungeecord")? { return Ok(false) }
+    NEXT.bungeecord = flag(m, net, "bungeecord", false)?
+    let initial = lua.get_field(m, net, "initial")?
+    let hubs = lua.get_field(m, net, "hubs")?
+    let single = lua.get_field(m, net, "hub")?
+    if !backends(m, initial, &mut NEXT.initial)? || !backends(m, hubs, &mut NEXT.hubs)? { return Ok(false) }
+    if !nil(single) {
+        if !nil(hubs) { return Ok(bad("set only one of network.hub or network.hubs")) }
+        match backend(m, single) {
+            Some(i) => NEXT.hubs.push(i),
+            None => return Ok(bad("network.hub names an unknown server")),
+        }
+    }
+    let kick = lua.get_field(m, net, "on_kick")?
+    if !nil(kick) {
+        let s = lua.value_bytes(m, kick)?
+        if wire.equal(s, "disconnect") { NEXT.recover_kicks = false } else if !wire.equal(s, "hub") { return Ok(bad("network.on_kick must be hub or disconnect")) }
+    }
+    let a = lua.get_field(m, net, "access")?
+    if !nil(a) {
+        if !table(m, a) { return Ok(bad("network.access must be a table")) }
+        var key = HostValue.Nil
+        while let Some((k, v)) = lua.table_next(m, a, key)? {
+            key = k
+            let b = match backend(m, k) { Some(i) => i, None => return Ok(bad("network.access names an unknown backend")) }
+            if !fields(m, v, "network.access", "allow deny")? { return Ok(false) }
+            let allow = lua.get_field(m, v, "allow")?
+            let deny = lua.get_field(m, v, "deny")?
+            if !access(m, allow, b, true)? || !access(m, deny, b, false)? { return Ok(false) }
+        }
+    }
+    Ok(VALID)
+}
+
+fn queues(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
+    let q = lua.get_field(m, root, "queue")?
+    if nil(q) { return Ok(true) }
+    if !fields(m, q, "queue", "capacity timeout_ms max_waiting")? { return Ok(false) }
+    NEXT.queue_ms = number(m, q, "timeout_ms", 300000, 100, 86400000)?
+    NEXT.queue_limit = number(m, q, "max_waiting", 1024, 1, players.MAX)?
+    let caps = lua.get_field(m, q, "capacity")?
+    if !nil(caps) {
+        if !table(m, caps) { return Ok(bad("queue.capacity must map server names to limits")) }
+        var key = HostValue.Nil
+        while let Some((k, v)) = lua.table_next(m, caps, key)? {
+            key = k
+            let b = match backend(m, k) { Some(i) => i, None => return Ok(bad("queue.capacity names an unknown backend")) }
+            let n = match v { HostValue.Integer(n) => n, _ => 0 }
+            if n < 1 || n > players.MAX as i64 { return Ok(bad("queue capacities must be integers from 1 to 8192")) }
+            NEXT.capacity[b] = n as usize
+        }
+    }
+    Ok(VALID)
+}
+
+fn pattern(m: &lua.VM, v: HostValue) -> u64 {
+    if let Ok(name) = lua.value_bytes(m, v) {
+        if let Some(mask) = translate.client_pattern(name) { return mask }
+    }
+    let _ = bad("translation clients must use known versions, inclusive ranges, all, none, newer or older")
+    0
+}
+
+fn read_clients(m: &mut lua.VM, spec: HostValue, inherited: u64) -> Result<u64, lua.Error> {
+    if nil(spec) { return Ok(inherited) }
+    if let HostValue.Bool(enabled) = spec { return Ok(if enabled { translate.ALL_CLIENTS } else { 0 }) }
+    if !table(m, spec) { return Ok(pattern(m, spec)) }
+    let n = length(m, spec, 64)?
+    var clients: u64 = 0
+    for i in 0..n {
+        let v = lua.table_get(m, spec, HostValue.Integer(i as i64 + 1))?
+        clients |= pattern(m, v)
+    }
+    Ok(clients)
+}
+
+fn versions(m: &mut lua.VM, t: HostValue, groups: &[usize]) -> Result<bool, lua.Error> {
+    let spec = lua.get_field(m, t, "translation")?
+    var defaults = translate.ALL_CLIENTS
+    if !nil(spec) {
+        if let HostValue.Bool(b) = spec { NEXT.translation = b } else {
+            if !fields(m, spec, "translation", "enabled detect clients")? { return Ok(false) }
+            NEXT.translation = flag(m, spec, "enabled", true)?
+            NEXT.detect = flag(m, spec, "detect", false)?
+            let selectors = lua.get_field(m, spec, "clients")?
+            defaults = read_clients(m, selectors, defaults)?
+        }
+    }
+    let entries = lua.get_field(m, t, "backends")?
+    let services = lua.get_field(m, t, "service_groups")?
+    var i: usize = 0
+    while i < config.NBACKENDS {
+        let group = i < groups.len() && groups[i] > 0
+        let slots: usize = if group { groups[i] } else { 1 }
+        if slots > config.NBACKENDS - i { return Ok(bad("invalid service group size")) }
+        let section = if group { services } else { entries }
+        let v = if nil(section) { HostValue.Nil } else { lua.get_field(m, section, &config.BACKENDS[i].name)? }
+        var clients = defaults
+        var protocol: i32 = 0
+        if table(m, v) {
+            if !group {
+                if !fields(m, v, "backend", "address version translation capacity")? { return Ok(false) }
+                NEXT.capacity[i] = number(m, v, "capacity", 0, 1, players.MAX)?
+            }
+            let ver = lua.get_field(m, v, "version")?
+            if !nil(ver) {
+                protocol = match ver {
+                    HostValue.Integer(n) => if n > 0 && n < 65536 { n as i32 } else { 0 },
+                    _ => match lua.value_bytes(m, ver) { Ok(name) => translate.version(name).unwrap_or(0), Err(_) => 0 },
+                }
+                if ids.find(protocol).is_none() { return Ok(bad("version must be a known Java Edition version or protocol number")) }
+            }
+            let selectors = lua.get_field(m, v, "translation")?
+            clients = read_clients(m, selectors, defaults)?
+        }
+        for j in i..i + slots {
+            NEXT.versions[j] = protocol
+            NEXT.clients[j] = clients
+        }
+        i += slots
+    }
+    Ok(VALID)
+}
+
+pub fn configure(m: &mut lua.VM, t: HostValue, groups: &[usize] = &[]) -> Result<bool, lua.Error> {
+    NEXT = DEFAULT
+    PENDING.clear()
+    VALID = true
+    if !authentication(m, t)? || !limits(m, t)? || !ingress(m, t)? || !probes(m, t)? { return Ok(false) }
+    if !network(m, t)? || !versions(m, t, groups)? || !queues(m, t)? { return Ok(false) }
+    // Downstream validators inspect the candidate forwarding settings. The
+    // script owner restores its snapshot on any later validation failure.
+    config.ONLINE = NEXT.online
+    config.FALLBACK = NEXT.fallback
+    config.SECRET = NEXT.secret
+    Ok(VALID)
+}

@@ -1,0 +1,70 @@
+// Process-wide state. A drain stops admission immediately, while established
+// sessions can still use their backends until the deadline.
+use config
+use exec.event
+use hal.host.Errno
+use hal.timer
+use os.socket
+use os.sys
+
+pub static var BOUND: [Option<socket.SocketAddr>; config.MAX_LISTENERS] = [None; config.MAX_LISTENERS]
+pub static var READY: bool = false
+pub static var STARTED: u64 = 0
+pub static var DRAINING: bool = false
+pub static var CLOSING: bool = false
+static var LISTENING: usize = 0
+pub static var FORCED: bool = false
+pub static SIGNALS: Atomic<u8> = Atomic.new(0)
+static var FIRST_SIGNAL: u8 = 0
+pub static var MAINTENANCE: bool = false
+pub static var CORDON: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+pub static var HEALTHY: [bool; config.MAX_BACKENDS] = [true; config.MAX_BACKENDS]
+
+pub fn available(backend: usize) -> bool {
+    backend < config.NBACKENDS && !CORDON[backend] && HEALTHY[backend]
+}
+
+pub fn stop() {
+    if DRAINING { FORCED = true } else { FIRST_SIGNAL = SIGNALS.load().min(1) }
+    DRAINING = true
+    event.wake()
+}
+
+pub fn forced() -> bool { FORCED || (DRAINING && SIGNALS.load() > FIRST_SIGNAL) }
+
+pub async fn draining() {
+    while !DRAINING { await event.pending() }
+}
+
+// A process killed during an outstanding accept cannot disarm it. Give the
+// kernel a short window to release that socket on an immediate restart.
+pub async fn listen(addr: socket.SocketAddr) -> Result<socket.TcpListener, Errno> {
+    for _i in 0..5 {
+        match socket.listen(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => if e.code != sys.EADDRINUSE { return Err(e) },
+        }
+        await timer.after(10.ms())
+    }
+    socket.listen(addr)
+}
+
+// Keep the operator endpoints open throughout the drain. Before exiting,
+// let each listener cancel its outstanding accept and close its socket.
+// In particular, a pending io_uring accept can outlive a process briefly.
+pub fn listening() { LISTENING += 1 }
+pub fn closed() {
+    LISTENING -= 1
+    if LISTENING == 0 { event.wake() }
+}
+
+pub async fn closing() {
+    while !CLOSING { await event.pending() }
+}
+
+pub async fn close_listeners() {
+    DRAINING = true
+    CLOSING = true
+    event.wake()
+    while LISTENING > 0 { await event.pending() }
+}

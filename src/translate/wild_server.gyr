@@ -1,0 +1,71 @@
+use encoding.base64
+use str
+use wire
+
+fn wild_decode_icon(out: &mut [u8; >..], url: &[u8]) {
+    let prefix = "data:image/png;base64,"
+    if url.len() > 32767 || !str.starts_with(url, prefix) {
+        out.push(0)
+        return
+    }
+    var raw: [u8; 24576] = [0; 24576]
+    match base64.decode(&url[prefix.len()..url.len()], &mut raw) {
+        Ok(n) => {
+            out.push(1)
+            wire.put_varint(out, n as i32)
+            out.extend(&raw[0..n])
+        }
+        Err(_) => out.push(0),
+    }
+}
+
+fn wild_encode_icon(out: &mut [u8; >..], raw: &[u8]) {
+    let prefix = "data:image/png;base64,"
+    let size = prefix.len() + (raw.len() + 2) / 3 * 4
+    if size > 32767 {
+        out.push(0)
+        return
+    }
+    out.push(1)
+    wire.put_varint(out, size as i32)
+    out.extend(prefix)
+    var buffer: [u8; 4096] = [0; 4096]
+    var pos: usize = 0
+    while pos < raw.len() {
+        let end = (pos + 3072).min(raw.len())
+        let n = base64.encode(&raw[pos..end], &mut buffer).unwrap()
+        out.extend(&buffer[0..n])
+        pos = end
+    }
+}
+
+fn wild_server(r: &mut Reader) {
+    let motd = r.source >= 762 || flag(r)
+    if r.target < 762 { r.out.push(if motd { 1 } else { 0 }) }
+    if motd { wire.put_string(r.out, string(r, 262144)) } else if r.target >= 762 { wire.put_string(r.out, "{\"text\":\"\"}") }
+    if flag(r) {
+        if r.source >= 762 {
+            let n = count(r)
+            let start = r.at
+            skip(r, n)
+            if r.target >= 762 {
+                r.out.push(1)
+                wire.put_string(r.out, &r.bytes[start..r.at])
+            } else { wild_encode_icon(r.out, &r.bytes[start..r.at]) }
+        } else {
+            let url = string(r)
+            if r.target >= 762 { wild_decode_icon(r.out, url) } else {
+                r.out.push(1)
+                wire.put_string(r.out, url)
+            }
+        }
+    } else { r.out.push(0) }
+    // Preview responses are not available across the preview boundary.
+    if r.source < 761 { let _ = flag(r) }
+    if r.target < 761 { r.out.push(0) }
+    let secure = r.source >= 760 && flag(r)
+    // Do not label a converted unsigned chat stream as authenticated.
+    // The backend can still enforce its own policy on incoming messages.
+    if r.target >= 760 { r.out.push(if secure && r.source.min(r.target) >= 761 { 1 } else { 0 }) }
+    r.mark = r.at
+}

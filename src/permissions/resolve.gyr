@@ -1,0 +1,300 @@
+// Each check is synchronous. Keep the last compiled subject so a tab header,
+// access check and command for the same player share one inheritance walk.
+use str
+
+const MAX_ENTRIES: usize = 4096
+const MAX_PATHS: usize = 1024
+struct Path { owner: usize, ctx: Context, exp: u64, depth: usize, hidden: bool }
+struct Entry { owner: usize, index: usize, ctx: Context, exp: u64, rank: usize }
+static var PATHS: [Path; ..MAX_PATHS] = []
+static var BLOCKS: [Path; ..MAX_PATHS] = []
+static var ENTRIES: [Entry; ..MAX_ENTRIES] = []
+static var DEPTH: [usize; GROUPS] = [0; GROUPS]
+static var PRIMARY: usize = 0
+static var HIDDEN: bool = false
+static var WORLD_SCOPED: bool = false
+pub fn has_visibility() -> bool { HIDDEN || !ready() }
+static var CACHED: bool = false
+static var LAST_USER: usize = NO
+static var LAST_TIME: u64 = 0
+
+// A linked index keeps per-subject traversal proportional to the player's
+// own nodes and those inherited. 0 is the end, k+1 denotes nodes[k].
+const OWNERS: usize = GROUPS + USERS
+static var FIRST: [u16; OWNERS] = [0; OWNERS]
+static var NEXT: [u16; NODES] = [0; NODES]
+static var PARENT_ID: [usize; NODES] = [0; NODES]
+
+fn index_nodes(s: &State) {
+    HIDDEN = false
+    WORLD_SCOPED = false
+    CACHED = false
+    for i in 0..OWNERS { FIRST[i] = 0 }
+    for i in (0..s.nodes.len()).rev() {
+        let n = &s.nodes[i]
+        NEXT[i] = FIRST[n.owner]
+        FIRST[n.owner] = (i + 1) as u16
+        if n.kind == PARENT { PARENT_ID[i] = group(s, &n.key) }
+        if n.kind == META && equal(&n.key, "rift.visible-to") { HIDDEN = true }
+        if !WORLD_SCOPED && (str.contains(&n.ctx.text, "dimension=") || str.contains(&n.ctx.text, "gamemode=")) {
+            WORLD_SCOPED = true
+        }
+    }
+}
+
+fn first(owner: usize) -> usize {
+    if owner == NO { 0 } else { FIRST[owner] as usize }
+}
+
+fn dominates(a: &Path, b: &Path) -> bool {
+    a.owner == b.owner && (a.exp == 0 || (b.exp != 0 && a.exp >= b.exp)) && subset(&a.ctx, &b.ctx)
+}
+
+fn visit(p: Path, blocking: bool) -> bool {
+    if blocking {
+        for i in 0..BLOCKS.len() {
+            if BLOCKS[i].owner == p.owner && subset(&BLOCKS[i].ctx, &p.ctx) { return true }
+        }
+    }
+    for i in 0..PATHS.len() {
+        if dominates(&PATHS[i], &p) { return true }
+    }
+    if PATHS.len() == MAX_PATHS { return false }
+    PATHS.push(p)
+    true
+}
+
+fn edges(s: &State, parent: &Path, at: u64, blocking: bool) -> bool {
+    var cursor = first(parent.owner)
+    while cursor != 0 {
+        let i = cursor - 1
+        cursor = NEXT[i] as usize
+        let n = &s.nodes[i]
+        if n.kind != PARENT || (n.exp != 0 && n.exp <= at) || PARENT_ID[i] == NO { continue }
+        var ctx = parent.ctx
+        if !merge(&mut ctx, &n.ctx) {
+            if ctx.count == NO { return false }
+            continue
+        }
+        let p = Path { owner: PARENT_ID[i], ctx: ctx, exp: expires(parent.exp, n.exp), depth: parent.depth + 1, hidden: false }
+        if n.allow {
+            if !visit(p, blocking) { return false }
+        } else if !blocking {
+            if BLOCKS.len() == MAX_PATHS { return false }
+            BLOCKS.push(p)
+        }
+    }
+    true
+}
+
+// Gather all reachable negative edges before excluding any group. A global
+// block excludes every path, a scoped block only paths already so restricted.
+fn walk(s: &State, root: &Path, at: u64, blocking: bool) -> bool {
+    PATHS.clear()
+    if !edges(s, root, at, blocking) { return false }
+    if !visit(Path { owner: 0, ctx: GLOBAL, exp: 0, depth: 1, hidden: false }, blocking) { return false }
+    var i: usize = 0
+    while i < PATHS.len() {
+        if !edges(s, &PATHS[i], at, blocking) { return false }
+        i += 1
+    }
+    true
+}
+
+fn before(s: &State, a: usize, b: usize) -> bool {
+    if a == 0 || b == 0 { return b == 0 && a != 0 }
+    let left = &s.groups[a]
+    let right = &s.groups[b]
+    if left.weight != right.weight { return left.weight > right.weight }
+    if DEPTH[a] != DEPTH[b] { return DEPTH[a] < DEPTH[b] }
+    str.less(&left.name, &right.name)
+}
+
+fn primary(s: &State, owner: usize, at: u64) -> usize {
+    if owner == NO { return 0 }
+    if owner < GROUPS { return owner }
+    let explicit = group(s, &s.users[owner - GROUPS].primary)
+    if explicit != NO { return explicit }
+    var best = NO
+    var cursor = first(owner)
+    while cursor != 0 {
+        let i = cursor - 1
+        cursor = NEXT[i] as usize
+        let n = &s.nodes[i]
+        if n.kind != PARENT || !n.allow || n.ctx.count != 0 || (n.exp != 0 && n.exp <= at) { continue }
+        let g = PARENT_ID[i]
+        if g == NO || DEPTH[g] == NO { continue }
+        if best == NO || s.groups[g].weight > s.groups[best].weight ||
+            (s.groups[g].weight == s.groups[best].weight && str.less(&s.groups[g].name, &s.groups[best].name)) {
+            best = g
+        }
+    }
+    if best == NO { 0 } else { best }
+}
+
+fn emit(s: &State, p: &Path, rank: usize, at: u64) -> bool {
+    if rank != 0 {
+        if ENTRIES.len() == MAX_ENTRIES { return false }
+        ENTRIES.push(Entry { owner: p.owner, index: NO, ctx: p.ctx, exp: p.exp, rank: rank })
+    }
+    var cursor = first(p.owner)
+    while cursor != 0 {
+        let i = cursor - 1
+        cursor = NEXT[i] as usize
+        let n = &s.nodes[i]
+        if n.kind == PARENT || (n.exp != 0 && n.exp <= at) { continue }
+        var ctx = p.ctx
+        if !merge(&mut ctx, &n.ctx) {
+            if ctx.count == NO { return false }
+            continue
+        }
+        if ENTRIES.len() == MAX_ENTRIES { return false }
+        ENTRIES.push(Entry { owner: p.owner, index: i, ctx: ctx, exp: expires(p.exp, n.exp), rank: rank })
+    }
+    true
+}
+
+fn compile_subject(s: &State, owner: usize, at: u64) -> bool {
+    if CACHED && LAST_USER == owner && LAST_TIME == at { return true }
+    CACHED = false
+    BLOCKS.clear()
+    ENTRIES.clear()
+    let root = Path { owner: owner, ctx: GLOBAL, exp: 0, depth: 0, hidden: false }
+    if !walk(s, &root, at, false) { return false }
+    if BLOCKS.len() != 0 && !walk(s, &root, at, true) { return false }
+    for i in 0..s.groups.len() { DEPTH[i] = NO }
+    // A longer lasting or less restricted path may have arrived after
+    // the first one. Remove the earlier duplicate before computing rank.
+    for i in 0..PATHS.len() {
+        for j in i + 1..PATHS.len() {
+            if dominates(&PATHS[j], &PATHS[i]) {
+                PATHS[i].hidden = true
+                break
+            }
+        }
+        if !PATHS[i].hidden {
+            let g = PATHS[i].owner
+            DEPTH[g] = DEPTH[g].min(PATHS[i].depth)
+        }
+    }
+    PRIMARY = primary(s, owner, at)
+    if !emit(s, &root, 0, at) { return false }
+    var order: [usize; ..GROUPS] = []
+    for i in 0..s.groups.len() {
+        if DEPTH[i] == NO { continue }
+        var j = order.len()
+        order.push(i)
+        while j > 0 && before(s, i, order[j - 1]) {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = i
+    }
+    for rank, g in order {
+        var paths: [usize; ..MAX_PATHS] = []
+        for i in 0..PATHS.len() {
+            if PATHS[i].owner != g || PATHS[i].hidden { continue }
+            var j = paths.len()
+            paths.push(i)
+            while j > 0 && str.less(&PATHS[i].ctx.text, &PATHS[paths[j - 1]].ctx.text) {
+                paths[j] = paths[j - 1]
+                j -= 1
+            }
+            paths[j] = i
+        }
+        for i in paths { if !emit(s, &PATHS[i], rank + 1, at) { return false } }
+    }
+    LAST_USER = owner
+    LAST_TIME = at
+    CACHED = true
+    true
+}
+
+const EXACT: usize = 1024
+fn specificity(pattern: &[u8], key: &[u8]) -> usize {
+    if str.eq_ignore_case(pattern, key) { return EXACT }
+    if equal(pattern, "*") { return 1 }
+    if !str.ends_with(pattern, ".*") || key.len() < pattern.len() { return 0 }
+    let n = pattern.len() - 1
+    if str.eq_ignore_case(&pattern[0..n], &key[0..n]) { n + 1 } else { 0 }
+}
+
+struct Match { index: usize, spec: usize, allow: bool }
+const UNSET: Match = Match { index: NO, spec: 0, allow: false }
+
+fn score(s: &State, e: &Entry, key: &[u8]) -> usize {
+    if e.index == NO {
+        if key.len() > 6 && str.eq_ignore_case(&key[0..6], "group.") &&
+            str.eq_ignore_case(&key[6..key.len()], &s.groups[e.owner].name) { return EXACT }
+        return 0
+    }
+    let n = &s.nodes[e.index]
+    if n.kind == PERM { specificity(&n.key, key) } else { 0 }
+}
+
+fn better(m: &Match, best: &Match) -> bool {
+    if m.spec != best.spec { return m.spec > best.spec }
+    let a = &ENTRIES[m.index]
+    let b = &ENTRIES[best.index]
+    if a.ctx.count != b.ctx.count { return a.ctx.count > b.ctx.count }
+    if a.rank != b.rank { return a.rank < b.rank }
+    !m.allow && best.allow
+}
+
+fn winner(s: &State, key: &[u8], active: &Context) -> Match {
+    var best = UNSET
+    for i in 0..ENTRIES.len() {
+        let e = &ENTRIES[i]
+        let spec = score(s, e, key)
+        if spec == 0 || !subset(&e.ctx, active) { continue }
+        let m = Match { index: i, spec: spec, allow: e.index == NO || s.nodes[e.index].allow }
+        if better(&m, &best) { best = m }
+    }
+    best
+}
+
+fn check_in(player: &[u8], key: &[u8], active: &Context, at: u64) -> Option<bool> {
+    if !valid_node(key) { return None }
+    let s = current()
+    if !compile_subject(s, user(s, player), at) { return None }
+    let m = winner(s, key, active)
+    if m.index == NO { None } else { Some(m.allow) }
+}
+
+fn meta_index(s: &State, kind: u8, key: &[u8], active: &Context) -> usize {
+    var best = NO
+    for i in 0..ENTRIES.len() {
+        let e = &ENTRIES[i]
+        if e.index == NO { continue }
+        let n = &s.nodes[e.index]
+        if n.kind != kind || (kind == META && !str.eq_ignore_case(&n.key, key)) || !subset(&e.ctx, active) { continue }
+        if best != NO {
+            let prev = &ENTRIES[best]
+            let other = &s.nodes[prev.index]
+            if n.priority < other.priority { continue }
+            if n.priority == other.priority && (e.rank > prev.rank ||
+                (e.rank == prev.rank && e.ctx.count <= prev.ctx.count)) { continue }
+        }
+        best = i
+    }
+    if best == NO { NO } else { ENTRIES[best].index }
+}
+
+fn metadata(s: &State, key: &[u8], active: &Context) -> Text {
+    if equal(key, "primary_group") {
+        var value: Text = []
+        value.extend(&s.groups[PRIMARY].name)
+        return value
+    }
+    let kind = if equal(key, "prefix") { PREFIX } else if equal(key, "suffix") { SUFFIX } else { META }
+    let index = meta_index(s, kind, key, active)
+    if index == NO { [] } else { s.nodes[index].text }
+}
+
+fn member(s: &State, name: &[u8], active: &Context) -> bool {
+    for i in 0..ENTRIES.len() {
+        let e = &ENTRIES[i]
+        if e.index == NO && str.eq_ignore_case(&s.groups[e.owner].name, name) && subset(&e.ctx, active) { return true }
+    }
+    false
+}

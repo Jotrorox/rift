@@ -1,0 +1,210 @@
+// Copies values across the Lua boundary. No VM handle survives a reload, a
+// callback or a suspended task. Tables accepted as arrays must be dense.
+use config
+use encoding.num
+use fmt
+use lua
+use lua.HostValue
+use str
+use str.utf8
+
+fn bad(why: &[u8]) -> bool {
+    fmt.eprintln("rift: error: configuration: {}", why)
+    config.LAST_ERROR.clear()
+    config.LAST_ERROR.extend(&why[0..why.len().min(512)])
+    false
+}
+
+fn absent(v: HostValue) -> bool { match v { HostValue.Nil => true, _ => false } }
+fn table(m: &lua.VM, v: HostValue) -> bool {
+    match lua.value_type(m, v) { Ok(ty) => equal(ty, "table"), Err(_) => false }
+}
+
+fn fields(m: &mut lua.VM, t: HostValue, names: &[&[u8]]) -> Result<bool, lua.Error> {
+    if !table(m, t) { return Ok(false) }
+    var at = HostValue.Nil
+    while let Some((k, _)) = lua.table_next(m, t, at)? {
+        at = k
+        let key = match lua.value_bytes(m, k) { Ok(s) => s, Err(_) => return Ok(false) }
+        var found = false
+        for n in names { if equal(n, key) { found = true; break } }
+        if !found { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn array_len(m: &mut lua.VM, t: HostValue, max: usize) -> Result<Option<usize>, lua.Error> {
+    if !table(m, t) { return Ok(None) }
+    var at = HostValue.Nil
+    var count: usize = 0
+    var last: usize = 0
+    while let Some((key, _)) = lua.table_next(m, t, at)? {
+        at = key
+        let n = match key { HostValue.Integer(i) => i, _ => return Ok(None) }
+        if n < 1 || n > max as i64 { return Ok(None) }
+        count += 1
+        last = last.max(n as usize)
+    }
+    Ok(if last == count { Some(count) } else { None })
+}
+
+fn element(m: &mut lua.VM, t: HostValue, i: usize) -> Result<HostValue, lua.Error> {
+    lua.table_get(m, t, HostValue.Integer(i as i64 + 1))
+}
+
+fn bool_field(m: &mut lua.VM, t: HostValue, name: &[u8], default: bool) -> Result<Option<bool>, lua.Error> {
+    Ok(match lua.get_field(m, t, name)? {
+        HostValue.Nil => Some(default),
+        HostValue.Bool(b) => Some(b),
+        _ => None,
+    })
+}
+
+fn number_text(out: &mut [u8; >..], v: HostValue) -> bool {
+    match v {
+        HostValue.Integer(n) => str.push_i64(out, n),
+        HostValue.Number(n) => {
+            var bytes: [u8; 32] = [0; 32]
+            let bits = num.to_bits(n)
+            if bits & 0x7ff0000000000000 == 0x7ff0000000000000 { return false }
+            let len = num.format_f64_bits(bits, &mut bytes)
+            out.extend(&bytes[0..len])
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[recursive(max_depth = 24)]
+fn lua_json(m: &mut lua.VM, v: HostValue, out: &mut [u8; >..], depth: usize) -> Result<bool, lua.Error> {
+    if depth >= 16 || out.len() > LIMIT_TEXT { return Ok(false) }
+    match v {
+        HostValue.Nil => out.extend("null"),
+        HostValue.Bool(b) => out.extend(if b { "true" } else { "false" }),
+        HostValue.Number(_) | HostValue.Integer(_) => return Ok(number_text(out, v)),
+        HostValue.Native(_) => return Ok(false),
+        HostValue.Ref(_) => {
+            if let Ok(s) = lua.value_bytes(m, v) {
+                if s.len() > 32767 || !utf8.valid(s) { return Ok(false) }
+                quote(out, s)
+            } else if table(m, v) {
+                if let Some(n) = array_len(m, v, 1024)? {
+                    // Lua makes no distinction between an empty map and
+                    // list. A top-level event payload is a named record.
+                    if n == 0 && depth == 0 {
+                        out.extend("{}")
+                        return Ok(out.len() <= LIMIT_TEXT)
+                    }
+                    out.push(b'[')
+                    for i in 0..n {
+                        if i != 0 { out.push(b',') }
+                        let item = element(m, v, i)?
+                        if !lua_json(m, item, out, depth + 1)? { return Ok(false) }
+                    }
+                    out.push(b']')
+                } else {
+                    out.push(b'{')
+                    var at = HostValue.Nil
+                    while let Some((key, item)) = lua.table_next(m, v, at)? {
+                        if !absent(at) { out.push(b',') }
+                        at = key
+                        let name = match lua.value_bytes(m, key) { Ok(s) => s, Err(_) => return Ok(false) }
+                        if name.len() > 256 || !utf8.valid(name) { return Ok(false) }
+                        quote(out, name)
+                        out.push(b':')
+                        if !lua_json(m, item, out, depth + 1)? { return Ok(false) }
+                    }
+                    out.push(b'}')
+                }
+            } else { return Ok(false) }
+        }
+    }
+    Ok(out.len() <= LIMIT_TEXT)
+}
+
+fn arguments(m: &mut lua.VM, args: HostValue, out: &mut [u8; >..]) -> Result<bool, lua.Error> {
+    if absent(args) { return Ok(true) }
+    if !table(m, args) { return Ok(false) }
+    var at = HostValue.Nil
+    var count: usize = 0
+    while let Some((key, value)) = lua.table_next(m, args, at)? {
+        if count == 32 { return Ok(false) }
+        if count != 0 { out.push(0) }
+        count += 1
+        at = key
+        let k = match lua.value_bytes(m, key) { Ok(s) => s, Err(_) => return Ok(false) }
+        if !identifier(k, 64) { return Ok(false) }
+        out.extend(k)
+        out.push(0)
+        if let Ok(v) = lua.value_bytes(m, value) {
+            if v.len() > 2048 || !utf8.valid(v) || str.find(v, 0).is_some() { return Ok(false) }
+            out.extend(v)
+        } else if !number_text(out, value) { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn style_value(m: &mut lua.VM, value: HostValue, args: HostValue, kind: u32, out: &mut [u8; >..]) -> Result<bool, lua.Error> {
+    var values: [u8; >..] = []
+    if !arguments(m, args, &mut values)? { return Ok(false) }
+    let raw = match lua.value_bytes(m, value) { Ok(s) => s, Err(_) => return Ok(false) }
+    if raw.len() > 32767 || !utf8.valid(raw) { return Ok(false) }
+    match kind {
+        200 => {
+            out.extend("mini:")
+            if !substitute(out, raw, &values) { return Ok(false) }
+        }
+        201 => {
+            out.extend("legacy:")
+            out.extend(raw)
+        }
+        202 => {
+            if !identifier(raw, 128) { return Ok(false) }
+            out.extend("message:")
+            out.extend(raw)
+            if values.len() > 0 {
+                out.push(0)
+                out.extend(&values)
+            }
+        }
+        203 => {
+            out.extend("plain:")
+            out.extend(raw)
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+// Handle {mini=...}, {legacy=...}, {message=...}, {plain=...} and vanilla
+// component tables. A table with mixed keys is rejected by lua_json.
+fn text_value(m: &mut lua.VM, value: HostValue, out: &mut [u8; >..]) -> Result<bool, lua.Error> {
+    if let Ok(raw) = lua.value_bytes(m, value) {
+        if raw.len() > 32767 || !utf8.valid(raw) { return Ok(false) }
+        out.extend(raw)
+        return Ok(true)
+    }
+    if !table(m, value) { return Ok(false) }
+    let names: [&[u8]; 4] = ["mini", "legacy", "message", "plain"]
+    for i in 0..4 {
+        let v = lua.get_field(m, value, names[i])?
+        if absent(v) { continue }
+        if !fields(m, value, &[names[i], "args"])? { return Ok(false) }
+        let args = lua.get_field(m, value, "args")?
+        if i == 3 && !absent(args) { return Ok(false) }
+        return style_value(m, v, args, 200 + i as u32, out)
+    }
+    out.extend("json:")
+    lua_json(m, value, out, 0)
+}
+
+// For script commands, message deliveries and hook decisions. Keep message
+// keys intact until the destination player's language is known.
+pub fn to_text(m: &mut lua.VM, v: HostValue, out: &mut [u8; >..]) -> Result<bool, lua.Error> {
+    text_value(m, v, out)
+}
+
+// Used by component event dispatch for kept JSON values and form input.
+pub fn to_json(m: &mut lua.VM, v: HostValue, out: &mut [u8; >..]) -> Result<bool, lua.Error> {
+    lua_json(m, v, out, 0)
+}

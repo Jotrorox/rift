@@ -85,6 +85,11 @@ _identity_lock = threading.Lock()
 _next_identity = 0
 
 
+# Close burst connections from the fixture side. Otherwise a single local
+# run can strand both the driver and proxy source ports in TIME_WAIT.
+FINISHED = packet(b"\x40" + string('{"text":"Benchmark complete"}'))
+
+
 def new_player_name():
     """Unique across threaded transfers, burst waves, warmups and scenarios."""
     global _next_identity
@@ -233,6 +238,10 @@ async def fixture_client(reader, writer, status=False, uppercase=False):
                     if uppercase:
                         data = data[:1] + data[1:].upper()
                     writer.write(packet(data))
+                    if data == b"\x7f" + PROBE:
+                        writer.write(FINISHED)
+                        await writer.drain()
+                        return
                     await writer.drain()
                 sent += len(data)
     except TimeoutError as error:
@@ -432,6 +441,10 @@ async def setup_attempt(port, scenario, timeout, index, gate):
                     await loop.sock_sendall(sock, ping)
                     if await receive_exact(sock, len(ping)) != ping:
                         raise ValueError("ping mismatch")
+                elif await receive_exact(sock, len(FINISHED)) != FINISHED:
+                    raise ValueError("missing terminal packet")
+                if await loop.sock_recv(sock, 1):
+                    raise ValueError("unexpected data after completion")
     except (OSError, EOFError, ValueError) as exc:
         # Rejections and timeouts are measurements, not reasons to abort a run.
         error = type(exc).__name__
@@ -547,7 +560,7 @@ def idle_metrics(port):
         time.sleep(0.005)
 
 
-def configuration(scenario, backend, init_iterations):
+def configuration(scenario, backend, init_iterations, limit=5120):
     policy = '"backend"' if scenario == "rift" else f'{{ ["{HOSTNAME}"] = "backend" }}'
     initialization = ""
     if scenario == "lua_init":
@@ -555,17 +568,16 @@ def configuration(scenario, backend, init_iterations):
                           f"assert(#entries == {init_iterations})\n")
     hook = ""
     if scenario in ("lua", "lua_init"):
-        # The default connection rate limit for hook configurations would
-        # refuse these single-address bursts; this measures the hook itself.
         hook = ('on_route = function(connection) assert(connection.listener == "public"); return nil end,'
                 ' rate_limit = false,')
-    cache = "status_cache = { ttl_ms = 86400000 }," if scenario == "status_cached" else ""
+    cache = "status_cache = { ttl_ms = 3600000 }," if scenario == "status_cached" else ""
     return initialization + f'''return {{
     listeners = {{ public = "127.0.0.1:0" }},
     backends = {{ backend = "127.0.0.1:{backend}" }},
     routes = {{ public = {policy} }},
     translation = {{ detect = false }}, -- The backend is a byte fixture that answers no status request.
     metrics = "127.0.0.1:0",
+    limits = {{ max_connections = {limit}, max_connections_per_address = {limit} }},
     {hook}
     {cache}
 }}
@@ -573,13 +585,13 @@ def configuration(scenario, backend, init_iterations):
 
 
 @contextmanager
-def proxy_for(binary, directory, scenario, backend, init_iterations):
-    source = configuration(scenario, backend, init_iterations)
+def proxy_for(binary, directory, scenario, backend, init_iterations, limit=5120):
+    source = configuration(scenario, backend, init_iterations, limit)
     config = directory / f"{scenario}.lua"
     config.write_text(source)
     log = directory / f"{scenario}.log"
     with process([str(binary), "--config", str(config)], directory, log.name) as proxy:
-        wait_ready(proxy, lambda: "rift: metrics on" in log.read_text(), log)
+        wait_ready(proxy, lambda: "rift: listening on" in log.read_text(), log)
         contents = log.read_text()
         port = int(re.search(r"rift: listening on 127\.0\.0\.1:(\d+)", contents)[1])
         metrics_port = int(re.search(r"rift: metrics on 127\.0\.0\.1:(\d+)", contents)[1])
@@ -593,10 +605,8 @@ def number(value):
 def warm_up(port, scenario, timeout, settle=10):
     """Sequential warmup: primes the cache and exercises the connection startup path.
 
-    A Lua scenario's previous burst overloads the script workers on purpose,
-    and the proxy is still refusing the tail of that burst when its clients
-    have already given up. Repeat until one pass is clean, so only a proxy
-    that stays unable to serve a single sequential client fails the run.
+    Allow the previous burst to drain before starting a measured wave.
+    Measured attempts are never retried.
     """
     deadline = time.monotonic() + settle
     while True:
@@ -604,11 +614,12 @@ def warm_up(port, scenario, timeout, settle=10):
         if not any(sample["error"] for sample in warmup):
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"{scenario}: sequential warmup failed: {warmup}")
+            errors = Counter(s["error"] for s in warmup if s["error"])
+            raise RuntimeError(f"{scenario}: sequential warmup failed: {dict(errors)}")
         time.sleep(0.1)
 
 
-def measure_route(port, scenario, pids, args, metrics_port=None, log=None):
+def measure_route(port, scenario, pids, args, metrics_port=None):
     route = {"setup_bursts": []}
     if scenario in ("direct", "rift") and not args.skip_throughput:
         p50, p95 = latency(port)
@@ -620,7 +631,6 @@ def measure_route(port, scenario, pids, args, metrics_port=None, log=None):
     for size in args.burst_sizes:
         warm_up(port, scenario, args.timeout)
         before = idle_metrics(metrics_port) if metrics_port else {}
-        log_offset = log.stat().st_size if log else 0
         with Resources(pids) as resources:
             start = time.perf_counter()
             samples, spreads, successes = asyncio.run(
@@ -632,17 +642,10 @@ def measure_route(port, scenario, pids, args, metrics_port=None, log=None):
         after = idle_metrics(metrics_port) if metrics_port else {}
         result["proxy_counters"] = {key: value - before[key] for key, value in after.items()
                                      if key.endswith("_total")}
-        if log:
-            with log.open("rb") as stream:
-                stream.seek(log_offset)
-                text = stream.read().decode(errors="replace")
-            result["lua_errors"] = {
-                "capacity_exhausted": text.count("script capacity exhausted"),
-                "deadline_exceeded": text.count("script deadline exceeded"),
-                "instruction_limit": text.count("script instruction limit exceeded"),
-            }
+        counts = result["proxy_counters"]
+        if scenario in ("lua", "lua_init") and counts["rift_plugin_callbacks_total"] < result["succeeded"]:
+            raise RuntimeError(f"Lua callback was skipped: {counts}")
         if scenario == "status_cached":
-            counts = result["proxy_counters"]
             result["cache_verified"] = (counts["rift_status_cache_misses_total"] == 0
                                         and counts["rift_status_cache_hits_total"] >= result["succeeded"])
             if not result["cache_verified"]:
@@ -655,7 +658,7 @@ def measure_route(port, scenario, pids, args, metrics_port=None, log=None):
               f"ok/s={result['successful_setups_per_s']:8.0f} "
               f"CPU={number(usage.get('cpu_percent'))}% "
               f"RSS={number(usage.get('rss_peak_mib'))} MiB "
-              f"Lua busy={result.get('lua_errors', {}).get('capacity_exhausted', 0)}", flush=True)
+              f"hook errors={counts.get('rift_plugin_failures_total', 0)}", flush=True)
     return route
 
 
@@ -687,7 +690,7 @@ def main():
                         help="table entries rebuilt by lua_init (0..15000; default: 10000)")
     parser.add_argument("--scenarios", nargs="+", choices=SCENARIOS, default=list(SCENARIOS))
     parser.add_argument("--skip-throughput", action="store_true", help="only measure connection bursts")
-    parser.add_argument("--binary", type=Path, help="use an existing Rift binary instead of building")
+    parser.add_argument("--binary", type=Path, default=ROOT / ("rift.exe" if os.name == "nt" else "rift"))
     parser.add_argument("--fixture", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--uppercase", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -702,29 +705,33 @@ def main():
     if args.fixture:
         asyncio.run(fixture_main(uppercase=args.uppercase))
         return
-    binary = args.binary.resolve() if args.binary else ROOT / "target/release/rift"
-    if not args.binary:
-        subprocess.run(["cargo", "build", "--release", "--locked"], cwd=ROOT, check=True)
+    binary = args.binary.resolve(strict=True)
+    revision = None
+    if (ROOT / ".git").exists():
+        try:
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        except (OSError, subprocess.CalledProcessError):
+            pass
     report = {
-        "schema_version": 2, "platform": platform.platform(),
+        "schema_version": 4, "platform": platform.platform(),
         "recorded_at": datetime.now(timezone.utc).isoformat(), "python": platform.python_version(),
-        "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "git_commit": revision,
         "binary": str(binary), "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "benchmark_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        "cpu_count": os.cpu_count(), "tokio_worker_threads": os.environ.get("TOKIO_WORKER_THREADS"),
+        "cpu_count": os.cpu_count(),
         "cpu_affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
         "settings": {"burst_sizes": args.burst_sizes, "attempts_per_size": args.attempts,
                      "timeout_s": args.timeout, "lua_init_iterations": args.lua_init_iterations,
-                     "lua_max_concurrent": 4, "lua_state": "fresh VM and config evaluation per connection",
+                     "lua_state": "one active interpreter per configuration generation",
                      "warmup_connections_per_size": 16, "resource_sample_interval_s": SAMPLE_INTERVAL,
                      "tcp_maxseg_bytes": LOOPBACK_MSS,
                      "cpu_clock_ticks_per_s": os.sysconf("SC_CLK_TCK") if sys.platform == "linux" else None},
         "method": {
             "setup": "TCP connect through verified login+play-packet echo, or complete cached status response",
-            "throughput": "one asyncio event loop owns every connection with concurrent send/receive tasks; verifies payload and EOF; replaces threaded buffered socket driver",
+            "throughput": "one asyncio event loop owns every connection with concurrent send/receive tasks; verifies payload and EOF",
             "status_success": "also requires a correct per-client ping/pong after the status response",
             "percentiles": "nearest rank over successful attempts only; no retries",
-            "bursts": "gate-released asyncio clients; wait for the entire wave before releasing the next",
+            "bursts": "gate-released asyncio clients, verify the terminal packet and EOF before the next wave",
             "resources": "per-process CPU seconds and percent (100%=one core), RSS sampled every 5ms; Linux only",
             "scope": "loopback including Python client/backend overhead; not Minecraft player capacity",
         },
@@ -747,9 +754,9 @@ def main():
                         route = measure_route(backend, scenario, pids, args)
                     else:
                         with proxy_for(binary, directory, scenario, backend, args.lua_init_iterations) as proxy:
-                            pid, port, metrics_port, proxy_log, source = proxy
+                            pid, port, metrics_port, _, source = proxy
                             pids["proxy"] = pid
-                            route = measure_route(port, scenario, pids, args, metrics_port, proxy_log)
+                            route = measure_route(port, scenario, pids, args, metrics_port)
                             route["config_source"] = source
                     report["routes"][scenario] = route
                     if args.report:
@@ -758,6 +765,11 @@ def main():
             except Exception:
                 print(f"Fixture log:\n{log.read_text()[-8000:]}", file=sys.stderr)
                 raise
+    results = [burst for route in report["routes"].values() for burst in route["setup_bursts"]]
+    failed = sum(burst["failed"] for burst in results)
+    hooks = sum(burst["proxy_counters"].get("rift_plugin_failures_total", 0) for burst in results)
+    if failed or hooks:
+        sys.exit(f"Benchmark failed with {failed} unsuccessful connections and {hooks} callback errors.")
 
 
 if __name__ == "__main__":

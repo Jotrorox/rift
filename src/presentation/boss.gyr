@@ -1,0 +1,172 @@
+// Named proxy bars live across backend switches. The session that owns
+// the link emits only changed properties and removes only its own UUIDs.
+use encoding.json
+use fmt.float
+use link
+use lua
+use lua.HostValue
+use players
+use wire
+
+const BAR_LIMIT: usize = 2048
+const PER_PLAYER_BARS: usize = 8
+struct Bar {
+    slot: usize,
+    uuid: [u8; 16],
+    name: [u8; ..64],
+    text: [u8; ..4096],
+    progress: u32,
+    color: u8,
+    style: u8,
+    flags: u8,
+    dirty: u8,
+    sent: bool,
+}
+const NO_BAR: Bar = Bar {
+    slot: 0, uuid: [0; 16], name: [], text: [], progress: 0,
+    color: 0, style: 0, flags: 0, dirty: 0, sent: false,
+}
+static var BARS: [Bar; BAR_LIMIT] = [NO_BAR; BAR_LIMIT]
+static var SHOWN: [[u16; ..PER_PLAYER_BARS]; players.MAX] = [[]; players.MAX]
+static var BAR_SERIAL: u64 = 0
+
+fn boss_id(protocol: i32) -> i32 {
+    if protocol < 107 { -1 } else if protocol < 759 {
+        if protocol >= 573 && protocol <= 578 || protocol >= 755 { 13 } else { 12 }
+    } else if protocol <= 761 { 10 } else if protocol <= 763 { 11 } else if protocol <= 769 { 10 } else { 9 }
+}
+
+fn choice(m: &lua.VM, v: HostValue, names: &[&[u8]]) -> Option<u8> {
+    if absent(v) { return Some(0) }
+    let raw = match lua.value_bytes(m, v) { Ok(s) => s, Err(_) => return None }
+    for i, label in names { if equal(raw, label) { return Some(i as u8) } }
+    None
+}
+
+fn new_bar(slot: usize, name: &[u8]) -> Option<usize> {
+    if SHOWN[slot].len() == PER_PLAYER_BARS { return None }
+    for i in 0..BAR_LIMIT {
+        let bar = &mut BARS[i]
+        if bar.slot > 0 { continue }
+        bar.slot = slot + 1
+        bar.sent = false
+        bar.dirty = 0
+        bar.name.clear()
+        bar.name.extend(name)
+        BAR_SERIAL +%= 1
+        // Disjoint IDs for the lifetime of this process. No backend
+        // information or user-supplied UUID is used as a boss identifier.
+        bar.uuid = [0x52, 0x69, 0x66, 0x74, 0x42, 0x61, 0x42, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]
+        for j in 0..8 { bar.uuid[15 - j] = (BAR_SERIAL >> (j * 8) as u32) as u8 }
+        bar.uuid[8] = (bar.uuid[8] & 63) | 128
+        SHOWN[slot].push(i as u16)
+        return Some(i)
+    }
+    None
+}
+
+fn set_bar(m: &mut lua.VM, slot: usize, name: &[u8], opts: HostValue) -> Result<bool, lua.Error> {
+    if slot >= players.MAX || !players.SLOTS[slot].joined || players.SLOTS[slot].protocol < 107 || !screen_id(name) { return Ok(false) }
+    var index = BAR_LIMIT
+    for id in SHOWN[slot] { if equal(&BARS[id as usize].name, name) { index = id as usize; break } }
+    if absent(opts) {
+        if index == BAR_LIMIT { return Ok(false) }
+        BARS[index].dirty = 1
+        players.wake(slot)
+        return Ok(true)
+    }
+    if !fields(m, opts, &["text", "progress", "color", "style", "darken_screen", "play_music", "create_fog"])? { return Ok(false) }
+    let value = lua.get_field(m, opts, "text")?
+    var text: [u8; >..] = []
+    if !text_value(m, value, &mut text)? || text.len() > 4096 { return Ok(false) }
+    let progress = lua.get_field(m, opts, "progress")?
+    let n: f32 = if absent(progress) { 1.0 } else { model_float(progress).unwrap_or(-1.0) }
+    if n < 0.0 || n > 1.0 { return Ok(false) }
+    let color = lua.get_field(m, opts, "color")?
+    let shade = choice(m, color, &["pink", "blue", "red", "green", "yellow", "purple", "white"]).unwrap_or(255)
+    let style = lua.get_field(m, opts, "style")?
+    let shape = choice(m, style, &["progress", "notched_6", "notched_10", "notched_12", "notched_20"]).unwrap_or(255)
+    if shade == 255 || shape == 255 { return Ok(false) }
+    var flags: u8 = 0
+    let names: [&[u8]; 3] = ["darken_screen", "play_music", "create_fog"]
+    for i in 0..3 {
+        let on = match bool_field(m, opts, names[i], false)? { Some(b) => b, None => return Ok(false) }
+        if on { flags |= 1 << (i as u32) }
+    }
+    if index == BAR_LIMIT {
+        index = match new_bar(slot, name) { Some(i) => i, None => return Ok(false) }
+    }
+    let item = &mut BARS[index]
+    item.dirty &= 254
+    if item.progress != float.f32_bits(n) { item.dirty |= 2; item.progress = float.f32_bits(n) }
+    if !equal(&item.text, &text) { item.dirty |= 4; item.text.clear(); item.text.extend(&text) }
+    if item.color != shade || item.style != shape { item.dirty |= 8; item.color = shade; item.style = shape }
+    if item.flags != flags { item.dirty |= 16; item.flags = flags }
+    if !item.sent || item.dirty != 0 { players.wake(slot) }
+    Ok(true)
+}
+
+pub fn boss_bar(m: &mut lua.VM, slot: usize, name: &[u8], spec: &[u8]) -> bool {
+    if spec.len() == 0 { return set_bar(m, slot, name, HostValue.Nil).unwrap_or(false) }
+    if spec.len() > BODY_LIMIT { return false }
+    let root = match json.parse(spec, &mut NODES) { Ok(v) => v, Err(_) => return false }
+    if !root.is_object() { return false }
+    let mark = lua.value_mark(m)
+    let result = match as_lua(m, root, 0) {
+        Ok(v) => set_bar(m, slot, name, v).unwrap_or(false),
+        Err(_) => false,
+    }
+    let _ = lua.release_values(m, mark)
+    result
+}
+
+fn bar_packet(c: &mut link.Link, p: &players.Player, item: &Bar, action: u8) -> Result<(), link.Fault> {
+    var data: [u8; >..] = []
+    wire.put_varint(&mut data, boss_id(p.protocol))
+    data.extend(&item.uuid)
+    data.push(action)
+    if action == 0 || action == 3 { put_text(&mut data, &item.text, p.protocol, p.protocol >= 765, &p.locale) }
+    if action == 0 || action == 2 { be32(&mut data, item.progress) }
+    if action == 0 || action == 4 { data.push(item.color); data.push(item.style) }
+    if action == 0 || action == 5 { data.push(item.flags) }
+    link.queue(c, &data)
+}
+
+fn refresh_bars(slot: usize, c: &mut link.Link, clear: bool) -> Result<(), link.Fault> {
+    let list = &mut SHOWN[slot]
+    let p = &players.SLOTS[slot]
+    var i: usize = 0
+    while i < list.len() {
+        let item = &mut BARS[list[i] as usize]
+        if item.dirty & 1 != 0 {
+            if item.sent { bar_packet(c, p, item, 1)? }
+            item.slot = 0
+            list[i] = list[list.len() - 1]
+            let _ = list.pop()
+            continue
+        }
+        if clear {
+            if item.sent { bar_packet(c, p, item, 1)? }
+            item.sent = false
+        } else if !item.sent {
+            bar_packet(c, p, item, 0)?
+            item.sent = true
+        } else if item.dirty != 0 {
+            for op in 2..6 {
+                if item.dirty & (1 << (op - 1) as u32) != 0 { bar_packet(c, p, item, op as u8)? }
+            }
+        }
+        item.dirty = 0
+        i += 1
+    }
+    Ok(())
+}
+
+fn forget_bars(slot: usize, leave: bool) {
+    for id in SHOWN[slot] {
+        let item = &mut BARS[id as usize]
+        item.sent = false
+        if leave { item.slot = 0 }
+    }
+    if leave { SHOWN[slot].clear() }
+}

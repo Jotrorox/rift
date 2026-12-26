@@ -1,0 +1,75 @@
+// One bit per 1.21.11 block state. Includes source fluids, aquatic
+// plants and the waterlogged variants of otherwise dry blocks.
+const CLOCKS_FLUIDS: [u8] = comptime io.read_bytes("data/translation/fluids.bin")
+
+fn clocks_wet(id: i32) -> bool {
+    id >= 0 && id < 29671 && (CLOCKS_FLUIDS[id as usize / 8] & (1 << ((id & 7) as u8))) != 0
+}
+
+fn clocks_section(r: &mut Reader) {
+    if r.source == 775 {
+        let start = r.at
+        if int16(r) > 4096 { r.bad = true; return }
+        replace(r, start, &[])
+        let _ = palette(r, true)
+        return
+    }
+    flush_to(r, r.at)
+    if r.bad { return }
+    let pos = r.out.len()
+    r.out.extend(&[0, 0])
+    let width = byte(r) as usize
+    var wet: usize = 0
+    if width == 0 {
+        if clocks_wet(registry_id(r, Registry.BlockState)) { wet = 4096 }
+    } else if width <= 8 {
+        let bits = width.max(4)
+        let n = count(r, 1 << bits)
+        if n == 0 { r.bad = true; return }
+        var local: [bool; 256] = [false; 256]
+        var kinds: usize = 0
+        for i in 0..n {
+            local[i] = clocks_wet(registry_id(r, Registry.BlockState))
+            if r.bad { return }
+            if local[i] { kinds += 1 }
+        }
+        let per = 64 / bits
+        let words = (4095 + per) / per
+        if kinds == 0 || kinds == n {
+            skip(r, words * 8)
+            if kinds == n { wet = 4096 }
+        } else {
+            let mask = (1 << (bits as u64)) - 1
+            for i in 0..words {
+                var value = block_position(r)
+                if r.bad { return }
+                for _j in 0..per.min(4096 - i * per) {
+                    let ix = (value & mask) as usize
+                    if ix >= n { r.bad = true; return }
+                    if local[ix] { wet += 1 }
+                    value >>= bits as u64
+                }
+            }
+        }
+    } else if width == 15 {
+        for _i in 0..1024 {
+            let start = r.at
+            let bits = block_position(r)
+            if r.bad { return }
+            var mapped: u64 = 0
+            for j in 0..4 {
+                let offset = (j * 15) as u64
+                let id = ((bits >> offset) & 32767) as i32
+                if clocks_wet(id) { wet += 1 }
+                let state = remap(r, Registry.BlockState, id)
+                if state < 0 { r.bad = true; return }
+                mapped |= (state as u64) << offset
+            }
+            if bits != mapped {
+                for j in 0..8 { r.bytes[start + j] = (mapped >> ((7 - j) * 8) as u64) as u8 }
+            }
+        }
+    } else { r.bad = true; return }
+    r.out[pos] = (wet >> 8) as u8
+    r.out[pos + 1] = wet as u8
+}

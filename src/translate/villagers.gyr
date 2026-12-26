@@ -1,0 +1,109 @@
+// 1.14.1 inserted the head-shake timer in the base villager type. Its
+// index is also used by unrelated mobs, so this needs the spawn type.
+use link.Fault
+use wire
+
+fn villagers(t: &mut State, source: i32, to: i32, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    if id == 37 || id == 58 {
+        t.tracked.clear()
+        out.extend(packet)
+        return Ok(())
+    }
+    wire.put_varint(out, id)
+    var r = reader(body, source, to, out)
+    if id == 55 {
+        for _i in 0..count(&mut r) {
+            let entity = vint(&mut r)
+            if r.bad { return Err(Fault.Invalid) }
+            untrack(t, entity)
+        }
+    } else {
+        let entity = vint(&mut r)
+        if id == 3 {
+            skip(&mut r, 16)
+            let mob = vint(&mut r)
+            skip(&mut r, 33)
+            if r.bad { return Err(Fault.Invalid) }
+            untrack(t, entity)
+            if mob == 84 || mob == 88 {
+                if !track(t, entity, 1) { return Err(Fault.Invalid) }
+            }
+        }
+        let tracked = id_index(&t.tracked, entity) < t.tracked.len()
+        if tracked { classic_metadata(&mut r, true) } else { r.at = r.end }
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn classic_particle(r: &mut Reader, id: i32) {
+    let old = r.source < 477
+    if id < 0 || id >= (if old { 50 } else if r.source >= 735 { 72 } else if r.source >= 573 { 62 } else { 58 }) { r.bad = true } else if id == 3 || id == (if old { 20 } else { 23 }) {
+        let _ = registry_id(r, Registry.BlockState)
+    } else if id == (if old { 11 } else { 14 }) { skip(r, 16) } else if id == (if old { 27 } else if r.source >= 735 { 34 } else { 32 }) { slot(r) }
+}
+
+// Shared metadata layout for 1.13.x and 1.14.x. The latter adds three
+// serializers following particles, with the old codes unchanged.
+fn classic_metadata(r: &mut Reader, villager: bool, arrow: bool = false, cart: bool = false) {
+    while !r.bad {
+        let start = r.at
+        let index = byte(r)
+        if index == 255 || r.bad { return }
+        let kind = vint(r)
+        if cart && index == 9 && kind == 1 {
+            let _ = registry_id(r, Registry.BlockState)
+            continue
+        }
+        if arrow && index >= 7 {
+            if r.target == 393 && index == 7 {
+                if kind != 12 { r.bad = true }
+                if flag(r) { skip(r, 16) }
+                replace(r, start, &[])
+                continue
+            }
+            if r.source == 393 && index == 7 { r.bytes[start] = 8 }
+            if r.target == 393 && index == 8 { r.bytes[start] = 7 }
+        }
+        if villager && r.target == 477 && index == 15 && kind == 1 {
+            let _ = vint(r)
+            replace(r, start, &[])
+            continue
+        }
+        if villager && kind == 16 {
+            if r.source == 477 && index == 15 { r.bytes[start] = 16 }
+            if r.target == 477 && index == 16 { r.bytes[start] = 15 }
+        }
+        classic_value(r, kind)
+    }
+}
+
+fn classic_value(r: &mut Reader, kind: i32) {
+    if r.source < 477 && kind > 15 { r.bad = true }
+    match kind {
+        0 => skip(r, 1),
+        1 | 11 | 17 | 18 => { let _ = vint(r) }
+        13 => {
+            let _ = registry_id(r, Registry.BlockState)
+        }
+        2 => skip(r, 4),
+        3 | 4 => { let _ = string(r, 262144) }
+        5 => if flag(r) { let _ = string(r, 262144) },
+        6 => slot(r),
+        7 => { let _ = flag(r) }
+        8 => skip(r, 12),
+        9 => skip(r, 8),
+        10 => if flag(r) { skip(r, 8) },
+        12 => if flag(r) { skip(r, 16) },
+        14 => nbt(r, true),
+        15 => {
+            let p = r.at
+            let id = vint(r)
+            if r.source >= 573 && r.source <= 578 && id >= 58 && id < 62 { replace_id(r, p, shift(&HONEY_PARTICLE_TYPE_DOWN, id)) }
+            classic_particle(r, id)
+        }
+        16 => { for _i in 0..3 { let _ = vint(r) } }
+        _ => { r.bad = true }
+    }
+}

@@ -1,0 +1,197 @@
+// The proxy owns its connection, never a recovered process ID. Only the
+// keeper holds the live child handle used to stop or forcibly kill a game.
+use bytes
+use control
+use crypto.hkdf
+use crypto.sha256
+use crypto.storage
+use exec.full.with_timeout
+use hal.timer
+use os.file
+use os.process
+use os.socket
+use os.socket.udp
+use os.sys
+use str
+
+struct Session { key: [u8; 32], port: u16, next: u64 }
+struct Receipt { phase: u8, pid: i32, consumed: bool, error: [u8; ..192] }
+enum Outcome { Complete, Lost, Keep }
+
+fn read_record_file(i: usize) -> Option<[u8; RECORD + 1]> {
+    let stream = match regular(&control_file(i, "session"), sys.O_RDONLY) { Ok(f) => f, Err(_) => return None }
+    var f = stream
+    let private = match file.fstat(&f) { Ok(m) => m.mode & 0x3F == 0, Err(_) => false }
+    var data: [u8; RECORD + 1] = [0; RECORD + 1]
+    let n = file.read_all(&mut f, &mut data).unwrap_or(0)
+    let _ = file.close(f)
+    if !private || n != RECORD || !str.eq(&data[0..8], BOOT_VERSION) { return None }
+    Some(data)
+}
+
+fn session(i: usize) -> Option<Session> {
+    let data = match read_record_file(i) { Some(d) => d, None => return None }
+    if !owner_present(i).unwrap_or(false) || !world_locked(i) { return None }
+    let size = encode_boot(i).unwrap_or(0)
+    if size == 0 || !hkdf.ct_eq(&data[8..40], &sha256.digest_of(&BOOT[0..size])) { return None }
+    var contact = Session { key: [0; 32], port: bytes.get_u16be(&data, 72), next: 0 }
+    for j in 0..32 { contact.key[j] = data[40 + j] }
+    if contact.port == 0 { return None }
+    Some(contact)
+}
+
+async fn exchange(i: usize, u: &mut udp.Udp, peer: &mut Session, op: u8, line: usize) -> Option<Receipt> {
+    let nonce = match storage.generate_key() { Ok(v) => v, Err(_) => return None }
+    var request: [u8; FRAME] = [0; FRAME]
+    request[0] = op
+    bytes.set_u64be(&mut request, 1, peer.next)
+    for j in 0..32 { request[9 + j] = nonce[j] }
+    for j in 0..line { request[PREFIX + j] = SERVERS[i].console[j] }
+    let n = storage.seal(&peer.key, ASK, &request[0..PREFIX + line], &mut request).unwrap_or(0)
+    if n == 0 { return None }
+    for _ in 0..3 {
+        match await with_timeout(100.ms(), udp.send_to(u, &request[0..n], socket.localhost(peer.port))) {
+            Ok(Ok(_)) => {}
+            _ => continue,
+        }
+        var packet: [u8; FRAME + 1] = [0; FRAME + 1]
+        let reply = match await with_timeout(120.ms(), udp.recv_from(u, &mut packet)) {
+            Ok(Ok(r)) => r,
+            _ => continue,
+        }
+        if reply.len > FRAME || reply.peer.port != peer.port || !local_address(reply.peer) { continue }
+        let m = storage.open_in_place(&peer.key, REPLY, &mut packet[0..reply.len]).unwrap_or(0)
+        if m < PREFIX + 5 || m > PREFIX + 5 + 192 || !hkdf.ct_eq(&packet[9..PREFIX], &nonce) { continue }
+        let next = bytes.get_u64be(&packet, 1)
+        if next == 0 || peer.next > 0 && next != peer.next + 1 { continue }
+        peer.next = next
+        var response = Receipt {
+            phase: packet[0], pid: bytes.get_u32be(&packet, PREFIX) as i32,
+            consumed: packet[PREFIX + 4] != 0, error: [],
+        }
+        response.error.extend(&packet[PREFIX + 5..m])
+        return Some(response)
+    }
+    None
+}
+
+fn consume_line(i: usize, n: usize) {
+    let q = &mut SERVERS[i].console
+    if n > q.len() { return }
+    for j in n..q.len() { q[j - n] = q[j] }
+    for _ in 0..n { let _ = q.pop() }
+}
+
+async fn talk(i: usize, u: &mut udp.Udp, peer: &mut Session, recovered: bool) -> Outcome {
+    let s = &mut SERVERS[i]
+    var timed_out = false
+    loop {
+        if CLOSING && running(i) && !s.stopping && !control.forced() { return Outcome.Keep }
+        if !running(i) && !s.stopping && now_ms() >= s.deadline {
+            request_stop(i, false)
+            timed_out = true
+            record(i, "keeper did not report readiness before start_timeout_ms")
+        }
+        if !s.stopping && (CLOSING || idle(i, now_ms())) { request_stop(i, false) }
+        var line: usize = 0
+        var op = HEARTBEAT
+        if peer.next == 0 { op = PROBE } else if CLOSING && control.forced() || timed_out { op = FORCE } else if s.stopping { op = STOP } else if running(i) {
+            if let Some(end) = str.find(&s.console, 10) { line = end + 1; op = CONSOLE }
+        }
+        let status = match await exchange(i, u, peer, op, line) {
+            Some(r) => r,
+            None => {
+                if s.stopping && !timed_out && !owner_present(i).unwrap_or(true) { return Outcome.Complete }
+                if timed_out { s.stopping = false }
+                record(i, "lost authenticated keeper connection")
+                return Outcome.Lost
+            }
+        }
+        if status.phase == CLEAN || status.phase == FAILED {
+            if timed_out { s.stopping = false }
+            if status.error.len() > 0 { record(i, &status.error) }
+            return if status.phase == CLEAN && !timed_out { Outcome.Complete } else { Outcome.Lost }
+        }
+        if op == PROBE { continue }
+        if status.consumed && line != 0 { consume_line(i, line) }
+        s.pid = status.pid
+        if status.error.len() > 0 { s.error = status.error }
+        if status.phase == ENDING { s.state = State.Stopping; s.stopping = true }
+        if status.phase == READY && !s.stopping && !running(i) && status.pid > 1 {
+            if !(await accepting(i)) { await timer.after(20.ms()); continue }
+            if s.stopping || CLOSING { continue }
+            bind_directory(i)
+            s.state = State.Running
+            s.empty_since = now_ms()
+            REATTACHED[i] = recovered
+            // Existing remote connections can outlive a controller restart.
+            if recovered && EXPORTED[i] { RECOVER_UNTIL[i] = now_ms() + SERVICE_LEASE_MS }
+        }
+        // Keep the connection responsive to operator requests without
+        // transmitting a heartbeat on every supervisor tick.
+        for _ in 0..8 {
+            await timer.after(20.ms())
+            if s.console.len() > 0 || !running(i) || s.stopping || CLOSING { break }
+        }
+    }
+}
+
+async fn contact_owner(i: usize, recovered: bool) -> Outcome {
+    let until = (now_ms() + 2000).min(SERVERS[i].deadline)
+    while now_ms() < until {
+        if let Some(s) = session(i) {
+            var peer = s
+            var sock = match udp.bind(socket.localhost(0)) {
+                Ok(u) => u,
+                Err(e) => { report(i, "opening local keeper channel", e); return Outcome.Lost }
+            }
+            let result = await talk(i, &mut sock, &mut peer, recovered)
+            udp.close(sock)
+            return result
+        }
+        await timer.after(20.ms())
+    }
+    record(i, "keeper credentials unavailable or launch definition changed")
+    Outcome.Lost
+}
+
+async fn reconnect(i: usize) -> bool {
+    let result = await contact_owner(i, true)
+    SERVERS[i].pid = 0
+    REATTACHED[i] = false
+    if result == Outcome.Keep { return true }
+    if result == Outcome.Complete {
+        for _ in 0..50 {
+            if !owner_present(i).unwrap_or(true) { return true }
+            await timer.after(20.ms())
+        }
+    }
+    false
+}
+
+async fn start_keeper(i: usize) -> bool {
+    var keeper_child = match launch_keeper(i) {
+        Ok(c) => c,
+        Err(e) => { report(i, "starting local keeper", e); return false }
+    }
+    let result = await contact_owner(i, false)
+    SERVERS[i].pid = 0
+    if result == Outcome.Lost { SERVERS[i].state = State.Failed }
+    // While this proxy remains alive it owns and reaps the helper. During
+    // shutdown release the shutdown barrier before waiting on a detached
+    // keeper. Process exit transfers its eventual reap to the OS.
+    loop {
+        if CLOSING && result != Outcome.Complete {
+            RELEASED[i] = true
+            WORKERS -= 1
+            let _ = await process.wait_async(keeper_child)
+            return true
+        }
+        match process.try_wait(&mut keeper_child) {
+            Ok(None) => await timer.after(20.ms()),
+            _ => break,
+        }
+    }
+    let _ = process.wait(keeper_child)
+    result == Outcome.Complete
+}

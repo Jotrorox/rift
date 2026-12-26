@@ -1,0 +1,174 @@
+// PROXY protocol v1 and v2. Trust is established from the original TCP
+// peer, before this reads any bytes. Never resolve a name from a header.
+use os.socket
+use os.socket.{IpAddr, SocketAddr}
+use os.socket.tcp
+use str
+use wire
+use stream
+
+pub struct Network { ip: IpAddr, bits: usize }
+pub const EMPTY: Network = Network { ip: IpAddr.V4([0; 4]), bits: 0 }
+
+fn v4(s: &[u8]) -> Option<[u8; 4]> {
+    var bytes: [u8; 4] = [0; 4]
+    var it = str.split(s, b'.')
+    for i in 0..4 {
+        let octet = match it.next() { Some(v) => v, None => return None }
+        if octet.len() > 3 || (octet.len() > 1 && octet[0] == b'0') { return None }
+        let v = str.parse_u32(octet).unwrap_or(256)
+        if v > 255 { return None }
+        bytes[i] = v as u8
+    }
+    if it.next().is_some() { None } else { Some(bytes) }
+}
+
+// Parse one side of the optional :: compression marker. A dotted IPv4
+// suffix occupies the last two words of the address.
+fn words(s: &[u8], final: bool, out: &mut [u8; ..16]) -> bool {
+    if s.len() == 0 { return true }
+    var it = str.split(s, b':')
+    while let Some(word) = it.next() {
+        if out.len() == 16 || word.len() == 0 { return false }
+        if final && str.find(word, b'.').is_some() {
+            if out.len() > 12 || it.next().is_some() { return false }
+            let bytes = match v4(word) { Some(b) => b, None => return false }
+            out.extend(&bytes)
+            return true
+        }
+        if word.len() > 4 { return false }
+        let n = match str.parse_hex(word) { Some(v) => v, None => return false }
+        out.push((n >> 8) as u8)
+        out.push(n as u8)
+    }
+    true
+}
+
+pub fn parse_ip(s: &[u8]) -> Option<IpAddr> {
+    if s.len() == 0 || s.len() > 45 { return None }
+    if str.find(s, b':').is_none() {
+        return match v4(s) { Some(bytes) => Some(IpAddr.V4(bytes)), None => None }
+    }
+    var before: [u8; ..16] = []
+    var after: [u8; ..16] = []
+    if let Some(i) = str.find_str(s, "::") {
+        if !words(&s[0..i], false, &mut before) || !words(&s[i + 2..s.len()], true, &mut after) { return None }
+        if before.len() + after.len() >= 16 { return None }
+    } else if !words(s, true, &mut before) || before.len() != 16 { return None }
+    var bytes: [u8; 16] = [0; 16]
+    for i in 0..before.len() { bytes[i] = before[i] }
+    for i in 0..after.len() { bytes[16 - after.len() + i] = after[i] }
+    Some(IpAddr.V6(bytes))
+}
+
+pub fn canonical(ip: IpAddr) -> IpAddr {
+    if let IpAddr.V6(b) = ip {
+        for i in 0..10 { if b[i] != 0 { return ip } }
+        if b[10] == 255 && b[11] == 255 { return IpAddr.V4([b[12], b[13], b[14], b[15]]) }
+    }
+    ip
+}
+
+pub fn display(ip: IpAddr) -> [u8; ..47] {
+    let a = SocketAddr { ip: canonical(ip), port: 0 }
+    let text = socket.display_socket_addr(&a)
+    let s = text.bytes()
+    var result: [u8; ..47] = []
+    if s[0] == b'[' { result.extend(&s[1..s.len() - 3]) } else { result.extend(&s[0..s.len() - 2]) }
+    result
+}
+
+fn valid_base(data: &[u8], bits: usize) -> bool {
+    for bit in bits..data.len() * 8 {
+        if data[bit / 8] & (128 >> (bit % 8) as u8) != 0 { return false }
+    }
+    true
+}
+
+pub fn network(s: &[u8]) -> Option<Network> {
+    let end = str.find(s, b'/').unwrap_or(s.len())
+    let ip = match parse_ip(&s[0..end]) { Some(a) => a, None => return None }
+    let width: usize = match ip { IpAddr.V4(_) => 32, IpAddr.V6(_) => 128 }
+    let bits = if end == s.len() { width } else { str.parse_u32(&s[end + 1..s.len()]).unwrap_or(129) as usize }
+    if bits > width { return None }
+    let valid = match ip { IpAddr.V4(v) => valid_base(&v, bits), IpAddr.V6(v) => valid_base(&v, bits) }
+    if valid { Some(Network { ip: ip, bits: bits }) } else { None }
+}
+
+fn prefix(a: &[u8], b: &[u8], bits: usize) -> bool {
+    for i in 0..bits / 8 { if a[i] != b[i] { return false } }
+    let n = bits % 8
+    n == 0 || (a[bits / 8] ^ b[bits / 8]) >> (8 - n) as u8 == 0
+}
+
+pub fn contains(net: &Network, ip: IpAddr) -> bool {
+    match (net.ip, canonical(ip)) {
+        (IpAddr.V4(a), IpAddr.V4(b)) => prefix(&a, &b, net.bits),
+        (IpAddr.V6(a), IpAddr.V6(b)) => prefix(&a, &b, net.bits),
+        _ => false,
+    }
+}
+
+fn family(ip: IpAddr, ipv6: bool) -> bool {
+    match ip { IpAddr.V4(_) => !ipv6, IpAddr.V6(_) => ipv6 }
+}
+
+pub fn v1(line: &[u8], peer: SocketAddr) -> Option<SocketAddr> {
+    if !str.starts_with(line, "PROXY ") || line.len() > 105 { return None }
+    for ch in line { if ch < 32 || ch > 126 { return None } }
+    var it = str.split(&line[6..line.len()], b' ')
+    let kind = it.next().unwrap_or("")
+    if wire.equal(kind, "UNKNOWN") { return Some(peer) }
+    let six = wire.equal(kind, "TCP6")
+    if !six && !wire.equal(kind, "TCP4") { return None }
+    let src = match parse_ip(it.next().unwrap_or("")) { Some(a) => a, None => return None }
+    let dst = match parse_ip(it.next().unwrap_or("")) { Some(a) => a, None => return None }
+    let port = str.parse_u32(it.next().unwrap_or("")).unwrap_or(65536)
+    let dest = str.parse_u32(it.next().unwrap_or("")).unwrap_or(65536)
+    if port > 65535 || dest > 65535 || it.next().is_some() || !family(src, six) || !family(dst, six) { return None }
+    Some(SocketAddr { ip: canonical(src), port: port as u16 })
+}
+
+pub fn v2(command: u8, transport: u8, body: &[u8], peer: SocketAddr) -> Option<SocketAddr> {
+    if command == 0x20 { return Some(peer) }
+    if command != 0x21 { return None }
+    if transport == 0 { return Some(peer) }
+    let n: usize = match transport { 0x11 => 4, 0x21 => 16, _ => return None }
+    if body.len() < 2 * n + 4 { return None }
+    let port = (body[2 * n] as u16) << 8 | body[2 * n + 1] as u16
+    if n == 4 {
+        return Some(SocketAddr { ip: IpAddr.V4([body[0], body[1], body[2], body[3]]), port: port })
+    }
+    var bytes: [u8; 16] = [0; 16]
+    for i in 0..16 { bytes[i] = body[i] }
+    Some(SocketAddr { ip: canonical(IpAddr.V6(bytes)), port: port })
+}
+
+// Read exactly the header. The first Minecraft frame may share the same
+// TCP segment. V2 extensions are consumed in bounded chunks.
+pub async fn read(sock: &mut tcp.TcpStream, peer: SocketAddr) -> Option<SocketAddr> {
+    var buf: [u8; 107] = [0; 107]
+    if (await stream.read_exact(sock, &mut buf[0..15])).is_err() { return None }
+    if wire.equal(&buf[0..12], "\r\n\r\n\0\r\nQUIT\n") {
+        if (await stream.read_exact(sock, &mut buf[15..16])).is_err() { return None }
+        var left = (buf[14] as usize) * 256 + buf[15] as usize
+        let n = if left > 36 { 36 } else { left }
+        if (await stream.read_exact(sock, &mut buf[16..16 + n])).is_err() { return None }
+        let a = v2(buf[12], buf[13], &buf[16..16 + n], peer)
+        if a.is_none() { return None }
+        left -= n
+        while left > 0 {
+            let k = if left > 107 { 107 } else { left }
+            if (await stream.read_exact(sock, &mut buf[0..k])).is_err() { return None }
+            left -= k
+        }
+        return a
+    }
+    if !wire.equal(&buf[0..6], "PROXY ") { return None }
+    var n: usize = 15
+    while buf[n - 2] != 13 || buf[n - 1] != 10 {
+        if n == 107 || (await stream.read_exact(sock, &mut buf[n..n + 1])).is_err() { return None }
+        n += 1
+    }
+    v1(&buf[0..n - 2], peer)
+}

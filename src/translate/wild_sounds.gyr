@@ -1,0 +1,95 @@
+use wire
+
+fn wild_alias(r: &Reader, name: &[u8]) -> &[u8] {
+    let names = wild_aliases(r.source, r.target)
+    let key = wild_key(name)
+    for i in 0..names.len() / 2 {
+        if wild_equal(names[i * 2], key) { return names[i * 2 + 1] }
+    }
+    name
+}
+
+fn wild_sound_index(name: &[u8]) -> i32 {
+    let key = wild_key(name)
+    for i in 0..WILD_SOUND_NAMES_760.len() {
+        if wild_equal(key, WILD_SOUND_NAMES_760[i]) { return i as i32 }
+    }
+    -1
+}
+
+fn wild_channel(r: &mut Reader) {
+    let id = vint(r)
+    if id < 0 || id >= 10 { r.bad = true }
+}
+
+fn wild_stop_sound(r: &mut Reader) {
+    let flags = byte(r)
+    if flags > 3 { r.bad = true }
+    if (flags & 1) != 0 { wild_channel(r) }
+    if (flags & 2) != 0 {
+        let start = r.at
+        let key = string(r)
+        if r.bad { return }
+        flush_to(r, start)
+        wire.put_string(r.out, wild_alias(r, key))
+        r.mark = r.at
+    }
+}
+
+fn wild_sound(t: &mut State, r: &mut Reader, kind: i32) {
+    let entity = kind == 97
+    let index = if kind == 117 { 0 } else { vint(r) }
+    if index < 0 {
+        r.bad = true
+        return
+    }
+    let direct = kind == 117 || r.source >= 761 && index == 0
+    var name: &[u8] = ""
+    var range: usize = 0
+    var id: i32 = -1
+    if direct {
+        let key = string(r)
+        name = wild_alias(r, key)
+        if r.source >= 761 && flag(r) {
+            skip(r, 4)
+            if r.bad { return }
+            range = 4
+        }
+    } else {
+        let raw = if r.source >= 761 { index - 1 } else { index }
+        id = wild_id(r.source, r.target, WILD_SOUND, raw)
+        if id < 0 {
+            if r.source == 762 && r.target == 761 && raw == 837 { name = "minecraft:intentionally_empty" } else { r.bad = true }
+        }
+    }
+    if r.target < 761 && entity && direct {
+        id = wild_sound_index(name)
+        if id < 0 { r.suppress = true }
+    }
+    let packet: i32 = if entity { 97 } else if r.target < 761 && id < 0 { 117 } else { 98 }
+    wire.put_varint(r.out, wild_packet(r.target, true, packet))
+    if r.target >= 761 { wire.put_varint(r.out, id + 1) } else if id >= 0 { wire.put_varint(r.out, id) }
+    if id < 0 {
+        wire.put_string(r.out, name)
+        if r.target >= 761 {
+            r.out.push(if range == 0 { 0 } else { 1 })
+            if range != 0 { r.out.extend(&r.bytes[r.at - range..r.at]) }
+        }
+    }
+    r.mark = r.at
+    wild_channel(r)
+    if entity { let _ = vint(r) } else { skip(r, 12) }
+    skip(r, 8)
+    let pos = r.at
+    if r.source >= 759 {
+        skip(r, 8)
+        if r.target < 759 { replace(r, pos, "") }
+    } else if r.target >= 759 {
+        // Old sounds have no seed for the client's sample selection.
+        // Vary the low bits so repeated sounds needn't play one sample.
+        t.clock = (t.clock + 1) & 0x7fffffff
+        flush_to(r, pos)
+        put_bits(r.out, 0)
+        put_bits(r.out, t.clock as u32)
+    }
+}

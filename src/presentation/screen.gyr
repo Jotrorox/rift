@@ -1,0 +1,359 @@
+// A session owns at most one screen. Actions and their payloads are copied
+// into an arena which is never sent to the client. A prepared screen takes
+// effect only after its complete Lua definition and packets were validated.
+use encoding.json
+use link
+use lua
+use lua.HostValue
+use os.clock
+use players
+use str
+use wire
+
+const MAX_SCREENS: usize = 256
+const BODY_LIMIT: usize = 65536
+const VALUES_LIMIT: usize = 24576
+const ACTIONS: usize = 64
+const INPUTS: usize = 32
+
+struct Button { id: Part, payload: Part, close: bool, dynamic: bool, clicks: u16, start: usize, stop: usize }
+const NO_BUTTON: Button = Button { id: BLANK, payload: BLANK, close: false, dynamic: false, clicks: 0, start: 0, stop: 0 }
+struct Input { name: Part, kind: u8 }
+struct Screen {
+    owner: usize,
+    plugin: usize,
+    menu: bool,
+    serial: u64,
+    delivered: bool,
+    dirty: bool,
+    packets: [u8; ..BODY_LIMIT],
+    definition: [u8; ..BODY_LIMIT],
+    redraw: usize,
+    values: [u8; ..VALUES_LIMIT],
+    id: Part,
+    state: Part,
+    buttons: [Button; ..ACTIONS],
+    fields: [Input; ..INPUTS],
+    window: u8,
+    version: i32,
+    anvil: bool,
+    typing: bool,
+    text: [u8; ..1024],
+}
+const NONE_OPEN: Screen = Screen {
+    owner: 0, plugin: 0, menu: false, serial: 0, delivered: false, dirty: false,
+    packets: [], definition: [], redraw: 0, values: [], id: BLANK, state: BLANK,
+    buttons: [], fields: [], window: 0, version: 0, anvil: false, typing: false, text: [],
+}
+
+static var SCREENS: [Screen; MAX_SCREENS] = [NONE_OPEN; MAX_SCREENS]
+static var OPEN: [usize; players.MAX] = [0; players.MAX]
+static var SERIAL: u64 = 0
+static var NSCREENS: usize = 0
+static var WINDOW: [u8; players.MAX] = [0; players.MAX]
+static var RETIRED: [u32; players.MAX] = [0; players.MAX]
+static var CREATIVE_UNTIL: [u64; players.MAX] = [0; players.MAX]
+static var INVENTORY_AT: [u64; players.MAX] = [0; players.MAX]
+static var EXPECT_ACK: [bool; players.MAX] = [false; players.MAX]
+
+fn value_part(s: &Screen, p: Part) -> &[u8] { &s.values[p.start..p.to] }
+fn store_part(s: &mut Screen, data: &[u8]) -> Option<Part> {
+    let n = s.values.len()
+    if data.len() > VALUES_LIMIT - n { return None }
+    s.values.extend(data)
+    Some(Part { start: n, to: s.values.len() })
+}
+
+fn payload(m: &mut lua.VM, v: HostValue, s: &mut Screen, max: usize) -> Result<Option<Part>, lua.Error> {
+    if absent(v) { return Ok(Some(BLANK)) }
+    var data: [u8; >..] = []
+    if !lua_json(m, v, &mut data, 0)? || data.len() > max { return Ok(None) }
+    Ok(store_part(s, &data))
+}
+
+// Save a sequence of unframed packets. The client task frames/compresses
+// them only when it owns both directions of the connection.
+fn append_packet(s: &mut Screen, packet: &[u8]) -> bool {
+    if packet.len() == 0 || s.packets.len() + packet.len() + 3 > BODY_LIMIT { return false }
+    var n: [u8; ..5] = []
+    link.small_varint(&mut n, packet.len() as i32)
+    s.packets.extend(&n)
+    s.packets.extend(packet)
+    true
+}
+
+fn show_pending(slot: usize, c: &mut link.Link) -> Result<(), link.Fault> {
+    let index = OPEN[slot]
+    if index == 0 { return Ok(()) }
+    let s = &mut SCREENS[index - 1]
+    if !s.dirty { return Ok(()) }
+    var r = wire.reader()
+    if s.delivered { r.at = s.redraw }
+    while r.at < s.packets.len() {
+        let (a, b) = wire.string(&s.packets, &mut r, BODY_LIMIT)
+        if r.bad { return Err(link.Fault.Invalid) }
+        link.queue(c, &s.packets[a..b])?
+    }
+    s.delivered = true
+    s.dirty = false
+    Ok(())
+}
+
+fn menu_prefix(s: &Screen, out: &mut [u8; >..], kind: &[u8]) {
+    event_prefix(out, s.owner - 1)
+    out.extend(",\"menu\":")
+    quote(out, value_part(s, s.id))
+    out.extend(",\"kind\":")
+    quote(out, kind)
+    if s.state.to != 0 {
+        out.extend(",\"state\":")
+        out.extend(value_part(s, s.state))
+    }
+    if s.anvil {
+        out.extend(",\"text\":")
+        quote(out, &s.text)
+    }
+}
+
+fn on_action(out: &mut [u8; >..], s: &Screen, button: &Button) {
+    out.extend(",\"action\":")
+    quote(out, value_part(s, button.id))
+    if button.payload.to != 0 {
+        out.extend(",\"payload\":")
+        out.extend(value_part(s, button.payload))
+    }
+}
+
+fn discard_screen(slot: usize, reason: &[u8]) {
+    let id = OPEN[slot]
+    if id == 0 { return }
+    let s = &mut SCREENS[id - 1]
+    if s.menu && s.delivered {
+        if reason.len() > 0 {
+            var out: [u8; >..] = []
+            menu_prefix(s, &mut out, "close")
+            out.extend(",\"reason\":")
+            quote(&mut out, reason)
+            out.push(b'}')
+            let _ = enqueue(s.plugin, true, &out)
+        }
+        RETIRED[slot] |= 1 << (s.window - 101)
+        if !equal(reason, "player") { CREATIVE_UNTIL[slot] = clock.monotonic_us() + 1000000 }
+    }
+    s.owner = 0
+    OPEN[slot] = 0
+    NSCREENS -= 1
+}
+
+fn end_screen(slot: usize, reason: &[u8]) -> bool {
+    let id = OPEN[slot]
+    if id == 0 { return false }
+    let s = &SCREENS[id - 1]
+    if s.delivered {
+        let ids = screen_ids(players.SLOTS[slot].protocol)
+        var packet: [u8; ..5] = []
+        link.small_varint(&mut packet, if s.menu { ids.close } else { ids.clear })
+        if s.menu { packet.push(s.window) }
+        if !players.packet(slot, false, &packet) { return false }
+    }
+    discard_screen(slot, reason)
+    true
+}
+
+fn stop_screen(slot: usize, menu: bool, id: &[u8]) -> bool {
+    if OPEN[slot] == 0 { return false }
+    let s = &SCREENS[OPEN[slot] - 1]
+    if s.menu != menu || id.len() > 0 && !equal(value_part(s, s.id), id) { return false }
+    end_screen(slot, "plugin")
+}
+
+// The screen definition can also come from a JSON plugin or backend.
+fn screen_table(m: &mut lua.VM, v: HostValue) -> Result<HostValue, lua.Error> {
+    if table(m, v) { return Ok(v) }
+    if let Ok(raw) = lua.value_bytes(m, v) {
+        if raw.len() <= BODY_LIMIT {
+            // New Lua strings below may grow the VM's string arena.
+            var copy: [u8; >..] = []
+            copy.extend(raw)
+            if let Ok(root) = json.parse(&copy, &mut NODES) { return as_lua(m, root, 0) }
+        }
+    }
+    Ok(HostValue.Nil)
+}
+
+fn begin_screen(slot: usize, m: &mut lua.VM, value: HostValue, menu: bool) -> Result<bool, lua.Error> {
+    prepare_screen(slot, m, value, menu, false, false)
+}
+
+fn prepare_screen(slot: usize, m: &mut lua.VM, value: HostValue, menu: bool, patch: bool, reopen: bool) -> Result<bool, lua.Error> {
+    let player = &players.SLOTS[slot]
+    if !player.joined || player.protocol < (if menu { 335 } else { 771 }) { return Ok(false) }
+    let t = screen_table(m, value)?
+    if !table(m, t) { return Ok(false) }
+    var index: usize = 0
+    while index < MAX_SCREENS && SCREENS[index].owner > 0 { index += 1 }
+    if index == MAX_SCREENS { return Ok(false) }
+    SERIAL +%= 1
+    let s = &mut SCREENS[index]
+    s.plugin = 0
+    s.serial = SERIAL
+    s.delivered = false
+    s.dirty = true
+    s.menu = menu
+    s.packets.clear()
+    s.definition.clear()
+    s.redraw = 0
+    s.values.clear()
+    s.id = BLANK
+    s.state = BLANK
+    s.buttons.clear()
+    s.fields.clear()
+    s.text.clear()
+    s.anvil = false
+    s.typing = false
+    s.window = if WINDOW[slot] < 101 || WINDOW[slot] == 127 { 101 } else { WINDOW[slot] + 1 }
+    s.version = (SERIAL % 32767) as i32 + 1
+    if menu {
+        if patch {
+            let previous = &SCREENS[OPEN[slot] - 1]
+            s.plugin = previous.plugin
+            if !reopen && player.protocol >= 756 {
+                s.window = previous.window
+                s.delivered = previous.delivered
+            }
+        }
+        // Keep a bounded JSON copy for later patches, never Lua handles.
+        var raw: [u8; >..] = []
+        if !lua_json(m, t, &mut raw, 0)? || raw.len() > BODY_LIMIT { return Ok(false) }
+        s.definition.extend(&raw)
+        if !menu_spec(m, t, s, player)? { return Ok(false) }
+    } else {
+        if !dialog_spec(m, t, s, player)? { return Ok(false) }
+    }
+    if OPEN[slot] != 0 {
+        if SCREENS[OPEN[slot] - 1].menu != menu {
+            if !end_screen(slot, "replaced") { return Ok(false) }
+        } else {
+            discard_screen(slot, if patch { "" } else { "replaced" })
+        }
+    }
+    if menu {
+        WINDOW[slot] = s.window
+        RETIRED[slot] &= ~(1 << (s.window - 101))
+    }
+    s.owner = slot + 1
+    OPEN[slot] = index + 1
+    NSCREENS += 1
+    players.wake(slot)
+    Ok(true)
+}
+
+// Assign the component immediately after a successful show. The previous
+// screen's close notice has already captured its own component ID.
+pub fn set_owner(slot: usize, owner: usize) {
+    if slot < players.MAX && OPEN[slot] != 0 { SCREENS[OPEN[slot] - 1].plugin = owner }
+}
+
+pub fn screen_owner(slot: usize) -> usize {
+    if owns_screen(slot) { SCREENS[OPEN[slot] - 1].plugin } else { 0 }
+}
+
+pub fn owns_screen(slot: usize) -> bool { slot < players.MAX && OPEN[slot] != 0 }
+
+fn screen_backend(slot: usize, protocol: i32, packet: &[u8], id: i32, r: &mut wire.Reader) -> bool {
+    if protocol < 335 || OPEN[slot] == 0 && !EXPECT_ACK[slot] && RETIRED[slot] == 0 { return false }
+    let ids = screen_ids(protocol)
+    if id == ids.ack && EXPECT_ACK[slot] && wire.left(packet, r) == 4 &&
+        wire.u8_(packet, r) == 0 && read16(packet, r) == 65535 && wire.u8_(packet, r) == 0 {
+        let ack: [u8; 5] = [ids.confirm as u8, 0, 255, 255, 1]
+        EXPECT_ACK[slot] = false
+        return players.packet(slot, true, &ack)
+    }
+    if id == ids.open {
+        let window = if protocol >= 477 { wire.varint(packet, r) } else { wire.u8_(packet, r) as i32 }
+        if window >= 101 && window <= 127 { RETIRED[slot] &= ~(1 << (window - 101) as u32) }
+    }
+    if OPEN[slot] == 0 { return false }
+    let s = &SCREENS[OPEN[slot] - 1]
+    if id == ids.open || id == ids.mount || id == ids.book || id == ids.sign || id == ids.respawn ||
+        id == ids.show || id == ids.close && s.menu || id == ids.clear && !s.menu {
+        discard_screen(slot, "backend")
+    }
+    false
+}
+
+pub fn intercept(slot: usize, protocol: i32, packet: &[u8]) -> bool {
+    if protocol < 335 || slot >= players.MAX { return false }
+    if OPEN[slot] == 0 && RETIRED[slot] == 0 && protocol < 771 { return false }
+    var r = wire.reader()
+    let id = wire.varint(packet, &mut r)
+    if r.bad || id < 0 { return false }
+    let ids = screen_ids(protocol)
+    if id == ids.custom { return dialog_click(slot, packet, &mut r) }
+    if OPEN[slot] == 0 && RETIRED[slot] == 0 { return false }
+    menu_input(slot, protocol, packet, id, &ids, &mut r)
+}
+
+fn integer(value: HostValue, default: i32, min: i32, max: i32) -> Option<i32> {
+    match value {
+        HostValue.Nil => Some(default),
+        HostValue.Integer(i) => if i < min as i64 || i > max as i64 { None } else { Some(i as i32) },
+        _ => None,
+    }
+}
+
+// Screen IDs are deliberately narrower than translation keys. Colons are
+// reserved for namespaced actions owned by the backend.
+fn screen_id(value: &[u8]) -> bool {
+    if !identifier(value, 64) { return false }
+    for ch in value { if ch == b':' || lower(ch) != ch { return false } }
+    true
+}
+
+fn resource(value: &[u8]) -> bool {
+    if !identifier(value, 256) { return false }
+    var colon = false
+    var path = false
+    for i in 0..value.len() {
+        let c = value[i]
+        if lower(c) != c { return false }
+        if c == b'/' { path = true }
+        if c == b':' {
+            if path || colon || i == 0 || i + 1 == value.len() { return false }
+            colon = true
+        }
+    }
+    true
+}
+
+fn named_part(m: &mut lua.VM, s: &mut Screen, v: HostValue) -> Option<Part> {
+    let name = match lua.value_bytes(m, v) { Ok(raw) => raw, Err(_) => return None }
+    if !screen_id(name) { return None }
+    store_part(s, name)
+}
+
+fn component(m: &mut lua.VM, v: HostValue, p: &players.Player, out: &mut [u8; >..], legacy_codes: bool) -> Result<bool, lua.Error> {
+    var raw: [u8; >..] = []
+    if !text_value(m, v, &mut raw)? { return Ok(false) }
+    Ok(render(out, &CONFIGS[CURRENT], &raw, p.protocol, &p.locale, legacy_codes))
+}
+
+// JSON callers share the exact validation and packet encoders used by Lua.
+// Pin only the temporary values created while decoding the specification.
+fn from_json(m: &mut lua.VM, slot: usize, spec: &[u8], is_menu: bool) -> bool {
+    if slot >= players.MAX || spec.len() > BODY_LIMIT { return false }
+    let root = match json.parse(spec, &mut NODES) { Ok(v) => v, Err(_) => return false }
+    if !root.is_object() { return false }
+    let mark = lua.value_mark(m)
+    let ok = match as_lua(m, root, 0) {
+        Ok(v) => match begin_screen(slot, m, v, is_menu) { Ok(b) => b, Err(_) => false },
+        Err(_) => false,
+    }
+    let _ = lua.release_values(m, mark)
+    ok
+}
+
+pub fn menu(m: &mut lua.VM, slot: usize, spec: &[u8]) -> bool { from_json(m, slot, spec, true) }
+pub fn dialog(m: &mut lua.VM, slot: usize, spec: &[u8]) -> bool { from_json(m, slot, spec, false) }
+pub fn close_menu(slot: usize, name: &[u8]) -> bool { slot < players.MAX && stop_screen(slot, true, name) }
+pub fn clear_dialog(slot: usize) -> bool { slot < players.MAX && stop_screen(slot, false, "") }

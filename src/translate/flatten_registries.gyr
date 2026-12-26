@@ -1,0 +1,197 @@
+// The recipient's vanilla tags form a fallback only for missing keys.
+// In particular an intentionally empty tag stays empty.
+use str
+use wire
+
+fn flatten_tag_name(p: usize) -> &[u8] {
+    let n = FLATTEN_DATA[p] as usize
+    &FLATTEN_DATA[p + 1..p + 1 + n]
+}
+
+fn flatten_tag_list(r: &mut Reader, kind: usize) {
+    let start = r.at
+    let present = r.source != 340 && (kind < 3 || r.source == 477)
+    let accepted = kind < 3 || r.target == 477
+    let n = if present { count(r, 16384) } else { 0 }
+    let table = FLATTEN_TAGS[flatten_row(r.target) * 4 + kind]
+    let end = table.base + table.n
+    var seen: [bool; 128] = [false; 128]
+    let pos = if accepted { reserve(r, start) } else { 0 }
+    let registry = if kind == 0 { FLATTEN_BLOCK } else if kind == 1 { FLATTEN_ITEM } else { FLATTEN_ENTITY_TYPE }
+    for _i in 0..n {
+        let name = flatten_bare(string(r))
+        if r.bad { return }
+        var p = table.base
+        var i: usize = 0
+        while p < end {
+            if flatten_equal(name, flatten_bare(flatten_tag_name(p + 2))) { seen[i] = true; break }
+            p += 2 + flatten_short(p)
+            i += 1
+        }
+        for _j in 0..count(r) {
+            if !accepted || kind == 2 {
+                let value = vint(r)
+                if value < 0 || kind == 2 && value >= 5 { r.bad = true }
+            } else { let _ = flatten_id(r, registry) }
+            if r.bad { return }
+        }
+    }
+    if !accepted { replace(r, start, &[]); return }
+    flush_to(r, r.at)
+    var total = n
+    var p = table.base
+    var i: usize = 0
+    while p < end {
+        let next = p + 2 + flatten_short(p)
+        if !seen[i] {
+            r.out.extend(&FLATTEN_DATA[p + 2..next])
+            total += 1
+        }
+        p = next
+        i += 1
+    }
+    finish_count(r, pos, total)
+}
+
+fn flatten_tags(r: &mut Reader) {
+    for k in 0..4 {
+        flatten_tag_list(r, k)
+        if r.bad { return }
+    }
+}
+
+fn flatten_stat_kind(category: i32) -> usize {
+    if category == 0 { FLATTEN_BLOCK } else if category <= 5 { FLATTEN_ITEM } else if category <= 7 { FLATTEN_ENTITY_TYPE } else { FLATTEN_CUSTOM_STAT }
+}
+
+fn flatten_stats(r: &mut Reader) {
+    let header = r.at
+    let n = count(r)
+    let pos = reserve(r, header)
+    var kept: usize = 0
+    for _i in 0..n {
+        let p = r.at
+        let kind = vint(r)
+        if kind < 0 || kind > 8 { r.bad = true; return }
+        let index = r.at
+        let stat = vint(r)
+        let mapped = flatten_map(r.source, flatten_stat_kind(kind), stat)
+        if mapped >= 0 { replace_id(r, index, mapped) }
+        let _ = vint(r)
+        if r.bad { return }
+        if mapped < 0 { replace(r, p, &[]) } else { kept += 1 }
+    }
+    finish_count(r, pos, kept)
+}
+
+fn flatten_sound(r: &mut Reader, id: u8) {
+    if id == 76 {
+        let fields = byte(r)
+        if fields > 3 { r.bad = true; return }
+        if fields & 1 != 0 { let _ = vint(r) }
+        if fields & 2 != 0 { flatten_sound_name(r) }
+        return
+    }
+    if id == 77 { let _ = flatten_id(r, FLATTEN_SOUND_EVENT) } else { flatten_sound_name(r) }
+    let _ = vint(r)
+    skip(r, 20)
+}
+
+fn flatten_commands(r: &mut Reader) {
+    let n = count(r, 65536)
+    for _i in 0..n {
+        let pos = r.at
+        let flags = byte(r)
+        if flags > 31 || flags & 3 == 3 { r.bad = true; return }
+        for _j in 0..count(r) {
+            node(r, n)
+            if r.bad { return }
+        }
+        if flags & 8 != 0 { node(r, n) }
+        if flags & 3 != 0 { let _ = string(r) }
+        var ask = false
+        if flags & 3 == 2 {
+            let at = r.at
+            let parser = string(r)
+            if r.bad { return }
+            // Newer backends can tunnel registry-aware parser names
+            // through a named command tree. Consume the registry property
+            // before reading the next node or the optional suggestion ID.
+            let registry = flatten_equal(parser, "minecraft:resource_or_tag") || flatten_equal(parser, "minecraft:resource") ||
+                flatten_equal(parser, "minecraft:resource_or_tag_key") || flatten_equal(parser, "minecraft:resource_key") ||
+                flatten_equal(parser, "minecraft:resource_selector")
+            if registry { let _ = string(r) }
+            if r.target == 477 && flatten_equal(parser, "minecraft:nbt") {
+                flush_to(r, at)
+                wire.put_string(r.out, "minecraft:nbt_compound_tag")
+                r.mark = r.at
+            } else if r.target == 404 && flatten_equal(parser, "minecraft:nbt_compound_tag") {
+                flush_to(r, at)
+                wire.put_string(r.out, "minecraft:nbt")
+                r.mark = r.at
+            } else if registry || r.target == 404 && (flatten_equal(parser, "minecraft:nbt_tag") || flatten_equal(parser, "minecraft:time")) {
+                // Older clients cannot parse these nodes locally. Preserve
+                // the graph and route completion to the server.
+                ask = true
+                r.bytes[pos] |= 16
+                flush_to(r, at)
+                wire.put_string(r.out, "brigadier:string")
+                r.out.push(2)
+                r.mark = r.at
+            } else {
+                let kind: i32 = if flatten_equal(parser, "brigadier:float") { 1 } else if flatten_equal(parser, "brigadier:double") { 2 } else if flatten_equal(parser, "brigadier:integer") { 3 } else if flatten_equal(parser, "brigadier:long") { 4 } else if flatten_equal(parser, "brigadier:string") { 5 } else if flatten_equal(parser, "minecraft:entity") { 6 } else if flatten_equal(parser, "minecraft:score_holder") { 30 } else { 0 }
+                properties(r, kind, 0)
+            }
+        }
+        if ask {
+            if flags & 16 != 0 { let _ = string(r) }
+            wire.put_string(r.out, "minecraft:ask_server")
+            r.mark = r.at
+        } else if flags & 16 != 0 { let _ = string(r) }
+        if r.bad { return }
+    }
+    node(r, n)
+}
+
+fn flatten_map_data(r: &mut Reader) {
+    let _ = vint(r)
+    skip(r, 1)
+    let _ = flag(r)
+    let lock = r.at
+    if r.target == 477 { replace(r, lock, &[0]) } else if r.source == 477 {
+        let _ = flag(r)
+        replace(r, lock, &[])
+    }
+    let begin = r.at
+    let n = count(r)
+    let pos = reserve(r, begin)
+    var kept: usize = 0
+    for _i in 0..n {
+        let start = r.at
+        if r.source == 340 {
+            let packed = byte(r)
+            let x = byte(r)
+            let z = byte(r)
+            replace(r, start, &[packed >> 4, x, z, packed & 15, 0])
+        } else {
+            let icon = vint(r)
+            let x = byte(r)
+            let z = byte(r)
+            let rotation = byte(r)
+            if flag(r) { let _ = string(r, 262144) }
+            if icon < 0 || icon > 26 { r.bad = true; return }
+            if r.target == 340 {
+                if icon > 9 { replace(r, start, &[]); continue }
+                replace(r, start, &[(icon as u8 << 4) | (rotation & 15), x, z])
+            }
+        }
+        if r.bad { return }
+        kept += 1
+    }
+    finish_count(r, pos, kept)
+    if byte(r) != 0 {
+        skip(r, 3)
+        let n = count(r, 16384)
+        skip(r, n)
+    }
+}

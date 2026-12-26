@@ -1,0 +1,196 @@
+// Transfers wait in the player's current world. Every path to a backend,
+// including a first login and an operator move, acquires capacity before
+// opening its socket. A failed transfer releases the pending reservation.
+use config
+use cluster
+use control
+use hal.timer
+use managed
+use os.clock
+use permissions
+use players
+use policy
+use str
+
+struct Ticket {
+    serial: u64,
+    backend: usize,
+    priority: i32,
+    expires: u64,
+    dispatched: bool,
+}
+const EMPTY: Ticket = Ticket { serial: 0, backend: 0, priority: 0, expires: 0, dispatched: false }
+static var TICKETS: [Ticket; players.MAX] = [EMPTY; players.MAX]
+static var NEXT: u64 = 0
+static var PENDING: [usize; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+static var WAITING: [usize; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+
+fn group(i: usize) -> usize { managed.group_base(i) }
+
+pub fn waiting(backend: usize) -> usize {
+    if backend >= config.NBACKENDS { return 0 }
+    let base = group(backend)
+    if cluster.queues_enabled() { cluster.queue_waiting(base) } else { WAITING[base] }
+}
+
+pub static var QUEUED: u64 = 0
+pub static var EXPIRED: u64 = 0
+pub static var REJECTIONS: u64 = 0
+
+fn room(to: usize) -> bool {
+    if cluster.queues_enabled() { return cluster.queue_room(to) }
+    let n = managed.admission_limit(to)
+    n == 0 || players.count(to) + PENDING[to] + cluster.remote_count(&config.BACKENDS[to].name) < n
+}
+
+fn scoped(prefix: &[u8], to: usize) -> [u8; ..96] {
+    var key: [u8; ..96] = []
+    key.extend(prefix)
+    key.push(b'.')
+    for ch in &config.BACKENDS[group(to)].name { key.push(str.lower(ch)) }
+    key
+}
+
+fn current(slot: usize) -> [u8; ..32] {
+    let b = players.SLOTS[slot].backend
+    var name: [u8; ..32] = []
+    if b < config.NBACKENDS { name = config.BACKENDS[b].name }
+    name
+}
+
+fn priority(slot: usize, to: usize) -> i32 {
+    let name = &players.SLOTS[slot].name
+    let at = current(slot)
+    let key = scoped("queue_priority", to)
+    var s = permissions.meta(name, &key, &at)
+    if s.len() == 0 { s = permissions.meta(name, "queue_priority", &at) }
+    str.parse_i32(&s).unwrap_or(0)
+}
+
+fn bypass(slot: usize, to: usize) -> bool {
+    let name = &players.SLOTS[slot].name
+    let at = current(slot)
+    let key = scoped("rift.queue.bypass", to)
+    permissions.has(name, "rift.queue.bypass", &at) || permissions.has(name, &key, &at)
+}
+
+fn ahead(a: &Ticket, b: &Ticket) -> bool {
+    a.dispatched && !b.dispatched || a.dispatched == b.dispatched &&
+        (a.priority > b.priority || a.priority == b.priority && a.serial < b.serial)
+}
+
+pub fn position(slot: usize) -> usize {
+    if slot >= players.MAX || TICKETS[slot].serial == 0 { return 0 }
+    if cluster.queues_enabled() { return cluster.queue_position(slot) }
+    let mine = &TICKETS[slot]
+    var pos: usize = 1
+    for i in 0..players.limit() {
+        let t = &TICKETS[i]
+        if t.serial > 0 && t.backend == mine.backend && ahead(t, mine) { pos += 1 }
+    }
+    pos
+}
+
+pub fn leave(slot: usize) -> bool {
+    if !remove(slot) { return false }
+    if cluster.queues_enabled() { cluster.queue_leave(slot) }
+    true
+}
+
+fn remove(slot: usize) -> bool {
+    if slot >= players.MAX || TICKETS[slot].serial == 0 { return false }
+    let target = TICKETS[slot].backend
+    WAITING[target] -= 1
+    managed.set_waiting(target, WAITING[target])
+    TICKETS[slot] = EMPTY
+    QUEUED -= 1
+    true
+}
+
+pub fn enter(slot: usize, backend: usize) -> usize {
+    if slot >= players.MAX || !players.SLOTS[slot].joined || backend >= config.NBACKENDS { return 0 }
+    let target = group(backend)
+    if managed.admission_limit(backend) == 0 || group(players.SLOTS[slot].backend) == target { return 0 }
+    if TICKETS[slot].serial > 0 && TICKETS[slot].backend == target { return position(slot) }
+    if WAITING[target] >= policy.CURRENT.queue_limit || TICKETS[slot].dispatched { return 0 }
+    let rank = priority(slot, target)
+    if cluster.queues_enabled() && !cluster.queue_enter(slot, target, rank, policy.CURRENT.queue_limit) { return 0 }
+    let _ = remove(slot)
+    NEXT += 1
+    TICKETS[slot] = Ticket {
+        serial: NEXT, backend: target, priority: rank,
+        expires: clock.monotonic_us() / 1000 + policy.CURRENT.queue_ms as u64, dispatched: false,
+    }
+    WAITING[target] += 1
+    managed.set_waiting(target, WAITING[target])
+    QUEUED += 1
+    position(slot)
+}
+
+pub async fn reserve(slot: usize, to: usize) -> bool {
+    if to >= config.NBACKENDS { return false }
+    let target = group(to)
+    if cluster.queues_enabled() {
+        let admitted = await cluster.reserve(slot, to, target, managed.admission_limit(to), bypass(slot, to))
+        if !admitted { REJECTIONS += 1 }
+        return admitted
+    }
+    let t = &TICKETS[slot]
+    let turn = WAITING[target] == 0 || (t.serial > 0 && t.backend == target && position(slot) == 1)
+    if (!turn || !room(to)) && !bypass(slot, to) { REJECTIONS += 1; return false }
+    PENDING[to] += 1
+    true
+}
+
+pub fn release(slot: usize, to: usize, success: bool) {
+    if cluster.queues_enabled() {
+        if !success { cluster.release(slot, to) }
+    } else { PENDING[to] -= 1 }
+}
+
+pub fn failure(slot: usize) {
+    if TICKETS[slot].dispatched { let _ = leave(slot) }
+}
+
+fn dispatch() {
+    var heads: [usize; config.MAX_BACKENDS] = [players.MAX; config.MAX_BACKENDS]
+    let now = clock.monotonic_us() / 1000
+    for i in 0..players.limit() {
+        let t = &TICKETS[i]
+        if t.serial == 0 { continue }
+        if !t.dispatched && (now >= t.expires || managed.admission_limit(t.backend) == 0) {
+            let _ = leave(i)
+            EXPIRED += 1
+            let _ = players.send(i, "Your queue ticket expired.")
+            continue
+        }
+        if cluster.queues_enabled() {
+            if cluster.queue_pending(i) { continue }
+            if !cluster.queue_accepted(i) {
+                let _ = remove(i)
+                let _ = players.send(i, "The network could not accept your queue ticket.")
+                continue
+            }
+            if !cluster.queue_turn(i) { continue }
+        }
+        let previous = heads[t.backend]
+        if previous == players.MAX || ahead(t, &TICKETS[previous]) { heads[t.backend] = i }
+    }
+    for i in 0..config.NBACKENDS {
+        let slot = heads[i]
+        if slot == players.MAX || TICKETS[slot].dispatched { continue }
+        if let Some(to) = managed.choose(i) {
+            if control.available(to) && room(to) && players.move_to(slot, i) {
+                TICKETS[slot].dispatched = true
+            }
+        }
+    }
+}
+
+pub async fn run() {
+    while !control.DRAINING {
+        permissions.tick()
+        if QUEUED != 0 { dispatch() }
+        await timer.after(250.ms())
+    }
+}

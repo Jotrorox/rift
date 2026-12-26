@@ -1,0 +1,268 @@
+// Functions exposed by the host. No operation that changes live players or
+// publishes messages can run while evaluating a configuration candidate.
+use bus
+use cluster
+use config
+use lua
+use lua.HostValue
+use permissions
+use players
+use presentation
+use queue
+use str
+use str.utf8
+
+const REQUIRE: u32 = 1
+const PLUGIN: u32 = 2
+const SETUP: u32 = 3
+const ON: u32 = 4
+const REGISTER: u32 = 5
+const EVERY: u32 = 6
+const AFTER: u32 = 7
+const CANCEL: u32 = 8
+const REGISTER_HTTP: u32 = 9
+const COUNT: u32 = 10
+const PLAYER: u32 = 11
+const NAMES: u32 = 12
+const LIST: u32 = 13
+const HAS_SELF: u32 = 14
+const HAS: u32 = 15
+const CHECK: u32 = 16
+const MEMBER: u32 = 17
+const META: u32 = 18
+const POSITION: u32 = 19
+const WAITING_COUNT: u32 = 20
+const NETWORK_GET: u32 = 21
+const VISIBLE: u32 = 22
+const SEND: u32 = 30
+const BROADCAST: u32 = 31
+const REMOVE: u32 = 32
+const MOVE: u32 = 33
+const PUBLISH: u32 = 34
+const QUEUE: u32 = 35
+const UNQUEUE: u32 = 36
+const NETWORK_SET: u32 = 37
+
+fn native(m: &mut lua.VM, api: HostValue, name: &[u8], id: u32) -> Result<(), lua.Error> {
+    lua.set_field(m, api, name, HostValue.Native(id))
+}
+
+fn bind(m: &mut lua.VM, rt: &Runtime, out: &mut [u8; >..]) -> Result<(), lua.Error> {
+    let a = rt.api
+    native(m, a, "setup", SETUP)?
+    native(m, a, "plugin", PLUGIN)?
+    native(m, a, "on", ON)?
+    native(m, a, "command", REGISTER)?
+    native(m, a, "http", REGISTER_HTTP)?
+    native(m, a, "every", EVERY)?
+    native(m, a, "after", AFTER)?
+    native(m, a, "cancel", CANCEL)?
+    native(m, a, "message", SEND)?
+    native(m, a, "broadcast", BROADCAST)?
+    native(m, a, "kick", REMOVE)?
+    native(m, a, "transfer", MOVE)?
+    native(m, a, "queue", QUEUE)?
+    native(m, a, "unqueue", UNQUEUE)?
+    native(m, a, "position", POSITION)?
+    native(m, a, "waiting", WAITING_COUNT)?
+    native(m, a, "publish", PUBLISH)?
+    native(m, a, "cluster_get", NETWORK_GET)?
+    native(m, a, "cluster_set", NETWORK_SET)?
+    native(m, a, "has_permission", HAS)?
+
+    let p = lua.new_table(m)?
+    native(m, p, "get", PLAYER)?
+    native(m, p, "visible", VISIBLE)?
+    native(m, p, "count", COUNT)?
+    native(m, p, "names", NAMES)?
+    native(m, p, "list", LIST)?
+    native(m, p, "message", SEND)?
+    native(m, p, "kick", REMOVE)?
+    native(m, p, "transfer", MOVE)?
+    native(m, p, "broadcast", BROADCAST)?
+    let mt = lua.new_table(m)?
+    native(m, mt, "__call", COUNT)?
+    let set = lua.global_value(m, "setmetatable")?
+    let _ = lua.call_value(m, set, &[p, mt], out)?
+    lua.set_field(m, a, "players", p)?
+    lua.set_field(m, rt.loaded, "rift.players", p)?
+
+    let perms = lua.new_table(m)?
+    native(m, perms, "check", CHECK)?
+    native(m, perms, "has", HAS)?
+    native(m, perms, "in_group", MEMBER)?
+    native(m, perms, "meta", META)?
+    lua.set_field(m, a, "permissions", perms)?
+    lua.set_field(m, rt.loaded, "rift.permissions", perms)
+}
+
+fn list(m: &mut lua.VM, id: u32, backend: usize, start: usize) -> Result<HostValue, lua.Error> {
+    let t = lua.new_table(m)?
+    var n: usize = 0
+    var skip = start
+    for i in 0..players.limit() {
+        let p = &players.SLOTS[i]
+        if !p.active || !p.joined || (backend != config.NONE && p.backend != backend) { continue }
+        if skip > 0 { skip -= 1; continue }
+        let mark = lua.value_mark(m)
+        let v = if id == NAMES {
+            lua.new_string(m, &p.name)?
+        } else {
+            let item = lua.new_table(m)?
+            player_fields(m, item, p)?
+            item
+        }
+        n += 1
+        lua.table_set(m, t, HostValue.Integer(n as i64), v)?
+        lua.release_values(m, mark)?
+        if id == LIST && n == 256 { break }
+    }
+    Ok(t)
+}
+
+fn visible(m: &mut lua.VM, viewer: HostValue, target: HostValue) -> Result<bool, lua.Error> {
+    let i = match players.find(lua.value_bytes(m, target)?) { Some(i) => i, None => return Ok(false) }
+    let p = &players.SLOTS[i]
+    if !p.joined || p.backend >= config.NBACKENDS { return Ok(false) }
+    let server = &config.BACKENDS[p.backend].name
+    if is_nil(viewer) { return Ok(permissions.visible("", "", &p.name, server)) }
+    let k = match players.find(lua.value_bytes(m, viewer)?) { Some(k) => k, None => return Ok(false) }
+    let v = &players.SLOTS[k]
+    if !v.joined || v.backend >= config.NBACKENDS { return Ok(false) }
+    Ok(permissions.visible(&v.name, &config.BACKENDS[v.backend].name, &p.name, server))
+}
+
+fn lookup(m: &mut lua.VM, id: u32, a: HostValue, b: HostValue) -> Result<HostValue, lua.Error> {
+    if id == PLAYER {
+        if let Some(slot) = players.find(lua.value_bytes(m, a)?) {
+            let p = &players.SLOTS[slot]
+            if !p.joined { return Ok(HostValue.Nil) }
+            let t = lua.new_table(m)?
+            player_fields(m, t, p)?
+            return Ok(t)
+        }
+        return Ok(HostValue.Nil)
+    }
+    // A call to rift.players() supplies the table itself as argument zero.
+    let server = if id == COUNT && is_table(m, a) { b } else { a }
+    let backend = if is_nil(server) {
+        config.NONE
+    } else {
+        match config.backend(lua.value_bytes(m, server)?) {
+            Some(i) => i,
+            None => return Err(error("unknown backend")),
+        }
+    }
+    if id == COUNT { return Ok(HostValue.Integer(players.count(backend) as i64)) }
+    let start = match b {
+        HostValue.Nil => 0,
+        HostValue.Integer(n) => if n >= 0 { n as usize } else { return Err(error("invalid list offset")) },
+        _ => return Err(error("expected a list offset")),
+    }
+    list(m, id, backend, start)
+}
+
+fn permission(m: &mut lua.VM, rt: &Runtime, id: u32, a: HostValue, b: HostValue, c: HostValue) -> Result<HostValue, lua.Error> {
+    if id == HAS_SELF {
+        if rt.subject.len() == 0 { return Err(error("no player in this callback")) }
+        let node = lua.value_bytes(m, a)?
+        return Ok(HostValue.Bool(permissions.has(&rt.subject, node, &rt.server)))
+    }
+    let player = lua.value_bytes(m, a)?
+    let key = lua.value_bytes(m, b)?
+    let server: &[u8] = if is_nil(c) { &rt.server } else { lua.value_bytes(m, c)? }
+    match id {
+        HAS => Ok(HostValue.Bool(permissions.has(player, key, server))),
+        MEMBER => Ok(HostValue.Bool(permissions.in_group(player, key, server))),
+        CHECK => match permissions.check(player, key, server) {
+            Some(v) => Ok(HostValue.Bool(v)),
+            None => Ok(HostValue.Nil),
+        },
+        _ => {
+            let value = permissions.meta(player, key, server)
+            lua.new_string(m, &value)
+        }
+    }
+}
+
+fn action(m: &mut lua.VM, id: u32, a: HostValue, b: HostValue, c: HostValue) -> Result<HostValue, lua.Error> {
+    if id == BROADCAST {
+        var encoded: [u8; >..] = []
+        if !presentation.to_text(m, a, &mut encoded)? || encoded.len() == 0 || encoded.len() > 2048 || !utf8.valid(&encoded) {
+            return Err(error("invalid broadcast text"))
+        }
+        return Ok(HostValue.Integer(players.broadcast(&encoded) as i64))
+    }
+    let name = lua.value_bytes(m, a)?
+    if id == PUBLISH {
+        let payload = lua.value_bytes(m, b)?
+        let reply: &[u8] = if is_nil(c) { "" } else { lua.value_bytes(m, c)? }
+        return Ok(HostValue.Integer(bus.publish(name, payload, reply) as i64))
+    }
+    if id == WAITING_COUNT {
+        let backend = match config.backend(name) { Some(i) => i, None => return Err(error("unknown backend")) }
+        return Ok(HostValue.Integer(queue.waiting(backend) as i64))
+    }
+    let slot = match players.find(name) {
+        Some(i) => i,
+        None => return Ok(if id == POSITION || id == QUEUE { HostValue.Integer(0) } else { HostValue.Bool(false) }),
+    }
+    if id == POSITION { return Ok(HostValue.Integer(queue.position(slot) as i64)) }
+    if id == UNQUEUE { return Ok(HostValue.Bool(queue.leave(slot))) }
+    if id == SEND || id == REMOVE {
+        var encoded: [u8; >..] = []
+        if !presentation.to_text(m, b, &mut encoded)? || encoded.len() == 0 || encoded.len() > 2048 || !utf8.valid(&encoded) {
+            return Err(error("invalid player message"))
+        }
+        return Ok(HostValue.Bool(if id == SEND { players.send(slot, &encoded) } else { players.kick(slot, &encoded) }))
+    }
+    let value = lua.value_bytes(m, b)?
+    let backend = match config.backend(value) { Some(i) => i, None => return Err(error("unknown backend")) }
+    if id == QUEUE { return Ok(HostValue.Integer(queue.enter(slot, backend) as i64)) }
+    Ok(HostValue.Bool(players.move_to(slot, backend)))
+}
+
+fn host(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, out: &mut [u8; >..]) -> Result<lua.Step, lua.Error> {
+    let id = req.id
+    if rt.loading && ((id >= SEND && id < 200) || id >= 210) {
+        return lua.raise_values(m, "player actions and publishing require a running hook", out)
+    }
+    if id >= 200 && id < 220 { return presentation.host(m, req, out) }
+    if req.count > 3 { return lua.raise_values(m, "too many arguments", out) }
+    let a = if req.count > 0 { lua.arg_value(m, 0)? } else { HostValue.Nil }
+    let b = if req.count > 1 { lua.arg_value(m, 1)? } else { HostValue.Nil }
+    let c = if req.count > 2 { lua.arg_value(m, 2)? } else { HostValue.Nil }
+    let value = match id {
+        SETUP => {
+            if !rt.loading { return lua.raise_values(m, "setup is only available during configuration", out) }
+            merge(m, rt.root, a)?
+            rt.root
+        }
+        ON => {
+            let event = match event_id(lua.value_bytes(m, a)?) { Some(i) => i, None => return Err(error("unknown event name")) }
+            on(m, rt, event, b, false)?
+            HostValue.Nil
+        }
+        REGISTER_HTTP => {
+            if req.count != 2 { return Err(error("expected an extension name and handler")) }
+            register_http(m, rt, a, b)?
+            HostValue.Nil
+        }
+        REGISTER => {
+            command(m, rt, a, b)?
+            HostValue.Nil
+        }
+        EVERY | AFTER | CANCEL => timer_call(m, rt, id, a, b)?,
+        PLAYER | NAMES | COUNT | LIST => lookup(m, id, a, b)?,
+        VISIBLE => HostValue.Bool(visible(m, a, b)?),
+        HAS_SELF | HAS | CHECK | MEMBER | META => permission(m, rt, id, a, b, c)?,
+        NETWORK_GET => match cluster.get(lua.value_bytes(m, a)?) {
+            Some(data) => lua.new_string(m, data)?,
+            None => HostValue.Nil,
+        },
+        NETWORK_SET => HostValue.Bool(cluster.set(lua.value_bytes(m, a)?, lua.value_bytes(m, b)?)),
+        SEND | REMOVE | BROADCAST | MOVE | PUBLISH | QUEUE | UNQUEUE | POSITION | WAITING_COUNT => action(m, id, a, b, c)?,
+        _ => return Err(error("unknown host function")),
+    }
+    lua.resume_values(m, &[value], out)
+}

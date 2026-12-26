@@ -1,0 +1,106 @@
+// Console and HTTP invocations are explicit registrations. The authenticated
+// actor is separate from player identity, so a console operator never acquires
+// a player's UUID, server, locale or callback-local permissions.
+use config
+use lua
+use lua.HostValue
+use plugins
+use presentation
+use str.utf8
+
+fn register_http(m: &mut lua.VM, rt: &mut Runtime, key: HostValue, callback: HostValue) -> Result<(), lua.Error> {
+    if !rt.loading { return Err(error("register HTTP handlers during configuration")) }
+    let raw = lua.value_bytes(m, key)?
+    if !plugins.valid_name(raw) { return Err(error("invalid HTTP extension name")) }
+    if !is_function(m, callback) { return Err(error("HTTP handler must be a function")) }
+    if !is_nil(lua.table_get(m, rt.http, key)?) { return Err(error("duplicate HTTP extension")) }
+    if rt.http_ids.len() == config.MAX_HTTP { return Err(error("too many HTTP extensions")) }
+    var name: [u8; ..32] = []
+    name.extend(raw)
+    lua.table_set(m, rt.http, key, callback)?
+    rt.http_ids.push(name)
+    Ok(())
+}
+
+fn console_callback(m: &mut lua.VM, rt: &Runtime, call: &plugins.Extension) -> Result<Invocation, lua.Error> {
+    let k = match command_index(rt, call.name) { Some(i) => i, None => return Err(error("unknown console command")) }
+    if !config.COMMAND_INFO[k].console { return Err(error("command does not allow console calls")) }
+    let callback = lua.table_get(m, rt.commands, HostValue.Integer(k as i64 + 1))?
+    let ctx = lua.new_table(m)?
+    lua.set_field(m, ctx, "console", HostValue.Bool(true))?
+    put(m, ctx, "actor", call.actor)?
+    put(m, ctx, "command", call.name)?
+    put(m, ctx, "args", call.body)?
+    put(m, ctx, "kind", "command")?
+    var line: [u8; >..] = []
+    line.extend(call.name)
+    if call.body.len() > 0 { line.push(b' '); line.extend(call.body) }
+    put(m, ctx, "text", &line)?
+    Ok(Invocation.Single(Reply.Console, callback, ctx))
+}
+
+fn console_result(m: &mut lua.VM, v: HostValue, slot: usize) -> Result<(), lua.Error> {
+    if is_nil(v) || matches_true(v) { plugins.extension_command(slot, false, ""); return Ok(()) }
+    var result = v
+    var denied = false
+    if is_table(m, v) {
+        let (key, message) = match lua.table_next(m, v, HostValue.Nil)? {
+            Some(pair) => pair,
+            None => return Err(error("expected a message or denial")),
+        }
+        let name = lua.value_bytes(m, key)?
+        denied = config.equal(name, "deny")
+        if (!denied && !config.equal(name, "message")) || lua.table_next(m, v, key)?.is_some() {
+            return Err(error("console commands may only reply or deny"))
+        }
+        result = message
+    }
+    var text: [u8; >..] = []
+    if !presentation.to_text(m, result, &mut text)? || text.len() == 0 || text.len() > 1024 || !utf8.valid(&text) {
+        return Err(error("expected a 1 to 1024 byte console response"))
+    }
+    plugins.extension_command(slot, denied, &text)
+    Ok(())
+}
+
+fn matches_true(v: HostValue) -> bool { match v { HostValue.Bool(b) => b, _ => false } }
+
+fn http_callback(m: &mut lua.VM, rt: &Runtime, call: &plugins.Extension) -> Result<Invocation, lua.Error> {
+    let callback = lua.get_field(m, rt.http, call.name)?
+    let ctx = lua.new_table(m)?
+    put(m, ctx, "actor", call.actor)?
+    put(m, ctx, "plugin", call.name)?
+    put(m, ctx, "method", call.method)?
+    put(m, ctx, "path", call.path)?
+    put(m, ctx, "query", call.query)?
+    put(m, ctx, "body", call.body)?
+    Ok(Invocation.Single(Reply.Http, callback, ctx))
+}
+
+fn http_result(m: &mut lua.VM, v: HostValue, slot: usize) -> Result<(), lua.Error> {
+    if is_nil(v) { plugins.extension_http(slot, 0, "", ""); return Ok(()) }
+    if !is_table(m, v) {
+        plugins.extension_http(slot, 200, "text/plain", lua.value_bytes(m, v)?)
+        return Ok(())
+    }
+    var status: u32 = 200
+    var mime: &[u8] = "text/plain"
+    var body: &[u8] = ""
+    var prev = HostValue.Nil
+    while let Some((key, item)) = lua.table_next(m, v, prev)? {
+        prev = key
+        let name = lua.value_bytes(m, key)?
+        if config.equal(name, "status") {
+            status = match item {
+                HostValue.Integer(n) => if n >= 200 && n <= 599 { n as u32 } else { return Err(error("invalid HTTP status")) },
+                _ => return Err(error("expected an integer HTTP status")),
+            }
+        } else if config.equal(name, "content_type") {
+            mime = lua.value_bytes(m, item)?
+        } else if config.equal(name, "body") {
+            body = lua.value_bytes(m, item)?
+        } else { return Err(error("unknown HTTP response field")) }
+    }
+    plugins.extension_http(slot, status, mime, body)
+    Ok(())
+}

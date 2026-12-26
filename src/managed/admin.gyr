@@ -1,0 +1,183 @@
+use config
+use fmt
+use str
+use wire
+
+fn state_name(s: State) -> &[u8] {
+    match s {
+        State.Stopped => "stopped",
+        State.Starting => "starting",
+        State.Running => "running",
+        State.Stopping => "stopping",
+        State.Failed => "failed",
+    }
+}
+
+fn storage_name(k: Storage) -> &[u8] {
+    match k {
+        Storage.Persistent => "persistent",
+        Storage.Ephemeral => "ephemeral",
+        Storage.Disposable => "disposable",
+    }
+}
+
+pub fn snapshot(out: &mut [u8; >..]) {
+    out.extend("{\"servers\":[")
+    var comma = false
+    for i in 0..config.NBACKENDS {
+        let s = &SERVERS[i]
+        if !s.active { continue }
+        if comma { out.push(b',') }
+        comma = true
+        let group = group_name(i)
+        let d = &LIVE[i]
+        fmt.push(out, "{{\"name\":\"{}\",\"group\":\"{}\",\"state\":\"{}\",\"pid\":{},\"players\":{},\"reservations\":{},", &d.name, &group, state_name(s.state), s.pid, s.players, s.reservations)
+        fmt.push(out, "\"address\":\"{}\",\"template\":\"{}\",\"storage\":\"{}\",\"capacity\":{},", &d.address, &d.recipe.name, storage_name(d.policy.storage), admission_limit(i))
+        fmt.push(out, "\"keep_running\":{},\"reattached\":{},", d.policy.keep_ms != 0, REATTACHED[i])
+        fmt.push(out, "\"backup_eligible\":{},\"backup_job\":\"{}\",", backup_eligible(i), job_name(i))
+        fmt.push(out, "\"automatic_enabled\":{},\"restart_attempts\":{},\"restart_exhausted\":{},\"last_error\":\"", !s.disabled && !paused(i), s.attempts, exhausted(i))
+        wire.put_escaped(out, &s.error)
+        out.extend("\"}")
+    }
+    out.extend("],\"groups\":[")
+    comma = false
+    for i in 0..config.NBACKENDS {
+        let g = LIVE[i].group
+        if g.slots == 0 || g.first != i { continue }
+        if comma { out.push(b',') }
+        comma = true
+        var retiring: usize = 0
+        for j in i..i + g.slots {
+            if SERVERS[j].removing || !SERVERS[j].active && SERVERS[j].stopping { retiring += 1 }
+        }
+        fmt.push(out, "{{\"name\":\"{}\",\"instances\":{},\"max_instances\":{},\"enabled\":{},", &LIVE[i].name, members(g), g.slots, !SERVERS[i].paused)
+        fmt.push(out, "\"scaling\":{},\"capacity_per_instance\":{},\"waiting\":{},\"retiring\":{}}}", g.scale, g.capacity, SERVERS[i].waiting, retiring)
+    }
+    out.extend("]}")
+}
+
+fn reject(out: &mut [u8; >..], message: &[u8]) -> bool {
+    out.extend(message)
+    false
+}
+
+fn group_action(g: Group, action: &[u8], out: &mut [u8; >..]) -> bool {
+    if OWNER >= g.first && OWNER < g.first + g.slots { return reject(out, "A group member is being backed up or restored.") }
+    let stop = str.eq(action, "stop")
+    if !stop && !str.eq(action, "start") { return reject(out, "Use group start NAME or group stop NAME.") }
+    if !persist(g.first, if stop { Change.Pause } else { Change.Resume }) { return reject(out, "Could not save managed state.") }
+    SERVERS[g.first].paused = stop
+    for j in g.first..g.first + g.slots {
+        if !SERVERS[j].active { continue }
+        if stop {
+            if SERVERS[j].reservations == 0 { request_stop(j, true) }
+        } else { request_start(j) }
+    }
+    out.extend(if stop { "Group draining." } else { "Group enabled." })
+    true
+}
+
+fn console(i: usize, line: &[u8], out: &mut [u8; >..]) -> bool {
+    if !running(i) { return reject(out, "Server is not running.") }
+    if line.len() == 0 || line.len() >= MAX_LINE || str.find(line, 0).is_some() ||
+        str.find(line, 10).is_some() || str.find(line, 13).is_some() {
+        return reject(out, "Expected one console line of up to 511 bytes.")
+    }
+    let queue = &mut SERVERS[i].console
+    if queue.len() + line.len() + 1 > MAX_QUEUE { return reject(out, "Console queue is full.") }
+    queue.extend(line)
+    queue.push(10)
+    out.extend("Console command queued.")
+    true
+}
+
+// Mutations return once accepted. The supervisor serializes start and
+// stop requests. An operator can poll snapshot() for completion.
+pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
+    var words = str.fields(line)
+    let verb = words.next().unwrap_or("")
+    if str.eq(verb, "servers") || str.eq(verb, "groups") {
+        if words.rest().len() > 0 { return reject(out, "Unexpected argument.") }
+        snapshot(out)
+        return true
+    }
+    if str.eq(verb, "backups") { return backups(words.rest(), out) }
+    if CLOSING { return reject(out, "Proxy is stopping.") }
+    let group = str.eq(verb, "group")
+    let action = if group { words.next().unwrap_or("") } else { verb }
+    let name = words.next().unwrap_or("")
+    if name.len() == 0 { return reject(out, "Missing server name.") }
+    let i = config.backend(name).unwrap_or(config.NONE)
+    if !owns(i) { return reject(out, "Unknown managed server.") }
+    let g = LIVE[i].group
+    let rest = words.rest()
+    if str.eq(verb, "backup") || str.eq(verb, "restore") { return backup_request(i, str.eq(verb, "restore"), rest, out) }
+    if OWNER == i { return reject(out, "A backup or restore is in progress.") }
+    if !str.eq(verb, "console") && rest.len() > 0 { return reject(out, "Unexpected argument.") }
+    if group || str.eq(verb, "create") {
+        if g.slots == 0 || g.first != i { return reject(out, "Unknown service group.") }
+        if group { return group_action(g, action, out) }
+        if paused(i) { return reject(out, "Group is stopped.") }
+        let j = match free_member(g) {
+            Some(j) => j,
+            None => return reject(out, "No free instance slot."),
+        }
+        if !persist(j, Change.Add) { return reject(out, "Could not save managed state.") }
+        activate(j, g.scale)
+        SERVERS[i].scale_at = now_ms() + g.cooldown_ms as u64
+        fmt.push(out, "Created {} on {}.", &LIVE[j].name, &LIVE[j].address)
+        return true
+    }
+    if !SERVERS[i].active { return reject(out, "Instance is not registered.") }
+    if str.eq(verb, "logs") {
+        if !tail(i, out) { return reject(out, "Server log is not available.") }
+        return true
+    }
+    if str.eq(verb, "console") { return console(i, rest, out) }
+    if str.eq(verb, "start") {
+        if paused(i) { return reject(out, "Group is stopped.") }
+        if !persist(i, Change.Start) { return reject(out, "Could not save managed state.") }
+        request_start(i)
+        out.extend("Start requested.")
+        return true
+    }
+    if SERVERS[i].reservations > 0 { return reject(out, "Server has players or pending connections.") }
+    if str.eq(verb, "remove") {
+        if g.slots == 0 { return reject(out, "Cannot remove a named server.") }
+        if !may_remove(i) { return reject(out, "Instance ownership marker is missing or changed.") }
+        if !persist(i, Change.Remove) { return reject(out, "Could not save managed state.") }
+        retire(i)
+        SERVERS[g.first].scale_at = now_ms() + g.cooldown_ms as u64
+        out.extend("Instance removed.")
+        return true
+    }
+    if str.eq(verb, "stop") {
+        if !persist(i, Change.Stop) { return reject(out, "Could not save managed state.") }
+        request_stop(i, true)
+        out.extend("Stop requested.")
+        return true
+    }
+    if str.eq(verb, "restart") {
+        if paused(i) { return reject(out, "Group is stopped.") }
+        if !persist(i, Change.Start) { return reject(out, "Could not save managed state.") }
+        request_stop(i, false)
+        request_start(i)
+        out.extend("Restart requested.")
+        return true
+    }
+    reject(out, "Unknown server command.")
+}
+
+// No process arguments, PIDs, addresses or per-player labels.
+pub fn metrics(out: &mut [u8; >..]) {
+    var failed: usize = 0
+    var pending: usize = 0
+    for i in 0..config.NBACKENDS {
+        if !SERVERS[i].active { continue }
+        if SERVERS[i].state == State.Failed { failed += 1 }
+        if SERVERS[i].state == State.Starting { pending += 1 }
+        fmt.push(out, "rift_managed_running{{backend=\"{}\"}} {}\n", &LIVE[i].name, if running(i) { 1 } else { 0 })
+        fmt.push(out, "rift_managed_reservations{{backend=\"{}\"}} {}\n", &LIVE[i].name, SERVERS[i].reservations)
+    }
+    fmt.push(out, "rift_managed_starting {}\nrift_managed_failed {}\n", pending, failed)
+}

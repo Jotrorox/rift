@@ -1,0 +1,58 @@
+// AgeableMob inserts AGE_LOCKED at index 17. Sound variant and villager
+// finalization fields are appended, leaving earlier indices untouched.
+fn clocks_spawn(t: &mut State, r: &mut Reader) {
+    let entity = vint(r)
+    skip(r, 16)
+    let id = registry_id(r, Registry.Entity)
+    skip(r, 24)
+    let motion = byte(r)
+    if motion != 0 {
+        skip(r, 5)
+        if motion & 4 != 0 { let _ = vint(r) }
+    }
+    skip(r, 3)
+    if id == 51 { let _ = registry_id(r, Registry.BlockState) } else { let _ = vint(r) }
+    if !done(r) { return }
+    untrack(t, entity)
+    let class: u8 = match id {
+        4 | 7 | 11 | 19 | 20 | 21 | 26 | 30 | 35 | 36 | 54 | 55 | 58 | 61 | 62 | 64 | 66 | 78 | 86 | 87 | 88 | 91 | 96 | 98 | 100 | 104 | 108 | 111 | 116 | 119 | 127 | 129 | 130 | 134 | 137 | 141 | 148 | 151 | 152 => 1,
+        139 => 2,
+        153 => 3,
+        _ => 0,
+    }
+    if class != 0 && !track(t, entity, class) { r.bad = true }
+}
+
+fn clocks_metadata(t: &State, r: &mut Reader) {
+    let class = metadata_class(t, vint(r))
+    let age = class == 1 || class == 2
+    while !r.bad {
+        let start = r.at
+        let index = byte(r)
+        if index == 255 || r.bad { return }
+        let pos = r.at
+        let raw = vint(r)
+        if raw < 0 || raw > (if r.source == 774 { 38 } else { 42 }) { r.bad = true; return }
+        if r.source == 775 {
+            if raw == 22 || raw == 24 || raw == 29 || raw == 31 {
+                let _ = vint(r)
+                replace(r, start, &[])
+                continue
+            }
+            if age && index == 17 || class == 2 && index == 20 || class == 3 && index == 21 {
+                if raw != 8 { r.bad = true; return }
+                let _ = flag(r)
+                replace(r, start, &[])
+                continue
+            }
+        }
+        if age && index >= 17 {
+            if r.source == 774 && index == 254 { r.bad = true; return }
+            r.bytes[start] = if r.source == 774 { index + 1 } else { index - 1 }
+        }
+        let kind = if r.source == 775 || raw < 22 { raw } else if raw < 23 { raw + 1 } else if raw < 27 { raw + 2 } else if raw < 28 { raw + 3 } else { raw + 4 }
+        let mapped = if r.target == 775 || raw < 22 { kind } else if raw < 24 { raw - 1 } else if raw < 29 { raw - 2 } else if raw < 31 { raw - 3 } else { raw - 4 }
+        replace_id(r, pos, mapped)
+        sulfur_metadata_value(r, kind)
+    }
+}

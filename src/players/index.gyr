@@ -1,0 +1,66 @@
+// Fixed directory indices use the names and UUIDs in SLOTS as their keys.
+// Links are one-based so an all-zero index is empty. A collision never
+// displaces a reservation, even when every slot is occupied.
+use str
+use wire
+
+const BUCKETS: usize = MAX * 2
+struct Index { heads: [u16; BUCKETS], next: [u16; MAX] }
+const BLANK: Index = Index { heads: [0; BUCKETS], next: [0; MAX] }
+static var NAMES: Index = BLANK
+static var UUIDS: Index = BLANK
+
+fn name_bucket(name: &[u8]) -> usize {
+    var lower: [u8; ..16] = []
+    for c in name { lower.push(str.lower(c)) }
+    str.hash(&lower) as usize % BUCKETS
+}
+
+fn uuid_bucket(uuid: &[u8; 16]) -> usize { str.hash(uuid) as usize % BUCKETS }
+
+fn by_name(name: &[u8], bucket: usize) -> Option<usize> {
+    var link = NAMES.heads[bucket]
+    while link != 0 {
+        let i = link as usize - 1
+        if str.eq_ignore_case(&SLOTS[i].name, name) { return Some(i) }
+        link = NAMES.next[i]
+    }
+    None
+}
+
+fn by_uuid(uuid: &[u8; 16], bucket: usize) -> Option<usize> {
+    var link = UUIDS.heads[bucket]
+    while link != 0 {
+        let i = link as usize - 1
+        if wire.equal(&SLOTS[i].uuid, uuid) { return Some(i) }
+        link = UUIDS.next[i]
+    }
+    None
+}
+
+pub fn find(value: &[u8]) -> Option<usize> {
+    if value.len() == 0 { return None }
+    if value.len() <= 16 { return by_name(value, name_bucket(value)) }
+    let uuid = match wire.uuid(value) { Some(u) => u, None => return None }
+    by_uuid(&uuid, uuid_bucket(&uuid))
+}
+
+fn insert(index: &mut Index, bucket: usize, slot: usize) {
+    index.next[slot] = index.heads[bucket]
+    index.heads[bucket] = (slot + 1) as u16
+}
+
+fn unlink(index: &mut Index, bucket: usize, slot: usize) {
+    var prev: u16 = 0
+    var link = index.heads[bucket]
+    while link != 0 {
+        let i = link as usize - 1
+        if i == slot {
+            if prev == 0 { index.heads[bucket] = index.next[i] } else { index.next[prev as usize - 1] = index.next[i] }
+            index.next[i] = 0
+            return
+        }
+        prev = link
+        link = index.next[i]
+    }
+}

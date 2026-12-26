@@ -1,0 +1,83 @@
+use wire
+use translate
+
+#[test]
+fn caves_standins_evict_complete_records() {
+    // Both record widths can exhaust the cache. Eviction must leave a
+    // complete record including its count and any custom tag digest.
+    for variant in 0..2 {
+        let custom = variant == 1
+        let capacity: usize = if custom { 24 } else { 102 }
+        var t = translate.new(578, 735)
+        var packet: [u8; >..<] = []
+        standin_slot(&mut packet, 735, 606, custom)
+        var visible: [u8; >..<] = []
+        for i in 0..capacity + 1 {
+            packet[3] = i as u8
+            visible.clear()
+            translate.rewrite(&mut t, &packet, true, translate.PLAY, &mut visible).unwrap()
+        }
+        var click: [u8; >..] = []
+        var expected: [u8; >..] = []
+        standin_click(&mut click, 578, 0, &visible[4..visible.len()])
+        standin_click(&mut expected, 735, 0, &packet[4..packet.len()])
+        var stale: [u8; >..] = []
+        translate.rewrite(&mut t, &click, false, translate.PLAY, &mut stale).unwrap()
+        assert(stale[9] == 211 && stale[10] == 4) // Diamond sword
+        for i in 1..capacity + 1 {
+            click[3] = i as u8
+            expected[3] = i as u8
+            check(&mut t, false, &click, &expected)
+        }
+    }
+}
+
+fn small_column(out: &mut [u8; >..<], x: i32) {
+    out.clear()
+    out.push(34)
+    num(out, x)
+    num(out, 2)
+    // An empty block mask, empty heightmaps and 64 plains biome cells.
+    out.extend(&[0, 10, 0, 0, 0, 64])
+    for _i in 0..64 { out.push(1) }
+    out.extend(&[0, 0])
+}
+
+#[test]
+fn caves18_loaded_columns_cross_page_boundaries() {
+    let before = translate.retained_bytes()
+    var route = translate.route(757)
+    assert(translate.append_stage(&mut route, 756))
+    var packet: [u8; >..<] = []
+    var out: [u8; >..<] = []
+    // 256 inline records and more than a page of overflow records.
+    for x in 0..620 {
+        small_column(&mut packet, x as i32)
+        translate.single(&mut route, &packet, true, translate.PLAY, &mut out).unwrap()
+        assert(out.len() == 30 && wire.equal(&out[0..9], &packet[0..9]))
+    }
+    assert(translate.retained_bytes() >= before + 8192)
+    var light: [u8; >..] = []
+    first_light(&mut light, 619, false)
+    translate.single(&mut route, &light, true, translate.PLAY, &mut out).unwrap()
+    assert(wire.equal(&out, &light))
+    // Remove an inline record and an overflow record. Its next light
+    // update must now be merged into the column exactly once.
+    for i in 0..2 {
+        packet.clear()
+        packet.push(29)
+        num(&mut packet, if i == 0 { 0 } else { 619 })
+        num(&mut packet, 2)
+        translate.single(&mut route, &packet, true, translate.PLAY, &mut out).unwrap()
+        assert(wire.equal(&out, &packet))
+    }
+    translate.single(&mut route, &light, true, translate.PLAY, &mut out).unwrap()
+    assert(out.len() == 0)
+    small_column(&mut packet, 619)
+    translate.single(&mut route, &packet, true, translate.PLAY, &mut out).unwrap()
+    assert(wire.equal(&out[23..out.len()], &light[4..light.len()]))
+    translate.single(&mut route, &light, true, translate.PLAY, &mut out).unwrap()
+    assert(wire.equal(&out, &light))
+    translate.close(route)
+    assert(translate.retained_bytes() == before)
+}

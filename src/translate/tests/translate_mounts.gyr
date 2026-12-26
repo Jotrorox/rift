@@ -1,0 +1,297 @@
+use presentation.catalog
+use str
+use translate
+use wire
+
+fn mount_fallback(id: i32) -> i32 {
+    match id {
+        1156 => 1191,
+        1173 => 1139,
+        1176 => 1185,
+        1184 => 1158,
+        1259 | 1335 | 1336 => 1254,
+        1296 => 911,
+        1297 => 921,
+        1298 => 916,
+        1299 => 931,
+        1300 => 926,
+        1301 => 936,
+        1302 => 941,
+        1333 => 1252,
+        1334 => 1253,
+        1337 => 1251,
+        _ => -1,
+    }
+}
+
+#[test]
+fn translation_mount_items() {
+    // All item remaps including reordered spawn eggs, swords for spears,
+    // horse armor for nautilus armor and the 1.21.11 disc offsets.
+    assert(translate.supports(773, 774) && translate.supports(774, 773))
+    assert(translate.supports(772, 773) && translate.supports(774, 775))
+    for source in 773..775 {
+        let target = 1547 - source
+        var state = translate.new(target, source)
+        var packet: [u8; >..] = [18, 0, 0]
+        var expected: [u8; >..] = [18, 0, 0]
+        let n: i32 = if source == 773 { 1488 } else { 1505 }
+        wire.put_varint(&mut packet, n)
+        wire.put_varint(&mut expected, n)
+        for id in 0..n {
+            let actual = catalog.remap_item(source, target, id)
+            let dest = if let Some(mapped) = actual { mapped } else { mount_fallback(id) }
+            assert(dest >= 0)
+            packet.push(1)
+            wire.put_varint(&mut packet, id)
+            packet.extend(&[0, 0])
+            expected.push(1)
+            wire.put_varint(&mut expected, dest)
+            expected.extend(&[0, 0])
+        }
+        packet.push(0)
+        expected.push(0)
+        check_translation(&mut state, true, &packet, &expected)
+    }
+}
+
+#[test]
+fn translation_mount_weapons() {
+    var down = translate.new(773, 774)
+    var up = translate.new(774, 773)
+    var raw: [u8; >..] = [94, 1, 149, 10, 11, 3]
+    raw.extend(&[5, 1, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 8, 1, 5, 30])
+    for _i in 0..24 { raw.push(0) }
+    raw.extend(&[38, 1, 0, 1, 129, 12, 0, 39, 2, 3, 1, 3])
+    for _i in 0..8 { raw.push(0) }
+    raw.extend(&[0, 0])
+    for _i in 0..8 { raw.push(0) }
+    raw.extend(&[0, 0, 40, 1, 5, 94, 0, 3, 97, 98, 99])
+    raw.extend(&[18, 0, 3, 5, 78, 94, 56, 88, 10, 0, 78, 109, 3, 39, 103])
+    check_translation(&mut down, true, &raw, &[94, 1, 168, 7, 3, 2, 15, 0, 1, 71, 49, 124, 10, 0, 71, 201, 11, 3, 95])
+    check_translation(&mut up, true, &[94, 1, 1, 4, 0, 5, 10, 0, 71, 1, 86, 1, 2, 87, 1], &[94, 1, 1, 4, 0, 6, 10, 0, 78, 1, 93, 1, 2, 95, 1])
+    // Container clicks use component hashes, creative entries have lengths.
+    check_translation(&mut up, false, &[17, 0, 1, 0, 2, 0, 0, 0, 1, 149, 10, 1, 2, 5, 3, 3, 3, 3, 3, 5, 5, 5, 5, 2, 5, 6],
+        &[17, 0, 1, 0, 2, 0, 0, 0, 1, 168, 7, 1, 1, 3, 5, 5, 5, 5, 1, 5])
+    check_translation(&mut up, false, &[55, 0, 1, 1, 149, 10, 2, 0, 40, 2, 1, 2, 78, 1, 109], &[55, 0, 1, 1, 168, 7, 1, 0, 71, 2, 201, 11])
+    reject_translation(&mut down, true, &[94, 1, 1, 1, 0, 30, 1])
+    reject_translation(&mut down, true, &[94, 1, 1, 1, 0, 104])
+    reject_translation(&mut up, false, &[55, 0, 1, 1, 1, 1, 0, 78, 2, 109, 0])
+}
+
+#[test]
+fn translation_mount_predicates() {
+    var up = translate.new(774, 773)
+    var down = translate.new(773, 774)
+    let old: [u8] = [94, 1, 1, 1, 0, 11, 1, 0, 0, 0, 1, 3, 4, 1, 2, 10, 0]
+    let new: [u8] = [94, 1, 1, 1, 0, 14, 1, 0, 0, 0, 1, 3, 4, 1, 1, 2, 10, 0]
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut down, true, &[94, 1, 1, 1, 0, 14, 1, 0, 0, 0, 2, 40, 1, 2, 3, 4, 2, 0, 8, 10, 0, 1, 2, 10, 0], &old)
+    // 1.21.11 "any component" checks disappear. The enclosing creative
+    // length shrinks, and an older predicate gains the explicit type flag.
+    check_translation(&mut down, false, &[55, 0, 1, 1, 1, 1, 0, 11, 9, 1, 0, 0, 0, 0, 1, 2, 10, 0],
+        &[55, 0, 1, 1, 1, 1, 0, 14, 10, 1, 0, 0, 0, 0, 1, 1, 2, 10, 0])
+}
+
+fn mount_entity(t: &mut translate.State, entity: u8, source: i32, target: i32) {
+    var packet: [u8; >..] = [1, entity]
+    for _i in 0..16 { packet.push(0) }
+    var expected: [u8; >..] = []
+    expected.extend(&packet)
+    wire.put_varint(&mut packet, source)
+    wire.put_varint(&mut expected, target)
+    for _i in 0..24 {
+        packet.push(0)
+        expected.push(0)
+    }
+    packet.extend(&[4, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+    expected.extend(&[4, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+    check_translation(t, true, &packet, &expected)
+}
+
+#[test]
+fn translation_mount_entities() {
+    var up = translate.new(774, 773)
+    var down = translate.new(773, 774)
+    mount_entity(&mut up, 2, 82, 83)
+    mount_entity(&mut down, 2, 83, 82)
+    let old: [u8] = [97, 2, 15, 0, 1, 17, 36, 0, 0, 0, 0, 0, 0, 0, 0, 255]
+    let new: [u8] = [97, 2, 15, 38, 1, 17, 37, 0, 0, 0, 0, 0, 0, 0, 0, 255]
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    mount_entity(&mut down, 3, 152, 60)
+    mount_entity(&mut down, 4, 88, 124)
+    mount_entity(&mut down, 5, 97, 112)
+    mount_entity(&mut down, 6, 20, 19)
+    check_translation(&mut down, true, &[97, 3, 16, 8, 1, 17, 0, 4, 18, 13, 0, 19, 8, 1, 20, 28, 1, 255], &[97, 3, 16, 8, 1, 255])
+    check_translation(&mut down, true, &[97, 4, 17, 0, 2, 255], &[97, 4, 255])
+    check_translation(&mut down, true, &[75, 1, 3], &[75, 1, 3])
+    check_translation(&mut down, true, &[97, 3, 17, 0, 2, 255], &[97, 3, 17, 0, 2, 255])
+    reject_translation(&mut up, true, &[97, 2, 15, 0, 2, 255])
+    reject_translation(&mut up, true, &[97, 2, 18, 255, 255, 255, 255, 7, 255])
+}
+
+#[test]
+fn translation_mount_times() {
+    var up = translate.new(774, 773)
+    var down = translate.new(773, 774)
+    let time: [u8] = [111, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    check_translation(&mut up, true, &time, &time)
+    check_translation(&mut down, true, &time, &time)
+    mount_entity(&mut up, 1, 11, 11)
+    mount_entity(&mut up, 2, 145, 148)
+    mount_entity(&mut down, 1, 11, 11)
+    mount_entity(&mut down, 2, 148, 145)
+    check_translation(&mut up, true, &[97, 1, 18, 1, 40, 255], &[97, 1, 18, 2, 140, 1, 255])
+    check_translation(&mut down, true, &[97, 1, 18, 2, 140, 1, 255], &[97, 1, 18, 1, 40, 255])
+    check_translation(&mut up, true, &[97, 2, 21, 1, 40, 255], &[97, 2, 21, 2, 140, 1, 255])
+    check_translation(&mut down, true, &[97, 2, 21, 2, 35, 255], &[97, 2, 21, 1, 0, 255])
+    check_translation(&mut up, true, &[89, 15], &[89, 172, 2])
+    check_translation(&mut down, true, &[89, 172, 2], &[89, 15])
+    check_translation(&mut up, true, &[89, 255, 255, 255, 255, 7], &[89, 255, 255, 255, 255, 7])
+    var old: [u8; >..] = [42]
+    var new: [u8; >..] = [42]
+    for _i in 0..32 {
+        old.push(0)
+        new.push(0)
+    }
+    old.extend(&[232, 7, 10, 5, 15])
+    new.extend(&[20, 10, 5, 172, 2])
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut up, false, &[40, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], &[])
+    reject_translation(&mut up, false, &[40, 7, 0])
+    reject_translation(&mut up, true, &[89, 128])
+}
+
+#[test]
+fn translation_mount_effects() {
+    var down = translate.new(773, 774)
+    check_translation(&mut down, true, &[130, 1, 2, 39, 1, 50, 1], &[130, 1, 2, 12, 1, 50, 1])
+    check_translation(&mut down, true, &[76, 2, 39], &[76, 2, 12])
+    check_translation(&mut down, true, &[3, 3, 8, 22, 1, 6, 97, 2, 1, 149, 10, 3], &[3, 3, 8, 18, 1, 6, 112, 2, 1, 168, 7, 3])
+    check_translation(&mut down, true, &[97, 2, 10, 17, 3, 8, 0, 0, 0, 0, 47, 1, 149, 10, 0, 0, 46, 0, 0, 0, 0, 0, 0, 0, 0, 255],
+        &[97, 2, 10, 17, 3, 8, 0, 0, 0, 0, 47, 1, 168, 7, 0, 0, 46, 0, 0, 0, 0, 0, 0, 0, 0, 255])
+    var raw: [u8; >..] = [36]
+    var expected: [u8; >..] = [36]
+    for _i in 0..33 {
+        raw.push(0)
+        expected.push(0)
+    }
+    raw.extend(&[25, 109, 1, 47, 1, 149, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    expected.extend(&[25, 201, 11, 1, 47, 1, 168, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    check_translation(&mut down, true, &raw, &expected)
+}
+
+fn registry_packet(out: &mut [u8; >..], registry: &[u8], key: &[u8]) {
+    out.push(7)
+    wire.put_string(out, registry)
+    out.push(1)
+    wire.put_string(out, key)
+    out.extend(&[1, 10])
+}
+
+#[test]
+fn translation_mount_registries() {
+    var up = translate.new(774, 773)
+    var down = translate.new(773, 774)
+    var world: [u8; >..] = []
+    dimension_packet(&mut world, true)
+    var env: [u8; >..] = []
+    translate.rewrite(&mut up, &world, true, translate.CONFIG, &mut env).unwrap()
+    assert(str.contains(&env, "#minecraft:in_overworld"))
+    assert(str.contains(&env, "#minecraft:in_end"))
+    assert(str.contains(&env, "minecraft:visual/cloud_height"))
+    assert(str.contains(&env, &[67, 64, 0, 0]))
+    var legacy: [u8; >..] = []
+    translate.rewrite(&mut down, &env, true, translate.CONFIG, &mut legacy).unwrap()
+    assert(!str.contains(&legacy, "attributes") && str.contains(&legacy, "cloud_height"))
+    assert(str.contains(&legacy, &[0, 0, 0, 192]))
+    assert(str.contains(&legacy, "respawn_anchor_works"))
+    assert(str.contains(&legacy, "minecraft:overworld"))
+
+    var enchantments: [u8; >..] = []
+    registry_packet(&mut enchantments, "minecraft:enchantment", "custom:test")
+    enchantments.push(0)
+    var extended: [u8; >..] = []
+    translate.rewrite(&mut up, &enchantments, true, translate.CONFIG, &mut extended).unwrap()
+    assert(str.contains(&extended, "minecraft:lunge"))
+    assert(str.contains(&extended, "minecraft:post_piercing_attack"))
+    var stripped: [u8; >..] = []
+    translate.rewrite(&mut down, &extended, true, translate.CONFIG, &mut stripped).unwrap()
+    assert(str.contains(&stripped, "minecraft:lunge"))
+    assert(str.contains(&stripped, "custom:test"))
+    assert(!str.contains(&stripped, "minecraft:post_piercing_attack"))
+    assert(str.contains(&stripped, "#minecraft:enchantable/sword"))
+
+    var output: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &[13, 0], true, translate.CONFIG, &mut output, &mut cuts).unwrap()
+    assert(cuts.len() == 2 && output[0] == 7 && output[cuts[0]] == 7 && output[cuts[1]] == 13)
+    assert(str.contains(&output[0..cuts[0]], "minecraft:villager_schedule"))
+    assert(str.contains(&output[0..cuts[0]], "minecraft:visual/sun_angle"))
+    assert(str.contains(&output[cuts[0]..cuts[1]], "minecraft:zombie_nautilus_variant"))
+    assert(str.contains(&output[cuts[1]..output.len()], "minecraft:in_overworld"))
+    var removed: [u8; >..] = []
+    translate.rewrite(&mut down, &output[0..cuts[0]], true, translate.CONFIG, &mut removed).unwrap()
+    translate.rewrite(&mut down, &output[cuts[0]..cuts[1]], true, translate.CONFIG, &mut removed).unwrap()
+    translate.rewrite(&mut down, &output[cuts[1]..output.len()], true, translate.CONFIG, &mut removed).unwrap()
+    assert(str.eq(&removed, &[13, 0]))
+    var finished: [u8; >..] = []
+    translate.rewrite(&mut up, &[3], true, translate.CONFIG, &mut finished).unwrap()
+    assert(str.eq(&finished, &[3]))
+    var again: [usize; >..] = []
+    var packets: [u8; >..] = []
+    translate.batch(&mut up, &[3], true, translate.CONFIG, &mut packets, &mut again).unwrap()
+    assert(again.len() == 2 && packets[again[1]] == 3)
+}
+
+#[test]
+fn translation_mount_biomes() {
+    var up = translate.new(774, 773)
+    var down = translate.new(773, 774)
+    var old: [u8; >..] = []
+    registry_packet(&mut old, "minecraft:worldgen/biome", "minecraft:warm_ocean")
+    old.push(10)
+    nbt_s(&mut old, "effects")
+    old.push(3)
+    nbt_s(&mut old, "sky_color")
+    old.extend(&[0, 0xab, 0xcd, 0xef, 3])
+    nbt_s(&mut old, "water_color")
+    old.extend(&[0, 0x12, 0x34, 0x56, 8])
+    nbt_s(&mut old, "ambient_sound")
+    nbt_s(&mut old, "minecraft:ambient.cave")
+    old.extend(&[0, 1])
+    nbt_s(&mut old, "has_precipitation")
+    old.extend(&[1, 0])
+    var changed: [u8; >..] = []
+    translate.rewrite(&mut up, &old, true, translate.CONFIG, &mut changed).unwrap()
+    assert(str.contains(&changed, "minecraft:visual/sky_color"))
+    assert(str.contains(&changed, "#abcdef") && str.contains(&changed, "#123456"))
+    assert(str.contains(&changed, "minecraft:audio/ambient_sounds") && str.contains(&changed, "loop"))
+    var restored: [u8; >..] = []
+    translate.rewrite(&mut down, &changed, true, translate.CONFIG, &mut restored).unwrap()
+    assert(str.contains(&restored, "ambient_sound") && str.contains(&restored, "has_precipitation"))
+    assert(str.contains(&restored, &[0, 0xab, 0xcd, 0xef]) && str.contains(&restored, &[0, 0x12, 0x34, 0x56]))
+    assert(str.contains(&restored, "water_fog_color") && !str.contains(&restored, "attributes"))
+
+    // The test biome is entry zero, not its vanilla position.
+    var tags: [u8; >..] = [132, 1, 1]
+    wire.put_string(&mut tags, "minecraft:worldgen/biome")
+    tags.push(0)
+    var expected: [u8; >..] = []
+    expected.extend(&tags[0..tags.len() - 1])
+    expected.push(1)
+    wire.put_string(&mut expected, "minecraft:spawns_coral_variant_zombie_nautilus")
+    expected.extend(&[1, 0])
+    wire.put_string(&mut expected, "minecraft:timeline")
+    var output: [u8; >..] = []
+    translate.rewrite(&mut up, &tags, true, translate.PLAY, &mut output).unwrap()
+    expected[2] = 2
+    assert(str.starts_with(&output, &expected))
+    for i in 1..old.len() {
+        var cut: [u8; >..] = []
+        assert(translate.rewrite(&mut up, &old[0..i], true, translate.CONFIG, &mut cut).is_err())
+    }
+}

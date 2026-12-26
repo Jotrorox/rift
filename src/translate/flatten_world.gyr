@@ -1,0 +1,233 @@
+// Before 1.14 a packed position uses X:26, Y:12, Z:26. The sign bits
+// stay in their respective fields, including at the world border.
+use encoding.num
+use fmt.float
+use link
+use link.Fault
+use wire
+
+fn flatten_u64(r: &mut Reader) -> u64 {
+    let a = int32(r) as u32
+    ((a as u64) << 32) | int32(r) as u32 as u64
+}
+
+fn flatten_pos(r: &mut Reader) {
+    if r.source < 404 { skip(r, 8); return }
+    let at = r.at
+    let bits = flatten_u64(r)
+    if r.bad { return }
+    let x = bits & 0xffffffc000000000
+    let moved = if r.source == 404 {
+        x | ((bits & 67108863) << 12) | ((bits >> 26) & 4095)
+    } else {
+        x | ((bits & 4095) << 26) | ((bits >> 12) & 67108863)
+    }
+    for i in 0..8 { r.bytes[at + i] = (moved >> ((7 - i) * 8) as u64) as u8 }
+}
+
+fn flatten_use(r: &mut Reader) {
+    let up = r.source == 404
+    var hand = if up { 0 } else { vint(r) }
+    let pos = r.at
+    flatten_pos(r)
+    let face = vint(r)
+    if up { hand = vint(r) }
+    let cursor = r.at
+    skip(r, 12)
+    if !up { let _ = flag(r) }
+    if r.bad || hand < 0 || hand > 1 || face < 0 || face > 5 {
+        r.bad = true
+        return
+    }
+    if up { r.out.push(hand as u8) }
+    r.out.extend(&r.bytes[pos..pos + 8])
+    r.out.push(face as u8)
+    if !up { r.out.push(hand as u8) }
+    r.out.extend(&r.bytes[cursor..cursor + 12])
+    if up { r.out.push(0) }
+    r.mark = r.at
+}
+
+fn flatten_forget(t: &mut State) {
+    t.tracked.clear()
+    t.saved.clear()
+    t.slots[2] = 0
+    t.slots[4] = 0
+    t.slots[12] = 0
+    if t.cached != 0 { discard(t) }
+}
+
+fn flatten_world(t: &mut State, r: &mut Reader, join: bool, cuts: &mut [usize; >..]) {
+    if join {
+        t.player = int32(r)
+        skip(r, 1)
+    }
+    t.sky = int32(r) == 0
+    let p = r.at
+    let up = r.source == 404
+    var difficulty: u8 = if t.slots[3] == 0 { 2 } else { (t.slots[3] - 1) as u8 }
+    if up {
+        difficulty = byte(r)
+        replace(r, p, &[])
+    } else { replace(r, p, &[difficulty]) }
+    skip(r, 1)
+    let _ = string(r, 16)
+    if join {
+        let start = r.at
+        if up { replace(r, start, &[64]) } else {
+            if vint(r) < 0 { r.bad = true }
+            replace(r, start, &[])
+        }
+        let _ = flag(r)
+    }
+    if !done(r) { r.bad = true; return }
+    flatten_forget(t)
+    if up {
+        flatten_next(r, cuts, 13)
+        r.out.extend(&[difficulty, 0])
+    }
+}
+
+fn flatten_difficulty(t: &mut State, r: &mut Reader) {
+    let level = byte(r)
+    let pos = r.at
+    if r.source == 404 { replace(r, pos, &[0]) } else {
+        let _ = flag(r)
+        replace(r, pos, &[])
+        t.slots[3] = level as i32 + 1
+    }
+}
+
+// slots[0..2] are the last chunk cache centre. slots[2] tracks whether
+// the centre and a full player position are known, respectively. A
+// teleport can express each of the three coordinates independently.
+fn flatten_coords(t: &mut State, r: &mut Reader, teleport: bool) -> bool {
+    var values: [f64; 3] = [0.0; 3]
+    for i in 0..3 { values[i] = num.from_bits(flatten_u64(r)) }
+    var mask: u8 = 0
+    if teleport {
+        skip(r, 8)
+        mask = byte(r) & 7
+        let _ = vint(r)
+        if mask != 0 && t.slots[2] & 2 == 0 { return false }
+    }
+    if r.bad { return false }
+    for i in 0..3 {
+        if mask & (1 << i as u8) != 0 { values[i] += num.from_bits(t.pending[i] as u64) }
+        if !(values[i] >= -32000000.0 && values[i] <= 32000000.0) { r.bad = true; return false }
+    }
+    for i in 0..3 { t.pending[i] = num.to_bits(values[i]) as i64 }
+    t.slots[2] |= 2
+    true
+}
+
+fn flatten_axis(bits: i64) -> i32 { num.from_bits(bits as u64).floor() as i32 >> 4 }
+
+fn flatten_recenter(t: &mut State, x: i32, z: i32, distance: i64) -> bool {
+    let dx = x as i64 - t.slots[0] as i64
+    let dz = z as i64 - t.slots[1] as i64
+    if t.slots[2] & 1 != 0 && dx >= -distance && dx <= distance && dz >= -distance && dz <= distance { return false }
+    t.slots[0] = x
+    t.slots[1] = z
+    t.slots[2] |= 1
+    true
+}
+
+fn flatten_center(t: &mut State, r: &mut Reader, code: u8, cuts: &mut [usize; >..]) {
+    var moving = false
+    if code == 34 {
+        let x = int32(r)
+        let z = int32(r)
+        if !r.bad { moving = flatten_recenter(t, x, z, 64) }
+    } else {
+        let known = flatten_coords(t, r, code == 50)
+        if code == 43 { skip(r, 8) }
+        if !done(r) { r.bad = true; return }
+        if known { moving = flatten_recenter(t, flatten_axis(t.pending[0]), flatten_axis(t.pending[2]), 0) }
+    }
+    r.at = 0
+    if moving {
+        r.out.push(64)
+        wire.put_varint(r.out, t.slots[0])
+        wire.put_varint(r.out, t.slots[1])
+        cuts.push(r.out.len())
+    }
+}
+
+fn flatten_moved(t: &mut State, r: &mut Reader, id: u8) -> Result<(), Fault> {
+    let known = flatten_coords(t, r, false)
+    if id != 16 { skip(r, 8) }
+    if id != 19 { let _ = flag(r) }
+    if !known || !done(r) { return Err(Fault.Invalid) }
+    if r.source != 477 || !flatten_recenter(t, flatten_axis(t.pending[0]), flatten_axis(t.pending[2]), 0) { return Ok(()) }
+    var response: [u8; ..11] = []
+    response.push(64)
+    for i in 0..2 {
+        var enc: [u8; ..5] = []
+        link.small_varint(&mut enc, t.slots[i])
+        response.extend(&enc)
+    }
+    respond(t, &response)
+}
+
+fn flatten_packed_state(r: &Reader, id: i32) -> i32 {
+    let state = if r.source == 340 { ((id & 4095) << 4) | ((id >> 12) & 15) } else { id }
+    let value = flatten_map(r.source, FLATTEN_BLOCK_STATE, state)
+    if r.target == 340 && value >= 0 { ((value & 15) << 12) | (value >> 4) } else { value }
+}
+
+fn flatten_block(r: &mut Reader, id: u8, start: usize) {
+    if id == 15 {
+        skip(r, 8)
+        for _i in 0..count(r) {
+            skip(r, 2)
+            let _ = flatten_id(r, FLATTEN_BLOCK_STATE)
+            if r.bad { return }
+        }
+        return
+    }
+    if id == 35 {
+        let event = int32(r)
+        flatten_pos(r)
+        let p = r.at
+        let data = int32(r)
+        let _ = flag(r)
+        if event == 1010 { number(r, p, flatten_map(r.source, FLATTEN_ITEM, data)) }
+        if event == 2001 { number(r, p, flatten_packed_state(r, data)) }
+        return
+    }
+    flatten_pos(r)
+    if id == 10 {
+        skip(r, 2)
+        let _ = flatten_id(r, FLATTEN_BLOCK)
+    } else if id == 11 { let _ = flatten_id(r, FLATTEN_BLOCK_STATE) } else {
+        let action = byte(r)
+        nbt(r, true)
+        if (r.source == 477 || r.source == 393) && action > 11 { flatten_omit(r, start) } else { r.out.push(9) }
+    }
+}
+
+fn flatten_effect(r: &mut Reader, id: u8, start: usize) {
+    let _ = vint(r)
+    let p = r.at
+    let mapped = flatten_map(r.source, FLATTEN_MOB_EFFECT, byte(r) as i32)
+    if id == 83 {
+        skip(r, 1)
+        let _ = vint(r)
+        skip(r, 1)
+    }
+    if r.bad { return }
+    if mapped < 0 { flatten_omit(r, start); return }
+    r.out.push(if id == 54 {
+        if r.target == 477 { 56 } else if r.target == 340 { 51 } else { 54 }
+    } else {
+        if r.target == 477 { 89 } else if r.target == 340 { 79 } else { 83 }
+    })
+    r.bytes[p] = mapped as u8
+    if id == 83 && r.source < 404 {
+        let tail = r.at - 1
+        let flags = r.bytes[tail]
+        if r.source == 340 && flags & 2 != 0 { r.bytes[tail] = flags | 4 }
+        if r.target == 340 { r.bytes[tail] = flags & 3 }
+    }
+}

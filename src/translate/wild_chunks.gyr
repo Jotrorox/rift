@@ -1,0 +1,268 @@
+use encoding.cbor
+use encoding.num
+use fmt.float
+use wire
+
+// 1.18–1.20 store each section as a short and two paletted containers.
+// The packed arrays still have explicit long counts. The block state
+// width is fifteen bits on every global palette in this range.
+fn wild_global(r: &mut Reader) {
+    for _i in 0..1024 {
+        let start = r.at
+        let bits = wild_i64(r) as u64
+        if r.bad { return }
+        var result: u64 = 0
+        for j in 0..4 {
+            let at = (j * 15) as u64
+            let id = ((bits >> at) & 32767) as i32
+            let mapped = wild_id(r.source, r.target, WILD_STATE, id)
+            if mapped < 0 {
+                r.bad = true
+                return
+            }
+            result |= (mapped as u64) << at
+        }
+        if result != bits {
+            for j in 0..8 { r.bytes[start + j] = (result >> ((7 - j) * 8) as u64) as u8 }
+        }
+    }
+}
+
+fn wild_palette(r: &mut Reader, blocks: bool) {
+    let width = byte(r) as usize
+    if width == 0 {
+        if blocks { let _ = wild_map(r, WILD_STATE) } else if vint(r) < 0 { r.bad = true }
+        if vint(r) != 0 { r.bad = true }
+        return
+    }
+    if width > 32 || blocks && width < 4 {
+        r.bad = true
+        return
+    }
+    let indirect = width <= (if blocks { 8 } else { 3 })
+    if indirect {
+        let n = count(r, 1 << width)
+        if n == 0 { r.bad = true }
+        for _i in 0..n {
+            if blocks { let _ = wild_map(r, WILD_STATE) } else if vint(r) < 0 { r.bad = true }
+            if r.bad { return }
+        }
+    } else if blocks && width != 15 {
+        r.bad = true
+        return
+    }
+    let per = 64 / width
+    let cells: usize = if blocks { 4096 } else { 64 }
+    let longs = count(r)
+    if longs != (cells + per - 1) / per || longs > (r.end - r.at) / 8 {
+        r.bad = true
+        return
+    }
+    if blocks && !indirect { wild_global(r) } else { skip(r, longs * 8) }
+}
+
+fn wild_light(r: &mut Reader) {
+    wild_bit(r, r.source < 763, r.target < 763, true)
+    var masks: [usize; 2] = [0; 2]
+    var lengths: [usize; 2] = [0; 2]
+    var expected: [usize; 2] = [0; 2]
+    for i in 0..4 {
+        let width = count(r, 64) * 8
+        if width > r.end - r.at {
+            r.bad = true
+            return
+        }
+        let k = i % 2
+        if i < 2 {
+            masks[k] = r.at
+            lengths[k] = width
+        }
+        for j in 0..width {
+            var value = byte(r)
+            if i < 2 {
+                while value != 0 {
+                    expected[k] += 1
+                    value &= value - 1
+                }
+            } else if j < lengths[k] && (value & r.bytes[masks[k] + j]) != 0 {
+                // A section cannot carry light data and also be empty.
+                r.bad = true
+                return
+            }
+        }
+    }
+    for i in 0..2 {
+        let n = count(r, 4096)
+        if n != expected[i] {
+            r.bad = true
+            return
+        }
+        for _j in 0..n {
+            if vint(r) != 2048 {
+                r.bad = true
+                return
+            }
+            skip(r, 2048)
+            if r.bad { return }
+        }
+    }
+}
+
+fn wild_chunk(r: &mut Reader) {
+    skip(r, 8)
+    nbt(r, true)
+    let start = r.at
+    let size = count(r)
+    let prefix = reserve(r, start)
+    let end = r.end
+    r.end = r.at + size
+    var sections: usize = 0
+    var padding: usize = 0
+    while r.at < r.end && !r.bad {
+        // Vanilla reserves the length of a 4096-entry VarInt even
+        // when a singleton block palette writes zero longs. Only the
+        // exact all-zero tail is padding. Keep it inside the size prefix.
+        if r.end - r.at == padding && all_zero(&r.bytes[r.at..r.end]) {
+            skip(r, padding)
+            break
+        }
+        sections += 1
+        if sections > 4096 || int16(r) > 4096 {
+            r.bad = true
+            return
+        }
+        if r.at < r.end && r.bytes[r.at] == 0 { padding += 1 }
+        wild_palette(r, true)
+        wild_palette(r, false)
+    }
+    if r.bad { return }
+    finish_size(r, prefix)
+    r.end = end
+    let pos = r.at
+    let tiles = count(r)
+    let list = reserve(r, pos)
+    var kept: usize = 0
+    for _i in 0..tiles {
+        wild_block_entity(r, true)
+        if r.bad { return }
+        if !r.suppress { kept += 1 }
+        r.suppress = false
+    }
+    finish_count(r, list, kept)
+    wild_light(r)
+}
+
+fn wild_section(t: &mut State, r: &mut Reader, replies: &mut WildAnswers) {
+    let section = wild_i64(r)
+    wild_bit(r, r.source < 763, r.target < 763, false)
+    for _i in 0..count(r, 4096) {
+        let pos = r.at
+        let entry = read_long(r)
+        if entry < 0 || entry > 134217727 {
+            r.bad = true
+            return
+        }
+        let id = (entry >> 12) as i32
+        let mapped = wild_id(r.source, r.target, WILD_STATE, id)
+        if mapped < 0 { r.bad = true } else if mapped != id { replace_long(r, pos, ((mapped as i64) << 12) | (entry & 4095)) }
+        if t.debug_ticks != 0 && r.source.min(r.target) == 758 {
+            let x = (section >> 42) as i32 * 16 + ((entry >> 8) & 15) as i32
+            let y = ((section << 44) >> 44) as i32 * 16 + (entry & 15) as i32
+            let z = ((section << 22) >> 42) as i32 * 16 + ((entry >> 4) & 15) as i32
+            wild_match(t, r, wild_pack(x, y, z), WILD_NEIGHBOR, mapped, replies)
+        }
+        if r.bad { return }
+    }
+}
+
+// Ten door and gate level events became block sounds in 1.19.3.
+// These are the receiving release's sound-event registry indices.
+fn wild_door(event: i32) -> i32 {
+    match event {
+        1005 => 615,
+        1006 => 1346,
+        1007 => 1348,
+        1008 => 402,
+        1011 => 614,
+        1012 => 1345,
+        1013 => 1347,
+        1014 => 401,
+        1036 => 622,
+        1037 => 623,
+        _ => -1,
+    }
+}
+
+fn wild_event(r: &mut Reader) {
+    let event = int32(r)
+    let location = wild_i64(r)
+    let pos = r.at
+    let value = int32(r)
+    let _ = flag(r)
+    if !done(r) { return }
+    let sound = if r.source == 760 && r.target == 761 { wild_door(event) } else { -1 }
+    if sound >= 0 {
+        wire.put_varint(r.out, wild_packet(761, true, 98))
+        wire.put_varint(r.out, sound + 1)
+        r.out.push(4)
+        let x = (location >> 38) as i32
+        let y = ((location << 52) >> 52) as i32
+        let z = ((location << 26) >> 38) as i32
+        put_bits(r.out, (x * 8 + 4) as u32)
+        put_bits(r.out, (y * 8 + 4) as u32)
+        put_bits(r.out, (z * 8 + 4) as u32)
+        put_bits(r.out, 0x3f800000)
+        put_bits(r.out, 0x3f733333)
+        put_bits(r.out, 0)
+        put_bits(r.out, 0)
+        r.mark = r.at
+        return
+    }
+    wire.put_varint(r.out, wild_packet(r.target, true, 37))
+    if event == 2001 || event == 1010 {
+        let kind = if event == 2001 { WILD_STATE } else { WILD_ITEM }
+        let mapped = wild_id(r.source, r.target, kind, value)
+        if mapped < 0 && event == 1010 { number(r, 0, 1011) }
+        number(r, pos, mapped.max(0))
+    }
+}
+
+fn wild_explosion(r: &mut Reader) {
+    // Only the center changes width. Keep the radius, affected block
+    // offsets and all three knockback components bit-for-bit.
+    for _i in 0..3 {
+        if r.source == 760 {
+            let bits = cbor.f32_to_f64_bits(int32(r) as u32)
+            put_bits(r.out, (bits >> 32) as u32)
+            put_bits(r.out, bits as u32)
+        } else {
+            let value = num.from_bits(wild_i64(r) as u64)
+            let max = num.from_bits(0x47efffffe0000000)
+            if !(value >= -max && value <= max) { r.bad = true; return }
+            put_bits(r.out, float.f32_bits(value as f32))
+        }
+    }
+    r.mark = r.at
+    skip(r, 4)
+    let blocks = count(r)
+    skip(r, blocks * 3)
+    skip(r, 12)
+}
+
+fn wild_block_entity(r: &mut Reader, in_chunk: bool) {
+    let start = r.at
+    skip(r, if in_chunk { 3 } else { 8 })
+    let pos = r.at
+    let id = vint(r)
+    let mapped = wild_id(r.source, r.target, WILD_TILE, id)
+    if mapped < 0 {
+        nbt(r, true)
+        replace(r, start, "")
+        r.suppress = true
+        return
+    }
+    if mapped != id { replace_id(r, pos, mapped) }
+    if (r.source == 763 || r.target == 763) && (id == 7 || id == 8) && r.at < r.end && r.bytes[r.at] == 10 {
+        wild_sign(r)
+    } else { nbt(r, true) }
+}

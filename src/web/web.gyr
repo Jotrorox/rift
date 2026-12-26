@@ -1,0 +1,24 @@
+// Fixed, embedded assets. Request paths never select a file on disk.
+use str
+
+const APP: [u8] = comptime io.read_bytes("src/web/index.html")
+const PAGE: [u8] = comptime io.read_bytes("src/web/status.html")
+const STYLE: [u8] = comptime io.read_bytes("src/web/app.css")
+const SCRIPT: [u8] = comptime io.read_bytes("src/web/app.js")
+const POLL: [u8] = comptime io.read_bytes("src/web/status.js")
+const PORTAL: [u8] = comptime io.read_bytes("src/web/portal.svg")
+const LOGO: [u8] = comptime io.read_bytes("src/web/rift.svg")
+
+pub struct Asset { pub mime: &[u8], pub content: &[u8] }
+
+pub fn asset(path: &[u8], public: bool) -> Option<Asset> {
+    if str.eq(path, "/") {
+        return Some(Asset { mime: "text/html; charset=utf-8", content: if public { &PAGE } else { &APP } })
+    }
+    if str.eq(path, "/app.css") { return Some(Asset { mime: "text/css; charset=utf-8", content: &STYLE }) }
+    if str.eq(path, "/portal.svg") { return Some(Asset { mime: "image/svg+xml", content: &PORTAL }) }
+    if str.eq(path, "/rift.svg") { return Some(Asset { mime: "image/svg+xml", content: &LOGO }) }
+    if public && str.eq(path, "/status.js") { return Some(Asset { mime: "text/javascript; charset=utf-8", content: &POLL }) }
+    if !public && str.eq(path, "/app.js") { return Some(Asset { mime: "text/javascript; charset=utf-8", content: &SCRIPT }) }
+    None
+}

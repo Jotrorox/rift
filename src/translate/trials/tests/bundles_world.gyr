@@ -1,0 +1,115 @@
+use str
+use translate
+use wire
+
+fn world_packet(newer: bool, login: bool) -> [u8; >..] {
+    var p: [u8; >..] = []
+    if login {
+        p.push(if newer { 44 } else { 43 })
+        p.extend(&[0, 0, 0, 42, 0, 1])
+        wire.put_string(&mut p, "minecraft:overworld")
+        p.extend(&[20, 8, 8, 0, 1, 0])
+    } else { p.push(if newer { 76 } else { 71 }) }
+    p.push(0)
+    wire.put_string(&mut p, "minecraft:overworld")
+    for _i in 0..8 { p.push(0) }
+    p.extend(&[1, 255, 0, 0, 1])
+    wire.put_string(&mut p, "custom:island")
+    for _i in 0..8 { p.push(1) }
+    wire.put_varint(&mut p, 180)
+    if newer { p.push(63) }
+    p.push(if login { 1 } else { 3 })
+    p
+}
+
+fn enter(t: &mut translate.State, newer: bool) {
+    var before = world_packet(!newer, true)
+    var after = world_packet(newer, true)
+    check(t, true, &before, &after)
+}
+
+#[test]
+fn trials_bundle_world_and_clock() {
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    enter(&mut up, true)
+    enter(&mut down, false)
+    var old = world_packet(false, false)
+    var new = world_packet(true, false)
+    check(&mut up, true, &old, &new)
+    check(&mut down, true, &new, &old)
+    reject(&mut up, true, &old[0..old.len() - 1])
+    reject(&mut down, true, &new[0..new.len() - 1])
+    var then: [u8; 17] = [100, 1, 2, 3, 4, 5, 6, 7, 8, 255, 255, 255, 255, 255, 255, 255, 240]
+    var now: [u8; 18] = [107, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 16, 0]
+    check(&mut up, true, &then, &now)
+    check(&mut down, true, &now, &then)
+    now[16] = 0
+    then[16] = 255
+    check(&mut down, true, &now, &then)
+    then[9] = 128
+    now[9] = 127
+    for i in 10..17 { then[i] = 0; now[i] = 255 }
+    check(&mut up, true, &then, &now)
+    check(&mut up, true, &[23, 1, 7], "\x17\x0fminecraft:stone\x07")
+    check(&mut down, true, "\x17\x0fminecraft:stone\x07", &[23, 1, 7])
+    check(&mut down, true, "\x17\x0bexample:key\x07", &[])
+}
+
+#[test]
+fn trials_bundle_explosions_and_colors() {
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    var old: [u8; >..<] = [32]
+    var new: [u8; >..<] = [33]
+    for _i in 0..24 { old.push(0); new.push(0) }
+    // A single removed block at (+1,-1,+2), no knockback.
+    old.extend(&[64, 128, 0, 0, 1, 1, 255, 2])
+    for _i in 0..12 { old.push(0) }
+    old.extend(&[1, 22, 21, 1])
+    new.extend(&[0, 21, 1])
+    two(&mut up, true, &old, &new, &[9, 0, 0, 0, 64, 0, 0, 47, 255, 0])
+    old.clear()
+    old.push(32)
+    for _i in 0..24 { old.push(0) }
+    old.extend(&[64, 128, 0, 0, 0])
+    for _i in 0..12 { old.push(0) }
+    old.extend(&[0, 21, 21, 1])
+    check(&mut down, true, &new, &old)
+    check(&mut up, true, &old, &new)
+    reject(&mut up, true, &old[0..old.len() - 1])
+    old.clear()
+    new.clear()
+    old.push(41)
+    new.push(42)
+    for _i in 0..45 { old.push(0); new.push(0) }
+    old.extend(&[13, 63, 128, 0, 0, 0, 0, 0, 0, 63, 128, 0, 0, 63, 128, 0, 0])
+    new.extend(&[13, 0, 255, 0, 255, 63, 128, 0, 0])
+    check(&mut up, true, &old, &new)
+    check(&mut down, true, &new, &old)
+    var old_chunk = section(767, 15531, 1)
+    var new_chunk = section(768, 16000, 1)
+    check(&mut up, true, &old_chunk, &new_chunk)
+    check(&mut down, true, &new_chunk, &old_chunk)
+    var heart = section(768, 16000, 10)
+    var removed = section(767, 15531, 0)
+    check(&mut down, true, &heart, &removed)
+}
+
+#[test]
+fn trials_bundle_configuration() {
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    let old = "\x00\x05en_us\x0a\x00\x01\x7f\x01\x00\x01"
+    let new = "\x00\x05en_us\x0a\x00\x01\x7f\x01\x00\x01\x00"
+    check(&mut up, false, new, old, translate.CONFIG)
+    check(&mut down, false, old, new, translate.CONFIG)
+    reject(&mut up, false, old, translate.CONFIG)
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &[3], true, translate.CONFIG, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && out[cuts[0]] == 3)
+    assert(str.find_str(&out, "minecraft:instrument").is_some())
+    assert(str.find_str(&out, "minecraft:ponder_goat_horn").is_some())
+    check(&mut down, true, &[7, 10, 105, 110, 115, 116, 114, 117, 109, 101, 110, 116, 0], &[], translate.CONFIG)
+}

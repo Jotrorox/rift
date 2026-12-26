@@ -1,0 +1,164 @@
+// A background instance gets its own child process, pipes and task. A job
+// holds one observer slot until job-done completes. Handles are scoped to
+// the component. A separate serial rejects late results after restart.
+use component_io as ipc
+use config
+use exec.event
+use exec.full.with_timeout
+use os
+use os.file
+use os.process
+use str.utf8
+
+const MAX_JOBS: usize = 8
+enum JobState { Off, Starting, Running, Stopping }
+static var JOB_STATE: [JobState; MAX] = [JobState.Off; MAX]
+static var JOB_TASK: [u32; MAX] = [0; MAX]
+
+fn job_reply(i: usize, handle: u64, reason: &[u8]) -> bool {
+    ipc.start(&mut TX[i], ipc.REPLY)
+    ipc.wide(&mut TX[i], handle)
+    ipc.bytes(&mut TX[i], reason)
+    !TX[i].bad
+}
+
+fn submit_job(i: usize, bytes: &[u8]) -> bool {
+    if !available(i) || JOB_STATE[i] != JobState.Running { return job_reply(i, 0, "background worker unavailable") }
+    if bytes.len() > ipc.JOB_LIMIT { return job_reply(i, 0, "job input exceeds 16 KiB") }
+    if config.COMPONENTS[i].jobs_pending >= MAX_JOBS { return job_reply(i, 0, "job queue is full") }
+    let k = match acquire(i, 0) { Some(k) => k, None => return job_reply(i, 0, "job queue is full") }
+    let q = &mut REQUESTS[k]
+    q.state = Status.Working
+    config.COMPONENTS[i].jobs += 1
+    q.job = config.COMPONENTS[i].jobs
+    config.COMPONENTS[i].jobs_pending += 1
+    ipc.start(&mut QUEUE[k], ipc.WORK)
+    ipc.bytes(&mut QUEUE[k], bytes)
+    event.wake_set(JOB_TASK[i])
+    job_reply(i, q.job, "")
+}
+
+fn next_job(i: usize) -> Option<usize> {
+    var first = CAPACITY
+    for k in 0..CAPACITY {
+        let q = &REQUESTS[k]
+        if q.owner != i || q.state != Status.Working { continue }
+        if first == CAPACITY || q.serial < REQUESTS[first].serial { first = k }
+    }
+    if first == CAPACITY { None } else { Some(first) }
+}
+
+fn job_done(i: usize, k: usize, ticket: u64, ok: bool, bytes: &[u8]) {
+    let q = &mut REQUESTS[k]
+    if q.owner != i || q.state != Status.Working || q.serial != ticket || !available(i) { return }
+    let f = &mut QUEUE[k]
+    ipc.start(f, ipc.CALL)
+    ipc.put(f, ipc.JOB_DONE as u8)
+    ipc.wide(f, q.job)
+    ipc.put(f, if ok { 1 } else { 0 })
+    ipc.bytes(f, bytes)
+    if !ok { config.COMPONENTS[i].job_errors += 1 }
+    q.state = Status.Pending
+    event.wake_set(WORKERS[i].task)
+}
+
+async fn job_exchange(i: usize, feed: &file.File, capture: &mut file.File) -> bool {
+    let channel = i + MAX
+    if !await send(channel, feed) || !await receive(channel, capture) { return fail(i, "background worker pipe closed") }
+    let f = &RX[channel]
+    var r = ipc.reader()
+    if ipc.byte(f, &mut r) == ipc.FAIL { return fail(i, ipc.read(f, &mut r)) }
+    true
+}
+
+async fn job_call(i: usize, feed: &file.File, capture: &mut file.File, starting: bool) -> bool {
+    let limit = if starting { 5.s() } else { 1.s() }
+    match await with_timeout(limit, job_exchange(i, feed, capture)) {
+        Ok(ok) => ok,
+        Err(_) => fail(i, "background worker deadline exceeded"),
+    }
+}
+
+async fn run_jobs(i: usize, child: &mut process.Child, feed: &file.File, capture: &mut file.File) -> bool {
+    let channel = i + MAX
+    boot(i, true)
+    if !await job_call(i, feed, capture, true) { return false }
+    if RX[channel].end != 3 || RX[channel].data[2] != ipc.READY { return fail(i, "invalid work-init response") }
+    if CLOSING || JOB_STATE[i] != JobState.Starting { return true }
+    JOB_STATE[i] = JobState.Running
+    config.COMPONENTS[i].worker_running = true
+    event.wake_set(WORKERS[i].task)
+    while !CLOSING && JOB_STATE[i] == JobState.Running {
+        if let Some(k) = next_job(i) {
+            let ticket = REQUESTS[k].serial
+            let f = &mut TX[channel]
+            f.bad = false
+            f.end = QUEUE[k].end
+            for j in 2..f.end { f.data[j] = QUEUE[k].data[j] }
+            if !await job_call(i, feed, capture, false) { return false }
+            let response = &RX[channel]
+            var r = ipc.reader()
+            if ipc.byte(response, &mut r) != ipc.OUTCOME { return fail(i, "invalid work outcome") }
+            let tag = ipc.byte(response, &mut r)
+            let data = ipc.read(response, &mut r)
+            if tag > 1 || data.len() > ipc.JOB_LIMIT || !ipc.done(response, &r) || (tag == 0 && !utf8.valid(data)) {
+                return fail(i, "invalid work outcome")
+            }
+            job_done(i, k, ticket, tag == 1, data)
+            continue
+        }
+        match process.try_wait(child) {
+            Ok(None) => {}
+            _ => return fail(i, "background worker exited unexpectedly"),
+        }
+        event.schedule(event.now() +% 1000000)
+        await event.pending()
+    }
+    true
+}
+
+#[pool(3)]
+async fn job_worker(i: usize) {
+    JOB_TASK[i] = event.me()
+    match open(i, true) {
+        Ok((process_, feed, read)) => {
+            var child = process_
+            var capture = read
+            let ok = await run_jobs(i, &mut child, &feed, &mut capture)
+            config.COMPONENTS[i].worker_running = false
+            if !ok && JOB_STATE[i] == JobState.Running {
+                config.FAILURES += 1
+                config.COMPONENTS[i].failures += 1
+                for k in 0..CAPACITY {
+                    if REQUESTS[k].owner == i && REQUESTS[k].state == Status.Working {
+                        job_done(i, k, REQUESTS[k].serial, false, "background worker stopped")
+                    }
+                }
+            }
+            JOB_STATE[i] = JobState.Stopping
+            await reap(i + MAX, child, feed, capture, ok)
+        }
+        Err(e) => { let _ = fail(i, os.strerror(e)) }
+    }
+    JOB_TASK[i] = 0
+    JOB_STATE[i] = JobState.Off
+    event.wake_set(WORKERS[i].task)
+}
+
+async fn start_jobs(i: usize) -> bool {
+    if !LIVE[i].background { return true }
+    JOB_STATE[i] = JobState.Starting
+    if (spawn job_worker(i)).is_err() {
+        JOB_STATE[i] = JobState.Off
+        return fail(i, "no task slot for background worker")
+    }
+    while !CLOSING && JOB_STATE[i] == JobState.Starting { await event.pending() }
+    JOB_STATE[i] == JobState.Running
+}
+
+async fn stop_jobs(i: usize) {
+    if JOB_STATE[i] == JobState.Off { return }
+    JOB_STATE[i] = JobState.Stopping
+    event.wake_set(JOB_TASK[i])
+    while JOB_STATE[i] != JobState.Off { await event.pending() }
+}

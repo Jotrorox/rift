@@ -1,0 +1,280 @@
+// 1.15 relocates block-break acknowledgements to index eight. Normalize
+// clientbound IDs to 1.14.4 so earlier 1.14 variants share the same code.
+use encoding.cbor
+use encoding.num
+use fmt.float
+use link.Fault
+use wire
+
+fn honey(t: &mut State, source: i32, to: i32, down: bool, raw: i32, body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let up = source < 573
+    let id = if !down || up || raw < 8 { raw } else if raw == 8 { 92 } else { raw - 1 }
+    if down && id > 92 { return Err(Fault.Invalid) }
+    let mapped = if !down || !up || id < 8 { id } else if id == 92 { 8 } else { id + 1 }
+    let parse = if down {
+        match id {
+            0 | 3 | 5 | 7 | 10 | 11 | 15 | 20 | 22 | 23 | 33 | 34 | 35 | 37 | 39 | 55 | 58 => true,
+            67 | 70 | 80 | 81 | 87 | 90 | 91 | 92 => true,
+            9 | 27 | 28 | 30 | 72 => !up,
+            _ => false,
+        }
+    } else { id == 9 || id == 12 || id == 38 }
+    if !parse {
+        wire.put_varint(out, mapped)
+        out.extend(body)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    if down {
+        if id == 92 && to < 498 { return dig_ack(&mut r) }
+        if id == 9 && body.len() >= 9 && body[8] == 14 { return Ok(()) }
+        if id == 27 {
+            let entity = int32(&mut r)
+            let event = byte(&mut r)
+            if !done(&r) { return Err(Fault.Invalid) }
+            if entity == t.player && event == 3 { return Ok(()) }
+        }
+        if id == 30 {
+            let event = byte(&mut r)
+            let value = int32(&mut r)
+            if !done(&r) { return Err(Fault.Invalid) }
+            if event == 11 {
+                t.immediate = value == 0x3f800000
+                return Ok(())
+            }
+        }
+    }
+    wire.put_varint(out, mapped)
+    if !down { honey_input(&mut r, id) } else {
+        match id {
+            0 | 3 | 5 => honey_spawn(t, &mut r, id, cuts),
+            7 => honey_stats(&mut r),
+            9 => { r.at = r.end }
+            10 | 11 => client_packet(t, &mut r, id - 3, cuts),
+            15 => {
+                skip(&mut r, 8)
+                for _i in 0..count(&mut r) {
+                    skip(&mut r, 2)
+                    let _ = registry_id(&mut r, Registry.BlockState)
+                    if r.bad { return Err(Fault.Invalid) }
+                }
+            }
+            20 => {
+                skip(&mut r, 1)
+                let n = int16(&mut r)
+                if n > 32767 { return Err(Fault.Invalid) }
+                for _i in 0..n {
+                    slot(&mut r)
+                    if r.bad { return Err(Fault.Invalid) }
+                }
+            }
+            22 => {
+                skip(&mut r, 3)
+                slot(&mut r)
+            }
+            23 => {
+                item_id(&mut r)
+                let _ = vint(&mut r)
+            }
+            27 | 30 => {}
+            28 => honey_explosion(&mut r, cuts),
+            33 => honey_chunk(&mut r),
+            34 => honey_event(&mut r),
+            35 => honey_particles(&mut r),
+            37 | 58 => honey_world(t, &mut r, id == 37),
+            39 => trades(&mut r),
+            55 => client_packet(t, &mut r, 70, cuts),
+            67 => {
+                let entity = vint(&mut r)
+                honey_metadata(&mut r, metadata_class(t, entity))
+            }
+            70 => {
+                let _ = vint(&mut r)
+                let _ = vint(&mut r)
+                slot(&mut r)
+            }
+            72 => {
+                let health = float_value(int32(&mut r))
+                let _ = vint(&mut r)
+                skip(&mut r, 4)
+                if t.immediate && health <= 0.0 { t.respawn = true }
+            }
+            80 | 81 => {
+                let _ = registry_id(&mut r, Registry.Sound)
+                let _ = vint(&mut r)
+                if id == 80 { let _ = vint(&mut r) } else { skip(&mut r, 12) }
+                skip(&mut r, 8)
+            }
+            87 => advancements(&mut r),
+            90 => old_recipes(&mut r),
+            91 => {
+                let extra: &[Tag] = if up { &HONEY_TAGS } else { &FIELD_TAGS }
+                tag_list(&mut r, "minecraft:block", extra)
+                tag_list(&mut r, "minecraft:item", extra)
+                tag_list(&mut r, "minecraft:fluid", &[])
+                tag_list(&mut r, "minecraft:entity_type", extra)
+            }
+            92 => {
+                skip(&mut r, 8)
+                let _ = registry_id(&mut r, Registry.BlockState)
+                let _ = vint(&mut r)
+                let _ = flag(&mut r)
+            }
+            _ => return Err(Fault.Invalid),
+        }
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn honey_input(r: &mut Reader, id: i32) {
+    if id == 9 {
+        skip(r, 6)
+        let _ = vint(r)
+    } else if id == 38 { skip(r, 2) }
+    slot(r)
+    if id == 12 {
+        let _ = flag(r)
+        let hand = vint(r)
+        if hand < 0 || hand > 1 { r.bad = true }
+    }
+}
+
+fn dig_ack(r: &mut Reader) -> Result<(), Fault> {
+    skip(r, 8)
+    let id = remap(r, Registry.BlockState, vint(r))
+    let _ = vint(r)
+    let accepted = flag(r)
+    if !done(r) || id < 0 { return Err(Fault.Invalid) }
+    if !accepted {
+        r.out.push(11)
+        r.out.extend(&r.bytes[0..8])
+        wire.put_varint(r.out, id)
+    }
+    Ok(())
+}
+
+fn honey_world(t: &mut State, r: &mut Reader, join: bool) {
+    t.tracked.clear()
+    if join {
+        t.player = int32(r)
+        skip(r, 1)
+    }
+    skip(r, 4)
+    let seed = r.at
+    if r.source >= 573 {
+        skip(r, 8)
+        replace(r, seed, &[])
+    } else { replace(r, seed, &[0, 0, 0, 0, 0, 0, 0, 0]) }
+    skip(r, 1)
+    let _ = string(r, 16)
+    if !join { return }
+    let _ = vint(r)
+    let _ = flag(r)
+    let screen = r.at
+    if r.source >= 573 {
+        t.immediate = !flag(r)
+        replace(r, screen, &[])
+    } else { replace(r, screen, &[1]) }
+}
+
+fn honey_stats(r: &mut Reader) {
+    let start = r.at
+    let n = count(r)
+    let pos = reserve(r, start)
+    var kept: usize = 0
+    for _i in 0..n {
+        let p = r.at
+        let category = vint(r)
+        if category < 0 || category > 8 { r.bad = true }
+        if category == 8 {
+            let stat = vint(r)
+            let _ = vint(r)
+            if stat < 0 || stat > (if r.source < 573 { 68 } else { 70 }) { r.bad = true }
+            if stat >= 69 {
+                // Older clients cannot display anvil or grindstone uses.
+                replace(r, p, &[])
+                continue
+            }
+        } else {
+            let kind = if category == 0 { Registry.Block } else if category <= 5 { Registry.Item } else { Registry.Entity }
+            let _ = registry_id(r, kind)
+            let _ = vint(r)
+        }
+        if r.bad { return }
+        kept += 1
+    }
+    finish_count(r, pos, kept)
+}
+
+fn honey_event(r: &mut Reader) {
+    let event = int32(r)
+    skip(r, 8)
+    let start = r.at
+    let data = int32(r)
+    let _ = flag(r)
+    if event == 1010 { number(r, start, remap(r, Registry.Item, data)) }
+    if event == 2001 { number(r, start, remap(r, Registry.BlockState, data)) }
+}
+
+fn float_value(bits: i32) -> f64 { num.from_bits(cbor.f32_to_f64_bits(bits as u32)) }
+
+fn honey_particles(r: &mut Reader) {
+    let kind = int32(r)
+    let _ = flag(r)
+    if r.bad || kind < 0 || kind >= (if r.source < 573 { 58 } else { 62 }) {
+        r.bad = true
+        return
+    }
+    if kind >= 58 { number(r, 0, shift(&HONEY_PARTICLE_TYPE_DOWN, kind)) }
+    flush_to(r, r.at)
+    for _i in 0..3 {
+        if r.source < 573 {
+            let bits = cbor.f32_to_f64_bits(int32(r) as u32)
+            put_bits(r.out, (bits >> 32) as u32)
+            put_bits(r.out, bits as u32)
+        } else {
+            let hi = int32(r) as u32 as u64
+            let lo = int32(r) as u32 as u64
+            let x = num.from_bits((hi << 32) | lo)
+            let max = num.from_bits(0x47efffffe0000000)
+            if !(x >= -max && x <= max) {
+                r.bad = true
+                return
+            }
+            put_bits(r.out, float.f32_bits(x as f32))
+        }
+    }
+    r.mark = r.at
+    skip(r, 20)
+    classic_particle(r, kind)
+}
+
+fn honey_explosion(r: &mut Reader, cuts: &mut [usize; >..]) {
+    var point: [i32; 3] = [0; 3]
+    for i in 0..3 {
+        let x = float_value(int32(r)) * 8.0
+        if !(x >= -2147483648.0 && x < 2147483648.0) {
+            r.bad = true
+            return
+        }
+        point[i] = x as i32
+    }
+    skip(r, 4)
+    let count = int32(r)
+    if count < 0 || count as usize > (r.end - r.at) / 3 {
+        r.bad = true
+        return
+    }
+    skip(r, count as usize * 3)
+    skip(r, 12)
+    if !done(r) { return }
+    // A 1.14 client relies on the server for its explosion sound.
+    flush_to(r, r.at)
+    cuts.push(r.out.len())
+    r.out.extend(&[81, 243, 1, 4])
+    for i in 0..3 { put_bits(r.out, point[i] as u32) }
+    put_bits(r.out, 0x40800000)
+    put_bits(r.out, 0x3f333333)
+}

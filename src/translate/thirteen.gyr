@@ -1,0 +1,187 @@
+// 1.13.2 replaced the signed short in an item stack with a presence byte
+// and a VarInt. The quantity and named NBT follow in their original form.
+use link.Fault
+use str
+use wire
+
+fn flat_item(r: &mut Reader) {
+    let p = r.at
+    let value = if r.source == 404 {
+        if !flag(r) {
+            replace(r, p, &[255, 255])
+            return
+        }
+        vint(r)
+    } else {
+        let v = int16(r)
+        if v == 65535 {
+            if r.target == 404 { replace(r, p, &[0]) }
+            return
+        }
+        v as i32
+    }
+    let id = coral_id(r.source, r.target, value, false)
+    if id < 0 { r.bad = true }
+    if r.target == 404 {
+        flush_to(r, p)
+        r.out.push(1)
+        wire.put_varint(r.out, id)
+        r.mark = r.at
+    } else { replace(r, p, &[(id >> 8) as u8, id as u8]) }
+    skip(r, 1)
+    nbt(r, true)
+}
+
+fn trader_list(r: &mut Reader) {
+    let channel = string(r)
+    if !str.eq(channel, "minecraft:trader_list") && !str.eq(channel, "trader_list") {
+        r.at = r.end
+        return
+    }
+    skip(r, 4)
+    for _i in 0..byte(r) {
+        flat_item(r)
+        flat_item(r)
+        if flag(r) { flat_item(r) }
+        let _ = flag(r)
+        skip(r, 8)
+        if r.bad { return }
+    }
+}
+
+fn thirteen(t: &mut State, source: i32, to: i32, down: bool, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let coral = source == 393 || to == 393
+    let parse = if down {
+        match id {
+            3 | 5 | 21 | 23 | 25 | 36 | 63 | 66 | 81 | 84 => true,
+            0 | 7 | 10 | 11 | 12 | 15 | 24 | 34 | 35 | 37 | 53 | 56 | 85 => coral,
+            16 => source == 393,
+            17 => to == 393,
+            _ => false,
+        }
+    } else { id == 8 || id == 11 || id == 36 || id == 5 && to == 393 }
+    if !parse {
+        out.extend(packet)
+        return Ok(())
+    }
+    if !down && id == 11 { return flat_book(source, to, body, out, cuts) }
+    wire.put_varint(out, id)
+    var r = reader(body, source, to, out)
+    if !down && id == 5 { suggestion(t, &mut r, false) } else if !down {
+        if id == 8 {
+            skip(&mut r, 6)
+            let _ = vint(&mut r)
+        }
+        if id == 36 { skip(&mut r, 2) }
+        flat_item(&mut r)
+    } else {
+        match id {
+            0 => coral_object(t, &mut r),
+            7 => client_packet(t, &mut r, 3, cuts),
+            10 => {
+                skip(&mut r, 10)
+                let _ = registry_id(&mut r, Registry.Block)
+            }
+            11 => {
+                skip(&mut r, 8)
+                let _ = registry_id(&mut r, Registry.BlockState)
+            }
+            12 => boss(&mut r),
+            15 => {
+                skip(&mut r, 8)
+                for _i in 0..count(&mut r) {
+                    skip(&mut r, 2)
+                    let _ = registry_id(&mut r, Registry.BlockState)
+                    if r.bad { return Err(Fault.Invalid) }
+                }
+            }
+            16 => suggestion(t, &mut r, true),
+            17 => commands(&mut r),
+            24 => {
+                item_id(&mut r)
+                let _ = vint(&mut r)
+            }
+            34 => flat_chunk(&mut r, t.sky),
+            35 => coral_level_event(&mut r),
+            37 | 56 => {
+                if id == 37 { skip(&mut r, 5) }
+                t.sky = int32(&mut r) == 0
+                t.tracked.clear()
+                r.at = r.end
+            }
+            53 => {
+                for _i in 0..count(&mut r) {
+                    let entity = vint(&mut r)
+                    if r.bad { return Err(Fault.Invalid) }
+                    untrack(t, entity)
+                }
+            }
+            85 => coral_tags(&mut r),
+            3 | 5 | 63 => {
+                let entity = vint(&mut r)
+                if id != 63 { untrack(t, entity) }
+                if id == 3 {
+                    skip(&mut r, 16)
+                    let _ = vint(&mut r)
+                    skip(&mut r, 33)
+                } else if id == 5 { skip(&mut r, 42) }
+                let class = metadata_class(t, entity)
+                classic_metadata(&mut r, false, class == 1, class == 2)
+            }
+            21 => {
+                skip(&mut r, 1)
+                let n = int16(&mut r)
+                if n > 32767 { return Err(Fault.Invalid) }
+                for _i in 0..n {
+                    flat_item(&mut r)
+                    if r.bad { return Err(Fault.Invalid) }
+                }
+            }
+            23 => {
+                skip(&mut r, 3)
+                flat_item(&mut r)
+            }
+            25 => trader_list(&mut r),
+            36 => {
+                let kind = int32(&mut r)
+                let _ = flag(&mut r)
+                skip(&mut r, 32)
+                classic_particle(&mut r, kind)
+            }
+            66 => {
+                let _ = vint(&mut r)
+                let _ = vint(&mut r)
+                flat_item(&mut r)
+            }
+            81 => advancements(&mut r),
+            84 => old_recipes(&mut r),
+            _ => return Err(Fault.Invalid),
+        }
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+// 1.13 always edits the main hand. An off-hand edit from a newer client
+// is bracketed by the same two Swap Hands actions the player can perform.
+fn flat_book(source: i32, to: i32, data: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    var converted: [u8; >..] = [11]
+    var r = reader(data, source, to, &mut converted)
+    flat_item(&mut r)
+    let _ = flag(&mut r)
+    let p = r.at
+    let hand = if source != 393 { vint(&mut r) } else { 0 }
+    if hand < 0 || hand > 1 || !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, p)
+    if to != 393 { wire.put_varint(&mut converted, hand) }
+    let swap: [u8; 11] = [24, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if hand == 1 && to == 393 {
+        out.extend(&swap)
+        cuts.push(out.len())
+        out.extend(&converted)
+        cuts.push(out.len())
+        out.extend(&swap)
+    } else { out.extend(&converted) }
+    Ok(())
+}

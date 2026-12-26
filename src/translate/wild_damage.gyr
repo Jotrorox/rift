@@ -1,0 +1,127 @@
+use wire
+
+// Hurt entity events became damage-type references in 1.19.4. The
+// order below is also the classifier for nonstandard backend IDs.
+static WILD_HURT_NAMES: [&[u8]; 11] = [
+    "generic", "thorns", "drown", "on_fire", "sweet_berry_bush", "freeze",
+    "in_fire", "lava", "hot_floor", "fireball", "unattributed_fireball",
+]
+static WILD_HURT_IDS: [i32; 11] = [16, 36, 5, 27, 35, 15, 18, 21, 17, 12, 39]
+static WILD_HURT_EVENTS: [u8; 11] = [2, 33, 36, 37, 44, 57, 37, 37, 37, 37, 37]
+
+fn wild_damage_types(t: &mut State, r: &mut Reader, sent: Field) {
+    t.serial = 0
+    if sent.kind == 0 { return }
+    let (list, n) = wild_row_list(r, sent)
+    for i in 0..WILD_HURT_NAMES.len() { t.slots[i] = -1 }
+    for _i in 0..n {
+        let row = wild_next_row(r)
+        if r.bad { return }
+        let name = wild_key(field_text(r, row.name))
+        for i in 0..WILD_HURT_NAMES.len() {
+            if t.slots[i] < 0 && wild_equal(name, WILD_HURT_NAMES[i]) { t.slots[i] = row.id }
+        }
+    }
+    if r.at != list.stop { r.bad = true; return }
+    t.serial = 1
+}
+
+fn wild_hurt(t: &State, r: &mut Reader, kind: i32) {
+    if kind == 4 || kind == 33 {
+        let entity = vint(r)
+        if kind == 33 {
+            skip(r, 4)
+            wire.put_varint(r.out, wild_packet(r.target, true, 4))
+            wire.put_varint(r.out, entity)
+            r.out.push(1)
+        } else {
+            let action = byte(r)
+            let id: i32 = if action == 1 { 33 } else { 4 }
+            wire.put_varint(r.out, wild_packet(r.target, true, id))
+            wire.put_varint(r.out, entity)
+            if action == 1 { put_bits(r.out, 0) } else { r.out.push(action) }
+        }
+    } else if kind == 24 {
+        let entity = vint(r)
+        let damage = vint(r)
+        if damage < 0 { r.bad = true }
+        let _ = vint(r)
+        let _ = vint(r)
+        if flag(r) { skip(r, 24) }
+        var event: u8 = 2
+        for i in 0..WILD_HURT_IDS.len() {
+            if damage == (if t.serial == 0 { WILD_HURT_IDS[i] } else { t.slots[i] }) { event = WILD_HURT_EVENTS[i] }
+        }
+        wire.put_varint(r.out, wild_packet(r.target, true, 28))
+        put_bits(r.out, entity as u32)
+        r.out.push(event)
+    } else {
+        let entity = int32(r)
+        let event = byte(r)
+        // The extra fire types all had the same old hurt sound. The
+        // specific 1.19.3 burning event upgrades to on_fire.
+        for i in 0..6 {
+            if event == WILD_HURT_EVENTS[i] {
+                wire.put_varint(r.out, wild_packet(r.target, true, 24))
+                wire.put_varint(r.out, entity)
+                wire.put_varint(r.out, wild_actual(t, 64, WILD_HURT_IDS[i]))
+                r.out.extend(&[0, 0, 0])
+                r.mark = r.at
+                return
+            }
+        }
+        wire.put_varint(r.out, wild_packet(r.target, true, 28))
+        put_bits(r.out, entity as u32)
+        r.out.push(event)
+    }
+    r.mark = r.at
+}
+
+// Keep just the vehicle carrying this player. An older backend may
+// encode dismounting as the final flag of the next player teleport.
+fn wild_passengers(t: &mut State, r: &mut Reader) {
+    let vehicle = vint(r)
+    var riding = false
+    for _i in 0..count(r) {
+        if vint(r) == t.player { riding = true }
+        if r.bad { return }
+    }
+    if !done(r) || t.registries == 0 { return }
+    if riding {
+        t.window = vehicle
+        if store(t, &r.bytes[0..r.at]).is_err() { r.bad = true }
+    } else if vehicle == t.window { discard(t) }
+}
+
+fn wild_dismount(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    var bytes: [u8; >..] = []
+    restore(t, &mut bytes)
+    discard(t)
+    var vehicle = reader(&mut bytes, r.source, r.target, r.out)
+    wire.put_varint(r.out, wild_packet(r.target, true, 89))
+    let _ = vint(&mut vehicle)
+    let pos = vehicle.at
+    let size = count(&mut vehicle)
+    let prefix = reserve(&mut vehicle, pos)
+    var kept: usize = 0
+    for _i in 0..size {
+        let at = vehicle.at
+        if vint(&mut vehicle) == t.player { replace(&mut vehicle, at, "") } else { kept += 1 }
+        if vehicle.bad { break }
+    }
+    finish_count(&mut vehicle, prefix, kept)
+    if !done(&vehicle) { r.bad = true } else { cuts.push(r.out.len()) }
+}
+
+fn wild_position(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    skip(r, 33)
+    let _ = vint(r)
+    let end = r.at
+    let dismount = r.source == 761 && flag(r)
+    if !done(r) { return }
+    if dismount && t.cached > 0 { wild_dismount(t, r, cuts) }
+    wire.put_varint(r.out, wild_packet(r.target, true, 60))
+    r.out.extend(&r.bytes[0..end])
+    if r.target == 761 { r.out.push(0) }
+    r.mark = r.at
+}

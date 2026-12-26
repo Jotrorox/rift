@@ -1,0 +1,171 @@
+use link.Fault
+use wire
+
+static ARMORED_DIMENSIONS: [&[u8]; 4] = [
+    "minecraft:overworld", "minecraft:overworld_caves", "minecraft:the_end", "minecraft:the_nether",
+]
+
+// Each supplied dimension list is retained in network ID order. Most
+// lists fit inside State; longer custom lists use the shared page store.
+fn armored_dimension(t: &State, r: &mut Reader) -> Result<(), Fault> {
+    let pos = r.at
+    var names: [u8; >..] = []
+    if t.slots[3] != 0 { armored_stored_dimensions(t, &mut names)? } else if t.saved.len() > ARMORED_HOLDERS { names.extend(&t.saved[ARMORED_HOLDERS..t.saved.len()]) }
+    let raw = if r.source == 766 { vint(r) } else { -1 }
+    let value = if r.source == 765 { string(r) } else { "" }
+    if r.bad { return Err(Fault.Invalid) }
+    if names.len() == 0 {
+        for j in 0..ARMORED_DIMENSIONS.len() { wire.put_string(&mut names, ARMORED_DIMENSIONS[j]) }
+    }
+    var cursor = wire.reader()
+    var i: usize = 0
+    while !cursor.bad && cursor.at < names.len() {
+        let (a, b) = wire.string(&names, &mut cursor, 32767)
+        if cursor.bad { break }
+        let key = &names[a..b]
+        if r.source == 765 && armored_equal(armored_bare(value), armored_bare(key)) {
+            replace_id(r, pos, i as i32)
+            return Ok(())
+        }
+        if r.source == 766 && raw == i as i32 {
+            flush_to(r, pos)
+            wire.put_string(r.out, key)
+            r.mark = r.at
+            return Ok(())
+        }
+        i += 1
+    }
+    Err(Fault.Invalid)
+}
+
+fn armored_join(t: &mut State, r: &mut Reader, login: bool, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if login {
+        t.player = int32(r)
+        t.slots[2] = 1
+        t.slots[0] = 0
+        t.slots[1] = 0
+        let _ = flag(r)
+        for _i in 0..count(r) { let _ = string(r); if r.bad { return Err(Fault.Invalid) } }
+        for _i in 0..3 { let _ = vint(r) }
+        for _i in 0..3 { let _ = flag(r) }
+    }
+    t.tracked.clear()
+    armored_dimension(t, r)?
+    let _ = string(r)
+    skip(r, 8)
+    let game_mode = byte(r)
+    skip(r, 1)
+    let _ = flag(r)
+    let _ = flag(r)
+    if flag(r) { let _ = string(r); skip(r, 8) }
+    let _ = vint(r)
+    let end = r.at
+    if !login { skip(r, 1) } else if r.target == 766 { replace(r, end, &[if t.immediate { 1 } else { 0 }]) } else { t.immediate = flag(r); replace(r, end, &[]) }
+    if !done(r) { return Err(Fault.Invalid) }
+    armored_reach(t, r, cuts, game_mode == 1)
+    Ok(())
+}
+
+// The old server relies on vanilla client-side reach. Tell a 1.20.6
+// client the same block and entity distances on every game-mode change.
+fn armored_reach(t: &State, r: &mut Reader, cuts: &mut [usize; >..], creative: bool) {
+    if r.target != 766 || t.slots[2] == 0 || !done(r) { return }
+    flush_to(r, r.at)
+    cuts.push(r.out.len())
+    wire.put_varint(r.out, 117)
+    wire.put_varint(r.out, t.player)
+    wire.put_varint(r.out, 2)
+    for i in 0..2 {
+        wire.put_varint(r.out, 6 + i as i32)
+        armored_u64(r.out, if i == 0 { 0x4012000000000000 } else { 0x4008000000000000 })
+        wire.put_varint(r.out, if creative { 1 } else { 0 })
+        if creative {
+            armored_u64(r.out, if i == 0 { 0x736565d2e1a7403d } else { 0x98491ef697b14584 })
+            armored_u64(r.out, if i == 0 { 0xa3f81aeb3e302542 } else { 0xae8271a8cc85cf73 })
+            armored_u64(r.out, if i == 0 { 0x3fe0000000000000 } else { 0x4000000000000000 })
+            wire.put_varint(r.out, 0)
+        }
+    }
+}
+
+static ARMORED_ATTRIBUTES: [&[u8]; 14] = [
+    "minecraft:generic.armor", "minecraft:generic.armor_toughness", "minecraft:generic.attack_damage",
+    "minecraft:generic.attack_knockback", "minecraft:generic.attack_speed", "minecraft:generic.flying_speed",
+    "minecraft:generic.follow_range", "minecraft:horse.jump_strength", "minecraft:generic.knockback_resistance",
+    "minecraft:generic.luck", "minecraft:generic.max_absorption", "minecraft:generic.max_health",
+    "minecraft:generic.movement_speed", "minecraft:zombie.spawn_reinforcements",
+]
+
+fn armored_attribute(name: &[u8]) -> i32 {
+    for i in 0..ARMORED_ATTRIBUTES.len() {
+        if armored_equal(armored_bare(ARMORED_ATTRIBUTES[i]), armored_bare(name)) { return i as i32 }
+    }
+    -1
+}
+
+fn armored_attributes(r: &mut Reader) {
+    let _ = vint(r)
+    let pos = r.at
+    let total = count(r, 65536)
+    let header = reserve(r, pos)
+    var kept: usize = 0
+    for _i in 0..total {
+        let start = r.at
+        let id = if r.source == 765 { armored_attribute(string(r)) } else { vint(r) }
+        let mapped = armored_map(r, ArmoredSet.Attribute, id)
+        let data = r.at
+        skip(r, 8)
+        for _j in 0..count(r, 65536) {
+            skip(r, 24)
+            if byte(r) > 2 || r.bad { r.bad = true; return }
+        }
+        if r.bad { return }
+        if mapped < 0 {
+            replace(r, start, &[])
+            continue
+        }
+        flush_to(r, start)
+        if r.target == 765 { wire.put_string(r.out, ARMORED_ATTRIBUTES[mapped as usize]) } else { wire.put_varint(r.out, mapped) }
+        r.mark = data
+        kept += 1
+    }
+    finish_count(r, header, kept)
+}
+
+fn armored_effect(r: &mut Reader, add: bool) {
+    let _ = vint(r)
+    let _ = armored_id(r, ArmoredSet.Effect)
+    if !add { return }
+    let pos = r.at
+    if r.source == 765 {
+        let amp = byte(r)
+        replace_id(r, pos, amp as i32)
+    } else {
+        let amp = vint(r)
+        replace(r, pos, &[amp.max(0).min(255) as u8])
+    }
+    let _ = vint(r)
+    let start = r.at
+    let flags = byte(r)
+    if r.target == 765 { replace(r, start, &[flags & 7, 0]) } else {
+        let at = r.at
+        if flag(r) { nbt(r) }
+        replace(r, at, &[])
+    }
+}
+
+fn armored_window_data(t: &State, r: &mut Reader) {
+    let window = byte(r)
+    let key = int16(r)
+    let start = r.at
+    let value = int16(r) as i16 as i32
+    if t.window != window as i32 { return }
+    var mapped = value
+    if t.selected == 9 && (key == 1 || key == 2) {
+        let raw = value - (if r.source == 765 { 0 } else { 1 })
+        mapped = armored_map(r, ArmoredSet.Effect, raw) + (if r.target == 765 { 0 } else { 1 })
+    } else if t.selected == 13 && key >= 4 && key <= 6 {
+        mapped = armored_map(r, ArmoredSet.Enchantment, value)
+    }
+    if mapped != value { replace(r, start, &[(mapped >> 8) as u8, mapped as u8]) }
+}

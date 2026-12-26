@@ -1,0 +1,169 @@
+// Two statically allocated tasks alternate as the active interpreter. The
+// other owns a fresh candidate only while a reload is pending. A rejected
+// candidate can neither disturb live Lua closures nor replace their timers.
+use config
+use plugins
+use exec.event
+use fmt
+use lua
+use lua.HostValue
+use os.clock
+use os.file
+use os.stdio
+use presentation
+use str
+
+pub static var READY: u8 = 0
+static var STARTER: u32 = 0
+static var OWNER: u32 = 0
+
+pub async fn configured() -> bool {
+    STARTER = event.me()
+    while READY == 0 { await event.pending() }
+    READY == 1
+}
+
+fn bad(what: &[u8]) -> bool {
+    if config.LAST_ERROR.len() == 0 {
+        config.LAST_ERROR.extend(&what[0..what.len().min(512)])
+        fmt.eprintln("rift: error: configuration: {}", &config.LAST_ERROR)
+    }
+    false
+}
+
+fn problem(what: &[u8], name: &[u8]) -> bool {
+    let message = fmt.text(n = 512, "{} '{}'", what, name)
+    bad(message.bytes())
+}
+
+fn output(bytes: &[u8]) { if bytes.len() > 0 { stdio.out(bytes) } }
+
+fn error(msg: &[u8]) -> lua.Error {
+    var e = lua.Error { line: 0, message: [] }
+    e.message.extend(&msg[0..msg.len().min(256)])
+    e
+}
+
+fn is_nil(v: HostValue) -> bool { match v { HostValue.Nil => true, _ => false } }
+fn is_function(m: &lua.VM, v: HostValue) -> bool {
+    match lua.value_type(m, v) { Ok(t) => t[0] == b'f', Err(_) => false }
+}
+fn is_table(m: &lua.VM, v: HostValue) -> bool {
+    match lua.value_type(m, v) { Ok(t) => t[0] == b't' && t[1] == b'a', Err(_) => false }
+}
+
+fn put(m: &mut lua.VM, t: HostValue, name: &[u8], value: &[u8]) -> Result<(), lua.Error> {
+    let s = lua.new_string(m, value)?
+    lua.set_field(m, t, name, s)
+}
+
+// The CLI uses this mode to validate without running services or
+// publishing state. It shares the startup VM's data stacks.
+pub static var CHECK_ONLY: bool = false
+
+fn prepare(m: &mut lua.VM, rt: &mut Runtime, check_only: bool) -> bool {
+    config.LAST_ERROR.clear()
+    var source: [u8; >..] = []
+    var stamp = config.PUBLISHED_STAMP
+    if config.PENDING && config.REQUEST != config.Request.Read {
+        source.extend(&config.SOURCE)
+    } else {
+        stamp = match read_source(&config.PATH, &mut source) {
+            Some(st) => st,
+            None => return problem("cannot read configuration (expected a regular file up to 256 KiB)", &config.PATH),
+        }
+    }
+    begin()
+    var out: [u8; >..] = []
+    let valid = match load(m, rt, &source, &mut out) {
+        Ok(ok) => ok,
+        Err(e) => {
+            let msg = fmt.text(n = 512, "line {}: {}", e.line, &e.message)
+            bad(msg.bytes())
+        }
+    }
+    output(&out)
+    if check_only && valid { return true }
+    if !valid || config.REQUEST == config.Request.Validate {
+        revert()
+        return valid
+    }
+    if config.REQUEST == config.Request.Write && (!config.unchanged() || file.write_atomic_mode(&config.PATH, &source, 0x180).is_err()) {
+        revert()
+        return bad("could not save the validated configuration")
+    }
+    if config.REQUEST == config.Request.Write {
+        stamp = file.stamp(&config.PATH).unwrap_or(file.Stamp { mtime: 0, size: 0 })
+    }
+    config.PUBLISHED_STAMP = stamp
+    commit(rt)
+    config.REVISION += 1
+    true
+}
+
+fn retire(m: &mut lua.VM) {
+    var out: [u8; >..] = []
+    let _ = lua.close(m, &mut out)
+    output(&out)
+}
+
+// Both tasks have their own VM storage. Ready is signalled only after the
+// complete configuration has been checked and the worker is ready for hooks.
+// Keep each VM constructor in its own task. A pooled or shared async
+// constructor would give both interpreters the same growing arrays.
+pub async fn run(path: [u8; ..1024]) {
+    config.set_path(&path)
+    config.WORKERS |= event.me()
+    if !CHECK_ONLY { spawn standby() }
+    loop {
+        while READY != 0 && (!config.PENDING || OWNER == event.me()) { await event.pending() }
+        var vm = lua.create()
+        await worker(&mut vm)
+        retire(&mut vm)
+        if READY == 2 || CHECK_ONLY { return }
+    }
+}
+
+async fn standby() {
+    config.WORKERS |= event.me()
+    loop {
+        while !config.PENDING || OWNER == event.me() { await event.pending() }
+        var vm = lua.create()
+        await worker(&mut vm)
+        retire(&mut vm)
+    }
+}
+
+async fn worker(m: &mut lua.VM) {
+    var rt = runtime()
+    var ok = prepare(m, &mut rt, CHECK_ONLY)
+    if READY == 0 && ok {
+        ok = await plugins.start(CHECK_ONLY, &rt.names[0..rt.ncommands], &rt.plugins[0..rt.nplugins])
+    }
+    let activate = ok && !CHECK_ONLY && config.REQUEST != config.Request.Validate
+    if activate {
+        OWNER = event.me()
+        config.observe(0, rt.counts[LOCAL_EVENT] > 0)
+        plugins.augment()
+        plugins.bind(rt.counts[MESSAGE] > 0)
+        presentation.listen()
+        event.wake_set(config.WORKERS)
+    }
+    if READY == 0 {
+        READY = if ok { 1 } else { 2 }
+        event.wake_set(STARTER)
+    } else {
+        if activate { fmt.eprintln("rift: reloaded configuration, revision {}", config.REVISION) }
+        config.complete(ok)
+    }
+    if !activate { return }
+    while OWNER == event.me() {
+        if poll(m, &mut rt) {
+            event.wake_set(OWNER)
+        } else if let Some(deadline) = next_deadline(&rt) {
+            let now = clock.monotonic_us()
+            if now >= deadline { event.wake_set(OWNER) } else { event.schedule(event.now() +% (deadline - now).min(1000000000) as u32) }
+        }
+        await event.pending()
+    }
+}

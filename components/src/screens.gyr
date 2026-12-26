@@ -1,0 +1,47 @@
+// Adapt structured WIT records to the presentation services shared by Lua
+// and Wasm. The proxy validates the final display against the player's client.
+use component_io as ipc
+use encoding.json
+use wasm
+use wasm.wasi
+
+fn optional_text(v: wasi.Value) -> Result<(), wasm.Error> {
+    match wasi.payload(v)? {
+        Some(t) => text_field(t)?,
+        None => ipc.bytes(&mut OUT, ""),
+    }
+    Ok(())
+}
+
+fn title(v: wasi.Value) -> Result<(), wasm.Error> {
+    optional_text(wasi.field(v, "title")?)?
+    optional_text(wasi.field(v, "subtitle")?)?
+    let names: [&[u8]; 3] = ["fade-in", "stay", "fade-out"]
+    for field in &names { ipc.number(&mut OUT, wasi.signed(wasi.field(v, field)?)? as u32) }
+    Ok(())
+}
+
+fn boss(v: wasi.Value) -> Result<(), wasm.Error> {
+    let bar = match wasi.payload(v)? {
+        Some(value) => value,
+        None => { ipc.bytes(&mut OUT, ""); return Ok(()) }
+    }
+    var buf: [u8; 24576] = [0; 24576]
+    var writer = json.writer(&mut buf)
+    var text: [u8; >..] = []
+    encode_text(wasi.field(bar, "text")?, &mut text)?
+    let progress = wasi.float(wasi.field(bar, "progress")?)?
+    if !(progress >= 0.0 && progress <= 1.0) { return Err(wasm.Error.Host) }
+    writer.begin_object()
+    writer.key("text").str(&text)
+    writer.key("progress").float(progress)
+    writer.key("color").str(wasi.text(wasi.field(bar, "color")?)?)
+    writer.key("style").str(wasi.text(wasi.field(bar, "style")?)?)
+    writer.key("darken_screen").boolean(wasi.boolean(wasi.field(bar, "darken-sky")?)?)
+    writer.key("play_music").boolean(wasi.boolean(wasi.field(bar, "play-music")?)?)
+    writer.key("create_fog").boolean(wasi.boolean(wasi.field(bar, "create-fog")?)?)
+    writer.end()
+    let n = match writer.finish() { Ok(n) => n, Err(_) => return Err(wasm.Error.Limit) }
+    ipc.bytes(&mut OUT, &buf[0..n])
+    Ok(())
+}

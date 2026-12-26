@@ -1,0 +1,315 @@
+// One immutable launch specification and one live record per backend slot.
+// Only the supervisor owns the child and its stdin. Other tasks change the
+// requested state, reserve capacity and enqueue complete console lines.
+use config
+use fmt
+use hal.timer
+use os
+use os.clock
+use os.file
+
+const MAX: usize = config.MAX_BACKENDS
+const DAY: usize = 86400000
+const MAX_ARGS: usize = 16384
+const MAX_LAYERS: usize = 4096
+const MAX_LINE: usize = 512
+const MAX_QUEUE: usize = 4096
+
+enum Storage { Persistent, Disposable, Ephemeral }
+
+struct Policy {
+    autostart: bool,
+    wake: bool,
+    inherit: bool,
+    idle_ms: usize,
+    keep_ms: usize,
+    start_ms: usize,
+    stop_ms: usize,
+    retry_ms: usize,
+    retries: usize,
+    storage: Storage,
+}
+
+struct Group {
+    first: usize,
+    slots: usize,
+    initial: usize,
+    scale: bool,
+    minimum: usize,
+    spare: usize,
+    capacity: usize,
+    percent: usize,
+    cooldown_ms: usize,
+    queue_threshold: usize,
+    fill: bool,
+}
+
+const SOLO: Group = Group { first: 0, slots: 0, initial: 0, scale: false, minimum: 0, spare: 0, capacity: 0, percent: 0, cooldown_ms: 0, queue_threshold: 0, fill: false }
+
+struct Recipe {
+    name: [u8; ..32],
+    jar: [u8; ..1024],
+    layers: [u8; ..MAX_LAYERS],
+    plugins: [u8; ..MAX_LAYERS],
+    map: [u8; ..1024],
+    eula: bool,
+}
+const NO_RECIPE: Recipe = Recipe { name: [], jar: [], layers: [], plugins: [], map: [], eula: false }
+
+struct Spec {
+    name: [u8; ..32],
+    address: [u8; ..47],
+    directory: [u8; ..1024],
+    argv: [u8; ..MAX_ARGS],  // NUL-terminated arguments, then KEY=VALUE entries.
+    env_start: usize,
+    stop: [u8; ..MAX_LINE],
+    policy: Policy,
+    group: Group,
+    recipe: Recipe,
+    limits: Limits,
+}
+
+const NONE: Spec = Spec {
+    name: [], address: [], directory: [], argv: [], env_start: 0, stop: [], recipe: NO_RECIPE, group: SOLO, limits: UNLIMITED,
+    policy: Policy { autostart: false, wake: false, inherit: false, idle_ms: 0, keep_ms: 0, start_ms: 0, stop_ms: 0, retry_ms: 0, retries: 0, storage: Storage.Persistent },
+}
+
+static var LIVE: [Spec; MAX] = [NONE; MAX]
+static var NEXT: [Spec; MAX] = [NONE; MAX]
+static var CONFIGURED: bool = false
+
+enum State { Stopped, Starting, Running, Stopping, Failed }
+struct Server {
+    state: State,
+    active: bool,          // registered member of a group, or named server
+    disabled: bool,        // manual stop prevents automatic wake
+    stopping: bool,        // orderly stop requested
+    start: bool,           // pending start, also set for a restart after stop
+    deadline: u64,         // includes staging, process launch and readiness
+    pid: i32,
+    reservations: usize,   // includes players and pending connections
+    players: usize,
+    empty_since: u64,
+    attempts: usize,
+    retry_at: u64,
+    error: [u8; ..192],
+    console: [u8; ..MAX_QUEUE],
+    workdir: [u8; ..1024],
+    temporary: bool,
+    limited: bool,
+    removing: bool,
+    // The following two fields only apply to the first slot of a group.
+    paused: bool,
+    scale_at: u64,
+    waiting: usize,
+}
+
+const DOWN: Server = Server {
+    state: State.Stopped, active: false, disabled: false, stopping: false, start: false, deadline: 0, pid: 0,
+    reservations: 0, players: 0, empty_since: 0, attempts: 0, retry_at: 0, error: [], console: [], workdir: [], temporary: false, limited: false, removing: false,
+    paused: false, scale_at: 0, waiting: 0,
+}
+
+static var SERVERS: [Server; MAX] = [DOWN; MAX]
+static var CLOSING: bool = false
+static var WORKERS: usize = 0
+
+fn now_ms() -> u64 { clock.monotonic_us() / 1000 }
+
+// Existing processes are never redefined on reload. Configure compares
+// against the live specs, so a failed load cannot touch worker state.
+pub fn commit() {
+    if CONFIGURED { return }
+    for i in 0..config.NBACKENDS {
+        if NEXT[i].name.len() == 0 { continue }
+        LIVE[i] = NEXT[i]
+        let g = LIVE[i].group
+        if g.slots == 0 || i < g.first + g.initial { activate(i, g.scale) }
+    }
+    EXPORTED = NEXT_EXPORT
+    STATE = NEXT_STATE
+    BACKUP = NEXT_BACKUP
+    CONFIGURED = true
+}
+
+pub fn owns(i: usize) -> bool { i < MAX && LIVE[i].name.len() != 0 }
+
+pub fn registered(i: usize) -> bool { i < config.NBACKENDS && (!owns(i) || SERVERS[i].active) }
+
+fn paused(i: usize) -> bool {
+    let g = LIVE[i].group
+    g.slots > 0 && SERVERS[g.first].paused
+}
+
+fn exhausted(i: usize) -> bool { SERVERS[i].state == State.Failed && SERVERS[i].retry_at == 0 }
+
+// A stopped backend with start_on_connect is available even when a TCP
+// health check could not possibly connect to it yet.
+pub fn eligible(i: usize) -> bool {
+    if CLOSING || i >= config.NBACKENDS || i == OWNER { return false }
+    if delegated(i) { return remote_status(i) >= SLEEPING }
+    if !owns(i) { return true }
+    let s = &SERVERS[i]
+    if !s.active || s.disabled || s.stopping || paused(i) || s.state == State.Failed || s.state == State.Stopping { return false }
+    s.state == State.Running || s.state == State.Starting || s.start || LIVE[i].policy.wake
+}
+
+fn activate(i: usize, start: bool) {
+    SERVERS[i].active = true
+    SERVERS[i].disabled = false
+    SERVERS[i].start = start || LIVE[i].policy.autostart
+    SERVERS[i].attempts = 0
+    SERVERS[i].retry_at = 0
+    SERVERS[i].error = []
+    SERVERS[i].state = State.Stopped
+}
+
+// Cancelling a wait (e.g. the player closed a transfer screen) calls
+// close automatically. Success hands the reservation to the session.
+affine struct Reservation { slot: usize }
+
+fn close(pending: Reservation) {
+    let Reservation { slot } = pending
+    release(slot, false)
+}
+
+// Reserve *before* waiting so neither the scaler nor an operator can stop
+// a server between readiness and a Minecraft login completing.
+pub async fn reserve(i: usize) -> bool {
+    if !eligible(i) { return false }
+    if !owns(i) && !delegated(i) { return true }
+    SERVERS[i].reservations += 1
+    let pending = Reservation { slot: i }
+    if delegated(i) {
+        // Even a warm game needs a fresh grant for this exact admission.
+        // Earlier replies can only acknowledge earlier demand snapshots.
+        let version = changed(i)
+        let deadline = now_ms() + WAIT_MS
+        while eligible(i) && now_ms() < deadline {
+            if REMOTE[i].reply >= version && remote_status(i) == SERVING {
+                let Reservation { slot: _ } = pending
+                return true
+            }
+            await timer.after(10.ms())
+        }
+        close(pending)
+        return false
+    }
+    if SERVERS[i].state == State.Stopped { SERVERS[i].start = true }
+    let deadline = now_ms() + LIVE[i].policy.start_ms as u64 + 250
+    while eligible(i) && now_ms() < deadline {
+        if SERVERS[i].state == State.Running {
+            let Reservation { slot: _ } = pending
+            return true
+        }
+        if SERVERS[i].state == State.Failed { break }
+        await timer.after(20.ms())
+    }
+    close(pending)
+    false
+}
+
+pub fn joined(i: usize) {
+    if owns(i) || delegated(i) { SERVERS[i].players += 1 }
+    if delegated(i) { let _ = changed(i) }
+}
+
+pub fn release(i: usize, was_joined: bool) {
+    if !owns(i) && !delegated(i) { return }
+    if delegated(i) { let _ = changed(i) }
+    let s = &mut SERVERS[i]
+    if was_joined && s.players > 0 { s.players -= 1 }
+    if s.reservations > 0 { s.reservations -= 1 }
+    if s.reservations == 0 { s.empty_since = now_ms() }
+}
+
+async fn run_workers() {
+    if BACKUP.directory.len() == 0 { await start_workers(); return }
+    match backup_lock() {
+        Ok(lock) => {
+            await start_workers()
+            while WORKERS > 0 { await timer.after(10.ms()) }
+            let _ = file.close(lock)
+        }
+        Err(e) => fmt.eprintln("rift: cannot exclusively lock backup repository: {}", os.strerror(e)),
+    }
+}
+
+async fn start_workers() {
+    if CLOSING { return }
+    var scaling = false
+    for i in 0..config.NBACKENDS {
+        if !owns(i) { continue }
+        if LIVE[i].group.scale { scaling = true }
+        let needs_lock = guarded(i)
+        if needs_lock { CLAIMING += 1 }
+        match spawn supervise(i, needs_lock) {
+            Ok(_) => { WORKERS += 1 }
+            Err(_) => {
+                SERVERS[i].state = State.Failed
+                SERVERS[i].disabled = true
+                record(i, "no space for a server task")
+                CLOSING = true
+                while WORKERS > 0 { await timer.after(10.ms()) }
+                return
+            }
+        }
+    }
+    while CLAIMING > 0 { await timer.after(5.ms()) }
+    // Restore recovery may rename a world. Acquire every controller
+    // lock before allowing it to touch any game directory.
+    if CLAIM_FAILED || BACKUP.directory.len() != 0 && !load_backups() {
+        CLOSING = true
+        while WORKERS > 0 { await timer.after(10.ms()) }
+        return
+    }
+    if BACKUP.directory.len() != 0 { spawn backup_worker(); WORKERS += 1 }
+    STARTUP = 1
+    while (scaling || STATE.len() > 0) && !CLOSING {
+        let now = now_ms()
+        for i in 0..config.NBACKENDS {
+            let g = LIVE[i].group
+            if g.scale && g.first == i && !SERVERS[i].paused && now >= SERVERS[i].scale_at {
+                scale(g, now)
+            }
+        }
+        await timer.after(100.ms())
+    }
+    if STATE.len() > 0 {
+        while WORKERS > 0 { await timer.after(10.ms()) }
+    }
+}
+
+// Stop in parallel. Each worker applies its own deadline, forcibly ends
+// the group if necessary, then reaps the child before it counts down.
+pub async fn shutdown() {
+    CLOSING = true
+    while WORKERS > 0 || !DONE && STARTUP == 1 { await timer.after(10.ms()) }
+}
+
+pub fn running(i: usize) -> bool {
+    if delegated(i) { return remote_status(i) == SERVING }
+    owns(i) && SERVERS[i].state == State.Running
+}
+
+pub fn group_name(i: usize) -> [u8; ..32] {
+    if owns(i) && LIVE[i].group.slots > 0 { return LIVE[LIVE[i].group.first].name }
+    var empty: [u8; ..32] = []
+    empty
+}
+
+pub fn capacity(i: usize) -> usize { if owns(i) { LIVE[i].group.capacity } else { 0 } }
+
+pub fn group_base(i: usize) -> usize {
+    if owns(i) && LIVE[i].group.slots > 0 { LIVE[i].group.first } else { i }
+}
+
+// Configuration consumers can calculate a group/queue identity before
+// commit without seeing values from the previous revision.
+pub fn candidate_capacity(i: usize) -> usize {
+    if i < MAX { NEXT[i].group.capacity } else { 0 }
+}
+
+pub fn candidate_group_base(i: usize) -> usize {
+    if i < MAX && NEXT[i].group.slots > 0 { NEXT[i].group.first } else { i }
+}

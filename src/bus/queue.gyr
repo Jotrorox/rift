@@ -1,0 +1,184 @@
+// The executor is the sole owner. A publication stores the payload once.
+// Queue entries and a write in progress each own one reference. Page and
+// message IDs use zero as a sentinel. Pages come from BSS on first use and
+// then from a free list. The pool bounds all subscribers' memory together.
+use bytes
+use exec.event
+use mem
+use os.sys
+
+const PAGE_SIZE: usize = 2048
+const PAGES: usize = 8192
+const MESSAGES: usize = 2048
+const SUBSCRIPTIONS: usize = 256
+pub const PEERS: usize = 8
+
+struct Page { bytes: [u8; PAGE_SIZE], next: usize }
+static var DATA: [Page; PAGES + 1] = [Page { bytes: [0; PAGE_SIZE], next: 0 }; PAGES + 1]
+static var UNUSED: usize = 1
+static var RECYCLED: usize = 0
+static var OCCUPIED: usize = 0
+
+struct Message {
+    refs: usize, first: usize, size: usize,
+    subject: [u8; ..SUBJECT], reply: [u8; ..SUBJECT], principal: [u8; ..NAME],
+}
+const EMPTY: Message = Message { refs: 0, first: 0, size: 0, subject: [], reply: [], principal: [] }
+static var M: [Message; MESSAGES + 1] = [EMPTY; MESSAGES + 1]
+static var CURSOR: usize = 0
+
+fn store(subject: &[u8], reply: &[u8], principal: &[u8], payload: &[u8]) -> usize {
+    if payload.len() > (PAGES - OCCUPIED) * PAGE_SIZE { return 0 }
+    for _ in 0..MESSAGES {
+        CURSOR = (CURSOR % MESSAGES) + 1
+        if M[CURSOR].refs != 0 { continue }
+        let m = &mut M[CURSOR]
+        m.refs = 1
+        m.subject.clear()
+        m.subject.extend(subject)
+        m.reply.clear()
+        m.reply.extend(reply)
+        m.principal.clear()
+        m.principal.extend(principal)
+        m.size = payload.len()
+        m.first = 0
+        var end = payload.len()
+        // Prepend pages, starting with the possibly short final page.
+        while end > 0 {
+            let at = if RECYCLED != 0 {
+                let p = RECYCLED
+                RECYCLED = DATA[p].next
+                p
+            } else {
+                UNUSED += 1
+                UNUSED - 1
+            }
+            OCCUPIED += 1
+            let begin = ((end - 1) / PAGE_SIZE) * PAGE_SIZE
+            for i in begin..end { DATA[at].bytes[i - begin] = payload[i] }
+            DATA[at].next = m.first
+            m.first = at
+            end = begin
+        }
+        return CURSOR
+    }
+    0
+}
+
+fn release(id: usize) {
+    M[id].refs -= 1
+    if M[id].refs != 0 { return }
+    var page = M[id].first
+    while page != 0 {
+        let next = DATA[page].next
+        DATA[page].next = RECYCLED
+        RECYCLED = page
+        OCCUPIED -= 1
+        page = next
+    }
+}
+
+fn append_payload(id: usize, out: &mut [u8; >..]) {
+    var page = M[id].first
+    var remaining = M[id].size
+    while page != 0 {
+        let len = remaining.min(PAGE_SIZE)
+        out.extend(&DATA[page].bytes[0..len])
+        remaining -= len
+        page = DATA[page].next
+    }
+}
+
+fn copy_to(id: usize, out: &mut mem.Buffer<u8>) -> bool {
+    if mem.try_reserve(out, M[id].size).is_err() { return false }
+    var page = M[id].first
+    var remaining = M[id].size
+    while page != 0 {
+        let len = remaining.min(PAGE_SIZE)
+        if mem.try_extend(out, &DATA[page].bytes[0..len]).is_err() { return false }
+        remaining -= len
+        page = DATA[page].next
+    }
+    true
+}
+
+struct Queue {
+    messages: [u16; CAPACITY],
+    head: usize, size: usize, owner: u32,
+}
+const NO_QUEUE: Queue = Queue { messages: [0; CAPACITY], head: 0, size: 0, owner: 0 }
+
+fn push(q: &mut Queue, id: usize) -> bool {
+    if q.size == LIVE.capacity { return false }
+    q.messages[(q.head + q.size) % CAPACITY] = id as u16
+    q.size += 1
+    M[id].refs += 1
+    if q.owner != 0 { event.wake_set(q.owner) }
+    true
+}
+
+// Move one reference from the queue to the caller.
+fn pop(q: &mut Queue) -> Option<usize> {
+    if q.size == 0 { return None }
+    let id = q.messages[q.head]
+    q.head = (q.head + 1) % CAPACITY
+    q.size -= 1
+    Some(id as usize)
+}
+
+fn clear(q: &mut Queue) {
+    while let Some(id) = pop(q) { release(id) }
+}
+
+struct Interest { filter: Filter, id: u64, served: u64 }
+const NO_INTEREST: Interest = Interest { filter: NO_FILTER, id: 0, served: 0 }
+struct Subscription { interest: Interest, messages: Queue, script: bool, dynamic: bool, slow: bool }
+const NO_SUB: Subscription = Subscription { interest: NO_INTEREST, messages: NO_QUEUE, script: false, dynamic: false, slow: false }
+static var SUBS: [Subscription; SUBSCRIPTIONS] = [NO_SUB; SUBSCRIPTIONS]
+static var USED: usize = 0
+static var SUB_ID: u64 = 0
+pub static var REVISION: u64 = 0
+
+fn subscribe(filter: &Filter, script: bool, owner: u32) -> Option<usize> {
+    for i in 0..SUBSCRIPTIONS {
+        if SUBS[i].interest.id != 0 { continue }
+        // Old peer interest can briefly outlive a restarted process. Start
+        // each process in a fresh ID range, keeping zero for peer commands.
+        if SUB_ID == 0 {
+            var seed: [u8; 8] = [0; 8]
+            sys.random(&mut seed)
+            SUB_ID = bytes.get_u64be(&seed, 0)
+        }
+        SUB_ID +%= 1
+        if SUB_ID == 0 { SUB_ID = 1 }
+        SUBS[i] = NO_SUB
+        SUBS[i].interest.id = SUB_ID
+        SUBS[i].interest.filter = filter
+        SUBS[i].script = script
+        SUBS[i].messages.owner = owner
+        USED = USED.max(i + 1)
+        if !filter.local { REVISION += 1 }
+        return Some(i)
+    }
+    None
+}
+
+fn unsubscribe(i: usize) {
+    clear(&mut SUBS[i].messages)
+    if !SUBS[i].interest.filter.local { REVISION += 1 }
+    SUBS[i].interest.id = 0
+    while USED > 0 && SUBS[USED - 1].interest.id == 0 { USED -= 1 }
+}
+
+fn enqueue(i: usize, id: usize) -> bool {
+    let sub = &mut SUBS[i]
+    if sub.slow { return false }
+    if push(&mut sub.messages, id) { return true }
+    SLOW += 1
+    clear(&mut sub.messages)
+    if sub.script { return push(&mut sub.messages, id) }
+    sub.slow = true
+    if !sub.interest.filter.local { REVISION += 1 }
+    event.wake_set(sub.messages.owner)
+    false
+}

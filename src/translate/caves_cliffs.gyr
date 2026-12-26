@@ -1,0 +1,194 @@
+// 1.16.5 and 1.17 split several multi-action packets and replace
+// transaction acknowledgements with ping and pong.
+use link.Fault
+use wire
+
+static CAVES_BORDER: [i32; 6] = [68, 67, 66, 32, 69, 70]
+static CAVES_COMBAT: [i32; 3] = [52, 51, 53]
+static CAVES_TITLE: [i32; 6] = [89, 87, 65, 90, 16, 16]
+
+fn caves_joined(r: &mut Reader, old: i32, parts: &[i32], id: i32) -> Result<(), Fault> {
+    let up = r.source == 754
+    var action = if up { vint(r) as usize } else { id_index(parts, id) }
+    if r.bad || action >= parts.len() { return Err(Fault.Invalid) }
+    let body = r.at
+    if old == 61 {
+        match action {
+            0 => skip(r, 8),
+            1 => { skip(r, 16); vlong(r) }
+            2 => skip(r, 16),
+            3 => {
+                skip(r, 32)
+                vlong(r)
+                for _i in 0..3 { let _ = vint(r) }
+            }
+            _ => { let _ = vint(r) }
+        }
+    } else if old == 49 {
+        if action > 0 { let _ = vint(r); skip(r, 4) }
+        if action == 2 { let _ = string(r, 262144) }
+    } else if action < 3 {
+        let _ = string(r, 262144)
+    } else if action == 3 {
+        skip(r, 12)
+    } else if !up && flag(r) { action = 5 }
+    if !done(r) { return Err(Fault.Invalid) }
+    wire.put_varint(r.out, if up { parts[action] } else { old })
+    if !up { wire.put_varint(r.out, action as i32) }
+    if old == 79 && action >= 4 {
+        if up { r.out.push(if action == 5 { 1 } else { 0 }) }
+    } else { r.out.extend(&r.bytes[body..r.at]) }
+    Ok(())
+}
+
+fn caves_length(r: &mut Reader, unit: usize) -> usize {
+    let pos = r.at
+    let n = if r.source >= 755 { vint(r) } else { int32(r) }
+    if r.bad || n < 0 || n as usize > (r.end - r.at) / unit { r.bad = true; return 0 }
+    if r.target >= 755 { replace_id(r, pos, n) } else {
+        flush_to(r, pos)
+        put_bits(r.out, n as u32)
+        r.mark = r.at
+    }
+    n as usize
+}
+
+fn caves_pack_request(r: &mut Reader) {
+    let _ = string(r)
+    let _ = string(r, 40)
+    let pos = r.at
+    if r.source == 755 {
+        let _ = flag(r)
+        if flag(r) { let _ = string(r, 262144) }
+        replace(r, pos, &[])
+    } else { replace(r, pos, &[0, 0]) }
+}
+
+fn caves_removals(t: &mut State, r: &mut Reader, dest: i32, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let n = if r.source == 755 { 1 } else { count(r, 16384) }
+    for i in 0..n {
+        let id = vint(r)
+        if r.bad { return Err(Fault.Invalid) }
+        if i > 0 { cuts.push(r.out.len()) }
+        wire.put_varint(r.out, dest)
+        if r.target == 754 { r.out.push(1) }
+        wire.put_varint(r.out, id)
+        untrack(t, id)
+    }
+    if done(r) { Ok(()) } else { Err(Fault.Invalid) }
+}
+
+fn caves_sections(r: &mut Reader, dest: i32) -> Result<(), Fault> {
+    let section = caves_long(r)
+    let _ = flag(r)
+    if r.bad { return Err(Fault.Invalid) }
+    let drop = r.target == 754 && (section & 1048575) >= 16
+    if drop { r.suppress = true } else { wire.put_varint(r.out, dest) }
+    for _i in 0..count(r, 4096) {
+        let start = r.at
+        let value = read_long(r)
+        if r.bad || value < 0 || value > 2147483647 { return Err(Fault.Invalid) }
+        let state = caves_block_state_id(r.source, (value >> 12) as i32)
+        if state < 0 { return Err(Fault.Invalid) }
+        replace_id(r, start, (state << 12) | (value as i32 & 4095))
+    }
+    caves_finish(r)
+}
+
+fn caves_light_old(t: &State, r: &mut Reader, dest: i32) -> Result<(), Fault> {
+    let x = vint(r)
+    let z = vint(r)
+    var light = CavesLight { trust: false, sky: [0; 258], block: [0; 258] }
+    caves_read_light(r, &mut light)
+    if !done(r) { return Err(Fault.Invalid) }
+    wire.put_varint(r.out, dest)
+    wire.put_varint(r.out, x)
+    wire.put_varint(r.out, z)
+    caves_put_light(r, &light, if r.source == 755 { t.slots[1] } else { 0 })
+    Ok(())
+}
+
+fn caves_cliffs(t: &mut State, r: &mut Reader, down: bool, id: i32, kind: i32, dest: i32, cuts: &mut [usize; >..], scratch: &mut [u8; >..<]) -> Result<(), Fault> {
+    if down {
+        if r.source == 754 {
+            match id {
+                17 => { return caves_transaction(t, r, true, cuts, scratch) }
+                42 => { return Ok(()) }
+                49 => { return caves_joined(r, 49, &CAVES_COMBAT, id) }
+                61 => { return caves_joined(r, 61, &CAVES_BORDER, id) }
+                79 => { return caves_joined(r, 79, &CAVES_TITLE, id) }
+                _ => {}
+            }
+        } else {
+            match id {
+                5 => { return Ok(()) }
+                16 | 65 | 87 | 89 | 90 => { return caves_joined(r, 79, &CAVES_TITLE, id) }
+                32 | 66 | 67 | 68 | 69 | 70 => { return caves_joined(r, 61, &CAVES_BORDER, id) }
+                48 => { return caves_transaction(t, r, true, cuts, scratch) }
+                51 | 52 | 53 => { return caves_joined(r, 49, &CAVES_COMBAT, id) }
+                _ => {}
+            }
+        }
+    } else if r.source == 754 && id == 7 || r.source == 755 && id == 29 {
+        return caves_transaction(t, r, false, cuts, scratch)
+    }
+    if dest < 0 { return Err(Fault.Invalid) }
+    if t.backend == 754 && (down && (kind == 19 || kind == 20 || kind == 22) || !down && (kind == 8 || kind == 9)) {
+        return caves_menu(t, r, down, kind, dest, scratch)
+    }
+    if !down {
+        wire.put_varint(r.out, dest)
+        match kind {
+            5 => caves_settings(r),
+            8 => caves_click(t, r),
+            11 => { slot(r); let _ = flag(r); let _ = vint(r) }
+            40 => { skip(r, 2); slot(r) }
+            _ => { r.at = r.end }
+        }
+        return caves_finish(r)
+    }
+    match kind {
+        34 => { return caves_chunk_old(t, r, dest, cuts, scratch) }
+        36 => { return caves_effect(r, dest) }
+        37 => { return caves_light_old(t, r, dest) }
+        39 => { return caves_map(t, r, dest, scratch) }
+        58 => { return caves_removals(t, r, dest, cuts) }
+        63 => { return caves_sections(r, dest) }
+        102 => { return caves_tags(r, dest) }
+        _ => {}
+    }
+    wire.put_varint(r.out, dest)
+    match kind {
+        0 | 2 => caves_spawn(t, r, kind),
+        7 => client_packet(t, r, 3, cuts),
+        8 | 11 | 12 => caves_block(r, kind),
+        10 => {
+            skip(r, 8)
+            if byte(r) == 1 { let _ = caves_legacy_tag(r, false) } else { nbt(r, true) }
+        }
+        20 | 22 | 23 | 40 | 80 | 98 | 101 => caves_items(t, r, kind),
+        28 => {
+            skip(r, 16)
+            let n = caves_length(r, 3)
+            skip(r, n * 3 + 12)
+        }
+        35 => honey_event(r),
+        38 | 61 => caves_world(t, r, kind == 38),
+        56 => {
+            skip(r, 33)
+            let _ = vint(r)
+            let p = r.at
+            if r.source == 754 { replace(r, p, &[0]) } else { let _ = flag(r); replace(r, p, &[]) }
+        }
+        60 => caves_pack_request(r),
+        75 => {
+            skip(r, 8)
+            if r.source == 754 { replace(r, r.at, &[0, 0, 0, 0]) } else { skip(r, 4); replace(r, 8, &[]) }
+        }
+        77 => caves_metadata(t, r),
+        91 | 92 => caves_sound(r, kind == 91),
+        99 => caves_attributes(r),
+        _ => { r.at = r.end }
+    }
+    caves_finish(r)
+}

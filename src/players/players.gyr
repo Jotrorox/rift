@@ -1,0 +1,237 @@
+// A player owns a slot from Login Start through cleanup. Only the player's
+// task writes its sockets. Other tasks append actions to its bounded mailbox
+// and wake it. Nothing in this module yields while changing the directory.
+use config
+use exec.event
+use os.clock
+
+pub const MAX: usize = 8192
+pub struct Player {
+    pub active: bool,
+    pub joined: bool,
+    pub name: [u8; ..16],
+    pub uuid: [u8; 16],
+    pub peer: [u8; ..47],
+    pub port: u16,
+    pub protocol: i32,
+    pub backend: usize,
+    pub listener: usize,
+    pub host: [u8; ..255],
+    pub locale: [u8; ..32],
+    pub online: bool,
+    pub since: u64,
+    pub id: u64,
+    task: u32,
+    refresh: bool,
+    closing: bool,
+    first: usize,
+    last: usize,
+    blocks: usize,
+}
+const EMPTY: Player = Player {
+    active: false, joined: false, name: [], uuid: [0; 16], peer: [], port: 0,
+    protocol: 0, backend: 0, listener: 0, host: [], locale: [], online: false,
+    since: 0, id: 0, task: 0, refresh: false, closing: false,
+    first: 0, last: 0, blocks: 0,
+}
+pub static var SLOTS: [Player; MAX] = [EMPTY; MAX]
+pub static var RESERVED: usize = 0
+static var LIMIT: usize = 0
+static var SEARCH: usize = 0
+static var SERIAL: u64 = 0
+static var JOINED: usize = 0
+static var COUNTS: [usize; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+
+pub fn count(backend: usize) -> usize {
+    if backend == config.NONE { JOINED } else if backend < config.MAX_BACKENDS { COUNTS[backend] } else { 0 }
+}
+
+pub fn limit() -> usize { LIMIT }
+
+// Atomically check both forms of identity and reserve a slot. Two login
+// handshakes may race through asynchronous authentication and script hooks.
+pub fn reserve(name: [u8; ..16], uuid: [u8; 16]) -> Option<usize> {
+    if name.len() == 0 || RESERVED == MAX { return None }
+    let n = name_bucket(&name)
+    let u = uuid_bucket(&uuid)
+    if by_name(&name, n).is_some() || by_uuid(&uuid, u).is_some() { return None }
+    // Every slot below SEARCH is in use. Releasing a slot lowers the
+    // starting point for the next search without walking the directory.
+    var slot = SEARCH
+    while slot < LIMIT && SLOTS[slot].active { slot += 1 }
+    SEARCH = slot + 1
+    insert(&mut NAMES, n, slot)
+    insert(&mut UUIDS, u, slot)
+    if slot == LIMIT { LIMIT += 1 }
+    SERIAL +%= 1
+    RESERVED += 1
+    let p = &mut SLOTS[slot]
+    p.active = true
+    p.name = name
+    p.uuid = uuid
+    p.id = SERIAL
+    p.backend = config.NONE
+    p.since = clock.realtime_ns() / 1000000000
+    p.task = event.me()
+    Some(slot)
+}
+
+pub fn joined(slot: usize, backend: usize) {
+    let p = &mut SLOTS[slot]
+    if p.joined { COUNTS[p.backend] -= 1 } else { JOINED += 1 }
+    p.backend = backend
+    p.joined = true
+    COUNTS[backend] += 1
+}
+
+pub fn release(slot: usize) {
+    let p = &SLOTS[slot]
+    if !p.active { return }
+    if p.joined {
+        COUNTS[p.backend] -= 1
+        JOINED -= 1
+    }
+    unlink(&mut NAMES, name_bucket(&p.name), slot)
+    unlink(&mut UUIDS, uuid_bucket(&p.uuid), slot)
+    discard(slot)
+    SLOTS[slot] = EMPTY
+    if slot < SEARCH { SEARCH = slot }
+    RESERVED -= 1
+    while LIMIT > 0 && !SLOTS[LIMIT - 1].active { LIMIT -= 1 }
+}
+
+// Variable size packets share pages from a single arena. Most actions fit
+// one page. No pending queue can use more than 128 KiB and no storage is
+// reserved per idle player. Link indices are one-based so zero means empty.
+pub enum Action { Message, Kick, Move(usize), ToClient, ToBackend(usize), Disconnect, Refresh }
+const PAGE: usize = 2048
+const PAGES: usize = 16384
+const PER_PLAYER: usize = 64
+const MAX_PACKET: usize = 32800
+struct Block {
+    data: [u8; ..PAGE],
+    next: usize,
+    more: bool,
+    action: Action,
+}
+static var BLOCKS: [Block; PAGES] = [Block { data: [], next: 0, more: false, action: Action.Message }; PAGES]
+static var UNUSED: usize = 0
+static var FREE: usize = 0
+static var AVAILABLE: usize = PAGES
+
+fn discard(slot: usize) {
+    let p = &mut SLOTS[slot]
+    if p.last > 0 {
+        BLOCKS[p.last - 1].next = FREE
+        FREE = p.first
+        AVAILABLE += p.blocks
+        p.first = 0
+        p.last = 0
+        p.blocks = 0
+    }
+}
+
+fn allocate() -> usize {
+    AVAILABLE -= 1
+    if FREE != 0 {
+        let i = FREE
+        FREE = BLOCKS[i - 1].next
+        return i
+    }
+    UNUSED += 1
+    UNUSED
+}
+
+fn post(slot: usize, action: Action, data: &[u8], terminal: bool) -> bool {
+    if slot >= LIMIT || !SLOTS[slot].active || SLOTS[slot].closing || data.len() > MAX_PACKET { return false }
+    let n = if data.len() == 0 { 1 } else { (data.len() + PAGE - 1) / PAGE }
+    if terminal { discard(slot) }
+    let p = &mut SLOTS[slot]
+    if n > AVAILABLE || p.blocks + n > PER_PLAYER { return false }
+    for j in 0..n {
+        let index = allocate()
+        if p.last == 0 { p.first = index } else { BLOCKS[p.last - 1].next = index }
+        p.last = index
+        p.blocks += 1
+        let b = &mut BLOCKS[index - 1]
+        b.data.clear()
+        b.more = j + 1 < n
+        b.action = action
+        b.next = 0
+        let end = if b.more { (j + 1) * PAGE } else { data.len() }
+        b.data.extend(&data[j * PAGE..end])
+    }
+    p.closing = terminal
+    event.wake_set(p.task)
+    true
+}
+
+pub fn take(slot: usize, out: &mut [u8; >..]) -> Option<Action> {
+    let p = &mut SLOTS[slot]
+    if p.first == 0 {
+        if !p.refresh { return None }
+        p.refresh = false
+        return Some(Action.Refresh)
+    }
+    let action = BLOCKS[p.first - 1].action
+    loop {
+        let index = p.first
+        let b = &mut BLOCKS[index - 1]
+        out.extend(&b.data)
+        p.first = b.next
+        if p.first == 0 { p.last = 0 }
+        p.blocks -= 1
+        b.next = FREE
+        FREE = index
+        AVAILABLE += 1
+        if !b.more { break }
+    }
+    Some(action)
+}
+
+pub fn pending(slot: usize) -> bool { SLOTS[slot].first != 0 || SLOTS[slot].refresh }
+
+pub async fn wait(slot: usize) {
+    while !pending(slot) { await event.pending() }
+}
+
+pub fn kick(slot: usize, reason: &[u8]) -> bool {
+    reason.len() <= PAGE && post(slot, Action.Kick, reason, true)
+}
+
+pub fn kick_packet(slot: usize, data: &[u8]) -> bool {
+    data.len() > 0 && post(slot, Action.Disconnect, data, true)
+}
+
+pub fn send(slot: usize, message: &[u8]) -> bool {
+    message.len() <= PAGE && post(slot, Action.Message, message, false)
+}
+
+pub fn move_to(slot: usize, backend: usize) -> bool {
+    backend < config.NBACKENDS && post(slot, Action.Move(backend), "", false)
+}
+
+pub fn packet(slot: usize, to_backend: bool, data: &[u8]) -> bool {
+    if slot >= LIMIT || !SLOTS[slot].joined || data.len() == 0 { return false }
+    let action = if to_backend { Action.ToBackend(SLOTS[slot].backend) } else { Action.ToClient }
+    post(slot, action, data, false)
+}
+
+pub fn broadcast(message: &[u8]) -> usize {
+    var n: usize = 0
+    for i in 0..LIMIT {
+        if SLOTS[i].joined && send(i, message) { n += 1 }
+    }
+    n
+}
+
+pub fn wake(slot: usize) {
+    if slot < LIMIT && SLOTS[slot].active {
+        SLOTS[slot].refresh = true
+        event.wake_set(SLOTS[slot].task)
+    }
+}
+
+pub fn refresh() {
+    for i in 0..LIMIT { if SLOTS[i].joined { wake(i) } }
+}

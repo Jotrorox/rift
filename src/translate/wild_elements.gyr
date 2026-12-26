@@ -1,0 +1,179 @@
+// Adapt changed schema fields in data-pack entries. Known vanilla
+// elements are already replaced by the target release's exact values.
+fn wild_music(name: &[u8], protocol: i32) -> &[u8] {
+    let n = wild_key(name)
+    if protocol == 758 {
+        if wild_equal(n, "music.overworld.deep_dark") { return "minecraft:music.overworld.dripstone_caves" }
+        if wild_equal(n, "music.overworld.swamp") { return "minecraft:music.overworld.lush_caves" }
+        if wild_equal(n, "music.overworld.jungle_and_forest") { return "minecraft:music.overworld.meadow" }
+        if wild_equal(n, "music.overworld.old_growth_taiga") { return "minecraft:music.overworld.grove" }
+    }
+    if protocol == 761 && wild_equal(n, "music.overworld.cherry_grove") { return "minecraft:music.overworld.meadow" }
+    if protocol == 762 {
+        if wild_equal(n, "music.overworld.badlands") || wild_equal(n, "music.overworld.desert") { return "minecraft:music.game" }
+        if wild_equal(n, "music.overworld.forest") || wild_equal(n, "music.overworld.flower_forest") || wild_equal(n, "music.overworld.jungle") ||
+            wild_equal(n, "music.overworld.sparse_jungle") || wild_equal(n, "music.overworld.bamboo_jungle") { return "minecraft:music.overworld.jungle_and_forest" }
+    }
+    if protocol == 763 && wild_equal(n, "music.overworld.jungle_and_forest") { return "minecraft:music.overworld.jungle" }
+    name
+}
+
+fn wild_sound_holder(r: &mut Reader, f: Field) {
+    var direct: Fields = []
+    if f.kind == 10 { children(r, f, &mut direct) }
+    let raw = if f.kind == 10 { field_text(r, field(r, &direct, "sound_id")) } else { field_text(r, f) }
+    if raw.len() == 0 {
+        r.out.extend(&r.bytes[f.start..f.stop])
+        return
+    }
+    let name = wild_music(raw, r.target)
+    let key = field_key(r, f)
+    var custom = false
+    for b in wild_key(name) { if b == b':' { custom = true } }
+    if r.target == 761 || r.target > 761 && custom {
+        tag_name(r.out, 10, key)
+        name_field(r.out, "sound_id", name)
+        for i in 0..direct.len() {
+            let item = direct[i]
+            if !wild_equal(field_key(r, item), "sound_id") { r.out.extend(&r.bytes[item.start..item.stop]) }
+        }
+        r.out.push(0)
+    } else { name_field(r.out, key, name) }
+}
+
+fn wild_biome_effects(r: &mut Reader, effects: Field) {
+    var fields: Fields = []
+    children(r, effects, &mut fields)
+    tag_name(r.out, 10, "effects")
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let key = field_key(r, f)
+        if wild_equal(key, "ambient_sound") {
+            wild_sound_holder(r, f)
+        } else if f.kind == 10 && (wild_equal(key, "music") || wild_equal(key, "mood_sound") || wild_equal(key, "additions_sound")) {
+            var inner: Fields = []
+            children(r, f, &mut inner)
+            tag_name(r.out, 10, key)
+            for j in 0..inner.len() {
+                let item = inner[j]
+                if wild_equal(field_key(r, item), "sound") { wild_sound_holder(r, item) } else { r.out.extend(&r.bytes[item.start..item.stop]) }
+            }
+            r.out.push(0)
+        } else { r.out.extend(&r.bytes[f.start..f.stop]) }
+    }
+    r.out.push(0)
+}
+
+fn wild_biome(r: &mut Reader, list: &[Field]) {
+    for i in 0..list.len() {
+        let f = list[i]
+        let key = field_key(r, f)
+        if r.target >= 759 && wild_equal(key, "category") { continue }
+        if r.target == 762 && wild_equal(key, "precipitation") {
+            put_flag(r.out, "has_precipitation", !wild_equal(field_text(r, f), "none"))
+        } else if r.target == 761 && wild_equal(key, "has_precipitation") {
+            let temp = field_bits(r, field(r, list, "temperature"))
+            // The threshold between snow and rain is 0.15f.
+            let cold = (temp & 0x80000000) != 0 || temp < 0x3e19999a
+            let kind = if !field_flag(r, f, false) { "none" } else if cold { "snow" } else { "rain" }
+            name_field(r.out, "precipitation", kind)
+        } else if f.kind == 10 && wild_equal(key, "effects") {
+            wild_biome_effects(r, f)
+        } else { r.out.extend(&r.bytes[f.start..f.stop]) }
+    }
+    if r.target == 758 && field(r, list, "category").kind == 0 { name_field(r.out, "category", "none") }
+}
+
+fn wild_dimension_fields(r: &mut Reader, list: &[Field]) {
+    for i in 0..list.len() {
+        let f = list[i]
+        let key = field_key(r, f)
+        if r.target == 758 && (wild_equal(key, "monster_spawn_light_level") || wild_equal(key, "monster_spawn_block_light_limit")) { continue }
+        r.out.extend(&r.bytes[f.start..f.stop])
+    }
+    if r.source != 758 { return }
+    if field(r, list, "monster_spawn_light_level").kind == 0 {
+        tag_name(r.out, 10, "monster_spawn_light_level")
+        name_field(r.out, "type", "minecraft:uniform")
+        tag_name(r.out, 10, "value")
+        tag_name(r.out, 3, "min_inclusive")
+        put_bits(r.out, 0)
+        tag_name(r.out, 3, "max_inclusive")
+        put_bits(r.out, 7)
+        r.out.extend(&[0, 0])
+    }
+    if field(r, list, "monster_spawn_block_light_limit").kind == 0 {
+        tag_name(r.out, 3, "monster_spawn_block_light_limit")
+        put_bits(r.out, 0)
+    }
+}
+
+fn wild_decoration(r: &mut Reader, list: &[Field], narration: bool) {
+    let key = if narration { "narration" } else { "chat" }
+    var wrapped: Fields = []
+    var decoration: Fields = []
+    children(r, field(r, list, key), &mut wrapped)
+    tag_name(r.out, 10, key)
+    if r.source == 759 { children(r, field(r, &wrapped, "decoration"), &mut decoration) } else {
+        tag_name(r.out, 10, "decoration")
+        for i in 0..wrapped.len() { decoration.push(wrapped[i]) }
+    }
+    if decoration.len() == 0 {
+        name_field(r.out, "translation_key", "%s")
+        tag_name(r.out, 9, "parameters")
+        r.out.push(8)
+        put_bits(r.out, 1)
+        put_nbt_string(r.out, "content")
+    }
+    for i in 0..decoration.len() {
+        let f = decoration[i]
+        let name = field_key(r, f)
+        if r.source == 759 && wild_equal(name, "style") && (narration || f.stop == f.value + 1) { continue }
+        if f.kind != 9 || !wild_equal(name, "parameters") {
+            r.out.extend(&r.bytes[f.start..f.stop])
+            continue
+        }
+        let pos = r.at
+        r.at = f.value
+        let kind = byte(r)
+        let n = int32(r)
+        if n < 0 || n > 65536 || n > 0 && kind != 8 {
+            r.bad = true
+            return
+        }
+        r.out.extend(&r.bytes[f.start..r.at])
+        for _j in 0..n as usize {
+            let value = nbt_string(r)
+            if r.bad { return }
+            if r.source == 759 && wild_equal(value, "team_name") { put_nbt_string(r.out, "target") } else if r.target == 759 && wild_equal(value, "target") { put_nbt_string(r.out, "team_name") } else { put_nbt_string(r.out, value) }
+        }
+        if r.at != f.stop { r.bad = true }
+        r.at = pos
+    }
+    if r.target == 759 {
+        if field(r, &decoration, "style").kind == 0 {
+            tag_name(r.out, 10, "style")
+            r.out.push(0)
+        }
+        r.out.push(0)
+        if narration { name_field(r.out, "priority", "chat") }
+    }
+    r.out.push(0)
+}
+
+fn wild_element(r: &mut Reader, index: usize, value: Field) {
+    var items: Fields = []
+    children(r, value, &mut items)
+    if index == WILD_BIOMES {
+        wild_biome(r, &items)
+    } else if index == WILD_DIMENSIONS {
+        wild_dimension_fields(r, &items)
+    } else if index == WILD_CHAT && (r.source == 759 || r.target == 759) {
+        wild_decoration(r, &items, false)
+        wild_decoration(r, &items, true)
+    } else {
+        r.out.extend(&r.bytes[value.value..value.stop])
+        return
+    }
+    r.out.push(0)
+}

@@ -1,0 +1,92 @@
+use str
+use translate
+use wire
+
+fn wild_custom_chat_registry(out: &mut [u8; >..]) {
+    out.extend(&[10, 0, 0, 10])
+    wild_nbt_text(out, "minecraft:chat_type")
+    wild_nbt_string(out, "type", "minecraft:chat_type")
+    out.push(9)
+    wild_nbt_text(out, "value")
+    out.extend(&[10, 0, 0, 0, 1])
+    wild_nbt_string(out, "name", "test:custom")
+    out.push(3)
+    wild_nbt_text(out, "id")
+    out.extend(&[0, 0, 0, 42, 10])
+    wild_nbt_text(out, "element")
+    out.push(10)
+    wild_nbt_text(out, "chat")
+    wild_nbt_string(out, "translation_key", "test.talk")
+    out.push(9)
+    wild_nbt_text(out, "parameters")
+    out.extend(&[8, 0, 0, 0, 3])
+    wild_nbt_text(out, "target")
+    wild_nbt_text(out, "sender")
+    wild_nbt_text(out, "content")
+    out.push(10)
+    wild_nbt_text(out, "style")
+    wild_nbt_string(out, "color", "gold")
+    out.push(1)
+    wild_nbt_text(out, "bold")
+    out.extend(&[1, 0, 0, 0, 0, 0, 0])
+}
+
+#[test]
+fn wild_chat_type_ids_and_formats_follow_each_join() {
+    var older = translate.new(759, 760)
+    let before = translate.retained_bytes()
+    var registry: [u8; >..] = []
+    wild_custom_chat_registry(&mut registry)
+    var login: [u8; >..] = []
+    wild_join(&mut login, 37, &registry, false)
+    var out: [u8; >..] = []
+    translate.rewrite(&mut older, &login, true, translate.PLAY, &mut out).unwrap()
+    assert(str.contains(&out, "team_name"))
+    assert(str.contains(&out, "test.talk"))
+    assert(translate.retained_bytes() > before)
+    wild_expect(&mut older, true, &[98, 2, 34, 34, 0], &[95, 2, 34, 34, 44])
+    wild_expect(&mut older, true, &[98, 2, 34, 34, 1], &[95, 2, 34, 34, 45])
+    var msg: [u8; >..] = [51, 0]
+    for _i in 0..17 { msg.push(0) }
+    wire.put_string(&mut msg, "Hello!")
+    for _i in 0..20 { msg.push(0) }
+    msg.push(42)
+    wire.put_string(&mut msg, "\"Alex\"")
+    msg.push(1)
+    wire.put_string(&mut msg, "\"Team\"")
+    var expected: [u8; >..] = [95]
+    wire.put_string(&mut expected, "{\"translate\":\"test.talk\",\"with\":[\"Team\",\"Alex\",{\"text\":\"Hello!\"}],\"color\":\"gold\",\"bold\":true}")
+    expected.push(44)
+    wild_expect(&mut older, true, &msg, &expected)
+    var next: [u8; >..] = []
+    wild_join(&mut next, 37, &[10, 0, 0, 0], false)
+    var discard: [u8; >..] = []
+    translate.rewrite(&mut older, &next, true, translate.PLAY, &mut discard).unwrap()
+    assert(translate.retained_bytes() == before)
+    wild_expect(&mut older, true, &[98, 2, 34, 34, 1], &[95, 2, 34, 34, 2])
+}
+
+#[test]
+fn wild_chat_preview_arguments_and_prior_messages_are_not_reused() {
+    var older = translate.new(759, 760)
+    var newer = translate.new(760, 759)
+    let command: [u8; 26] = [3, 1, 120, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 1, 97, 2, 1, 2, 1]
+    let output: [u8; 23] = [4, 1, 120, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0]
+    wild_expect(&mut older, false, &command, &output)
+    var full: [u8; >..] = [4]
+    full.extend(&command[1..26])
+    for _i in 0..2 {
+        full.push(1)
+        for i in 0..16 { full.push(i as u8) }
+        full.extend(&[2, 0, 1])
+    }
+    var stripped = output
+    stripped[0] = 3
+    wild_expect(&mut newer, false, &full, &stripped[0..21])
+    wild_reject(&mut newer, false, &full[0..full.len() - 1])
+    wild_expect(&mut newer, false, &[3, 0, 0], &[])
+    wild_expect(&mut older, true, &[21, 0, 0], &[])
+    wild_expect(&mut older, true, &[24, 0], &[])
+    wild_expect(&mut older, true, &[50, 0], &[])
+    wild_expect(&mut newer, true, &[95, 2, 34, 34, 2], &[98, 2, 34, 34, 1])
+}

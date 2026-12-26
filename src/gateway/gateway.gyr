@@ -1,0 +1,88 @@
+use admin
+use config
+use control
+use fmt
+use exec.event
+use hal.host.Errno
+use hal.timer
+use os
+use os.socket
+use os.socket.tcp
+use policy
+use session
+use stats
+
+#[pool(dynamic, stack = listeners)]
+async fn accept(var l: socket.TcpListener, which: usize) {
+    while !control.READY && !control.DRAINING { await event.pending() }
+    while !control.DRAINING {
+        let incoming: Option<Result<tcp.TcpStream, Errno>> = select {
+            result = socket.accept(&mut l) => Some(result),
+            _ = control.draining() => None,
+        }
+        match incoming {
+            Some(Ok(s)) => {
+                stats.CONNECTIONS += 1
+                if stats.ACTIVE >= policy.CURRENT.max_connections as u64 || control.DRAINING {
+                    stats.REJECTED += 1
+                    s.close()
+                    continue
+                }
+                stats.ACTIVE += 1
+                match spawn session.run(s, which) {
+                    Ok(_) => {}
+                    Err(busy) => {
+                        stats.ACTIVE -= 1
+                        stats.REJECTED += 1
+                        busy.sock.close()
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                fmt.eprintln("rift: warning: accept failed: {}", os.strerror(e))
+                await timer.after(100.ms())
+            }
+            None => break,
+        }
+    }
+    l.close()
+    control.closed()
+}
+
+async fn listen(addr: socket.SocketAddr) -> Option<socket.TcpListener> {
+    match await control.listen(addr) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            fmt.eprintln("rift: error: cannot listen on {}: {}", addr, os.strerror(e))
+            None
+        }
+    }
+}
+
+pub async fn bind() -> bool {
+    if let Some(m) = config.METRICS {
+        let l = match await listen(m) { Some(l) => l, None => return false }
+        fmt.eprintln("rift: metrics on {}", socket.local_addr(&l).unwrap())
+        admin.metrics_listener(l)
+    }
+    for i in 0..config.NLISTENERS {
+        let l = match await listen(config.LISTENERS[i].addr) { Some(l) => l, None => return false }
+        let on = socket.local_addr(&l).unwrap()
+        control.BOUND[i] = Some(on)
+        let r = config.LISTENERS[i].route
+        if r == config.NONE {
+            fmt.eprintln("rift: listening on {} -> by hostname", on)
+        } else {
+            fmt.eprintln("rift: listening on {} -> {}", on, config.BACKENDS[r].addr)
+        }
+        match spawn accept(l, i) {
+            Ok(_) => control.listening(),
+            Err(busy) => {
+                busy.l.close()
+                fmt.eprintln("rift: error: no task space for listener {}", &config.LISTENERS[i].name)
+                return false
+            }
+        }
+    }
+    true
+}

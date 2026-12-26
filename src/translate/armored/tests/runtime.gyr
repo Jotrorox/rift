@@ -1,0 +1,4 @@
+// Match the production task pools and the CLI's embedded files. An
+// unlocked test build should retain the same inputs as a full build.
+use cli
+use gateway

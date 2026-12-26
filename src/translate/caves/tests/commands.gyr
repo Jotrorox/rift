@@ -1,0 +1,44 @@
+use translate
+use wire
+
+fn command_graph(out: &mut [u8; >..], registry: bool) {
+    // A redirect and a custom suggestion provider on the second argument
+    // ensure the next parser starts exactly after the rewritten property.
+    out.extend(&[18, 5, 0, 3, 1, 3, 4])
+    for i in 0..2 {
+        if i == 0 { out.extend(&[if registry { 2 } else { 18 }, 1, 2]) } else { out.extend(&[30, 0, 3]) }
+        wire.put_string(out, if i == 0 { "biome" } else { "item" })
+        if registry {
+            wire.put_string(out, if i == 0 { "minecraft:resource_or_tag" } else { "minecraft:resource" })
+            wire.put_string(out, if i == 0 { "minecraft:worldgen/biome" } else { "minecraft:item" })
+            if i == 1 { wire.put_string(out, "rift:custom") }
+        } else {
+            wire.put_string(out, "brigadier:string")
+            out.push(2)
+            wire.put_string(out, "minecraft:ask_server")
+        }
+    }
+    out.extend(&[6, 0])
+    wire.put_string(out, "location")
+    wire.put_string(out, "minecraft:resource_location")
+    out.extend(&[6, 0])
+    wire.put_string(out, "player")
+    wire.put_string(out, "minecraft:uuid")
+    out.push(0)
+}
+
+#[test]
+fn caves18_registry_arguments_consume_their_properties() {
+    var down = translate.new(756, 757)
+    var up = translate.new(757, 756)
+    var graph: [u8; >..] = []
+    var expected: [u8; >..] = []
+    command_graph(&mut graph, true)
+    command_graph(&mut expected, false)
+    check(&mut down, true, &graph, &expected)
+    check(&mut up, true, &expected, &expected)
+    reject(&mut down, true, &graph[0..graph.len() - 1])
+    reject(&mut down, true, &graph[0..61])
+    graph[4] = 5
+    reject(&mut down, true, &graph)
+}

@@ -1,0 +1,148 @@
+use wire
+
+// Vanilla 1.18.2 dimension payloads without the named root. The registry
+// index tests check these offsets against the complete named NBT file.
+fn wild_builtin(name: &[u8]) -> &[u8] {
+    let key = wild_key(name)
+    if wild_equal(key, "overworld") { return &WILD_NBT[117..408] }
+    if wild_equal(key, "overworld_caves") { return &WILD_NBT[462..753] }
+    if wild_equal(key, "the_nether") { return &WILD_NBT[802..1112] }
+    if wild_equal(key, "the_end") { return &WILD_NBT[1158..1462] }
+    ""
+}
+
+// The other side of a 1.18.2 respawn names a dimension by its key.
+// Retain only nonstandard elements, including altered vanilla types.
+fn wild_save(t: &mut State, name: &[u8], element: &[u8]) -> bool {
+    if wild_equal(wild_builtin(name), element) { return true }
+    let n = name.len()
+    let m = element.len()
+    if n > 65535 || !wild_private(t) { return false }
+    let sizes = [(n >> 8) as u8, n as u8, (m >> 24) as u8, (m >> 16) as u8, (m >> 8) as u8, m as u8]
+    if extend_store(t, &sizes).is_err() || extend_store(t, name).is_err() || extend_store(t, element).is_err() { return false }
+    true
+}
+
+// Registries and active dimensions can be encoded by different NBT
+// writers. Fall back to field comparison if the order alone changed.
+fn wild_dimension_matches(r: &Reader, data: &[Field], cached: &mut Reader, begin: usize) -> bool {
+    var other: Fields = []
+    let payload = Field { kind: 10, start: 0, value: begin, stop: cached.at }
+    children(cached, payload, &mut other)
+    if cached.bad || other.len() != data.len() { return false }
+    for i in 0..data.len() {
+        let f = data[i]
+        let g = field(cached, &other, field_key(r, f))
+        if f.kind != g.kind || !wild_equal(&r.bytes[f.value..f.stop], &cached.bytes[g.value..g.stop]) { return false }
+    }
+    true
+}
+
+fn wild_dimension(t: &State, r: &mut Reader) {
+    if r.source != 758 && r.target != 758 {
+        let _ = string(r)
+        return
+    }
+    let start = r.at
+    var dimensions: [u8; >..] = []
+    restore(t, &mut dimensions)
+    var cached = reader(&mut dimensions, r.source, r.target, r.out)
+    if t.cached != 0 { skip(&mut cached, WILD_QUEUE_BYTES + t.selected as usize) }
+    if cached.bad { r.bad = true; return }
+    var data: Fields = []
+    let value = if r.source == 758 {
+        if byte(r) != 10 { r.bad = true }
+        let _ = nbt_string(r)
+        let begin = r.at
+        fields(r, &mut data)
+        &r.bytes[begin..r.at]
+    } else { string(r) }
+    if r.bad { return }
+    flush_to(r, start)
+    r.mark = r.at
+    while cached.at < cached.end {
+        let n = int16(&mut cached) as usize
+        let m = int32(&mut cached)
+        if m < 0 {
+            r.bad = true
+            return
+        }
+        let pos = cached.at
+        skip(&mut cached, n)
+        let mid = cached.at
+        skip(&mut cached, m as usize)
+        if cached.bad {
+            r.bad = true
+            return
+        }
+        let name = &cached.bytes[pos..mid]
+        let payload = &cached.bytes[mid..cached.at]
+        if r.source == 758 && value.len() == payload.len() &&
+            (wild_equal(value, payload) || wild_dimension_matches(r, &data, &mut cached, mid)) {
+            wire.put_string(r.out, name)
+            return
+        }
+        if r.target == 758 && wild_equal(value, name) {
+            r.out.extend(&[10, 0, 0])
+            r.out.extend(payload)
+            return
+        }
+    }
+    if r.source == 758 {
+        if wild_equal(value, wild_builtin("overworld_caves")) {
+            wire.put_string(r.out, "minecraft:overworld_caves")
+        } else { wire.put_string(r.out, effects_name(r, &data, "minecraft:overworld")) }
+    } else {
+        let payload = wild_builtin(value)
+        r.out.extend(&[10, 0, 0])
+        if payload.len() == 0 { r.out.extend(wild_builtin("overworld")) } else { r.out.extend(payload) }
+    }
+}
+
+fn wild_world(t: &mut State, r: &mut Reader, join: bool) {
+    t.tracked.clear()
+    if r.source == 761 && r.target == 762 { discard(t) }
+    if r.source == 763 || r.target == 763 { t.immediate = false }
+    if join {
+        t.player = int32(r)
+        t.registries = 1
+        let _ = flag(r)
+        skip(r, 2)
+        wild_strings(r)
+        wild_registries(t, r)
+    }
+    if r.bad { return }
+    wild_dimension(t, r)
+    let _ = string(r)
+    skip(r, 8)
+    if join {
+        for _i in 0..3 { let _ = vint(r) }
+        for _i in 0..4 { let _ = flag(r) }
+    } else {
+        skip(r, 2)
+        let _ = flag(r)
+        let _ = flag(r)
+        let pos = r.at
+        if r.source >= 761 {
+            let mask = byte(r)
+            if r.target < 761 { replace(r, pos, &[mask & 1]) }
+        } else {
+            let keep = flag(r)
+            // Clients before 1.19.3 always retain entity metadata.
+            if r.target >= 761 { replace(r, pos, &[if keep { 3 } else { 2 }]) }
+        }
+    }
+    let death = r.at
+    if r.source >= 759 {
+        if flag(r) {
+            let _ = string(r)
+            skip(r, 8)
+        }
+        if r.target < 759 { replace(r, death, "") }
+    } else if r.target >= 759 { replace(r, death, &[0]) }
+    let cooldown = r.at
+    if r.source >= 763 {
+        let _ = vint(r)
+        replace(r, cooldown, "")
+    } else if r.target >= 763 { replace(r, cooldown, &[0]) }
+}

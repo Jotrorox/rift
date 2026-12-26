@@ -1,0 +1,19 @@
+[project]
+name = "rift"
+
+[target]
+host = "native"
+
+[memory]
+tls = { connections = 32 }
+# Every player's task lives here. The space is reserved, and used as it fills.
+stacks = { sessions = "512 MB", listeners = "32 KB", managed = "512 KB", messaging = "1 MB", subscriptions = "8 MB", operators = "8 MB", peer_rx = "4 MB", peer_tx = "4 MB" }
+
+[deps]
+lua = { lib = "lua" }
+quic = { lib = "quic" }
+raft = { lib = "raft" }
+component_io = { path = "components/protocol" }
+
+[std]
+features = { net = ["tls"] }

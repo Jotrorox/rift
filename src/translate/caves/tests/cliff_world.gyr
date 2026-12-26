@@ -1,0 +1,157 @@
+use str
+use translate
+use wire
+
+fn cliffs_add(out: &mut [u8; >..], id: u8, mob: bool, data: i32) {
+    out.push(if mob { 2 } else { 0 })
+    out.push(17)
+    for _i in 0..16 { out.push(0) }
+    out.push(id)
+    for _i in 0..26 { out.push(0) }
+    if mob { out.push(0) } else { num(out, data) }
+    for _i in 0..6 { out.push(0) }
+}
+
+#[test]
+fn cliffs_entity_indexes_and_removal() {
+    var up = translate.new(755, 754)
+    var down = translate.new(754, 755)
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    cliffs_add(&mut old, 70, true, 0)
+    cliffs_add(&mut new, 75, true, 0)
+    check(&mut up, true, &old, &new)
+    check(&mut down, true, &new, &old)
+    // Shulkers lost their attached position in the same version
+    // in which every entity gained frozen ticks at index 7.
+    check(&mut up, true, &[68, 17, 7, 0, 0, 16, 10, 0, 17, 0, 5, 255], &[77, 17, 8, 0, 0, 17, 0, 5, 255])
+    check(&mut down, true, &[77, 17, 6, 18, 7, 7, 1, 123, 17, 0, 3, 255], &[68, 17, 6, 18, 6, 17, 0, 3, 255])
+    check(&mut down, true, &[58, 17], &[54, 1, 17])
+    check(&mut down, true, &[77, 17, 17, 0, 5, 255], &[68, 17, 16, 0, 5, 255])
+    var parts: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &[54, 2, 17, 2], true, translate.PLAY, &mut parts, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 2 && str.eq(&parts, &[58, 17, 58, 2]))
+    var cart1: [u8; >..] = []
+    var cart2: [u8; >..] = []
+    cliffs_add(&mut cart1, 45, false, 0)
+    cliffs_add(&mut cart2, 50, false, 0)
+    check(&mut up, true, &cart1, &cart2)
+    check(&mut up, true, &[68, 17, 10, 1, 70, 255], &[77, 17, 11, 1, 71, 255])
+    var sand1: [u8; >..] = []
+    var sand2: [u8; >..] = []
+    cliffs_add(&mut sand1, 26, false, 70)
+    cliffs_add(&mut sand2, 27, false, 71)
+    check(&mut up, true, &sand1, &sand2)
+    check(&mut up, true, &[68, 17, 10, 1, 70, 255], &[77, 17, 11, 1, 70, 255])
+    check(&mut up, true, &[68, 17, 12, 15, 3, 70, 255], &[77, 17, 13, 15, 4, 71, 255])
+    check(&mut down, true, &[77, 17, 12, 15, 3, 255], &[68, 17, 255])
+    check(&mut down, true, &[77, 17, 6, 18, 6, 255], &[68, 17, 6, 18, 0, 255])
+    reject(&mut down, true, &[77, 17, 7, 21, 255])
+}
+
+#[test]
+fn cliffs_attributes_stats_and_tags() {
+    var up = translate.new(755, 754)
+    var down = translate.new(754, 755)
+    var old: [u8; >..] = [88, 42, 0, 0, 0, 1]
+    var new: [u8; >..] = [99, 42, 1]
+    wire.put_string(&mut old, "minecraft:generic.max_health")
+    wire.put_string(&mut new, "minecraft:generic.max_health")
+    old.extend(&[64, 52, 0, 0, 0, 0, 0, 0, 0])
+    new.extend(&[64, 52, 0, 0, 0, 0, 0, 0, 0])
+    check(&mut up, true, &old, &new)
+    check(&mut down, true, &new, &old)
+    check(&mut up, true, &[6, 2, 1, 8, 1, 8, 2, 3], &[7, 2, 1, 14, 1, 8, 3, 3])
+    var tags: [u8; >..] = [102, 3]
+    wire.put_string(&mut tags, "minecraft:item")
+    tags.extend(&[1, 1, 120, 1, 14])
+    wire.put_string(&mut tags, "rift:extra")
+    tags.extend(&[1, 1, 121, 2, 1, 2])
+    wire.put_string(&mut tags, "minecraft:block")
+    tags.extend(&[1, 1, 122, 2, 33, 34])
+    // Block IDs 33 and 34 both become 32 on the older client.
+    check(&mut down, true, &tags, &[91, 1, 1, 122, 1, 32, 1, 1, 120, 1, 8, 0, 0])
+    var keyed: [u8; >..] = []
+    translate.rewrite(&mut up, &[91, 0, 0, 0, 0], true, translate.PLAY, &mut keyed).unwrap()
+    assert(keyed[0] == 102 && keyed[1] == 5)
+    assert(str.contains(&keyed, "minecraft:vibrations"))
+    assert(str.contains(&keyed, "minecraft:mineable/pickaxe"))
+    reject(&mut down, true, &tags[0..tags.len() - 1])
+}
+
+fn cliffs_heights(out: &mut [u8; >..], level: u32) {
+    out.extend(&[10, 0, 0])
+    tag(out, 12, "WORLD_SURFACE")
+    num(out, 37)
+    for i in 0..37 {
+        var packed: u64 = 0
+        for j in 0..7 {
+            if i * 7 + j < 256 { packed |= (level as u64) << ((j * 9) as u64) }
+        }
+        num(out, (packed >> 32) as i32)
+        num(out, packed as i32)
+    }
+    out.push(0)
+}
+
+fn cliffs_section(out: &mut [u8; >..], id: u8) {
+    wire.put_varint(out, 2055)
+    out.extend(&[16, 0, 4, 1, id, 128, 2])
+    for _i in 0..2048 { out.push(0) }
+}
+
+#[test]
+fn cliffs_boundaries_and_partial_columns() {
+    var up = translate.new(755, 754)
+    var down = translate.new(754, 755)
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    world(&mut old, 754, true, false, "none")
+    world(&mut new, 755, true, true, "underground")
+    check(&mut down, true, &new, &old)
+    var low: [u8; >..] = [32, 0, 0, 0, 2, 0, 0, 0, 3, 1, 1]
+    var high: [u8; >..] = [34, 0, 0, 0, 2, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 16]
+    cliffs_heights(&mut low, 64)
+    cliffs_heights(&mut high, 128)
+    wire.put_varint(&mut high, 1536)
+    wire.put_varint(&mut low, 1024)
+    for i in 0..24 {
+        for _j in 0..64 {
+            high.push(i as u8)
+            if i >= 4 && i < 20 { low.push(i as u8) }
+        }
+    }
+    cliffs_section(&mut high, 71)
+    cliffs_section(&mut low, 70)
+    high.push(0)
+    low.push(0)
+    check(&mut down, true, &high, &low)
+    check(&mut down, true, &[37, 2, 3, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0], &[35, 2, 3, 1, 0, 0, 1, 0])
+    check(&mut down, true, &[63, 0, 0, 0, 0, 0, 15, 255, 255, 0, 1, 1], &[])
+    var partial: [u8; >..] = [32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 0, 0]
+    cliffs_section(&mut partial, 1)
+    partial.push(0)
+    var updates: [u8; >..] = []
+    translate.rewrite(&mut up, &partial, true, translate.PLAY, &mut updates).unwrap()
+    assert(updates.len() == 12 + 4096 * 2)
+    assert(str.eq(&updates[0..16], &[63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 32, 128, 32, 128, 34]))
+    reject(&mut down, true, &high[0..high.len() - 4])
+    reject(&mut up, true, &[32, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 10, 0, 0, 0, 0, 0])
+}
+
+#[test]
+fn cliffs_block_substitutions_keep_properties() {
+    var down = translate.new(754, 755)
+    // Waxed oxidized cut copper stairs preserve facing, half, shape and
+    // water. Three lit red candles become three sea pickles.
+    let newer: [i32; 4] = [18242, 17606, 5344, 5349]
+    let older: [i32; 4] = [7754, 9648, 5147, 5145]
+    for i in 0..4 {
+        var before: [u8; >..] = [12, 0, 0, 0, 0, 0, 0, 0, 0]
+        var after: [u8; >..] = [11, 0, 0, 0, 0, 0, 0, 0, 0]
+        wire.put_varint(&mut before, newer[i])
+        wire.put_varint(&mut after, older[i])
+        check(&mut down, true, &before, &after)
+    }
+}

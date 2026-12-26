@@ -1,0 +1,258 @@
+use auth
+use bus
+use cluster
+use config
+use exec.full.with_timeout
+use link
+use link.Link
+use managed
+use mem
+use network
+use os.clock
+use permissions
+use players
+use policy
+use presentation
+use queue
+use script
+use stats
+use translate
+use wire
+
+fn joined(p: &mut Player, lease: Reservation, t: &translate.Route, first: bool) {
+    let Reservation { slot, to, .. } = lease
+    queue.release(slot, to, true)
+    managed.joined(to)
+    if t.client != t.backend { stats.TRANSLATED += 1 }
+    let old = players.SLOTS[p.slot].backend
+    if first {
+        p.admitted = true
+        stats.record_login(clock.monotonic_us() - p.started)
+    } else {
+        stats.SWITCHES += 1
+        managed.release(old, true)
+        permissions.world(&p.name, "", "")
+    }
+    players.joined(p.slot, to)
+    cluster.joined(p.slot, to)
+    let _ = queue.leave(p.slot)
+    bus.player(if first { "join" } else { "switch" }, &p.name, &auth.dashed(&p.uuid), &config.BACKENDS[to].name)
+    if presentation.active() { players.refresh() }
+}
+
+async fn initial(p: &mut Player, c: &mut Link, t: &mut translate.Route, body: &mut mem.Buffer<u8>,
+    props: &mem.Buffer<u8>, target: usize, override: bool) -> Result<Link, Failure> {
+    let options = policy.order(target, true, override)
+    reason(p, "There is no available server.")
+    for i in 0..options.len() {
+        let candidate = options[i]
+        if !access(p, candidate) { continue }
+        let to = match managed.choose(candidate) { Some(j) => j, None => continue }
+        match await attach(p, Some(c), t, props, body, to) {
+            Ok((b, lease)) => {
+                joined(p, lease, t, true)
+                if p.protocol < 764 { p.phase = Phase.Play }
+                if config.ON_JOIN { let _ = await script.hook(script.Ask.Join, p.slot, to, "") }
+                return Ok(b)
+            }
+            Err(Failure.Retry) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Failure.Retry)
+}
+
+// The old backend remains active throughout preflight. A transfer hook is
+// allowed to redirect, but never to bypass access or capacity on the target.
+async fn change(p: &mut Player, t: &mut translate.Route, props: &mem.Buffer<u8>,
+    body: &mut mem.Buffer<u8>, options: &[usize], recovery: bool) -> Result<(Link, Reservation), Failure> {
+    let at = players.SLOTS[p.slot].backend
+    reason(p, "You cannot join this server.")
+    for i in 0..options.len() {
+        var candidate = options[i]
+        if recovery && candidate == at { continue }
+        if !access(p, candidate) { continue }
+        if config.ON_TRANSFER {
+            let a = await script.hook(script.Ask.Transfer, p.slot, candidate, "")
+            if a.failed {
+                reason(p, "The proxy could not check this transfer.")
+                return Err(Failure.Denied)
+            }
+            if a.text.len() > 0 {
+                reason(p, &a.text)
+                return Err(Failure.Denied)
+            }
+            if a.backend != config.NONE { candidate = a.backend }
+            if !access(p, candidate) { continue }
+        }
+        let to = match managed.choose(candidate) { Some(j) => j, None => continue }
+        if to == at {
+            reason(p, "You are already on this server.")
+            continue
+        }
+        match await attach(p, None, t, props, body, to) {
+            Ok(pair) => return Ok(pair),
+            Err(Failure.Retry) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Failure.Retry)
+}
+
+// Preserve the original disconnect component until a recovery actually
+// succeeds. A backend policy refusal during preflight never tries the next hub.
+async fn recover(p: &mut Player, c: &mut Link, t: &mut translate.Route,
+    props: &mem.Buffer<u8>, body: &mut mem.Buffer<u8>, flow: Flow) -> Result<Link, Failure> {
+    let at = players.SLOTS[p.slot].backend
+    var choices = policy.order(at, false, false)
+    var original = mem.empty<u8>()
+    if let Flow.Kicked = flow {
+        if !policy.CURRENT.recover_kicks { choices.clear() }
+        p.switch_reason.clear()
+        p.switch_reason.extend("You were kicked from ")
+        p.switch_reason.extend(&config.BACKENDS[at].name)
+        p.switch_reason.extend(": ")
+        detail(&mut p.switch_reason, mem.values(body), p.protocol >= 765)
+        if config.ON_KICK {
+            let a = await script.hook(script.Ask.Kick, p.slot, at, &p.switch_reason)
+            if a.failed || a.backend != config.NONE || a.text.len() > 0 { choices.clear() }
+            if !a.failed && a.backend != config.NONE { choices.push(a.backend) }
+            if !a.failed && a.text.len() > 0 {
+                if choices.len() == 0 {
+                    await kick(p, c, "", &a.text)
+                    let _ = mem.release(original)
+                    return Err(Failure.Gone)
+                }
+                p.switch_reason = a.text
+            }
+        }
+        if !wire.append(&mut original, mem.values(body)) {
+            let _ = mem.release(original)
+            return Err(Failure.Gone)
+        }
+    }
+    if !in_play(p) { choices.clear() }
+    let result = await change(p, t, props, body, &choices, true)
+    match result {
+        Ok((b, lease)) => {
+            joined(p, lease, t, false)
+            let _ = mem.release(original)
+            stats.RECOVERED += 1
+            Ok(b)
+        }
+        Err(_) => {
+            if mem.len(&original) > 0 { let _ = await with_timeout(5.s(), link.send(c, mem.values(&original))) } else { await kick(p, c, "connection.lost", "Your server's connection was lost.") }
+            let _ = mem.release(original)
+            Err(Failure.Gone)
+        }
+    }
+}
+
+fn replay(p: &Player, c: &mut Link, b: &mut Link, t: &mut translate.Route) -> bool {
+    if !translate.old_backend(t) && translate.queue(t, b, &[3], false, translate.LOGIN).is_err() { return false }
+    if p.settings.len() > 0 {
+        var settings: [u8; ..513] = [0]
+        settings.extend(&p.settings)
+        if translate.queue(t, b, &settings, false, translate.CONFIG).is_err() { return false }
+    }
+    if p.brand.len() > 0 {
+        var brand: [u8; ..513] = []
+        brand.push(if p.protocol >= 766 { 2 } else { 1 })
+        brand.extend(&p.brand)
+        if translate.queue(t, b, &brand, false, translate.CONFIG).is_err() { return false }
+    }
+    if p.protocol >= 765 {
+        let pop: [u8; 2] = [if p.protocol >= 766 { 8 } else { 6 }, 0]
+        if link.queue(c, &pop).is_err() { return false }
+    }
+    true
+}
+
+// Start Configuration is a barrier in both directions. While the client is
+// acknowledging it no transfer, operator message or second Start may pass.
+async fn acknowledgement(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>) -> bool {
+    // Drain in-flight old-world traffic until the client acknowledges
+    // reconfiguration. Never relay those replies to the new server.
+    for _i in 0..1024 {
+        if (await link.next(c, body)).is_err() { return false }
+        if let network.Incoming.Brand = network.inspect(p.protocol, mem.values(body), false) {
+            remember_brand(p, mem.values(body))
+        }
+        if state(p, mem.values(body), true).is_err() { return false }
+        if !in_play(p) { return true }
+    }
+    false
+}
+
+// A reconfiguration initiated by the current backend preempts the staged
+// login. Forward the acknowledgement to the owner of the current world.
+async fn resume(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Route, body: &mut mem.Buffer<u8>) -> bool {
+    if translate.old_client(t) || translate.old_backend(t) { return await mixed_resume(p, c, b, t, body) }
+    if !await acknowledgement(p, c, body) { return false }
+    if translate.queue(t, b, mem.values(body), false, translate.PLAY).is_err() { return false }
+    (await link.flush(b)).is_ok()
+}
+
+async fn modern(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Route, body: &mut mem.Buffer<u8>) -> bool {
+    if network.close_bundle(p.slot, c).is_err() { return false }
+    var start: [u8; ..5] = []
+    link.small_varint(&mut start, p.ids.start_configuration)
+    if (await link.send(c, &start)).is_err() { return false }
+    if !await acknowledgement(p, c, body) || !replay(p, c, b, t) { return false }
+    if translate.old_backend(t) && offer_world(p, c, t).is_err() { return false }
+    (await link.flush(c)).is_ok() && (await link.flush(b)).is_ok()
+}
+
+async fn handover(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Route, body: &mut mem.Buffer<u8>) -> bool {
+    p.playing = false
+    if p.protocol >= 764 { return (await with_timeout(10.s(), modern(p, c, b, t, body))).unwrap_or(false) }
+    if !await network.handover(t, p.slot, c, b, body, &mut p.settings, &mut p.brand, policy.bungee(), true) { return false }
+    if translate.send_held(t, c).is_err() || translate.reply(t, b, true, translate.PLAY).is_err() { return false }
+    presentation.switched(p.slot)
+    entered(p, c).is_ok()
+}
+
+async fn admitted(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &mem.Buffer<u8>,
+    destination: usize, routed: bool) {
+    var target = destination
+    var override = routed
+    if config.ON_LOGIN {
+        let a = await script.login(question(p, script.Ask.Login), target)
+        if a.failed { return await kick(p, c, "login.hook", "The proxy could not check your login.") }
+        if a.text.len() > 0 { return await kick(p, c, "", &a.text) }
+        if a.backend != config.NONE { target = a.backend; override = true }
+    }
+    if config.ONLINE { presentation.profile(p.slot, mem.values(props)) }
+    var t = translate.route(p.protocol)
+    var b = match await initial(p, c, &mut t, body, props, target, override) {
+        Ok(b) => b,
+        Err(Failure.Gone) => { t.close(); return }
+        Err(_) => { t.close(); return await kick(p, c, "", &p.failure) }
+    }
+    loop {
+        let flow = await relay(p, c, &mut b, &mut t, body)
+        if let Flow.Close = flow { break }
+        var fresh = translate.route(p.protocol)
+        let old = players.SLOTS[p.slot].backend
+        match await replacement(p, c, &mut b, &mut t, &mut fresh, props, body, flow) {
+            Ok(next) => {
+                b.close()
+                b = next
+                t.close()
+                t = fresh
+                if !await handover(p, c, &mut b, &mut t, body) { break }
+                if config.ON_SWITCH {
+                    let _ = await script.hook(script.Ask.Switch, p.slot, players.SLOTS[p.slot].backend, &config.BACKENDS[old].name)
+                }
+            }
+            Err(Failure.Reconfigure) => {
+                fresh.close()
+                if !(await with_timeout(10.s(), resume(p, c, &mut b, &mut t, body))).unwrap_or(false) { break }
+            }
+            Err(Failure.Retry) => { fresh.close(); continue }
+            Err(_) => { fresh.close(); break }
+        }
+    }
+    t.close()
+    b.close()
+}

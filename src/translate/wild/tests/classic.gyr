@@ -1,0 +1,135 @@
+use str
+use translate
+use wire
+
+fn wild_object(out: &mut [u8; >..], id: u8, entity: u8) {
+    out.extend(&[id, 84])
+    for i in 0..16 { out.push(i as u8) }
+    out.push(entity)
+    out.extend(&[63, 240, 0, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0, 64, 8, 0, 0, 0, 0, 0, 0])
+}
+
+#[test]
+fn wild_classic_spawns_keep_orientation_and_block_data() {
+    var newer = translate.new(759, 758)
+    var older = translate.new(758, 759)
+    var mob: [u8; >..] = []
+    wild_object(&mut mob, 2, 107)
+    mob.extend(&[23, 45, 67, 1, 2, 3, 4, 5, 6])
+    var merged: [u8; >..] = []
+    wild_object(&mut merged, 0, 112)
+    merged.extend(&[45, 23, 67, 0, 1, 2, 3, 4, 5, 6])
+    wild_expect(&mut newer, true, &mob, &merged)
+    wild_expect(&mut older, true, &merged, &mob)
+    var block: [u8; >..] = []
+    wild_object(&mut block, 0, 27)
+    block.extend(&[23, 45, 0, 0, 13, 84, 1, 2, 3, 4, 5, 6])
+    var falling: [u8; >..] = []
+    wild_object(&mut falling, 0, 29)
+    falling.extend(&[23, 45, 45, 154, 28, 1, 2, 3, 4, 5, 6])
+    wild_expect(&mut newer, true, &block, &falling)
+    wild_expect(&mut older, true, &falling, &block)
+    wild_reject(&mut older, true, &falling[0..falling.len() - 3])
+}
+
+#[test]
+fn wild_painting_uses_following_metadata_or_default_variant() {
+    var newer = translate.new(759, 758)
+    var older = translate.new(758, 759)
+    var painting: [u8; >..] = [3, 84]
+    for i in 0..16 { painting.push(i as u8) }
+    painting.extend(&[25, 0, 0, 0, 64, 0, 0, 63, 254, 2])
+    var merged: [u8; >..] = []
+    wild_object(&mut merged, 0, 63)
+    merged.extend(&[0, 0, 0, 2, 0, 0, 0, 0, 0, 0])
+    let metadata: [u8; 6] = [77, 84, 8, 22, 29, 255]
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut newer, &painting, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == merged.len())
+    assert(str.eq(&out[0..cuts[0]], &merged))
+    assert(str.eq(&out[cuts[0]..out.len()], &metadata))
+    wild_expect(&mut older, true, &merged, &[])
+    wild_expect(&mut older, true, &metadata, &painting)
+    wild_expect(&mut older, true, &merged, &[])
+    var back: [u8; >..] = []
+    var ends: [usize; >..] = []
+    let normal: [u8; 2] = [16, 7]
+    translate.batch(&mut older, &normal, true, translate.PLAY, &mut back, &mut ends).unwrap()
+    painting[18] = 0
+    assert(ends.len() == 1 && ends[0] == painting.len())
+    assert(str.eq(&back[0..ends[0]], &painting))
+    assert(str.eq(&back[ends[0]..back.len()], &[19, 7]))
+}
+
+#[test]
+fn wild_legacy_vibration_becomes_a_centered_particle() {
+    var newer = translate.new(759, 758)
+    var signal: [u8; >..] = [5, 0, 0, 0, 0, 0, 0, 0, 0]
+    wire.put_string(&mut signal, "minecraft:entity")
+    signal.extend(&[127, 22])
+    var expected: [u8; >..] = [33, 40, 0]
+    for _i in 0..3 { expected.extend(&[63, 224, 0, 0, 0, 0, 0, 0]) }
+    for _i in 0..19 { expected.push(0) }
+    expected.push(1)
+    wire.put_string(&mut expected, "minecraft:entity")
+    expected.extend(&[127, 0, 0, 0, 0, 22])
+    wild_expect(&mut newer, true, &signal, &expected)
+    signal[11] = 88
+    wild_reject(&mut newer, true, &signal)
+}
+
+#[test]
+fn wild_loom_buttons_only_change_on_the_active_loom() {
+    var newer = translate.new(759, 758)
+    var older = translate.new(758, 759)
+    let before: [u8; 6] = [46, 7, 17, 2, 34, 34]
+    let after: [u8; 6] = [43, 7, 17, 2, 34, 34]
+    wild_expect(&mut newer, true, &before, &after)
+    wild_expect(&mut older, true, &after, &before)
+    wild_expect(&mut newer, true, &[21, 7, 0, 0, 0, 0], &[18, 7, 0, 0, 255, 255])
+    wild_expect(&mut older, true, &[18, 7, 0, 0, 0, 25], &[21, 7, 0, 0, 0, 26])
+    wild_expect(&mut newer, false, &[9, 7, 0], &[7, 7, 1])
+    wild_expect(&mut older, false, &[7, 7, 1], &[9, 7, 0])
+    wild_expect(&mut newer, false, &[11, 7], &[9, 7])
+    wild_expect(&mut newer, false, &[9, 7, 0], &[7, 7, 0])
+    wild_expect(&mut older, true, &[16, 7], &[19, 7])
+    wild_expect(&mut older, false, &[7, 7, 1], &[9, 7, 1])
+    wild_expect(&mut older, false, &[36, 255, 255, 255, 255, 15, 2], &[38, 0, 1, 2])
+    wild_expect(&mut newer, false, &[38, 0, 1, 2], &[36, 255, 255, 255, 255, 15, 2])
+}
+
+#[test]
+fn wild_legacy_commands_respect_the_slash_and_utf16_limit() {
+    var path = translate.new(759, 758)
+    var input: [u8; ..800] = [3]
+    var expected: [u8; ..800] = [3, 128, 2, b'/']
+    for units in 255..257 {
+        input.clear()
+        input.push(3)
+        input.extend(&[if units == 255 { 255 } else { 128 }, if units == 255 { 1 } else { 2 }])
+        for _i in 0..units { input.push(b'a') }
+        for _j in 0..18 { input.push(0) }
+        if units == 255 {
+            for _i in 0..255 { expected.push(b'a') }
+            wild_expect(&mut path, false, &input, &expected)
+        } else { wild_expect(&mut path, false, &input, &[]) }
+    }
+    input[0] = 4
+    input[3] = b'/'
+    wild_expect(&mut path, false, &input, &[])
+    input.clear()
+    input.extend(&[3, 129, 2])
+    expected.clear()
+    expected.extend(&[3, 130, 2, b'/'])
+    for _i in 0..253 {
+        input.push(b'a')
+        expected.push(b'a')
+    }
+    input.extend("😀")
+    expected.extend("😀")
+    for _j in 0..18 { input.push(0) }
+    wild_expect(&mut path, false, &input, &expected)
+    input[3] = 255
+    wild_reject(&mut path, false, &input)
+}

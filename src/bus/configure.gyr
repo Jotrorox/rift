@@ -1,0 +1,259 @@
+use config
+use fmt
+use lua
+use lua.HostValue
+use os.env
+use os.socket
+use quic
+use str
+use crypto.sha256
+use crypto.hkdf
+
+const SCRIPTS: usize = 32
+const CAPACITY: usize = 128
+const PAYLOAD: usize = 1048576
+const CONNECTIONS: usize = 128
+const STREAMS: usize = 64
+const MAX_PATH: usize = 2048
+
+struct Filter { subject: [u8; ..SUBJECT], queue: [u8; ..NAME], local: bool }
+const NO_FILTER: Filter = Filter { subject: [], queue: [], local: false }
+
+struct Settings {
+    listen: [u8; ..255], certificate: [u8; ..MAX_PATH], key: [u8; ..MAX_PATH],
+    principals: [Principal; ..IDENTITIES], subscriptions: [Filter; ..SCRIPTS],
+    capacity: usize, payload: usize, clients: usize, per_user: usize, per_addr: usize,
+    streams: usize, handshake_ms: usize, io_ms: usize,
+    storage: [u8; ..MAX_PATH], retained: [Retention; ..STORES],
+}
+const DEFAULT: Settings = Settings {
+    listen: [], certificate: [], key: [], principals: [], subscriptions: [],
+    capacity: 0, payload: 0, clients: 0, per_user: 0, per_addr: 0, streams: 0,
+    handshake_ms: 0, io_ms: 0, storage: [], retained: [],
+}
+static var LIVE: Settings = DEFAULT
+static var NEXT: Settings = DEFAULT
+static var INITIALIZED: bool = false
+
+fn bad(what: &[u8]) -> bool {
+    fmt.eprintln("rift: error: messaging: {}", what)
+    false
+}
+
+fn nil(v: HostValue) -> bool { if let HostValue.Nil = v { true } else { false } }
+
+pub fn fields(m: &mut lua.VM, t: HostValue, allowed: &[&[u8]], context: &[u8]) -> Result<bool, lua.Error> {
+    if !str.eq(lua.value_type(m, t)?, "table") {
+        fmt.eprintln("rift: error: {} must be a table", context)
+        return Ok(false)
+    }
+    var at = HostValue.Nil
+    while let Some((key, _)) = lua.table_next(m, t, at)? {
+        at = key
+        let name = lua.value_bytes(m, key)?
+        var known = false
+        for i in 0..allowed.len() { if str.eq(allowed[i], name) { known = true } }
+        if !known {
+            fmt.eprintln("rift: error: unknown {} option: {}", context, name)
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+pub fn setting<N: usize>(m: &mut lua.VM, t: HostValue, key: &[u8], dst: &mut [u8; ..N], optional: bool) -> Result<bool, lua.Error> {
+    let v = lua.get_field(m, t, key)?
+    if optional && nil(v) { return Ok(true) }
+    let s = lua.value_bytes(m, v)?
+    if s.len() > N || s.len() == 0 || str.find(s, 0).is_some() { return Ok(false) }
+    dst.clear()
+    dst.extend(s)
+    Ok(true)
+}
+
+pub fn path(m: &mut lua.VM, t: HostValue, key: &[u8], dst: &mut [u8; ..MAX_PATH]) -> Result<bool, lua.Error> {
+    let v = lua.get_field(m, t, key)?
+    let name = lua.value_bytes(m, v)?
+    if name.len() == 0 || str.find(name, 0).is_some() { return Ok(false) }
+    dst.clear()
+    if name[0] != b'/' && name[0] != b'\\' && !(name.len() >= 2 && name[1] == b':') { dst.extend(&config.BASE_DIR) }
+    if name.len() > MAX_PATH - dst.len() { return Ok(false) }
+    dst.extend(name)
+    Ok(true)
+}
+
+fn number(m: &mut lua.VM, t: HostValue, key: &[u8], dst: &mut usize, limit: usize) -> Result<bool, lua.Error> {
+    match lua.get_field(m, t, key)? {
+        HostValue.Nil => return Ok(true),
+        HostValue.Integer(n) => if n > 0 && n as usize <= limit {
+            dst = n as usize
+            return Ok(true)
+        },
+        _ => {}
+    }
+    fmt.eprintln("rift: error: messaging.{} must be an integer from 1 through {}", key, limit)
+    Ok(false)
+}
+
+fn flag(m: &mut lua.VM, t: HostValue, key: &[u8], out: &mut bool) -> Result<bool, lua.Error> {
+    match lua.get_field(m, t, key)? {
+        HostValue.Nil => Ok(true),
+        HostValue.Bool(b) => { out = b; Ok(true) }
+        _ => Ok(bad("control and players must be booleans")),
+    }
+}
+
+fn grants(m: &mut lua.VM, t: HostValue, key: &[u8], out: &mut [[u8; ..SUBJECT]; ..GRANTS]) -> Result<bool, lua.Error> {
+    let list = lua.get_field(m, t, key)?
+    if nil(list) { return Ok(true) }
+    var at = HostValue.Nil
+    while let Some((i, item)) = lua.table_next(m, list, at)? {
+        at = i
+        let pattern = lua.value_bytes(m, item)?
+        if out.len() == GRANTS || !valid_subject(pattern, true) { return Ok(bad("invalid subject grant or too many grants")) }
+        var copy: [u8; ..SUBJECT] = []
+        copy.extend(pattern)
+        out.push(copy)
+    }
+    Ok(true)
+}
+
+fn principals(m: &mut lua.VM, list: HostValue) -> Result<bool, lua.Error> {
+    let known: [&[u8]; 6] = ["name", "token_env", "publish", "subscribe", "control", "players"]
+    var at = HostValue.Nil
+    while let Some((i, item)) = lua.table_next(m, list, at)? {
+        at = i
+        if !fields(m, item, &known, "messaging.principals")? { return Ok(false) }
+        if NEXT.principals.len() == IDENTITIES { return Ok(bad("too many principals")) }
+        var p = ANONYMOUS
+        var variable: [u8; ..255] = []
+        if !setting(m, item, "name", &mut p.name, false)? || !valid_name(&p.name) ||
+            !setting(m, item, "token_env", &mut variable, false)? {
+            return Ok(bad("each principal needs a valid name and token_env"))
+        }
+        var token: [u8; 1024] = [0; 1024]
+        let n = env.get(&variable, &mut token).unwrap_or(0)
+        if n < 32 || n > token.len() { return Ok(bad("a principal token is missing or outside 32 to 1024 bytes")) }
+        for b in &token[0..n] { if b < 32 || b == 127 { return Ok(bad("control character in a principal token")) } }
+        p.token = sha256.digest_of(&token[0..n])
+        for j in 0..NEXT.principals.len() {
+            if str.eq(&NEXT.principals[j].name, &p.name) || hkdf.ct_eq(&NEXT.principals[j].token, &p.token) {
+                return Ok(bad("duplicate principal or token"))
+            }
+        }
+        if !grants(m, item, "publish", &mut p.publish)? || !grants(m, item, "subscribe", &mut p.subscribe)? ||
+            !flag(m, item, "control", &mut p.control)? || !flag(m, item, "players", &mut p.players)? { return Ok(false) }
+        NEXT.principals.push(p)
+    }
+    if NEXT.principals.len() == 0 { return Ok(bad("no principal configured")) }
+    Ok(true)
+}
+
+fn filters(m: &mut lua.VM, list: HostValue) -> Result<bool, lua.Error> {
+    if nil(list) { return Ok(true) }
+    let known: [&[u8]; 3] = ["subject", "queue", "scope"]
+    var at = HostValue.Nil
+    while let Some((i, item)) = lua.table_next(m, list, at)? {
+        at = i
+        if !fields(m, item, &known, "messaging.subscriptions")? { return Ok(false) }
+        var f = NO_FILTER
+        var scope: [u8; ..16] = []
+        if NEXT.subscriptions.len() == SCRIPTS || !setting(m, item, "subject", &mut f.subject, false)? ||
+            !setting(m, item, "queue", &mut f.queue, true)? || !setting(m, item, "scope", &mut scope, true)? ||
+            !valid_subject(&f.subject, true) || (f.queue.len() > 0 && !valid_name(&f.queue)) {
+            return Ok(bad("invalid subscription, or more than 32 subscriptions"))
+        }
+        f.local = str.eq(&scope, "local")
+        if scope.len() > 0 && !f.local && !str.eq(&scope, "cluster") { return Ok(bad("scope must be local or cluster")) }
+        NEXT.subscriptions.push(f)
+    }
+    Ok(true)
+}
+
+fn same_grants(a: &[[u8; ..SUBJECT]], b: &[[u8; ..SUBJECT]]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !str.eq(&a[i], &b[i]) { return false } }
+    true
+}
+
+fn same_settings(a: &Settings, b: &Settings) -> bool {
+    if !same_retention(a, b) || !str.eq(&a.listen, &b.listen) || !str.eq(&a.certificate, &b.certificate) || !str.eq(&a.key, &b.key) ||
+        a.capacity != b.capacity || a.payload != b.payload || a.clients != b.clients || a.per_user != b.per_user ||
+        a.per_addr != b.per_addr || a.streams != b.streams || a.handshake_ms != b.handshake_ms || a.io_ms != b.io_ms ||
+        a.principals.len() != b.principals.len() || a.subscriptions.len() != b.subscriptions.len() { return false }
+    for i in 0..a.principals.len() {
+        let x = &a.principals[i]
+        let y = &b.principals[i]
+        if !str.eq(&x.name, &y.name) || !hkdf.ct_eq(&x.token, &y.token) || x.players != y.players || x.control != y.control ||
+            !same_grants(&x.publish, &y.publish) || !same_grants(&x.subscribe, &y.subscribe) { return false }
+    }
+    for i in 0..a.subscriptions.len() {
+        let x = &a.subscriptions[i]
+        let y = &b.subscriptions[i]
+        if !str.eq(&x.subject, &y.subject) || !str.eq(&x.queue, &y.queue) || x.local != y.local { return false }
+    }
+    true
+}
+
+fn read_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let known: [&[u8]; 15] = [
+        "listen", "certificate", "private_key", "principals", "subscriptions", "subscription_capacity",
+        "max_payload_bytes", "max_connections", "max_connections_per_principal", "max_connections_per_address",
+        "max_streams_per_connection", "handshake_timeout_ms", "io_timeout_ms", "storage_path", "streams",
+    ]
+    if !fields(m, t, &known, "messaging")? || !filters(m, lua.get_field(m, t, "subscriptions")?)? { return Ok(false) }
+    if !number(m, t, "subscription_capacity", &mut NEXT.capacity, CAPACITY)? ||
+        !number(m, t, "max_payload_bytes", &mut NEXT.payload, PAYLOAD)? ||
+        !number(m, t, "max_connections", &mut NEXT.clients, CONNECTIONS)? ||
+        !number(m, t, "max_connections_per_principal", &mut NEXT.per_user, CONNECTIONS)? ||
+        !number(m, t, "max_connections_per_address", &mut NEXT.per_addr, CONNECTIONS)? ||
+        !number(m, t, "max_streams_per_connection", &mut NEXT.streams, STREAMS)? ||
+        !number(m, t, "handshake_timeout_ms", &mut NEXT.handshake_ms, 120000)? ||
+        !number(m, t, "io_timeout_ms", &mut NEXT.io_ms, 120000)? { return Ok(false) }
+    if nil(lua.get_field(m, t, "listen")?) {
+        if !nil(lua.get_field(m, t, "streams")?) || !nil(lua.get_field(m, t, "storage_path")?) ||
+            !nil(lua.get_field(m, t, "principals")?) || !nil(lua.get_field(m, t, "certificate")?) || !nil(lua.get_field(m, t, "private_key")?) {
+            return Ok(bad("listen is required for a network broker"))
+        }
+        return Ok(true)
+    }
+    if !setting(m, t, "listen", &mut NEXT.listen, false)? || config.address(&NEXT.listen).is_none() {
+        return Ok(bad("listen must be HOST:PORT"))
+    }
+    if !path(m, t, "certificate", &mut NEXT.certificate)? || !path(m, t, "private_key", &mut NEXT.key)? ||
+        quic.check_identity(&NEXT.certificate, &NEXT.key, &NEXT.certificate).is_err() {
+        return Ok(bad("cannot load certificate and matching private_key"))
+    }
+    let list = lua.get_field(m, t, "principals")?
+    if nil(list) { return Ok(bad("principals must be configured for a network broker")) }
+    if !principals(m, list)? { return Ok(false) }
+    retention(m, t)
+}
+
+pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    // Keep the large ACL tables in zero-initialized memory until needed.
+    NEXT = DEFAULT
+    NEXT.capacity = 64
+    NEXT.payload = PAYLOAD
+    NEXT.clients = 64
+    NEXT.per_user = 16
+    NEXT.per_addr = 32
+    NEXT.streams = 16
+    NEXT.handshake_ms = 5000
+    NEXT.io_ms = 30000
+    let table = lua.get_field(m, t, "messaging")?
+    match table {
+        HostValue.Nil => {}
+        HostValue.Bool(false) => {}
+        _ => if !read_settings(m, table)? { return Ok(false) },
+    }
+    if INITIALIZED && !same_settings(&LIVE, &NEXT) { return Ok(bad("changing messaging settings requires a restart")) }
+    Ok(true)
+}
+
+pub fn commit() {
+    if !INITIALIZED {
+        LIVE = NEXT
+        INITIALIZED = true
+    }
+}

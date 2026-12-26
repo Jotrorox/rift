@@ -1,0 +1,193 @@
+// Per-ping and completion data stays out of player task frames. Limit these
+// optional requests to half the mailbox so logins and transfers have room.
+use auth
+use component_io as ipc
+use config
+use exec.event
+use lua
+use lua.HostValue
+use mem
+use permissions
+use players
+use plugins
+use presentation
+use str
+use str.utf8
+use wire
+
+const QUERIES: usize = 32
+static var PINGS: [plugins.Ping; QUERIES] = [plugins.Ping { online: 0, maximum: 0, maintenance: false }; QUERIES]
+static var PATCH: [presentation.Override; QUERIES] = [presentation.NO_OVERRIDE; QUERIES]
+static var WORDS: [config.Suggestions; QUERIES] = [config.Suggestions { values: [] }; QUERIES]
+
+// Briefly queue bursts without holding a slot or displacing logins.
+async fn query_slot(revision: u64) -> usize {
+    let deadline = event.now() +% 250000
+    while revision == config.REVISION && (deadline -% event.now()) as i32 > 0 {
+        let i = free_slot()
+        if i < QUERIES { return i }
+        WAITING |= event.me()
+        event.schedule(deadline)
+        await event.pending()
+    }
+    QUERIES
+}
+
+fn integer(v: HostValue, low: i64, high: i64) -> Result<i64, lua.Error> {
+    if let HostValue.Integer(n) = v { if n >= low && n <= high { return Ok(n) } }
+    Err(error("status number out of range"))
+}
+
+fn status_text(m: &mut lua.VM, value: HostValue, out: &mut [u8; ..512]) -> Result<(), lua.Error> {
+    var encoded: [u8; >..] = []
+    if !presentation.to_text(m, value, &mut encoded)? || encoded.len() == 0 || encoded.len() > 512 || !utf8.valid(&encoded) {
+        return Err(error("expected a status label of 1 to 512 encoded bytes"))
+    }
+    out.extend(&encoded)
+    Ok(())
+}
+
+fn samples(m: &mut lua.VM, value: HostValue, patch: &mut presentation.Override) -> Result<(), lua.Error> {
+    var at = HostValue.Nil
+    var n: usize = 0
+    while let Some((key, _)) = lua.table_next(m, value, at)? {
+        at = key
+        n += 1
+        if n > 32 { return Err(error("at most 32 status sample lines")) }
+    }
+    patch.has_sample = true
+    for i in 0..n {
+        let v = lua.table_get(m, value, HostValue.Integer(i as i64 + 1))?
+        var word: [u8; ..512] = []
+        status_text(m, v, &mut word)?
+        patch.sample.push(word)
+    }
+    Ok(())
+}
+
+fn override(m: &mut lua.VM, value: HostValue, patch: &mut presentation.Override) -> Result<bool, lua.Error> {
+    var at = HostValue.Nil
+    while let Some((key, v)) = lua.table_next(m, value, at)? {
+        at = key
+        let name = lua.value_bytes(m, key)?
+        if config.equal(name, "motd") {
+            var encoded: [u8; >..] = []
+            if !presentation.to_text(m, v, &mut encoded)? || encoded.len() == 0 || encoded.len() > 4096 || !utf8.valid(&encoded) {
+                return Err(error("expected a status motd of 1 to 4096 encoded bytes"))
+            }
+            patch.motd.extend(&encoded)
+        } else if config.equal(name, "version") { status_text(m, v, &mut patch.version)? } else if config.equal(name, "protocol") { patch.protocol = Some(integer(v, -1, 2147483647)? as i32) } else if config.equal(name, "online") { patch.online = Some(integer(v, 0, 2147483647)? as u32) } else if config.equal(name, "max_players") { patch.maximum = Some(integer(v, 0, 2147483647)? as u32) } else if config.equal(name, "sample") { samples(m, v, patch)? } else if config.equal(name, "favicon") {
+            let url = lua.value_bytes(m, v)?
+            if url.len() == 0 || url.len() > 49152 { return Err(error("invalid status favicon")) }
+            patch.favicon.extend(url)
+        } else { return Err(error("unknown status override field")) }
+    }
+    Ok(!is_nil(at))
+}
+
+fn ping(m: &mut lua.VM, rt: &Runtime, i: usize) -> Result<Invocation, lua.Error> {
+    if rt.counts[STATUS] == 0 { return Ok(Invocation.Pass) }
+    let ctx = lua.new_table(m)?
+    let s = &ASKS[i]
+    let q = &s.q
+    put(m, ctx, "listener", &config.LISTENERS[q.listener].name)?
+    put(m, ctx, "host", &q.host)?
+    put(m, ctx, "hostname", config.trim_host(&q.host))?
+    put(m, ctx, "peer_ip", &q.ip)?
+    if s.target < config.NBACKENDS { put(m, ctx, "backend", &config.BACKENDS[s.target].name)? }
+    lua.set_field(m, ctx, "protocol", HostValue.Integer(q.protocol as i64))?
+    lua.set_field(m, ctx, "online", HostValue.Integer(presentation.visible_count(PINGS[i].online) as i64))?
+    lua.set_field(m, ctx, "max_players", HostValue.Integer(PINGS[i].maximum as i64))?
+    lua.set_field(m, ctx, "maintenance", HostValue.Bool(PINGS[i].maintenance))?
+    Ok(Invocation.Chain(STATUS, ctx))
+}
+
+fn send_status(i: usize, body: &mut mem.Buffer<u8>) -> bool {
+    let q = &ASKS[i].q
+    let ping = &PINGS[i]
+    var json: [u8; >..] = []
+    if !presentation.status_override(&mut json, q.protocol, config.trim_host(&q.host), ping.maintenance, ping.online, ping.maximum, &PATCH[i]) {
+        failed(&error("invalid status override"))
+        return false
+    }
+    var packet: [u8; >..] = []
+    packet.push(0)
+    wire.put_string(&mut packet, &json)
+    mem.clear(body)
+    mem.try_extend(body, &packet).is_ok()
+}
+
+pub async fn status(listener: usize, protocol: i32, host: &[u8], ip: &[u8], backend: usize, maintenance: bool, online: usize, maximum: usize, body: &mut mem.Buffer<u8>) -> bool {
+    if OWNER == 0 || listener >= config.NLISTENERS || host.len() > 255 || ip.len() > 47 { return false }
+    let revision = config.REVISION
+    let i = await query_slot(revision)
+    if i >= QUERIES { return false }
+    let guard = Reservation { slot: i }
+    var q = Question { ask: Ask.Status, listener: listener, protocol: protocol, ..NO_QUESTION }
+    q.host.extend(host)
+    q.ip.extend(ip)
+    PINGS[i] = plugins.Ping { maintenance: maintenance, online: online, maximum: maximum }
+    PATCH[i] = presentation.NO_OVERRIDE
+    submit(i, q, config.NONE, backend, "")
+    while ASKS[i].state != ANSWERED { await event.pending() }
+    var decided = ASKS[i].a.handled
+    if !decided && plugins.enabled(ipc.STATUS) {
+        if ASKS[i].a.failed { PATCH[i] = presentation.NO_OVERRIDE }
+        let ctx = plugins.Context {
+            kind: ipc.STATUS, slot: config.NONE, listener: listener, protocol: protocol, target: backend,
+            name: "", uuid: "", ip: ip, host: host, line: "",
+        }
+        decided = await plugins.status(&ctx, &PINGS[i], &mut PATCH[i])
+    }
+    let ok = decided && config.REVISION == revision && send_status(i, body)
+    close(guard)
+    ok
+}
+
+fn complete_command(m: &mut lua.VM, rt: &mut Runtime, i: usize) -> Result<Invocation, lua.Error> {
+    let s = &ASKS[i]
+    let k = match command_index(rt, command_name(&s.line)) { Some(k) => k, None => return Ok(Invocation.Pass) }
+    let info = &config.COMMAND_INFO[k]
+    if info.suggest != config.Suggest.Dynamic { return Ok(Invocation.Handled) }
+    let ctx = context(m, rt, s)?
+    if info.permission.len() != 0 && !permissions.has(&s.q.name, &info.permission, &rt.server) { return Ok(Invocation.Handled) }
+    let callback = lua.table_get(m, rt.suggesters, HostValue.Integer(k as i64 + 1))?
+    Ok(Invocation.Single(Reply.Suggest, callback, ctx))
+}
+
+fn suggestion_result(m: &mut lua.VM, value: HostValue, i: usize) -> Result<(), lua.Error> {
+    if !is_nil(value) {
+        if !is_table(m, value) { return Err(error("expected a list of suggestions")) }
+        var details = config.OPEN_COMMAND
+        suggestions(m, value, &mut details)?
+        WORDS[i].values = details.values
+    }
+    Ok(())
+}
+
+pub async fn suggest(slot: usize, input: &[u8], result: &mut config.Suggestions) -> bool {
+    result.values.clear()
+    if OWNER == 0 || slot >= players.limit() || !players.SLOTS[slot].joined || input.len() > 2048 { return false }
+    let line = str.strip_prefix(input, "/").unwrap_or(input)
+    let k = match config.command_index(command_name(line)) { Some(k) => k, None => return false }
+    if config.COMMAND_INFO[k].suggest != config.Suggest.Dynamic { return false }
+    let revision = config.REVISION
+    let i = await query_slot(revision)
+    if i >= QUERIES { return true }
+    let p = &players.SLOTS[slot]
+    let q = Question { ask: Ask.Suggest, listener: p.listener, protocol: p.protocol, host: p.host, ip: p.peer, name: p.name, uuid: auth.dashed(&p.uuid) }
+    let guard = Reservation { slot: i }
+    WORDS[i].values.clear()
+    submit(i, q, slot, config.NONE, line)
+    while ASKS[i].state != ANSWERED { await event.pending() }
+    if config.REVISION != revision { close(guard); return true }
+    if ASKS[i].a.handled { result.values = WORDS[i].values } else if !ASKS[i].a.failed && plugins.enabled(ipc.SUGGEST) {
+        let ctx = plugins.Context {
+            kind: ipc.SUGGEST, slot: slot, listener: q.listener, protocol: q.protocol, target: config.NONE,
+            name: &q.name, uuid: &q.uuid, ip: &q.ip, host: &q.host, line: line,
+        }
+        await plugins.suggest(&ctx, result)
+    }
+    close(guard)
+    true
+}

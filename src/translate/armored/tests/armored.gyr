@@ -1,0 +1,202 @@
+use encoding.json
+use str
+use translate
+use wire
+
+fn armored_expect(t: &mut translate.State, down: bool, packet: &[u8], expected: &[u8], phase: u8 = 2) {
+    var out: [u8; >..] = []
+    translate.rewrite(t, packet, down, phase, &mut out).unwrap()
+    assert(wire.equal(&out, expected))
+}
+
+fn armored_reject(t: &mut translate.State, down: bool, packet: &[u8], phase: u8 = 2) {
+    var out: [u8; >..] = []
+    assert(translate.rewrite(t, packet, down, phase, &mut out).is_err())
+}
+
+#[test]
+fn translation_armored_configuration_text() {
+    var up = translate.new(765, 764)
+    var down = translate.new(764, 765)
+    var old: [u8; >..] = [1]
+    wire.put_string(&mut old, "{\"text\":\"Welcome 😀\",\"bold\":true,\"extra\":[\"!\",{\"text\":\"A\"}]}")
+    var new: [u8; >..] = []
+    translate.rewrite(&mut up, &old, true, translate.CONFIG, &mut new).unwrap()
+    assert(new[0] == 1 && new[1] == 10 && new[2] == 8)
+    var answer: [u8; >..] = []
+    translate.rewrite(&mut down, &new, true, translate.CONFIG, &mut answer).unwrap()
+    var cursor = wire.reader()
+    assert(wire.varint(&answer, &mut cursor) == 1)
+    let (a, b) = wire.string(&answer, &mut cursor, 4096)
+    assert(!cursor.bad && cursor.at == answer.len())
+    var nodes: [json.Node; 64] = [json.NODE; 64]
+    let text = json.parse(&answer[a..b], &mut nodes).unwrap()
+    assert(text.get("text").eq("Welcome 😀"))
+    assert(text.get("bold").as_bool().unwrap())
+    assert(text.get("extra").at(0).eq("!"))
+    assert(text.get("extra").at(1).get("text").eq("A"))
+    armored_expect(&mut up, true, &[103, 3, 34, 88, 34, 1], &[105, 8, 0, 1, 88, 1])
+    armored_expect(&mut down, true, &[105, 8, 0, 1, 88, 1], &[103, 3, 34, 88, 34, 1])
+    armored_reject(&mut down, true, &[105, 8, 0, 3, 0xed, 0xa0, 0x80, 1])
+    armored_reject(&mut up, true, &[103, 1, 123, 1])
+    armored_reject(&mut down, true, &[105, 10, 7, 0, 1, 120, 255, 255, 255, 255])
+}
+
+#[test]
+fn translation_armored_scores_and_terrain() {
+    var up = translate.new(765, 764)
+    var down = translate.new(764, 765)
+    armored_expect(&mut up, true, &[93, 1, 97, 0, 1, 98, 42], &[95, 1, 97, 1, 98, 42, 0, 0])
+    armored_expect(&mut up, true, &[93, 1, 97, 1, 0], &[66, 1, 97, 0])
+    armored_expect(&mut down, true, &[66, 1, 97, 1, 1, 98], &[93, 1, 97, 1, 1, 98])
+    armored_expect(&mut down, true, &[95, 1, 97, 1, 98, 42, 1, 8, 0, 1, 65, 1, 2, 8, 0, 1, 66], &[93, 1, 97, 0, 1, 98, 42])
+    armored_reject(&mut up, true, &[93, 0, 3, 0])
+    armored_expect(&mut down, true, &[32, 13, 0, 0, 0, 0], &[])
+    let spawn_pos: [u8; 13] = [84, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let old: [u8; 13] = [82, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    armored_expect(&mut down, true, &spawn_pos, &old)
+    armored_expect(&mut down, true, &[32, 13, 0, 0, 0, 0], &old)
+    var output: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &[67, 1], true, translate.PLAY, &mut output, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 2)
+    assert(wire.equal(&output, &[69, 1, 32, 13, 0, 0, 0, 0]))
+}
+
+#[test]
+fn translation_armored_packs() {
+    var up = translate.new(765, 764)
+    var down = translate.new(764, 765)
+    let old: [u8; 10] = [6, 1, 88, 0, 1, 1, 3, 34, 65, 34]
+    var output: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &old, true, translate.CONFIG, &mut output, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 2 && output[0] == 6 && output[1] == 0)
+    assert(output[2] == 7 && (output[9] & 240) == 48 && (output[11] & 192) == 128)
+    armored_expect(&mut down, true, &output[2..output.len()], &old, translate.CONFIG)
+    var expected: [u8; >..<] = [5]
+    expected.extend(&output[3..19])
+    expected.push(3)
+    armored_expect(&mut down, false, &[5, 3], &expected, translate.CONFIG)
+    armored_expect(&mut up, false, &expected, &[5, 3], translate.CONFIG)
+    expected[17] = 4
+    armored_expect(&mut up, false, &expected, &[], translate.CONFIG)
+    expected[17] = 5
+    armored_expect(&mut up, false, &expected, &[5, 2], translate.CONFIG)
+    armored_reject(&mut down, false, &[5, 4], translate.CONFIG)
+}
+
+fn armored_state_packet(state: i32) -> [u8; >..] {
+    var p: [u8; >..] = [9, 0, 0, 0, 0, 0, 0, 0, 0]
+    wire.put_varint(&mut p, state)
+    p
+}
+
+fn armored_chunk_packet(state: i32, tile: i32, global: bool) -> [u8; >..] {
+    var sections: [u8; >..] = [0, 42]
+    if global {
+        sections.push(15)
+        wire.put_varint(&mut sections, 1024)
+        let v = state as u64
+        let bits = v | (v << 15) | (v << 30) | (v << 45)
+        for _i in 0..1024 {
+            for j in 0..8 { sections.push((bits >> ((7 - j) * 8) as u64) as u8) }
+        }
+    } else {
+        sections.push(0)
+        wire.put_varint(&mut sections, state)
+        sections.push(0)
+    }
+    sections.extend(&[0, 1, 0])
+    var p: [u8; >..] = [37, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0]
+    wire.put_string(&mut p, &sections)
+    p.extend(&[1, 18, 0, 64])
+    wire.put_varint(&mut p, tile)
+    p.extend(&[10, 0, 0, 0, 0, 0, 0, 0])
+    p
+}
+
+#[test]
+fn translation_armored_block_state_properties_and_chunks() {
+    var down = translate.new(764, 765)
+    // Tuff stairs stand in as andesite stairs. All 80 combinations of
+    // facing, half, shape and waterlogged must keep their properties.
+    for i in 0..80 {
+        let packet = armored_state_packet(21088 + i as i32)
+        let expected = armored_state_packet(13762 + i as i32)
+        armored_expect(&mut down, true, &packet, &expected)
+    }
+    // A copper bulb preserves its lit property on a redstone lamp.
+    for i in 0..4 {
+        let source = armored_chunk_packet(24692 + i as i32, 42, i >= 2)
+        let target = armored_chunk_packet(7417 + (i / 2) as i32, 9, i >= 2)
+        armored_expect(&mut down, true, &source, &target)
+    }
+    armored_reject(&mut down, true, &[37, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 5, 0, 0, 15, 128, 8])
+    armored_reject(&mut down, true, &[9, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 1])
+}
+
+fn armored_entity(kind: i32, data: i32) -> [u8; >..] {
+    var p: [u8; >..] = [1, 42]
+    for _i in 0..16 { p.push(0) }
+    wire.put_varint(&mut p, kind)
+    for _i in 0..27 { p.push(0) }
+    wire.put_varint(&mut p, data)
+    p.extend(&[0, 0, 0, 0, 0, 0])
+    p
+}
+
+#[test]
+fn translation_armored_entities_and_effects() {
+    var down = translate.new(764, 765)
+    let falling = armored_entity(37, 24692)
+    let old = armored_entity(36, 7417)
+    armored_expect(&mut down, true, &falling, &old)
+    let tnt = armored_entity(102, 0)
+    let prior = armored_entity(101, 0)
+    armored_expect(&mut down, true, &tnt, &prior)
+    armored_expect(&mut down, true, &[86, 42, 8, 1, 80, 9, 14, 1, 255], &[84, 42, 8, 1, 80, 255])
+    armored_expect(&mut down, true, &[64, 1, 42], &[64, 1, 42])
+    armored_expect(&mut down, true, &[86, 42, 9, 14, 1, 255], &[84, 42, 9, 14, 1, 255])
+    armored_expect(&mut down, true, &[86, 42, 2, 6, 1, 8, 0, 1, 65, 6, 20, 17, 255], &[84, 42, 2, 6, 1, 3, 34, 65, 34, 6, 20, 0, 255])
+    armored_expect(&mut down, true, &[86, 42, 8, 17, 42, 1, 194, 1, 2, 0, 255], &[84, 42, 8, 17, 40, 1, 173, 1, 2, 0, 255])
+    armored_reject(&mut down, true, &[86, 42, 2, 6, 1, 8, 0, 1, 65])
+}
+
+fn armored_shaped_packet(v: i32, item: i32) -> [u8; >..] {
+    var p: [u8; >..] = []
+    p.push(if v == 764 { 111 } else if v == 765 { 115 } else { 119 })
+    p.push(1)
+    if v < 766 { wire.put_string(&mut p, "minecraft:crafting_shaped") }
+    wire.put_string(&mut p, "rift:test")
+    if v == 766 { p.push(0) }
+    if v == 764 { p.extend(&[1, 1]) }
+    wire.put_string(&mut p, "group")
+    p.push(0)
+    if v != 764 { p.extend(&[1, 1]) }
+    p.push(1)
+    for _i in 0..2 {
+        p.push(if v == 766 { 3 } else { 1 })
+        wire.put_varint(&mut p, item)
+        p.push(if v == 766 { 0 } else { 3 })
+        p.push(0)
+    }
+    p.push(1)
+    p
+}
+
+#[test]
+fn translation_armored_slots_recipes_and_parser_ids() {
+    var up = translate.new(765, 764)
+    var down = translate.new(764, 765)
+    let old = armored_shaped_packet(764, 173)
+    let new = armored_shaped_packet(765, 194)
+    armored_expect(&mut up, true, &old, &new)
+    armored_expect(&mut down, true, &new, &old)
+    armored_expect(&mut up, true, &[21, 0, 0, 0, 2, 1, 173, 1, 1, 0], &[21, 0, 0, 0, 2, 1, 194, 1, 1, 0])
+    armored_expect(&mut up, false, &[47, 0, 2, 1, 194, 1, 1, 0], &[46, 0, 2, 1, 173, 1, 1, 0])
+    armored_expect(&mut down, true, &[49, 1, 7, 8, 0, 1, 65], &[49, 1, 6, 3, 34, 65, 34])
+    armored_expect(&mut down, true, &[17, 2, 0, 1, 1, 2, 0, 1, 120, 18, 0], &[17, 2, 0, 1, 1, 2, 0, 1, 120, 17, 0])
+    armored_reject(&mut up, true, &[17, 2, 0, 1, 3, 2, 0, 1, 120, 17, 0])
+    armored_reject(&mut down, true, &[21, 0, 0, 0, 1, 1, 255, 127, 1, 0])
+}

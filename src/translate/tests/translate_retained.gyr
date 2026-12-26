@@ -1,0 +1,73 @@
+use str
+use translate
+
+#[test]
+fn translation_nether_large_override() {
+    let before = translate.retained_bytes()
+    var up = translate.new(751, 736)
+    var second = translate.new(754, 735)
+    var down = translate.new(736, 751)
+    for i in 0..2 {
+        // Override a built-in dimension with a payload larger than a
+        // short. Preserve the exact data for subsequent respawns.
+        var codec: [u8; >..] = [10, 0, 0, 9]
+        nbt_s(&mut codec, "dimension")
+        codec.extend(&[10, 0, 0, 0, 1, 8])
+        nbt_s(&mut codec, "name")
+        nbt_s(&mut codec, "minecraft:overworld")
+        codec.push(7)
+        nbt_s(&mut codec, "rift:extra")
+        let n: usize = if i == 0 { 65539 } else { 262144 }
+        codec.extend(&[0, (n >> 16) as u8, (n >> 8) as u8, n as u8])
+        for j in 0..n { codec.push(j as u8) }
+        codec.extend(&[0, 0])
+        var packet: [u8; >..] = []
+        nether_packet_fixture(&mut packet, false, &codec, "minecraft:overworld", &[], true)
+        if i == 1 {
+            reject_translation(&mut up, true, &packet)
+            assert(translate.retained_bytes() == before)
+            continue
+        }
+        var result: [u8; >..] = []
+        translate.rewrite(&mut up, &packet, true, translate.PLAY, &mut result).unwrap()
+        let held = translate.retained_bytes()
+        assert(held > before)
+        check_translation(&mut second, true, &packet, &result)
+        assert(held == translate.retained_bytes())
+        check_nether_worlds("minecraft:overworld", &mut up, &mut down)
+        assert(held == translate.retained_bytes())
+        var again: [u8; >..] = []
+        nether_packet_fixture(&mut again, false, &[], "minecraft:overworld", &[], false)
+        var replay: [u8; >..] = []
+        translate.rewrite(&mut second, &again, true, translate.PLAY, &mut replay).unwrap()
+        assert(str.contains(&replay, "rift:extra") && replay.len() > n)
+        check_nether_worlds("minecraft:overworld", &mut second, &mut down)
+        assert(translate.retained_bytes() == before)
+    }
+}
+
+#[test]
+fn translation_seventeen_large_cursor() {
+    let before = translate.retained_bytes()
+    var state = translate.new(756, 755)
+    for i in 0..2 {
+        let n: usize = 65521 + i
+        var slot: [u8; ..65560] = [22, 255, 255, 255, 1, 1, 1, 10, 0, 0, 7, 0, 1, 120, 0, 0, (n >> 8) as u8, n as u8]
+        for j in 0..n { slot.push(j as u8) }
+        slot.push(0)
+        var first: [u8; ..65560] = [22, 255, 0, 255, 255]
+        first.extend(&slot[4..slot.len()])
+        check_translation(&mut state, true, &slot, &first)
+        var refresh: [u8; ..65560] = [20, 1, 0, 0]
+        if i == 0 {
+            assert(translate.retained_bytes() == before + 65536)
+            refresh.extend(&slot[4..slot.len()])
+        } else {
+            assert(translate.retained_bytes() == before)
+            refresh.push(0)
+        }
+        check_translation(&mut state, true, &[20, 1, 0, 0], &refresh)
+        check_translation(&mut state, true, &[22, 255, 255, 255, 0], &[22, 255, 0, 255, 255, 0])
+        assert(translate.retained_bytes() == before)
+    }
+}

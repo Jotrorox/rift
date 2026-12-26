@@ -1,0 +1,291 @@
+// The Wild Update and Trails & Tales. State is private to one adjacent
+// pair. Never infer the packet direction from the protocol numbers.
+use link
+use link.Fault
+use str
+use wire
+
+fn wild(t: &mut State, source: i32, to: i32, down: bool, phase: u8, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if source < 758 || source > 763 || to < 758 || to > 763 || source + 1 != to && to + 1 != source { return Err(Fault.Invalid) }
+    if phase == LOGIN {
+        out.extend(packet)
+        return Ok(())
+    }
+    if phase != PLAY { return Err(Fault.Invalid) }
+    let kind = wild_kind(source, down, id)
+    if kind < 0 { return Err(Fault.Invalid) }
+    if down && source == 759 && to == 758 && t.deferred.len() != 0 {
+        wild_finish_art(t, kind == 82, body, out)
+        let at = out.len()
+        let n = cuts.len()
+        wild_forward(t, source, to, down, kind, body, out, cuts)?
+        if out.len() > at {
+            cuts.push(at)
+            for i in (n..cuts.len() - 1).rev() { cuts[i + 1] = cuts[i] }
+            cuts[n] = at
+        }
+        return Ok(())
+    }
+    wild_forward(t, source, to, down, kind, body, out, cuts)
+}
+
+fn wild_forward(t: &mut State, source: i32, to: i32, down: bool, kind: i32, body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let dest = wild_packet(to, down, kind)
+    if source.min(to) <= 760 {
+        // Cross-format chat is unsigned. Its previews, session updates,
+        // headers, signature deletions and signed receipts do not apply.
+        if down && (kind == 25 || kind == 116 || kind == 118 || kind == 120) { return Ok(()) }
+        if !down && (kind == 3 || kind == 6 || kind == 51) { return Ok(()) }
+    }
+    let parse = if down {
+        match kind {
+            1 | 5 | 8 | 9 | 10 | 18 | 20 | 21 | 36 | 37 | 38 | 39 | 40 | 42 | 48 | 49 | 54 | 56 => true,
+            62 | 63 | 65 | 67 | 82 | 85 | 97 | 98 | 99 | 105 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 117 => true,
+            4 | 24 | 28 | 33 | 60 => source.min(to) == 761,
+            27 | 53 | 57 | 58 | 119 => source.min(to) <= 760,
+            100 | 115 => source.min(to) <= 759,
+            29 => source.min(to) == 760,
+            87 => source == 760 && to == 761,
+            107 => to >= 761,
+            89 => source == 761 && to == 762,
+            16 => source.min(to) <= 761,
+            17 | 19 => source.min(to) == 758,
+            69 => source.min(to) >= 759 && source.min(to) <= 761,
+            _ => false,
+        }
+    } else {
+        match kind {
+            4 | 5 => source.min(to) <= 760,
+            11 | 43 | 46 => true,
+            10 | 12 | 29 | 39 | 49 | 50 => source.min(to) == 758,
+            _ => false,
+        }
+    }
+    if !parse {
+        if dest >= 0 {
+            wire.put_varint(out, dest)
+            out.extend(body)
+        }
+        return Ok(())
+    }
+    // Only packets that might be suppressed need a tentative output.
+    // The chunk and inventory paths emit directly to the framing batch.
+    let optional = if down { kind == 8 || kind == 38 || kind == 63 || kind == 82 || kind == 97 || kind == 98 || kind == 108 } else { kind == 46 }
+    let chat = (kind == 27 || kind == 53) && to < 761 || kind == 100 && source == 759
+    var scratch: [u8; >..] = []
+    if down && (kind == 40 || chat) {
+        // Append immutable defaults or the announced chat types beyond
+        // the input cursor. They become visible only to registry readers.
+        scratch.extend(body)
+        if kind == 40 { scratch.extend(&WILD_NBT) } else if t.selected > 0 { restore(t, &mut scratch) } else {
+            let f = wild_default(source, WILD_CHAT, 0)
+            scratch.extend(&WILD_NBT[f.value..f.stop])
+        }
+        let keep = wild_emit(t, source, to, down, kind, dest, body.len(), &mut scratch, out, cuts)?
+        if !keep { return Err(Fault.Invalid) }
+    } else if optional {
+        let keep = wild_emit(t, source, to, down, kind, dest, body.len(), body, &mut scratch, cuts)?
+        if keep { out.extend(&scratch) }
+    } else {
+        let keep = wild_emit(t, source, to, down, kind, dest, body.len(), body, out, cuts)?
+        if !keep { return Err(Fault.Invalid) }
+    }
+    Ok(())
+}
+
+fn wild_emit(t: &mut State, source: i32, to: i32, down: bool, kind: i32, dest: i32, size: usize, body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<bool, Fault> {
+    let start = out.len()
+    var r = reader(body, source, to, out)
+    r.end = size
+    let custom = !down && (kind == 4 || kind == 5) || down && match kind {
+        1 | 4 | 24 | 27 | 28 | 33 | 37 | 53 | 57 | 58 | 60 | 97 | 98 | 100 | 111 | 112 | 113 | 114 | 115 | 117 | 119 => true,
+        _ => false,
+    }
+    if dest >= 0 && !custom { wire.put_varint(out, dest) }
+    if down { wild_play(t, &mut r, kind, cuts) } else { wild_input(t, &mut r, kind) }
+    if !done(&r) { return Err(Fault.Invalid) }
+    if r.suppress { return Ok(false) }
+    flush_to(&mut r, r.at)
+    if r.bad || out.len() - start > link.MAX_PACKET { return Err(Fault.Invalid) }
+    Ok(true)
+}
+
+fn wild_play(t: &mut State, r: &mut Reader, kind: i32, cuts: &mut [usize; >..]) {
+    match kind {
+        1 | 111 => {
+            if r.source.min(r.target) == 758 { wild_classic_spawn(t, r, kind == 111) } else {
+                wire.put_varint(r.out, wild_packet(r.target, true, 1))
+                wild_spawn(t, r)
+            }
+        }
+        4 | 24 | 28 | 33 => wild_hurt(t, r, kind),
+        5 => wild_statistics(r),
+        8 => wild_block_entity(r, false),
+        9 => {
+            skip(r, 10)
+            let _ = wild_map(r, WILD_BLOCK)
+        }
+        10 | 67 | 114 => wild_blocks(t, r, kind, cuts),
+        16 => wild_commands(r),
+        17 => wild_close_menu(t, r),
+        19 => wild_loom(t, r, false),
+        18 | 20 | 21 | 42 | 85 => wild_inventory(r, kind),
+        27 | 53 => wild_player_chat(t, r, kind == 27),
+        29 => wild_explosion(r),
+        36 => wild_chunk(r),
+        37 => wild_event(r),
+        38 => wild_particle(r, true),
+        39 => {
+            let _ = vint(r)
+            let _ = vint(r)
+            wild_light(r)
+        }
+        40 | 65 => {
+            wild_world(t, r, kind == 40)
+            wild_world_tail(t, r, kind == 40, cuts)
+        }
+        48 => wild_open_menu(t, r),
+        49 => wild_sign_editor(t, r, false),
+        54 | 56 => {
+            let _ = vint(r) // elapsed ticks, or the player who died
+            if r.source < 763 {
+                let pos = r.at
+                skip(r, 4)
+                if r.target >= 763 { replace(r, pos, "") }
+            } else if r.target < 763 { replace(r, r.at, &[255, 255, 255, 255]) }
+            if kind == 56 { let _ = string(r, 262144) }
+        }
+        57 | 58 | 119 => wild_players(r, kind, cuts),
+        60 => wild_position(t, r, cuts),
+        62 => {
+            for _i in 0..count(r) {
+                let entity = vint(r)
+                untrack(t, entity)
+                if r.source == 761 && r.target == 762 && t.cached > 0 && entity == t.window { discard(t) }
+                if r.bad { return }
+            }
+        }
+        63 | 108 => wild_effect(r, kind == 108),
+        69 => wild_server(r),
+        82 => wild_metadata(t, r),
+        87 => wild_health(t, r),
+        89 => wild_passengers(t, r),
+        97 | 98 | 117 => wild_sound(t, r, kind),
+        99 => wild_stop_sound(r),
+        100 | 115 => wild_system(t, r),
+        105 => wild_advancements(r),
+        107 => wild_features(r),
+        109 => wild_recipes(r),
+        110 => wild_tags(t, r),
+        112 => wild_painting(t, r, cuts),
+        113 => wild_signal(r),
+        _ => { r.bad = true }
+    }
+}
+
+fn wild_input(t: &mut State, r: &mut Reader, kind: i32) {
+    match kind {
+        4 | 5 => wild_sent(t, r, kind),
+        10 => wild_loom(t, r, true),
+        12 => wild_close_menu(t, r),
+        11 => {
+            skip(r, 1)
+            let _ = vint(r)
+            skip(r, 3)
+            let _ = vint(r)
+            for _i in 0..count(r, 128) {
+                skip(r, 2)
+                wild_stack(r)
+                if r.bad { return }
+            }
+            wild_stack(r)
+        }
+        29 | 49 | 50 => wild_action(t, r, kind),
+        39 => wild_beacon(r),
+        43 => {
+            skip(r, 2)
+            wild_stack(r)
+        }
+        46 => wild_sign_editor(t, r, true),
+        _ => { r.bad = true }
+    }
+}
+
+fn wild_equal(a: &[u8], b: &[u8]) -> bool { str.cmp(a, b) == str.Ordering.Equal }
+
+fn wild_key(name: &[u8]) -> &[u8] {
+    if name.len() >= 10 && wild_equal(&name[0..10], "minecraft:") { return &name[10..name.len()] }
+    name
+}
+
+fn wild_map(r: &mut Reader, table: i32) -> i32 {
+    let pos = r.at
+    let value = vint(r)
+    let mapped = wild_id(r.source, r.target, table, value)
+    if mapped < 0 { r.bad = true } else if mapped != value { replace_id(r, pos, mapped) }
+    value
+}
+
+fn wild_i64(r: &mut Reader) -> i64 {
+    let hi = int32(r) as u32
+    (((hi as u64) << 32) | (int32(r) as u32) as u64) as i64
+}
+
+fn wild_bit(r: &mut Reader, input: bool, output: bool, fallback: bool) {
+    let pos = r.at
+    if input {
+        let _ = flag(r)
+        if !output { replace(r, pos, "") }
+    } else if output { replace(r, pos, &[if fallback { 1 } else { 0 }]) }
+}
+
+fn wild_strings(r: &mut Reader) {
+    for _i in 0..count(r) {
+        let _ = string(r)
+        if r.bad { return }
+    }
+}
+
+fn wild_sign_editor(t: &mut State, r: &mut Reader, edit: bool) {
+    let location = wild_i64(r)
+    let pos = r.at
+    let front = if r.source >= 763 { flag(r) } else { !edit || !t.immediate || location != t.clock }
+    if r.target >= 763 { replace(r, pos, &[if front { 1 } else { 0 }]) } else { replace(r, pos, "") }
+    if edit {
+        for _i in 0..4 { let _ = string(r, 384) }
+        // An older server has no back side. Never turn a write to its
+        // synthetic back into a write to the real front.
+        if r.target < 763 && !front { r.suppress = true }
+    }
+    if done(r) && (r.source == 763 || r.target == 763) {
+        t.immediate = !edit && !front
+        t.clock = location
+    }
+}
+
+fn wild_features(r: &mut Reader) {
+    let start = r.at
+    let n = count(r)
+    let size = reserve(r, start)
+    var kept: usize = 0
+    var experiment = false
+    for _i in 0..n {
+        let pos = r.at
+        let key = wild_key(string(r))
+        if r.bad { return }
+        if wild_equal(key, "update_1_20") {
+            if r.target == 763 || experiment {
+                replace(r, pos, "")
+                continue
+            }
+            experiment = true
+        }
+        kept += 1
+    }
+    if r.source == 763 && !experiment {
+        flush_to(r, r.at)
+        wire.put_string(r.out, "minecraft:update_1_20")
+        kept += 1
+    }
+    finish_count(r, size, kept)
+}

@@ -1,0 +1,155 @@
+// The first Nether release names both the dimension type and world.
+// 1.15 has just three dimension IDs. Record the appearance of each custom
+// type and remember the world name separately to detect same-type moves.
+use link.Fault
+use str
+use wire
+
+static CAVES_WORLDS: [&[u8]; 3] = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"]
+
+fn caves_world_name(id: i32) -> &[u8] {
+    if id == -1 { CAVES_WORLDS[1] } else if id == 1 { CAVES_WORLDS[2] } else { CAVES_WORLDS[0] }
+}
+
+fn caves_world_id(table: &[u8], name: &[u8]) -> i32 {
+    let key = str.strip_prefix(name, "minecraft:").unwrap_or(name)
+    if str.eq(key, "the_nether") { return -1 }
+    if str.eq(key, "the_end") { return 1 }
+    if str.eq(key, "overworld") || str.eq(key, "overworld_caves") { return 0 }
+    var i: usize = 0
+    while i + 3 <= table.len() {
+        let n = ((table[i + 1] as usize) << 8) | table[i + 2] as usize
+        if n > table.len() - i - 3 { break }
+        if str.eq(&table[i + 3..i + 3 + n], name) { return table[i] as i8 as i32 }
+        i += n + 3
+    }
+    0
+}
+
+fn caves_world_table(r: &mut Reader, out: &mut [u8; >..]) {
+    var top: Fields = []
+    named_compound(r, &mut top)
+    if r.bad { return }
+    let end = r.at
+    let list = field(r, &top, "dimension")
+    if list.kind == 0 { return }
+    let n = list_length(r, list)
+    for _i in 0..n {
+        var entry: Fields = []
+        fields(r, &mut entry)
+        if r.bad { return }
+        let name = field_text(r, field(r, &entry, "name"))
+        if name.len() == 0 { continue }
+        let roof = field_flag(r, field(r, &entry, "has_ceiling"), false)
+        let sky = field_flag(r, field(r, &entry, "has_skylight"), false)
+        let warm = field_flag(r, field(r, &entry, "ultrawarm"), false)
+        out.push(if warm || roof && !sky { 255 } else if !sky { 1 } else { 0 })
+        put_nbt_string(out, name)
+    }
+    if r.at != list.stop { r.bad = true }
+    r.at = end
+}
+
+fn caves_dimension_up(t: &mut State, r: &mut Reader, join: bool, dest: i32) -> Result<(), Fault> {
+    if join {
+        t.player = int32(r)
+        skip(r, 1)
+    }
+    let name = caves_world_name(int32(r))
+    let seed = r.at
+    skip(r, 9) // seed and maximum players, or seed and game mode
+    let level = string(r, 32)
+    let rest = r.at
+    if join {
+        let _ = vint(r)
+        let _ = flag(r)
+        let _ = flag(r)
+    }
+    if !done(r) { return Err(Fault.Invalid) }
+    wire.put_varint(r.out, dest)
+    if join {
+        r.out.extend(&r.bytes[0..5])
+        r.out.extend(&[255, 3])
+        for i in 0..3 { wire.put_string(r.out, CAVES_WORLDS[i]) }
+        r.out.extend(&NETHER_LEGACY)
+    }
+    wire.put_string(r.out, name)
+    wire.put_string(r.out, name)
+    r.out.extend(&r.bytes[seed..seed + 9])
+    if join { r.out.extend(&r.bytes[rest..r.at]) } else { r.out.push(255) }
+    r.out.push(if str.eq_ignore_case(level, "debug_all_block_states") { 1 } else { 0 })
+    r.out.push(if str.eq_ignore_case(level, "flat") { 1 } else { 0 })
+    if !join { r.out.push(1) }
+    t.tracked.clear()
+    t.slots[4] = 0
+    Ok(())
+}
+
+// The retained bytes consist of the dimension lookup table, the exact
+// world name, and the player's latest 1.15 attribute entries. The first
+// two lengths live in slots 1 and 2. Slot 3 counts attribute entries.
+fn caves_dimension_down(t: &mut State, r: &mut Reader, join: bool, dest: i32, cuts: &mut [usize; >..], saved: &mut [u8; >..<]) -> Result<(), Fault> {
+    if join {
+        t.player = int32(r)
+        skip(r, 2)
+        for _i in 0..count(r) {
+            let _ = string(r)
+            if r.bad { return Err(Fault.Invalid) }
+        }
+        caves_world_table(r, saved)
+        t.slots[1] = saved.len() as i32
+        t.slots[2] = 0
+        t.slots[3] = 0
+    } else { restore(t, saved) }
+    let name = string(r)
+    let world = string(r)
+    let seed = r.at
+    skip(r, 9)
+    let rest = r.at
+    if join {
+        let _ = vint(r)
+        let _ = flag(r)
+        let _ = flag(r)
+    } else { skip(r, 1) }
+    let flags = r.at
+    let debug = flag(r)
+    let flat = flag(r)
+    let keep = !join && flag(r)
+    if !done(r) { return Err(Fault.Invalid) }
+    let types = t.slots[1] as usize
+    let attributes = types + t.slots[2] as usize
+    if attributes > saved.len() { return Err(Fault.Invalid) }
+    let id = caves_world_id(&saved[0..types], name)
+    let header = &r.bytes[seed..seed + 9]
+    if !join && id == t.slots[0] && t.slots[2] != 0 && !str.eq(&saved[types..attributes], world) {
+        // A 1.15 client discards the old terrain only on a dimension
+        // change. Cross another dimension first for a same-type move.
+        wire.put_varint(r.out, dest)
+        put_bits(r.out, if id == 0 { 0xffffffff } else { 0 })
+        r.out.extend(header)
+        wire.put_string(r.out, "default")
+        cuts.push(r.out.len())
+    }
+    wire.put_varint(r.out, dest)
+    if join { r.out.extend(&r.bytes[0..5]) }
+    put_bits(r.out, id as u32)
+    r.out.extend(header)
+    if debug { wire.put_string(r.out, "debug_all_block_states") } else if flat { wire.put_string(r.out, "flat") } else { wire.put_string(r.out, "default") }
+    if join { r.out.extend(&r.bytes[rest..flags]) }
+    store(t, &saved[0..types])?
+    extend_store(t, world)?
+    if keep && t.slots[3] != 0 {
+        cuts.push(r.out.len())
+        r.out.push(89)
+        wire.put_varint(r.out, t.player)
+        put_bits(r.out, t.slots[3] as u32)
+        r.out.extend(&saved[attributes..saved.len()])
+        extend_store(t, &saved[attributes..saved.len()])?
+    } else { t.slots[3] = 0 }
+    t.slots[0] = id
+    t.slots[2] = world.len() as i32
+    t.slots[4] = 0
+    t.sneaking = false
+    t.tracked.clear()
+    Ok(())
+}

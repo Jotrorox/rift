@@ -1,0 +1,90 @@
+// Java modified UTF-8 for Minecraft NBT and plugin-channel strings.
+use str.utf8
+
+fn surrogate(out: &mut [u8; >..], unit: u32) {
+    out.push(0xE0 | (unit >> 12) as u8)
+    out.push(0x80 | ((unit >> 6) & 63) as u8)
+    out.push(0x80 | (unit & 63) as u8)
+}
+
+// Java DataOutput.writeUTF encodes UTF-16 code units separately. Embedded
+// NULs take two bytes and supplementary code points take six.
+pub fn mutf(out: &mut [u8; >..], s: &[u8]) -> bool {
+    if s.len() > 65535 { return false }
+    let at = out.len()
+    out.push(0)
+    out.push(0)
+    var start: usize = 0
+    var i: usize = 0
+    while i < s.len() {
+        let c = s[i]
+        if c != 0 && c < 0xf0 {
+            i += 1
+            continue
+        }
+        out.extend(&s[start..i])
+        if c == 0 {
+            out.push(0xc0)
+            out.push(0x80)
+            i += 1
+        } else {
+            let (cp, width) = match utf8.decode(&s[i..s.len()]) { Some(v) => v, None => return false }
+            let n = cp - 0x10000
+            surrogate(out, 0xd800 | (n >> 10))
+            surrogate(out, 0xdc00 | (n & 1023))
+            i += width
+        }
+        start = i
+    }
+    out.extend(&s[start..s.len()])
+    let n = out.len() - at - 2
+    if n > 65535 { return false }
+    out[at] = (n >> 8) as u8
+    out[at + 1] = n as u8
+    true
+}
+
+fn continuation(d: &[u8], r: &mut Reader) -> u32 {
+    let b = u8_(d, r)
+    if b & 0xc0 != 0x80 { r.bad = true }
+    (b & 63) as u32
+}
+
+fn code_unit(d: &[u8], r: &mut Reader) -> u32 {
+    let b = u8_(d, r)
+    if b < 0x80 { return b as u32 }
+    if b >= 0xc0 && b < 0xe0 {
+        let c = ((b & 31) as u32) << 6 | continuation(d, r)
+        if c < 0x80 && c != 0 { r.bad = true }
+        return c
+    }
+    if b >= 0xe0 && b < 0xf0 {
+        let mid = continuation(d, r)
+        let c = ((b & 15) as u32) << 12 | (mid << 6) | continuation(d, r)
+        if c < 0x800 { r.bad = true }
+        return c
+    }
+    r.bad = true
+    0
+}
+
+// In modified UTF-8, NUL is C0 80 and a supplementary character occupies
+// two three-byte UTF-16 surrogate encodings. Reject unpaired surrogates.
+pub fn read_mutf(data: &[u8], r: &mut Reader, out: &mut [u8; >..]) -> bool {
+    let high = u8_(data, r) as usize
+    let n = (high << 8) | u8_(data, r) as usize
+    let (a, b) = take(data, r, n)
+    if r.bad { return false }
+    let bytes = &data[a..b]
+    var cursor = reader()
+    while cursor.at < bytes.len() {
+        var c = code_unit(bytes, &mut cursor)
+        if c >= 0xd800 && c < 0xdc00 {
+            let low = code_unit(bytes, &mut cursor)
+            if low < 0xdc00 || low > 0xdfff { return false }
+            c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00)
+        }
+        if cursor.bad || !utf8.push(out, c) { return false }
+    }
+    true
+}

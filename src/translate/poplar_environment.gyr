@@ -1,0 +1,112 @@
+use str
+
+fn poplar_material(r: &mut Reader) {
+    var entries: Fields = []
+    fields(r, &mut entries)
+    for i in 0..entries.len() {
+        let f = entries[i]
+        let key = field_key(r, f)
+        if r.target == 777 && str.eq(key, "override_armor_assets") {
+            flush_to(r, f.start)
+            r.mark = f.stop
+        } else if f.kind == 8 {
+            let name = field_text(r, f)
+            if r.target == 777 && str.eq(key, "asset_name") {
+                if name.len() > 65520 {
+                    r.bad = true
+                    return
+                }
+                var split: usize = 0
+                for j in 0..name.len() { if name[j] == 58 { split = j + 1 } }
+                var palette: [u8; >..] = []
+                if split == 0 { palette.extend("minecraft:") } else { palette.extend(&name[0..split]) }
+                palette.extend("trim/")
+                palette.extend(&name[split..name.len()])
+                flush_to(r, f.start)
+                name_field(r.out, "palette_id", &palette)
+                r.mark = f.stop
+            } else if r.source == 777 && str.eq(key, "palette_id") {
+                flush_to(r, f.start)
+                name_field(r.out, "asset_name", poplar_trim_name(name))
+                r.mark = f.stop
+            }
+        }
+        if r.bad { return }
+    }
+}
+
+// 26.3 changed keyframe values of the cloud color track from signed
+// ARGB integers to strings. Preserve alpha and all unrelated tracks.
+fn poplar_cloud(r: &mut Reader, track: Field) {
+    var fields_of_track: Fields = []
+    children(r, track, &mut fields_of_track)
+    let frames = field(r, &fields_of_track, "keyframes")
+    if frames.kind != 9 { return }
+    let end = r.at
+    r.at = frames.value
+    let kind = byte(r)
+    let n = int32(r)
+    if n < 0 || n > 65536 || n > 0 && kind != 10 {
+        r.bad = true
+        return
+    }
+    for _i in 0..n as usize {
+        var frame: Fields = []
+        fields(r, &mut frame)
+        if r.bad { return }
+        let f = field(r, &frame, "value")
+        if f.kind == 3 && r.target == 777 {
+            var bits = field_bits(r, f)
+            var hex: [u8; 9] = [35; 9]
+            for j in (1..9).rev() {
+                hex[j] = HEX[(bits & 15) as usize]
+                bits >>= 4
+            }
+            flush_to(r, f.start)
+            name_field(r.out, "value", &hex)
+            r.mark = f.stop
+        } else if f.kind == 8 && r.source == 777 {
+            let value = rgb(r, f, 0xffffffff, 0xffffffff)
+            flush_to(r, f.start)
+            tag_name(r.out, 3, "value")
+            put_bits(r.out, value)
+            r.mark = f.stop
+        }
+    }
+    r.at = end
+}
+
+fn poplar_environment(r: &mut Reader, timeline: bool, biomes: bool) {
+    var root: Fields = []
+    var attributes: Fields = []
+    fields(r, &mut root)
+    children(r, field(r, &root, if timeline { "tracks" } else { "attributes" }), &mut attributes)
+    for i in 0..attributes.len() {
+        let f = attributes[i]
+        let key = field_key(r, f)
+        if r.source == 777 && (str.eq(key, "minecraft:gameplay/natural_mob_spawns") || str.eq(key, "minecraft:gameplay/creature_world_gen_spawn_probability") || str.eq(key, "minecraft:gameplay/straw_bed_rule")) {
+            flush_to(r, f.start)
+            r.mark = f.stop
+        } else if timeline && str.eq(key, "minecraft:visual/cloud_color") {
+            poplar_cloud(r, f)
+        } else if biomes && r.source == 777 && f.kind == 10 {
+            var modified: Fields = []
+            children(r, f, &mut modified)
+            let value = field(r, &modified, "argument")
+            if modified.len() == 2 && value.kind != 0 {
+                let modifier = field_text(r, field(r, &modified, "modifier"))
+                flush_to(r, f.start)
+                if str.eq(modifier, "append") || str.eq(modifier, "override") { copy_field(r, value, key) }
+                r.mark = f.stop
+            }
+        } else if biomes && r.target == 777 && f.kind == 9 && str.eq(key, "minecraft:visual/ambient_particles") {
+            flush_to(r, f.start)
+            tag_name(r.out, 10, key)
+            copy_field(r, f, "argument")
+            name_field(r.out, "modifier", "append")
+            r.out.push(0)
+            r.mark = f.stop
+        }
+        if r.bad { return }
+    }
+}

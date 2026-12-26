@@ -1,0 +1,163 @@
+// Private protocol between Rift and its component runner. All integers and
+// frame/string lengths are big-endian. The length excludes its own two bytes.
+// The caller treats any malformed, oversized or trailing field as a failure.
+pub const LIMIT: usize = 65535
+pub const BOOT: u8 = 1
+pub const READY: u8 = 2
+pub const CALL: u8 = 3
+pub const RESULT: u8 = 4
+pub const SERVICE: u8 = 5
+pub const REPLY: u8 = 6
+pub const STOP: u8 = 7
+pub const FAIL: u8 = 8
+pub const TICK: u8 = 9
+pub const ACTIVATE: u8 = 10
+pub const WORK: u8 = 11
+pub const OUTCOME: u8 = 12
+pub const JOB_LIMIT: usize = 16384
+pub const SIGNATURE: &[u8] = "rift:component/2"
+
+pub const CONTINUE: u8 = 0
+pub const DENY: u8 = 1
+pub const SERVER: u8 = 2
+pub const MESSAGE: u8 = 3
+pub const QUEUE: u8 = 4
+pub const LEAVE_QUEUE: u8 = 5
+pub const OVERRIDE: u8 = 6
+pub const CHOICES: u8 = 7
+pub const RESPONSE: u8 = 9
+
+pub const ROUTE: usize = 0
+pub const LOGIN: usize = 1
+pub const INITIAL: usize = 2
+pub const JOIN: usize = 3
+pub const LEAVE: usize = 4
+pub const TRANSFER: usize = 5
+pub const SWITCH: usize = 6
+pub const CHAT: usize = 7
+pub const COMMAND: usize = 8
+pub const KICK: usize = 9
+pub const BUS: usize = 10
+pub const MENU: usize = 11
+pub const DIALOG: usize = 12
+pub const TIMER: usize = 13
+pub const STATUS: usize = 14
+pub const SUGGEST: usize = 15
+pub const HTTP: usize = 16
+pub const EVENT: usize = 17
+pub const COUNT: usize = 18
+// Console calls use the command export with a dedicated context.
+pub const CONSOLE: usize = 18
+pub const JOB_DONE: usize = 19
+pub const HOOKS: [&[u8]; COUNT] = ["route", "login", "initial-server", "join", "disconnect", "before-transfer", "after-transfer", "chat", "command", "kick", "message", "menu", "dialog", "timer", "status", "suggest", "http", "event"]
+
+// These operations cross the private pipe. Guest import IDs remain a detail
+// of the component runner, so the proxy itself has no Wasm runtime dependency.
+pub const SEND: u8 = 1
+pub const BROADCAST: u8 = 2
+pub const KICK_PLAYER: u8 = 3
+pub const MOVE: u8 = 4
+pub const HAS: u8 = 5
+pub const META: u8 = 6
+pub const PUBLISH: u8 = 7
+pub const SHOW_MENU: u8 = 8
+pub const SHOW_DIALOG: u8 = 9
+pub const CLOSE_MENU: u8 = 10
+pub const CLEAR_DIALOG: u8 = 11
+pub const LOOKUP: u8 = 12
+pub const NAMES: u8 = 13
+pub const SUBSCRIBE: u8 = 14
+pub const UNSUBSCRIBE: u8 = 15
+pub const LIST: u8 = 16
+pub const TAB_LIST: u8 = 17
+pub const ACTION_BAR: u8 = 18
+pub const TITLE: u8 = 19
+pub const BOSS_BAR: u8 = 20
+pub const PATCH_MENU: u8 = 21
+pub const TEXT_RENDER: u8 = 22
+pub const TEXT_PLAIN: u8 = 23
+pub const TEXT_LEGACY: u8 = 24
+pub const SUBMIT_JOB: u8 = 25
+
+pub struct Frame {
+    pub data: [u8; 65537],
+    pub end: usize,
+    pub bad: bool,
+}
+pub const EMPTY: Frame = Frame { data: [0; 65537], end: 0, bad: false }
+
+pub fn start(f: &mut Frame, kind: u8) {
+    f.bad = false
+    f.end = 3
+    f.data[2] = kind
+}
+
+pub fn put(f: &mut Frame, b: u8) {
+    if f.end == f.data.len() { f.bad = true; return }
+    f.data[f.end] = b
+    f.end += 1
+}
+
+pub fn number(f: &mut Frame, n: u32) {
+    put(f, (n >> 24) as u8)
+    put(f, (n >> 16) as u8)
+    put(f, (n >> 8) as u8)
+    put(f, n as u8)
+}
+
+pub fn wide(f: &mut Frame, n: u64) {
+    number(f, (n >> 32) as u32)
+    number(f, n as u32)
+}
+
+pub fn bytes(f: &mut Frame, value: &[u8]) {
+    if value.len() > LIMIT || value.len() + 2 > f.data.len() - f.end { f.bad = true; return }
+    put(f, (value.len() >> 8) as u8)
+    put(f, value.len() as u8)
+    for i, b in value { f.data[f.end + i] = b }
+    f.end += value.len()
+}
+
+pub fn finish(f: &mut Frame) -> bool {
+    if f.bad || f.end <= 2 { return false }
+    let n = f.end - 2
+    f.data[0] = (n >> 8) as u8
+    f.data[1] = n as u8
+    true
+}
+
+pub fn size(f: &Frame) -> usize { ((f.data[0] as usize) << 8) | f.data[1] as usize }
+
+pub struct Reader { pub at: usize, pub bad: bool }
+pub fn reader() -> Reader { Reader { at: 2, bad: false } }
+
+pub fn byte(f: &Frame, r: &mut Reader) -> u8 {
+    if r.at >= f.end { r.bad = true; return 0 }
+    r.at += 1
+    f.data[r.at - 1]
+}
+
+pub fn read_number(f: &Frame, r: &mut Reader) -> u32 {
+    var n: u32 = 0
+    for _i in 0..4 { n = (n << 8) | byte(f, r) as u32 }
+    n
+}
+
+pub fn read_wide(f: &Frame, r: &mut Reader) -> u64 {
+    let high = read_number(f, r) as u64
+    (high << 32) | read_number(f, r) as u64
+}
+
+pub fn read(f: &Frame, r: &mut Reader) -> &[u8] {
+    let hi = byte(f, r) as usize
+    let n = (hi << 8) | byte(f, r) as usize
+    if r.at + n > f.end || r.bad {
+        r.bad = true
+        return &f.data[0..0]
+    }
+    let start = r.at
+    r.at += n
+    &f.data[start..r.at]
+}
+
+pub fn done(f: &Frame, r: &Reader) -> bool { !r.bad && r.at == f.end }

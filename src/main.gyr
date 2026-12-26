@@ -1,0 +1,111 @@
+// Rift. Each socket is owned by a single task. Synchronous configuration
+// commits and directory updates run on the same executor as player sessions.
+use admin
+use auth
+use bus
+use cli
+use cluster
+use config
+use control
+use exec.event
+use fmt
+use hal.timer
+use gateway
+use health
+use managed
+use os
+use os.clock
+use os.file
+use policy
+use plugins
+use queue
+use script
+use stats
+
+#[isr(SIGINT)]
+fn interrupt() { control.SIGNALS.add(1); event.wake() }
+
+#[isr(SIGTERM)]
+fn terminate() { control.SIGNALS.add(1); event.wake() }
+
+// Wait for two matching file stamps to avoid reading the middle of a save.
+// Failed edits are tried once. A subsequent write enables another attempt.
+async fn watch() {
+    var last = config.PUBLISHED_STAMP
+    var pending = last
+    var revision = config.REVISION
+    while !control.DRAINING {
+        await timer.after(250.ms())
+        if config.PENDING { continue }
+        if let Ok(now) = file.stamp(&config.PATH) {
+            if revision != config.REVISION {
+                revision = config.REVISION
+                // Another edit may have landed between publish and this poll.
+                last = config.PUBLISHED_STAMP
+            }
+            if (now.mtime != last.mtime || now.size != last.size) &&
+                now.mtime == pending.mtime && now.size == pending.size {
+                if config.request_reload() { last = now }
+            }
+            pending = now
+        }
+    }
+}
+
+async fn supervise() {
+    while !control.DRAINING {
+        if control.SIGNALS.load() != 0 { control.stop(); break }
+        await event.pending()
+    }
+    let until = clock.monotonic_us() + policy.CURRENT.shutdown_ms as u64 * 1000
+    fmt.eprintln("rift: draining {} connection(s)", stats.ACTIVE)
+    while stats.ACTIVE > 0 && !control.forced() && clock.monotonic_us() < until {
+        await timer.after(25.ms())
+    }
+    await cluster.shutdown(until)
+    await plugins.shutdown()
+    await managed.shutdown()
+    await control.close_listeners()
+}
+
+async fn main() {
+    if managed.keeper_mode() { os.exit(await managed.keeper()) }
+    let args = cli.parse()
+    if let cli.Action.Admin = args.action { os.exit(await admin.cli()) }
+    control.STARTED = clock.realtime_ns() / 1000000000
+    if args.path.len() != 0 {
+        if !file.is_file(&args.path) {
+            fmt.eprintln("rift: error: cannot open {}. Run 'rift init' to create a configuration.", &args.path)
+            os.exit(1)
+        }
+        if let cli.Action.Check = args.action { script.CHECK_ONLY = true }
+        spawn script.run(args.path)
+        if !await script.configured() { os.exit(1) }
+        if let cli.Action.Check = args.action {
+            if config.ONLINE && !auth.configure() { os.exit(1) }
+            fmt.println("rift: configuration valid ({} listeners, {} backends)", config.NLISTENERS, config.NBACKENDS)
+            os.exit(0)
+        }
+        if config.ONLINE {
+            if !auth.prepare() { os.exit(1) }
+            auth.start()
+        }
+    }
+    if !config.ONLINE { fmt.eprintln("rift: warning: offline identities are not authenticated") }
+    if !await admin.start(&args.path) || !bus.start() || !cluster.start() || !await gateway.bind() {
+        await control.close_listeners()
+        os.exit(1)
+    }
+    spawn managed.run()
+    if !await managed.ready() {
+        await control.close_listeners()
+        os.exit(1)
+    }
+    control.READY = true
+    event.wake()
+    spawn health.run()
+    spawn queue.run()
+    if args.watch { spawn watch() }
+    await supervise()
+    os.exit(0)
+}

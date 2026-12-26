@@ -1,0 +1,318 @@
+// Retained payloads use a separate circular store per stream. In particular
+// a slow pull consumer cannot starve the live broker of message pages.
+use bytes
+use fmt
+use lua
+use lua.HostValue
+use mem
+use os.clock
+use quic
+use str
+
+const STORES: usize = 4
+const RECORDS: usize = 256
+const CONSUMERS: usize = 32
+const PENDING: usize = 64
+const MAX_WAIT: u32 = 3600000
+const MAX_SEQUENCE: u64 = 0x7fffffffffffffff
+
+struct Retention {
+    name: [u8; ..NAME], subjects: [[u8; ..SUBJECT]; ..GRANTS],
+    records: usize, size: usize, payload: usize, consumers: usize,
+}
+const DEFAULT_RETENTION: Retention = Retention {
+    name: [], subjects: [], records: RECORDS, size: PAYLOAD, payload: PAYLOAD, consumers: CONSUMERS,
+}
+
+fn retention(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let list = lua.get_field(m, t, "streams")?
+    let storage = lua.get_field(m, t, "storage_path")?
+    if nil(list) && nil(storage) { return Ok(true) }
+    if nil(list) { return Ok(bad("storage_path requires streams")) }
+    if !nil(storage) && !path(m, t, "storage_path", &mut NEXT.storage)? { return Ok(bad("invalid storage_path")) }
+    let known: [&[u8]; 5] = ["subjects", "max_messages", "max_bytes", "max_payload_bytes", "max_consumers"]
+    var at = HostValue.Nil
+    while let Some((key, item)) = lua.table_next(m, list, at)? {
+        at = key
+        let name = lua.value_bytes(m, key)?
+        if !valid_name(name) || NEXT.retained.len() == STORES { return Ok(bad("invalid stream name or more than 4 streams")) }
+        if !fields(m, item, &known, "messaging.streams")? { return Ok(false) }
+        var rule = DEFAULT_RETENTION
+        rule.name.extend(name)
+        if !grants(m, item, "subjects", &mut rule.subjects)? || rule.subjects.len() == 0 { return Ok(bad("each stream needs subject patterns")) }
+        if !number(m, item, "max_messages", &mut rule.records, RECORDS)? ||
+            !number(m, item, "max_bytes", &mut rule.size, PAYLOAD)? ||
+            !number(m, item, "max_consumers", &mut rule.consumers, CONSUMERS)? { return Ok(false) }
+        rule.payload = NEXT.payload.min(rule.size)
+        if !number(m, item, "max_payload_bytes", &mut rule.payload, NEXT.payload.min(rule.size))? { return Ok(false) }
+        NEXT.retained.push(rule)
+    }
+    if NEXT.retained.len() == 0 { return Ok(bad("streams must not be empty")) }
+    if !INITIALIZED && !restore(&NEXT) { return Ok(bad("unreadable, corrupt or incompatible messaging storage_path")) }
+    Ok(true)
+}
+
+fn lookup(settings: &Settings, name: &[u8]) -> Option<usize> {
+    for i in 0..settings.retained.len() {
+        if str.eq(name, &settings.retained[i].name) { return Some(i) }
+    }
+    None
+}
+
+fn same_retention(a: &Settings, b: &Settings) -> bool {
+    if !str.eq(&a.storage, &b.storage) || a.retained.len() != b.retained.len() { return false }
+    for i in 0..a.retained.len() {
+        let x = &a.retained[i]
+        let index = match lookup(b, &x.name) { Some(j) => j, None => return false }
+        let y = &b.retained[index]
+        if x.records != y.records || x.size != y.size || x.payload != y.payload || x.consumers != y.consumers ||
+            !same_grants(&x.subjects, &y.subjects) { return false }
+    }
+    true
+}
+
+struct Record {
+    subject: [u8; ..SUBJECT], reply: [u8; ..SUBJECT],
+    time: u64, offset: usize, size: usize,
+}
+const NO_RECORD: Record = Record { subject: [], reply: [], time: 0, offset: 0, size: 0 }
+
+struct Delivery { sequence: u64, due: u64, count: u32 }
+struct Consumer {
+    owner: [u8; ..NAME], name: [u8; ..NAME], filter: [u8; ..SUBJECT],
+    start: u64, wait: u32, limit: u32, cursor: u64, pending: [Delivery; ..PENDING],
+}
+const NO_CONSUMER: Consumer = Consumer { owner: [], name: [], filter: [], start: 0, wait: 0, limit: 0, cursor: 0, pending: [] }
+
+struct Journal {
+    first: u64, next: u64, written: usize, size: usize,
+    records: [Record; RECORDS], consumers: [Consumer; ..CONSUMERS],
+}
+const BLANK: Journal = Journal { first: 0, next: 0, written: 0, size: 0, records: [NO_RECORD; RECORDS], consumers: [] }
+static var LOG: [Journal; STORES] = [BLANK; STORES]
+static var BLOB: [[u8; PAYLOAD]; STORES] = [[0; PAYLOAD]; STORES]
+
+fn remove_pending(c: &mut Consumer, j: usize) {
+    // Keep redeliveries in sequence order.
+    var i = j + 1
+    while i < c.pending.len() {
+        c.pending[i - 1] = c.pending[i]
+        i += 1
+    }
+    let _ = c.pending.pop()
+}
+
+fn evict(s: &mut Journal) {
+    s.size -= s.records[s.first as usize % RECORDS].size
+    s.first += 1
+    for i in 0..s.consumers.len() {
+        let c = &mut s.consumers[i]
+        if c.cursor < s.first { c.cursor = s.first }
+        if c.pending.len() > 0 && c.pending[0].sequence < s.first { remove_pending(c, 0) }
+    }
+}
+
+fn append_record(index: usize, subject: &[u8], reply: &[u8], timestamp: u64, payload: &[u8]) {
+    let s = &mut LOG[index]
+    let r = &mut s.records[s.next as usize % RECORDS]
+    r.subject.clear()
+    r.subject.extend(subject)
+    r.reply.clear()
+    r.reply.extend(reply)
+    r.time = timestamp
+    r.offset = s.written
+    r.size = payload.len()
+    let n = payload.len().min(PAYLOAD - r.offset)
+    for i in 0..n { BLOB[index][r.offset + i] = payload[i] }
+    for i in n..payload.len() { BLOB[index][i - n] = payload[i] }
+    s.written = (s.written + payload.len()) % PAYLOAD
+    s.size += payload.len()
+    s.next += 1
+}
+
+fn record_body(index: usize, r: &Record, out: &mut [u8; >..]) {
+    put_string(out, &r.subject)
+    put_string(out, &r.reply)
+    let n = r.size.min(PAYLOAD - r.offset)
+    out.extend(&BLOB[index][r.offset..r.offset + n])
+    if n < r.size { out.extend(&BLOB[index][0..r.size - n]) }
+}
+
+fn word(out: &mut [u8; >..], value: u32) {
+    var buf: [u8; 4] = [0; 4]
+    bytes.set_u32be(&mut buf, 0, value)
+    out.extend(&buf)
+}
+
+fn write_record(index: usize, p: &Principal, r: &mut bytes.Reader, args: &[u8], out: &mut [u8; >..]) -> ResultCode {
+    let subject = match read_string(r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
+    let reply = match read_string(r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
+    let data = &args[r.position()..args.len()]
+    let rule = &LIVE.retained[index]
+    if !valid_subject(subject, false) || !authorized(&rule.subjects, subject) || data.len() > rule.payload || builtin(subject) {
+        return ResultCode.Invalid
+    }
+    if !can_publish(p, subject, reply) { return ResultCode.Denied }
+    let s = &mut LOG[index]
+    if s.next >= MAX_SEQUENCE { return ResultCode.Full }
+    while s.next - s.first >= rule.records as u64 || s.size + data.len() > rule.size { evict(s) }
+    let timestamp = clock.realtime_ns() / 1000000
+    word(out, 17)
+    out.push(11)
+    put_id(out, s.next)
+    put_id(out, timestamp)
+    append_record(index, subject, reply, timestamp, data)
+    ResultCode.Done
+}
+
+fn consumer(s: &Journal, owner: &[u8], name: &[u8]) -> Option<usize> {
+    for i in 0..s.consumers.len() {
+        let c = &s.consumers[i]
+        if str.eq(&c.owner, owner) && str.eq(&c.name, name) { return Some(i) }
+    }
+    None
+}
+
+fn valid_consumer(c: &Consumer, rule: &Retention) -> bool {
+    valid_name(&c.name) && valid_name(&c.owner) && valid_subject(&c.filter, true) &&
+        authorized(&rule.subjects, &c.filter) && c.start < MAX_SEQUENCE &&
+        c.wait > 0 && c.wait <= MAX_WAIT && c.limit > 0 && c.limit <= PENDING as u32
+}
+
+fn open_consumer(index: usize, p: &Principal, name: &[u8], r: &mut bytes.Reader) -> ResultCode {
+    let filter = match read_string(r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
+    if !valid_subject(filter, true) { return ResultCode.Invalid }
+    var c = NO_CONSUMER
+    c.owner = p.name
+    c.name.extend(name)
+    c.filter.extend(filter)
+    c.start = r.read_u64be().unwrap_or(MAX_SEQUENCE)
+    c.wait = r.read_u32be().unwrap_or(0)
+    c.limit = r.read_u32be().unwrap_or(0)
+    let rule = &LIVE.retained[index]
+    if !r.is_done() || !valid_consumer(&c, rule) { return ResultCode.Invalid }
+    if !can_subscribe(p, filter) { return ResultCode.Denied }
+    let s = &mut LOG[index]
+    if let Some(i) = consumer(s, &p.name, name) {
+        let prev = &s.consumers[i]
+        if !str.eq(&prev.filter, filter) || prev.start != c.start || prev.limit != c.limit || prev.wait != c.wait {
+            return ResultCode.Invalid
+        }
+        return ResultCode.More
+    }
+    var owned: usize = 0
+    for i in 0..s.consumers.len() {
+        if str.eq(&s.consumers[i].owner, &p.name) { owned += 1 }
+    }
+    if s.consumers.len() >= rule.consumers || owned >= (rule.consumers / 4).max(1) { return ResultCode.Full }
+    c.cursor = c.start.max(s.first)
+    s.consumers.push(c)
+    ResultCode.Done
+}
+
+fn delivery(index: usize, pending: &mut Delivery, wait: u32, now: u64, out: &mut [u8; >..]) {
+    let record = &LOG[index].records[pending.sequence as usize % RECORDS]
+    if pending.count < 0xffffffff { pending.count += 1 }
+    pending.due = now + wait as u64 * 1000
+    word(out, (25 + record.subject.len() + record.reply.len() + record.size) as u32)
+    out.push(14)
+    put_id(out, pending.sequence)
+    put_id(out, record.time)
+    word(out, pending.count)
+    record_body(index, record, out)
+}
+
+fn fetch(index: usize, c: &mut Consumer, limit: usize, out: &mut [u8; >..]) -> ResultCode {
+    let now = clock.monotonic_us()
+    var sent: usize = 0
+    for i in 0..c.pending.len() {
+        if sent == limit { break }
+        if c.pending[i].due > now { continue }
+        delivery(index, &mut c.pending[i], c.wait, now, out)
+        sent += 1
+    }
+    let previous = c.cursor
+    while sent < limit && c.pending.len() < c.limit as usize && c.cursor < LOG[index].next {
+        let seq = c.cursor
+        c.cursor += 1
+        if !covers(&c.filter, &LOG[index].records[seq as usize % RECORDS].subject) { continue }
+        var item = Delivery { sequence: seq, due: 0, count: 0 }
+        delivery(index, &mut item, c.wait, now, out)
+        c.pending.push(item)
+        sent += 1
+    }
+    if sent == 0 && previous == c.cursor { ResultCode.More } else { ResultCode.Done }
+}
+
+fn pull(index: usize, p: &Principal, opcode: u8, r: &mut bytes.Reader, out: &mut [u8; >..]) -> ResultCode {
+    let name = match read_string(r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
+    if !valid_name(name) { return ResultCode.Invalid }
+    if opcode == 12 { return open_consumer(index, p, name, r) }
+    let s = &mut LOG[index]
+    let i = match consumer(s, &p.name, name) { Some(j) => j, None => return ResultCode.Invalid }
+    let c = &mut s.consumers[i]
+    if opcode == 16 {
+        if !r.is_done() { return ResultCode.Invalid }
+        let last = s.consumers.pop().unwrap()
+        if i < s.consumers.len() { s.consumers[i] = last }
+        return ResultCode.Done
+    }
+    if !can_subscribe(p, &c.filter) { return ResultCode.Denied }
+    if opcode == 13 {
+        let limit = r.read_u32be().unwrap_or(0) as usize
+        if !r.is_done() || limit == 0 || limit > PENDING { return ResultCode.Invalid }
+        return fetch(index, c, limit, out)
+    }
+    let sequence = r.read_u64be().unwrap_or(0)
+    if !r.is_done() || sequence == 0 { return ResultCode.Invalid }
+    for j in 0..c.pending.len() {
+        if c.pending[j].sequence == sequence {
+            remove_pending(c, j)
+            return ResultCode.Done
+        }
+    }
+    ResultCode.Invalid
+}
+
+fn stream_command(p: &Principal, opcode: u8, prefix: &[u8], args: &[u8], dest: &mut mem.Buffer<u8>) -> ResultCode {
+    if STORAGE_FAILED { return ResultCode.Full }
+    var r = bytes.reader(prefix)
+    let name = match read_string(&mut r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
+    let index = match lookup(&LIVE, name) { Some(j) => j, None => return ResultCode.Invalid }
+    // Refuse capacity pressure before changing any cursor or record. A
+    // fetch returns each retained sequence at most once in this batch.
+    let budget = if opcode == 13 { LOG[index].size + PENDING * (29 + 2 * SUBJECT) + 5 } else { 21 }
+    if budget > RX_LIMIT - RESERVED || mem.try_reserve(dest, budget).is_err() { return ResultCode.Full }
+    var out: [u8; >..] = []
+    let result = if opcode == 10 {
+        write_record(index, p, &mut r, args, &mut out)
+    } else {
+        if prefix.len() != args.len() { return ResultCode.Invalid }
+        pull(index, p, opcode, &mut r, &mut out)
+    }
+    match result {
+        ResultCode.Done => if !persist() {
+            STORAGE_FAILED = true
+            fmt.eprintln("rift: retained streams disabled after snapshot write failure")
+            return ResultCode.Full
+        },
+        ResultCode.More => {}
+        _ => return result,
+    }
+    if opcode != 10 { out.extend(&OK) }
+    if out.len() > RX_LIMIT - RESERVED || mem.try_extend(dest, &out).is_err() { return ResultCode.Full }
+    ResultCode.Done
+}
+
+async fn stream_operation(s: &mut quic.Stream, principal: usize, opcode: u8, prefix: &[u8], args: &[u8]) -> ResultCode {
+    var buf = mem.empty<u8>()
+    let result = stream_command(&LIVE.principals[principal], opcode, prefix, args, &mut buf)
+    if result == ResultCode.Done {
+        let size = mem.values(&buf).len()
+        RESERVED += size
+        let _ = await send(s, mem.values(&buf), deadline())
+        RESERVED -= size
+    }
+    let _ = mem.release(buf)
+    result
+}

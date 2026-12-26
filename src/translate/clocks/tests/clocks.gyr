@@ -1,0 +1,247 @@
+use presentation
+use presentation.catalog
+use str
+use translate
+use wire
+
+fn check_translation(state: &mut translate.State, down: bool, packet: &[u8], expected: &[u8], phase: u8 = translate.PLAY) {
+    var out: [u8; >..] = []
+    translate.rewrite(state, packet, down, phase, &mut out).unwrap()
+    assert(str.eq(&out, expected))
+}
+
+fn reject_translation(state: &mut translate.State, down: bool, packet: &[u8]) {
+    var out: [u8; >..] = []
+    assert(translate.rewrite(state, packet, down, translate.PLAY, &mut out).is_err())
+}
+
+#[test]
+fn translation_clocks_spawn_protection_chat() {
+    var down = translate.new(774, 775)
+    var up = translate.new(775, 774)
+    var before: [u8; >..] = [121]
+    var after: [u8; >..] = [119]
+    assert(presentation.put_json(&mut before, "{\"translate\":\"build.spawn_protection\",\"with\":[{\"text\":\"Alex\",\"bold\":true}],\"color\":\"red\",\"extra\":[\"!\"]}", true))
+    assert(presentation.put_json(&mut after, "{\"text\":\"\",\"color\":\"red\",\"extra\":[{\"text\":\"Alex\",\"bold\":true},\" is under spawn protection\",\"!\"]}", true))
+    before.push(1)
+    after.push(1)
+    check_translation(&mut down, true, &before, &after)
+    before[0] = 119
+    var unchanged: [u8; >..] = [121]
+    unchanged.extend(&before[1..before.len()])
+    check_translation(&mut up, true, &before, &unchanged)
+    var custom: [u8; >..] = [121]
+    assert(presentation.put_json(&mut custom, "{\"translate\":\"rift.custom\",\"with\":[\"build.spawn_protection\"]}", true))
+    custom.push(0)
+    var expected: [u8; >..] = [119]
+    expected.extend(&custom[1..custom.len()])
+    check_translation(&mut down, true, &custom, &expected)
+}
+
+#[test]
+fn translation_clocks_time_and_order() {
+    var up = translate.new(775, 774)
+    var down = translate.new(774, 775)
+    let old: [u8] = [111, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 19, 136, 1]
+    let new: [u8] = [113, 0, 0, 0, 0, 0, 0, 0, 10, 2, 0, 136, 39, 0, 0, 0, 0, 63, 128, 0, 0, 1, 136, 39, 0, 0, 0, 0, 63, 128, 0, 0]
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut down, true, &[113, 0, 0, 0, 0, 0, 0, 0, 30, 0], &[111, 0, 0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 0, 0, 0, 19, 156, 1])
+    var reverse: [u8; >..] = [7]
+    wire.put_string(&mut reverse, "minecraft:world_clock")
+    reverse.push(2)
+    wire.put_string(&mut reverse, "minecraft:the_end")
+    reverse.push(0)
+    wire.put_string(&mut reverse, "minecraft:overworld")
+    reverse.push(0)
+    check_translation(&mut down, true, &reverse, &[], translate.CONFIG)
+    check_translation(&mut down, true, &[113, 0, 0, 0, 0, 0, 0, 0, 40, 1, 1, 7, 0, 0, 0, 0, 0, 0, 0, 0], &[111, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 7, 0])
+    check_translation(&mut down, true, &[113, 0, 0, 0, 0, 0, 0, 0, 50, 0], &[111, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0, 0, 0, 0, 0, 0, 7, 0])
+    reject_translation(&mut down, true, &new[0..new.len() - 1])
+    reject_translation(&mut up, true, &old[0..old.len() - 1])
+}
+
+#[test]
+fn translation_clocks_registry_defaults() {
+    var state = translate.new(775, 774)
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut state, &[13, 0], true, translate.CONFIG, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 5 && out[0] == 7 && out[cuts[4]] == 13)
+    assert(str.contains(&out, "minecraft:world_clock") && str.contains(&out, "minecraft:chicken_sound_variant"))
+    assert(str.contains(&out, "adult_sounds") && str.contains(&out, "baby_sounds"))
+    assert(str.contains(&out, "minecraft:potion") && str.contains(&out, "minecraft:tradeable"))
+    var tags: [u8; >..] = [13, 1]
+    wire.put_string(&mut tags, "minecraft:potion")
+    tags.push(1)
+    wire.put_string(&mut tags, "minecraft:tradeable")
+    tags.extend(&[1, 2])
+    check_translation(&mut state, true, &tags, &tags, translate.CONFIG)
+    check_translation(&mut state, true, &[3], &[3], translate.CONFIG)
+    var reg: [u8; >..] = [7]
+    wire.put_string(&mut reg, "minecraft:dimension_type")
+    reg.push(1)
+    wire.put_string(&mut reg, "minecraft:the_end")
+    reg.extend(&[1, 10, 0])
+    var changed: [u8; >..] = []
+    translate.rewrite(&mut state, &reg, true, translate.CONFIG, &mut changed).unwrap()
+    assert(str.contains(&changed, "default_clock") && str.contains(&changed, "has_ender_dragon_fight"))
+    var old = translate.new(774, 775)
+    check_translation(&mut old, true, &changed, &reg, translate.CONFIG)
+    var dropped: [u8; >..] = [13, 1]
+    wire.put_string(&mut dropped, "minecraft:world_clock")
+    dropped.extend(&[1, 3, 97, 58, 98, 1, 0])
+    check_translation(&mut old, true, &dropped, &[13, 0], translate.CONFIG)
+}
+
+#[test]
+fn translation_clocks_interactions() {
+    var old = translate.new(774, 775)
+    var new = translate.new(775, 774)
+    let at: [u8] = [25, 31, 2, 63, 128, 0, 0, 0, 0, 0, 0, 191, 128, 0, 0, 1, 1]
+    let plain: [u8] = [25, 31, 0, 1, 1]
+    let packed: [u8] = [26, 31, 1, 241, 255, 0, 0, 255, 255, 1]
+    check_translation(&mut old, false, &at, &packed)
+    check_translation(&mut old, false, &plain, &[])
+    check_translation(&mut old, false, &plain, &[26, 31, 1, 0, 1])
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut new, &packed, false, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == at.len())
+    assert(str.eq(&out[0..cuts[0]], &at) && str.eq(&out[cuts[0]..out.len()], &plain))
+    check_translation(&mut new, false, &[1, 31], &[25, 31, 1, 1])
+    check_translation(&mut new, false, &[43, 0], &[42, 0])
+    check_translation(&mut new, false, &[62, 31], &[25, 31, 1, 0])
+    check_translation(&mut old, false, &[25, 31, 1, 0], &[1, 31])
+    check_translation(&mut old, true, &[38, 3, 64, 64, 0, 0], &[38, 3, 64, 64, 0, 0])
+    check_translation(&mut old, false, &[25, 31, 1, 0], &[62, 31])
+    check_translation(&mut new, false, &[12, 2], &[])
+    check_translation(&mut new, false, &[57, 1, 1, 120, 1, 121], &[])
+    check_translation(&mut new, false, &[7, 2, 104, 105], &[6, 2, 104, 105])
+    reject_translation(&mut old, false, &[25, 31, 3, 0])
+    reject_translation(&mut new, false, &[26, 31, 2, 0, 1])
+    reject_translation(&mut new, false, &packed[0..packed.len() - 1])
+}
+
+fn clock_chunk(new: bool, global: bool) -> [u8; >..] {
+    var p: [u8; >..] = [if new { 45 } else { 44 }, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    wire.put_varint(&mut p, (if global { 8197 } else { 2056 }) + (if new { 2 } else { 0 }))
+    p.extend(&[16, 0])
+    if new { p.extend(&[8, 0]) }
+    if global {
+        p.push(15)
+        for _i in 0..1024 { p.extend(&[0, 10, 192, 0, 64, 43, 0, 1]) }
+    } else {
+        p.extend(&[4, 2, 1, 86])
+        for _i in 0..2048 { p.push(16) }
+    }
+    p.extend(&[0, 0, 0])
+    p
+}
+
+#[test]
+fn translation_clocks_fluid_counts() {
+    var up = translate.new(775, 774)
+    var down = translate.new(774, 775)
+    for i in 0..2 {
+        var old = clock_chunk(false, i == 1)
+        var new = clock_chunk(true, i == 1)
+        check_translation(&mut up, true, &old, &new)
+        check_translation(&mut down, true, &new, &old)
+        reject_translation(&mut down, true, &new[0..new.len() - 2])
+    }
+    check_translation(&mut up, true, &[44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 16, 0, 0, 86, 0, 0], &[45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 16, 0, 16, 0, 0, 86, 0, 0])
+    check_translation(&mut down, true, &[8, 0, 0, 0, 0, 0, 0, 0, 0, 146, 18], &[8, 0, 0, 0, 0, 0, 0, 0, 0, 201, 16])
+    check_translation(&mut down, true, &[8, 0, 0, 0, 0, 0, 0, 0, 0, 229, 10], &[8, 0, 0, 0, 0, 0, 0, 0, 0, 191, 6])
+}
+
+#[test]
+fn translation_clocks_age_and_sound() {
+    var up = translate.new(775, 774)
+    var down = translate.new(774, 775)
+    var cat: [u8; >..] = [1, 13]
+    for _i in 0..16 { cat.push(0) }
+    cat.push(21)
+    for _i in 0..29 { cat.push(0) }
+    check_translation(&mut up, true, &cat, &cat)
+    check_translation(&mut down, true, &cat, &cat)
+    check_translation(&mut up, true, &[97, 13, 22, 21, 3, 255], &[99, 13, 23, 21, 3, 255])
+    check_translation(&mut down, true, &[99, 13, 17, 8, 1, 23, 21, 3, 24, 22, 1, 255], &[97, 13, 22, 21, 3, 255])
+    check_translation(&mut down, true, &[77, 1, 13], &[75, 1, 13])
+    check_translation(&mut down, true, &[99, 13, 17, 42, 1, 255], &[97, 13, 17, 38, 1, 255])
+    reject_translation(&mut down, true, &[99, 13, 17, 44, 1, 255])
+}
+
+#[test]
+fn translation_clocks_item_ids_and_templates() {
+    var up = translate.new(775, 774)
+    var down = translate.new(774, 775)
+    var old: [u8; >..] = [18, 0, 0]
+    var new: [u8; >..] = [18, 0, 0]
+    wire.put_varint(&mut old, 1505)
+    wire.put_varint(&mut new, 1505)
+    for i in 0..1505 {
+        old.push(1)
+        new.push(1)
+        wire.put_varint(&mut old, i)
+        wire.put_varint(&mut new, catalog.remap_item(774, 775, i).unwrap())
+        old.extend(&[0, 0])
+        new.extend(&[0, 0])
+    }
+    old.push(0)
+    new.push(0)
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    let stack: [u8] = [94, 1, 1, 3, 0, 25, 3, 230, 1, 0, 0, 73, 2, 0, 7, 9, 0, 0, 8, 1, 11]
+    let template: [u8] = [96, 1, 1, 3, 0, 25, 231, 1, 3, 0, 0, 75, 2, 0, 1, 9, 7, 0, 0, 8, 11]
+    check_translation(&mut up, true, &stack, &template)
+    check_translation(&mut down, true, &template, &stack)
+    check_translation(&mut down, true, &[96, 1, 230, 1, 3, 1, 41, 4, 43, 15, 106, 0, 94], &[94, 1, 229, 1, 0, 0])
+    check_translation(&mut up, false, &[56, 0, 1, 1, 1, 1, 0, 25, 4, 1, 4, 0, 0], &[55, 0, 1, 1, 1, 1, 0, 25, 4, 4, 1, 0, 0])
+    reject_translation(&mut down, true, &template[0..template.len() - 1])
+}
+
+#[test]
+fn translation_clocks_items_dynamic_references() {
+    var up = translate.new(775, 774)
+    var reg: [u8; >..] = [7]
+    wire.put_string(&mut reg, "minecraft:damage_type")
+    reg.push(2)
+    wire.put_string(&mut reg, "rift:wind")
+    reg.push(0)
+    wire.put_string(&mut reg, "minecraft:arrow")
+    reg.push(0)
+    check_translation(&mut up, true, &reg, &reg, translate.CONFIG)
+    var packet: [u8; >..] = [94, 1, 1, 1, 0, 8, 0]
+    wire.put_string(&mut packet, "minecraft:arrow")
+    check_translation(&mut up, true, &packet, &[96, 1, 1, 1, 0, 8, 1])
+    packet[packet.len() - 1] = 100
+    check_translation(&mut up, true, &packet, &[96, 1, 1, 0, 0])
+    check_translation(&mut up, true, &[94, 1, 1, 1, 0, 27, 3, 102, 111, 111], &[96, 1, 1, 1, 0, 27, 0, 3, 102, 111, 111])
+    var down = translate.new(774, 775)
+    check_translation(&mut down, true, &[96, 1, 1, 1, 0, 27, 2, 1], &[94, 1, 1, 0, 0])
+    check_translation(&mut down, true, &[96, 1, 1, 1, 0, 65, 0, 3, 102, 111, 111], &[94, 1, 1, 1, 0, 63, 3, 102, 111, 111])
+}
+
+#[test]
+fn translation_clocks_displays_and_particles() {
+    var up = translate.new(775, 774)
+    var down = translate.new(774, 775)
+    let old: [u8] = [61, 0, 0, 1, 2, 1, 3, 3, 1, 0, 0, 0]
+    let new: [u8] = [63, 0, 0, 1, 4, 1, 5, 1, 3, 0, 0, 0]
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut down, true, &[63, 0, 0, 1, 3, 4, 1, 41, 7, 4, 6, 5, 1, 3, 0, 0, 2, 0], &old)
+    check_translation(&mut down, true, &[99, 1, 8, 16, 50, 9, 16, 51, 255], &[97, 1, 8, 16, 43, 9, 16, 0, 255])
+    check_translation(&mut up, true, &[97, 1, 8, 16, 47, 3, 1, 0, 0, 255], &[99, 1, 8, 16, 47, 1, 3, 0, 0, 255])
+    // Item particles continue to carry item templates across 26.x.
+    var sulfur = translate.new(776, 775)
+    var poplar = translate.new(777, 776)
+    var original = translate.new(775, 777)
+    let a: [u8] = [99, 1, 8, 16, 47, 166, 10, 3, 0, 0, 255]
+    let b: [u8] = [99, 1, 8, 16, 54, 196, 10, 3, 0, 0, 255]
+    let c: [u8] = [101, 1, 8, 16, 57, 189, 11, 3, 0, 0, 255]
+    check_translation(&mut sulfur, true, &a, &b)
+    check_translation(&mut poplar, true, &b, &c)
+    check_translation(&mut original, true, &c, &a)
+}

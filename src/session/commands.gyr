@@ -1,0 +1,167 @@
+use config
+use exec.full.with_timeout
+use fmt
+use link
+use link.{Fault, Link}
+use managed
+use network
+use os.socket.tcp
+use permissions
+use players
+use policy
+use presentation
+use queue
+use script
+use str
+use str.utf8
+use translate
+use wire
+
+fn component(p: &Player, out: &mut [u8; >..], key: &[u8], s: &[u8], nbt: bool) {
+    var lang: [u8; ..32] = []
+    if p.slot < players.MAX { lang = players.SLOTS[p.slot].locale }
+    if key.len() > 0 { presentation.put_message(out, key, s, p.protocol, nbt, &lang) } else { presentation.put_text(out, s, p.protocol, nbt, &lang) }
+}
+
+fn disconnect(p: &Player, c: &mut Link, key: &[u8], s: &[u8]) -> Result<(), Fault> {
+    var packet: [u8; >..] = []
+    let id: i32 = match p.phase {
+        Phase.Config | Phase.Finishing => if p.protocol >= 766 { 2 } else { 1 },
+        Phase.Play => p.ids.disconnect,
+        _ => 0,
+    }
+    wire.put_varint(&mut packet, id)
+    component(p, &mut packet, key, s, p.protocol >= 765 && id != 0)
+    link.queue(c, &packet)
+}
+
+async fn kick(p: &Player, c: &mut Link, key: &[u8], s: &[u8]) {
+    if in_play(p) && p.slot < players.MAX && network.close_bundle(p.slot, c).is_err() { return }
+    if disconnect(p, c, key, s).is_ok() { let _ = await with_timeout(5.s(), link.flush(c)) }
+    let _ = tcp.shutdown(&c.sock)
+}
+
+fn tell(p: &Player, c: &mut Link, key: &[u8], s: &[u8]) -> Result<(), Fault> {
+    var packet: [u8; >..] = []
+    wire.put_varint(&mut packet, p.ids.system_chat)
+    let n = utf8.valid_up_to(&s[0..s.len().min(32767)])
+    component(p, &mut packet, key, &s[0..n], p.protocol >= 765)
+    if p.protocol < 759 {
+        packet.push(1)    // legacy system message
+        if p.protocol >= 735 { for _i in 0..16 { packet.push(0) } }
+    } else if p.protocol == 759 { packet.push(1) } else { packet.push(0) } // not an action-bar message
+    link.queue(c, &packet)
+}
+
+fn servers(p: &Player, c: &mut Link) -> Result<(), Fault> {
+    var out: [u8; >..] = []
+    out.extend("Servers: ")
+    var count: usize = 0
+    for i in 0..config.NBACKENDS {
+        if !access(p, i) || !managed.registered(i) { continue }
+        if count > 0 { out.extend(", ") }
+        out.extend(&config.BACKENDS[i].name)
+        count += 1
+    }
+    if count == 0 { out.extend("none available") }
+    tell(p, c, "", &out)
+}
+
+fn target(name: &[u8]) -> Option<usize> {
+    if let Some(i) = config.backend(name) { return Some(i) }
+    for i in 0..config.NBACKENDS {
+        if str.eq_ignore_case(name, &config.BACKENDS[i].name) { return Some(i) }
+    }
+    None
+}
+
+fn wait_line(p: &Player, c: &mut Link, name: &[u8]) -> Result<(), Fault> {
+    if str.eq_ignore_case(name, "leave") {
+        if queue.leave(p.slot) { return tell(p, c, "queue.left", "You left the queue.") }
+        return tell(p, c, "queue.absent", "You are not in a queue.")
+    }
+    var pos = queue.position(p.slot)
+    if name.len() != 0 {
+        let to = target(name).unwrap_or(config.NONE)
+        if !access(p, to) { return tell(p, c, "server.denied", "You cannot join this server.") }
+        pos = queue.enter(p.slot, to)
+    }
+    if pos == 0 { return tell(p, c, "queue.help", "Use /queue <server> to join a queue or /queue leave to cancel.") }
+    let line = fmt.text(n = 96, "You are in position {} in the queue.", pos)
+    tell(p, c, "", line.bytes())
+}
+
+enum Command { Pass, Handled, Move(usize) }
+
+fn builtin(p: &Player, c: &mut Link, s: &[u8]) -> Result<Command, Fault> {
+    let line = str.trim(s)
+    let cut = str.find(line, b' ').unwrap_or(line.len())
+    let name = &line[0..cut]
+    let args = str.trim(&line[cut..line.len()])
+    let current = players.SLOTS[p.slot].backend
+    if str.eq_ignore_case(name, "server") {
+        if let Some(to) = target(args) { return Ok(Command.Move(to)) }
+        servers(p, c)?
+    } else if str.eq_ignore_case(name, "hub") || str.eq_ignore_case(name, "lobby") {
+        var to = policy.hub()
+        if to == config.NONE { to = config.route(p.listener, &p.host).unwrap_or(config.NONE) }
+        if to == config.NONE { to = 0 }
+        return Ok(Command.Move(to))
+    } else if str.eq_ignore_case(name, "perms") {
+        var response: [u8; >..] = []
+        let _ = permissions.command(&p.name, &config.BACKENDS[current].name, args, &mut response)
+        tell(p, c, "", &response)?
+    } else if str.eq_ignore_case(name, "queue") {
+        wait_line(p, c, args)?
+    } else { return Ok(Command.Pass) }
+    Ok(Command.Handled)
+}
+
+async fn handle(p: &Player, c: &mut Link, command: bool, line: &[u8]) -> Result<Command, Fault> {
+    if command {
+        let decision = builtin(p, c, line)?
+        match decision {
+            Command.Pass => {}
+            _ => return Ok(decision),
+        }
+        if !config.ON_COMMAND { return Ok(Command.Pass) }
+    } else if !config.ON_CHAT { return Ok(Command.Pass) }
+    let kind = if command { script.Ask.Command } else { script.Ask.Chat }
+    let a = await script.hook(kind, p.slot, players.SLOTS[p.slot].backend, line)
+    if a.failed {
+        tell(p, c, "command.failed", "The proxy could not run that command.")?
+        return Ok(Command.Handled)
+    }
+    if a.text.len() > 0 { tell(p, c, "", &a.text)? }
+    if a.backend != config.NONE { return Ok(Command.Move(a.backend)) }
+    Ok(if a.handled || a.text.len() > 0 { Command.Handled } else { Command.Pass })
+}
+
+// The control queue is consumed only between frames. A late serverbound
+// action addressed to an old backend is discarded after a switch.
+fn actions(p: &Player, c: &mut Link, b: &mut Link, t: &mut translate.Route) -> Result<Flow, Fault> {
+    for _i in 0..64 {
+        var data: [u8; >..] = []
+        let a = match players.take(p.slot, &mut data) { Some(a) => a, None => break }
+        match a {
+            players.Action.Message => tell(p, c, "", &data)?,
+            players.Action.Kick => {
+                network.close_bundle(p.slot, c)?
+                disconnect(p, c, "", &data)?
+                return Ok(Flow.Close)
+            }
+            players.Action.Move(to) => return Ok(Flow.Move(to)),
+            players.Action.ToClient => link.queue(c, &data)?,
+            players.Action.ToBackend(at) => {
+                if at == players.SLOTS[p.slot].backend { translate.queue(t, b, &data, false, translate.PLAY)? }
+            }
+            players.Action.Disconnect => {
+                network.close_bundle(p.slot, c)?
+                link.queue(c, &data)?
+                return Ok(Flow.Close)
+            }
+            players.Action.Refresh => if p.playing { presentation.refresh(p.slot, c, false)? },
+        }
+    }
+    Ok(Flow.Continue)
+}

@@ -1,0 +1,88 @@
+// A cluster commits one self-contained image, never a command to reevaluate
+// using a follower's clock, local players, or import files.
+use cluster
+use crypto.sha256
+use encoding.json
+use fmt
+use players
+
+const IMAGE_LIMIT: usize = 524288
+const HEADER: usize = 32
+
+fn ready() -> bool { !STATES[LIVE].replicated || cluster.access_ready() }
+
+fn portable_users(s: &State) -> bool {
+    for i in 0..s.users.len() {
+        let u = &s.users[i]
+        if u.uuid.len() != 32 { return false }
+    }
+    true
+}
+
+fn encode_replica(s: &State, out: &mut [u8; >..]) {
+    index_nodes(s)
+    write_state(s, false, true, out)
+    index_nodes(&STATES[LIVE])
+}
+
+// Called after the permissions candidate has been validated, before the
+// cluster binds its handshake to these immutable Lua rules. A normal reload
+// preserves the exact committed bank, including its shared revision.
+pub fn replicated_config(digest: &mut [u8; 32]) -> bool {
+    let candidate = &mut STATES[1 - LIVE]
+    let active = &STATES[LIVE]
+    if candidate.path.len() != 0 { return bad("cluster permissions cannot use a local permissions.file") }
+    if !portable_users(candidate) { return bad("cluster permissions require configured users by UUID") }
+    if !active.replicated && active.revision != 0 { return bad("enabling cluster permissions needs a restart") }
+    candidate.replicated = true
+    candidate.revision = 1
+    var definition: [u8; >..] = []
+    encode_replica(candidate, &mut definition)
+    if definition.len() + HEADER > IMAGE_LIMIT { return bad("permission rules exceed the cluster image limit") }
+    write_access(candidate, &mut definition)
+    candidate.baseline = sha256.digest_of(&definition)
+    for i in 0..32 { digest[i] = candidate.baseline[i] }
+    if active.replicated {
+        if !equal(&active.baseline, digest) { return bad("replicated permission rules changed during reload") }
+        copy_state(candidate, active)
+    }
+    true
+}
+
+fn replicate(s: &State, out: &mut [u8; >..]) -> bool {
+    if !portable_users(s) { return fail(out, "Use UUIDs for replicated permission subjects.") }
+    var image: [u8; >..] = []
+    image.extend(&s.baseline)
+    encode_replica(s, &mut image)
+    if image.len() > IMAGE_LIMIT { return fail(out, "Permission image exceeds the cluster limit of 512 KiB.") }
+    if !cluster.propose_permissions(revision(), &image) {
+        return fail(out, "Submit permission changes on the leader, one at a time, after the previous commit.")
+    }
+    fmt.push(out, "Queued permission revision {}. Check the log for commitment.", s.revision)
+    true
+}
+
+// Only the consensus executor calls this after commitment. Snapshots can
+// skip revisions on startup. A replay of the exact last image is idempotent.
+pub fn install_replica(image: &[u8]) -> bool {
+    let live = current()
+    if !live.replicated || image.len() <= HEADER || image.len() > IMAGE_LIMIT ||
+        !equal(&live.baseline, &image[0..HEADER]) { return false }
+    let digest = sha256.digest_of(image)
+    if live.loaded && equal(&live.backing, &digest) { return true }
+    let doc = match json.parse(&image[HEADER..image.len()], &mut TAPE) { Ok(v) => v, Err(_) => return false }
+    let s = &mut STATES[1 - LIVE]
+    fresh(s)
+    s.replicated = true
+    s.baseline = live.baseline
+    s.loaded = true
+    s.backing = digest
+    if !read_state(s, doc) || s.revision <= live.revision || s.log.len() == 0 ||
+        s.log[s.log.len() - 1].revision != s.revision || !portable_users(s) { return false }
+    for i in 0..live.access.len() { s.access.push(live.access[i]) }
+    if !bind_online(s) { return false }
+    commit()
+    MUTATIONS +%= 1
+    players.refresh()
+    true
+}

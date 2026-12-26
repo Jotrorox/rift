@@ -1,0 +1,116 @@
+use str
+use translate
+use wire
+
+#[test]
+fn cliffs_split_titles_borders_and_combat() {
+    var up = translate.new(755, 754)
+    var down = translate.new(754, 755)
+    let pieces: [u8; 3] = [89, 87, 65]
+    for i in 0..3 {
+        check(&mut up, true, &[79, i as u8, 2, 123, 125], &[pieces[i], 2, 123, 125])
+        check(&mut down, true, &[pieces[i], 2, 123, 125], &[79, i as u8, 2, 123, 125])
+    }
+    check(&mut up, true, &[79, 4], &[16, 0])
+    check(&mut down, true, &[16, 1], &[79, 5])
+    check(&mut up, true, &[61, 4, 12], &[69, 12])
+    check(&mut down, true, &[70, 5], &[61, 5, 5])
+    check(&mut up, true, &[49, 0], &[52])
+    check(&mut down, true, &[51, 42, 0, 0, 0, 1], &[49, 1, 42, 0, 0, 0, 1])
+    check(&mut up, true, &[49, 2, 1, 0, 0, 0, 2, 2, 123, 125], &[53, 1, 0, 0, 0, 2, 2, 123, 125])
+    reject(&mut up, true, &[61, 6])
+    reject(&mut up, true, &[61, 3, 0, 0])
+    reject(&mut down, true, &[16, 2])
+    reject(&mut down, true, &[51, 5])
+}
+
+#[test]
+fn cliffs_ping_and_transactions() {
+    var up = translate.new(755, 754)
+    var down = translate.new(754, 755)
+    check(&mut up, true, &[17, 7, 255, 254, 1], &[])
+    check(&mut up, true, &[17, 7, 255, 254, 0], &[48, 82, 7, 255, 254])
+    check(&mut up, false, &[29, 82, 7, 255, 254], &[7, 7, 255, 254, 1])
+    check(&mut up, false, &[29, 83, 7, 255, 254], &[])
+    check(&mut down, true, &[48, 0, 1, 2, 3], &[17, 0, 128, 0, 0])
+    check(&mut down, true, &[48, 4, 5, 6, 7], &[17, 0, 128, 1, 0])
+    check(&mut down, false, &[7, 2, 128, 0, 1], &[])
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut down, &[7, 0, 128, 1, 1], false, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 5)
+    assert(str.eq(&out, &[29, 0, 1, 2, 3, 29, 4, 5, 6, 7]))
+    check(&mut down, false, &[7, 0, 128, 1, 1], &[])
+    reject(&mut down, true, &[48, 4, 5, 6])
+}
+
+#[test]
+fn cliffs_clicks_use_previous_slots() {
+    var up = translate.new(755, 754)
+    var down = translate.new(754, 755)
+    // 1.16.5 slot 1 contains a stack. A 1.17 click reports its new
+    // contents. The backend needs the previous stack each time.
+    check(&mut up, true, &[19, 3, 0, 2, 0, 1, 8, 1, 0], &[20, 3, 0, 2, 0, 1, 14, 1, 0])
+    check(&mut up, false, &[8, 3, 0, 1, 0, 0, 1, 0, 1, 1, 15, 2, 0, 0], &[9, 3, 0, 1, 0, 0, 1, 0, 1, 8, 1, 0])
+    check(&mut up, false, &[8, 3, 0, 1, 1, 1, 0, 0], &[9, 3, 0, 1, 1, 0, 2, 1, 1, 9, 2, 0])
+    check(&mut up, true, &[21, 254, 0, 0, 1, 8, 1, 0], &[22, 254, 0, 0, 1, 14, 1, 0])
+    check(&mut up, false, &[9, 3], &[10, 3])
+    check(&mut up, false, &[8, 3, 0, 1, 1, 1, 0, 0], &[9, 3, 0, 1, 1, 0, 3, 1, 0])
+    check(&mut up, false, &[8, 0, 0, 36, 0, 0, 0, 0], &[9, 0, 0, 36, 0, 0, 4, 0, 1, 8, 1, 0])
+    check(&mut down, false, &[9, 0, 0, 36, 0, 0, 4, 0, 1, 8, 1, 0], &[8, 0, 0, 36, 0, 0, 0, 1, 14, 1, 0])
+    reject(&mut up, true, &[19, 1, 255, 255])
+    reject(&mut up, false, &[8, 0, 0, 36, 0, 0, 1, 0, 2, 1])
+}
+
+#[test]
+fn cliffs_optional_map_icons_and_map_number() {
+    var up = translate.new(755, 754)
+    var down = translate.new(754, 755)
+    let old: [u8; 12] = [37, 7, 2, 1, 0, 1, 3, 4, 5, 6, 0, 0]
+    let new: [u8; 12] = [39, 7, 2, 0, 1, 1, 3, 4, 5, 6, 0, 0]
+    check(&mut up, true, &old, &new)
+    check(&mut down, true, &new, &old)
+    check(&mut down, true, &[48, 0, 0, 9, 8], &[17, 0, 128, 0, 0])
+    check(&mut down, true, &[39, 7, 2, 0, 0, 0], &old)
+    check(&mut down, true, &[39, 8, 2, 0, 0, 0], &[37, 8, 2, 1, 0, 0, 0])
+    check(&mut down, false, &[7, 0, 128, 0, 1], &[29, 0, 0, 9, 8])
+    check(&mut down, true, &[39, 7, 2, 0, 0, 0], &old)
+    let stack: [u8; 13] = [21, 1, 0, 1, 1, 221, 5, 1, 10, 0, 0, 0, 0]
+    var tagged: [u8; >..] = []
+    translate.rewrite(&mut up, &stack[0..12], true, translate.PLAY, &mut tagged).unwrap()
+    assert(str.contains(&tagged, "map"))
+    assert(str.contains(&tagged, "rift:754"))
+    check(&mut down, true, &tagged, &stack[0..12])
+}
+
+#[test]
+fn cliffs_positions_explosions_and_packs() {
+    var up = translate.new(755, 754)
+    var down = translate.new(754, 755)
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    settings(&mut old, 754)
+    settings(&mut new, 755)
+    check(&mut up, false, &new, &old)
+    check(&mut down, false, &old, &new)
+    check(&mut up, true, &[66, 0, 0, 0, 0, 0, 0, 0, 1], &[75, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+    check(&mut down, true, &[75, 0, 0, 0, 0, 0, 0, 0, 1, 64, 0, 0, 0], &[66, 0, 0, 0, 0, 0, 0, 0, 1])
+    var op: [u8; >..] = [52]
+    var np: [u8; >..] = [56]
+    for _i in 0..33 { op.push(0); np.push(0) }
+    op.push(2)
+    np.extend(&[2, 0])
+    check(&mut up, true, &op, &np)
+    check(&mut down, true, &np, &op)
+    var explode: [u8; >..] = [27]
+    var smaller: [u8; >..] = [28]
+    for _i in 0..16 { explode.push(0); smaller.push(0) }
+    explode.extend(&[0, 0, 0, 2])
+    smaller.push(2)
+    for i in 0..18 { explode.push(i as u8); smaller.push(i as u8) }
+    check(&mut up, true, &explode, &smaller)
+    check(&mut down, true, &smaller, &explode)
+    check(&mut up, true, &[56, 1, 120, 0], &[60, 1, 120, 0, 0, 0])
+    check(&mut down, true, &[60, 1, 120, 0, 1, 1, 2, 123, 125], &[56, 1, 120, 0])
+    reject(&mut down, true, &[60, 1, 120, 0, 1, 1, 2, 123])
+}

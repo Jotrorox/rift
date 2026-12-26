@@ -1,0 +1,183 @@
+// Operator calls use the same bounded mailbox, cancellation guard and time
+// limits as player callbacks. MAX is the Lua owner, not a component index.
+// No request carries an authorization token, cookie or client header.
+use component_io as ipc
+use config
+use encoding.json
+use exec.event
+use mem
+use presentation
+use str
+use str.utf8
+use wire
+
+const LIMIT_HTTP: usize = 32768
+const INVALID: &[u8] = "Invalid plugin response."
+const UNAVAILABLE: &[u8] = "Plugin unavailable."
+const NOT_FOUND: &[u8] = "Plugin endpoint not found."
+static var HTTP_NODES: [json.Node; 16385] = [json.NODE; 16385]
+
+fn write_out(out: &mut mem.Buffer<u8>, status: u16, text: &[u8]) -> u16 {
+    if mem.try_extend(out, text).is_err() { return 503 }
+    status
+}
+
+fn operator_slot(owner: usize) -> Option<usize> {
+    if config.PENDING || config.RESTARTING_COMPONENT { return None }
+    acquire(owner, event.me())
+}
+
+fn console_result(decision: &Decision, out: &mut mem.Buffer<u8>) -> u16 {
+    match decision.action {
+        ipc.CONTINUE => write_out(out, 200, "Command completed."),
+        ipc.MESSAGE | ipc.DENY => {
+            var text: [u8; >..] = []
+            if !presentation.convert(&decision.value, "", 205, &mut text) || text.len() > 4096 {
+                return write_out(out, 502, INVALID)
+            }
+            write_out(out, if decision.action == ipc.DENY { 403 } else { 200 }, &text)
+        }
+        _ => write_out(out, 502, INVALID),
+    }
+}
+
+pub async fn run(actor: &[u8], line: &[u8], out: &mut mem.Buffer<u8>) -> u16 {
+    if actor.len() > 128 || line.len() > 1024 || line.len() == 0 || !utf8.valid(actor) || !utf8.valid(line) {
+        return write_out(out, 400, "Expected a command line of 1 to 1024 UTF-8 bytes.")
+    }
+    for c in line { if c < 32 || c == 127 { return write_out(out, 400, "Invalid command line.") } }
+    let cut = str.find(line, b' ').unwrap_or(line.len())
+    let word = &line[0..cut]
+    let index = config.command_index(word).unwrap_or(config.NONE)
+    if index == config.NONE || !config.COMMAND_INFO[index].console {
+        return write_out(out, 404, "Unknown console command.")
+    }
+    let registration = command(word)
+    let owner = match registration { Some(n) => COMMANDS[n].owner, None => MAX }
+    let k = match operator_slot(owner) {
+        Some(k) => k,
+        None => return write_out(out, 503, UNAVAILABLE),
+    }
+    let guard = Reservation { slot: k }
+    let f = &mut QUEUE[k]
+    ipc.start(f, ipc.CALL)
+    ipc.put(f, ipc.CONSOLE as u8)
+    ipc.bytes(f, actor)
+    if let Some(n) = registration { ipc.bytes(f, &COMMANDS[n].canonical) } else { ipc.bytes(f, &config.COMMANDS[index]) }
+    ipc.bytes(f, str.trim(&line[cut..line.len()]))
+    let result = if await answered(k, event.now() +% 1000000) {
+        console_result(&REQUESTS[k].result, out)
+    } else { write_out(out, 503, UNAVAILABLE) }
+    close(guard)
+    result
+}
+
+fn error_http(out: &mut mem.Buffer<u8>, status: u16, text: &[u8]) -> (u16, bool) {
+    (write_out(out, status, text), false)
+}
+
+fn http_result(k: usize, out: &mut mem.Buffer<u8>) -> (u16, bool) {
+    let kind = REQUESTS[k].result.action
+    if kind == ipc.CONTINUE { return error_http(out, 404, NOT_FOUND) }
+    if kind != ipc.RESPONSE { return error_http(out, 502, INVALID) }
+    let f = &QUEUE[k]
+    var r = ipc.Reader { at: 8, bad: false }
+    let status = ipc.read_number(f, &mut r)
+    let mime = ipc.read(f, &mut r)
+    let body = ipc.read(f, &mut r)
+    let as_json = config.equal(mime, "application/json")
+    if !ipc.done(f, &r) || status < 200 || status >= 600 || (status >= 300 && status < 400) ||
+        ((status == 204 || status == 205) && body.len() != 0) || body.len() > LIMIT_HTTP || !utf8.valid(body) ||
+        (!as_json && !config.equal(mime, "text/plain")) ||
+        (as_json && status != 204 && status != 205 && json.parse(body, &mut HTTP_NODES).is_err()) {
+        return error_http(out, 502, INVALID)
+    }
+    if mem.try_extend(out, body).is_err() { return (503, false) }
+    (status as u16, as_json)
+}
+
+pub async fn request(actor: &[u8], plugin: &[u8], method: &[u8], path: &[u8], body: &[u8], out: &mut mem.Buffer<u8>) -> (u16, bool) {
+    if body.len() > LIMIT_HTTP { return error_http(out, 413, "Request exceeds 32 KiB.") }
+    if !valid_name(plugin) || actor.len() > 128 || path.len() == 0 || path.len() > 2048 || path[0] != b'/' ||
+        !utf8.valid(path) || !utf8.valid(actor) || !utf8.valid(body) ||
+        (!config.equal(method, "GET") && !config.equal(method, "POST")) {
+        return error_http(out, 400, "Invalid plugin request.")
+    }
+    for c in path { if c <= 32 || c == 127 || c == b'#' { return error_http(out, 400, "Invalid plugin path.") } }
+    var registered = false
+    for name in &config.HTTP { if config.equal(&name, plugin) { registered = true; break } }
+    if !registered { return error_http(out, 404, NOT_FOUND) }
+    var owner = MAX
+    for i in 0..COUNT { if config.equal(&LIVE[i].name, plugin) { owner = i; break } }
+    let k = match operator_slot(owner) { Some(k) => k, None => return error_http(out, 503, UNAVAILABLE) }
+    let guard = Reservation { slot: k }
+    let f = &mut QUEUE[k]
+    let cut = str.find(path, b'?').unwrap_or(path.len())
+    ipc.start(f, ipc.CALL)
+    ipc.put(f, ipc.HTTP as u8)
+    ipc.bytes(f, actor)
+    ipc.bytes(f, plugin)
+    ipc.bytes(f, method)
+    ipc.bytes(f, &path[0..cut])
+    ipc.bytes(f, &path[(cut + 1).min(path.len())..path.len()])
+    ipc.bytes(f, body)
+    if owner != MAX {
+        var ctx: [u8; >..] = []
+        ctx.extend("{\"actor\":\"")
+        wire.put_escaped(&mut ctx, actor)
+        ctx.extend("\",\"plugin\":\"")
+        ctx.extend(plugin)
+        ctx.extend("\"}")
+        ipc.bytes(f, &ctx)
+    }
+    let response = if await answered(k, event.now() +% 1000000) {
+        http_result(k, out)
+    } else { error_http(out, 503, UNAVAILABLE) }
+    close(guard)
+    response
+}
+
+// The Lua task consumes each view synchronously. An input view must not
+// survive its response because writing the response reuses the same frame.
+pub struct Extension {
+    pub slot: usize, pub console: bool, pub actor: &[u8], pub name: &[u8],
+    pub method: &[u8], pub path: &[u8], pub query: &[u8], pub body: &[u8],
+}
+
+pub fn extension() -> Option<Extension> {
+    let slot = match next(MAX) { Some(k) => k, None => return None }
+    let f = &QUEUE[slot]
+    REQUESTS[slot].state = Status.Active
+    let console = f.data[3] == ipc.CONSOLE as u8
+    var r = ipc.Reader { at: 4, bad: false }
+    let actor = ipc.read(f, &mut r)
+    let name = ipc.read(f, &mut r)
+    let method: &[u8] = if console { "" } else { ipc.read(f, &mut r) }
+    let path: &[u8] = if console { "" } else { ipc.read(f, &mut r) }
+    let query: &[u8] = if console { "" } else { ipc.read(f, &mut r) }
+    let body = ipc.read(f, &mut r)
+    if !ipc.done(f, &r) { deliver(slot, REJECT); return None }
+    Some(Extension { slot: slot, console: console, actor: actor, name: name, method: method, path: path, query: query, body: body })
+}
+
+pub fn extension_pending() -> bool { next(MAX).is_some() }
+
+pub fn extension_error(slot: usize) { deliver(slot, REJECT) }
+
+pub fn extension_command(slot: usize, deny: bool, text: &[u8]) {
+    if text.len() == 0 { deliver(slot, PASS); return }
+    if text.len() > 1024 || !utf8.valid(text) { deliver(slot, REJECT); return }
+    var d = Decision { action: if deny { ipc.DENY } else { ipc.MESSAGE }, value: [] }
+    d.value.extend(text)
+    deliver(slot, d)
+}
+
+pub fn extension_http(slot: usize, status: u32, mime: &[u8], body: &[u8]) {
+    if status == 0 { deliver(slot, PASS); return }
+    let f = &mut QUEUE[slot]
+    f.end = 8
+    ipc.number(f, status)
+    ipc.bytes(f, mime)
+    ipc.bytes(f, body)
+    if f.bad { deliver(slot, REJECT) } else { deliver(slot, Decision { action: ipc.RESPONSE, value: [] }) }
+}

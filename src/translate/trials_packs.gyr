@@ -1,0 +1,118 @@
+// Generated from the vanilla 766–769 registry reports.
+// Offsets point just inside each uncompressed named TAG_Compound.
+// Every entry is a TAG_Byte_Array of network NBT without the root name.
+// Identical registry snapshots share their bytes across releases.
+const TRIALS_PACKS: [u8] = comptime io.read_bytes("data/translation/trials.nbt")
+
+struct TrialsPack { name: &[u8], offsets: [usize; 4] }
+
+static TRIALS_REGISTRIES: [TrialsPack; 12] = [
+    TrialsPack { name: "minecraft:banner_pattern", offsets: [34, 5000, 5000, 5000] },
+    TrialsPack { name: "minecraft:chat_type", offsets: [10161, 10161, 10161, 10161] },
+    TrialsPack { name: "minecraft:damage_type", offsets: [11742, 17022, 22539, 22539] },
+    TrialsPack { name: "minecraft:dimension_type", offsets: [28320, 28320, 28320, 28320] },
+    TrialsPack { name: "minecraft:enchantment", offsets: [0, 30127, 60317, 90319] },
+    TrialsPack { name: "minecraft:instrument", offsets: [0, 0, 120485, 120485] },
+    TrialsPack { name: "minecraft:jukebox_song", offsets: [0, 121935, 121935, 121935] },
+    TrialsPack { name: "minecraft:painting_variant", offsets: [0, 125245, 129295, 129295] },
+    TrialsPack { name: "minecraft:trim_material", offsets: [140064, 140064, 140064, 142156] },
+    TrialsPack { name: "minecraft:trim_pattern", offsets: [144160, 147062, 147062, 147062] },
+    TrialsPack { name: "minecraft:wolf_variant", offsets: [150316, 150316, 150316, 150316] },
+    TrialsPack { name: "minecraft:worldgen/biome", offsets: [152297, 152297, 152297, 174767] },
+]
+
+static TRIALS_PAINTING_VARIANT_ORDER: [i32; 30] = [23, 1, 0, 2, 5, 31, 46, 34, 12, 36, 41, 13, 45, 21, 25, 8, 39, 44, 38, 49, 18, 32, 30, 7, 37, 15, 48, 47, 20, 14]
+
+static TRIALS_INSTRUMENT_ORDER: [i32; 8] = [4, 6, 5, 3, 0, 1, 7, 2]
+
+static TRIALS_TAGS_766_767: [Tag; 36] = [
+    Tag { registry: "minecraft:banner_pattern", key: "minecraft:pattern_item/flow", entries: &[11] },
+    Tag { registry: "minecraft:banner_pattern", key: "minecraft:pattern_item/guster", entries: &[16] },
+    Tag { registry: "minecraft:block", key: "minecraft:air", entries: &[0, 729, 730] },
+    Tag { registry: "minecraft:block", key: "minecraft:blocks_wind_charge_explosions", entries: &[464, 31] },
+    Tag { registry: "minecraft:block", key: "minecraft:mob_interactable_doors", entries: &[195, 583, 584, 585, 586, 588, 826, 827, 589, 590, 587, 974, 975, 977, 976, 978, 979, 981, 980] },
+    Tag { registry: "minecraft:damage_type", key: "minecraft:burn_from_stepping", entries: &[3, 19] },
+    Tag { registry: "minecraft:damage_type", key: "minecraft:panic_causes", entries: &[2, 16, 19, 20, 23, 24, 29, 0, 5, 8, 13, 14, 22, 25, 26, 28, 32, 33, 34, 38, 41, 42, 43, 44, 45, 46] },
+    Tag { registry: "minecraft:damage_type", key: "minecraft:panic_environmental_causes", entries: &[2, 16, 19, 20, 23, 24, 29] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:curse", entries: &[2, 40] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:double_trade_price", entries: &[2, 40, 37, 35, 14, 22, 41] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:exclusive_set/armor", entries: &[27, 3, 11, 26] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:exclusive_set/boots", entries: &[14, 7] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:exclusive_set/bow", entries: &[16, 22] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:exclusive_set/crossbow", entries: &[23, 24] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:exclusive_set/damage", entries: &[32, 34, 1, 15, 6, 4] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:exclusive_set/mining", entries: &[13, 33] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:exclusive_set/riptide", entries: &[19, 5] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:in_enchanting_table", entries: &[27, 11, 9, 3, 26, 30, 0, 38, 7, 32, 34, 1, 17, 10, 18, 36, 8, 33, 39, 13, 25, 28, 12, 16, 20, 21, 19, 15, 31, 5, 23, 29, 24, 6, 4] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:non_treasure", entries: &[27, 11, 9, 3, 26, 30, 0, 38, 7, 32, 34, 1, 17, 10, 18, 36, 8, 33, 39, 13, 25, 28, 12, 16, 20, 21, 19, 15, 31, 5, 23, 29, 24, 6, 4] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:on_mob_spawn_equipment", entries: &[27, 11, 9, 3, 26, 30, 0, 38, 7, 32, 34, 1, 17, 10, 18, 36, 8, 33, 39, 13, 25, 28, 12, 16, 20, 21, 19, 15, 31, 5, 23, 29, 24, 6, 4] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:on_random_loot", entries: &[27, 11, 9, 3, 26, 30, 0, 38, 7, 32, 34, 1, 17, 10, 18, 36, 8, 33, 39, 13, 25, 28, 12, 16, 20, 21, 19, 15, 31, 5, 23, 29, 24, 6, 4, 2, 40, 14, 22] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:on_traded_equipment", entries: &[27, 11, 9, 3, 26, 30, 0, 38, 7, 32, 34, 1, 17, 10, 18, 36, 8, 33, 39, 13, 25, 28, 12, 16, 20, 21, 19, 15, 31, 5, 23, 29, 24, 6, 4] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:prevents_bee_spawns_when_mining", entries: &[33] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:prevents_decorated_pot_shattering", entries: &[33] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:prevents_ice_melting", entries: &[33] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:prevents_infested_spawns", entries: &[33] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:smelts_loot", entries: &[10] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:tradeable", entries: &[27, 11, 9, 3, 26, 30, 0, 38, 7, 32, 34, 1, 17, 10, 18, 36, 8, 33, 39, 13, 25, 28, 12, 16, 20, 21, 19, 15, 31, 5, 23, 29, 24, 6, 4, 2, 40, 14, 22] },
+    Tag { registry: "minecraft:enchantment", key: "minecraft:treasure", entries: &[2, 40, 37, 35, 14, 22, 41] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:can_turn_in_boats", entries: &[12] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:deflects_projectiles", entries: &[12] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:immune_to_infested", entries: &[90] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:immune_to_oozing", entries: &[93] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:no_anger_from_wind_charge", entries: &[12, 91, 11, 102, 124, 54, 100, 16, 93] },
+    Tag { registry: "minecraft:item", key: "minecraft:enchantable/mace", entries: &[1093] },
+    Tag { registry: "minecraft:worldgen/biome", key: "minecraft:has_structure/trial_chambers", entries: &[33, 11, 22, 9, 6, 13, 35, 12, 29, 57, 51, 53, 31, 46, 45, 44, 60, 25, 61, 47, 59, 54, 39, 32, 3, 21, 38, 20, 4, 8, 42, 41, 28, 0, 14, 63, 27, 50, 24, 40, 26, 37, 52, 36, 49, 1, 19, 62, 5, 23, 15, 30] },
+]
+
+static TRIALS_TAGS_767_766: [Tag; 1] = [
+    Tag { registry: "minecraft:item", key: "minecraft:music_discs", entries: &[1168, 1169, 1170, 1171, 1172, 1173, 1174, 1175, 1176, 1177, 1178, 1179, 1183, 1180, 1182, 1181] },
+]
+
+static TRIALS_TAGS_767_768: [Tag; 28] = [
+    Tag { registry: "minecraft:banner_pattern", key: "minecraft:pattern_item/bordure_indented", entries: &[6] },
+    Tag { registry: "minecraft:banner_pattern", key: "minecraft:pattern_item/field_masoned", entries: &[2] },
+    Tag { registry: "minecraft:block", key: "minecraft:bats_spawnable_on", entries: &[1, 2, 4, 6, 930, 1044] },
+    Tag { registry: "minecraft:damage_type", key: "minecraft:mace_smash", entries: &[26] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:boat", entries: &[85, 119, 12, 72, 0, 22, 32, 79, 9] },
+    Tag { registry: "minecraft:item", key: "minecraft:brewing_fuel", entries: &[1042] },
+    Tag { registry: "minecraft:item", key: "minecraft:bundles", entries: &[954, 970, 966, 967, 964, 962, 968, 958, 963, 960, 957, 956, 961, 965, 969, 959, 955] },
+    Tag { registry: "minecraft:item", key: "minecraft:diamond_tool_materials", entries: &[827] },
+    Tag { registry: "minecraft:item", key: "minecraft:duplicates_allays", entries: &[831] },
+    Tag { registry: "minecraft:item", key: "minecraft:furnace_minecart_fuel", entries: &[825, 826] },
+    Tag { registry: "minecraft:item", key: "minecraft:gaze_disguise_equipment", entries: &[336] },
+    Tag { registry: "minecraft:item", key: "minecraft:gold_tool_materials", entries: &[837] },
+    Tag { registry: "minecraft:item", key: "minecraft:iron_tool_materials", entries: &[833] },
+    Tag { registry: "minecraft:item", key: "minecraft:map_invisibility_equipment", entries: &[336] },
+    Tag { registry: "minecraft:item", key: "minecraft:netherite_tool_materials", entries: &[838] },
+    Tag { registry: "minecraft:item", key: "minecraft:panda_eats_from_ground", entries: &[261, 1003] },
+    Tag { registry: "minecraft:item", key: "minecraft:piglin_safe_armor", entries: &[894, 895, 896, 897] },
+    Tag { registry: "minecraft:item", key: "minecraft:repairs_chain_armor", entries: &[833] },
+    Tag { registry: "minecraft:item", key: "minecraft:repairs_diamond_armor", entries: &[827] },
+    Tag { registry: "minecraft:item", key: "minecraft:repairs_gold_armor", entries: &[837] },
+    Tag { registry: "minecraft:item", key: "minecraft:repairs_iron_armor", entries: &[833] },
+    Tag { registry: "minecraft:item", key: "minecraft:repairs_leather_armor", entries: &[937] },
+    Tag { registry: "minecraft:item", key: "minecraft:repairs_netherite_armor", entries: &[838] },
+    Tag { registry: "minecraft:item", key: "minecraft:repairs_turtle_helmet", entries: &[817] },
+    Tag { registry: "minecraft:item", key: "minecraft:repairs_wolf_armor", entries: &[818] },
+    Tag { registry: "minecraft:item", key: "minecraft:shulker_boxes", entries: &[536, 552, 548, 549, 546, 544, 550, 540, 545, 542, 539, 538, 543, 547, 551, 537, 541] },
+    Tag { registry: "minecraft:item", key: "minecraft:villager_picks_up", entries: &[875, 1140, 1139, 1197, 1194, 1195, 877, 876, 1196] },
+    Tag { registry: "minecraft:item", key: "minecraft:wooden_tool_materials", entries: &[36, 37, 38, 39, 40, 42, 46, 47, 44, 45, 41] },
+]
+
+static TRIALS_TAGS_768_769: [Tag; 8] = [
+    Tag { registry: "minecraft:block", key: "minecraft:bee_attractive", entries: &[154, 1091, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 167, 166, 155, 521, 522, 524, 523, 628, 98, 1041, 33, 93, 1043, 621, 1039] },
+    Tag { registry: "minecraft:block", key: "minecraft:pale_oak_logs", entries: &[56, 20, 67, 86] },
+    Tag { registry: "minecraft:item", key: "minecraft:drowned_preferred_weapons", entries: &[1240] },
+    Tag { registry: "minecraft:item", key: "minecraft:pale_oak_logs", entries: &[140, 177, 155, 166] },
+    Tag { registry: "minecraft:item", key: "minecraft:piglin_preferred_weapons", entries: &[1243] },
+    Tag { registry: "minecraft:item", key: "minecraft:pillager_preferred_weapons", entries: &[1243] },
+    Tag { registry: "minecraft:item", key: "minecraft:skeleton_preferred_weapons", entries: &[832] },
+    Tag { registry: "minecraft:item", key: "minecraft:wither_skeleton_disliked_weapons", entries: &[832, 1243] },
+]
+
+static TRIALS_TAGS_769_768: [Tag; 4] = [
+    Tag { registry: "minecraft:block", key: "minecraft:tall_flowers", entries: &[514, 515, 517, 516, 621] },
+    Tag { registry: "minecraft:item", key: "minecraft:flowers", entries: &[225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 479, 480, 482, 481, 239, 192, 205, 57, 187, 252, 305, 240] },
+    Tag { registry: "minecraft:item", key: "minecraft:tall_flowers", entries: &[479, 480, 482, 481, 239] },
+    Tag { registry: "minecraft:item", key: "minecraft:trim_templates", entries: &[1317, 1323, 1315, 1318, 1314, 1316, 1322, 1320, 1313, 1319, 1321, 1324, 1325, 1326, 1327, 1328, 1329, 1330] },
+]

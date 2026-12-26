@@ -1,0 +1,261 @@
+// A 1.21 backend publishes all recipes by name before unlocks arrive.
+// Build displays once. IDs equal the position in that original list.
+use link
+use str
+use wire
+
+// Each descriptor contains four offsets into the variable record, two
+// hash chains (name and group), the group's source offset and ID, and
+// two words used to order the stonecutter choices by translated result.
+const TRIALS_ROW: usize = 48
+
+struct TrialsProperties {
+    masks: [u8; 1375],
+    rows: usize,
+    groups: usize,
+    stones: usize,
+}
+
+fn trials_bucket(name: &[u8], n: usize) -> usize {
+    let start: usize = if str.starts_with(name, "minecraft:") { 10 } else { 0 }
+    var hash: u32 = 2166136261
+    for b in &name[start..name.len()] { hash = (hash ^ b as u32) *% 16777619 }
+    ((hash as usize) % n) * TRIALS_ROW
+}
+
+fn trials_recipe_id(book: &[u8], n: usize, name: &[u8]) -> i32 {
+    if n == 0 { return -1 }
+    let base = trials_bucket(name, n)
+    var next = trials_word(book, base + 16)
+    while next != 0 {
+        let row = (next - 1) * TRIALS_ROW
+        let a = trials_word(book, row)
+        let b = trials_word(book, row + 4)
+        if trials_equal(name, &book[a..b]) { return (next - 1) as i32 }
+        next = trials_word(book, row + 20)
+    }
+    -1
+}
+
+fn trials_group(r: &mut Reader, props: &mut TrialsProperties, row: usize) -> usize {
+    let pos = r.at
+    let name = string(r)
+    if name.len() == 0 { return 0 }
+    let bucket = trials_bucket(name, props.rows) + 24
+    let head = trials_word(r.out, bucket)
+    var next = head
+    while next != 0 {
+        let i = (next - 1) * TRIALS_ROW
+        var q = wire.reader()
+        q.at = trials_word(r.out, i + 32)
+        let (a, b) = wire.string(r.bytes, &mut q, 98301)
+        if str.eq(name, &r.bytes[a..b]) { return trials_word(r.out, i + 36) }
+        next = trials_word(r.out, i + 28)
+    }
+    props.groups += 1
+    trials_set_word(r.out, bucket, row / TRIALS_ROW + 1)
+    trials_set_word(r.out, row + 28, head)
+    trials_set_word(r.out, row + 32, pos)
+    trials_set_word(r.out, row + 36, props.groups)
+    props.groups
+}
+
+fn trials_cooking_category(kind: i32, category: i32) -> i32 {
+    if kind == 15 { return if category == 0 { 4 } else if category == 1 { 5 } else { 6 } }
+    if kind == 16 { return if category == 1 { 7 } else { 8 } }
+    if kind == 17 { 9 } else { 12 }
+}
+
+fn trials_station(kind: i32) -> i32 {
+    match kind {
+        0 | 1 => 312,
+        15 => 314,
+        16 => 1250,
+        17 => 1249,
+        18 => 1261,
+        19 => 1255,
+        _ => 1254,
+    }
+}
+
+fn trials_property(kind: i32, part: usize) -> u8 {
+    match kind {
+        15 => 4,
+        16 => 1,
+        17 => 64,
+        18 => 2,
+        20 | 21 => 32 >> (part as u8),
+        _ => 0,
+    }
+}
+
+fn trials_upgrade_ingredient(r: &mut Reader, props: &mut TrialsProperties, mask: u8) {
+    var items = TRIALS_EMPTY_INGREDIENT
+    r.suppress = true
+    for _i in 0..count(r) {
+        let id = trials_peek_item(r)
+        trials_stack(r, 0)
+        if r.bad { return }
+        let mapped = trials_item_id(767, 768, id)
+        if mapped < 0 || mapped >= 1375 { r.bad = true; return }
+        trials_append_item(&mut items, mapped)
+        props.masks[mapped as usize] |= mask
+    }
+    r.suppress = false
+    if items.ids.len() == 0 {
+        r.out.push(0)
+        return
+    }
+    if items.ids.len() > 1 {
+        r.out.push(7)
+        wire.put_varint(r.out, items.ids.len() as i32)
+    }
+    for i in 0..items.ids.len() {
+        r.out.push(2)
+        wire.put_varint(r.out, items.ids[i] as i32)
+    }
+}
+
+// Read the simple item displays just constructed to produce holder sets.
+// A shaped recipe has no crafting requirement for its empty cells.
+fn trials_requirements(r: &mut Reader, p: usize, n: usize) {
+    var q = wire.reader()
+    q.at = p
+    r.mark = r.at
+    let size = reserve(r, r.at)
+    var total: usize = 0
+    for _i in 0..n {
+        let kind = wire.varint(r.out, &mut q)
+        if kind == 0 { continue }
+        let items = if kind == 7 { wire.varint(r.out, &mut q) } else { 1 }
+        wire.put_varint(r.out, items + 1)
+        for _j in 0..items {
+            if kind == 7 { let _ = wire.varint(r.out, &mut q) }
+            let id = wire.varint(r.out, &mut q)
+            wire.put_varint(r.out, id)
+        }
+        total += 1
+    }
+    if q.bad { r.bad = true }
+    finish_count(r, size, total)
+}
+
+fn trials_upgrade_recipe(r: &mut Reader, props: &mut TrialsProperties, row: usize) {
+    let kind = vint(r)
+    if kind < 0 || kind > 22 { r.bad = true; return }
+    if kind >= 2 && kind <= 14 || kind == 22 {
+        // Special crafting recipes have identifiers, but no book display.
+        let _ = vint(r)
+        trials_set_word(r.out, row + 8, r.out.len())
+        trials_set_word(r.out, row + 12, r.out.len())
+        r.out.push(0)
+        return
+    }
+    let group = if kind <= 19 { trials_group(r, props, row) } else { 0 }
+    var category: i32 = if kind == 19 { 10 } else { 11 }
+    var cells: usize = 1
+    if kind <= 1 {
+        category = vint(r)
+        if category < 0 || category > 3 { r.bad = true; return }
+        if kind == 0 {
+            let w = vint(r)
+            let h = vint(r)
+            let size = (w as i64) * (h as i64)
+            if w <= 0 || h <= 0 || size > (r.end - r.at) as i64 { r.bad = true; return }
+            cells = size as usize
+            r.out.push(1)
+            wire.put_varint(r.out, w)
+            wire.put_varint(r.out, h)
+        } else {
+            cells = count(r)
+            r.out.push(0)
+        }
+        wire.put_varint(r.out, cells as i32)
+    } else if kind <= 18 {
+        category = trials_cooking_category(kind, vint(r))
+        r.out.push(2)
+    } else if kind == 19 { r.out.push(3) } else { r.out.push(4); cells = 3 }
+    let first = r.out.len()
+    var second = first
+    for i in 0..cells {
+        if i == 1 { second = r.out.len() }
+        trials_upgrade_ingredient(r, props, trials_property(kind, i))
+        if r.bad || r.out.len() > link.MAX_PACKET { r.bad = true; return }
+    }
+    if kind >= 15 && kind <= 18 { r.out.push(1) } // Any fuel.
+    if kind == 21 {
+        // Trim result order is base, addition, template.
+        let last = r.out.len()
+        r.out.push(5)
+        for i in second..last { r.out.push(r.out[i]) }
+        for i in first..second { r.out.push(r.out[i]) }
+    } else {
+        if kind == 19 {
+            if r.out[first] == 0 { r.bad = true; return }
+            trials_set_word(r.out, row + 40, r.out.len())
+            trials_set_word(r.out, props.stones * TRIALS_ROW + 44, row)
+            props.stones += 1
+        }
+        let _ = trials_peek_item(r)
+        r.out.push(3)
+        r.mark = r.at
+        trials_stack(r, 0)
+        flush_to(r, r.at)
+        if r.bad { return }
+    }
+    r.out.push(2)
+    wire.put_varint(r.out, trials_station(kind))
+    let notify = kind != 0 || flag(r)
+    if kind >= 15 && kind <= 18 {
+        let xp = int32(r)
+        let ticks = vint(r)
+        wire.put_varint(r.out, ticks)
+        put_bits(r.out, xp as u32)
+    }
+    if r.bad { return }
+    trials_set_word(r.out, row + 8, r.out.len())
+    wire.put_varint(r.out, group as i32)
+    wire.put_varint(r.out, category)
+    r.out.push(1)
+    trials_requirements(r, first, cells)
+    trials_set_word(r.out, row + 12, r.out.len())
+    r.out.push(if notify { 1 } else { 0 })
+}
+
+fn trials_upgrade_recipes(r: &mut Reader, out: &mut [u8; >..]) -> usize {
+    let n = count(r, TRIALS_BOOK_COUNT)
+    var props = TrialsProperties { masks: [0; 1375], rows: n, groups: 0, stones: 0 }
+    for _i in 0..n * TRIALS_ROW { r.out.push(0) }
+    for i in 0..n {
+        let row = i * TRIALS_ROW
+        let name = string(r)
+        if r.bad || name.len() == 0 { r.bad = true; return 0 }
+        let bucket = trials_bucket(name, n) + 16
+        let prev = trials_word(r.out, bucket)
+        trials_set_word(r.out, row + 20, prev)
+        trials_set_word(r.out, bucket, i + 1)
+        trials_set_word(r.out, row, r.out.len())
+        if str.find_str(name, ":").is_none() { r.out.extend("minecraft:") }
+        r.out.extend(name)
+        trials_set_word(r.out, row + 4, r.out.len())
+        trials_upgrade_recipe(r, &mut props, row)
+        if r.bad || r.out.len() > link.MAX_PACKET { r.bad = true; return 0 }
+    }
+    if !done(r) { return 0 }
+    out.extend(&[126, 7])
+    for i in 0..7 {
+        let mask: u8 = 1 << (i as u8)
+        let keys: [&[u8]; 7] = [
+            "minecraft:blast_furnace_input", "minecraft:campfire_input", "minecraft:furnace_input",
+            "minecraft:smithing_addition", "minecraft:smithing_base", "minecraft:smithing_template",
+            "minecraft:smoker_input",
+        ]
+        wire.put_string(out, keys[i])
+        var size: i32 = 0
+        for j in 0..1375 { if props.masks[j] & mask != 0 { size += 1 } }
+        wire.put_varint(out, size)
+        for j in 0..1375 { if props.masks[j] & mask != 0 { wire.put_varint(out, j as i32) } }
+    }
+    trials_stonecutter(r, out, props.stones)
+    n
+}

@@ -1,0 +1,101 @@
+// Fixed deltas became paths in 26.3. Upgrades use a linear path so the
+// client chooses its own interpolation. Older clients receive the summed
+// delta, split into signed shorts without accumulating rounding error.
+use encoding.num
+use fmt.float
+use wire
+
+fn poplar_movement(r: &mut Reader, id: i32, cuts: &mut [usize; >..]) {
+    let raw = vint(r)
+    let entity = if r.source == 775 && raw == 0 { ZERO_ENTITY } else { raw }
+    if r.target == 777 {
+        let start = r.at
+        skip(r, if id == 53 { 6 } else if id == 54 { 8 } else { 2 })
+        let stop = r.at
+        let ground = flag(r)
+        if !done(r) { return }
+        wire.put_varint(r.out, poplar_wire_id(id))
+        wire.put_varint(r.out, entity)
+        r.out.push(if ground { 1 } else { 0 })
+        r.out.extend(&r.bytes[start..stop])
+    } else if id == 56 {
+        let ground = flag(r)
+        let yaw = byte(r)
+        let pitch = byte(r)
+        r.out.push(56)
+        wire.put_varint(r.out, entity)
+        r.out.extend(&[yaw, pitch, if ground { 1 } else { 0 }])
+    } else {
+        let bits = vint(r)
+        if bits < 0 || bits > 8193 { r.bad = true
+            return }
+        let steps = (bits >> 1) as usize
+        var distance: [i64; 3] = [0; 3]
+        for _i in 0..(if steps == 0 { 1 } else { steps }) {
+            if steps != 0 { let _ = vint(r) }
+            for j in 0..3 { distance[j] += int16(r) as i16 as i64 }
+            if r.bad { return }
+        }
+        let angles = r.at
+        if id == 54 { skip(r, 2) }
+        if !done(r) { return }
+        var parts: i64 = 1
+        for j in 0..3 {
+            let value = distance[j]
+            let n = if value < 0 { (-value + 32767) / 32768 } else { (value + 32766) / 32767 }
+            if n > parts { parts = n }
+        }
+        for i in 0..parts as usize {
+            if i != 0 { cuts.push(r.out.len()) }
+            let last = i + 1 == parts as usize && id == 54
+            r.out.push(if last { 54 } else { 53 })
+            wire.put_varint(r.out, entity)
+            for j in 0..3 {
+                let d = distance[j]
+                let step = (d * (i as i64 + 1) / parts - d * i as i64 / parts) as u16
+                r.out.extend(&[(step >> 8) as u8, step as u8])
+            }
+            if last { r.out.extend(&r.bytes[angles..r.at]) }
+            r.out.push((bits & 1) as u8)
+        }
+    }
+    r.mark = r.at
+}
+
+fn poplar_sync(r: &mut Reader) {
+    let _ = sulfur_entity(r)
+    let start = r.at
+    flush_to(r, start)
+    if r.target == 777 {
+        skip(r, 48)
+        if r.bad { return }
+        r.out.push(0)
+        r.out.extend(&r.bytes[start..start + 24])
+    } else {
+        let kind = vint(r)
+        let n = if kind == 1 { count(r, 4096) } else { 1 }
+        if n == 0 || kind < 0 || kind > 1 { r.bad = true
+            return }
+        var previous: [f64; 3] = [0.0; 3]
+        var position: [f64; 3] = [0.0; 3]
+        var ticks: i32 = 0
+        for _i in 0..n {
+            for j in 0..3 {
+                previous[j] = position[j]
+                position[j] = num.from_bits(block_position(r))
+            }
+            if kind == 1 { ticks = vint(r) }
+            if r.bad { return }
+        }
+        for j in 0..6 {
+            let axis = j % 3
+            let value = if j < 3 { position[axis] } else if n > 1 && ticks > 0 { (position[axis] - previous[axis]) / ticks as f64 } else { 0.0 }
+            let bits = float.f64_bits(value)
+            put_bits(r.out, (bits >> 32) as u32)
+            put_bits(r.out, bits as u32)
+        }
+    }
+    r.mark = r.at
+    skip(r, 8)
+    let _ = flag(r)
+}

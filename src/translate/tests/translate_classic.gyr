@@ -1,0 +1,275 @@
+use translate
+use wire
+
+fn classic_pair(old: &[u8], new: &[u8], down: bool) {
+    var up = if down { translate.new(404, 401) } else { translate.new(401, 404) }
+    var reverse = if down { translate.new(401, 404) } else { translate.new(404, 401) }
+    check_translation(&mut up, down, old, new)
+    check_translation(&mut reverse, down, new, old)
+    for i in 0..old.len() { reject_translation(&mut up, down, &old[0..i]) }
+    for i in 0..new.len() { reject_translation(&mut reverse, down, &new[0..i]) }
+}
+
+#[test]
+fn translation_short_items() {
+    // Emerald, empty slot, and stone with a named compound.
+    classic_pair(
+        &[21, 2, 0, 3, 2, 182, 1, 0, 255, 255, 0, 1, 2, 10, 0, 0, 1, 0, 1, 65, 66, 0],
+        &[21, 2, 0, 3, 1, 182, 5, 1, 0, 0, 1, 1, 2, 10, 0, 0, 1, 0, 1, 65, 66, 0], true)
+    classic_pair(&[23, 0, 0, 1, 255, 255], &[23, 0, 0, 1, 0], true)
+    classic_pair(&[66, 3, 0, 2, 182, 1, 0], &[66, 3, 0, 1, 182, 5, 1, 0], true)
+    classic_pair(&[8, 1, 0, 36, 0, 0, 1, 0, 2, 182, 1, 0], &[8, 1, 0, 36, 0, 0, 1, 0, 1, 182, 5, 1, 0], false)
+    classic_pair(&[11, 2, 180, 1, 0, 1, 1], &[11, 1, 180, 5, 1, 0, 1, 1], false)
+    classic_pair(&[36, 0, 36, 2, 182, 1, 0], &[36, 0, 36, 1, 182, 5, 1, 0], false)
+    var t = translate.new(401, 404)
+    reject_translation(&mut t, true, &[23, 0, 0, 1, 2])
+    reject_translation(&mut t, true, &[23, 0, 0, 1, 1, 150, 6, 1, 0])
+    reject_translation(&mut t, false, &[36, 0, 36, 255, 254, 1, 0])
+    reject_translation(&mut t, false, &[11, 255, 255, 0, 2])
+}
+
+fn trade_data(out: &mut [u8; >..], stack: &[u8]) {
+    out.push(25)
+    wire.put_string(out, "minecraft:trader_list")
+    out.extend(&[0, 0, 0, 3, 1])
+    out.extend(stack)
+    out.extend(stack)
+    out.push(1)
+    out.extend(stack)
+    out.extend(&[0, 0, 0, 0, 1, 0, 0, 0, 3])
+}
+
+fn recipe_data(out: &mut [u8; >..], stack: &[u8]) {
+    out.extend(&[84, 2])
+    wire.put_string(out, "minecraft:test")
+    wire.put_string(out, "crafting_shaped")
+    out.extend(&[1, 2, 0, 1])
+    out.extend(stack)
+    out.extend(&[0])
+    out.extend(stack)
+    wire.put_string(out, "minecraft:cooked_food")
+    wire.put_string(out, "minecraft:smelting")
+    out.extend(&[0, 1])
+    out.extend(stack)
+    out.extend(stack)
+    out.extend(&[0, 0, 0, 0, 100])
+}
+
+fn award_data(out: &mut [u8; >..], stack: &[u8]) {
+    out.extend(&[81, 1, 1])
+    wire.put_string(out, "minecraft:test")
+    out.extend(&[0, 1])
+    wire.put_string(out, "title")
+    wire.put_string(out, "description")
+    out.extend(stack)
+    out.extend(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out.extend(&[1, 1, 65, 1, 1, 1, 65, 0, 0])
+}
+
+#[test]
+fn translation_short_nested_items() {
+    let a: [u8; 4] = [2, 182, 1, 0]
+    let b: [u8; 5] = [1, 182, 5, 1, 0]
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    trade_data(&mut old, &a)
+    trade_data(&mut new, &b)
+    classic_pair(&old, &new, true)
+    var recipes: [u8; >..] = []
+    var converted: [u8; >..] = []
+    recipe_data(&mut recipes, &a)
+    recipe_data(&mut converted, &b)
+    classic_pair(&recipes, &converted, true)
+    var award: [u8; >..] = []
+    var icon: [u8; >..] = []
+    award_data(&mut award, &a)
+    award_data(&mut icon, &b)
+    classic_pair(&award, &icon, true)
+    classic_pair(&[63, 1, 8, 6, 2, 182, 1, 0, 9, 15, 27, 255, 255, 255],
+        &[63, 1, 8, 6, 1, 182, 5, 1, 0, 9, 15, 27, 0, 255], true)
+    let zeros: [u8; 33] = [0; 33]
+    var prev: [u8; >..] = [36, 0, 0, 0, 27]
+    var now: [u8; >..] = [36, 0, 0, 0, 27]
+    prev.extend(&zeros)
+    now.extend(&zeros)
+    prev.extend(&a)
+    now.extend(&b)
+    classic_pair(&prev, &now, true)
+    var t = translate.new(401, 404)
+    check_translation(&mut t, true, &[25, 1, 97, 3, 4], &[25, 1, 97, 3, 4])
+}
+
+fn trader_spawn(out: &mut [u8; >..], kind: u8, fields: &[u8]) {
+    out.extend(&[3, 42])
+    let uuid: [u8; 16] = [0; 16]
+    out.extend(&uuid)
+    out.push(kind)
+    let pos: [u8; 33] = [0; 33]
+    out.extend(&pos)
+    out.extend(fields)
+    out.push(255)
+}
+
+#[test]
+fn translation_tracked_villager_metadata() {
+    var up = translate.new(498, 477)
+    var down = translate.new(477, 498)
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    var shaken: [u8; >..] = []
+    trader_spawn(&mut old, 84, &[15, 16, 2, 3, 4])
+    trader_spawn(&mut new, 84, &[16, 16, 2, 3, 4])
+    trader_spawn(&mut shaken, 84, &[15, 1, 23, 16, 16, 2, 3, 4])
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &shaken, &old)
+    check_translation(&mut down, true, &[67, 42, 15, 1, 3, 255], &[67, 42, 255])
+    check_translation(&mut down, true, &[67, 43, 15, 1, 3, 255], &[67, 43, 15, 1, 3, 255])
+    check_translation(&mut down, true, &[55, 1, 42], &[55, 1, 42])
+    check_translation(&mut down, true, &[67, 42, 15, 1, 3, 255], &[67, 42, 15, 1, 3, 255])
+    var wandering: [u8; >..] = []
+    var present: [u8; >..] = []
+    trader_spawn(&mut wandering, 88, &[15, 1, 10])
+    trader_spawn(&mut present, 88, &[])
+    check_translation(&mut down, true, &wandering, &present)
+    for i in 0..old.len() { reject_translation(&mut up, true, &old[0..i]) }
+}
+
+#[test]
+fn translation_repair_recipe_filter() {
+    var down = translate.new(477, 498)
+    var newer: [u8; >..] = [90, 2]
+    wire.put_string(&mut newer, "minecraft:crafting_special_repairitem")
+    wire.put_string(&mut newer, "minecraft:repair")
+    var older: [u8; >..] = [90, 1]
+    wire.put_string(&mut older, "minecraft:crafting_shapeless")
+    wire.put_string(&mut older, "minecraft:test")
+    older.extend(&[0, 1, 1, 0, 1, 1, 1, 0])
+    newer.extend(&older[2..older.len()])
+    check_translation(&mut down, true, &newer, &older)
+    for i in 0..newer.len() { reject_translation(&mut down, true, &newer[0..i]) }
+}
+
+#[test]
+fn translation_coral_and_inventory() {
+    var up = translate.new(404, 393)
+    var down = translate.new(393, 404)
+    check_translation(&mut up, true, &[23, 0, 0, 5, 2, 177, 1, 0], &[23, 0, 0, 5, 1, 182, 5, 1, 0])
+    check_translation(&mut down, true, &[23, 0, 0, 5, 1, 182, 5, 1, 0], &[23, 0, 0, 5, 2, 177, 1, 0])
+    // Dead brain coral becomes the corresponding fan on 1.13.
+    check_translation(&mut down, true, &[23, 0, 0, 5, 1, 187, 3, 1, 0], &[23, 0, 0, 5, 1, 193, 1, 0])
+    check_translation(&mut up, false, &[11, 1, 180, 5, 1, 0, 1, 0], &[11, 2, 175, 1, 0, 1])
+    check_translation(&mut down, false, &[11, 2, 175, 1, 0, 1], &[11, 1, 180, 5, 1, 0, 1, 0])
+    var parts: [usize; >..] = []
+    var data: [u8; >..] = []
+    translate.batch(&mut up, &[11, 1, 180, 5, 1, 0, 1, 1], false, translate.PLAY, &mut data, &mut parts).unwrap()
+    assert(parts.len() == 2 && parts[0] == 11 && parts[1] == 17)
+    assert(data.len() == 28 && data[0] == 24 && data[11] == 11 && data[17] == 24)
+    check_translation(&mut up, true, &[7, 2, 0, 177, 4, 1, 2, 187, 3, 1], &[7, 2, 0, 182, 4, 1, 2, 192, 3, 1])
+    check_translation(&mut up, true, &[24, 187, 3, 4], &[24, 192, 3, 4])
+}
+
+#[test]
+fn translation_classic_suggestions_and_boss() {
+    var up = translate.new(401, 393)
+    check_translation(&mut up, false, &[5, 1, 2, 47, 97], &[5, 1, 1, 97])
+    check_translation(&mut up, false, &[5, 2, 1, 98], &[5, 2, 1, 98])
+    check_translation(&mut up, true, &[16, 2, 0, 1, 1, 1, 98, 0], &[16, 2, 0, 1, 1, 1, 98, 0])
+    check_translation(&mut up, true, &[16, 1, 0, 1, 1, 1, 97, 0], &[16, 1, 1, 1, 1, 1, 97, 0])
+    check_translation(&mut up, true, &[16, 3, 127, 1, 0], &[16, 3, 128, 1, 1, 0])
+    var down = translate.new(393, 404)
+    var tree: [u8; >..] = [17, 3, 0, 2, 1, 2, 6, 0, 1, 65]
+    var mapped: [u8; >..] = []
+    mapped.extend(&tree)
+    wire.put_string(&mut tree, "minecraft:column_pos")
+    wire.put_string(&mut mapped, "minecraft:vec2")
+    tree.extend(&[6, 0, 1, 66])
+    mapped.extend(&[6, 0, 1, 66])
+    wire.put_string(&mut tree, "minecraft:dimension")
+    wire.put_string(&mut mapped, "minecraft:resource_location")
+    tree.push(0)
+    mapped.push(0)
+    check_translation(&mut down, true, &tree, &mapped)
+    let old: [u8; 19] = [12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 2]
+    let new: [u8; 19] = [12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 6]
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut down, true, &[35, 0, 0, 7, 208, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0], &[35, 0, 0, 7, 208, 0, 0, 0, 0, 4, 0, 0, 1, 0, 0, 0, 4, 0])
+}
+
+fn classic_object(out: &mut [u8; >..], id: i32, kind: u8) {
+    out.push(0)
+    wire.put_varint(out, id)
+    let uuid: [u8; 16] = [0; 16]
+    out.extend(&uuid)
+    out.push(kind)
+    let data: [u8; 36] = [0; 36]
+    out.extend(&data)
+}
+
+#[test]
+fn translation_classic_metadata_limit() {
+    var t = translate.new(393, 401)
+    for i in 0..512 {
+        var packet: [u8; >..] = []
+        classic_object(&mut packet, i, if i % 2 == 0 { 60 } else { 10 })
+        check_translation(&mut t, true, &packet, &packet)
+    }
+    var extra: [u8; >..] = []
+    classic_object(&mut extra, 512, 60)
+    reject_translation(&mut t, true, &extra)
+    check_translation(&mut t, true, &[63, 0, 7, 12, 0, 8, 1, 42, 255], &[63, 0, 7, 1, 42, 255])
+    check_translation(&mut t, true, &[63, 1, 9, 1, 231, 8, 255], &[63, 1, 9, 1, 230, 8, 255])
+    check_translation(&mut t, true, &[53, 1, 0], &[53, 1, 0])
+    // Removing ID 0 moved minecart 511 into its table slot.
+    check_translation(&mut t, true, &[63, 255, 3, 9, 1, 231, 8, 255], &[63, 255, 3, 9, 1, 230, 8, 255])
+    check_translation(&mut t, true, &extra, &extra)
+    check_translation(&mut t, true, &[63, 128, 4, 7, 12, 0, 8, 1, 42, 255], &[63, 128, 4, 7, 1, 42, 255])
+}
+
+#[test]
+fn translation_coral_state_roundtrip() {
+    var up = translate.new(401, 393)
+    var down = translate.new(393, 401)
+    for section in 0..3 {
+        var packet: [u8; >..] = [15, 0, 0, 0, 0, 0, 0, 0, 0]
+        let n: i32 = if section == 2 { 390 } else { 4096 }
+        wire.put_varint(&mut packet, n)
+        for i in 0..n {
+            packet.extend(&[(i >> 8) as u8, i as u8])
+            wire.put_varint(&mut packet, section * 4096 + i)
+        }
+        var encoded: [u8; >..] = []
+        translate.rewrite(&mut up, &packet, true, translate.PLAY, &mut encoded).unwrap()
+        check_translation(&mut down, true, &encoded, &packet)
+    }
+    check_translation(&mut up, true, &[11, 0, 1, 2, 3, 4, 5, 6, 7, 230, 8], &[11, 0, 1, 2, 3, 4, 5, 6, 7, 231, 8])
+    check_translation(&mut down, true, &[11, 0, 1, 2, 3, 4, 5, 6, 7, 140, 66], &[11, 0, 1, 2, 3, 4, 5, 6, 7, 224, 66])
+}
+
+// A repeated TNT state in the original 14-bit contiguous long packing.
+fn coral_chunk(out: &mut [u8; >..], newer: bool) {
+    out.extend(&[34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    wire.put_varint(out, 3 + 896 * 8 + 4096)
+    out.extend(&[14, 128, 7])
+    let old: [u8; 56] = [102, 17, 152, 70, 97, 25, 132, 102, 132, 102, 17, 152, 70, 97, 25, 132, 25, 132, 102, 17, 152, 70, 97, 25, 97, 25, 132, 102, 17, 152, 70, 97, 70, 97, 25, 132, 102, 17, 152, 70, 152, 70, 97, 25, 132, 102, 17, 152, 17, 152, 70, 97, 25, 132, 102, 17]
+    let new: [u8; 56] = [103, 17, 156, 70, 113, 25, 196, 103, 196, 103, 17, 156, 70, 113, 25, 196, 25, 196, 103, 17, 156, 70, 113, 25, 113, 25, 196, 103, 17, 156, 70, 113, 70, 113, 25, 196, 103, 17, 156, 70, 156, 70, 113, 25, 196, 103, 17, 156, 17, 156, 70, 113, 25, 196, 103, 17]
+    for _i in 0..128 {
+        if newer { out.extend(&new) } else { out.extend(&old) }
+    }
+    for _i in 0..4096 { out.push(0) }
+    out.push(0)
+}
+
+#[test]
+fn translation_contiguous_chunk_bits() {
+    var up = translate.new(404, 393)
+    var down = translate.new(393, 404)
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    coral_chunk(&mut old, false)
+    coral_chunk(&mut new, true)
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    reject_translation(&mut down, true, &new[0..new.len() - 1])
+    reject_translation(&mut up, true, &old[0..old.len() - 129])
+}

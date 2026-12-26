@@ -1,0 +1,110 @@
+use wire
+
+// The first numbered argument parser registry. Before 1.19 these IDs
+// are written as names, except that template parsers do not yet exist.
+static WILD_NAMED_PARSERS: [&[u8]; 48] = [
+    "brigadier:bool", "brigadier:float", "brigadier:double", "brigadier:integer", "brigadier:long", "brigadier:string",
+    "minecraft:entity", "minecraft:game_profile", "minecraft:block_pos", "minecraft:column_pos", "minecraft:vec3", "minecraft:vec2",
+    "minecraft:block_state", "minecraft:block_predicate", "minecraft:item_stack", "minecraft:item_predicate", "minecraft:color",
+    "minecraft:component", "minecraft:message", "minecraft:nbt_compound_tag", "minecraft:nbt_tag", "minecraft:nbt_path",
+    "minecraft:objective", "minecraft:objective_criteria", "minecraft:operation", "minecraft:particle", "minecraft:angle",
+    "minecraft:rotation", "minecraft:scoreboard_slot", "minecraft:score_holder", "minecraft:swizzle", "minecraft:team",
+    "minecraft:item_slot", "minecraft:resource_location", "minecraft:mob_effect", "minecraft:function", "minecraft:entity_anchor",
+    "minecraft:int_range", "minecraft:float_range", "minecraft:item_enchantment", "minecraft:entity_summon", "minecraft:dimension",
+    "minecraft:time", "minecraft:resource_or_tag", "minecraft:resource", "minecraft:template_mirror", "minecraft:template_rotation", "minecraft:uuid",
+]
+
+fn wild_argument_id(r: &mut Reader) -> i32 {
+    if r.source != 758 {
+        let id = vint(r)
+        if id < 0 || id >= WILD_PARSER_SIZES[(r.source - 758) as usize] { r.bad = true }
+        return id
+    }
+    let raw = wild_key(string(r))
+    for i in 0..WILD_NAMED_PARSERS.len() {
+        if i != 45 && i != 46 && wild_equal(wild_key(WILD_NAMED_PARSERS[i]), raw) { return i as i32 }
+    }
+    r.bad = true
+    -1
+}
+
+fn wild_old_resource(id: i32) -> &[u8] {
+    if id == 34 { return "minecraft:mob_effect" }
+    if id == 39 { return "minecraft:enchantment" }
+    if id == 40 { return "minecraft:entity_type" }
+    ""
+}
+
+fn wild_argument(r: &mut Reader, header: usize, flags: u8) {
+    let start = r.at
+    let id = wild_argument_id(r)
+    if r.bad { return }
+    let props = r.at
+    let timed = if r.source >= 761 { id == 40 } else { id == 42 }
+    let resource = id >= (if r.source >= 761 { 41 } else { 43 }) && id <= 44
+    let registry = if resource { string(r) } else { &r.bytes[0..0] }
+    if timed && r.source >= 762 { skip(r, 4) }
+    if id <= 6 || id == 29 { properties(r, id, -1) }
+    let end = r.at
+    if (flags & 16) != 0 { let _ = string(r) }
+    if r.bad { return }
+
+    var mapped = if r.source == 758 || r.target == 758 { id } else { wild_id(r.source, r.target, WILD_PARSER, id) }
+    var omit_registry = false
+    let special = r.source == 760 && r.target == 761 && wild_old_resource(id).len() > 0
+    if special { mapped = 43 }
+    if r.source == 761 && r.target == 760 && id == 43 {
+        let key = wild_key(registry)
+        for i in 0..3 {
+            let legacy: i32 = if i == 0 { 34 } else if i == 1 { 39 } else { 40 }
+            if wild_equal(key, wild_key(wild_old_resource(legacy))) {
+                mapped = legacy
+                omit_registry = true
+            }
+        }
+    }
+    if r.target == 758 && (id == 45 || id == 46) || r.target == 761 && r.source == 762 && id == 47 { mapped = -1 }
+    if resource && wild_tag_registry(registry, r.target) == -2 { mapped = -1 }
+    // A missing parser or registry must not invalidate the entire graph.
+    // Keep its node and let the backend suggest and parse the remainder.
+    if mapped < 0 { r.bytes[header] = flags | 16 }
+    flush_to(r, start)
+    let target: i32 = if mapped < 0 { 5 } else { mapped }
+    if r.target == 758 { wire.put_string(r.out, WILD_NAMED_PARSERS[target as usize]) } else { wire.put_varint(r.out, target) }
+    if mapped < 0 {
+        r.out.push(2)
+        wire.put_string(r.out, "minecraft:ask_server")
+    } else {
+        if special {
+            wire.put_string(r.out, wild_old_resource(id))
+        } else if timed {
+            if r.target >= 762 {
+                if r.source >= 762 { r.out.extend(&r.bytes[props..end]) } else { put_bits(r.out, 0) }
+            }
+        } else if !omit_registry { r.out.extend(&r.bytes[props..end]) }
+        r.out.extend(&r.bytes[end..r.at])
+    }
+    r.mark = r.at
+}
+
+fn wild_commands(r: &mut Reader) {
+    let n = count(r, 65536)
+    for _i in 0..n {
+        let start = r.at
+        let flags = byte(r)
+        let kind = flags & 3
+        if flags > 31 || kind == 3 || (flags & 16) != 0 && kind != 2 {
+            r.bad = true
+            return
+        }
+        for _j in 0..count(r) {
+            node(r, n)
+            if r.bad { return }
+        }
+        if (flags & 8) != 0 { node(r, n) }
+        if kind != 0 { let _ = string(r) }
+        if kind == 2 { wild_argument(r, start, flags) }
+        if r.bad { return }
+    }
+    node(r, n)
+}

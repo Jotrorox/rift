@@ -1,0 +1,218 @@
+// 1.20.5 replaced an item's NBT tag with additions and removals over
+// the item's built-in components. Keep byte ranges into the source while
+// reading. A merchant cost is the same map without removals or empty slots.
+use wire
+
+const ARMORED_EMPTY: Field = Field { kind: 0, start: 0, value: 0, stop: 0 }
+type ArmoredPatch = [Field; 56]
+struct ArmoredBuilder { used: u64, added: u8 }
+
+fn armored_stack(r: &mut Reader, cost: bool = false) {
+    if r.bad { return }
+    if r.source != 766 && r.target != 766 {
+        if !flag(r) { return }
+        let _ = armored_id(r, ArmoredSet.Item)
+        skip(r, 1)
+        nbt(r)
+        return
+    }
+    let start = r.at
+    if r.source == 765 {
+        if !flag(r) {
+            if cost { r.bad = true }
+            return
+        }
+        let id = vint(r)
+        let amount = byte(r)
+        let mapped = armored_map(r, ArmoredSet.Item, id)
+        if mapped < 0 || amount == 0 { r.bad = true; return }
+        let tag = byte(r)
+        if tag != 0 && tag != 10 { r.bad = true; return }
+        if tag == 10 {
+            armored_upgrade_stack(r, start, id, amount, mapped, cost)
+        } else if !r.suppress {
+            flush_to(r, start)
+            armored_stack_header(r.out, mapped, amount, cost)
+            r.out.push(0)
+            if !cost { r.out.push(0) }
+        }
+    } else {
+        var id: i32 = 0
+        if cost { id = vint(r) }
+        let amount = vint(r)
+        if amount == 0 && !cost { return }
+        if !cost { id = vint(r) }
+        let mapped = armored_map(r, ArmoredSet.Item, id)
+        if mapped < 0 || amount <= 0 { r.bad = true; return }
+        var values: ArmoredPatch = [ARMORED_EMPTY; 56]
+        armored_read_patch(r, cost, &mut values)
+        if !r.bad && !r.suppress {
+            flush_to(r, start)
+            r.out.push(1)
+            wire.put_varint(r.out, mapped)
+            r.out.push(amount.min(127) as u8)
+            armored_downgrade_tag(r, id, mapped, &mut values)
+        }
+    }
+    if !r.suppress { r.mark = r.at }
+}
+
+fn armored_stack_header(out: &mut [u8; >..], id: i32, amount: u8, cost: bool) {
+    if cost { wire.put_varint(out, id) }
+    wire.put_varint(out, amount as i32)
+    if !cost { wire.put_varint(out, id) }
+}
+
+fn armored_read_patch(r: &mut Reader, cost: bool, patch: &mut ArmoredPatch) {
+    let n = count(r, 56)
+    let removed = if cost { 0 } else { count(r, 56 - n) }
+    let suppress = r.suppress
+    let target = r.target
+    // Share the 766 layout reader with the adjacent 1.21 bridge.
+    // Suppression only validates and consumes the source components.
+    r.suppress = true
+    r.target = 767
+    for i in 0..n + removed {
+        let start = r.at
+        let key = vint(r)
+        if r.bad || key < 0 || key >= 56 || patch[key as usize].kind != 0 { r.bad = true; break }
+        let data = r.at
+        if i < n {
+            if key == 8 {
+                let rarity = vint(r)
+                if rarity < 0 || rarity > 3 { r.bad = true }
+            } else { trials_value(r, key, 0) }
+        }
+        if r.bad { break }
+        patch[key as usize] = Field { kind: if i < n { 1 } else { 2 }, start: start, value: data, stop: r.at }
+    }
+    r.target = target
+    r.suppress = suppress
+}
+
+// Unknown components, explicitly removed defaults and the original ID
+// of a stand-in are stored in one byte array. Validate it as a complete
+// patch and verify the corresponding older item before restoring anything.
+fn armored_restore_patch(r: &mut Reader, old: i32, data: Field, values: &mut ArmoredPatch) -> i32 {
+    if data.kind != 7 || data.stop < data.value + 7 { return -1 }
+    let at = r.at
+    let end = r.end
+    r.source = 766
+    r.target = 765
+    r.at = data.value + 4
+    r.end = data.stop
+    let id = vint(r)
+    let same = id >= 0 && armored_map(r, ArmoredSet.Item, id) == old
+    if same { armored_read_patch(r, false, values) }
+    let valid = same && done(r)
+    r.source = 765
+    r.target = 766
+    r.at = at
+    r.end = end
+    r.bad = false
+    if valid { return id }
+    for i in 0..values.len() { values[i] = ARMORED_EMPTY }
+    -1
+}
+
+fn armored_stash(r: &mut Reader, id: i32, old: i32, values: &ArmoredPatch) {
+    r.source = 765
+    r.target = 766
+    let stand_in = armored_map(r, ArmoredSet.Item, old) != id
+    r.source = 766
+    r.target = 765
+    var add: u8 = 0
+    var remove: u8 = 0
+    for i in 0..values.len() {
+        if values[i].kind == 1 { add += 1 }
+        if values[i].kind == 2 { remove += 1 }
+    }
+    if add == 0 && remove == 0 && !stand_in { return }
+    tag_name(r.out, 7, "rift:766")
+    let at = r.out.len()
+    put_bits(r.out, 0)
+    wire.put_varint(r.out, id)
+    r.out.extend(&[add, remove])
+    for part in 1..3 {
+        for i in 0..values.len() {
+            let f = values[i]
+            if f.kind == part as u8 { r.out.extend(&r.bytes[f.start..f.stop]) }
+        }
+    }
+    let len = r.out.len() - at - 4
+    for i in 0..4 { r.out[at + i] = (len >> (24 - i * 8)) as u8 }
+}
+
+fn armored_add(r: &mut Reader, b: &mut ArmoredBuilder, kind: u8) -> bool {
+    let mask = (1 as u64) << kind as u64
+    if b.used & mask != 0 || r.bad { return false }
+    r.out.push(kind)
+    b.used |= mask
+    b.added += 1
+    true
+}
+
+fn armored_upgrade_stack(r: &mut Reader, start: usize, old: i32, amount: u8, mapped: i32, cost: bool) {
+    var tag: Fields = []
+    fields(r, &mut tag)
+    if r.bad || r.suppress { return }
+    flush_to(r, start)
+    var jobs: ArmoredJobs = []
+    armored_upgrade_compound(r, old, amount, mapped, cost, &mut tag, 0, &mut jobs)
+    while !r.bad && jobs.len() > 0 {
+        let job = jobs[jobs.len() - 1]
+        let _ = jobs.pop()
+        if job.kind == 2 {
+            for i in 0..56 {
+                if job.mask & ((1 as u64) << i as u64) != 0 { r.out.push(i as u8) }
+            }
+        } else if job.kind == 1 {
+            if job.id < 0 { r.out.push(0); continue }
+            let target = armored_map(r, ArmoredSet.Item, job.id)
+            if target < 0 { r.bad = true; break }
+            if job.data.kind == 10 {
+                tag.clear()
+                children(r, job.data, &mut tag)
+                if r.bad { break }
+                armored_upgrade_compound(r, job.id, job.amount, target, false, &mut tag, job.depth, &mut jobs)
+            } else {
+                armored_stack_header(r.out, target, job.amount, false)
+                r.out.extend(&[0, 0])
+            }
+        } else {
+            r.out.push(job.kind)
+            wire.put_varint(r.out, job.id)
+        }
+    }
+}
+
+fn armored_upgrade_compound(r: &mut Reader, old: i32, amount: u8, mapped: i32, cost: bool,
+    tag: &mut Fields, depth: usize, jobs: &mut ArmoredJobs) {
+    var saved: ArmoredPatch = [ARMORED_EMPTY; 56]
+    let id = armored_restore_patch(r, old, field(r, tag, "rift:766"), &mut saved)
+    armored_stack_header(r.out, if id >= 0 { id } else { mapped }, amount, cost)
+    let header = r.out.len()
+    r.out.push(0)
+    if !cost { r.out.push(0) }
+    var b = ArmoredBuilder { used: 0, added: 0 }
+    var removed: u64 = 0
+    for i in 0..saved.len() {
+        let f = saved[i]
+        if f.kind == 1 && armored_add(r, &mut b, i as u8) { r.out.extend(&r.bytes[f.value..f.stop]) }
+        if f.kind == 2 && !cost {
+            removed |= (1 as u64) << i as u64
+            r.out[header + 1] += 1
+        }
+    }
+    // Removals come after every addition, including the deferred stacks.
+    if removed != 0 {
+        b.used |= removed
+        var remove = armored_job(2, depth)
+        remove.mask = removed
+        jobs.push(remove)
+    }
+    if depth < 8 { armored_containers_up(r, old, tag, &mut b, depth, jobs) }
+    if r.bad { return }
+    armored_upgrade_tag(r, old, tag, &mut b, id >= 0)
+    r.out[header] = b.added
+}

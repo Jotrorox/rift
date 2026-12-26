@@ -1,157 +1,79 @@
-# Backups
+# Backups and restores
 
-Rift backs up the persistent instances of service groups on
-[nodes](nodes.md) on a schedule, to a folder on the proxy host or to an S3
-bucket, and restores them with one command, onto their own node or onto
-another one when theirs is gone.
+Rift backs up a stopped, persistent [managed server](managed-servers.md) to a local repository. Each snapshot contains a complete copy of its directory, including world data, configuration, plugins and the ownership marker. Restoring replaces the whole directory and leaves the server stopped.
 
-```lua
-rift.config.backups = {
-    interval_ms = 6 * 60 * 60 * 1000, -- every 6 hours (the default)
-    keep = 7,                          -- snapshots per instance (the default)
-}
-```
+## Configure a repository
 
-Without `directory` or `s3`, backups go to `local/backups` next to the
-configuration. Every persistent instance of a group with `nodes` is backed up
-once `backups` is set. Instances on this host are not: their folders are on
-the proxy host already, so back them up with the host.
-
-## Settings
-
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `directory` | `local/backups` | A folder on the proxy host. Relative paths start at the configuration's folder |
-| `s3` | none | An [S3 bucket](#back-up-to-s3) instead of a folder |
-| `interval_ms` | 21600000 (6 h) | How old an instance's newest snapshot may get before Rift takes the next one, from 60000 (1 min) to 30 days. `0` backs up only on request |
-| `keep` | 7 | Snapshots kept per instance, 1 to 1000. Older ones are deleted after each backup |
-| `groups` | all | The persistent groups on nodes to back up on schedule, for example `{ "survival" }` |
-| `save_commands` | `true` | Flush a running server's world before copying it; see [how a backup works](#how-a-backup-works) |
-
-## How a backup works
-
-1. If the server is running, the agent sends `save-off` and
-   `save-all flush` to its console and waits up to 60 s for the server to log
-   `Saved the game`. Without that line the backup fails rather than copy a
-   world in the middle of a save. Set `save_commands = false` for servers that
-   lack these commands.
-2. The agent copies the instance folder into a snapshot folder next to it
-   (`local/services/.rift-backup-<instance>`) and takes the SHA-256 of every
-   file on the way, then sends `save-on`. Saving is paused only for this
-   local copy, not for the upload. The node needs as much free disk as the
-   folder takes, plus 256 MiB; the agent refuses the snapshot otherwise.
-3. The proxy reads the snapshot over the message bus, in chunks of 512 KiB,
-   and stores each file under its SHA-256. A file that an earlier snapshot
-   already stored is not read again, so after the first backup only changed
-   files cross the network, while every snapshot stays complete on its own.
-4. It writes the snapshot's manifest, has the agent delete the snapshot
-   folder, and deletes snapshots beyond `keep` together with the files no
-   snapshot needs any more.
-
-Symlinks and other special files are left out and listed in the reply; a
-restore does not bring them back. Players stay connected throughout.
-
-Rift runs one backup or restore at a time. The schedule looks for due
-instances every minute, skips instances whose node is offline, and retries a
-failed backup after 15 minutes at the earliest. A failure is logged as a
-warning and shown by `rift admin backups`.
-
-## Back up to S3
+Add this table to the root of your Lua configuration. The [named server example](../examples/managed.lua) includes the same settings as comments.
 
 ```lua
-rift.config.backups = {
-    s3 = {
-        bucket = "rift-backups",
-        region = "eu-central-1",
-        prefix = "network-1/",
-    },
-}
+backups = {
+    directory = "backups",
+    keep = 7,
+    interval_ms = 0,
+    max_bytes = 64 * 1024 * 1024 * 1024,
+    max_files = 100000,
+},
 ```
 
-| Setting | Default | Meaning |
+| Field | Default | Meaning |
 | --- | --- | --- |
-| `bucket` | required | The bucket name |
-| `region` | `us-east-1` | The region the requests are signed for |
-| `endpoint` | AWS for the region | `https://host[:port]` of an S3-compatible service, such as MinIO, Cloudflare R2, Hetzner or Backblaze B2. `http://` only on loopback |
-| `prefix` | none | Prepended to every key, so several networks can share a bucket |
-| `path_style` | `true` with `endpoint` | Name the bucket in the path (`endpoint/bucket/key`) instead of the host name |
-| `access_key_env` | `RIFT_BACKUP_ACCESS_KEY` | Environment variable with the access key ID |
-| `secret_key_env` | `RIFT_BACKUP_SECRET_KEY` | Environment variable with the secret access key |
+| `directory` | `"backups"` | Local repository, relative to the Lua file or absolute |
+| `keep` | `7` | Retain the newest 1 to 64 valid snapshots per instance |
+| `interval_ms` | `0` | Zero for manual operation. Set 60000 to 2592000000 for a schedule between one minute and 30 days. |
+| `max_bytes` | 64 GiB | Maximum combined file contents in one snapshot, from 1 byte to 1 TiB |
+| `max_files` | 100000 | Maximum combined files and directories, from 1 to 1000000 |
 
-The credentials need to list, read, write and delete objects below the
-prefix. Rift keeps both variables out of every server it starts, and
-`rift check --strict` reports them if they are unset. Files over 16 MiB are
-uploaded in parts.
+Choose a dedicated repository outside the server directories. Keep the Lua configuration, registration state, other servers and template sources outside directories you plan to restore. The resolver rejects overlapping destinations. The repository needs space for a new snapshot before retention removes any previous ones. A restore also needs enough free space beside the server for another copy of the complete world.
 
-## Layout
+Validate with `rift check`, then restart Rift to activate backup settings. Only one Rift process may hold the repository lock. Protect this directory with filesystem permissions. Snapshots can include credentials, logs and private world data. Copy completed archives to separate storage for disaster recovery.
 
-A folder and a bucket hold the same layout:
+## Prepare a server
 
-```text
-objects/<first two hex digits>/<sha256>   file contents
-snapshots/<instance>/<snapshot>.json      one manifest per snapshot
-```
+A server must be registered with `storage = "persistent"`, the default. A template creates its ownership marker during provisioning. For a manually prepared directory, start the server once with backups enabled. Rift writes `.rift-instance` after the server reaches readiness. If an unrelated marker already exists, Rift leaves it in place and refuses to back up or restore that directory.
 
-A snapshot is named after its UTC time, such as `20261118T123456Z`. Its
-manifest lists every folder and file of the instance with its size,
-permissions and SHA-256. Copy the whole folder or bucket to move or mirror
-your backups; never delete single objects, since several snapshots share
-them.
+A backup or restore requires an idle, stopped instance with no pending starts, retries, connections or players and an unused backend port. The supervisor checks ownership again before publishing a backup or installing a restore. It prevents starts and joins to that instance until the operation finishes. Each proxy processes one backup or restore at a time.
 
-## Commands
+For a [kept world](managed-servers.md#keep-a-world-online-during-a-proxy-restart), explicitly stop the game first. A proxy restart can leave the game running. Rift checks that the keeper has released its ownership lock and excludes its private sibling directory from the world snapshot.
 
-Each command needs the `servers` [admin permission](admin.md) and returns
-when it has finished.
+## Back up and inspect
 
-| Command | What it does |
-| --- | --- |
-| `rift admin backup <instance>` | Takes a snapshot now, also with `interval_ms = 0` |
-| `rift admin backups` | Lists the backed-up instances with their number of snapshots, the newest one and the last attempt |
-| `rift admin backups <instance>` | Lists one instance's snapshots with their size, node and whether the world was flushed |
-| `rift admin backups forget <instance> <snapshot>\|all` | Deletes snapshots, also of instances that no longer exist |
-| `rift admin restore <instance> [<snapshot>\|latest] [--node <node>]` | [Restores an instance](#restore-an-instance) |
-
-Removing an instance keeps its snapshots. Delete them with `backups forget`
-once you no longer need them.
-
-## Restore an instance
+The operator account needs the `backups` permission. Stopping or starting a server also requires `servers`.
 
 ```sh
-rift admin restore survival-1
-rift admin restore survival-1 20261118T123456Z
+./rift admin stop survival
+./rift admin servers
+./rift admin backup survival
+./rift admin backups survival
+./rift admin backups
 ```
 
-Rift stops the instance and refuses every start until the restore ends, as
-for a [move](nodes.md#move-a-persistent-instance-to-another-node), so players
-must have left first. It sends the snapshot's files to a staging folder next
-to the instance folder, where the agent checks each against its SHA-256, and
-then swaps the restored folder for the old one, which it deletes. It updates
-the port in `server.properties` if the instance got another one since the
-snapshot, and starts the instance again if it was running.
+Wait for `state` to become `stopped` before requesting a backup. A successful command response means the job was accepted. Poll `backups survival` until `job` returns to `idle`. Check `last_error` and the newest snapshot ID. The list includes the creation time in Unix seconds, content size in bytes and file count. Authenticated operators can also read `GET /api/backups` and `GET /api/backups/survival`.
 
-If anything fails before the swap, the old folder stays untouched and the
-instance starts again as it was.
+A schedule backs up eligible stopped servers when their newest snapshot reaches the configured age. A previously provisioned server with no snapshot is due immediately. Running games continue normally. A due backup waits until the game stops. A failed scheduled operation is retried after 15 minutes. A manual request can run sooner.
 
-### Restore onto another node
+## Restore a snapshot
 
-With `--node`, the snapshot goes to another node and the instance moves
-there, exactly as `rift admin move` would move it: the node must match the
-group's `nodes`, be online and have room, and the instance gets a new backend
-address. The old node is never contacted, so this works when it is gone for
-good:
+Check that the listed server and snapshot match the world you intend to restore. Make a separate backup of any current changes you want to keep. Choose one of these commands, replacing the example ID with a value from the list.
 
 ```sh
-rift admin restore survival-1 --node node3
+./rift admin restore survival latest
+./rift admin restore survival 1798241911846
 ```
 
-This is how you [recover the instances of a dead node](nodes.md#recover-the-instances-of-a-dead-node).
-Keep the dead node in `rift.config.nodes` until its instances have moved. If
-it comes back, its agent stops any server that no longer belongs to it, but
-leaves the old folder for you to delete.
+Omitting the ID also selects the latest snapshot. Wait for the job to finish, check `last_error`, then start the server.
 
-## Upgrading
+```sh
+./rift admin backups survival
+./rift admin start survival
+```
 
-Backups and restores need agents with the `backup` feature; Rift logs a
-warning once per node whose agent lacks it and backs up nothing there. A
-restore onto another node needs the `move` feature on that node instead.
-Upgrade the controller first, then the agents ([upgrade nodes](upgrading.md#upgrade-nodes)).
+Rift extracts the archive into a private sibling directory. It verifies the instance identity, entry types, relative paths, configured size limits, file counts, ownership marker and SHA-256 digest before replacing the live directory. A failed validation leaves the live tree intact. Only ordinary files and directories are supported. Symbolic links and special files cause the job to fail. Executable files keep their owner execute bit. Other file metadata, extended attributes and filesystem permissions are not preserved.
+
+During installation Rift renames the old tree to `.rift-rollback-<name>` beside the server and moves the verified copy into place. It rolls back if installation fails. If the process is interrupted between those renames, the next startup can put the owned original back. If both directories remain, inspect the rollback directory before moving it aside. Rift refuses another restore while it exists.
+
+## On-disk format and retention
+
+Each `<repository>/<server>/<id>.rfb` is a self-contained, uncompressed archive. Its header binds it to the server name, template, backend address and resolved working directory. Keep those settings stable to use the snapshot. Its SHA-256 digest detects corruption. Keep the repository trusted and restrict write access to the operating account.
+
+Rift writes a temporary file, syncs and verifies it, then publishes it by rename. Only after publication does Rift prune older recognized snapshots for the same instance beyond `keep`. Removing a group member leaves archived files intact. Re-register it with the same identity and working directory to use its snapshots. If an abrupt shutdown leaves a `.rift-write-*` or `.rift-restore-*` staging path, examine it while Rift is stopped before cleaning it up.

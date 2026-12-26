@@ -1,0 +1,145 @@
+use config
+use str
+
+fn config_equal(a: &[u8], b: &[u8]) -> bool { str.cmp(a, b) == str.Ordering.Equal }
+
+#[test]
+fn routes_use_exact_longest_wildcard_then_default_per_listener() {
+    config.NLISTENERS = 2
+    config.LISTENERS[0].route = 0
+    config.LISTENERS[1].route = config.NONE
+    config.NHOSTS = 4
+    config.HOSTS[0].name.extend("*.MINE.EXAMPLE")
+    config.HOSTS[0].backend = 1
+    config.HOSTS[1].name.extend("*.example")
+    config.HOSTS[1].backend = 2
+    config.HOSTS[2].name.extend("a.mine.example")
+    config.HOSTS[2].backend = 3
+    config.HOSTS[3].listener = 1
+    config.HOSTS[3].name.extend("a.mine.example")
+    config.HOSTS[3].backend = 4
+    assert(config.route(0, "A.MINE.EXAMPLE.").unwrap() == 3)
+    assert(config.route(0, "a.mine.example\0FML\0").unwrap() == 3)
+    assert(config.route(0, "deep.b.mine.example").unwrap() == 1)
+    assert(config.route(0, "mine.example").unwrap() == 2)
+    assert(config.route(0, "example").unwrap() == 0)
+    assert(config.route(0, "play.notexample").unwrap() == 0)
+    assert(config.route(1, "a.mine.example").unwrap() == 4)
+    assert(config.route(1, "b.example").is_none())
+    assert(config.route(2, "a.mine.example").is_none())
+}
+
+#[test]
+fn addresses_require_a_host_and_numeric_port() {
+    let v6 = config.address("[::1]:65535").unwrap()
+    assert(v6.port == 65535)
+    assert(config.address("127.0.0.1:0").unwrap().port == 0)
+    assert(config_equal(config.host_part("[::1]:25565").unwrap(), "::1"))
+    assert(config_equal(config.host_part("play.example:25565").unwrap(), "play.example"))
+    assert(config.address("::1:25565").is_none())
+    assert(config.address("127.0.0.1:not-a-port").is_none())
+    assert(config.address("127.0.0.1:65536").is_none())
+    assert(config.address("127.0.0.1:").is_none())
+    assert(config.address(":1").is_none())
+    assert(config.address("[]:1").is_none())
+    assert(config.address(" 127.0.0.1:123").is_none())
+    assert(config.address("127.0.0.1\0bad:123").is_none())
+}
+
+#[test]
+fn script_paths_follow_the_config_file() {
+    config.set_path("rift.lua")
+    assert(config_equal(&config.BASE_DIR, "./"))
+    config.set_path("/tmp/servers/rift.lua")
+    assert(config_equal(&config.BASE_DIR, "/tmp/servers/"))
+    config.set_path("C:\\Rift\\rift.lua")
+    assert(config_equal(&config.BASE_DIR, "C:\\Rift\\"))
+}
+
+fn completed_argument(line: &[u8], args: &[u8], word: &[u8], position: usize) {
+    let (a, w, n) = config.argument(line)
+    assert(config_equal(&line[a..line.len()], args))
+    assert(config_equal(&line[w..line.len()], word))
+    assert(n == position)
+}
+
+#[test]
+fn command_completion_preserves_the_unfinished_argument() {
+    completed_argument("", "", "", 1)
+    completed_argument("/go", "", "", 1)
+    completed_argument("/go   ", "", "", 1)
+    completed_argument("go   eas", "eas", "eas", 1)
+    completed_argument("/go north   ", "north   ", "", 2)
+    completed_argument("/go  north  🚀  sou", "north  🚀  sou", "sou", 3)
+    assert(config.reserved("LoBbY"))
+    assert(!config.reserved("hub2"))
+}
+
+#[test]
+fn reload_totals_exclude_validation_and_classify_failures() {
+    let saved = config.REQUEST
+    let ok = config.RELOADS
+    let failed = config.RELOAD_FAILURES
+    config.REQUEST = config.Request.Validate
+    config.complete(false)
+    config.complete(true)
+    assert(config.RELOADS == ok && config.RELOAD_FAILURES == failed)
+    config.REQUEST = config.Request.Read
+    config.complete(true)
+    config.complete(false)
+    config.REQUEST = config.Request.Write
+    config.complete(false)
+    config.complete(true)
+    assert(config.RELOADS == ok + 2 && config.RELOAD_FAILURES == failed + 2)
+    config.REQUEST = saved
+    config.RELOADS = ok
+    config.RELOAD_FAILURES = failed
+}
+
+#[test]
+fn canonical_module_paths_stay_under_the_configuration_directory() {
+    assert(config.inside("/", "/plugins/p/init.lua"))
+    assert(config.inside("/cfg", "/cfg/lua/utils.lua"))
+    assert(!config.inside("/cfg", "/cfg"))
+    assert(!config.inside("/cfg", "/cfg-other/lua/utils.lua"))
+    assert(!config.inside("/cfg", "/cfg\\outside/lua/utils.lua"))
+    assert(config.inside("C:\\", "C:\\plugins\\demo.wasm"))
+    assert(config.inside("C:\\cfg", "C:\\cfg\\plugins\\demo.wasm"))
+    assert(!config.inside("C:\\cfg", "C:\\cfg-other\\demo.wasm"))
+}
+
+#[test]
+fn local_event_queue_is_bounded_and_never_replays_to_replacements() {
+    config.observe(0, true)
+    config.observe(1, true)
+    let drops = config.EVENT_DROPS
+    // Cross the end of the ring before replacing one of two observers.
+    for _i in 0..127 {
+        config.player_event("advance")
+        assert(config.take_notice().unwrap().audience == 3)
+    }
+    config.player_event("first")
+    config.player_event("second")
+    config.observe(1, false)
+    config.observe(1, true)
+    config.player_event("third")
+    let first = config.take_notice().unwrap()
+    let second = config.take_notice().unwrap()
+    let third = config.take_notice().unwrap()
+    assert(first.audience == 1 && config_equal(&first.payload, "first"))
+    assert(second.audience == 1 && config_equal(&second.payload, "second"))
+    assert(third.audience == 3 && config_equal(&third.payload, "third"))
+
+    for _i in 0..128 { config.player_event("queued") }
+    config.player_event("overflow")
+    assert(config.EVENT_DROPS == drops + 1)
+    config.observe(0, true)
+    for _i in 0..128 { assert(config.take_notice().unwrap().audience == 2) }
+    assert(config.take_notice().is_none())
+    let oversized: [u8; 513] = [65; 513]
+    config.player_event(&oversized)
+    assert(config.EVENT_DROPS == drops + 2 && !config.notices())
+    config.observe(0, false)
+    config.observe(1, false)
+    assert(!config.observing())
+}

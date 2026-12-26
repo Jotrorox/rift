@@ -1,0 +1,136 @@
+// A translator belongs to one player/backend connection. Packet data
+// includes the VarInt ID, after decryption, deframing and decompression.
+use link
+use link.Fault
+use wire
+
+pub const LOGIN: u8 = 0
+pub const CONFIG: u8 = 1
+pub const PLAY: u8 = 2
+
+pub struct State {
+    pub client: i32,
+    origin: i32, // physical client, including routes with intermediate stages
+    pub backend: i32,
+    storage: Pages,
+    shared_registry: usize,
+    cached: usize,
+    responses: Pages,
+    serial: i32,
+    pending: [i64; 16],
+    slots: [i32; 16],
+    selected: i32,
+    window: i32,
+    // Per-family memory. 1.16 stores dimension or biome data here,
+    // 1.17 holds a cursor stack and 1.21 holds a dimension name.
+    // Each edge of a translation route has its own independent state.
+    saved: [u8; ..512],
+    books: [u8; 8],
+    player: i32,
+    clock: i64,
+    yaw: f32,
+    pitch: f32,
+    debug_ticks: u8,
+    sneaking: bool,
+    registries: u8,
+    registry_indices: [u16; 31],
+    tracked: [i32; ..512],
+    classes: [u8; 256],
+    no_slash: [i32; ..8],
+    sky: bool,
+    immediate: bool,
+    respawn: bool,
+    // 26.3 joins a teleport acknowledgement and the next movement.
+    teleport: bool,
+    deferred: [u8; ..34],
+    brew: i32,
+    send_brew: bool,
+    mining: u64,
+    face: u8,
+    hit_delay: u8,
+    mode: u8,
+    biome_tags: [u16; 20],
+}
+
+const EMPTY_STATE: State = State { client: 0, origin: 0, backend: 0, storage: NO_PAGES, shared_registry: 0, cached: 0, responses: NO_PAGES, serial: 0, pending: [0; 16], slots: [0; 16], selected: 0, window: 0,
+    saved: [], books: [0; 8], player: 0, clock: 0, yaw: 0.0, pitch: 0.0, debug_ticks: 0, sneaking: false, registries: 0, registry_indices: [0; 31], tracked: [], classes: [0; 256], no_slash: [], sky: false, immediate: false, respawn: false,
+    teleport: false, deferred: [], brew: 0, send_brew: false, mining: 0, face: 0, hit_delay: 0, mode: 0, biome_tags: [0; 20] }
+
+pub fn new(client: i32, backend: i32) -> State {
+    var t = EMPTY_STATE
+    t.client = client
+    t.origin = client
+    t.backend = backend
+    t.sky = true
+    t.brew = -1
+    t
+}
+
+// Append one translated packet or nothing if the recipient has no such
+// operation. A malformed field or unsupported pair fails before queuing.
+pub fn rewrite(t: &mut State, packet: &[u8], clientbound: bool, phase: u8, out: &mut [u8; >..]) -> Result<(), Fault> {
+    var cuts: [usize; >..] = []
+    batch(t, packet, clientbound, phase, out, &mut cuts)?
+    if cuts.len() == 0 { Ok(()) } else { Err(Fault.Invalid) }
+}
+
+// Each cut marks the start of an additional packet in out. Consumers
+// queue individual frames only after the entire input has been checked.
+pub fn batch(t: &mut State, packet: &[u8], clientbound: bool, phase: u8, out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if packet.len() > link.MAX_PACKET || !adjacent(t.client, t.backend) { return Err(Fault.Invalid) }
+    var data: [u8; >..] = []
+    data.extend(packet)
+    edit(t, &mut data, clientbound, phase, out, cuts)
+}
+
+// The route owns a private snapshot of each input batch. A codec may
+// overwrite equal-width fields in place without touching socket buffers.
+fn edit(t: &mut State, packet: &mut [u8], clientbound: bool, phase: u8, out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if packet.len() == 0 || phase > PLAY { return Err(Fault.Invalid) }
+    if phase == LOGIN && t.client != t.backend { return login_packet(t.client, t.backend, clientbound, packet, out) }
+    if t.client == t.backend {
+        out.extend(packet)
+        return Ok(())
+    }
+    let source = if clientbound { t.backend } else { t.client }
+    let to = if clientbound { t.client } else { t.backend }
+    var r = wire.reader()
+    let id = wire.varint(packet, &mut r)
+    if id < 0 || r.bad { return Err(Fault.Invalid) }
+    let body = &mut packet[r.at..packet.len()]
+    let lo = source.min(to)
+    let hi = source.max(to)
+    if lo == 340 && hi == 393 || lo == 404 && hi == 477 {
+        return flatten(t, source, to, clientbound, phase, id, packet, body, out, cuts)
+    }
+    if caves_pair(source, to) { return caves(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
+    if lo >= 758 && hi <= 763 { return wild(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
+    if lo == 763 && hi == 764 { return trails(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
+    if lo >= 764 && hi <= 766 { return armored(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
+    if lo >= 766 && hi <= 769 { return trials(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
+    if lo == 769 && hi == 770 { return spring(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
+    if clocks_pair(source, to) { return clocks(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
+    if family(source) == 775 { return sulfur(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
+    if (source < 773) != (to < 773) {
+        return copper(t, source, to, clientbound, phase, id, packet, body, out, cuts)
+    }
+    if source >= 773 { return mounts(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
+    if family(source) == 771 { return modern(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
+    if phase == CONFIG { return Err(Fault.Invalid) }
+    if family(source) == 755 { return seventeen(t, source, to, clientbound, id, packet, body, out, cuts) }
+    if family(source) == 757 && clientbound { return eighteen(source, to, id, packet, body, out) }
+    if family(source) == 751 {
+        if (source < 751) != (to < 751) { return nether(t, source, to, clientbound, id, body, out, cuts) }
+        return book(t, source, to, clientbound, id, packet, body, out)
+    }
+    if family(source) == 480 {
+        if (source < 573) != (to < 573) { return honey(t, source, to, clientbound, id, body, out, cuts) }
+        if source < 573 && clientbound { return fourteen(t, source, to, id, packet, body, out) }
+    }
+    if family(source) == 401 { return thirteen(t, source, to, clientbound, id, packet, body, out, cuts) }
+    if family(source) == 335 {
+        return twelve(t, source, to, clientbound, id, body, out)
+    }
+    out.extend(packet)
+    Ok(())
+}

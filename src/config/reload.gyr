@@ -1,0 +1,73 @@
+// A single pending reload or web edit. The standby interpreter validates
+// before committing, while the current interpreter retains all its state.
+use exec.event
+use os.file
+
+pub const MAX_SOURCE: usize = 262144
+pub enum Request { Read, Validate, Write }
+pub static var PUBLISHED_STAMP: file.Stamp = file.Stamp { mtime: 0, size: 0 }
+pub static var RELOADS: u64 = 0
+pub static var RELOAD_FAILURES: u64 = 0
+pub static var WORKERS: u32 = 0
+pub static var REQUEST: Request = Request.Read
+pub static var PENDING: bool = false
+pub static var RESTARTING_COMPONENT: bool = false
+pub static var SOURCE: [u8; ..MAX_SOURCE] = []
+static var MODIFIED: u64 = 0
+static var SIZE: u64 = 0
+static var SERIAL: u64 = 0
+static var WAITER: u32 = 0
+static var COMPLETED: [u64; 32] = [0; 32]
+
+fn submit(kind: Request, source: &[u8], who: u32) -> bool {
+    if PENDING || RESTARTING_COMPONENT || REVISION == 0 || WORKERS == 0 || PATH.len() == 0 || source.len() > MAX_SOURCE { return false }
+    if kind == Request.Write {
+        let st = match file.stat(&PATH) { Ok(st) => st, Err(_) => return false }
+        if st.kind != file.Kind.File { return false }
+        MODIFIED = st.mtime
+        SIZE = st.size
+    }
+    SERIAL += 1
+    WAITER = who
+    REQUEST = kind
+    SOURCE.clear()
+    SOURCE.extend(source)
+    PENDING = true
+    event.wake_set(WORKERS)
+    true
+}
+
+pub fn unchanged() -> bool {
+    match file.stat(&PATH) {
+        Ok(st) => st.kind == file.Kind.File && st.size == SIZE && st.mtime == MODIFIED,
+        Err(_) => false,
+    }
+}
+
+pub fn request_reload() -> bool { submit(Request.Read, "", 0) }
+
+pub fn complete(ok: bool) {
+    if REQUEST != Request.Validate {
+        if ok { RELOADS += 1 } else { RELOAD_FAILURES += 1 }
+    }
+    PENDING = false
+    SOURCE.clear()
+    if ok { COMPLETED[(SERIAL % 32) as usize] = SERIAL }
+    event.wake_set(WAITER)
+    WAITER = 0
+}
+
+async fn wait(ticket: u64) -> bool {
+    while SERIAL == ticket && PENDING { await event.pending() }
+    COMPLETED[(ticket % 32) as usize] == ticket
+}
+
+pub async fn reload() -> bool {
+    if !submit(Request.Read, "", event.me()) { return false }
+    await wait(SERIAL)
+}
+
+pub async fn apply(source: &[u8], dry_run: bool) -> bool {
+    if !submit(if dry_run { Request.Validate } else { Request.Write }, source, event.me()) { return false }
+    await wait(SERIAL)
+}

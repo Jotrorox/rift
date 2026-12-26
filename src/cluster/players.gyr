@@ -1,0 +1,181 @@
+// A full snapshot replaces one peer's rows atomically. Gaps during a
+// disconnect are repaired on the next authenticated session. Actions
+// address the original session ID as well as the UUID.
+use auth
+use bus
+use bytes
+use config
+use control
+use mem
+use os.sys
+use players
+use str
+use wire
+
+pub struct Remote {
+    pub name: [u8; ..16], pub uuid: [u8; 16], pub backend: [u8; ..32],
+    pub peer: usize, pub protocol: i32, pub ip: [u8; ..47], pub port: u16,
+    id: u64,
+}
+
+const EMPTY: Remote = Remote { name: [], uuid: [0; 16], backend: [], peer: 0, protocol: 0, ip: [], port: 0, id: 0 }
+const MAX: usize = bus.PEERS * players.MAX
+static var REMOTE: [Remote; ..MAX] = []
+static var REMOTE_COUNTS: [usize; bus.PEERS] = [0; bus.PEERS]
+static var PLAYER_EPOCH: u64 = 0
+static var REMOTE_EPOCH: [u64; bus.PEERS] = [0; bus.PEERS]
+
+fn start_directory() {
+    var seed: [u8; 8] = [0; 8]
+    sys.random(&mut seed)
+    PLAYER_EPOCH = bytes.get_u64be(&seed, 0).max(1)
+}
+
+pub fn count() -> usize { REMOTE.len() }
+pub fn remote(index: usize) -> Option<Remote> {
+    if index < REMOTE.len() { Some(REMOTE[index]) } else { None }
+}
+
+pub fn remote_count(backend: &[u8]) -> usize {
+    if backend.len() == 0 { return count() }
+    var n: usize = 0
+    for i in 0..REMOTE.len() { if str.eq(&REMOTE[i].backend, backend) { n += 1 } }
+    n
+}
+
+pub fn names(backend: &[u8], out: &mut [u8; >..]) {
+    for i in 0..REMOTE.len() {
+        if backend.len() != 0 && !str.eq(&REMOTE[i].backend, backend) { continue }
+        if out.len() > 0 { out.extend(", ") }
+        out.extend(&REMOTE[i].name)
+    }
+}
+
+fn lookup(target: &[u8]) -> Option<usize> {
+    if let Some(uuid) = wire.uuid(target) {
+        for i in 0..REMOTE.len() {
+            if wire.equal(&uuid, &REMOTE[i].uuid) { return Some(i) }
+        }
+    } else {
+        for i in 0..REMOTE.len() {
+            if str.eq_ignore_case(target, &REMOTE[i].name) { return Some(i) }
+        }
+    }
+    None
+}
+
+pub fn has(name_or_uuid: &[u8]) -> bool { lookup(name_or_uuid).is_some() }
+
+fn encode_players(out: &mut mem.Buffer<u8>) -> bool {
+    var buf: [u8; >..] = []
+    put_number(&mut buf, PLAYER_EPOCH)
+    for i in 0..players.limit() {
+        let p = &players.SLOTS[i]
+        if !p.joined || p.backend >= config.NBACKENDS { continue }
+        var fields: [u8; 14] = [0; 14]
+        bytes.set_u64be(&mut fields, 0, p.id)
+        bytes.set_i32be(&mut fields, 8, p.protocol)
+        bytes.set_u16be(&mut fields, 12, p.port)
+        buf.extend(&fields)
+        buf.extend(&p.uuid)
+        bus.put_string(&mut buf, &p.name)
+        bus.put_string(&mut buf, &config.BACKENDS[p.backend].name)
+        bus.put_string(&mut buf, &p.peer)
+    }
+    mem.try_extend(out, &buf).is_ok()
+}
+
+fn clear_players(peer: usize) {
+    var i: usize = 0
+    while i < REMOTE.len() {
+        if REMOTE[i].peer != peer { i += 1; continue }
+        let last = REMOTE.pop().unwrap()
+        if i < REMOTE.len() { REMOTE[i] = last }
+    }
+    REMOTE_COUNTS[peer] = 0
+    REMOTE_EPOCH[peer] = 0
+}
+
+fn replace_players(peer: usize, body: &[u8]) -> Result<(), bytes.Error> {
+    var rows: [Remote; >..] = []
+    var r = bytes.reader(body)
+    let epoch = r.read_u64be()?
+    if epoch == 0 { return Err(bytes.Error.Tag) }
+    while !r.is_done() {
+        if rows.len() == players.MAX { return Err(bytes.Error.Length) }
+        var row = EMPTY
+        row.peer = peer
+        row.id = r.read_u64be()?
+        row.protocol = r.read_i32be()?
+        row.port = r.read_u16be()?
+        r.read_into(&mut row.uuid)?
+        let name = bus.read_string(&mut r)?
+        let backend = bus.read_string(&mut r)?
+        let ip = bus.read_string(&mut r)?
+        if row.id == 0 || name.len() == 0 || name.len() > 16 || backend.len() == 0 || backend.len() > 32 || ip.len() > 47 { return Err(bytes.Error.Length) }
+        row.name.extend(name)
+        row.backend.extend(backend)
+        row.ip.extend(ip)
+        rows.push(row)
+    }
+    clear_players(peer)
+    for i in 0..rows.len() { REMOTE.push(rows[i]) }
+    REMOTE_COUNTS[peer] = rows.len()
+    service_epoch(peer, epoch)
+    REMOTE_EPOCH[peer] = epoch
+    players.refresh()
+    Ok(())
+}
+
+pub fn action(verb: &[u8], target: &[u8], argument: &[u8]) -> bool {
+    if str.eq(verb, "message") && str.eq(target, "ALL") && argument.len() <= 2048 {
+        var sent = false
+        for i in 0..LIVE.members.len() {
+            if bus.send_action(i, "broadcast", "", argument) { sent = true }
+        }
+        return sent
+    }
+    if str.eq(verb, "packet") || str.eq(verb, "backend") || str.eq(verb, "disconnect") {
+        if argument.len() == 0 || argument.len() > 32800 { return false }
+    } else if str.eq(verb, "message") || str.eq(verb, "kick") {
+        if argument.len() > 2048 { return false }
+    } else if !str.eq(verb, "transfer") || argument.len() > 32 || argument.len() == 0 { return false }
+    let i = match lookup(target) { Some(x) => x, None => return false }
+    // Connection IDs restart at one after a process restart. Matching
+    // both the process epoch and session prevents late actions on a relog.
+    var key: [u8; 32] = [0; 32]
+    bytes.set_u64be(&mut key, 0, REMOTE_EPOCH[REMOTE[i].peer])
+    bytes.set_u64be(&mut key, 8, REMOTE[i].id)
+    for j in 0..16 { key[j + 16] = REMOTE[i].uuid[j] }
+    bus.send_action(REMOTE[i].peer, verb, &key, argument)
+}
+
+fn deliver_action(peer: usize, body: &[u8]) -> Result<bool, bytes.Error> {
+    var r = bytes.reader(body)
+    let verb = bus.read_string(&mut r)?
+    let key = bus.read_string(&mut r)?
+    if bus.read_string(&mut r)?.len() != 0 { return Err(bytes.Error.Tag) }
+    let data = r.rest()
+    if str.eq(verb, "admission") { return Ok(stage_batch(LIVE.members[peer].id, data)) }
+    if str.eq(verb, "propose") { return Ok(enqueue(key, data)) }
+    if str.eq(verb, "broadcast") && key.len() == 0 && data.len() <= 2048 {
+        let _ = players.broadcast(data)
+        return Ok(true)
+    }
+    if key.len() != 32 { return Err(bytes.Error.Length) }
+    if bytes.get_u64be(key, 0) != PLAYER_EPOCH { return Ok(false) }
+    var uuid: [u8; 16] = [0; 16]
+    for i in 0..16 { uuid[i] = key[16 + i] }
+    let slot = match players.find(&auth.dashed(&uuid)) { Some(x) => x, None => return Ok(false) }
+    if !players.SLOTS[slot].joined || players.SLOTS[slot].id != bytes.get_u64be(key, 8) { return Ok(false) }
+    if str.eq(verb, "message") { return Ok(players.send(slot, data)) }
+    if str.eq(verb, "kick") { return Ok(players.kick(slot, data)) }
+    if str.eq(verb, "disconnect") { return Ok(players.kick_packet(slot, data)) }
+    if str.eq(verb, "packet") { return Ok(players.packet(slot, false, data)) }
+    if str.eq(verb, "backend") { return Ok(players.packet(slot, true, data)) }
+    if str.eq(verb, "transfer") {
+        let back = match config.backend(data) { Some(x) => x, None => return Ok(false) }
+        return Ok(control.available(back) && players.move_to(slot, back))
+    }
+    Err(bytes.Error.Tag)
+}

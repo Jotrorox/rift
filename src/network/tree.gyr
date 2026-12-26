@@ -1,0 +1,208 @@
+// Brigadier command trees. Keep all backend node indices and redirects
+// intact. Only edit the root's child list and append new nodes. If an
+// unfamiliar parser appears, leave the original tree untouched.
+use config
+use str
+use wire
+
+struct Parsers { score: i32, time: i32, resource: i32, last_resource: i32, last: i32 }
+
+fn parsers(protocol: i32) -> Parsers {
+    if protocol < 759 { return Parsers { score: 31, time: -1, resource: 44, last_resource: 44, last: 50 } }
+    if protocol <= 760 { return Parsers { score: 29, time: -1, resource: 43, last_resource: 44, last: 47 } }
+    if protocol == 761 { return Parsers { score: 29, time: -1, resource: 41, last_resource: 44, last: 47 } }
+    if protocol <= 764 { return Parsers { score: 29, time: 40, resource: 41, last_resource: 44, last: 48 } }
+    if protocol == 765 { return Parsers { score: 30, time: 41, resource: 42, last_resource: 45, last: 49 } }
+    if protocol <= 769 { return Parsers { score: 30, time: 42, resource: 43, last_resource: 46, last: 53 } }
+    if protocol == 770 { return Parsers { score: 30, time: 42, resource: 43, last_resource: 47, last: 54 } }
+    Parsers { score: 31, time: 43, resource: 44, last_resource: 48, last: if protocol == 777 { 61 } else { 56 } }
+}
+
+// Before 1.19 parser ids were names, with only a few property layouts.
+static EMPTY_PROPERTIES: [&[u8]; 36] = [
+    "angle", "block_pos", "block_predicate", "block_state", "color", "column_pos", "component",
+    "dimension", "entity_anchor", "entity_summon", "float_range", "function", "game_profile",
+    "int_range", "item_enchantment", "item_predicate", "item_slot", "item_stack", "message",
+    "mob_effect", "nbt", "nbt_compound_tag", "nbt_path", "objective", "objective_criteria",
+    "operation", "particle", "resource_location", "rotation", "scoreboard_slot", "swizzle",
+    "team", "time", "uuid", "vec2", "vec3",
+]
+
+fn named_parser(name: &[u8]) -> i32 {
+    if equal(name, "brigadier:bool") { return 0 }
+    if equal(name, "brigadier:float") { return 1 }
+    if equal(name, "brigadier:double") { return 2 }
+    if equal(name, "brigadier:integer") { return 3 }
+    if equal(name, "brigadier:long") { return 4 }
+    if equal(name, "brigadier:string") { return 5 }
+    if equal(name, "minecraft:entity") || equal(name, "minecraft:range") { return 6 }
+    if equal(name, "minecraft:score_holder") { return 31 }
+    if equal(name, "minecraft:resource") || equal(name, "minecraft:resource_or_tag") { return 44 }
+    if str.starts_with(name, "minecraft:") {
+        let key = &name[10..name.len()]
+        for s in EMPTY_PROPERTIES { if equal(key, s) { return 50 } }
+    }
+    -1
+}
+
+fn properties(protocol: i32, data: &[u8], r: &mut wire.Reader) -> bool {
+    let ids = parsers(protocol)
+    let id = if protocol < 759 {
+        let (a, b) = text_field(data, r, 32767)
+        named_parser(&data[a..b])
+    } else {
+        wire.varint(data, r)
+    }
+    if r.bad || id < 0 || id > ids.last { return false }
+    if id >= 1 && id <= 4 {
+        let flags = wire.u8_(data, r)
+        if flags > 3 { return false }
+        let width: usize = if id == 2 || id == 4 { 8 } else { 4 }
+        if flags & 1 != 0 { let _ = wire.take(data, r, width) }
+        if flags & 2 != 0 { let _ = wire.take(data, r, width) }
+    } else if id == 5 {
+        let mode = wire.varint(data, r)
+        if mode < 0 || mode > 2 { return false }
+    } else if id == 6 || id == ids.score {
+        if wire.u8_(data, r) > (if id == 6 { 3 } else { 1 }) { return false }
+    } else if id == ids.time {
+        let _ = wire.take(data, r, 4)
+    } else if id >= ids.resource && id <= ids.last_resource {
+        let _ = text_field(data, r, 32767)
+    }
+    !r.bad
+}
+
+fn literal(out: &mut [u8; >..], name: &[u8], child: i32) {
+    out.push(5) // executable literal
+    if child < 0 {
+        out.push(0)
+    } else {
+        out.push(1)
+        wire.put_varint(out, child)
+    }
+    wire.put_string(out, name)
+}
+
+// Use an unsigned greedy string. minecraft:message would cause the client
+// to sign the arguments before Rift had the chance to handle the command.
+fn argument(out: &mut [u8; >..], protocol: i32, name: &[u8], suggestions: bool) {
+    let ask = suggestions && protocol >= 761
+    out.push(if ask { 0x16 } else { 0x06 })
+    out.push(0)
+    wire.put_string(out, name)
+    if protocol < 759 { wire.put_string(out, "brigadier:string") } else { out.push(5) }
+    out.push(2)
+    if ask { wire.put_string(out, "minecraft:ask_server") }
+}
+
+struct Node { start: usize, tail: usize }
+
+fn index_ok(data: &[u8], r: &mut wire.Reader, count: i32) -> bool {
+    let index = wire.varint(data, r)
+    !r.bad && index >= 0 && index < count
+}
+
+fn nodes(protocol: i32, data: &[u8], r: &mut wire.Reader, count: i32, list: &mut [Node; >..]) -> bool {
+    for _i in 0..count as usize {
+        let start = r.at
+        let flags = wire.u8_(data, r)
+        let n = wire.varint(data, r)
+        if r.bad || n < 0 || n > count || n as usize > wire.left(data, r) { return false }
+        for _k in 0..n as usize { if !index_ok(data, r, count) { return false } }
+        let tail = r.at
+        if flags & 8 != 0 && !index_ok(data, r, count) { return false }
+        let kind = flags & 3
+        if kind == 3 || flags > (if protocol <= 770 { 31 } else { 63 }) { return false }
+        if flags & 16 != 0 && kind != 2 { return false }
+        if kind != 0 {
+            let _ = text_field(data, r, 32767)
+            if r.bad { return false }
+            if kind == 2 {
+                if !properties(protocol, data, r) { return false }
+                if flags & 16 != 0 { let _ = text_field(data, r, 32767) }
+            }
+        }
+        if r.bad { return false }
+        list.push(Node { start: start, tail: tail })
+    }
+    true
+}
+
+// Only root children can collide with a proxy command. The first pass has
+// already validated these fields. Avoid scanning every registered command
+// for each nested literal or argument in a large backend tree.
+fn shadowed(packet: &[u8], node: Node) -> bool {
+    let flags = packet[node.start]
+    if flags & 3 == 0 { return false }
+    var r = wire.reader()
+    r.at = node.tail
+    if flags & 8 != 0 { let _ = wire.varint(packet, &mut r) }
+    let (a, b) = wire.string(packet, &mut r, 32767)
+    b - a <= 32 && (config.reserved(&packet[a..b]) || config.command(&packet[a..b]))
+}
+
+pub fn command_tree(protocol: i32, packet: &[u8], out: &mut [u8; >..]) -> bool {
+    var r = wire.reader()
+    let id = wire.varint(packet, &mut r)
+    if id < 0 || id != play(protocol).tree { return false }
+    let count = wire.varint(packet, &mut r)
+    if r.bad || count <= 0 || count > 65536 || count as usize > wire.left(packet, &r) / 2 { return false }
+    let first = r.at
+    var list: [Node; >..] = []
+    if !nodes(protocol, packet, &mut r, count, &mut list) { return false }
+    let end = r.at
+    let root = wire.varint(packet, &mut r)
+    if r.bad || r.at != packet.len() || root < 0 || root >= count { return false }
+    let node = list[root as usize]
+    let flags = packet[node.start]
+    if flags & 3 != 0 { return false }
+
+    // Child indices have been range-checked. Preserve all unrelated edges,
+    // including forward references and references to shadowed backend nodes.
+    var children: [u8; >..] = []
+    var kept: i32 = 0
+    r.at = node.start + 1
+    let n = wire.varint(packet, &mut r)
+    for _k in 0..n as usize {
+        let index = wire.varint(packet, &mut r)
+        if !shadowed(packet, list[index as usize]) {
+            wire.put_varint(&mut children, index)
+            kept += 1
+        }
+    }
+
+    var extra: [u8; >..] = []
+    var added: i32 = 0
+    fn append(name: &[u8], arg: &[u8], suggest: bool) {
+        let here = count + added
+        wire.put_varint(&mut children, here)
+        kept += 1
+        literal(&mut extra, name, if arg.len() == 0 { -1 } else { here + 1 })
+        added += 1
+        if arg.len() > 0 {
+            argument(&mut extra, protocol, arg, suggest)
+            added += 1
+        }
+    }
+    append("server", "name", true)
+    append("hub", "", false)
+    append("lobby", "", false)
+    append("perms", "args", false)
+    append("queue", "name", true)
+    for k in 0..config.NCOMMANDS {
+        let name = &config.COMMANDS[k]
+        if !config.reserved(name) { append(name, "args", config.COMMAND_INFO[k].suggest != config.Suggest.None) }
+    }
+    if count + added > 65536 { return false }
+    wire.put_varint(out, id)
+    wire.put_varint(out, count + added)
+    out.extend(&packet[first..node.start])
+    out.push(flags)
+    wire.put_varint(out, kept)
+    out.extend(&children)
+    out.extend(&packet[node.tail..end])
+    out.extend(&extra)
+    wire.put_varint(out, root)
+    true
+}

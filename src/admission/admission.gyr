@@ -1,0 +1,137 @@
+// The open-connection cap and both token buckets key IPv6 by /64. Fixed
+// storage and a bounded collision search keep admission work independent of
+// the number of unique clients. Active records are never evicted.
+use config
+use os.clock
+use os.socket.IpAddr
+use policy
+use proxyproto
+
+const SIZE: usize = 65536
+const PROBES: usize = 32
+const ONE: u64 = 1000000
+struct Bucket { updated: u64, tokens: u64 }
+const EMPTY: Bucket = Bucket { updated: 0, tokens: 0 }
+struct Entry {
+    ip: u64,
+    v6: bool,
+    active: usize,
+    seen: u64,
+}
+const UNUSED: Entry = Entry { ip: 0, v6: false, active: 0, seen: 0 }
+struct Record { ip: u64, v6: bool, revision: u64, bucket: Bucket }
+const BLANK: Record = Record { ip: 0, v6: false, revision: 0, bucket: EMPTY }
+static var INGRESS: [Record; SIZE] = [BLANK; SIZE]
+static var AUTH: [Record; SIZE] = [BLANK; SIZE]
+static var MAP: [Entry; SIZE] = [UNUSED; SIZE]
+static var CONNECTIONS: Bucket = EMPTY
+static var LOGINS: Bucket = EMPTY
+static var REVISION: u64 = 0
+
+pub enum Refused { Capacity, Rate, Full }
+
+// Fractional tokens are stored as millionths. Limit elapsed time before
+// multiplying, and never let a long idle period give more than a full burst.
+fn spend(b: &mut Bucket, rate: usize, burst: usize, now: u64) -> bool {
+    let cap = burst as u64 * ONE
+    if b.updated == 0 || now - b.updated >= cap { b.tokens = cap } else {
+        b.tokens += (now - b.updated) * rate as u64
+        if b.tokens > cap { b.tokens = cap }
+    }
+    b.updated = now
+    if b.tokens < ONE { return false }
+    b.tokens -= ONE
+    true
+}
+
+fn global(b: &mut Bucket, cfg: &policy.Rate, now: u64) -> bool {
+    !cfg.enabled || spend(b, cfg.global, cfg.global_burst, now)
+}
+
+fn local(history: &mut [Record], k: u64, six: bool, cfg: &policy.Rate, now: u64) -> bool {
+    if !cfg.enabled { return true }
+    let start = hash(k)
+    var oldest = SIZE
+    for j in 0..PROBES {
+        if j >= cfg.max_ips { break }
+        let i = (start + j) % cfg.max_ips
+        let e = &history[i]
+        if e.bucket.updated == 0 || e.revision != REVISION { oldest = i; break }
+        if e.ip == k && e.v6 == six {
+            return spend(&mut history[i].bucket, cfg.per_ip, cfg.per_ip_burst, now)
+        }
+        if oldest == SIZE || history[oldest].bucket.updated > e.bucket.updated { oldest = i }
+    }
+    history[oldest] = Record { ip: k, v6: six, revision: REVISION, bucket: EMPTY }
+    spend(&mut history[oldest].bucket, cfg.per_ip, cfg.per_ip_burst, now)
+}
+
+fn number(bytes: &[u8]) -> u64 {
+    var value: u64 = 0
+    for b in bytes { value = (value << 8) | b as u64 }
+    value
+}
+
+fn key(ip: IpAddr) -> (u64, bool) {
+    match proxyproto.canonical(ip) {
+        IpAddr.V4(b) => (number(&b), false),
+        IpAddr.V6(b) => (number(&b[0..8]), true),
+    }
+}
+
+fn hash(k: u64) -> usize {
+    let h = (k ^ (k >> 32)) *% 0x9e3779b97f4a7c15
+    ((h ^ (h >> 33)) as usize) % SIZE
+}
+
+fn refresh() {
+    if REVISION == config.REVISION { return }
+    CONNECTIONS = EMPTY
+    LOGINS = EMPTY
+    REVISION = config.REVISION
+}
+
+// Max IPs limits the history of recently disconnected clients; the
+// connection counter always has room independently of the rate settings.
+fn locate(k: u64, six: bool, now: u64) -> Option<usize> {
+    let start = hash(k)
+    var oldest = SIZE
+    for j in 0..PROBES {
+        let i = (start + j) % SIZE
+        let e = &MAP[i]
+        if e.seen == 0 { oldest = i; break }
+        if e.ip == k && e.v6 == six { return Some(i) }
+        if e.active == 0 && (oldest == SIZE || MAP[oldest].seen > e.seen) { oldest = i }
+    }
+    if oldest == SIZE { return None }
+    MAP[oldest] = UNUSED
+    let e = &mut MAP[oldest]
+    e.ip = k
+    e.v6 = six
+    e.seen = now
+    Some(oldest)
+}
+
+pub fn begin(ip: IpAddr) -> Result<usize, Refused> {
+    refresh()
+    let now = clock.monotonic_us() + 1
+    let r = &policy.CURRENT.rate
+    if !global(&mut CONNECTIONS, r, now) { return Err(Refused.Rate) }
+    let (k, six) = key(ip)
+    let i = match locate(k, six, now) { Some(i) => i, None => return Err(Refused.Full) }
+    let e = &mut MAP[i]
+    if e.active >= policy.CURRENT.per_address { return Err(Refused.Capacity) }
+    e.seen = now
+    if !local(&mut INGRESS, k, six, r, now) { return Err(Refused.Rate) }
+    e.active += 1
+    Ok(i)
+}
+
+pub fn login(i: usize) -> bool {
+    refresh()
+    let r = &policy.CURRENT.logins
+    let now = clock.monotonic_us() + 1
+    global(&mut LOGINS, r, now) && local(&mut AUTH, MAP[i].ip, MAP[i].v6, r, now)
+}
+
+pub fn end(i: usize) { MAP[i].active -= 1 }

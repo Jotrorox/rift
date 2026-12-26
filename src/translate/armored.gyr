@@ -1,0 +1,255 @@
+// 1.20.2 (764), 1.20.3/4 (765) and 1.20.5/6 (766). Each adjacent
+// conversion has its own State. Dispatch by the 765 ID except where an
+// operation is unique to one side. Packet bodies carry no outer framing.
+use link.Fault
+use str
+use wire
+
+fn armored(t: &mut State, source: i32, to: i32, down: bool, phase: u8, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let mapped = armored_packet(source, to, down, phase, id)
+    if mapped == -2 { return Err(Fault.Invalid) }
+    let kind = if source == 765 { id } else { mapped }
+    let old = source == 764 || to == 764
+    if old && mapped < 0 && !(down && phase == PLAY && kind == 66) {
+        // Old clients cannot unload a pack, change tick rates or advance
+        // a frozen world. Old servers have no toggleable crafter slots.
+        return Ok(())
+    }
+    let changed = if !old { armored_changed(source, phase, down, id, kind) } else if phase == CONFIG {
+        if down { kind == 1 || kind == 5 || kind == 7 || kind == 8 || kind == 9 } else { kind == 5 }
+    } else if down {
+        match kind {
+            1 | 4 | 7 | 8 | 9 | 10 | 16 | 17 | 19 | 21 | 22 | 27 | 28 | 30 | 32 | 37 | 38 | 39 | 41 | 42 | 43 |
+                49 | 55 | 58 | 60 | 64 | 66 | 68 | 69 | 71 | 73 | 74 | 84 | 86 | 89 | 92 | 94 | 95 | 97 | 99 |
+                101 | 102 | 105 | 106 | 112 | 115 | 116 => true,
+            _ => false,
+        }
+    } else { kind == 13 || kind == 40 || kind == 47 || kind == 48 }
+    let hover = !old && down && !changed && armored_hover_packet(phase, kind) && str.contains(body, "show_item")
+    if !changed && !hover {
+        if mapped == id { out.extend(packet) } else { wire.put_varint(out, mapped); out.extend(body) }
+        return Ok(())
+    }
+    // Reader edits IDs in place where widths agree. All other fields
+    // are copied once, at the next length-changing edit or final flush.
+    var r = reader(body, source, to, out)
+    var holders: [u8; ARMORED_HOLDERS] = [0; ARMORED_HOLDERS]
+    if !old && phase == PLAY && t.saved.len() >= ARMORED_HOLDERS {
+        for i in 0..ARMORED_HOLDERS { holders[i] = t.saved[i] }
+        r.enchantments = &holders
+    }
+    if hover {
+        wire.put_varint(r.out, mapped)
+        armored_hover_message(&mut r, kind)
+    } else if down && phase == PLAY && kind == 89 { armored_equipment(&mut r, mapped) } else if old { armored_old(t, &mut r, phase, down, kind, mapped, cuts) } else { armored_new(t, &mut r, phase, down, id, kind, mapped, cuts)? }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    if r.bad { return Err(Fault.Invalid) }
+    Ok(())
+}
+
+fn armored_old(t: &mut State, r: &mut Reader, phase: u8, down: bool, kind: i32, mapped: i32, cuts: &mut [usize; >..]) {
+    if down && kind == (if phase == CONFIG { 7 } else { 68 }) {
+        armored_push(t, r, mapped, cuts)
+        return
+    }
+    if !down && kind == (if phase == CONFIG { 5 } else { 40 }) {
+        armored_pack_status(t, r, mapped)
+        return
+    }
+    if down && phase == PLAY {
+        if kind == 66 || kind == 95 { armored_score(r, kind == 66); return }
+        if kind == 32 { armored_game(t, r); return }
+    }
+    wire.put_varint(r.out, mapped)
+    if phase == CONFIG {
+        match kind {
+            1 => armored_text(r),
+            5 => nbt(r),
+            8 => armored_features(r),
+            9 => armored_tags(r),
+            _ => { r.bad = true }
+        }
+        return
+    }
+    if !down {
+        match kind {
+            13 => armored_click(r),
+            47 => { skip(r, 2); armored_stack(r) }
+            48 => {
+                skip(r, 8)
+                for _i in 0..5 { let _ = string(r) }
+                let pos = r.at
+                if r.source == 765 {
+                    let _ = vint(r)
+                    let _ = vint(r)
+                    replace(r, pos, &[])
+                } else { replace(r, pos, &[0, 0]) }
+            }
+            _ => { r.bad = true }
+        }
+        return
+    }
+    match kind {
+        10 => armored_boss(r),
+        16 => armored_suggestions(r),
+        27 | 74 | 97 | 99 => armored_text(r),
+        28 | 55 => armored_chat(r, kind == 55),
+        41 | 69 => {
+            if kind == 41 && r.end >= 4 { t.player = int32(r) }
+            t.tracked.clear()
+            r.at = r.end
+            if r.target == 765 {
+                // Older servers never emit the event which closes the
+                // loading screen on a 1.20.3 client.
+                flush_to(r, r.at)
+                cuts.push(r.out.len())
+                r.out.extend(&[32, 13, 0, 0, 0, 0])
+            }
+        }
+        58 => { let _ = vint(r); armored_text(r) }
+        60 => armored_player_info(r),
+        73 => {
+            armored_text(r)
+            if flag(r) { skip(r, count(r)) }
+            let _ = flag(r)
+        }
+        84 => {
+            for i in 0..3 { t.slots[i] = int32(r) }
+            t.immediate = done(r)
+        }
+        92 => armored_objective(r),
+        94 => armored_team(r),
+        105 => { armored_text(r); let _ = flag(r) }
+        106 => { armored_text(r); armored_text(r) }
+        _ => armored_shared(t, r, kind),
+    }
+}
+
+// 764 follows the last known spawn position, while 765 waits for game
+// event 13. Keep the three big-endian words without interpreting the float.
+fn armored_game(t: &State, r: &mut Reader) {
+    let event = byte(r)
+    skip(r, 4)
+    if !done(r) { r.bad = true; return }
+    if r.target == 764 && event == 13 {
+        if t.immediate {
+            r.out.push(82)
+            for i in 0..3 { put_bits(r.out, t.slots[i] as u32) }
+        }
+        r.mark = r.at
+    } else { r.out.push(32) }
+}
+
+fn armored_features(r: &mut Reader) {
+    let n = count(r)
+    let pos = reserve(r, 0)
+    var keep: usize = 0
+    for _i in 0..n {
+        let start = r.at
+        let key = string(r)
+        if r.bad { return }
+        if r.target == 764 && str.starts_with(key, "minecraft:") &&
+            !armored_equal(key, "minecraft:vanilla") && !armored_equal(key, "minecraft:bundle") && !armored_equal(key, "minecraft:trade_rebalance") {
+            replace(r, start, &[])
+        } else { keep += 1 }
+    }
+    finish_count(r, pos, keep)
+}
+
+// A stable name-based pack ID from the same two FNV-1a streams as the
+// previous translator. No URL or pack payload is retained for old servers.
+fn armored_uuid(out: &mut [u8; >..], url: &[u8]) {
+    var a: u64 = 0xcbf29ce484222325
+    var b: u64 = 0x6c62272e07bb0142
+    for c in url {
+        a = (a ^ (c as u64)) *% 0x100000001b3
+        b = (b ^ (c as u64)) *% 0x100000001b3
+    }
+    put_bits(out, (a >> 32) as u32)
+    put_bits(out, (a as u32 & 0xffff0fff) | 0x3000)
+    put_bits(out, ((b >> 32) as u32 & 0x3fffffff) | 0x80000000)
+    put_bits(out, b as u32)
+}
+
+fn armored_push(t: &mut State, r: &mut Reader, mapped: i32, cuts: &mut [usize; >..]) {
+    if r.source == 765 {
+        skip(r, 16)
+        if r.bad { return }
+        r.mark = r.at
+    }
+    let url = string(r)
+    if r.bad { return }
+    if r.source == 764 {
+        // A 764 pack always replaces the preceding one.
+        wire.put_varint(r.out, mapped - 1)
+        r.out.push(0)
+        cuts.push(r.out.len())
+    }
+    wire.put_varint(r.out, mapped)
+    if r.source == 764 { armored_uuid(r.out, url) }
+    let _ = string(r, 40)
+    let _ = flag(r)
+    armored_optional_text(r)
+    if r.source == 765 && done(r) {
+        t.saved.clear()
+        t.saved.extend(&r.bytes[0..16])
+    }
+}
+
+fn armored_pack_status(t: &State, r: &mut Reader, mapped: i32) {
+    if r.source == 765 { skip(r, 16) }
+    let code = vint(r)
+    if !done(r) || code < 0 || code > (if r.source == 764 { 3 } else { 7 }) { r.bad = true; return }
+    r.mark = r.at
+    if code == 4 { return } // Downloaded is followed by a final result.
+    wire.put_varint(r.out, mapped)
+    if r.target == 765 {
+        if t.saved.len() == 16 { r.out.extend(&t.saved) } else { for _i in 0..16 { r.out.push(0) } }
+    }
+    wire.put_varint(r.out, if code > 3 { 2 } else { code })
+}
+
+// The shared routes use the 1.20.4 packet ID as a common key.
+fn armored_shared(t: &mut State, r: &mut Reader, kind: i32) {
+    match kind {
+        1 => armored_spawn(t, r),
+        4 => armored_stats(r),
+        7 => { skip(r, 8); let _ = armored_id(r, ArmoredSet.BlockEntity); nbt(r) }
+        8 => { skip(r, 10); let _ = armored_id(r, ArmoredSet.Block) }
+        9 => { skip(r, 8); let _ = armored_id(r, ArmoredSet.State) }
+        17 => armored_commands(r),
+        19 | 21 => armored_content(r, kind == 21),
+        22 => { let _ = armored_id(r, ArmoredSet.Item); let _ = vint(r) }
+        30 => armored_explosion(r),
+        37 => armored_chunk(r),
+        38 => armored_level_event(r),
+        39 => { let _ = armored_particle(r, true) }
+        42 => armored_map_display(r),
+        43 => armored_merchant(r),
+        49 => {
+            t.window = vint(r)
+            t.selected = armored_id(r, ArmoredSet.Menu)
+            armored_text(r)
+        }
+        64 => {
+            for _i in 0..count(r) {
+                let entity = vint(r)
+                if r.bad { return }
+                untrack(t, entity)
+            }
+        }
+        71 => armored_sections(r),
+        86 => armored_metadata(t, r),
+        101 | 102 => {
+            armored_sound(r)
+            let _ = vint(r)
+            if kind == 101 { let _ = vint(r) } else { skip(r, 12) }
+            skip(r, 16)
+        }
+        112 => armored_advancements(r),
+        115 => armored_recipes(r),
+        116 => armored_tags(r),
+        _ => { r.bad = true }
+    }
+}

@@ -1,0 +1,90 @@
+// A world reset must close a partially sent packet bundle. On pre-1.20.2
+// clients boss bars survive a respawn, so remember their ids for removal.
+// Use one bounded reusable pool across sessions instead of allocating it
+// individually for every player.
+use link
+use players
+
+const BARS: usize = 65536
+const PER_PLAYER: usize = 4096
+struct Bar { id: [u8; 16], next: usize }
+static var BOSS: [Bar; BARS] = [Bar { id: [0; 16], next: 0 }; BARS]
+static var HEAD: [usize; players.MAX] = [0; players.MAX]
+static var FREE: usize = 0
+static var USED: usize = 0
+static var OPEN: [bool; players.MAX] = [false; players.MAX]
+
+fn release_bar(index: usize) {
+    BOSS[index - 1].next = FREE
+    FREE = index
+}
+
+fn observe_boss(slot: usize, data: &[u8]) -> bool {
+    if data.len() < 17 { return true }
+    let op = data[16]
+    if op != 0 && op != 1 { return true }
+    var index = HEAD[slot]
+    var prev: usize = 0
+    var count: usize = 0
+    while index != 0 {
+        let bar = &BOSS[index - 1]
+        if equal(&bar.id, &data[0..16]) {
+            if op == 1 {
+                if prev == 0 { HEAD[slot] = bar.next } else { BOSS[prev - 1].next = bar.next }
+                release_bar(index)
+            }
+            return true
+        }
+        count += 1
+        prev = index
+        index = bar.next
+    }
+    if op == 1 { return true }
+    if count >= PER_PLAYER { return false }
+    if FREE != 0 {
+        index = FREE
+        FREE = BOSS[index - 1].next
+    } else {
+        if USED == BARS { return false }
+        USED += 1
+        index = USED
+    }
+    for i in 0..16 { BOSS[index - 1].id[i] = data[i] }
+    BOSS[index - 1].next = HEAD[slot]
+    HEAD[slot] = index
+    true
+}
+
+pub fn close_bundle(slot: usize, c: &mut link.Link) -> Result<(), link.Fault> {
+    if slot < players.MAX && OPEN[slot] {
+        link.queue(c, &[0])?
+        OPEN[slot] = false
+    }
+    Ok(())
+}
+
+pub fn clear(slot: usize) {
+    if slot >= players.MAX { return }
+    OPEN[slot] = false
+    while HEAD[slot] != 0 {
+        let index = HEAD[slot]
+        HEAD[slot] = BOSS[index - 1].next
+        release_bar(index)
+    }
+}
+
+fn reset_bosses(slot: usize, protocol: i32, c: &mut link.Link) -> Result<(), link.Fault> {
+    if slot >= players.MAX { return Err(link.Fault.Invalid) }
+    var index = HEAD[slot]
+    while index != 0 {
+        let bar = &BOSS[index - 1]
+        var packet: [u8; ..18] = []
+        packet.push(legacy(protocol).boss as u8)
+        packet.extend(&bar.id)
+        packet.push(1) // remove
+        link.queue(c, &packet)?
+        index = bar.next
+    }
+    clear(slot)
+    Ok(())
+}

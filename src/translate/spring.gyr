@@ -1,0 +1,140 @@
+use fmt.float
+use link.Fault
+use wire
+
+fn spring_pair(source: i32, to: i32) -> bool {
+    source == 769 && to == 770 || source == 770 && to == 769
+}
+
+// Clientbound IDs use the 1.21.5 ordering. Removing add_experience_orb
+// shifts IDs until test_instance_block_status takes its place.
+fn spring(t: &mut State, source: i32, to: i32, down: bool, phase: u8, sent: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if phase == CONFIG { return spring_config(t, source, to, down, sent, packet, body, out, cuts) }
+    if !down { return spring_input(t, source, to, sent, body, out) }
+    if sent > 130 { return Err(Fault.Invalid) }
+    if source == 770 && sent == 119 { return Ok(()) }
+    let id = if source == 769 && sent >= 2 && sent <= 119 { sent - 1 } else { sent }
+    let target = if to == 769 && id >= 2 && id < 119 { id + 1 } else { id }
+    if id == 17 || id == 43 || id == 75 || id == 115 { discard(t) }
+    let parse = match id {
+        1 | 3 | 6 | 7 | 8 | 13 | 16 | 18 | 20 | 32 | 39 | 40 | 41 | 45 | 56 | 58 | 67 | 77 | 89 | 92 | 95 | 101 | 109 | 110 | 123 | 126 | 127 => true,
+        30 => source == 769,
+        43 | 70 | 75 => true,
+        _ => false,
+    }
+    if !parse {
+        wire.put_varint(out, target)
+        out.extend(body)
+        return Ok(())
+    }
+    var original: [u8; >..] = []
+    if source == 769 && (id == 18 || id == 20 || id == 89 || id == 101) { original.extend(body) }
+    var r = reader(body, source, to, out)
+    if id == 1 { spring_spawn(t, &mut r, sent == 2, cuts) } else if id == 30 { spring_shield(t, &mut r) } else if id == 95 { spring_equipment(t, &mut r, cuts) } else {
+        wire.put_varint(out, target)
+        match id {
+            6 => {
+                skip(&mut r, 8)
+                spring_block_entity(&mut r)
+                nbt(&mut r)
+            }
+            13 => spring_biomes(&mut r),
+            18 | 20 | 89 | 101 => spring_inventory(t, &mut r, id, &original),
+            39 => spring_chunk(&mut r),
+            58 => spring_message(t, &mut r),
+            92 => spring_metadata(t, &mut r, cuts),
+            127 => spring_tags(t, &mut r),
+            _ => client_packet(t, &mut r, id, cuts),
+        }
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn spring_input(t: &mut State, source: i32, to: i32, id: i32, body: &mut [u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    if id > (if source == 769 { 61 } else { 63 }) { return Err(Fault.Invalid) }
+    if source == 770 && (id == 57 || id == 61) { return Ok(()) }
+    let target = if source == 769 {
+        if id < 57 { id } else if id < 60 { id + 1 } else { id + 2 }
+    } else {
+        if id < 57 { id } else if id < 61 { id - 1 } else { id - 2 }
+    }
+    wire.put_varint(out, target)
+    if id == 17 { discard(t) }
+    if id != 6 && id != 7 && id != 16 && id != 54 {
+        out.extend(body)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    if id == 54 {
+        skip(&mut r, 2)
+        spring_stack(&mut r, 0, true)
+    } else if id == 16 { spring_click(t, &mut r) } else { spring_checksum(&mut r, id == 6) }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+// The global index restarts after configuration. The signed message,
+// signatures and last-seen list remain intact in both directions.
+fn spring_message(t: &mut State, r: &mut Reader) {
+    if r.source == 769 {
+        wire.put_varint(r.out, t.serial)
+        t.serial = if t.serial == 2147483647 { 0 } else { t.serial + 1 }
+    } else {
+        let _ = vint(r)
+        r.mark = r.at
+    }
+    skip(r, 16)
+    let _ = vint(r)
+    if flag(r) { skip(r, 256) }
+    let _ = string(r, 256)
+    skip(r, 16)
+    for _i in 0..count(r, 20) {
+        if vint(r) == 0 { skip(r, 256) }
+        if r.bad { return }
+    }
+    r.at = r.end
+}
+
+fn spring_checksum(r: &mut Reader, command: bool) {
+    let _ = string(r, if command { 32767 } else { 256 })
+    skip(r, 16)
+    if command {
+        for _i in 0..count(r, 8) {
+            let _ = string(r, 16)
+            skip(r, 256)
+            if r.bad { return }
+        }
+    } else if flag(r) { skip(r, 256) }
+    let _ = vint(r)
+    skip(r, 3)
+    let start = r.at
+    if r.source == 770 {
+        skip(r, 1)
+        replace(r, start, &[])
+    } else {
+        // The protocol's absent checksum value for old clients.
+        replace(r, start, &[0])
+    }
+}
+
+fn spring_shield(t: &mut State, r: &mut Reader) {
+    let player = int32(r)
+    let event = byte(r)
+    if event != 29 && event != 30 {
+        r.out.push(30)
+        return
+    }
+    r.mark = r.at
+    r.out.push(109)
+    wire.put_varint(r.out, if event == 29 { 1274 } else { 1275 })
+    r.out.push(7)
+    wire.put_varint(r.out, player)
+    put_bits(r.out, if event == 29 { 0x3f800000 } else { 0x3f4ccccd })
+    put_bits(r.out, float.f32_bits(1.0))
+    t.clock += 1
+    put_bits(r.out, 0)
+    put_bits(r.out, t.clock as u32)
+}

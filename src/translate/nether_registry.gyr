@@ -1,0 +1,363 @@
+// 1.16/1.16.1 synchronize a list of dimension types and use fixed biome
+// numbers. Since 1.16.2 the Join Game codec includes both registries.
+use str
+use wire
+
+const NETHER_DEFAULT: [u8] = comptime io.read_bytes("data/translation/nether.nbt")
+const NETHER_LEGACY: [u8] = comptime io.read_bytes("data/translation/nether_legacy.nbt")
+
+// Element payloads in the embedded codec, without tag type or root name.
+// The tests check these offsets against the complete named compounds.
+fn vanilla_dimension(name: &[u8]) -> &[u8] {
+    if str.eq(name, "minecraft:overworld") { return &NETHER_DEFAULT[123..388] }
+    if str.eq(name, "minecraft:overworld_caves") { return &NETHER_DEFAULT[442..707] }
+    if str.eq(name, "minecraft:the_nether") { return &NETHER_DEFAULT[756..1040] }
+    if str.eq(name, "minecraft:the_end") { return &NETHER_DEFAULT[1086..1364] }
+    ""
+}
+
+fn named_compound(r: &mut Reader, out: &mut Fields) {
+    if byte(r) != 10 {
+        r.bad = true
+        return
+    }
+    let _ = nbt_string(r)
+    fields(r, out)
+}
+
+fn list_length(r: &mut Reader, f: Field) -> usize {
+    if f.kind != 9 || f.stop < f.value + 5 {
+        r.bad = true
+        return 0
+    }
+    r.at = f.value
+    let kind = byte(r)
+    let size = int32(r)
+    if kind != 10 && size != 0 || size < 0 || size > 65536 {
+        r.bad = true
+        return 0
+    }
+    size as usize
+}
+
+fn write_dimension(r: &mut Reader, entries: &[Field], name: &[u8], up: bool) {
+    for j in 0..entries.len() {
+        let f = entries[j]
+        let key = field_key(r, f)
+        if str.eq(key, "name") || str.eq(key, "shrunk") || str.eq(key, "coordinate_scale") || str.eq(key, "effects") { continue }
+        r.out.extend(&r.bytes[f.start..f.stop])
+    }
+    if up {
+        let shrunk = field_flag(r, field(r, entries, "shrunk"), false)
+        name_field(r.out, "effects", effects_name(r, entries, name))
+        tag_name(r.out, 6, "coordinate_scale")
+        put_bits(r.out, if shrunk { 0x40200000 } else { 0x3ff00000 })
+        put_bits(r.out, 0)
+    } else {
+        let scale = field(r, entries, "coordinate_scale")
+        var bits: u64 = 0
+        if scale.kind == 6 {
+            for j in scale.value..scale.stop { bits = (bits << 8) | r.bytes[j] as u64 }
+        }
+        name_field(r.out, "name", name)
+        put_flag(r.out, "shrunk", bits > 0x3ff0000000000000 && bits < 0x7ff0000000000000)
+    }
+    r.out.push(0)
+}
+
+// Keep only differences from the vanilla template, including servers
+// that override a built-in type. Small tables stay in the connection.
+// Large tables use the same immutable registry cache as later releases.
+const MAX_NETHER_TYPES: usize = 262144
+
+fn save_dimension(table: &mut [u8; >..], name: &[u8], data: &[u8]) -> bool {
+    if str.eq(vanilla_dimension(name), data) { return true }
+    let bytes = wire.varint_len(name.len()) + name.len() + wire.varint_len(data.len()) + data.len()
+    if bytes > MAX_NETHER_TYPES - table.len() { return false }
+    wire.put_string(table, name)
+    wire.put_string(table, data)
+    true
+}
+
+fn saved_dimension(table: &[u8], name: &[u8]) -> &[u8] {
+    var p = wire.reader()
+    while wire.left(table, &p) > 0 {
+        let (a, b) = wire.string(table, &mut p, 65535)
+        let (c, d) = wire.string(table, &mut p, MAX_NETHER_TYPES)
+        if p.bad { return "" }
+        if str.eq(name, &table[a..b]) { return &table[c..d] }
+    }
+    vanilla_dimension(name)
+}
+
+fn dimensions_up(r: &mut Reader, list: Field, current: &[u8], table: &mut [u8; >..]) {
+    var selected = false
+    let n = list_length(r, list)
+    if r.bad { return }
+    r.out.extend(&[10, 0, 0])
+    tag_name(r.out, 10, "minecraft:dimension_type")
+    name_field(r.out, "type", "minecraft:dimension_type")
+    tag_name(r.out, 9, "value")
+    r.out.push(10)
+    put_bits(r.out, n as u32)
+    for i in 0..n {
+        var entries: Fields = []
+        fields(r, &mut entries)
+        let name = field_text(r, field(r, &entries, "name"))
+        if r.bad || name.len() == 0 {
+            r.bad = true
+            return
+        }
+        name_field(r.out, "name", name)
+        tag_name(r.out, 3, "id")
+        put_bits(r.out, i as u32)
+        tag_name(r.out, 10, "element")
+        let start = r.out.len()
+        write_dimension(r, &entries, name, true)
+        let payload = &r.out[start..r.out.len()]
+        if !save_dimension(table, name, payload) { r.bad = true }
+        if str.eq(name, current) {
+            if selected { r.bad = true }
+            selected = true
+        }
+        r.out.push(0)
+        if r.bad { return }
+    }
+    if r.at != list.stop { r.bad = true }
+    r.out.push(0)
+    // The remaining named compound in nether.nbt contains all 79
+    // vanilla biomes with the numerical IDs the old server sends.
+    r.out.extend(&NETHER_DEFAULT[1366..NETHER_DEFAULT.len()])
+}
+
+fn registry_list(r: &mut Reader, top: &[Field], key: &[u8]) -> Field {
+    var data: Fields = []
+    children(r, field(r, top, key), &mut data)
+    if !str.eq(key, field_text(r, field(r, &data, "type"))) { r.bad = true }
+    field(r, &data, "value")
+}
+
+fn dimensions_down(r: &mut Reader, list: Field, current: &[u8], fallback: &[u8]) -> &[u8] {
+    let n = list_length(r, list)
+    var selected: &[u8] = fallback
+    r.out.extend(&[10, 0, 0])
+    tag_name(r.out, 9, "dimension")
+    r.out.push(10)
+    put_bits(r.out, n as u32)
+    for _i in 0..n {
+        var data: Fields = []
+        fields(r, &mut data)
+        let name = field_text(r, field(r, &data, "name"))
+        let element = field(r, &data, "element")
+        if element.kind != 10 || name.len() == 0 || r.bad {
+            r.bad = true
+            return ""
+        }
+        if str.eq(&r.bytes[element.value..element.stop], current) { selected = name }
+        var entries: Fields = []
+        children(r, element, &mut entries)
+        write_dimension(r, &entries, name, false)
+        if r.bad { return "" }
+    }
+    if r.at != list.stop { r.bad = true }
+    r.out.push(0)
+    selected
+}
+
+fn biome_numbers(t: &mut State, r: &mut Reader, list: Field) {
+    let n = list_length(r, list)
+    // A modded biome with no vanilla equivalent is drawn as plains.
+    for _i in 0..512 { t.saved.push(1) }
+    for _i in 0..n {
+        var entries: Fields = []
+        fields(r, &mut entries)
+        let name = field_text(r, field(r, &entries, "name"))
+        let id = field(r, &entries, "id")
+        if r.bad || id.kind != 3 || name.len() == 0 {
+            r.bad = true
+            return
+        }
+        let index = field_bits(r, id)
+        if index < 512 {
+            for j in 0..NETHER_BIOMES.len() {
+                if str.eq(NETHER_BIOMES[j].name, name) {
+                    t.saved[index as usize] = NETHER_BIOMES[j].id
+                    break
+                }
+            }
+        }
+    }
+    if r.at != list.stop { r.bad = true }
+}
+
+fn nether_world(t: &mut State, r: &mut Reader, join: bool) {
+    let up = r.source < 751
+    t.tracked.clear()
+    if join {
+        discard(t)
+        t.saved.clear()
+        t.player = int32(r)
+        let p = r.at
+        if up {
+            let mode = byte(r)
+            replace(r, p, &[if mode & 8 == 0 { 0 } else { 1 }, mode & 247])
+        } else {
+            let hardcore = flag(r)
+            let mode = byte(r)
+            replace(r, p, &[if hardcore { mode | 8 } else { mode }])
+        }
+        skip(r, 1)
+        for _i in 0..count(r) {
+            let _ = string(r)
+            if r.bad { return }
+        }
+    }
+    let start = r.at
+    var top: Fields = []
+    if join { named_compound(r, &mut top) }
+    if r.bad { return }
+    let encoded = &r.bytes[start..r.at]
+    if up {
+        let name = string(r)
+        let stop = r.at
+        flush_to(r, start)
+        var table: [u8; >..] = []
+        if join {
+            if top.len() == 0 || str.eq(encoded, &NETHER_LEGACY) { r.out.extend(&NETHER_DEFAULT) } else {
+                dimensions_up(r, field(r, &top, "dimension"), name, &mut table)
+                if r.bad { return }
+            }
+        } else if t.cached > 0 { restore(t, &mut table) }
+        let dim = if join || t.cached > 0 { saved_dimension(&table, name) } else { saved_dimension(&t.saved, name) }
+        if dim.len() == 0 { r.bad = true; return }
+        r.out.extend(&[10, 0, 0])
+        r.out.extend(dim)
+        if join {
+            if table.len() <= 512 { t.saved.extend(&table) } else if store_registry(t, &table).is_err() { r.bad = true; return }
+        }
+        r.at = stop
+    } else {
+        if byte(r) != 10 { r.bad = true }
+        let _ = nbt_string(r)
+        let begin = r.at
+        var entries: Fields = []
+        fields(r, &mut entries)
+        if r.bad { return }
+        let current = &r.bytes[begin..r.at]
+        let stop = r.at
+        let effects = effects_name(r, &entries, "minecraft:overworld")
+        let caves = str.eq(effects, "minecraft:overworld") && field_flag(r, field(r, &entries, "has_ceiling"), false)
+        var name: &[u8] = if caves { "minecraft:overworld_caves" } else { effects }
+        flush_to(r, start)
+        if join {
+            if top.len() == 0 || str.eq(encoded, &NETHER_DEFAULT) { r.out.extend(&NETHER_LEGACY) } else {
+                let dimensions = registry_list(r, &top, "minecraft:dimension_type")
+                let biomes = registry_list(r, &top, "minecraft:worldgen/biome")
+                name = dimensions_down(r, dimensions, current, name)
+                if !r.bad { biome_numbers(t, r, biomes) }
+            }
+        }
+        wire.put_string(r.out, name)
+        r.at = stop
+    }
+    if r.bad { return }
+    r.mark = r.at
+    let _ = string(r) // world
+    skip(r, 8) // seed
+    if join {
+        let p = r.at
+        if up { replace_id(r, p, byte(r) as i32) } else {
+            let maximum = vint(r)
+            if maximum < 0 { r.bad = true }
+            replace(r, p, &[if maximum > 255 { 255 } else { maximum as u8 }])
+        }
+        let _ = vint(r)
+        for _i in 0..4 { let _ = flag(r) }
+    } else {
+        skip(r, 2)
+        for _i in 0..3 { let _ = flag(r) }
+    }
+}
+
+struct NetherBiome { name: &[u8], id: u8 }
+static NETHER_BIOMES: [NetherBiome; 79] = [
+    NetherBiome { name: "minecraft:ocean", id: 0 },
+    NetherBiome { name: "minecraft:plains", id: 1 },
+    NetherBiome { name: "minecraft:desert", id: 2 },
+    NetherBiome { name: "minecraft:mountains", id: 3 },
+    NetherBiome { name: "minecraft:forest", id: 4 },
+    NetherBiome { name: "minecraft:taiga", id: 5 },
+    NetherBiome { name: "minecraft:swamp", id: 6 },
+    NetherBiome { name: "minecraft:river", id: 7 },
+    NetherBiome { name: "minecraft:nether_wastes", id: 8 },
+    NetherBiome { name: "minecraft:the_end", id: 9 },
+    NetherBiome { name: "minecraft:frozen_ocean", id: 10 },
+    NetherBiome { name: "minecraft:frozen_river", id: 11 },
+    NetherBiome { name: "minecraft:snowy_tundra", id: 12 },
+    NetherBiome { name: "minecraft:snowy_mountains", id: 13 },
+    NetherBiome { name: "minecraft:mushroom_fields", id: 14 },
+    NetherBiome { name: "minecraft:mushroom_field_shore", id: 15 },
+    NetherBiome { name: "minecraft:beach", id: 16 },
+    NetherBiome { name: "minecraft:desert_hills", id: 17 },
+    NetherBiome { name: "minecraft:wooded_hills", id: 18 },
+    NetherBiome { name: "minecraft:taiga_hills", id: 19 },
+    NetherBiome { name: "minecraft:mountain_edge", id: 20 },
+    NetherBiome { name: "minecraft:jungle", id: 21 },
+    NetherBiome { name: "minecraft:jungle_hills", id: 22 },
+    NetherBiome { name: "minecraft:jungle_edge", id: 23 },
+    NetherBiome { name: "minecraft:deep_ocean", id: 24 },
+    NetherBiome { name: "minecraft:stone_shore", id: 25 },
+    NetherBiome { name: "minecraft:snowy_beach", id: 26 },
+    NetherBiome { name: "minecraft:birch_forest", id: 27 },
+    NetherBiome { name: "minecraft:birch_forest_hills", id: 28 },
+    NetherBiome { name: "minecraft:dark_forest", id: 29 },
+    NetherBiome { name: "minecraft:snowy_taiga", id: 30 },
+    NetherBiome { name: "minecraft:snowy_taiga_hills", id: 31 },
+    NetherBiome { name: "minecraft:giant_tree_taiga", id: 32 },
+    NetherBiome { name: "minecraft:giant_tree_taiga_hills", id: 33 },
+    NetherBiome { name: "minecraft:wooded_mountains", id: 34 },
+    NetherBiome { name: "minecraft:savanna", id: 35 },
+    NetherBiome { name: "minecraft:savanna_plateau", id: 36 },
+    NetherBiome { name: "minecraft:badlands", id: 37 },
+    NetherBiome { name: "minecraft:wooded_badlands_plateau", id: 38 },
+    NetherBiome { name: "minecraft:badlands_plateau", id: 39 },
+    NetherBiome { name: "minecraft:small_end_islands", id: 40 },
+    NetherBiome { name: "minecraft:end_midlands", id: 41 },
+    NetherBiome { name: "minecraft:end_highlands", id: 42 },
+    NetherBiome { name: "minecraft:end_barrens", id: 43 },
+    NetherBiome { name: "minecraft:warm_ocean", id: 44 },
+    NetherBiome { name: "minecraft:lukewarm_ocean", id: 45 },
+    NetherBiome { name: "minecraft:cold_ocean", id: 46 },
+    NetherBiome { name: "minecraft:deep_warm_ocean", id: 47 },
+    NetherBiome { name: "minecraft:deep_lukewarm_ocean", id: 48 },
+    NetherBiome { name: "minecraft:deep_cold_ocean", id: 49 },
+    NetherBiome { name: "minecraft:deep_frozen_ocean", id: 50 },
+    NetherBiome { name: "minecraft:the_void", id: 127 },
+    NetherBiome { name: "minecraft:sunflower_plains", id: 129 },
+    NetherBiome { name: "minecraft:desert_lakes", id: 130 },
+    NetherBiome { name: "minecraft:gravelly_mountains", id: 131 },
+    NetherBiome { name: "minecraft:flower_forest", id: 132 },
+    NetherBiome { name: "minecraft:taiga_mountains", id: 133 },
+    NetherBiome { name: "minecraft:swamp_hills", id: 134 },
+    NetherBiome { name: "minecraft:ice_spikes", id: 140 },
+    NetherBiome { name: "minecraft:modified_jungle", id: 149 },
+    NetherBiome { name: "minecraft:modified_jungle_edge", id: 151 },
+    NetherBiome { name: "minecraft:tall_birch_forest", id: 155 },
+    NetherBiome { name: "minecraft:tall_birch_hills", id: 156 },
+    NetherBiome { name: "minecraft:dark_forest_hills", id: 157 },
+    NetherBiome { name: "minecraft:snowy_taiga_mountains", id: 158 },
+    NetherBiome { name: "minecraft:giant_spruce_taiga", id: 160 },
+    NetherBiome { name: "minecraft:giant_spruce_taiga_hills", id: 161 },
+    NetherBiome { name: "minecraft:modified_gravelly_mountains", id: 162 },
+    NetherBiome { name: "minecraft:shattered_savanna", id: 163 },
+    NetherBiome { name: "minecraft:shattered_savanna_plateau", id: 164 },
+    NetherBiome { name: "minecraft:eroded_badlands", id: 165 },
+    NetherBiome { name: "minecraft:modified_wooded_badlands_plateau", id: 166 },
+    NetherBiome { name: "minecraft:modified_badlands_plateau", id: 167 },
+    NetherBiome { name: "minecraft:bamboo_jungle", id: 168 },
+    NetherBiome { name: "minecraft:bamboo_jungle_hills", id: 169 },
+    NetherBiome { name: "minecraft:soul_sand_valley", id: 170 },
+    NetherBiome { name: "minecraft:crimson_forest", id: 171 },
+    NetherBiome { name: "minecraft:warped_forest", id: 172 },
+    NetherBiome { name: "minecraft:basalt_deltas", id: 173 },
+]

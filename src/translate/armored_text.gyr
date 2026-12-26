@@ -1,0 +1,296 @@
+// 1.20.3 replaced length-prefixed JSON in configuration and play with
+// anonymous NBT. Read modified UTF-8 so that supplementary characters and
+// escaped NUL survive both directions.
+use encoding.num
+use encoding.cbor
+use presentation
+use str
+use wire
+
+fn armored_equal(a: &[u8], b: &[u8]) -> bool { str.cmp(a, b) == str.Ordering.Equal }
+
+fn armored_string(r: &mut Reader) {
+    var cursor = wire.reader()
+    cursor.at = r.at
+    var value: [u8; >..] = []
+    if !wire.read_mutf(&r.bytes[0..r.end], &mut cursor, &mut value) {
+        r.bad = true
+        return
+    }
+    r.at = cursor.at
+    r.out.push(b'"')
+    wire.put_escaped(r.out, &value)
+    r.out.push(b'"')
+}
+
+fn armored_boolean(name: &[u8]) -> bool {
+    armored_equal(name, "italic") || armored_equal(name, "bold") || armored_equal(name, "strikethrough") ||
+        armored_equal(name, "underlined") || armored_equal(name, "obfuscated") || armored_equal(name, "interpret")
+}
+
+fn armored_number(r: &mut Reader, tag: u8) {
+    let high = int32(r) as u32
+    let bits = if tag == 5 { cbor.f32_to_f64_bits(high) } else { (high as u64) << 32 | int32(r) as u32 as u64 }
+    if bits & 0x7ff0000000000000 == 0x7ff0000000000000 { r.bad = true; return }
+    var buf: [u8; 32] = [0; 32]
+    let len = num.format_f64_bits(bits, &mut buf)
+    r.out.extend(&buf[0..len])
+}
+
+// The synthetic first frame holds a single unnamed root. Later frames
+// are open compounds (kind 0), homogeneous lists, or empty-name wrappers
+// inserted by NbtOps for heterogeneous lists.
+struct ArmoredLevel { kind: u8, left: usize, first: bool }
+
+fn armored_json(r: &mut Reader, root: u8) {
+    var levels: [ArmoredLevel; ..65] = []
+    levels.push(ArmoredLevel { kind: root, left: 1, first: true })
+    let start = r.out.len()
+    while !r.bad && levels.len() != 0 {
+        if r.out.len() - start > 786432 { r.bad = true; return }
+        let i = levels.len() - 1
+        var kind = levels[i].kind
+        var boolean = false
+        if kind == 0 {
+            kind = byte(r)
+            if kind == 0 {
+                r.out.push(b'}')
+                let _ = levels.pop()
+                continue
+            }
+            if !levels[i].first { r.out.push(b',') }
+            levels[i].first = false
+            let pos = r.at
+            armored_string(r)
+            if r.bad { return }
+            boolean = kind == 1 && armored_boolean(&r.bytes[pos + 2..r.at])
+            r.out.push(b':')
+        } else if kind == 13 {
+            if byte(r) != 0 { r.bad = true }
+            let _ = levels.pop()
+            continue
+        } else {
+            if levels[i].left == 0 {
+                if i > 0 { r.out.push(b']') }
+                let _ = levels.pop()
+                continue
+            }
+            if !levels[i].first { r.out.push(b',') }
+            levels[i].first = false
+            levels[i].left -= 1
+            if kind == 10 && i > 0 && r.end - r.at >= 3 && r.bytes[r.at] != 0 && r.bytes[r.at + 1] == 0 && r.bytes[r.at + 2] == 0 {
+                if i >= 64 { r.bad = true; return }
+                levels.push(ArmoredLevel { kind: 13, left: 0, first: true })
+                kind = byte(r)
+                skip(r, 2)
+            }
+        }
+        if levels.len() > 64 { r.bad = true; return }
+        match kind {
+            1 => {
+                let b = byte(r)
+                if boolean { r.out.extend(if b == 0 { "false" } else { "true" }) } else { str.push_i32(r.out, b as i8 as i32) }
+            }
+            2 => str.push_i32(r.out, int16(r) as i16 as i32),
+            3 => str.push_i32(r.out, int32(r)),
+            4 => {
+                let high = int32(r) as u32 as u64
+                str.push_i64(r.out, ((high << 32) | int32(r) as u32 as u64) as i64)
+            }
+            5 | 6 => armored_number(r, kind),
+            8 => armored_string(r),
+            7 | 9 | 11 | 12 => {
+                let tag: u8 = if kind == 9 { byte(r) } else if kind == 7 { 1 } else if kind == 11 { 3 } else { 4 }
+                let n = int32(r)
+                if n < 0 || n as usize > r.end - r.at || tag > 12 || tag == 0 && n > 0 { r.bad = true; return }
+                r.out.push(b'[')
+                if n == 0 { r.out.push(b']') } else { levels.push(ArmoredLevel { kind: tag, left: n as usize, first: true }) }
+            }
+            10 => {
+                r.out.push(b'{')
+                levels.push(ArmoredLevel { kind: 0, left: 0, first: true })
+            }
+            _ => { r.bad = true }
+        }
+    }
+}
+
+fn armored_text(r: &mut Reader) {
+    if r.bad { return }
+    let start = r.at
+    if r.source >= 765 && (r.target >= 765 || r.suppress) {
+        nbt(r)
+        if !r.suppress && !r.bad && str.contains(&r.bytes[start..r.at], "show_item") { armored_hover_scan(r, start) }
+        return
+    }
+    if r.source == 764 {
+        let json = string(r, 262144)
+        if r.bad || r.suppress { return }
+        flush_to(r, start)
+        if !presentation.put_json(r.out, json, true) { r.bad = true }
+        r.mark = r.at
+    } else {
+        let kind = byte(r)
+        if kind != 8 && kind != 9 && kind != 10 { r.bad = true; return }
+        let pos = reserve(r, start)
+        armored_json(r, kind)
+        if r.bad || r.out.len() - pos > 786433 { r.bad = true; return }
+        r.mark = r.at
+        finish_size(r, pos)
+    }
+}
+
+fn armored_optional_text(r: &mut Reader) { if flag(r) { armored_text(r) } }
+
+fn armored_player_info(r: &mut Reader) {
+    let flags = byte(r)
+    if flags & 192 != 0 { r.bad = true; return }
+    for _i in 0..count(r) {
+        skip(r, 16)
+        if flags & 1 != 0 {
+            let _ = string(r, 16)
+            for _j in 0..count(r, 1024) {
+                let _ = string(r)
+                let _ = string(r)
+                if flag(r) { let _ = string(r) }
+                if r.bad { return }
+            }
+        }
+        if flags & 2 != 0 && flag(r) {
+            skip(r, 24)
+            skip(r, count(r))
+            skip(r, count(r))
+        }
+        if flags & 4 != 0 { let _ = vint(r) }
+        if flags & 8 != 0 { let _ = flag(r) }
+        if flags & 16 != 0 { let _ = vint(r) }
+        if flags & 32 != 0 { armored_optional_text(r) }
+        if r.bad { return }
+    }
+}
+
+fn armored_chat(r: &mut Reader, signed: bool) {
+    if signed {
+        skip(r, 16)
+        let _ = vint(r)
+        if flag(r) { skip(r, 256) }
+        let _ = string(r, 256)
+        skip(r, 16)
+        for _i in 0..count(r, 20) { if vint(r) == 0 { skip(r, 256) } }
+        armored_optional_text(r)
+        match vint(r) {
+            0 | 1 => {}
+            2 => skip(r, count(r) * 8),
+            _ => { r.bad = true }
+        }
+    } else { armored_text(r) }
+    let _ = vint(r)
+    armored_text(r)
+    armored_optional_text(r)
+}
+
+fn armored_boss(r: &mut Reader) {
+    skip(r, 16)
+    match vint(r) {
+        0 => {
+            armored_text(r)
+            skip(r, 4)
+            let _ = vint(r)
+            let _ = vint(r)
+            skip(r, 1)
+        }
+        1 => {}
+        2 => skip(r, 4),
+        3 => armored_text(r),
+        4 => { let _ = vint(r); let _ = vint(r) }
+        5 => skip(r, 1),
+        _ => { r.bad = true }
+    }
+}
+
+fn armored_suggestions(r: &mut Reader) {
+    for _j in 0..3 { let _ = vint(r) }
+    for _i in 0..count(r) {
+        let _ = string(r)
+        armored_optional_text(r)
+        if r.bad { return }
+    }
+}
+
+fn armored_team(r: &mut Reader) {
+    let _ = string(r)
+    let method = byte(r)
+    if method > 4 { r.bad = true; return }
+    if method == 0 || method == 2 {
+        armored_text(r)
+        skip(r, 1)
+        let _ = string(r)
+        let _ = string(r)
+        let _ = vint(r)
+        armored_text(r)
+        armored_text(r)
+    }
+    if method == 0 || method >= 3 {
+        for _i in 0..count(r) { let _ = string(r); if r.bad { return } }
+    }
+}
+
+fn armored_format(r: &mut Reader) {
+    if flag(r) {
+        match vint(r) {
+            0 => {}
+            1 | 2 => nbt(r),
+            _ => { r.bad = true }
+        }
+    }
+}
+
+fn armored_objective(r: &mut Reader) {
+    let _ = string(r)
+    let action = byte(r)
+    if action == 1 { return }
+    if action != 0 && action != 2 { r.bad = true; return }
+    armored_text(r)
+    let _ = vint(r)
+    let start = r.at
+    if r.source == 764 {
+        replace(r, start, &[0])
+    } else {
+        armored_format(r)
+        replace(r, start, &[])
+    }
+}
+
+// 1.20.3 split removal out of set_score, and added two optional fields
+// for the display name and number format. Emit the ID after reading action.
+fn armored_score(r: &mut Reader, remove: bool) {
+    let owner = string(r)
+    let action: i32 = if r.source == 764 { vint(r) } else if remove { 1 } else { 0 }
+    let objective: &[u8] = if remove && !flag(r) { "" } else { string(r) }
+    if r.bad || action < 0 || action > 1 { r.bad = true; return }
+    let value = if action == 0 { vint(r) } else { 0 }
+    if r.source == 765 && !remove {
+        if flag(r) { nbt(r) }
+        armored_format(r)
+    }
+    if !done(r) { r.bad = true; return }
+    r.mark = r.at
+    if r.target == 764 {
+        r.out.push(93)
+        wire.put_string(r.out, owner)
+        wire.put_varint(r.out, action)
+        wire.put_string(r.out, objective)
+        if action == 0 { wire.put_varint(r.out, value) }
+    } else {
+        r.out.push(if action == 0 { 95 } else { 66 })
+        wire.put_string(r.out, owner)
+        if action == 0 {
+            wire.put_string(r.out, objective)
+            wire.put_varint(r.out, value)
+            r.out.extend(&[0, 0])
+        } else {
+            r.out.push(if objective.len() > 0 { 1 } else { 0 })
+            if objective.len() > 0 { wire.put_string(r.out, objective) }
+        }
+    }
+}

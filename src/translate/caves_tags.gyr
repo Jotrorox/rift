@@ -1,0 +1,130 @@
+// A fixed sequence of tag lists became a keyed registry map in 1.17.
+// Preserve backend tag membership and add names introduced in a newer
+// vanilla report only when the backend has not defined them.
+use link.Fault
+use str
+use wire
+
+static CAVES_TAG_ORDER: [&[u8]; 5] = [
+    "minecraft:block", "minecraft:item", "minecraft:fluid", "minecraft:entity_type", "minecraft:game_event",
+]
+
+fn caves_tag_defaults(version: i32) -> &[Tag] {
+    match version {
+        735 => &CAVES_TAGS_735[0..CAVES_TAGS_735.len()],
+        755 => &CAVES_TAGS_755[0..CAVES_TAGS_755.len()],
+        756 => &CAVES_TAGS_756[0..CAVES_TAGS_756.len()],
+        757 => &CAVES_TAGS_757[0..CAVES_TAGS_757.len()],
+        _ => &CAVES_TAGS_755[0..0],
+    }
+}
+
+fn caves_registry_name(value: &[u8]) -> usize {
+    for i in 0..5 {
+        let name = CAVES_TAG_ORDER[i]
+        if str.eq(name, value) || str.eq(&name[10..name.len()], value) { return i }
+    }
+    5
+}
+
+fn caves_tag_list(r: &mut Reader, name: &[u8], empty: bool) {
+    let extra = caves_tag_defaults(r.target)
+    let kind = tag_kind(r, name)
+    let start = r.at
+    var names: usize = if empty { 0 } else { count(r) }
+    let pos = reserve(r, start)
+    var given: u64 = 0
+    for _i in 0..names {
+        let key = string(r)
+        for i in 0..extra.len() {
+            if str.eq(key, extra[i].key) || str.eq(key, &extra[i].key[10..extra[i].key.len()]) {
+                given |= 1 << (i as u64)
+            }
+        }
+        let before = r.at
+        let n = count(r)
+        let at = reserve(r, before)
+        // Different newer blocks and entities can share an older
+        // substitute. A tag is a set, so keep the first occurrence.
+        var seen: [u64; 32] = [0; 32]
+        var kept: usize = 0
+        for _j in 0..n {
+            let id = vint(r)
+            if r.bad || id < 0 { r.bad = true; return }
+            let mapped = caves_id(r.source, kind, id)
+            if mapped < 0 { continue }
+            if mapped < 2048 {
+                let word = mapped as usize / 64
+                let bit: u64 = 1 << ((mapped & 63) as u64)
+                if seen[word] & bit != 0 { continue }
+                seen[word] |= bit
+            }
+            wire.put_varint(r.out, mapped)
+            kept += 1
+        }
+        if r.bad { return }
+        r.mark = r.at
+        finish_count(r, at, kept)
+    }
+    if r.bad { return }
+    for i in 0..extra.len() {
+        let tag = &extra[i]
+        if given & (1 << (i as u64)) != 0 || !str.eq(tag.registry, name) { continue }
+        wire.put_string(r.out, tag.key)
+        wire.put_varint(r.out, tag.entries.len() as i32)
+        for j in 0..tag.entries.len() { wire.put_varint(r.out, tag.entries[j]) }
+        names += 1
+    }
+    finish_count(r, pos, names)
+}
+
+fn caves_tags(r: &mut Reader, dest: i32) -> Result<(), Fault> {
+    wire.put_varint(r.out, dest)
+    if r.source >= 756 {
+        for _i in 0..count(r) {
+            let name = string(r)
+            let index = caves_registry_name(name)
+            caves_tag_list(r, if index < 5 { CAVES_TAG_ORDER[index] } else { name }, false)
+            if r.bad { return Err(Fault.Invalid) }
+        }
+        return caves_finish(r)
+    }
+    if r.source < 755 {
+        let keyed = r.target == 755
+        let n: usize = if keyed { 5 } else { 4 }
+        if keyed { wire.put_varint(r.out, n as i32) }
+        for i in 0..n {
+            if keyed { wire.put_string(r.out, CAVES_TAG_ORDER[i]) }
+            caves_tag_list(r, CAVES_TAG_ORDER[i], i == 4)
+            if r.bad { return Err(Fault.Invalid) }
+        }
+        return caves_finish(r)
+    }
+    // Incoming keys may appear in any order and a custom registry may
+    // be interleaved with the four known by the older wire format.
+    var offsets: [usize; 4] = [0; 4]
+    for _i in 0..count(r, 4096) {
+        let index = caves_registry_name(string(r))
+        if index < 4 {
+            if offsets[index] != 0 { return Err(Fault.Invalid) }
+            offsets[index] = r.at
+        }
+        for _j in 0..count(r) {
+            let _ = string(r)
+            for _k in 0..count(r) {
+                let _ = vint(r)
+                if r.bad { return Err(Fault.Invalid) }
+            }
+            if r.bad { return Err(Fault.Invalid) }
+        }
+        if r.bad { return Err(Fault.Invalid) }
+    }
+    if !done(r) { return Err(Fault.Invalid) }
+    for i in 0..4 {
+        r.at = offsets[i]
+        r.mark = r.at
+        caves_tag_list(r, CAVES_TAG_ORDER[i], offsets[i] == 0)
+        if r.bad { return Err(Fault.Invalid) }
+    }
+    Ok(())
+}

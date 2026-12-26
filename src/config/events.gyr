@@ -1,0 +1,48 @@
+// Local observers listen to the producer, never to messages received from
+// the broker. Mark recipients at production time so no event is replayed to
+// a newly loaded interpreter, newly installed observer or recovered worker.
+use exec.event
+
+pub const PLAYER_SUBJECT: &[u8] = "rift.events.players"
+pub struct Notice { pub audience: u32, pub payload: [u8; ..512] }
+const CAPACITY: usize = 128
+static var NOTICES: [Notice; CAPACITY] = [Notice { audience: 0, payload: [] }; CAPACITY]
+static var HEAD: usize = 0
+static var USED: usize = 0
+static var AUDIENCE: u32 = 0
+static var OWNER: u32 = 0
+pub static var EVENT_DROPS: u64 = 0
+
+pub fn observe(id: usize, active: bool) {
+    if id > MAX_COMPONENTS { return }
+    if id == 0 { OWNER = event.me() }
+    let bit = (1 as u32) << (id as u32)
+    if AUDIENCE & bit != 0 {
+        for n in 0..USED { NOTICES[(HEAD + n) % CAPACITY].audience &= ~bit }
+    }
+    if active { AUDIENCE |= bit } else { AUDIENCE &= ~bit }
+}
+
+pub fn observing() -> bool { AUDIENCE != 0 }
+pub fn notices() -> bool { USED != 0 }
+
+pub fn player_event(body: &[u8]) {
+    if AUDIENCE == 0 { return }
+    if USED == CAPACITY || body.len() > 512 { EVENT_DROPS += 1; return }
+    let notice = &mut NOTICES[(HEAD + USED) % CAPACITY]
+    notice.audience = AUDIENCE
+    notice.payload.clear()
+    notice.payload.extend(body)
+    USED += 1
+    event.wake_set(OWNER)
+}
+
+pub fn take_notice() -> Option<Notice> {
+    while USED > 0 {
+        let i = HEAD
+        HEAD = (HEAD + 1) % CAPACITY
+        USED -= 1
+        if NOTICES[i].audience != 0 { return Some(NOTICES[i]) }
+    }
+    None
+}

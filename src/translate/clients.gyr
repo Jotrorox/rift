@@ -1,0 +1,61 @@
+// Compile release patterns when reading the configuration. Only the two
+// relative directions need the eventual destination protocol at login.
+use ids
+use str
+use wire
+
+const NEWER: u64 = 0x8000000000000000
+const OLDER: u64 = 0x4000000000000000
+pub const ALL_CLIENTS: u64 = NEWER | OLDER
+
+fn release_span(name: &[u8]) -> Option<(i32, i32)> {
+    if str.ends_with(name, ".*") || str.ends_with(name, ".x") {
+        if name.len() <= 2 { return None }
+        let prefix = &name[0..name.len() - 2]
+        var low: i32 = 2147483647
+        var high: i32 = 0
+        for i in 0..RELEASES.len() {
+            let label = RELEASES[i].label
+            if wire.equal(label, prefix) || str.starts_with(label, &name[0..name.len() - 1]) {
+                low = low.min(RELEASES[i].protocol)
+                high = high.max(RELEASES[i].protocol)
+            }
+        }
+        if high == 0 { return None }
+        return Some((low, high))
+    }
+    let number = match version(name) { Some(v) => v, None => return None }
+    Some((number, number))
+}
+
+pub fn client_pattern(name: &[u8]) -> Option<u64> {
+    if wire.equal(name, "all") { return Some(ALL_CLIENTS) }
+    if wire.equal(name, "newer") { return Some(NEWER) }
+    if wire.equal(name, "older") { return Some(OLDER) }
+    if wire.equal(name, "none") { return Some(0) }
+    let n = name.len()
+    if str.starts_with(name, ">=") || str.starts_with(name, "<=") {
+        let (low, high) = match release_span(&name[2..n]) { Some(v) => v, None => return None }
+        if name[0] == b'>' { return Some(ids.protocol_mask(low, 2147483647)) }
+        return Some(ids.protocol_mask(0, high))
+    }
+    if str.ends_with(name, "+") {
+        let (low, _) = match release_span(&name[0..n - 1]) { Some(v) => v, None => return None }
+        return Some(ids.protocol_mask(low, 2147483647))
+    }
+    if let Some(at) = str.find(name, b'-') {
+        let (low, _) = match release_span(&name[0..at]) { Some(v) => v, None => return None }
+        let (_, high) = match release_span(&name[at + 1..n]) { Some(v) => v, None => return None }
+        if high < low { return None }
+        return Some(ids.protocol_mask(low, high))
+    }
+    let (low, high) = match release_span(name) { Some(v) => v, None => return None }
+    Some(ids.protocol_mask(low, high))
+}
+
+pub fn accepts(clients: u64, client: i32, backend: i32) -> bool {
+    if client == backend { return ids.find(client).is_some() }
+    let direction = if client > backend { NEWER } else { OLDER }
+    if clients & direction == 0 && clients & ids.protocol_mask(client, client) == 0 { return false }
+    supports(client, backend)
+}

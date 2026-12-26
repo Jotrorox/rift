@@ -1,0 +1,166 @@
+use encoding.num
+use wire
+
+fn wild_x(position: i64) -> i32 { (position >> 38) as i32 }
+fn wild_y(position: i64) -> i32 { ((position << 52) >> 52) as i32 }
+fn wild_z(position: i64) -> i32 { ((position << 26) >> 38) as i32 }
+
+fn wild_pack(x: i32, y: i32, z: i32) -> i64 {
+    ((x as i64 & 67108863) << 38) | ((z as i64 & 67108863) << 12) | (y as i64 & 4095)
+}
+
+fn wild_put_long(out: &mut [u8; >..], value: i64) {
+    put_bits(out, (value >> 32) as u32)
+    put_bits(out, value as u32)
+}
+
+fn wild_center(out: &mut [u8; >..], position: i64, offset: f64) {
+    wild_put_long(out, num.to_bits(wild_x(position) as f64 + offset) as i64)
+    wild_put_long(out, num.to_bits(wild_y(position) as f64 + offset) as i64)
+    wild_put_long(out, num.to_bits(wild_z(position) as f64 + offset) as i64)
+}
+
+// Entity types in the 1.18.2 registry that do not use Spawn Mob.
+fn wild_living(id: i32) -> bool {
+    match id {
+        0 | 2 | 7 | 16 | 19 | 24 | 25 | 26 | 27 | 28 | 32 | 41 | 42 | 43 | 44 | 45 | 47 | 49 => false,
+        50 | 51 | 52 | 53 | 54 | 55 | 56 | 60 | 69 | 76 | 81 | 83 | 84 | 89 | 90 | 91 | 92 | 93 | 104 | 112 => false,
+        _ => true,
+    }
+}
+
+fn wild_classic_spawn(t: &mut State, r: &mut Reader, mob: bool) {
+    let entity = vint(r)
+    skip(r, 16)
+    let header = r.at
+    let original = vint(r)
+    let kind = wild_id(r.source, r.target, WILD_ENTITY, original)
+    let coords = r.at
+    let x = num.from_bits(wild_i64(r) as u64)
+    let y = num.from_bits(wild_i64(r) as u64)
+    let z = num.from_bits(wild_i64(r) as u64)
+    let one = byte(r)
+    let two = byte(r)
+    let pitch = if mob { two } else { one }
+    let yaw = if mob { one } else { two }
+    let head = if mob || r.source == 759 { byte(r) } else { yaw }
+    var data = if mob { 0 } else if r.source == 758 { int32(r) } else { vint(r) }
+    let velocity = r.at
+    skip(r, 6)
+    if !done(r) { return }
+    r.mark = r.at
+    if kind < 0 { return }
+    wild_track(t, r, entity, original)
+    if r.target == 758 && kind == 60 {
+        if !(x >= -33554432.0 && x < 33554432.0 && z >= -33554432.0 && z < 33554432.0 && y >= -2048.0 && y < 2048.0) {
+            r.bad = true
+            return
+        }
+        let position = wild_pack(x.floor() as i32, y.floor() as i32, z.floor() as i32)
+        // The next metadata packet carries the motive. Keep a complete
+        // legacy packet with its one-byte variant slot still unset.
+        t.brew = entity
+        t.deferred.clear()
+        t.deferred.push(wild_packet(758, true, 112) as u8)
+        t.deferred.extend(&r.bytes[0..header])
+        t.deferred.push(0)
+        for i in 0..8 { t.deferred.push((position >> ((7 - i) * 8) as i32) as u8) }
+        t.deferred.push(match data {
+            4 => 1,
+            2 => 2,
+            5 => 3,
+            _ => 0,
+        })
+        return
+    }
+    let living = r.target == 758 && wild_living(kind)
+    wire.put_varint(r.out, wild_packet(r.target, true, if living { 111 } else { 1 }))
+    r.out.extend(&r.bytes[0..header])
+    wire.put_varint(r.out, kind)
+    r.out.extend(&r.bytes[coords..coords + 24])
+    if (r.source == 758 && original == 27) || (r.source == 759 && original == 29) {
+        data = wild_id(r.source, r.target, WILD_STATE, data).max(0)
+    }
+    if r.target == 759 {
+        r.out.extend(&[pitch, yaw, head])
+        wire.put_varint(r.out, data)
+    } else if living {
+        r.out.extend(&[yaw, pitch, head])
+    } else {
+        r.out.extend(&[pitch, yaw])
+        put_bits(r.out, data as u32)
+    }
+    r.out.extend(&r.bytes[velocity..r.at])
+}
+
+fn wild_painting(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    let entity = vint(r)
+    skip(r, 16)
+    let header = r.at
+    let variant = wild_id(758, 759, WILD_PAINTING, vint(r)).max(0)
+    let pos = wild_i64(r)
+    let direction = byte(r)
+    if !done(r) || direction > 3 { r.bad = true; return }
+    r.mark = r.at
+    untrack(t, entity)
+    wire.put_varint(r.out, wild_packet(759, true, 1))
+    r.out.extend(&r.bytes[0..header])
+    r.out.push(63)
+    wild_center(r.out, pos, 0.0)
+    let faces: [u8; 4] = [3, 4, 2, 5]
+    r.out.extend(&[0, 0, 0, faces[direction as usize], 0, 0, 0, 0, 0, 0])
+    cuts.push(r.out.len())
+    wire.put_varint(r.out, wild_packet(759, true, 82))
+    wire.put_varint(r.out, entity)
+    r.out.extend(&[8, 22])
+    wire.put_varint(r.out, variant)
+    r.out.push(255)
+}
+
+// A server can omit metadata entirely for a default painting. Spawn it
+// before the next packet either way. The regular metadata path forwards
+// other entries on the same entity after removing the variant.
+fn wild_finish_art(t: &mut State, metadata: bool, packet: &mut [u8], out: &mut [u8; >..]) {
+    if metadata {
+        var scan = reader(packet, 759, 758, out)
+        scan.suppress = true
+        if vint(&mut scan) == t.brew {
+            while !scan.bad {
+                let slot = byte(&mut scan)
+                if slot == 255 { break }
+                let kind = wild_serializer(759, vint(&mut scan))
+                if kind < 0 { break }
+                if slot == 8 && kind == 24 {
+                    let variant = wild_id(759, 758, WILD_PAINTING, vint(&mut scan))
+                    if variant >= 0 && variant < 128 { t.deferred[t.deferred.len() - 10] = variant as u8 }
+                    break
+                }
+                wild_meta_value(&mut scan, kind, WILD_ART, slot)
+            }
+        }
+    }
+    out.extend(&t.deferred)
+    t.deferred.clear()
+    t.brew = -1
+}
+
+fn wild_signal(r: &mut Reader) {
+    let origin = wild_i64(r)
+    let start = r.at
+    let target = wild_key(string(r))
+    let point = r.at
+    let block = wild_equal(target, "block")
+    if block { skip(r, 8) } else if wild_equal(target, "entity") { let _ = vint(r) } else { r.bad = true }
+    let destination = r.at
+    let _ = vint(r)
+    if !done(r) || point > destination { return }
+    r.mark = r.at
+    wire.put_varint(r.out, wild_packet(759, true, 38))
+    r.out.extend(&[40, 0])
+    wild_center(r.out, origin, 0.5)
+    for _i in 0..4 { put_bits(r.out, 0) }
+    put_bits(r.out, 1)
+    r.out.extend(&r.bytes[start..destination])
+    if !block { put_bits(r.out, 0) }
+    r.out.extend(&r.bytes[destination..r.at])
+}

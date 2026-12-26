@@ -1,0 +1,196 @@
+// These releases use a presence flag, VarInt item, count byte and
+// optional named NBT. The NBT is deliberately kept intact on clicks.
+fn wild_stack(r: &mut Reader) {
+    if !flag(r) { return }
+    let _ = wild_map(r, WILD_ITEM)
+    skip(r, 1)
+    nbt(r, true)
+}
+
+fn wild_merchant(r: &mut Reader) {
+    let _ = vint(r)
+    let pos = r.at
+    let size = if r.source >= 759 { count(r) } else { byte(r) as usize }
+    if r.target == 758 {
+        if size > 255 {
+            r.bad = true
+            return
+        }
+        replace(r, pos, &[size as u8])
+    } else if r.source == 758 { replace_id(r, pos, size as i32) }
+    for _i in 0..size {
+        wild_stack(r)
+        wild_stack(r)
+        // The extra "has second cost" bit disappeared in 1.19.
+        let second = r.at
+        if r.source == 758 {
+            if flag(r) {
+                replace(r, second, "")
+                wild_stack(r)
+            }
+        } else {
+            if r.target == 758 && second < r.end && r.bytes[second] == 1 { replace(r, second, &[1]) }
+            wild_stack(r)
+        }
+        let _ = flag(r)
+        skip(r, 24)
+        if r.bad { return }
+    }
+    let _ = vint(r)
+    let _ = vint(r)
+    let _ = flag(r)
+    let _ = flag(r)
+}
+
+fn wild_inventory(r: &mut Reader, kind: i32) {
+    match kind {
+        18 | 20 => {
+            skip(r, 1)
+            let _ = vint(r)
+            if kind == 18 {
+                for _i in 0..count(r) {
+                    wild_stack(r)
+                    if r.bad { return }
+                }
+            } else { skip(r, 2) }
+            wild_stack(r)
+        }
+        21 => {
+            let _ = wild_map(r, WILD_ITEM)
+            let _ = vint(r)
+        }
+        42 => wild_merchant(r),
+        85 => {
+            let _ = vint(r)
+            while !r.bad {
+                let key = byte(r)
+                if (key & 127) >= 6 {
+                    r.bad = true
+                    return
+                }
+                wild_stack(r)
+                if (key & 128) == 0 { return }
+            }
+        }
+        _ => { r.bad = true }
+    }
+}
+
+fn wild_advancements(r: &mut Reader) {
+    let _ = flag(r)
+    for _i in 0..count(r) {
+        let _ = string(r)
+        if flag(r) { let _ = string(r) }
+        if flag(r) {
+            let _ = string(r, 262144)
+            let _ = string(r, 262144)
+            wild_stack(r)
+            let _ = vint(r)
+            if (int32(r) & 1) != 0 { let _ = string(r) }
+            skip(r, 8)
+        }
+        wild_strings(r)
+        for _g in 0..count(r) {
+            wild_strings(r)
+            if r.bad { return }
+        }
+        wild_bit(r, r.source >= 763, r.target >= 763, false)
+        if r.bad { return }
+    }
+    wild_strings(r)
+    for _i in 0..count(r) {
+        let _ = string(r)
+        for _j in 0..count(r) {
+            let _ = string(r)
+            if flag(r) { skip(r, 8) }
+            if r.bad { return }
+        }
+        if r.bad { return }
+    }
+}
+
+fn wild_ingredient(r: &mut Reader) {
+    for _i in 0..count(r) {
+        wild_stack(r)
+        if r.bad { return }
+    }
+}
+
+fn wild_category(r: &mut Reader, cooking: bool) {
+    let pos = r.at
+    if r.source >= 761 {
+        let _ = vint(r)
+        if r.target < 761 { replace(r, pos, "") }
+    } else if r.target >= 761 {
+        // The miscellaneous tabs have different category numbers.
+        replace_id(r, pos, if cooking { 2 } else { 3 })
+    }
+}
+
+fn wild_recipe(r: &mut Reader, name: &[u8]) {
+    if wild_equal(name, "crafting_shaped") || wild_equal(name, "crafting_shapeless") {
+        let shaped = wild_equal(name, "crafting_shaped")
+        var cells: usize = 0
+        if shaped {
+            let w = count(r)
+            let h = count(r)
+            if w == 0 || h == 0 || h > (r.end - r.at) / w {
+                r.bad = true
+                return
+            }
+            cells = w * h
+        }
+        let _ = string(r)
+        wild_category(r, false)
+        if !shaped { cells = count(r) }
+        for _i in 0..cells {
+            wild_ingredient(r)
+            if r.bad { return }
+        }
+        wild_stack(r)
+        if shaped { wild_bit(r, r.source >= 762, r.target >= 762, true) }
+    } else if wild_equal(name, "smelting") || wild_equal(name, "blasting") || wild_equal(name, "smoking") || wild_equal(name, "campfire_cooking") {
+        let _ = string(r)
+        wild_category(r, true)
+        wild_ingredient(r)
+        wild_stack(r)
+        skip(r, 4)
+        let _ = vint(r)
+    } else if wild_equal(name, "stonecutting") {
+        let _ = string(r)
+        wild_ingredient(r)
+        wild_stack(r)
+    } else if wild_equal(name, "smithing") || wild_equal(name, "smithing_transform") || wild_equal(name, "smithing_trim") {
+        if !wild_equal(name, "smithing") { wild_ingredient(r) }
+        wild_ingredient(r)
+        wild_ingredient(r)
+        if !wild_equal(name, "smithing_trim") { wild_stack(r) }
+    } else if wild_equal(name, "crafting_decorated_pot") || name.len() > 17 && wild_equal(&name[0..17], "crafting_special_") {
+        wild_category(r, false)
+    } else {
+        // An unknown recipe has no byte length. Continuing here would
+        // interpret arbitrary ingredient bytes as the next recipe.
+        r.bad = true
+    }
+}
+
+fn wild_recipes(r: &mut Reader) {
+    let pos = r.at
+    let n = count(r)
+    let size = reserve(r, pos)
+    var kept: usize = 0
+    for _i in 0..n {
+        let start = r.at
+        let name = wild_key(string(r))
+        let _ = string(r)
+        let requires_template = wild_equal(name, "smithing_transform") || wild_equal(name, "smithing_trim")
+        let drop = r.target >= 763 && wild_equal(name, "smithing") || r.target < 762 && (requires_template || wild_equal(name, "crafting_decorated_pot"))
+        if drop { flush_to(r, start) }
+        r.suppress = drop
+        wild_recipe(r, name)
+        r.suppress = false
+        if r.bad { return }
+        if drop { r.mark = r.at } else { kept += 1 }
+    }
+    finish_count(r, size, kept)
+}

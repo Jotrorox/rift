@@ -1,0 +1,130 @@
+use str
+use translate
+use wire
+
+fn nether_join(out: &mut [u8; >..], newer: bool) {
+    out.extend(&[if newer { 37 } else { 38 }, 0, 0, 0, 42, 1])
+    if newer {
+        out.extend(&[255, 1])
+        wire.put_string(out, "rift:hot_world")
+        out.extend(&[10, 0, 0])
+        tag(out, 9, "dimension")
+        out.push(10)
+        num(out, 1)
+        text_tag(out, "name", "rift:warm")
+        tag(out, 1, "ultrawarm")
+        out.extend(&[1, 0, 0])
+        wire.put_string(out, "rift:warm")
+        wire.put_string(out, "rift:hot_world")
+    } else { num(out, -1) }
+    out.extend(&[0, 0, 0, 0, 0, 0, 0, 8, 24])
+    if !newer { wire.put_string(out, "flat") }
+    out.extend(&[6, 0, 1])
+    if newer { out.extend(&[0, 1]) }
+}
+
+fn nether_respawn(out: &mut [u8; >..], modern: bool, dim: i32, keep: bool) {
+    if modern {
+        out.push(58)
+        wire.put_string(out, "rift:warm")
+        wire.put_string(out, "rift:hotter_world")
+    } else {
+        out.push(59)
+        num(out, dim)
+    }
+    out.extend(&[0, 0, 0, 0, 0, 0, 0, 9, 0])
+    if modern { out.extend(&[255, 0, 0, if keep { 1 } else { 0 }]) } else { wire.put_string(out, "default") }
+}
+
+fn nether_attribute(out: &mut [u8; >..], modern: bool, value: u8) {
+    out.extend(&[if modern { 88 } else { 89 }, 42, 0, 0, 0, 1])
+    wire.put_string(out, if modern { "minecraft:generic.max_health" } else { "generic.maxHealth" })
+    out.extend(&[64, value, 0, 0, 0, 0, 0, 0, 0])
+}
+
+#[test]
+fn nether_named_world_and_kept_attributes() {
+    var down = translate.new(578, 735)
+    var join: [u8; >..] = []
+    var legacy: [u8; >..] = []
+    nether_join(&mut join, true)
+    nether_join(&mut legacy, false)
+    check(&mut down, true, &join, &legacy)
+    for i in 0..2 {
+        var before: [u8; >..] = []
+        var after: [u8; >..] = []
+        nether_attribute(&mut before, true, 60 + i as u8)
+        nether_attribute(&mut after, false, 60 + i as u8)
+        check(&mut down, true, &before, &after)
+    }
+    var respawn: [u8; >..] = []
+    nether_respawn(&mut respawn, true, -1, true)
+    var expected: [u8; >..] = []
+    // Both names use the same dimension type. Force the old client
+    // through the overworld to unload its previous terrain.
+    nether_respawn(&mut expected, false, 0, false)
+    let one = expected.len()
+    nether_respawn(&mut expected, false, -1, false)
+    let two = expected.len()
+    nether_attribute(&mut expected, false, 61)
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut down, &respawn, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 2 && cuts[0] == one && cuts[1] == two)
+    assert(str.eq(&out, &expected))
+    var clear: [u8; >..] = []
+    nether_respawn(&mut clear, true, -1, false)
+    check(&mut down, true, &clear, &expected[one..two])
+    check(&mut down, true, &respawn, &expected[one..two])
+}
+
+#[test]
+fn nether_dimension_codec_round_trip() {
+    var up = translate.new(735, 578)
+    var down = translate.new(578, 735)
+    var legacy: [u8; >..] = []
+    nether_join(&mut legacy, false)
+    var modern: [u8; >..] = []
+    translate.rewrite(&mut up, &legacy, true, translate.PLAY, &mut modern).unwrap()
+    assert(modern.len() > 400 && modern[0] == 37 && modern[6] == 255 && modern[7] == 3)
+    assert(str.contains(&modern, "minecraft:the_nether") && str.contains(&modern, "ultrawarm"))
+    check(&mut down, true, &modern, &legacy)
+    reject(&mut up, true, &legacy[0..legacy.len() - 1])
+    reject(&mut down, true, &modern[0..modern.len() - 1])
+}
+
+#[test]
+fn nether_tag_membership_and_light_masks() {
+    var up = translate.new(735, 578)
+    var down = translate.new(578, 735)
+    var tags: [u8; >..] = []
+    translate.rewrite(&mut up, &[92, 0, 0, 0, 0], true, translate.PLAY, &mut tags).unwrap()
+    assert(tags.len() > 300 && tags[0] == 91)
+    assert(str.contains(&tags, "minecraft:guarded_by_piglins"))
+    check(&mut down, true, &[91, 1, 1, 120, 1, 35, 1, 1, 121, 2, 14, 14, 0, 0],
+        &[92, 1, 1, 120, 1, 34, 1, 1, 121, 1, 12, 0, 0])
+    check(&mut up, true, &[37, 2, 4, 0, 0, 1, 1], &[36, 2, 4, 1, 0, 0, 1, 1])
+    check(&mut down, true, &[36, 2, 4, 0, 0, 0, 1, 1], &[37, 2, 4, 0, 0, 1, 1])
+    reject(&mut up, true, &[37, 2, 4, 1, 0, 1, 0])
+    reject(&mut down, true, &[36, 2, 4, 0, 0, 1, 0, 0, 2, 1, 2])
+}
+
+fn nether_column(out: &mut [u8; >..], modern: bool) {
+    out.extend(&[if modern { 33 } else { 34 }, 0, 0, 0, 1, 0, 0, 0, 2, 1])
+    if modern { out.push(1) }
+    out.extend(&[0, 10, 0, 0, 0])
+    for _i in 0..1024 { num(out, if modern { 173 } else { 8 }) }
+    out.extend(&[0, 0])
+}
+
+#[test]
+fn nether_new_biome_and_short_column() {
+    var down = translate.new(578, 735)
+    var old: [u8; >..] = []
+    var modern: [u8; >..] = []
+    nether_column(&mut old, false)
+    nether_column(&mut modern, true)
+    check(&mut down, true, &modern, &old)
+    reject(&mut down, true, &modern[0..modern.len() - 1])
+    reject(&mut down, true, &modern[0..modern.len() - 4095])
+}

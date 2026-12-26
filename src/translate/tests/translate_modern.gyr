@@ -1,0 +1,284 @@
+use presentation.catalog
+use str
+use translate
+use wire
+
+fn item_or_fallback(source: i32, target: i32, id: i32) -> i32 {
+    if let Some(mapped) = catalog.remap_item(source, target, id) { return mapped }
+    let name = catalog.item_name(source, id).unwrap()
+    if str.eq(name, "music_disc_lava_chicken") { return catalog.item_id(target, "music_disc_creator").unwrap() }
+    if str.eq(name, "music_disc_tears") { return catalog.item_id(target, "music_disc_pigstep").unwrap() }
+    if str.eq(name, "dried_ghast") { return catalog.item_id(target, "heavy_core").unwrap() }
+    if str.eq(name, "happy_ghast_spawn_egg") { return catalog.item_id(target, "ghast_spawn_egg").unwrap() }
+    assert(str.ends_with(name, "_harness"))
+    catalog.item_id(target, "saddle").unwrap()
+}
+
+#[test]
+fn translation_all_vanilla_items() {
+    // Cross-check every arithmetic range against the independent catalog.
+    for source in 770..773 {
+        for target in 770..773 {
+            if source == target { continue }
+            var t = translate.new(target, source)
+            var slots: [u8; >..] = [18, 0, 0]
+            var converted: [u8; >..] = [18, 0, 0]
+            let n: i32 = if source == 770 { 1396 } else if source == 771 { 1415 } else { 1416 }
+            wire.put_varint(&mut slots, n)
+            wire.put_varint(&mut converted, n)
+            for i in 0..n {
+                slots.push(1)
+                wire.put_varint(&mut slots, i)
+                slots.extend(&[0, 0])
+                converted.push(1)
+                wire.put_varint(&mut converted, item_or_fallback(source, target, i))
+                converted.extend(&[0, 0])
+            }
+            slots.push(0)
+            converted.push(0)
+            check_translation(&mut t, true, &slots, &converted)
+        }
+    }
+}
+
+fn assert_pair(t: &mut translate.State, down: bool, phase: u8, packet: &[u8], first: &[u8], second: &[u8]) {
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(t, packet, down, phase, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == first.len())
+    assert(str.eq(&out[0..cuts[0]], first))
+    assert(str.eq(&out[cuts[0]..out.len()], second))
+}
+
+#[test]
+fn translation_player_input_and_ids() {
+    var up = translate.new(772, 770)
+    var down = translate.new(770, 771)
+    check_translation(&mut up, true, &[43, 0, 0, 1, 1], &[43, 0, 0, 1, 1])
+    check_translation(&mut up, false, &[27, 0, 0, 0, 0, 0, 0, 0, 1], &[26, 0, 0, 0, 0, 0, 0, 0, 1])
+    assert_pair(&mut up, false, translate.PLAY, &[42, 32], &[41, 32], &[40, 129, 2, 0, 0])
+    check_translation(&mut up, false, &[42, 33], &[41, 33])
+    assert_pair(&mut up, false, translate.PLAY, &[42, 1], &[41, 1], &[40, 129, 2, 1, 0])
+    check_translation(&mut up, false, &[41, 1, 0, 2], &[40, 1, 2, 2])
+    check_translation(&mut down, false, &[40, 1, 0, 2], &[])
+    check_translation(&mut down, false, &[40, 1, 1, 2], &[])
+    check_translation(&mut down, false, &[40, 1, 8, 2], &[41, 1, 6, 2])
+    check_translation(&mut down, false, &[63, 1], &[64, 1])
+    check_translation(&mut up, false, &[65, 1], &[])
+    var cmd: [u8; >..] = [5]
+    wire.put_string(&mut cmd, "gamemode spectator")
+    check_translation(&mut up, false, &[4, 3], &cmd)
+    check_translation(&mut down, true, &[131, 1, 1], &[])
+    reject_translation(&mut up, false, &[42, 128])
+    reject_translation(&mut down, false, &[40, 1, 9, 2])
+    reject_translation(&mut up, false, &[4, 4])
+    reject_translation(&mut down, false, &[3, 4])
+    reject_translation(&mut up, true, &[10, 3, 2])
+}
+
+#[test]
+fn translation_command_parsers() {
+    var up = translate.new(772, 770)
+    var down = translate.new(770, 771)
+    let old: [u8; ..48] = [16, 5, 0, 4, 1, 2, 3, 4, 6, 0, 1, 65, 30, 1, 6, 0, 1, 66, 42, 0, 0, 0, 1, 6, 0, 1, 67, 47, 1, 88, 6, 0, 1, 68, 54, 0]
+    let new: [u8; ..48] = [16, 5, 0, 4, 1, 2, 3, 4, 6, 0, 1, 65, 31, 1, 6, 0, 1, 66, 43, 0, 0, 0, 1, 6, 0, 1, 67, 48, 1, 88, 6, 0, 1, 68, 56, 0]
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut down, true, &[16, 3, 0, 2, 1, 2, 38, 0, 1, 65, 17, 6, 0, 1, 66, 55, 0], &[16, 3, 0, 2, 1, 2, 6, 0, 1, 65, 16, 6, 0, 1, 66, 35, 0])
+    for i in 0..new.len() { reject_translation(&mut down, true, &new[0..i]) }
+    reject_translation(&mut down, true, &[16, 1, 0, 1, 1, 0])
+    reject_translation(&mut down, true, &[16, 1, 6, 0, 1, 65, 57, 0])
+}
+
+fn spawn_body(packet: &mut [u8; >..], entity: i32, kind: i32, value: i32) {
+    packet.push(1)
+    wire.put_varint(packet, entity)
+    let uuid: [u8; 16] = [0; 16]
+    packet.extend(&uuid)
+    wire.put_varint(packet, kind)
+    let location: [u8; 27] = [0; 27]
+    packet.extend(&location)
+    wire.put_varint(packet, value)
+    packet.extend(&[0, 0, 0, 0, 0, 0])
+}
+
+#[test]
+fn translation_modern_entities() {
+    var up = translate.new(771, 770)
+    var down = translate.new(770, 772)
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    spawn_body(&mut old, 3, 70, 5)
+    spawn_body(&mut new, 3, 71, 5)
+    assert_pair(&mut up, true, translate.PLAY, &old, &new, &[92, 3, 8, 12, 5, 255])
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut up, true, &[92, 3, 8, 7, 0, 9, 1, 5, 255], &[92, 3, 9, 7, 0, 10, 1, 5, 255])
+    check_translation(&mut down, true, &[92, 3, 8, 12, 5, 9, 7, 0, 10, 1, 5, 255], &[92, 3, 8, 7, 0, 9, 1, 5, 255])
+    check_translation(&mut up, true, &[70, 1, 3], &[70, 1, 3])
+    check_translation(&mut up, true, &[92, 3, 8, 7, 0, 255], &[92, 3, 8, 7, 0, 255])
+    var happy: [u8; >..] = []
+    var ghast: [u8; >..] = []
+    spawn_body(&mut happy, 3, 56, 0)
+    spawn_body(&mut ghast, 3, 55, 0)
+    check_translation(&mut down, true, &happy, &ghast)
+    check_translation(&mut down, true, &[92, 3, 15, 0, 0, 16, 8, 1, 17, 8, 0, 18, 8, 1, 255], &[92, 3, 15, 0, 0, 255])
+    var falling: [u8; >..] = []
+    var target: [u8; >..] = []
+    spawn_body(&mut falling, 4, 49, 16380)
+    spawn_body(&mut target, 4, 49, 16412)
+    check_translation(&mut up, true, &falling, &target)
+    check_translation(&mut down, true, &target, &falling)
+    for i in 0..falling.len() { reject_translation(&mut up, true, &falling[0..i]) }
+}
+
+#[test]
+fn translation_components_resize() {
+    var up = translate.new(772, 770)
+    var down = translate.new(770, 772)
+    // An equippable item contains a holder set of entity IDs. The new
+    // shearing fields belong inside the creative component byte count.
+    let old: [u8; ..48] = [54, 0, 36, 1, 1, 1, 0, 28, 12, 0, 1, 0, 0, 1, 3, 55, 56, 1, 1, 1, 0]
+    let new: [u8; ..48] = [55, 0, 36, 1, 1, 1, 0, 28, 15, 0, 1, 0, 0, 1, 3, 55, 57, 1, 1, 1, 0, 0, 146, 10]
+    check_translation(&mut down, false, &old, &new)
+    check_translation(&mut up, false, &new, &old)
+    // New display field for an attribute and a changed attribute ID.
+    let prev: [u8; ..48] = [54, 0, 36, 1, 1, 1, 0, 13, 14, 1, 8, 1, 97, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let now: [u8; ..48] = [55, 0, 36, 1, 1, 1, 0, 13, 15, 1, 9, 1, 97, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    check_translation(&mut down, false, &prev, &now)
+    check_translation(&mut up, false, &now, &prev)
+    check_translation(&mut up, false, &[55, 0, 36, 1, 1, 1, 0, 13, 15, 1, 8, 1, 97, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[54, 0, 36, 1, 1, 1, 0, 13, 1, 0])
+    // Width shrinks for the dried ghast ID inside a nested stack.
+    check_translation(&mut up, false, &[55, 0, 36, 1, 1, 1, 0, 66, 6, 1, 1, 235, 4, 0, 0], &[54, 0, 36, 1, 1, 1, 0, 66, 5, 1, 1, 87, 0, 0])
+    check_translation(&mut down, true, &[124, 1, 2, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[124, 1, 1, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    for i in 0..new.len() { reject_translation(&mut up, false, &new[0..i]) }
+}
+
+#[test]
+fn translation_ghast_sounds() {
+    var up = translate.new(772, 770)
+    var down = translate.new(770, 772)
+    var old: [u8; >..] = [109]
+    var new: [u8; >..] = [109]
+    wire.put_varint(&mut old, 925) // Creator
+    wire.put_varint(&mut new, 950)
+    let tail: [u8; 18] = [0; 18]
+    old.extend(&tail)
+    new.extend(&tail)
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut down, true, &[112, 1, 10], &[112, 1, 0])
+    reject_translation(&mut up, true, &[112, 1, 10])
+    check_translation(&mut down, true, &[89, 1, 1, 1, 0, 71, 223, 5], &[89, 1, 1, 1, 0, 71, 71])
+    check_translation(&mut up, true, &[89, 1, 1, 1, 0, 71, 208, 9], &[89, 1, 1, 1, 0, 71, 210, 3])
+}
+
+fn chunk_packet(out: &mut [u8; >..], version: i32) {
+    // All three palette kinds and a non-empty heightmap. A state ID
+    // crosses the 2-byte VarInt boundary, changing the section byte count.
+    out.extend(&[39, 0, 0, 1, 1, 0, 0, 1, 2, 1, 4, 1, 0, 1, 2, 3, 4, 5, 6, 7])
+    var sections: [u8; >..] = [16, 0, 0]
+    let id: i32 = if version == 770 { 16380 } else { 16412 }
+    wire.put_varint(&mut sections, id)
+    sections.extend(&[0, 26, 16, 0, 4, 2, 0])
+    wire.put_varint(&mut sections, id)
+    for _i in 0..2048 { sections.push(17) }
+    sections.extend(&[1, 2, 30, 31, 255, 255, 255, 255, 255, 255, 255, 255])
+    sections.extend(&[16, 0, 15])
+    let packed = (id as u64) | ((id as u64) << 15) | ((id as u64) << 30) | ((id as u64) << 45)
+    for _i in 0..1024 {
+        for j in (0..8).rev() { sections.push((packed >> ((j * 8) as u64)) as u8) }
+    }
+    sections.extend(&[0, 19])
+    // 1.21.5 sizes containers as if the long counts were written.
+    if version == 770 { sections.extend(&[0, 0, 0, 0, 0, 0, 0, 0]) }
+    wire.put_varint(out, sections.len() as i32)
+    out.extend(&sections)
+    out.extend(&[0, 0, 0, 0, 0, 0, 0]) // no block entities or light sections
+}
+
+#[test]
+fn translation_modern_chunks() {
+    var up = translate.new(771, 770)
+    var down = translate.new(770, 771)
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    chunk_packet(&mut old, 770)
+    chunk_packet(&mut new, 771)
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    for i in 0..40 { reject_translation(&mut up, true, &old[0..i]) }
+    reject_translation(&mut up, true, &old[0..old.len() - 9])
+    reject_translation(&mut up, true, &[39, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 15, 0])
+    reject_translation(&mut down, true, &[39, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 255, 0])
+    check_translation(&mut up, true, &[8, 0, 1, 2, 3, 4, 5, 6, 7, 252, 127], &[8, 0, 1, 2, 3, 4, 5, 6, 7, 156, 128, 1])
+    check_translation(&mut down, true, &[8, 0, 1, 2, 3, 4, 5, 6, 7, 130, 108], &[8, 0, 1, 2, 3, 4, 5, 6, 7, 222, 216, 1])
+    check_translation(&mut down, true, &[8, 0, 1, 2, 3, 4, 5, 6, 7, 131, 108], &[8, 0, 1, 2, 3, 4, 5, 6, 7, 223, 216, 1])
+    check_translation(&mut up, true, &[7, 0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 203, 5], &[7, 0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 204, 5])
+    var old_changes: [u8; >..] = [77, 0, 1, 2, 3, 4, 5, 6, 7, 2, 127]
+    var new_changes: [u8; >..] = [77, 0, 1, 2, 3, 4, 5, 6, 7, 2, 127]
+    wire.put_varint(&mut old_changes, (13826 << 12) | 4094)
+    wire.put_varint(&mut new_changes, (13858 << 12) | 4094)
+    check_translation(&mut up, true, &old_changes, &new_changes)
+    check_translation(&mut down, true, &new_changes, &old_changes)
+    check_translation(&mut up, true, &[40, 0, 0, 7, 209, 0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 63, 252, 1], &[40, 0, 0, 7, 209, 0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 64, 28, 1])
+}
+
+fn dimension_packet(out: &mut [u8; >..], modern: bool) {
+    out.push(7)
+    wire.put_string(out, "minecraft:dimension_type")
+    out.push(2)
+    wire.put_string(out, "custom:island")
+    out.extend(&[1, 10, 8])
+    nbt_s(out, "effects")
+    nbt_s(out, "minecraft:overworld")
+    if modern {
+        out.push(3)
+        nbt_s(out, "cloud_height")
+        out.extend(&[0, 0, 0, 192])
+    }
+    out.push(0)
+    wire.put_string(out, "minecraft:the_end")
+    out.extend(&[1, 10, 0])
+}
+
+#[test]
+fn translation_cloud_height_and_dialogs() {
+    var up = translate.new(771, 770)
+    var down = translate.new(770, 771)
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    dimension_packet(&mut old, false)
+    dimension_packet(&mut new, true)
+    var output: [u8; >..] = []
+    translate.rewrite(&mut up, &old, true, translate.CONFIG, &mut output).unwrap()
+    assert(str.eq(&output, &new))
+    var reverse: [u8; >..] = []
+    translate.rewrite(&mut down, &new, true, translate.CONFIG, &mut reverse).unwrap()
+    assert(str.eq(&reverse, &old))
+
+    var source: [u8; >..] = [13, 1]
+    append_tag(&mut source, "minecraft:item", 800)
+    var tags: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &source, true, translate.CONFIG, &mut tags, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && tags[0] == 7 && tags[cuts[0]] == 13)
+    assert(str.contains(&tags[0..cuts[0]], "minecraft:dialog_list"))
+    assert(str.contains(&tags[0..cuts[0]], "minecraft:server_links"))
+    assert(str.contains(&tags[cuts[0]..tags.len()], "minecraft:happy_ghast_tempt_items"))
+    assert(str.contains(&tags[cuts[0]..tags.len()], "minecraft:quick_actions"))
+    var dropped: [u8; >..] = []
+    translate.rewrite(&mut down, &tags[0..cuts[0]], true, translate.CONFIG, &mut dropped).unwrap()
+    assert(dropped.len() == 0)
+    var done: [u8; >..] = []
+    translate.rewrite(&mut up, &[3], true, translate.CONFIG, &mut done).unwrap()
+    assert(str.eq(&done, &[3]))
+    var stripped: [u8; >..] = []
+    translate.rewrite(&mut down, &tags[cuts[0]..tags.len()], true, translate.CONFIG, &mut stripped).unwrap()
+    assert(!str.contains(&stripped, "minecraft:dialog"))
+    assert(str.contains(&stripped, "minecraft:test"))
+    var again: [u8; >..] = []
+    var boundaries: [usize; >..] = []
+    translate.batch(&mut up, &[3], true, translate.CONFIG, &mut again, &mut boundaries).unwrap()
+    assert(boundaries.len() == 1 && again[boundaries[0]] == 3)
+    assert(str.eq(&again[0..boundaries[0]], &tags[0..cuts[0]]))
+}

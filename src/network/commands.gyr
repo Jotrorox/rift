@@ -1,0 +1,133 @@
+// Serverbound play/configuration inspection. The relay owns the original
+// packet. Drop it only for reserved channels and commands handled here.
+use ids
+use str
+use str.utf8
+use wire
+
+fn equal(a: &[u8], b: &[u8]) -> bool { str.cmp(a, b) == str.Ordering.Equal }
+
+pub struct Line {
+    pub command: bool,
+    pub text: [u8; ..1024],
+    // If Rift consumes the line, send this acknowledgement (including its
+    // packet id) to the current backend. Five signatures plus one rejected
+    // message fit at the vanilla 256-byte signature size.
+    pub ack: [u8; ..2048],
+}
+
+pub struct Suggestion { pub id: i32, pub text: [u8; ..1024] }
+
+pub enum Incoming {
+    Forward,
+    Drop,
+    Brand, // remember the channel and payload for future backends
+    Message(Line),
+    Suggest(Suggestion),
+}
+
+// These fields are real protocol strings. Other length-prefixed fields,
+// notably signatures and framed Join Game packets, contain arbitrary bytes.
+fn text_field(data: &[u8], r: &mut wire.Reader, limit: usize) -> (usize, usize) {
+    let (a, b) = wire.string(data, r, limit)
+    if !r.bad && !utf8.valid(&data[a..b]) { r.bad = true }
+    (a, b)
+}
+
+fn bungee_channel(channel: &[u8]) -> bool {
+    equal(channel, "BungeeCord") || equal(channel, "bungeecord:main")
+}
+
+fn boolean(data: &[u8], r: &mut wire.Reader) -> bool {
+    let v = wire.u8_(data, r)
+    if v > 1 { r.bad = true }
+    v == 1
+}
+
+fn read_message(data: &[u8], r: &mut wire.Reader) {
+    let _ = wire.take(data, r, 16)
+    let _ = wire.string(data, r, 8192) // opaque length-prefixed signature
+}
+
+// 1.19.1/2 acknowledge a list of signatures, 1.19.3+ only a numeric offset.
+// A signature-bearing command or message must reach the backend unchanged,
+// as removing it would break the player's signature chain.
+fn signed_tail(protocol: i32, ack_id: i32, command: bool, data: &[u8], r: &mut wire.Reader, line: &mut Line) -> bool {
+    let _ = wire.take(data, r, 16) // timestamp and salt
+    if command || protocol <= 760 {
+        // Argument signature count for commands, signature byte count for
+        // old chat messages. The only value we intercept in either is 0.
+        if wire.varint(data, r) != 0 { return false }
+    } else if boolean(data, r) {
+        return false
+    }
+    if protocol <= 760 {
+        let _ = boolean(data, r) // signed preview
+        if protocol == 760 {
+            let at = r.at
+            let count = wire.varint(data, r)
+            if count < 0 || count > 5 { return false }
+            for _i in 0..count as usize { read_message(data, r) }
+            if boolean(data, r) { read_message(data, r) }
+            if r.bad || r.at - at > 2047 { return false }
+            line.ack.push(ack_id as u8)
+            line.ack.extend(&data[at..r.at])
+        }
+    } else {
+        let at = r.at
+        let offset = wire.varint(data, r)
+        if r.bad || offset < 0 { return false }
+        if offset != 0 {
+            line.ack.push(ack_id as u8)
+            line.ack.extend(&data[at..r.at])
+        }
+        let _ = wire.take(data, r, if protocol >= 770 { 4 } else { 3 })
+    }
+    !r.bad && r.at == data.len()
+}
+
+pub fn inspect(protocol: i32, packet: &[u8], config_phase: bool) -> Incoming {
+    var r = wire.reader()
+    let id = wire.varint(packet, &mut r)
+    if r.bad || id < 0 { return Incoming.Drop }
+    let payload: i32 = if config_phase { if protocol >= 766 { 2 } else { 1 } } else { play(protocol).to_server }
+    if id == payload {
+        let (a, b) = wire.string(packet, &mut r, 32767)
+        let channel = &packet[a..b]
+        if r.bad || bungee_channel(channel) { return Incoming.Drop }
+        if equal(channel, "minecraft:brand") || equal(channel, "MC|Brand") {
+            let (start, end) = wire.string(packet, &mut r, 32767)
+            if !r.bad && r.at == packet.len() && utf8.valid(&packet[start..end]) { return Incoming.Brand }
+        }
+        return Incoming.Forward
+    }
+    if config_phase { return Incoming.Forward }
+    let mapping = match ids.find(protocol) { Some(c) => c, None => return Incoming.Forward }
+    if protocol >= 761 && id == mapping.settings + 1 {
+        let transaction = wire.varint(packet, &mut r)
+        let (a, b) = wire.string(packet, &mut r, 1024)
+        if r.bad || r.at != packet.len() || !utf8.valid(&packet[a..b]) { return Incoming.Forward }
+        var req = Suggestion { id: transaction, text: [] }
+        req.text.extend(&packet[a..b])
+        return Incoming.Suggest(req)
+    }
+    // A separate unsigned command packet precedes the signed one from
+    // 1.20.5 onwards. The chat packet follows the signed command packet.
+    let signed = mapping.command + (if protocol >= 766 { 1 } else { 0 })
+    var command = id == mapping.command || id == signed
+    if !command && !(protocol >= 759 && id == signed + 1) { return Incoming.Forward }
+    var (a, b) = wire.string(packet, &mut r, 1024)
+    if r.bad || !utf8.valid(&packet[a..b]) { return Incoming.Forward }
+    if protocol < 759 {
+        command = a < b && packet[a] == b'/'
+        if command { a += 1 }
+    }
+    var line = Line { command: command, text: [], ack: [] }
+    if protocol >= 759 && id >= signed {
+        if !signed_tail(protocol, mapping.command - 1, command, packet, &mut r, &mut line) { return Incoming.Forward }
+    } else if r.at != packet.len() {
+        return Incoming.Forward
+    }
+    line.text.extend(&packet[a..b])
+    Incoming.Message(line)
+}

@@ -1,0 +1,152 @@
+use str
+use translate
+use wire
+
+fn chat(out: &mut [u8; >..], newer: bool, text: &[u8]) {
+    out.push(if newer { 14 } else { 15 })
+    wire.put_string(out, text)
+    out.push(1)
+    if newer { for _i in 0..16 { out.push(0) } }
+}
+
+#[test]
+fn nether_advancement_brackets_preserve_styled_arguments() {
+    var down = translate.new(578, 735)
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    chat(&mut before, true, "{\"translate\":\"chat.type.advancement.task\",\"with\":[\"Alex\",{\"color\":\"#55ff55\",\"translate\":\"chat.square_brackets\",\"with\":[{\"translate\":\"advancements.story.mine_diamond.title\"}],\"extra\":[\"!\"]}]}")
+    chat(&mut after, false, "{\"translate\":\"chat.type.advancement.task\",\"with\":[\"Alex\",{\"color\":\"green\",\"text\":\"\",\"extra\":[\"[\",{\"translate\":\"advancements.story.mine_diamond.title\"},\"]\",\"!\"]}]}")
+    check(&mut down, true, &before, &after)
+    var plain: [u8; >..] = []
+    var expected: [u8; >..] = []
+    chat(&mut plain, true, "{\"translate\":\"chat.square_brackets\",\"with\":[\"Heat\"]}")
+    chat(&mut expected, false, "{\"text\":\"\",\"extra\":[\"[\",\"Heat\",\"]\"]}")
+    check(&mut down, true, &plain, &expected)
+}
+
+#[test]
+fn nether_components_and_chat_sender() {
+    var up = translate.new(735, 578)
+    var down = translate.new(578, 735)
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    chat(&mut before, true, "{\"text\":\"hi\",\"color\":\"#ff5555\",\"font\":\"rift:big\",\"extra\":[{\"text\":\"!\",\"color\":\"#5555ff\"}],\"hoverEvent\":{\"action\":\"show_text\",\"contents\":{\"text\":\"note\",\"font\":\"rift:small\"}}}")
+    chat(&mut after, false, "{\"text\":\"hi\",\"color\":\"red\",\"extra\":[{\"text\":\"!\",\"color\":\"blue\"}],\"hoverEvent\":{\"action\":\"show_text\",\"value\":{\"text\":\"note\"}}}")
+    check(&mut down, true, &before, &after)
+    var round: [u8; >..] = []
+    chat(&mut round, true, "{\"text\":\"hi\",\"color\":\"red\",\"extra\":[{\"text\":\"!\",\"color\":\"blue\"}],\"hoverEvent\":{\"action\":\"show_text\",\"contents\":{\"text\":\"note\"}}}")
+    check(&mut up, true, &after, &round)
+    reject(&mut down, true, &before[0..before.len() - 2])
+}
+
+#[test]
+fn nether_item_hover_and_commands() {
+    var down = translate.new(578, 735)
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    chat(&mut before, true, "{\"text\":\"a\",\"hoverEvent\":{\"action\":\"show_item\",\"contents\":{\"id\":\"minecraft:stone\",\"count\":2,\"tag\":\"{x:1}\"}}}")
+    chat(&mut after, false, "{\"text\":\"a\",\"hoverEvent\":{\"action\":\"show_item\",\"value\":{\"text\":\"{id:\\\"minecraft:stone\\\",Count:2b,tag:{x:1}}\"}}}")
+    check(&mut down, true, &before, &after)
+    var commands: [u8; >..] = []
+    var expected: [u8; >..] = []
+    commands.extend(&[17, 2, 0, 1, 1, 6, 0])
+    expected.extend(&[18, 2, 0, 1, 1, 22, 0])
+    wire.put_string(&mut commands, "player")
+    wire.put_string(&mut expected, "player")
+    wire.put_string(&mut commands, "minecraft:uuid")
+    wire.put_string(&mut expected, "brigadier:string")
+    expected.push(2)
+    wire.put_string(&mut expected, "minecraft:ask_server")
+    commands.push(0)
+    expected.push(0)
+    check(&mut down, true, &commands, &expected)
+    reject(&mut down, true, &commands[0..commands.len() - 1])
+}
+
+#[test]
+fn nether_entity_hover_type_and_name() {
+    var down = translate.new(578, 735)
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    chat(&mut before, true, "{\"text\":\"mob\",\"hoverEvent\":{\"action\":\"show_entity\",\"contents\":{\"id\":\"00010203-0405-0607-0809-0a0b0c0d0e0f\",\"type\":\"minecraft:zombified_piglin\",\"name\":{\"text\":\"Pip\"}}}}")
+    chat(&mut after, false, "{\"text\":\"mob\",\"hoverEvent\":{\"action\":\"show_entity\",\"value\":{\"text\":\"{id:\\\"00010203-0405-0607-0809-0a0b0c0d0e0f\\\",type:\\\"minecraft:zombie_pigman\\\",name:\\\"{\\\\\\\"text\\\\\\\":\\\\\\\"Pip\\\\\\\"}\\\"}\"}}}")
+    check(&mut down, true, &before, &after)
+}
+
+fn owner_item(out: &mut [u8; >..], modern: bool) {
+    out.extend(&[if modern { 22 } else { 23 }, 1, 0, 4, 1])
+    wire.put_varint(out, if modern { 837 } else { 771 })
+    out.extend(&[1, 10, 0, 0])
+    tag(out, 10, "SkullOwner")
+    if modern {
+        tag(out, 11, "Id")
+        num(out, 4)
+        for i in 0..16 { out.push(i as u8) }
+    } else { text_tag(out, "Id", "00010203-0405-0607-0809-0a0b0c0d0e0f") }
+    text_tag(out, "Name", "Caver")
+    out.push(0)
+    tag(out, 9, "AttributeModifiers")
+    out.push(10)
+    num(out, 1)
+    text_tag(out, "AttributeName", if modern { "minecraft:generic.attack_speed" } else { "generic.attackSpeed" })
+    if modern {
+        tag(out, 11, "UUID")
+        num(out, 4)
+        for i in 0..16 { out.push(i as u8) }
+    } else {
+        tag(out, 4, "UUIDMost")
+        for i in 0..8 { out.push(i as u8) }
+        tag(out, 4, "UUIDLeast")
+        for i in 8..16 { out.push(i as u8) }
+    }
+    out.extend(&[0, 0])
+}
+
+#[test]
+fn nether_skull_uuids_and_item_modifiers() {
+    var up = translate.new(735, 578)
+    var down = translate.new(578, 735)
+    var newer: [u8; >..] = []
+    var older: [u8; >..] = []
+    owner_item(&mut newer, true)
+    owner_item(&mut older, false)
+    check(&mut down, true, &newer, &older)
+    check(&mut up, true, &older, &newer)
+    reject(&mut down, true, &newer[0..newer.len() - 2])
+}
+
+fn book(out: &mut [u8; >..], modern: bool) {
+    out.extend(&[if modern { 22 } else { 23 }, 1, 0, 4, 1])
+    wire.put_varint(out, if modern { 825 } else { 759 })
+    out.extend(&[1, 10, 0, 0])
+    tag(out, 9, "pages")
+    out.push(8)
+    num(out, 1)
+    assert(wire.mutf(out, if modern { "{\"color\":\"#FF5555\",\"text\":\"🍏\"}" } else { "{\"color\":\"red\",\"text\":\"🍏\"}" }))
+    tag(out, 10, "display")
+    text_tag(out, "Name", if modern { "{\"text\":\"book\",\"font\":\"rift:sans\"}" } else { "{\"text\":\"book\"}" })
+    tag(out, 9, "Lore")
+    out.push(8)
+    num(out, 1)
+    nbt_s(out, if modern { "{\"text\":\"1\",\"color\":\"#0000aa\"}" } else { "{\"text\":\"1\",\"color\":\"dark_blue\"}" })
+    out.extend(&[0, 0])
+}
+
+#[test]
+fn nether_books_and_modified_utf() {
+    var down = translate.new(578, 735)
+    var newer: [u8; >..] = []
+    var older: [u8; >..] = []
+    book(&mut newer, true)
+    book(&mut older, false)
+    check(&mut down, true, &newer, &older)
+    var sign: [u8; >..] = []
+    var expected: [u8; >..] = []
+    sign.extend(&[9, 0, 1, 0, 2, 0, 3, 0, 4, 9, 10, 0, 0])
+    expected.extend(&[10, 0, 1, 0, 2, 0, 3, 0, 4, 9, 10, 0, 0])
+    text_tag(&mut sign, "Text1", "{\"text\":\"1\",\"color\":\"#55ffff\"}")
+    text_tag(&mut expected, "Text1", "{\"text\":\"1\",\"color\":\"aqua\"}")
+    sign.push(0)
+    expected.push(0)
+    check(&mut down, true, &sign, &expected)
+}

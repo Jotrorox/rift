@@ -1,0 +1,144 @@
+// Track only entities with a type-dependent metadata conversion. Each
+// protocol group fits in four bits per tracked entity.
+// Removal, ID reuse and world changes release entries immediately.
+use wire
+
+fn id_index(ids: &[i32], entity: i32) -> usize {
+    for i in 0..ids.len() { if ids[i] == entity { return i } }
+    ids.len()
+}
+
+fn forget_id<N: usize>(ids: &mut [i32; ..N], entity: i32) {
+    let i = id_index(ids, entity)
+    if i == ids.len() { return }
+    ids[i] = ids[ids.len() - 1]
+    let _ = ids.pop()
+}
+
+fn class_at(t: &State, i: usize) -> u8 {
+    (t.classes[i / 2] >> ((i % 2) * 4) as u8) & 15
+}
+
+fn set_class(t: &mut State, i: usize, class: u8) {
+    let pos = ((i % 2) * 4) as u8
+    let mask: u8 = 15 << pos
+    t.classes[i / 2] = (t.classes[i / 2] & ~mask) | (class << pos)
+}
+
+fn track(t: &mut State, entity: i32, class: u8) -> bool {
+    if t.tracked.len() >= 512 { return false }
+    set_class(t, t.tracked.len(), class)
+    t.tracked.push(entity)
+    true
+}
+
+fn untrack(t: &mut State, entity: i32) {
+    let i = id_index(&t.tracked, entity)
+    if i == t.tracked.len() { return }
+    let last = t.tracked.len() - 1
+    let class = class_at(t, last)
+    t.tracked[i] = t.tracked[last]
+    set_class(t, i, class)
+    let _ = t.tracked.pop()
+}
+
+fn metadata_class(t: &State, entity: i32) -> u8 {
+    let i = id_index(&t.tracked, entity)
+    if i == t.tracked.len() { 0 } else { class_at(t, i) }
+}
+
+fn spawn_entity(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    let entity = vint(r)
+    skip(r, 16)
+    let id = registry_id(r, Registry.Entity)
+    skip(r, 27) // x, y, z, pitch, yaw, head yaw
+    let data = if id == 49 { registry_id(r, Registry.BlockState) } else { vint(r) }
+    skip(r, 6)
+    if !done(r) {
+        r.bad = true
+        return
+    }
+    untrack(t, entity)
+    let kind = if r.source != 770 && id > 56 { id - 1 } else { id }
+    if kind == 57 || kind == 70 || kind == 88 {
+        if data < 0 || data > 5 || !track(t, entity, 1) {
+            r.bad = true
+            return
+        }
+        if r.source == 770 {
+            // 1.21.6 sends the facing in both spawn data and metadata.
+            flush_to(r, r.at)
+            cuts.push(r.out.len())
+            r.out.push(92)
+            wire.put_varint(r.out, entity)
+            r.out.extend(&[8, 12, data as u8, 255])
+        }
+    } else if r.target == 770 && id == 56 {
+        if !track(t, entity, 2) { r.bad = true }
+    }
+}
+
+fn metadata(t: &State, r: &mut Reader) {
+    let entity = vint(r)
+    let class = metadata_class(t, entity)
+    let hanging = class == 1
+    let ghast = class == 2
+    while !r.bad {
+        let start = r.at
+        let index = byte(r)
+        if index == 255 || r.bad { return }
+        let kind = vint(r)
+        if hanging && index >= 8 {
+            if r.source == 770 {
+                if index > 9 { r.bad = true } else { r.bytes[start] = index + 1 }
+            } else if index == 8 {
+                if kind != 12 { r.bad = true }
+                let _ = vint(r)
+                replace(r, start, &[])
+                continue
+            } else {
+                if index > 10 { r.bad = true } else { r.bytes[start] = index - 1 }
+            }
+        }
+        if ghast && index >= 16 {
+            // The stand-in ghast has no baby, leash or hovering flags.
+            if kind != 8 { r.bad = true }
+            let _ = flag(r)
+            replace(r, start, &[])
+            continue
+        }
+        metadata_value(r, kind)
+    }
+}
+
+fn metadata_value(r: &mut Reader, kind: i32) {
+    match kind {
+        0 => skip(r, 1),
+        14 | 15 => { let _ = registry_id(r, Registry.BlockState) }
+        1 | 12 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 31 | 32 => { let _ = vint(r) }
+        2 => vlong(r),
+        3 => skip(r, 4),
+        4 => { let _ = string(r) }
+        5 | 16 => nbt(r),
+        6 => if flag(r) { nbt(r) },
+        7 => stack(r, false, 0),
+        8 => { let _ = flag(r) }
+        9 | 33 => skip(r, 12),
+        10 => skip(r, 8),
+        11 => if flag(r) { skip(r, 8) },
+        13 => if flag(r) { skip(r, 16) },
+        17 => particle(r),
+        18 => { for _i in 0..count(r) {
+            particle(r)
+            if r.bad { return }
+        } }
+        19 => { for _i in 0..3 { let _ = vint(r) } }
+        29 => if flag(r) {
+            let _ = string(r)
+            skip(r, 8)
+        },
+        30 => painting(r),
+        34 => skip(r, 16),
+        _ => { r.bad = true }
+    }
+}

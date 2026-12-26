@@ -1,0 +1,184 @@
+// The text inside a 765 show_item tag is SNBT. Read only the fields
+// with an exact persistent 766 representation. The old strings and the
+// new NBT string payloads both use modified UTF-8.
+use str
+
+static ARMORED_HOVER_OLD: [&[u8]; 4] = ["Damage", "RepairCost", "CustomModelData", "map"]
+static ARMORED_HOVER_NEW: [&[u8]; 4] = ["minecraft:damage", "minecraft:repair_cost", "minecraft:custom_model_data", "minecraft:map_id"]
+
+// Find the next separator at the current depth, respecting both ways to
+// quote SNBT strings. Nested compound/list contents are opaque here.
+fn armored_snbt_end(s: &[u8], start: usize) -> usize {
+    var quote: u8 = 0
+    var depth: usize = 0
+    var at = start
+    while at < s.len() {
+        let c = s[at]
+        if quote != 0 {
+            if c == 92 && at + 1 < s.len() { at += 1 } else if c == quote { quote = 0 }
+        } else if c == 34 || c == 39 { quote = c } else if c == b'{' || c == b'[' { depth += 1 } else if c == b'}' || c == b']' {
+            if depth == 0 { return at }
+            depth -= 1
+        } else if c == b',' && depth == 0 { return at }
+        at += 1
+    }
+    at
+}
+
+fn armored_snbt_get(s: &[u8], name: &[u8]) -> &[u8] {
+    if s.len() < 2 || s[0] != b'{' || s[s.len() - 1] != b'}' { return "" }
+    var at: usize = 1
+    while at < s.len() - 1 {
+        let end = armored_snbt_end(s, at)
+        let pair = &s[at..end]
+        if let Some(colon) = str.find(pair, b':') {
+            let raw = str.trim(&pair[0..colon])
+            let quoted = raw.len() >= 2 && (raw[0] == 34 || raw[0] == 39) && raw[0] == raw[raw.len() - 1]
+            let key = if quoted { &raw[1..raw.len() - 1] } else { raw }
+            if armored_equal(key, name) { return str.trim(&pair[colon + 1..pair.len()]) }
+        }
+        at = end + 1
+    }
+    ""
+}
+
+fn armored_snbt_int(raw: &[u8]) -> Option<i32> {
+    if raw.len() == 0 { return None }
+    let last = raw[raw.len() - 1] | 32
+    let end = if last == b'b' || last == b's' || last == b'l' { raw.len() - 1 } else { raw.len() }
+    str.parse_i32(&raw[0..end])
+}
+
+fn armored_snbt_string(raw: &[u8], out: &mut [u8; ..8192]) -> bool {
+    if raw.len() < 2 || out.len() + raw.len() > 8192 { return false }
+    let quote = raw[0]
+    if (quote != 34 && quote != 39) || raw[raw.len() - 1] != quote { return false }
+    let pos = out.len()
+    out.extend(&[0, 0])
+    var i: usize = 1
+    while i < raw.len() - 1 {
+        if raw[i] == 92 {
+            i += 1
+            if i == raw.len() - 1 || raw[i] != quote && raw[i] != 92 { return false }
+        } else if raw[i] == quote { return false }
+        out.push(raw[i])
+        i += 1
+    }
+    let size = out.len() - pos - 2
+    out[pos] = (size >> 8) as u8
+    out[pos + 1] = size as u8
+    size > 0
+}
+
+fn armored_hover_up(out: &mut [u8; >..], tag: &[u8]) {
+    if tag.len() > 16384 { return }
+    let root = str.trim(tag)
+    tag_name(out, 10, "components")
+    for i in 0..ARMORED_HOVER_OLD.len() {
+        if let Some(value) = armored_snbt_int(armored_snbt_get(root, ARMORED_HOVER_OLD[i])) {
+            if value >= 0 || i >= 2 {
+                tag_name(out, 3, ARMORED_HOVER_NEW[i])
+                put_bits(out, value as u32)
+            }
+        }
+    }
+    let flag = armored_snbt_get(root, "Unbreakable")
+    if armored_equal(flag, "true") || armored_snbt_int(flag).unwrap_or(0) != 0 {
+        tag_name(out, 10, "minecraft:unbreakable")
+        out.push(0)
+    }
+    let display = armored_snbt_get(root, "display")
+    var data: [u8; ..8192] = []
+    if armored_snbt_string(armored_snbt_get(display, "Name"), &mut data) {
+        tag_name(out, 8, "minecraft:custom_name")
+        out.extend(&data)
+    }
+    data.clear()
+    let lore = armored_snbt_get(display, "Lore")
+    if lore.len() >= 2 && lore[0] == b'[' && lore[lore.len() - 1] == b']' {
+        var at: usize = 1
+        var n: u32 = 0
+        while at < lore.len() - 1 && n < 256 {
+            let end = armored_snbt_end(lore, at)
+            if !armored_snbt_string(str.trim(&lore[at..end]), &mut data) { break }
+            n += 1
+            at = end + 1
+        }
+        if n > 0 && at >= lore.len() - 1 {
+            tag_name(out, 9, "minecraft:lore")
+            out.push(8)
+            put_bits(out, n)
+            out.extend(&data)
+        }
+    }
+    out.push(0)
+}
+
+fn armored_quoted_snbt(out: &mut [u8; >..], data: &[u8]) {
+    out.push(39)
+    for c in data {
+        if c == 39 || c == 92 { out.push(92) }
+        out.push(c)
+    }
+    out.push(39)
+}
+
+fn armored_hover_field(r: &Reader, parts: &Fields, name: &[u8]) -> Field {
+    for f in parts { if trials_equal(field_key(r, f), name) { return f } }
+    ARMORED_EMPTY
+}
+
+fn armored_hover_down(r: &mut Reader, component: Field) {
+    var list: Fields = []
+    children(r, component, &mut list)
+    if r.bad { return }
+    var name = armored_hover_field(r, &list, "minecraft:custom_name")
+    if name.kind != 8 { name = armored_hover_field(r, &list, "minecraft:item_name") }
+    let lore = armored_hover_field(r, &list, "minecraft:lore")
+    let n = armored_list_count(r, lore, 8)
+    let named = name.kind == 8 && name.stop - name.value <= 8192
+    let lines = n > 0 && n <= 256 && lore.stop - lore.value <= 8192
+    tag_name(r.out, 8, "tag")
+    let pos = r.out.len()
+    r.out.extend(&[0, 0, b'{'])
+    for i in 0..ARMORED_HOVER_NEW.len() {
+        let f = armored_hover_field(r, &list, ARMORED_HOVER_NEW[i])
+        if f.kind != 3 { continue }
+        if r.out.len() > pos + 3 { r.out.push(b',') }
+        r.out.extend(ARMORED_HOVER_OLD[i])
+        r.out.push(b':')
+        str.push_i32(r.out, armored_numeric(r, f))
+    }
+    if armored_hover_field(r, &list, "minecraft:unbreakable").kind == 10 {
+        if r.out.len() > pos + 3 { r.out.push(b',') }
+        r.out.extend("Unbreakable:1b")
+    }
+    if named || lines {
+        if r.out.len() > pos + 3 { r.out.push(b',') }
+        r.out.extend("display:{")
+        if named {
+            r.out.extend("Name:")
+            armored_quoted_snbt(r.out, field_text(r, name))
+        }
+        if lines {
+            if named { r.out.push(b',') }
+            r.out.extend("Lore:[")
+            let at = r.at
+            let end = r.end
+            r.at = lore.value + 5
+            r.end = lore.stop
+            for i in 0..n as usize {
+                if i > 0 { r.out.push(b',') }
+                armored_quoted_snbt(r.out, nbt_string(r))
+            }
+            r.at = at
+            r.end = end
+            r.out.push(b']')
+        }
+        r.out.push(b'}')
+    }
+    r.out.push(b'}')
+    let size = r.out.len() - pos - 2
+    r.out[pos] = (size >> 8) as u8
+    r.out[pos + 1] = size as u8
+}

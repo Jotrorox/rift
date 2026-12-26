@@ -1,33 +1,12 @@
-"""minecraft-data style schemas for 26.2 (776) and 26.3 (777), derived from
-the corrected 26.1 schema. minecraft-data covers neither yet.
+"""Derive protocols 776 and 777 from the pinned 26.1.2 schema.
 
-Derivation, one release at a time (26.3 builds on 26.2):
-  1. Packet IDs: the official server's data generator report packets.json
-     gives every state's packets in ID order. Mojang names map to
-     minecraft-data names through 26.1.2's report and schema (same index,
-     same packet); a packet new in the release gets a definition from
-     PATCHES or is marked unverified.
-  2. Registry-backed mappers (data component types, particle types, command
-     argument types, ...) are rebuilt from the release's registries.json by
-     registry name. New entries keep the switch they select complete: a case
-     from PATCHES, or an unverified case.
-  3. PATCHES: layouts that changed, each checked with `javap -c -private`
-     against the release's unobfuscated server classes (the STREAM_CODEC
-     composition or write method named in `why`).
-  4. UNVERIFIED: types and packets whose stream codec classes changed in a way
-     not modelled here. Decoding one raises protodef.Unverified, which the
-     matrix reports as UNVERIFIED (never as a pass, never as a failure).
-
-How the change list was found: every class referencing StreamCodec,
-FriendlyByteBuf or ByteBufCodecs was disassembled in both releases and the
-codec-relevant bytecode (static initialisers, methods taking a buffer)
-compared; classes with no codec difference keep 26.1's layout. Many 26.3
-classes only moved from write methods to StreamCodec.composite with the same
-order; those were compared field by field and need no patch.
+The official data reports supply names and numeric IDs. Match packets by
+name across releases, then rebuild the registry mappings and switches.
+Apply the layout changes checked against each release's stream codecs.
+Any layout marked unverified fails the test if it appears on the wire.
 """
 
 import copy
-import json
 
 import protodef
 
@@ -266,11 +245,8 @@ def _ordered(entries):
 
 
 def _reports(version):
-    import matrix_registries
-    from matrix_fixtures import resolve
-    path = matrix_registries.reports(resolve(f"vanilla-{version}"))[2]
-    return (json.loads((path / "registries.json").read_text()),
-            json.loads((path / "packets.json").read_text()))
+    reports = protodef.tables()["reports"][version]
+    return reports["registries"], reports["packets"]
 
 
 def _repacket(schema, old_packets, new_packets):

@@ -1,0 +1,178 @@
+// One executor owns the broker. Publishing never waits for a remote peer
+// or a handler. Queue groups prefer a local member and rotate by the last
+// time each matching member was used.
+use config
+use exec.event
+use lua
+use str
+use wire
+
+static var PUBLISHED: u64 = 0
+static var DELIVERED: u64 = 0
+static var DROPPED: u64 = 0
+static var SLOW: u64 = 0
+static var LUA_BOUND: bool = false
+static var LUA_CURSOR: usize = 0
+pub static var PLAYERS_REVISION: u64 = 0
+
+struct Choice { peer: usize, slot: usize }
+const LOCAL: usize = PEERS
+const CHOICES: usize = (PEERS + 1) * SUBSCRIPTIONS
+
+fn candidate(c: Choice) -> &mut Interest {
+    if c.peer == LOCAL { return &mut SUBS[c.slot].interest }
+    &mut REMOTE[c.peer].interests[c.slot]
+}
+
+fn select_member(choices: &mut [Choice; ..CHOICES], c: Choice) {
+    let item = candidate(c)
+    if item.filter.queue.len() > 0 {
+        for j in 0..choices.len() {
+            let previous = candidate(choices[j])
+            if !str.eq(&item.filter.queue, &previous.filter.queue) { continue }
+            if (choices[j].peer != LOCAL || c.peer == LOCAL) && previous.served > item.served { choices[j] = c }
+            return
+        }
+    }
+    choices.push(c)
+}
+
+fn publish_as(subject: &[u8], payload: &[u8], reply: &[u8], principal: &[u8]) -> Option<usize> {
+    if !valid_subject(subject, false) || payload.len() > LIVE.payload || principal.len() > NAME ||
+        (reply.len() > 0 && !valid_subject(reply, false)) { return None }
+    PUBLISHED += 1
+    if USED == 0 && CONNECTED == 0 { return Some(0) }
+    var choices: [Choice; ..CHOICES] = []
+    for i in 0..USED {
+        let s = &SUBS[i]
+        if s.interest.id != 0 && !s.slow && covers(&s.interest.filter.subject, subject) {
+            select_member(&mut choices, Choice { peer: LOCAL, slot: i })
+        }
+    }
+    if CONNECTED > 0 && federated(subject) {
+        for peer in 0..PEERS {
+            if !REMOTE[peer].online { continue }
+            for i in 0..REMOTE[peer].interests.len() {
+                if covers(&REMOTE[peer].interests[i].filter.subject, subject) {
+                    select_member(&mut choices, Choice { peer: peer, slot: i })
+                }
+            }
+        }
+    }
+    if choices.len() == 0 { return Some(0) }
+    let id = store(subject, reply, principal, payload)
+    if id == 0 { DROPPED += 1; return None }
+    var count: usize = 0
+    for i in 0..choices.len() {
+        let c = choices[i]
+        let interest = candidate(c)
+        interest.served = PUBLISHED
+        let sent = if c.peer == LOCAL { enqueue(c.slot, id) } else { forward(c.peer, interest.id, id) }
+        if sent { count += 1 }
+    }
+    release(id)
+    DELIVERED += count as u64
+    Some(count)
+}
+
+pub fn publish(subject: &[u8], payload: &[u8], reply: &[u8]) -> usize {
+    publish_as(subject, payload, reply, "").unwrap_or(0)
+}
+
+pub fn player(action: &[u8], name: &[u8], uuid: &[u8], backend: &[u8]) {
+    PLAYERS_REVISION += 1
+    if USED == 0 && CONNECTED == 0 && !config.observing() { return }
+    var json: [u8; >..] = []
+    json.extend("{\"event\":\"")
+    wire.put_escaped(&mut json, action)
+    json.extend("\",\"name\":\"")
+    wire.put_escaped(&mut json, name)
+    json.extend("\",\"uuid\":\"")
+    wire.put_escaped(&mut json, uuid)
+    json.extend("\",\"server\":\"")
+    wire.put_escaped(&mut json, backend)
+    json.extend("\"}")
+    config.player_event(&json)
+    if USED != 0 || CONNECTED != 0 { let _ = publish(config.PLAYER_SUBJECT, &json, "") }
+}
+
+pub fn bind() {
+    if LUA_BOUND {
+        // A successful reload can hand the same queues to a different VM.
+        for i in 0..USED {
+            if SUBS[i].script && SUBS[i].interest.id != 0 {
+                if SUBS[i].dynamic { unsubscribe(i) } else { SUBS[i].messages.owner = event.me() }
+            }
+        }
+        if pending() { event.wake_set(event.me()) }
+        return
+    }
+    for i in 0..LIVE.subscriptions.len() {
+        let _ = subscribe(&LIVE.subscriptions[i], true, event.me())
+    }
+    LUA_BOUND = true
+}
+
+// Registrations from an active plugin belong to this VM generation. An
+// identical configured subscription already feeds this callback queue.
+pub fn subscribe_script(subject: &[u8], group: &[u8]) -> bool {
+    if !LUA_BOUND || !valid_subject(subject, true) || (group.len() > 0 && !valid_name(group)) { return false }
+    var n: usize = 0
+    for i in 0..USED {
+        if !SUBS[i].script || SUBS[i].interest.id == 0 { continue }
+        let filter = &SUBS[i].interest.filter
+        if str.eq(subject, &filter.subject) && str.eq(group, &filter.queue) { return true }
+        if SUBS[i].dynamic { n += 1 }
+    }
+    if n == SCRIPTS { return false }
+    var filter = NO_FILTER
+    filter.subject.extend(subject)
+    filter.queue.extend(group)
+    let i = match subscribe(&filter, true, event.me()) { Some(k) => k, None => return false }
+    SUBS[i].dynamic = true
+    true
+}
+
+pub fn unbind() {
+    for i in 0..USED { if SUBS[i].script && SUBS[i].interest.id != 0 { unsubscribe(i) } }
+    LUA_BOUND = false
+}
+
+fn next_script() -> Option<usize> {
+    if !LUA_BOUND || USED == 0 { return None }
+    for i in 0..USED {
+        let s = (i + LUA_CURSOR) % USED
+        if SUBS[s].script && SUBS[s].messages.size != 0 { return Some(s) }
+    }
+    None
+}
+
+pub fn pending() -> bool { next_script().is_some() }
+
+fn put(m: &mut lua.VM, t: lua.HostValue, k: &[u8], value: &[u8]) -> Result<(), lua.Error> {
+    let v = lua.new_string(m, value)?
+    lua.set_field(m, t, k, v)
+}
+
+fn message_table(m: &mut lua.VM, id: usize, filter: &Filter) -> Result<lua.HostValue, lua.Error> {
+    let t = lua.new_table(m)?
+    let msg = &M[id]
+    put(m, t, "subject", &msg.subject)?
+    put(m, t, "subscription", &filter.subject)?
+    put(m, t, "queue_group", &filter.queue)?
+    if msg.reply.len() > 0 { put(m, t, "reply", &msg.reply)? }
+    if msg.principal.len() > 0 { put(m, t, "principal", &msg.principal)? }
+    var payload: [u8; >..] = []
+    append_payload(id, &mut payload)
+    put(m, t, "payload", &payload)?
+    Ok(t)
+}
+
+pub fn receive(m: &mut lua.VM) -> Result<lua.HostValue, lua.Error> {
+    let i = match next_script() { Some(v) => v, None => return Ok(lua.HostValue.Nil) }
+    LUA_CURSOR = i + 1
+    let id = pop(&mut SUBS[i].messages).unwrap()
+    let result = message_table(m, id, &SUBS[i].interest.filter)
+    release(id)
+    result
+}

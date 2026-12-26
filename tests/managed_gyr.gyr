@@ -1,0 +1,195 @@
+// Configuration and admission tests run with no child process or filesystem
+// changes. tests/managed_gyr.py drives the live supervisor and its admin API.
+use config
+use control
+use lua
+use managed
+use os.process
+use os.socket
+use str
+
+fn managed_config(source: &[u8]) -> bool {
+    config.NBACKENDS = 1
+    config.BACKENDS[0].name = []
+    config.BACKENDS[0].name.extend("lobby")
+    config.BACKENDS[0].addr = socket.localhost(28666)
+    config.BACKEND_HOSTS[0] = []
+    config.BACKEND_HOSTS[0].extend("127.0.0.1")
+    var vm = lua.create()
+    var output: [u8; >..] = []
+    lua.init(&mut vm, &lua.DEFAULT_LIMITS).unwrap()
+    let _ = lua.exec_values(&mut vm, source, &mut output).unwrap()
+    let root = lua.result_value(&mut vm, 0).unwrap()
+    let valid = managed.configure(&mut vm, root).unwrap_or(false)
+    lua.close(&mut vm, &mut output).unwrap()
+    valid
+}
+
+#[test]
+fn managed_checks_commands_without_starting_them() {
+    assert(!managed_config("return {managed_servers={bad={directory='.',command={'x'}}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='.',command={}}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='.',command={'x',[3]='y'}}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='.',command={'x\\0bad'}}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='.',command={'x'},env={['a=b']='bad'}}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='.',command={'x'},idle_timeout_ms=-1}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='.',command={'x'},start_timeout_ms=0}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='.',command={'x'},restart_retries=101}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='.',command={'x'},stop_command='two\\nlines'}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='.',command={'x'},undocumented=true}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='.',template='missing'}}}"))
+    if process.landlock_abi().unwrap_or(0) < 3 {
+        assert(!managed_config("return {managed_servers={lobby={directory='.',command={'x'},isolation='required'}}}"))
+    }
+    assert(managed_config("return {managed_servers={lobby={directory='uncreated',command={'missing binary','argument with spaces'},autostart=true,env={TOKEN='secret value'}}}}"))
+    managed.commit()
+    assert(managed.owns(0) && !managed.running(0))
+    var state: [u8; >..] = []
+    managed.snapshot(&mut state)
+    assert(str.contains(&state, "\"state\":\"stopped\""))
+    assert(!str.contains(&state, "TOKEN") && !str.contains(&state, "secret value") && !str.contains(&state, "missing binary"))
+}
+
+#[test]
+fn managed_checks_limits_after_expansion() {
+    // The second member's "-2" counts toward its 32-byte name limit.
+    assert(managed_config("return {service_groups={abcdefghijklmnopqrstuvwxyz1234={command={'x'},port_range={30000,30001}}}}"))
+    assert(!managed_config("return {service_groups={abcdefghijklmnopqrstuvwxyz12345={command={'x'},port_range={30000,30001}}}}"))
+    // Include each NUL terminator and the environment's key and equals sign.
+    assert(managed_config("return {managed_servers={lobby={directory='world',command={'x',string.rep('x',16373)..'{name}'},env={K='{group}'}}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='world',command={'x',string.rep('x',16373)..'{name}'},env={K='v'}}}}"))
+}
+
+#[test]
+fn managed_restricts_kept_worlds_and_control_files() {
+    assert(!managed_config("return {managed_servers={lobby={directory='live',command={'x'},keep_timeout_ms=30000}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='live',command={'x'},keep_running=true,keep_timeout_ms=999}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='live',command={'x'},keep_running=true,keep_timeout_ms=600001}}}"))
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30000},keep_running=true}}}"))
+    assert(!managed_config("return {templates={t={server_jar='paper.jar'}},managed_servers={lobby={directory='live',template='t',storage='ephemeral',keep_running=true}}}"))
+    assert(!managed_config("return {backups={directory='live.rift-keeper'},managed_servers={lobby={directory='live',command={'x'},keep_running=true}}}"))
+    assert(!managed_config("return {managed_state='live.rift-keeper/meta',managed_servers={lobby={directory='live',command={'x'},keep_running=true}}}"))
+    assert(!managed_config("return {service_groups={g={directory='live.rift-keeper/{name}',command={'x'},port_range={30000,30000}}},managed_servers={lobby={directory='live',command={'x'},keep_running=true}}}"))
+    assert(!managed_config("return {templates={t={directory='worlds'}},service_groups={g={template='t',port_range={30000,30000}}},managed_servers={lobby={directory='worlds/lobby',command={'x'},keep_running=true}}}"))
+    assert(managed_config("return {managed_servers={lobby={directory='live',command={'x'},keep_running=false}}}"))
+}
+
+#[test]
+fn managed_rejects_incompatible_reload() {
+    let source = "return {managed_servers={lobby={directory='test',command={'bin','arg'}}}}"
+    assert(managed_config(source))
+    managed.commit()
+    assert(managed_config(source))
+    assert(!managed_config("return {managed_servers={lobby={directory='other',command={'bin','arg'}}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='test',command={'bin','different'}}}}"))
+    assert(!managed_config("return {}"))
+    assert(managed_config(source))
+    assert(managed.eligible(0))
+}
+
+#[test]
+fn managed_validates_group_bounds_and_process_isolation() {
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={28666,28670}}}}"))
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={0,70}}}}"))
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,29999}}}}"))
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30001},directory='shared'}}}"))
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30001},storage='ephemeral'}}}"))
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30001},scaling={min_instances=3,capacity_per_instance=10}}}}"))
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30001},scaling={capacity_per_instance=0}}}}"))
+    assert(managed_config("return {templates={base={configs={'seed','overrides'},server_jar='paper.jar'}},service_groups={g={template='base',port_range={30000,30002},scaling={min_instances=2,capacity_per_instance=10}}}}"))
+    assert(managed.candidate_group_base(2) == 1 && managed.candidate_capacity(2) == 10)
+    assert(managed.candidate_capacity(config.NONE) == 0)
+    managed.commit()
+    assert(config.NBACKENDS == 4 && config.backend("g").unwrap() == 1)
+    assert(config.BACKENDS[2].addr.port == 30001 && managed.capacity(2) == 10)
+    assert(managed.group_base(3) == 1 && managed.group_base(0) == 0)
+    assert(str.eq(&managed.group_name(2), "g") && managed.group_name(0).len() == 0)
+    assert(managed.registered(0) && managed.registered(1) && managed.registered(2))
+    assert(!managed.registered(3) && !managed.eligible(3))
+    assert(managed.choose(1).unwrap() == 1)
+    control.CORDON[1] = true
+    assert(managed.choose(1).unwrap() == 2)
+}
+
+#[test]
+fn managed_manual_stops_and_group_actions() {
+    assert(managed_config("return {service_groups={games={command={'x'},port_range={28710,28711},instances=1}}}"))
+    managed.commit()
+    var reply: [u8; >..] = []
+    assert(managed.command("create games", &mut reply))
+    assert(managed.registered(2) && !managed.command("create games", &mut reply))
+    assert(managed.command("stop games", &mut reply))
+    assert(managed.choose(1).unwrap() == 2)
+    assert(managed.command("group stop games", &mut reply))
+    assert(managed.choose(1).is_none() && !managed.command("start games-2", &mut reply))
+    assert(managed.command("group start games", &mut reply))
+    assert(managed.choose(1).unwrap() == 1)
+    assert(managed.command("remove games-2", &mut reply))
+    assert(!managed.registered(2))
+    assert(!managed.command("remove lobby", &mut reply))
+    assert(!managed.command("console games something", &mut reply))
+}
+
+#[test]
+fn managed_distinguishes_stopped_from_start_on_connect() {
+    assert(managed_config("return {managed_servers={lobby={directory='.',command={'x'},start_on_connect=false}}}"))
+    managed.commit()
+    assert(managed.registered(0) && !managed.eligible(0))
+    assert(!managed.eligible(config.NONE) && managed.choose(config.NONE).is_none())
+    var out: [u8; >..] = []
+    assert(managed.command("start lobby", &mut out))
+    assert(managed.eligible(0))
+    assert(managed.command("stop lobby", &mut out))
+    assert(!managed.eligible(0))
+    assert(!managed.command("stop unknown", &mut out))
+}
+
+#[test]
+fn managed_checks_destructive_storage_boundaries() {
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30100}}}}"))
+    assert(!managed_config("return {managed_state='servers/g/state.json',service_groups={g={command={'x'},port_range={30000,30000}}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='./servers/../servers/g',command={'x'}}}, service_groups={g={command={'x'},port_range={30000,30000}}}}"))
+    assert(!managed_config("return {templates={t={server_jar='servers/g/my.jar'}},service_groups={g={template='t',storage='disposable',port_range={30000,30000}}}}"))
+    assert(!managed_config("return {templates={t={server_jar='my.jar'}},managed_servers={lobby={directory='servers/g/world',command={'x'}}},service_groups={g={template='t',storage='disposable',port_range={30000,30000}}}}"))
+    assert(managed_config("return {templates={t={server_jar='my.jar'}},managed_servers={lobby={directory='servers/game',command={'x'}}},service_groups={g={template='t',storage='disposable',port_range={30000,30000}}}}"))
+}
+
+#[test]
+fn managed_group_order_and_environment_are_stable_across_reload() {
+    assert(managed_config("return {service_groups={z={command={'x'},port_range={30000,30000}},a={command={'y'},port_range={30001,30001},env={Y='2',X='1'}}}}"))
+    managed.commit()
+    assert(config.backend("a").unwrap() == 1 && config.backend("z").unwrap() == 2)
+    assert(managed_config("return {service_groups={a={command={'y'},port_range={30001,30001},env={X='1',Y='2'}},z={command={'x'},port_range={30000,30000}}}}"))
+    assert(!managed_config("return {service_groups={a={command={'y'},port_range={30001,30001},env={X='2',Y='2'}},z={command={'x'},port_range={30000,30000}}}}"))
+}
+
+#[test]
+fn managed_supports_all_backend_slots() {
+    assert(managed_config("return {templates={base={configs={'seed','overrides'},server_jar='game.jar',plugins={'p.jar'}}},service_groups={g={template='base',port_range={30000,30062},env={PORT='{port}',GAME='{name}'},scaling={min_instances=0,capacity_per_instance=10}}}}"))
+    managed.commit()
+    assert(config.NBACKENDS == 64 && config.backend("g-63").unwrap() == 63)
+    assert(!managed.registered(1))
+    assert(managed.choose(1).unwrap() == 1 && managed.registered(1))
+}
+
+#[test]
+fn managed_checks_backup_limits_and_ownership_before_requests() {
+    assert(!managed_config("return {backups={keep=0}}"))
+    assert(!managed_config("return {backups={keep=65}}"))
+    assert(!managed_config("return {backups={interval_ms=10}}"))
+    assert(!managed_config("return {backups={max_bytes=0}}"))
+    assert(!managed_config("return {backups={max_files=0}}"))
+    assert(!managed_config("return {backups={directory='live/archive'},managed_servers={lobby={directory='live',command={'x'}}}}"))
+    assert(!managed_config("return {backups={directory='data'},managed_servers={lobby={directory='data/live',command={'x'}}}}"))
+    assert(!managed_config("return {backups={},managed_servers={lobby={directory='servers',command={'x'}}},service_groups={g={command={'x'},port_range={30000,30000}}}}"))
+    assert(managed_config("return {backups={keep=2,interval_ms=60000},managed_servers={lobby={directory='unprepared',command={'x'}}}}"))
+    managed.commit()
+    var listing: [u8; >..] = []
+    assert(managed.backups("lobby", &mut listing))
+    assert(str.contains(&listing, "\"enabled\":true") && str.contains(&listing, "\"eligible\":false"))
+    var answer: [u8; >..] = []
+    assert(!managed.command("backup lobby", &mut answer))
+    assert(!managed.command("restore lobby latest", &mut answer))
+    assert(!managed.backups("unknown", &mut answer))
+    assert(!managed_config("return {backups={keep=3},managed_servers={lobby={directory='unprepared',command={'x'}}}}"))
+}

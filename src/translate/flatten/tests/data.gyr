@@ -1,0 +1,75 @@
+// Read the named byte arrays independently of the translator's offsets.
+// In particular an NBT reader must be able to identify each payload by
+// name without overwriting an earlier array in the same compound.
+use bytes
+use str
+use str.utf8
+use wire
+
+const PACKETS: [u8] = comptime io.read_bytes("data/translation/flatten.nbt")
+const LEGACY: [u8] = comptime io.read_bytes("data/translation/flatten_legacy.nbt")
+const WORLD: [u8] = comptime io.read_bytes("data/translation/flatten_world.nbt")
+
+fn language_index(data: &[u8], count: usize) {
+    var pos = 4 * count
+    var previous: usize = 0
+    var end: usize = 0
+    for i in 0..count {
+        assert(pos + 5 <= data.len())
+        assert(bytes.get_u32be(data, 4 * i) as usize == pos)
+        assert(data[pos] <= 1)
+        let key = bytes.get_u16be(data, pos + 1) as usize
+        let value = bytes.get_u16be(data, pos + 3) as usize
+        pos += 5
+        assert(key > 0 && value > 0 && pos + key + value <= data.len())
+        assert(utf8.valid(&data[pos..pos + key]))
+        assert(utf8.valid(&data[pos + key..pos + key + value]))
+        if i > 0 { assert(str.less(&data[previous..end], &data[pos..pos + key])) }
+        previous = pos
+        end = pos + key
+        pos = end + value
+    }
+    assert(pos == data.len())
+}
+
+fn named_arrays(data: &[u8], count: usize, world: bool) {
+    assert(data.len() >= 4 && wire.equal(&data[0..3], &[10, 0, 0]))
+    var names: [usize; ..96] = []
+    var pos: usize = 3
+    for _ in 0..count {
+        assert(pos + 7 <= data.len() && data[pos] == 7)
+        let n = bytes.get_u16be(data, pos + 1) as usize
+        pos += 3
+        assert(n != 0 && pos + n + 4 <= data.len())
+        let name = &data[pos..pos + n]
+        assert(utf8.valid(name))
+        for start in &names {
+            let size = bytes.get_u16be(data, start - 2) as usize
+            assert(!wire.equal(&data[start..start + size], name))
+        }
+        names.push(pos)
+        pos += n
+        let len = bytes.get_u32be(data, pos) as usize
+        pos += 4
+        assert(pos + len < data.len())
+        if world {
+            if wire.equal(name, "393/geometry") {
+                assert(len == 8582 * 8)
+            } else if wire.equal(name, "340/keys") {
+                language_index(&data[pos..pos + len], 1592)
+            } else {
+                assert(wire.equal(name, "393/keys"))
+                language_index(&data[pos..pos + len], 2683)
+            }
+        }
+        pos += len
+    }
+    assert(pos + 1 == data.len() && data[pos] == 0)
+}
+
+#[test]
+fn flatten_lookup_tables_have_unique_names_and_sorted_language_keys() {
+    named_arrays(&PACKETS, 76, false)
+    named_arrays(&LEGACY, 17, false)
+    named_arrays(&WORLD, 3, true)
+}

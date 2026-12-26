@@ -1,0 +1,174 @@
+// A checked cursor over a private copy of a packet body. A failed read
+// latches the error. No primitive advances beyond the current component,
+// and all variable-length lists have at least one byte per element.
+use link
+
+struct Reader {
+    out: &mut [u8; >..],
+    mark: usize,
+    bytes: &mut [u8],
+    at: usize,
+    end: usize,
+    bad: bool,
+    suppress: bool,
+    source: i32,
+    target: i32,
+    enchantments: &[u8],
+}
+
+fn reader(body: &mut [u8], source: i32, target: i32, out: &mut [u8; >..]) -> Reader {
+    Reader { out: out, mark: 0, bytes: body, at: 0, end: body.len(), bad: false, suppress: false, source: source, target: target, enchantments: &body[0..0] }
+}
+
+fn done(r: &Reader) -> bool { !r.bad && r.at == r.end }
+
+fn skip(r: &mut Reader, n: usize) {
+    if n > r.end - r.at { r.bad = true } else { r.at += n }
+}
+
+fn byte(r: &mut Reader) -> u8 {
+    if r.at >= r.end || r.bad {
+        r.bad = true
+        return 0
+    }
+    r.at += 1
+    r.bytes[r.at - 1]
+}
+
+fn flag(r: &mut Reader) -> bool {
+    let v = byte(r)
+    if v > 1 { r.bad = true }
+    v == 1
+}
+
+fn int16(r: &mut Reader) -> u16 {
+    let hi = byte(r) as u16
+    (hi << 8) | byte(r) as u16
+}
+
+fn int32(r: &mut Reader) -> i32 {
+    let hi = int16(r) as u32
+    ((hi << 16) | int16(r) as u32) as i32
+}
+
+fn vint(r: &mut Reader) -> i32 {
+    var v: u32 = 0
+    for i in 0..5 {
+        let b = byte(r)
+        if i == 4 && b > 15 { r.bad = true }
+        v |= ((b & 127) as u32) << ((i * 7) as u32)
+        if b < 128 { return v as i32 }
+    }
+    r.bad = true
+    0
+}
+
+fn vlong(r: &mut Reader) { let _ = read_long(r) }
+
+fn read_long(r: &mut Reader) -> i64 {
+    var value: u64 = 0
+    for i in 0..10 {
+        let b = byte(r)
+        if i == 9 && b > 1 { r.bad = true }
+        value |= ((b & 127) as u64) << ((i * 7) as u64)
+        if b < 128 { return value as i64 }
+    }
+    r.bad = true
+    0
+}
+
+fn count(r: &mut Reader, limit: usize = 8388608) -> usize {
+    let n = vint(r)
+    if r.bad || n < 0 || n as usize > limit || n as usize > r.end - r.at {
+        r.bad = true
+        return 0
+    }
+    n as usize
+}
+
+fn string(r: &mut Reader, limit: usize = 32767) -> &[u8] {
+    let n = count(r, limit * 3)
+    let start = r.at
+    skip(r, n)
+    &r.bytes[start..r.at]
+}
+
+fn nbt_string(r: &mut Reader) -> &[u8] {
+    let n = int16(r) as usize
+    let start = r.at
+    skip(r, n)
+    &r.bytes[start..r.at]
+}
+
+// Most fields remain identical. Copy the preceding bytes only when a
+// replacement changes width. A rewrite never seeks behind an emitted edit.
+fn flush_to(r: &mut Reader, stop: usize) {
+    if r.suppress { return }
+    if r.bad || stop < r.mark || stop > r.at {
+        r.bad = true
+        return
+    }
+    r.out.extend(&r.bytes[r.mark..stop])
+    r.mark = stop
+}
+
+fn replace(r: &mut Reader, start: usize, value: &[u8]) {
+    if r.suppress { return }
+    if r.bad || start > r.at || start < r.mark {
+        r.bad = true
+        return
+    }
+    if r.at - start == value.len() {
+        for i in 0..value.len() { r.bytes[start + i] = value[i] }
+    } else {
+        flush_to(r, start)
+        r.out.extend(value)
+        r.mark = r.at
+    }
+}
+
+fn replace_id(r: &mut Reader, start: usize, value: i32) {
+    var bytes: [u8; ..5] = []
+    link.small_varint(&mut bytes, value)
+    replace(r, start, &bytes)
+}
+
+// Length-prefixed structures include untrusted item components and chunk
+// section data. Reserve the initial byte before visiting nested fields,
+// then expand the prefix once the exact encoded byte or entry count is known.
+fn reserve(r: &mut Reader, start: usize) -> usize {
+    if r.suppress { return 0 }
+    flush_to(r, start)
+    let pos = r.out.len()
+    r.mark = r.at
+    if !r.bad { r.out.push(0) }
+    pos
+}
+
+fn finish_count(r: &mut Reader, pos: usize, n: usize) {
+    if r.suppress || r.bad { return }
+    if pos >= r.out.len() || n > link.MAX_PACKET {
+        r.bad = true
+        return
+    }
+    var bytes: [u8; ..5] = []
+    link.small_varint(&mut bytes, n as i32)
+    let grow = bytes.len() - 1
+    if grow > 0 {
+        let end = r.out.len()
+        for _i in 0..grow { r.out.push(0) }
+        for i in (pos + 1..end).rev() { r.out[i + grow] = r.out[i] }
+    }
+    for i in 0..bytes.len() { r.out[pos + i] = bytes[i] }
+    // Shift only the edits already emitted. The unchanged tail can be
+    // several entire chunk sections, and goes directly to its final offset.
+    flush_to(r, r.at)
+}
+
+fn finish_size(r: &mut Reader, pos: usize, padding: usize = 0) {
+    if r.suppress || r.bad { return }
+    if pos >= r.out.len() || r.mark > r.at { r.bad = true; return }
+    let edited = r.out.len() - pos - 1
+    finish_count(r, pos, edited + (r.at - r.mark) + padding)
+    if !r.bad { for _i in 0..padding { r.out.push(0) } }
+}

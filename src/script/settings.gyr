@@ -1,0 +1,315 @@
+// Configuration readers run synchronously. Subsystems stage private values
+// and publish from commit() only. The address and route tables are shared
+// during validation (e.g. managed servers append targets) and need a snapshot.
+use admin
+use bus
+use cluster
+use config
+use plugins
+use fmt
+use lua
+use lua.HostValue
+use managed
+use os.socket
+use permissions
+use policy
+use presentation
+use str
+
+const NOWHERE: socket.SocketAddr = socket.SocketAddr { ip: socket.IpAddr.V4([0; 4]), port: 0 }
+static var OLD_LISTENERS: [config.Listener; config.MAX_LISTENERS] = [config.Listener { name: [], addr: NOWHERE, route: config.NONE }; config.MAX_LISTENERS]
+static var OLD_BACKENDS: [config.Backend; config.MAX_BACKENDS] = [config.Backend { name: [], addr: NOWHERE, more: [] }; config.MAX_BACKENDS]
+static var OLD_DNS: [[u8; ..255]; config.MAX_BACKENDS] = [[]; config.MAX_BACKENDS]
+static var OLD_HOSTS: [config.Host; config.MAX_HOSTS] = [config.Host { listener: 0, name: [], backend: 0 }; config.MAX_HOSTS]
+static var OLD_NLISTENERS: usize = 0
+static var OLD_NBACKENDS: usize = 0
+static var OLD_NHOSTS: usize = 0
+static var OLD_METRICS: Option<socket.SocketAddr> = None
+static var OLD_ONLINE: bool = false
+static var OLD_FALLBACK: bool = false
+static var OLD_SECRET: [u8; ..1024] = []
+static var DECLARED: usize = 0 // static backends before managed servers
+
+fn begin() {
+    OLD_LISTENERS = config.LISTENERS
+    OLD_BACKENDS = config.BACKENDS
+    OLD_DNS = config.BACKEND_HOSTS
+    OLD_HOSTS = config.HOSTS
+    OLD_NLISTENERS = config.NLISTENERS
+    OLD_NBACKENDS = config.NBACKENDS
+    OLD_NHOSTS = config.NHOSTS
+    OLD_METRICS = config.METRICS
+    OLD_ONLINE = config.ONLINE
+    OLD_FALLBACK = config.FALLBACK
+    OLD_SECRET = config.SECRET
+    config.NLISTENERS = 0
+    config.NBACKENDS = 0
+    config.NHOSTS = 0
+    config.METRICS = None
+    for i in 0..config.MAX_BACKENDS { config.BACKEND_HOSTS[i].clear() }
+}
+
+fn revert() {
+    config.LISTENERS = OLD_LISTENERS
+    config.BACKENDS = OLD_BACKENDS
+    config.BACKEND_HOSTS = OLD_DNS
+    config.HOSTS = OLD_HOSTS
+    config.NLISTENERS = OLD_NLISTENERS
+    config.NBACKENDS = OLD_NBACKENDS
+    config.NHOSTS = OLD_NHOSTS
+    config.METRICS = OLD_METRICS
+    config.ONLINE = OLD_ONLINE
+    config.FALLBACK = OLD_FALLBACK
+    config.SECRET = OLD_SECRET
+}
+
+fn commit(rt: &Runtime) {
+    DECLARED = rt.declared
+    config.COMMANDS = rt.names
+    config.COMMAND_INFO = DETAILS
+    config.HTTP = rt.http_ids
+    config.NCOMMANDS = rt.ncommands
+    config.NPLUGINS = rt.nplugins
+    config.PLUGINS = rt.plugins
+    config.TIMERS = rt.ntimers
+    config.ON_STATUS = rt.counts[STATUS] > 0
+    config.ON_ROUTE = rt.counts[ROUTE] > 0
+    config.ON_LOGIN = rt.counts[LOGIN] > 0 || rt.counts[INITIAL] > 0
+    config.ON_TRANSFER = rt.counts[TRANSFER] > 0
+    config.ON_SWITCH = rt.counts[SWITCH] > 0
+    config.ON_JOIN = rt.counts[JOIN] > 0
+    config.ON_LEAVE = rt.counts[LEAVE] > 0
+    config.ON_KICK = rt.counts[KICK] > 0
+    config.ON_CHAT = rt.counts[CHAT] > 0
+    config.ON_COMMAND = rt.counts[COMMAND] > 0 || rt.ncommands > 0
+    policy.commit()
+    managed.commit()
+    permissions.commit()
+    bus.commit()
+    cluster.commit()
+    if config.REVISION != 0 { presentation.retire_owner(0) }
+    presentation.commit()
+    admin.commit()
+}
+
+fn keys(m: &mut lua.VM, t: HostValue, names: &[u8], label: &[u8]) -> Result<bool, lua.Error> {
+    var at = HostValue.Nil
+    while let Some((key, _)) = lua.table_next(m, t, at)? {
+        at = key
+        let name = match lua.value_bytes(m, key) { Ok(k) => k, Err(_) => return Ok(bad("setting names must be strings")) }
+        var allowed = str.fields(names)
+        var known = false
+        while let Some(s) = allowed.next() {
+            if config.equal(name, s) { known = true; break }
+        }
+        if !known { return Ok(problem(label, name)) }
+    }
+    Ok(true)
+}
+
+fn valid_name(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 32 || !str.is_alnum(s[0]) { return false }
+    for c in s { if !str.is_alnum(c) && c != b'_' && c != b'-' && c != b'.' { return false } }
+    true
+}
+
+fn listeners(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let list = lua.get_field(m, t, "listeners")?
+    if !is_table(m, list) { return Ok(bad("listeners must map names to addresses")) }
+    var at = HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, list, at)? {
+        at = key
+        let name = lua.value_bytes(m, key)?
+        if !valid_name(name) { return Ok(problem("invalid listener name", name)) }
+        if config.NLISTENERS == config.MAX_LISTENERS { return Ok(bad("too many listeners")) }
+        let addr = match config.address(lua.value_bytes(m, value)?) {
+            Some(a) => a,
+            None => return Ok(problem("expected a valid address for listener", name)),
+        }
+        for i in 0..config.NLISTENERS {
+            let previous = config.LISTENERS[i].addr
+            if config.overlaps(previous, addr) {
+                return Ok(problem("duplicate listen address for", name))
+            }
+        }
+        let l = &mut config.LISTENERS[config.NLISTENERS]
+        l.name.clear()
+        l.name.extend(name)
+        l.addr = addr
+        l.route = config.NONE
+        config.NLISTENERS += 1
+    }
+    if config.NLISTENERS == 0 { return Ok(bad("at least one listener is required")) }
+    if config.REVISION == 0 { return Ok(true) }
+    if config.NLISTENERS != OLD_NLISTENERS { return Ok(bad("adding or removing a listener needs a restart")) }
+    for i in 0..OLD_NLISTENERS {
+        let j = config.listener(&OLD_LISTENERS[i].name).unwrap_or(config.NONE)
+        if j == config.NONE || !config.same(config.LISTENERS[j].addr, OLD_LISTENERS[i].addr) {
+            return Ok(problem("changing this listener needs a restart", &OLD_LISTENERS[i].name))
+        }
+        let tmp = config.LISTENERS[i]
+        config.LISTENERS[i] = config.LISTENERS[j]
+        config.LISTENERS[j] = tmp
+    }
+    Ok(true)
+}
+
+fn backends(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let list = lua.get_field(m, t, "backends")?
+    if !is_table(m, list) { return Ok(bad("backends must map names to addresses or tables")) }
+    var at = HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, list, at)? {
+        at = key
+        let address = if is_table(m, value) { lua.get_field(m, value, "address")? } else { value }
+        let name = lua.value_bytes(m, key)?
+        if !valid_name(name) { return Ok(problem("invalid backend name", name)) }
+        if config.NBACKENDS == config.MAX_BACKENDS { return Ok(bad("too many backends")) }
+        let s = match lua.value_bytes(m, address) {
+            Ok(s) => s,
+            Err(_) => return Ok(problem("missing address for backend", name)),
+        }
+        let addr = match config.addresses(s, &mut config.BACKENDS[config.NBACKENDS].more) {
+            Some(a) => a,
+            None => return Ok(problem("expected HOST:PORT for backend", name)),
+        }
+        if addr.port == 0 { return Ok(problem("port zero is not a backend port for", name)) }
+        let n = config.NBACKENDS
+        config.BACKENDS[n].addr = addr
+        config.BACKENDS[n].name.clear()
+        config.BACKENDS[n].name.extend(name)
+        if let Some(host) = config.host_part(s) { config.BACKEND_HOSTS[n].extend(host) }
+        config.NBACKENDS += 1
+    }
+    // Preserve all live indices independently of Lua table iteration order.
+    // New backends may be appended, removals require draining and restarting.
+    for i in 0..DECLARED {
+        let j = config.backend(&OLD_BACKENDS[i].name).unwrap_or(config.NONE)
+        if j == config.NONE { return Ok(problem("removing this backend needs a restart", &OLD_BACKENDS[i].name)) }
+        let tmp = config.BACKENDS[i]
+        config.BACKENDS[i] = config.BACKENDS[j]
+        config.BACKENDS[j] = tmp
+        let dns = config.BACKEND_HOSTS[i]
+        config.BACKEND_HOSTS[i] = config.BACKEND_HOSTS[j]
+        config.BACKEND_HOSTS[j] = dns
+    }
+    Ok(true)
+}
+
+fn targets() -> bool {
+    if config.NBACKENDS == 0 { return bad("at least one backend or managed target is required") }
+    for i in 0..OLD_NBACKENDS {
+        if i >= config.NBACKENDS || !config.equal(&OLD_BACKENDS[i].name, &config.BACKENDS[i].name) {
+            return bad("reordering or removing managed targets needs a restart")
+        }
+    }
+    for i in 0..config.NBACKENDS {
+        let b = &config.BACKENDS[i]
+        for j in 0..i {
+            if str.eq_ignore_case(&b.name, &config.BACKENDS[j].name) {
+                return problem("backend names must be distinct ignoring case", &b.name)
+            }
+        }
+        if !config.valid_target(b) { return problem("backend would route back to a listener or has an unspecified address", &b.name) }
+    }
+    true
+}
+
+fn add_host(i: usize, raw: &[u8], target: usize) -> bool {
+    if config.equal(raw, "*") {
+        config.LISTENERS[i].route = target
+        return true
+    }
+    let host = config.trim_host(raw)
+    if str.find(raw, 0).is_some() || !config.valid_host(host) { return problem("invalid route hostname", raw) }
+    for j in 0..config.NHOSTS {
+        if config.HOSTS[j].listener == i && str.eq_ignore_case(&config.HOSTS[j].name, host) {
+            return problem("duplicate route hostname", raw)
+        }
+    }
+    if config.NHOSTS == config.MAX_HOSTS { return bad("too many route hostnames") }
+    let item = &mut config.HOSTS[config.NHOSTS]
+    item.listener = i
+    item.name.clear()
+    item.name.extend(host)
+    item.backend = target
+    config.NHOSTS += 1
+    true
+}
+
+fn routes(m: &mut lua.VM, t: HostValue, dynamic: bool) -> Result<bool, lua.Error> {
+    let routes = lua.get_field(m, t, "routes")?
+    if !is_table(m, routes) { return Ok(bad("routes must be a table keyed by listener name")) }
+    var at = HostValue.Nil
+    while let Some((key, target)) = lua.table_next(m, routes, at)? {
+        at = key
+        let name = lua.value_bytes(m, key)?
+        let i = match config.listener(name) {
+            Some(i) => i,
+            None => return Ok(problem("route names an unknown listener", name)),
+        }
+        if is_table(m, target) {
+            var h = HostValue.Nil
+            while let Some((host, to)) = lua.table_next(m, target, h)? {
+                h = host
+                let backend = lua.value_bytes(m, to)?
+                let n = match config.backend(backend) {
+                    Some(n) => n,
+                    None => return Ok(problem("route names an unknown backend", backend)),
+                }
+                if !add_host(i, lua.value_bytes(m, host)?, n) { return Ok(false) }
+            }
+        } else {
+            let backend = lua.value_bytes(m, target)?
+            config.LISTENERS[i].route = match config.backend(backend) {
+                Some(n) => n,
+                None => return Ok(problem("route names an unknown backend", backend)),
+            }
+        }
+    }
+    for i in 0..config.NLISTENERS {
+        var found = dynamic || config.LISTENERS[i].route != config.NONE
+        for j in 0..config.NHOSTS { if config.HOSTS[j].listener == i { found = true; break } }
+        if !found { return Ok(problem("no route or on_route handler for listener", &config.LISTENERS[i].name)) }
+    }
+    Ok(true)
+}
+
+fn metrics(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let v = lua.get_field(m, t, "metrics")?
+    if !is_nil(v) {
+        config.METRICS = config.address(lua.value_bytes(m, v)?)
+        let addr = match config.METRICS { Some(a) => a, None => return Ok(bad("metrics must be a listen address")) }
+        for i in 0..config.NLISTENERS {
+            if config.overlaps(addr, config.LISTENERS[i].addr) { return Ok(bad("metrics overlaps a Minecraft listener")) }
+        }
+    }
+    if config.REVISION != 0 {
+        let unchanged = match (config.METRICS, OLD_METRICS) {
+            (Some(a), Some(b)) => config.same(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+        if !unchanged { return Ok(bad("changing the metrics listener needs a restart")) }
+    }
+    Ok(true)
+}
+
+fn read_config(m: &mut lua.VM, rt: &mut Runtime) -> Result<bool, lua.Error> {
+    let t = rt.root
+    let allowed = "listeners backends routes metrics authentication forwarding fallback fallbacks translation health health_check proxy_protocol limits rate_limit login_rate_limit maintenance shutdown shutdown_timeout_ms status_cache_ms status_cache draining network queue backups managed_state managed_servers service_groups templates permissions admin web status messaging cluster server_list tab_list text on_status on_route on_login on_initial_server on_join on_leave on_disconnect on_transfer on_before_transfer on_switch on_after_transfer on_kick on_chat on_command on_message on_menu on_dialog on_event commands plugins components"
+    if !keys(m, t, allowed, "unknown setting")? { return Ok(false) }
+    if !register_hooks(m, rt)? || !listeners(m, t)? || !backends(m, t)? { return Ok(false) }
+    rt.declared = config.NBACKENDS
+    if !managed.configure(m, t)? { return Ok(bad("invalid managed server configuration")) }
+    if !targets() || !routes(m, t, rt.counts[ROUTE] > 0)? || !metrics(m, t)? { return Ok(false) }
+    let groups = managed.pending_groups()
+    if !policy.configure(m, t, &groups)? { return Ok(bad("invalid proxy policy")) }
+    if !permissions.configure(m, t)? { return Ok(bad("invalid permissions configuration")) }
+    if !bus.configure(m, t)? { return Ok(bad("invalid messaging configuration")) }
+    if !cluster.configure(m, t)? { return Ok(bad("invalid cluster configuration")) }
+    if !presentation.configure(m, t)? { return Ok(bad("invalid display settings")) }
+    if !plugins.configure(m, t)? || !plugins.compatible(&rt.names[0..rt.ncommands], &rt.plugins[0..rt.nplugins]) { return Ok(false) }
+    if !plugins.check_http(&rt.http_ids) { return Ok(false) }
+    if !admin.configure(m, t)? { return Ok(bad("invalid administration settings")) }
+    Ok(true)
+}

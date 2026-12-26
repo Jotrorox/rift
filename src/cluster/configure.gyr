@@ -1,0 +1,220 @@
+// Fixed membership avoids resolving a name to a different consensus slot
+// on restart. The ordered roster is part of the authenticated handshake
+// as well as the durable checkpoint's identity.
+use bus
+use bytes
+use config
+use crypto.hkdf
+use crypto.sha256
+use fmt
+use lua
+use lua.HostValue
+use os.env
+use os.file
+use permissions
+use policy
+use managed
+use quic
+use raft.disk
+use str
+
+struct Peer { name: [u8; ..64], address: [u8; ..255], id: usize }
+struct Settings {
+    services: ServicePlan,
+    name: [u8; ..64], group: [u8; ..64], listen: [u8; ..255],
+    certificate: [u8; ..2048], key: [u8; ..2048], ca: [u8; ..2048],
+    token: [u8; ..1024], identity: [u8; 32], members: [Peer; ..bus.PEERS],
+    store: [u8; ..2048], bootstrap: bool, id: usize, group_id: u64,
+    permissions: bool, queues: bool, claims: bool, baseline: [u8; 32],
+    groups: [u8; config.MAX_BACKENDS], limits: [usize; config.MAX_BACKENDS], queue_limit: usize,
+}
+const DEFAULT: Settings = Settings {
+    services: NO_SERVICES,
+    name: [], group: [], listen: [], certificate: [], key: [], ca: [], token: [], identity: [0; 32], members: [],
+    store: [], bootstrap: false, id: 0, group_id: 0, permissions: false, queues: false, claims: false, baseline: [0; 32],
+    groups: [0; config.MAX_BACKENDS], limits: [0; config.MAX_BACKENDS], queue_limit: 0,
+}
+static var LIVE: Settings = DEFAULT
+static var NEXT: Settings = DEFAULT
+static var INITIALIZED: bool = false
+
+fn bad(what: &[u8]) -> bool {
+    fmt.eprintln("rift: error: cluster: {}", what)
+    false
+}
+
+fn member(name: &[u8]) -> Option<usize> {
+    for i in 0..LIVE.members.len() {
+        if str.eq(name, &LIVE.members[i].name) { return Some(i) }
+    }
+    None
+}
+
+fn read_peers(m: &mut lua.VM, table: HostValue) -> Result<bool, lua.Error> {
+    var at = HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, table, at)? {
+        at = key
+        let name = lua.value_bytes(m, key)?
+        let address = lua.value_bytes(m, value)?
+        if !bus.valid_name(name) || str.eq(name, &NEXT.name) || NEXT.members.len() == bus.PEERS ||
+            address.len() > 255 || str.find(address, 0).is_some() {
+            return Ok(bad("peers must map at most eight other peer names to addresses"))
+        }
+        let addr = match config.address(address) { Some(a) => a, None => return Ok(bad("cannot resolve a peer address")) }
+        if addr.port == 0 || str.eq(address, &NEXT.listen) { return Ok(bad("peer addresses must be distinct and have a nonzero port")) }
+        for i in 0..NEXT.members.len() {
+            if str.eq(address, &NEXT.members[i].address) { return Ok(bad("duplicate peer address")) }
+        }
+        var p = Peer { name: [], address: [], id: 0 }
+        p.name.extend(name)
+        p.address.extend(address)
+        var j = NEXT.members.len()
+        NEXT.members.push(p)
+        while j > 0 && str.less(name, &NEXT.members[j - 1].name) {
+            NEXT.members[j] = NEXT.members[j - 1]
+            j -= 1
+        }
+        NEXT.members[j] = p
+    }
+    if NEXT.members.len() == 0 { return Ok(bad("missing peers")) }
+    Ok(true)
+}
+
+fn roster() {
+    NEXT.id = 1
+    for i in 0..NEXT.members.len() {
+        let p = &mut NEXT.members[i]
+        if str.less(&p.name, &NEXT.name) { p.id = i + 1; NEXT.id += 1 } else { p.id = i + 2 }
+    }
+    var buf: [u8; >..] = []
+    bus.put_string(&mut buf, &NEXT.group)
+    for i in 1..NEXT.members.len() + 2 {
+        if i == NEXT.id {
+            bus.put_string(&mut buf, &NEXT.name)
+        } else {
+            let j = if i < NEXT.id { i - 1 } else { i - 2 }
+            bus.put_string(&mut buf, &NEXT.members[j].name)
+        }
+    }
+    // Bind disk and peer identities to the shared state-machine inputs.
+    buf.push(if NEXT.permissions { 1 } else { 0 })
+    if NEXT.permissions { buf.extend(&NEXT.baseline) }
+    buf.push(if NEXT.claims { 1 } else { 0 })
+    buf.push(if NEXT.queues { 1 } else { 0 })
+    if NEXT.queues {
+        NEXT.queue_limit = policy.candidate_queue_limit()
+        put_number(&mut buf, NEXT.queue_limit as u64)
+        for i in 0..config.NBACKENDS {
+            let group = managed.candidate_group_base(i)
+            NEXT.groups[i] = (group + 1) as u8
+            var cap = policy.candidate_capacity(i)
+            if cap == 0 { cap = policy.candidate_capacity(group) }
+            if cap == 0 { cap = managed.candidate_capacity(i) }
+            NEXT.limits[i] = cap
+            bus.put_string(&mut buf, &config.BACKENDS[i].name)
+            buf.push(NEXT.groups[i])
+            put_number(&mut buf, cap as u64)
+        }
+    }
+    NEXT.group_id = bytes.get_u64be(&sha256.digest_of(&buf), 0).max(1)
+    buf.push(if NEXT.store.len() != 0 { 1 } else { 0 })
+    buf.push(if config.ONLINE { 1 } else { 0 })
+    bus.put_string(&mut buf, &config.SECRET)
+    NEXT.identity = sha256.digest_of(&buf)
+}
+
+fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let allowed: [&[u8]; 14] = [
+        "peer", "group", "listen", "certificate", "private_key", "ca", "peers", "token_env", "storage_path", "bootstrap", "permissions", "queues", "claims", "services",
+    ]
+    if !bus.fields(m, t, &allowed, "cluster")? { return Ok(false) }
+    if !bus.setting(m, t, "peer", &mut NEXT.name, false)? || !bus.valid_name(&NEXT.name) ||
+        !bus.setting(m, t, "group", &mut NEXT.group, true)? || !bus.setting(m, t, "listen", &mut NEXT.listen, false)? {
+        return Ok(bad("invalid peer, group or listen setting"))
+    }
+    if NEXT.group.len() == 0 { NEXT.group.extend("rift") }
+    if !bus.valid_name(&NEXT.group) { return Ok(bad("invalid group name")) }
+    let addr = match config.address(&NEXT.listen) { Some(a) => a, None => return Ok(bad("listen must be HOST:PORT")) }
+    if addr.port == 0 { return Ok(bad("listen must select a nonzero port")) }
+    if !bus.path(m, t, "certificate", &mut NEXT.certificate)? || !bus.path(m, t, "private_key", &mut NEXT.key)? ||
+        !bus.path(m, t, "ca", &mut NEXT.ca)? || quic.check_identity(&NEXT.certificate, &NEXT.key, &NEXT.ca).is_err() {
+        return Ok(bad("cannot load certificate, matching private_key and CA"))
+    }
+    var variable: [u8; ..255] = []
+    if !bus.setting(m, t, "token_env", &mut variable, true)? { return Ok(bad("invalid token_env")) }
+    if variable.len() == 0 { variable.extend("RIFT_CLUSTER_TOKEN") }
+    var token: [u8; 1024] = [0; 1024]
+    let n = env.get(&variable, &mut token).unwrap_or(0)
+    if n < 16 || n > token.len() { return Ok(bad("the cluster token must contain 16 to 1024 bytes")) }
+    NEXT.token.extend(&token[0..n])
+    if !read_peers(m, lua.get_field(m, t, "peers")?)? { return Ok(false) }
+    if !read_services(m, t)? { return Ok(false) }
+    let storage = lua.get_field(m, t, "storage_path")?
+    if let HostValue.Nil = storage {} else {
+        if !disk.SUPPORTED { return Ok(bad("Raft storage is unavailable on this platform")) }
+        if !bus.path(m, t, "storage_path", &mut NEXT.store)? || !file.is_dir(&NEXT.store) {
+            return Ok(bad("storage_path must be an existing private directory"))
+        }
+    }
+    match lua.get_field(m, t, "bootstrap")? {
+        HostValue.Nil => {}
+        HostValue.Bool(b) => { NEXT.bootstrap = b }
+        _ => return Ok(bad("bootstrap must be a boolean")),
+    }
+    match lua.get_field(m, t, "permissions")? {
+        HostValue.Nil => {}
+        HostValue.Bool(b) => { NEXT.permissions = b }
+        _ => return Ok(bad("permissions must be a boolean")),
+    }
+    match lua.get_field(m, t, "queues")? {
+        HostValue.Nil => {}
+        HostValue.Bool(b) => { NEXT.queues = b }
+        _ => return Ok(bad("queues must be a boolean")),
+    }
+    match lua.get_field(m, t, "claims")? {
+        HostValue.Nil => {}
+        HostValue.Bool(b) => { NEXT.claims = b }
+        _ => return Ok(bad("claims must be a boolean")),
+    }
+    if (NEXT.bootstrap || NEXT.permissions || NEXT.queues || NEXT.claims) && NEXT.store.len() == 0 {
+        return Ok(bad("bootstrap, replicated permissions, queues and claims require storage_path"))
+    }
+    if NEXT.permissions && !permissions.replicated_config(&mut NEXT.baseline) {
+        return Ok(bad("incompatible replicated permission configuration"))
+    }
+    roster()
+    Ok(true)
+}
+
+fn same(a: &Settings, b: &Settings) -> bool {
+    if !config.equal(&a.services.roles, &b.services.roles) || a.services.wait_ms != b.services.wait_ms { return false }
+    if !str.eq(&a.name, &b.name) || !str.eq(&a.listen, &b.listen) || !str.eq(&a.certificate, &b.certificate) ||
+        !str.eq(&a.key, &b.key) || !str.eq(&a.ca, &b.ca) || !str.eq(&a.store, &b.store) ||
+        !hkdf.ct_eq(&a.identity, &b.identity) || !hkdf.ct_eq(&a.token, &b.token) || a.members.len() != b.members.len() { return false }
+    for i in 0..a.members.len() {
+        if !str.eq(&a.members[i].address, &b.members[i].address) { return false }
+    }
+    true
+}
+
+pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    NEXT = DEFAULT
+    match lua.get_field(m, t, "cluster")? {
+        HostValue.Nil => {}
+        HostValue.Bool(false) => {}
+        v => if !read(m, v)? { return Ok(false) },
+    }
+    if INITIALIZED && !same(&LIVE, &NEXT) { return Ok(bad("changing cluster settings requires a restart")) }
+    Ok(true)
+}
+
+pub fn commit() {
+    if !INITIALIZED {
+        LIVE = NEXT
+        start_services()
+        INITIALIZED = true
+    }
+    // policy.commit() publishes local configuration before this hook. A
+    // callback reload must not silently undo committed shared controls.
+    for i in 0..STATE.len() { restore_control(&STATE[i].key, &STATE[i].value) }
+}

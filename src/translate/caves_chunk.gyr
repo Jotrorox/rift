@@ -1,0 +1,115 @@
+// Columns before 1.18 carry one flat array of biome cells and a sparse
+// section mask. 1.18 supplies a pair of palettes for every section and its
+// light after the block entities. Buffer just the sections and entity list
+// until both lengths and the destination mask are known.
+use link
+use link.Fault
+use wire
+
+fn caves_chunk18(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..], staged: &mut [u8; >..<]) -> Result<(), Fault> {
+    let up = r.target == 757
+    let x = int32(r)
+    let z = int32(r)
+    var mask: [u64; 5] = [0; 5]
+    if up { mask = caves_mask(r) }
+    let maps = r.at
+    nbt(r, true)
+    if r.bad || r.bytes[maps] != 10 { return Err(Fault.Invalid) }
+    let after_maps = r.at
+    var cells: [i32; 16384] = [0; 16384]
+    var expected: usize = 0
+    var bits = t.slots[2] as usize
+    if up {
+        let n = count(r, cells.len())
+        if n == 0 || n % 64 != 0 { return Err(Fault.Invalid) }
+        expected = n / 64
+        for i in expected..320 {
+            if caves_bit(&mask, i) { return Err(Fault.Invalid) }
+        }
+        var high: i32 = 0
+        for i in 0..n {
+            cells[i] = vint(r)
+            if r.bad || cells[i] < 0 { return Err(Fault.Invalid) }
+            high = high.max(cells[i])
+        }
+        bits = bits.max(caves_bits(high as usize + 1))
+    }
+    let size = count(r)
+    let packet = r.end
+    r.end = r.at + size
+    var values: [i32; 4096] = [0; 4096]
+    var section: usize = 0
+    var padding: usize = 0
+    while !r.bad && (if up { section < expected } else { r.at < r.end }) {
+        // Vanilla 1.18 sizes the data-length VarInt by the number of
+        // entries (4096) rather than the number of longs (0) for each
+        // singleton block palette. Accept the exact zero-filled tail
+        // only after the declared dimension height has been reached.
+        // With no Join Game available, infer that boundary from the tail.
+        if !up && padding > 0 && r.end - r.at == padding &&
+            (t.slots[0] == 0 || section == t.slots[0] as usize) {
+            var zeros = true
+            for i in r.at..r.end { if r.bytes[i] != 0 { zeros = false; break } }
+            if zeros { r.at = r.end; break }
+        }
+        if section >= 256 || !up && t.slots[0] != 0 && section >= t.slots[0] as usize { return Err(Fault.Invalid) }
+        if up && !caves_bit(&mask, section) {
+            // Zero non-air blocks, a single air value, no packed data.
+            staged.extend(&[0, 0, 0, 0, 0])
+        } else {
+            let count = int16(r)
+            if count > 4096 { return Err(Fault.Invalid) }
+            if !up && r.at < r.end && r.bytes[r.at] == 0 { padding += 1 }
+            caves_container(r, &mut values, true)
+            if r.bad { return Err(Fault.Invalid) }
+            if up || count != 0 {
+                staged.push((count >> 8) as u8)
+                staged.push(count as u8)
+                caves_put_container(staged, &values, r.target, true)
+                if !up { caves_set_bit(&mut mask, section) }
+            }
+        }
+        let base = section * 64
+        if up {
+            caves_put_container(staged, &cells[base..base + 64], r.target, false, bits)
+        } else {
+            caves_container(r, &mut cells[base..base + 64], false)
+        }
+        section += 1
+    }
+    if !done(r) || section == 0 || t.slots[0] != 0 && section != t.slots[0] as usize { return Err(Fault.Invalid) }
+    r.end = packet
+    let section_bytes = staged.len()
+    var kept: i32 = 0
+    for _i in 0..count(r) {
+        if caves_tile(r, staged, x, z, -1) { kept += 1 }
+        if r.bad || staged.len() > link.MAX_PACKET { return Err(Fault.Invalid) }
+    }
+    if !up {
+        let start = r.at
+        var light = CavesLight { trust: false, sky: [0; 258], block: [0; 258] }
+        caves_read_light(r, &mut light)
+        if !done(r) { return Err(Fault.Invalid) }
+        // 1.17.1 applies incoming light before it installs the column.
+        wire.put_varint(r.out, 37)
+        wire.put_varint(r.out, x)
+        wire.put_varint(r.out, z)
+        r.out.extend(&r.bytes[start..r.at])
+        cuts.push(r.out.len())
+    }
+    if !done(r) { return Err(Fault.Invalid) }
+    wire.put_varint(r.out, 34)
+    r.out.extend(&r.bytes[0..8])
+    if !up { caves_put_mask(r.out, &mask, r.target) }
+    r.out.extend(&r.bytes[maps..after_maps])
+    if !up {
+        wire.put_varint(r.out, (section * 64) as i32)
+        for i in 0..section * 64 { wire.put_varint(r.out, cells[i]) }
+    }
+    wire.put_varint(r.out, section_bytes as i32)
+    r.out.extend(&staged[0..section_bytes])
+    wire.put_varint(r.out, kept)
+    r.out.extend(&staged[section_bytes..staged.len()])
+    if up { let _ = caves_history(t, x, z, 34, r.out, staged)? }
+    Ok(())
+}

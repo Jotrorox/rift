@@ -1,0 +1,46 @@
+use translate
+use wire
+
+fn login_sample(v: i32, out: &mut [u8; >..]) {
+    out.push(2)
+    if v < 735 {
+        wire.put_string(out, "00010203-0405-0607-0809-0a0b0c0d0e0f")
+    } else {
+        for i in 0..16 { out.push(i as u8) }
+    }
+    wire.put_string(out, "Player")
+    if v >= 759 { out.extend(&[1, 1, 65, 1, 66, 1, 1, 67]) }
+    if v == 766 || v == 767 { out.push(if v == 766 { 0 } else { 1 }) }
+    if v >= 776 { for i in 0..16 { out.push(255 - i as u8) } }
+}
+
+#[test]
+fn login_success_preserves_every_available_field_across_format_boundaries() {
+    let versions: [i32; 13] = [335, 578, 735, 758, 759, 763, 764, 766, 767, 768, 775, 776, 777]
+    for source in &versions {
+        var packet: [u8; >..] = []
+        login_sample(source, &mut packet)
+        let fields = wire.login_profile(source, &packet, "Player").unwrap()
+        for to in &versions {
+            for online in [false, true] {
+                var out: [u8; >..] = []
+                let props: [u8; 8] = [1, 1, 68, 1, 69, 1, 1, 70]
+                translate.write_profile(source, to, &packet, &fields, online, &props, &mut out).unwrap()
+                let result = wire.login_profile(to, &out, "Player").unwrap()
+                assert(wire.equal(&fields.id, &result.id))
+                let list = &out[result.properties..result.suffix]
+                if to < 759 { assert(list.len() == 0) } else if online { assert(wire.equal(list, &props)) } else if source >= 759 {
+                    assert(wire.equal(list, &packet[fields.properties..fields.suffix]))
+                } else { assert(wire.equal(list, &[0])) }
+                if to == 766 || to == 767 {
+                    assert(out[result.suffix] == (if source >= 767 { 1 } else { 0 }))
+                }
+                if to >= 776 {
+                    if source >= 776 { assert(wire.equal(&out[result.suffix..out.len()], &packet[fields.suffix..packet.len()])) } else {
+                        assert(out[result.suffix + 6] >> 4 == 4 && out[result.suffix + 8] >> 6 == 2)
+                    }
+                }
+            }
+        }
+    }
+}

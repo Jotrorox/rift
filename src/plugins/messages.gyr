@@ -1,0 +1,190 @@
+use bus
+use component_io as ipc
+use config
+use exec.event
+use lua
+use presentation
+
+const MAX_SUBS: usize = 32
+struct Subscription {
+    active: bool, owner: usize, subject: [u8; ..bus.SUBJECT], group: [u8; ..bus.NAME],
+}
+const NONE_SUB: Subscription = Subscription { active: false, owner: MAX, subject: [], group: [] }
+static var SUBS: [Subscription; MAX_SUBS] = [NONE_SUB; MAX_SUBS]
+static var CURSOR: usize = 0
+static var RENEW: [bool; MAX_SUBS] = [false; MAX_SUBS]
+static var REFRESH: bool = false
+static var LUA_LISTENER: bool = false
+
+fn restore_subscriptions(i: usize) {
+    for k in 0..MAX_SUBS {
+        let s = &mut SUBS[k]
+        if s.owner == i && s.active != RENEW[k] {
+            s.active = RENEW[k]
+            REFRESH = true
+        }
+    }
+    if REFRESH { event.wake_set(LUA_OWNER) }
+}
+
+fn subscribe(i: usize, subject: &[u8], group: &[u8]) -> bool {
+    if WORKERS[i].state != State.Starting { return reply(i, false, 0, "subscribe from init") }
+    if !bus.valid_subject(subject, true) || (group.len() > 0 && !bus.valid_name(group)) { return reply(i, false, 0, "invalid subject or group") }
+    if START {
+        for k in 0..MAX_SUBS {
+            let s = &SUBS[k]
+            if s.owner == i && !RENEW[k] && config.equal(subject, &s.subject) && config.equal(group, &s.group) {
+                RENEW[k] = true
+                return reply(i, true, k + 1, "")
+            }
+        }
+        return reply(i, false, 0, "changing subscriptions requires restarting Rift")
+    }
+    for k in 0..MAX_SUBS {
+        if SUBS[k].owner != MAX { continue }
+        SUBS[k] = NONE_SUB
+        SUBS[k].owner = i
+        SUBS[k].active = true
+        SUBS[k].subject.extend(subject)
+        SUBS[k].group.extend(group)
+        return reply(i, true, k + 1, "")
+    }
+    reply(i, false, 0, "too many component subscriptions")
+}
+
+fn unsubscribe(i: usize, handle: u64) -> bool {
+    if handle == 0 || handle > MAX_SUBS as u64 { return false }
+    let s = &mut SUBS[handle as usize - 1]
+    if s.owner != i { return false }
+    if START && WORKERS[i].state == State.Starting {
+        let existed = RENEW[handle as usize - 1]
+        RENEW[handle as usize - 1] = false
+        return existed
+    }
+    if !s.active { return false }
+    s.active = false
+    if START { REFRESH = true; event.wake_set(LUA_OWNER) }
+    true
+}
+
+pub fn bind(lua_listener: bool) {
+    // A validated replacement must never receive operator input queued for
+    // the previous VM. A rejected candidate never reaches bind().
+    if LUA_OWNER != 0 && LUA_OWNER != event.me() { abandon(MAX) }
+    LUA_OWNER = event.me()
+    REFRESH = false
+    LUA_LISTENER = lua_listener
+    var needed = lua_listener
+    for k in 0..MAX_SUBS { if SUBS[k].active { needed = true } }
+    if !needed { bus.unbind(); return }
+    bus.bind()
+    for k in 0..MAX_SUBS {
+        let s = &SUBS[k]
+        if s.active && !bus.subscribe_script(&s.subject, &s.group) { config.FAILURES += 1 }
+    }
+}
+
+fn field(m: &mut lua.VM, t: lua.HostValue, name: &[u8]) -> Result<&[u8], lua.Error> {
+    let value = lua.get_field(m, t, name)?
+    if matches_nil(value) { return Ok("") }
+    lua.value_bytes(m, value)
+}
+
+fn accepted(slot: usize) {
+    if QUEUE[slot].bad {
+        release(slot)
+        config.FAILURES += 1
+    }
+}
+
+pub fn message(m: &mut lua.VM, ctx: lua.HostValue) -> Result<bool, lua.Error> {
+    if COUNT == 0 { return Ok(false) }
+    let subject = field(m, ctx, "subject")?
+    let group = field(m, ctx, "queue_group")?
+    let filter = field(m, ctx, "subscription")?
+    let data = field(m, ctx, "payload")?
+    let response = field(m, ctx, "reply")?
+    var sent = false
+    for k in 0..MAX_SUBS {
+        let j = (k + CURSOR) % MAX_SUBS
+        let s = &SUBS[j]
+        if !s.active || !requested(s.owner, ipc.BUS) || !config.equal(group, &s.group) || !config.equal(filter, &s.subject) { continue }
+        let at = match acquire(s.owner, 0) { Some(at) => at, None => { config.FAILURES += 1; continue } }
+        let f = &mut QUEUE[at]
+        ipc.start(f, ipc.CALL)
+        ipc.put(f, ipc.BUS as u8)
+        ipc.wide(f, j as u64 + 1)
+        ipc.bytes(f, subject)
+        ipc.bytes(f, data)
+        ipc.bytes(f, response)
+        accepted(at)
+        sent = true
+        if group.len() != 0 { CURSOR = j + 1; break }
+    }
+    Ok(sent)
+}
+
+fn as_json(m: &mut lua.VM, ctx: lua.HostValue, name: &[u8], f: &mut ipc.Frame, default: &[u8]) -> Result<(), lua.Error> {
+    let v = lua.get_field(m, ctx, name)?
+    var out: [u8; >..] = []
+    if matches_nil(v) || !presentation.to_json(m, v, &mut out)? { ipc.bytes(f, default) } else { ipc.bytes(f, &out) }
+    Ok(())
+}
+
+fn write_click(m: &mut lua.VM, ctx: lua.HostValue, menu: bool, f: &mut ipc.Frame) -> Result<(), lua.Error> {
+    // A close event can outlive a session or even a reconnect with the same
+    // UUID. Use the original event fields for the entire component context.
+    let id = match lua.get_field(m, ctx, "connection_id")? { lua.HostValue.Integer(n) => n as u64, _ => 0 }
+    let uuid = field(m, ctx, "uuid")?
+    let listener = config.listener(field(m, ctx, "listener")?).unwrap_or(0)
+    let protocol = match lua.get_field(m, ctx, "protocol")? { lua.HostValue.Integer(n) => n as i32, _ => 0 }
+    let details = Context {
+        kind: if menu { ipc.MENU } else { ipc.DIALOG }, slot: config.NONE, listener: listener,
+        protocol: protocol, target: config.NONE,
+        name: field(m, ctx, "name")?, uuid: uuid, host: field(m, ctx, "hostname")?, ip: field(m, ctx, "peer_ip")?, line: "",
+    }
+    snapshot(f, &details, "", id, field(m, ctx, "server")?, field(m, ctx, "language")?)
+    if menu {
+        let fields: [&[u8]; 6] = ["menu", "kind", "action", "click", "text", "reason"]
+        for key in &fields { ipc.bytes(f, field(m, ctx, key)?) }
+        as_json(m, ctx, "payload", f, "")?
+        as_json(m, ctx, "state", f, "")?
+        let keys: [&[u8]; 2] = ["slot", "key"]
+        for key in &keys {
+            let n = match lua.get_field(m, ctx, key)? { lua.HostValue.Integer(n) => n as u32, _ => 0xffffffff }
+            ipc.number(f, n)
+        }
+    } else {
+        ipc.bytes(f, field(m, ctx, "action")?)
+        as_json(m, ctx, "values", f, "{}")?
+        as_json(m, ctx, "payload", f, "")?
+    }
+    Ok(())
+}
+
+pub fn click(m: &mut lua.VM, owner: usize, ctx: lua.HostValue, menu: bool) -> Result<(), lua.Error> {
+    if owner == 0 || owner > COUNT { return Ok(()) }
+    let at = match acquire(owner - 1, 0) { Some(k) => k, None => { config.FAILURES += 1; return Ok(()) } }
+    if let Err(e) = write_click(m, ctx, menu, &mut QUEUE[at]) {
+        release(at)
+        return Err(e)
+    }
+    accepted(at)
+    Ok(())
+}
+
+// The generic event stream has no broker subscription. Only notifications
+// made by the local producer reach it, once for each registered observer.
+pub fn notify(notice: &config.Notice) {
+    for i in 0..COUNT {
+        let bit = (1 as u32) << ((i + 1) as u32)
+        if notice.audience & bit == 0 { continue }
+        let k = match acquire(i, 0) { Some(k) => k, None => { config.EVENT_DROPS += 1; continue } }
+        let f = &mut QUEUE[k]
+        ipc.start(f, ipc.CALL)
+        ipc.put(f, ipc.EVENT as u8)
+        ipc.bytes(f, config.PLAYER_SUBJECT)
+        ipc.bytes(f, &notice.payload)
+        accepted(k)
+    }
+}

@@ -1,0 +1,117 @@
+use wire
+
+fn armored_profile_up(r: &mut Reader, f: Field, b: &mut ArmoredBuilder) -> bool {
+    var parts: Fields = []
+    if f.kind == 10 { children(r, f, &mut parts) }
+    let raw = if f.kind == 8 { f } else { field(r, &parts, "Name") }
+    let name = field_text(r, raw)
+    let id = field(r, &parts, "Id")
+    let properties = field(r, &parts, "Properties")
+    if name.len() > 16 { return false }
+    for ch in name { if ch <= 32 || ch >= 127 { return false } }
+    parts.clear()
+    children(r, properties, &mut parts)
+    var total: usize = 0
+    for i in 0..parts.len() {
+        let n = armored_list_count(r, parts[i], 10)
+        if n < 0 || n > 16 || total + n as usize > 16 { return false }
+        total += n as usize
+    }
+    if !armored_add(r, b, 46) { return true }
+    if raw.kind == 8 { r.out.push(1); wire.put_string(r.out, name) } else { r.out.push(0) }
+    if id.kind == 11 && id.stop - id.value == 20 {
+        r.out.push(1)
+        r.out.extend(&r.bytes[id.value + 4..id.stop])
+    } else if let Some(uuid) = wire.uuid(field_text(r, id)) {
+        r.out.push(1)
+        r.out.extend(&uuid)
+    } else { r.out.push(0) }
+    wire.put_varint(r.out, total as i32)
+    let at = r.at
+    let end = r.end
+    var child: Fields = []
+    for i in 0..parts.len() {
+        let values = parts[i]
+        let n = armored_list_count(r, values, 10)
+        r.at = values.value + 5
+        r.end = values.stop
+        for _j in 0..n as usize {
+            child.clear()
+            fields(r, &mut child)
+            wire.put_string(r.out, field_key(r, values))
+            armored_write_string(r, field(r, &child, "Value"))
+            let signature = field(r, &child, "Signature")
+            if signature.kind == 8 { r.out.push(1); armored_write_string(r, signature) } else { r.out.push(0) }
+            if r.bad { break }
+        }
+        if r.bad { break }
+    }
+    r.at = at
+    r.end = end
+    true
+}
+
+fn armored_profile_down(r: &mut Reader) {
+    let named = flag(r)
+    let name = r.at
+    if named { let _ = string(r, 16) }
+    let identified = flag(r)
+    let id = r.at
+    if identified { skip(r, 16) }
+    let n = count(r, 16)
+    if r.bad { return }
+    let properties = r.at
+    if named && !identified && n == 0 {
+        tag_name(r.out, 8, "SkullOwner")
+        r.at = name
+        armored_read_string(r, 16)
+        r.at = properties
+        return
+    }
+    tag_name(r.out, 10, "SkullOwner")
+    if identified {
+        tag_name(r.out, 11, "Id")
+        put_bits(r.out, 4)
+        r.out.extend(&r.bytes[id..id + 16])
+    }
+    if named {
+        tag_name(r.out, 8, "Name")
+        r.at = name
+        armored_read_string(r, 16)
+        r.at = properties
+    }
+    if n > 0 {
+        var list: [Field; 16] = [ARMORED_EMPTY; 16]
+        for i in 0..n {
+            let key = string(r, 64)
+            let value = r.at
+            let _ = string(r)
+            if flag(r) { let _ = string(r, 1024) }
+            if r.bad { return }
+            list[i] = Field { kind: 1, start: value - key.len(), value: value, stop: r.at }
+        }
+        let finish = r.at
+        tag_name(r.out, 10, "Properties")
+        for i in 0..n {
+            if list[i].kind == 0 { continue }
+            let key = &r.bytes[list[i].start..list[i].value]
+            tag_name(r.out, 9, key)
+            r.out.push(10)
+            let pos = r.out.len()
+            put_bits(r.out, 0)
+            for j in i..n {
+                if !armored_equal(key, &r.bytes[list[j].start..list[j].value]) { continue }
+                r.at = list[j].value
+                tag_name(r.out, 8, "Value")
+                armored_read_string(r)
+                if flag(r) { tag_name(r.out, 8, "Signature"); armored_read_string(r, 1024) }
+                r.out.push(0)
+                r.out[pos + 3] += 1
+                list[j].kind = 0
+            }
+        }
+        r.at = finish
+        r.out.push(0)
+    }
+    r.out.push(0)
+}

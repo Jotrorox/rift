@@ -1,0 +1,100 @@
+// Use a snapshot from the same configuration generation throughout a dial.
+// The caller supplies one deadline for all of a backend's resolved addresses.
+use hal.host.Errno
+use os.socket
+use os.socket.tcp
+use proxyproto
+use str
+
+pub fn endpoint(dest: &Backend, n: usize) -> socket.SocketAddr {
+    if n == 0 { return dest.addr }
+    socket.SocketAddr { ip: dest.more[n - 1], port: dest.addr.port }
+}
+
+pub async fn dial(dest: &Backend) -> Result<tcp.TcpStream, Errno> {
+    var last = match await tcp.connect(dest.addr) {
+        Ok(s) => return Ok(s),
+        Err(e) => e,
+    }
+    for i in 0..dest.more.len() {
+        match await tcp.connect(endpoint(dest, i + 1)) {
+            Ok(s) => return Ok(s),
+            Err(e) => { last = e }
+        }
+    }
+    Err(last)
+}
+
+pub fn same(a: socket.SocketAddr, b: socket.SocketAddr) -> bool {
+    if a.port != b.port { return false }
+    match (a.ip, b.ip) {
+        (socket.IpAddr.V4(x), socket.IpAddr.V4(y)) => equal(&x, &y),
+        (socket.IpAddr.V6(x), socket.IpAddr.V6(y)) => equal(&x, &y),
+        _ => false,
+    }
+}
+
+pub fn loopback(ip: socket.IpAddr) -> bool {
+    match ip {
+        socket.IpAddr.V4(bytes) => bytes[0] == 127,
+        socket.IpAddr.V6(bytes) => {
+            for i in 0..15 { if bytes[i] != 0 { return false } }
+            bytes[15] == 1
+        }
+    }
+}
+
+pub fn unspecified(ip: socket.IpAddr) -> bool {
+    match ip {
+        socket.IpAddr.V4(bytes) => { for b in bytes { if b != 0 { return false } } }
+        socket.IpAddr.V6(bytes) => { for b in bytes { if b != 0 { return false } } }
+    }
+    true
+}
+
+pub fn valid_host(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 255 || str.find(name, 0).is_some() { return false }
+    if str.find(name, b':').is_some() {
+        let ip = if name[0] == b'[' && name[name.len() - 1] == b']' { &name[1..name.len() - 1] } else { name }
+        return proxyproto.parse_ip(ip).is_some()
+    }
+    var at: usize = if str.starts_with(name, "*.") { 2 } else { 0 }
+    var start = at
+    while at < name.len() {
+        let c = name[at]
+        if c == b'.' {
+            if at == start || at - start > 63 { return false }
+            start = at + 1
+        } else if !str.is_alnum(c) && c != b'_' && c != b'-' {
+            return false
+        }
+        at += 1
+    }
+    at > start && at - start <= 63
+}
+
+// Port zero asks the OS for separate ephemeral listeners.
+pub fn overlaps(a: socket.SocketAddr, b: socket.SocketAddr) -> bool {
+    if a.port == 0 || a.port != b.port { return false }
+    if same(a, b) { return true }
+    let same_family = match (a.ip, b.ip) {
+        (socket.IpAddr.V4(_), socket.IpAddr.V4(_)) => true,
+        (socket.IpAddr.V6(_), socket.IpAddr.V6(_)) => true,
+        _ => false,
+    }
+    same_family && (unspecified(a.ip) || unspecified(b.ip))
+}
+
+// Match every resolved endpoint, including a fallback from a dual-stack DNS lookup.
+pub fn valid_target(dest: &Backend) -> bool {
+    for k in 0..dest.more.len() + 1 {
+        let target = endpoint(dest, k)
+        if unspecified(target.ip) { return false }
+        for j in 0..NLISTENERS {
+            let listen = LISTENERS[j].addr
+            if listen.port != target.port { continue }
+            if same(listen, target) || (unspecified(listen.ip) && loopback(target.ip)) { return false }
+        }
+    }
+    true
+}

@@ -1,0 +1,146 @@
+// Outbound interests are refreshed before queued publications. Routing to
+// a remote subscription uses its unique ID, so a delayed delivery can never
+// go to a new principal that inherited the slot.
+use bytes
+use mem
+use str
+
+struct Remote {
+    interests: [Interest; ..SUBSCRIPTIONS], recipients: [u64; CAPACITY],
+    messages: Queue, online: bool,
+}
+const OFFLINE: Remote = Remote { interests: [], recipients: [0; CAPACITY], messages: NO_QUEUE, online: false }
+static var REMOTE: [Remote; PEERS] = [OFFLINE; PEERS]
+static var CONNECTED: usize = 0
+
+pub fn put_string(out: &mut [u8; >..], s: &[u8]) {
+    out.push((s.len() >> 8) as u8)
+    out.push(s.len() as u8)
+    out.extend(s)
+}
+
+pub fn read_string(r: &mut bytes.Reader) -> Result<&[u8], bytes.Error> {
+    let n = r.read_u16be()?
+    r.read_bytes(n as usize)
+}
+
+fn put_id(out: &mut [u8; >..], id: u64) {
+    var buf: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut buf, 0, id)
+    out.extend(&buf)
+}
+
+pub fn interests(out: &mut mem.Buffer<u8>) -> bool {
+    var buf: [u8; >..] = []
+    for i in 0..USED {
+        let sub = &SUBS[i]
+        if sub.interest.id == 0 || sub.slow || sub.interest.filter.local { continue }
+        put_id(&mut buf, sub.interest.id)
+        put_string(&mut buf, &sub.interest.filter.subject)
+        put_string(&mut buf, &sub.interest.filter.queue)
+    }
+    mem.try_extend(out, &buf).is_ok()
+}
+
+pub fn install(peer: usize, packet: &[u8]) -> Result<(), bytes.Error> {
+    if peer >= PEERS { return Err(bytes.Error.Tag) }
+    var r = bytes.reader(packet)
+    let target = &mut REMOTE[peer]
+    var next: [Interest; ..SUBSCRIPTIONS] = []
+    while !r.is_done() {
+        if next.len() == SUBSCRIPTIONS { return Err(bytes.Error.Length) }
+        var interest = NO_INTEREST
+        interest.id = r.read_u64be()?
+        let subject = read_string(&mut r)?
+        let group = read_string(&mut r)?
+        if interest.id == 0 || !valid_subject(subject, true) || (group.len() > 0 && !valid_name(group)) { return Err(bytes.Error.Tag) }
+        interest.filter.subject.extend(subject)
+        interest.filter.queue.extend(group)
+        for i in 0..next.len() {
+            if next[i].id == interest.id { return Err(bytes.Error.Tag) }
+        }
+        // Opening an unrelated reply inbox must not reset which worker
+        // was served most recently on this peer.
+        if group.len() != 0 {
+            for i in 0..target.interests.len() {
+                let old = &target.interests[i]
+                if old.id == interest.id { interest.served = old.served; break }
+            }
+        }
+        next.push(interest)
+    }
+    target.interests = next
+    Ok(())
+}
+
+pub fn online(peer: usize, owner: u32) {
+    if !REMOTE[peer].online { CONNECTED += 1 }
+    REMOTE[peer].online = true
+    REMOTE[peer].messages.owner = owner
+}
+
+pub fn offline(peer: usize) {
+    if REMOTE[peer].online { CONNECTED -= 1 }
+    REMOTE[peer].online = false
+    clear(&mut REMOTE[peer].messages)
+}
+
+pub fn forget(peer: usize) { REMOTE[peer].interests.clear() }
+
+fn forward(peer: usize, recipient: u64, id: usize) -> bool {
+    let remote = &mut REMOTE[peer]
+    let pos = (remote.messages.head + remote.messages.size) % CAPACITY
+    if !push(&mut remote.messages, id) { SLOW += 1; return false }
+    remote.recipients[pos] = recipient
+    true
+}
+
+pub fn outgoing(peer: usize, out: &mut mem.Buffer<u8>) -> bool {
+    let remote = &mut REMOTE[peer]
+    let receiver = remote.recipients[remote.messages.head]
+    let id = match pop(&mut remote.messages) { Some(x) => x, None => return false }
+    var header: [u8; >..] = []
+    put_id(&mut header, receiver)
+    put_string(&mut header, &M[id].subject)
+    put_string(&mut header, &M[id].reply)
+    put_string(&mut header, &M[id].principal)
+    let ok = mem.try_extend(out, &header).is_ok() && copy_to(id, out)
+    release(id)
+    ok
+}
+
+pub fn incoming(packet: &[u8]) -> Result<bool, bytes.Error> {
+    var r = bytes.reader(packet)
+    let recipient = r.read_u64be()?
+    let subject = read_string(&mut r)?
+    let reply = read_string(&mut r)?
+    let principal = read_string(&mut r)?
+    if recipient == 0 || !valid_subject(subject, false) || !federated(subject) ||
+        (reply.len() > 0 && !valid_subject(reply, false)) || (principal.len() > 0 && !valid_name(principal)) {
+        return Err(bytes.Error.Tag)
+    }
+    let payload = r.rest()
+    if payload.len() > LIVE.payload { return Ok(false) }
+    for i in 0..USED {
+        let interest = &SUBS[i].interest
+        if interest.id != recipient || interest.filter.local || !covers(&interest.filter.subject, subject) { continue }
+        let id = store(subject, reply, principal, payload)
+        if id == 0 { DROPPED += 1; return Ok(false) }
+        let ok = enqueue(i, id)
+        if ok { DELIVERED += 1 }
+        release(id)
+        return Ok(ok)
+    }
+    Ok(false)
+}
+
+// Reserved target zero carries a trusted peer operation. It is never a
+// subscription and is unreachable via external PUBLISH or REQUEST.
+pub fn send_action(peer: usize, verb: &[u8], target: &[u8], payload: &[u8]) -> bool {
+    if peer >= PEERS || !REMOTE[peer].online || verb.len() > SUBJECT || target.len() > SUBJECT || payload.len() > PAYLOAD { return false }
+    let id = store(verb, target, "", payload)
+    if id == 0 { return false }
+    let sent = forward(peer, 0, id)
+    release(id)
+    sent
+}

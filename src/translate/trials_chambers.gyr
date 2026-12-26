@@ -1,0 +1,227 @@
+// The 1.20.6 ↔ 1.21.1 edge. All play packet IDs in this file are
+// normalized to the 1.21.3 table by the shared dispatcher.
+use encoding.num
+use fmt.float
+use wire
+
+fn trials_double(r: &mut Reader) -> f64 {
+    let high = int32(r) as u32 as u64
+    let low = int32(r) as u32 as u64
+    if high & 0x7ff00000 == 0x7ff00000 {
+        r.bad = true
+        return 0.0
+    }
+    num.from_bits((high << 32) | low)
+}
+
+fn trials_put_double(out: &mut [u8; >..], value: f64) {
+    let bits = num.to_bits(value)
+    put_bits(out, (bits >> 32) as u32)
+    put_bits(out, bits as u32)
+}
+
+fn trials_projectile(t: &mut State, r: &mut Reader, target: i32) {
+    let entity = vint(r)
+    if r.source == 766 {
+        let x = trials_double(r)
+        let y = trials_double(r)
+        let z = trials_double(r)
+        let power = (x * x + y * y + z * z).sqrt()
+        if !done(r) || (num.to_bits(power) >> 52) & 2047 == 2047 {
+            r.bad = true
+            return
+        }
+        wire.put_varint(r.out, target)
+        wire.put_varint(r.out, entity)
+        trials_put_double(r.out, power)
+    } else {
+        let power = trials_double(r)
+        r.mark = r.at
+        if !done(r) || t.slots[5] == 0 || entity != t.slots[1] { return }
+        let x = t.slots[2] as f64
+        let y = t.slots[3] as f64
+        let z = t.slots[4] as f64
+        let length = (x * x + y * y + z * z).sqrt()
+        if length == 0.0 { return }
+        wire.put_varint(r.out, target)
+        wire.put_varint(r.out, entity)
+        trials_put_double(r.out, x / length * power)
+        trials_put_double(r.out, y / length * power)
+        trials_put_double(r.out, z / length * power)
+    }
+    r.mark = r.at
+}
+
+fn trials_motion(t: &mut State, r: &mut Reader) {
+    t.slots[1] = vint(r)
+    for i in 0..3 { t.slots[2 + i] = int16(r) as i16 as i32 }
+    t.slots[5] = 1
+}
+
+fn trials_win(t: &mut State, r: &mut Reader, target: i32) {
+    let event = byte(r)
+    let value = angle(r)
+    if !done(r) { return }
+    if event == 4 && value < 0.5 {
+        if r.source == 766 {
+            // The old server already knows the credits were seen. Newer
+            // clients would roll them regardless, so request respawn here.
+            if respond(t, &[9, 0]).is_err() { r.bad = true }
+            r.mark = r.at
+            return
+        }
+        replace(r, 1, &[63, 128, 0, 0])
+    }
+    wire.put_varint(r.out, target)
+}
+
+fn trials_mount(r: &mut Reader) {
+    let _ = trials_window(r)
+    let start = r.at
+    let value = vint(r)
+    if r.source == 766 {
+        replace_id(r, start, if value <= 1 { 0 } else { (value - 1) / 3 })
+    } else if r.target == 766 {
+        let columns: i32 = if value < 0 { 0 } else if value > 715827882 { 715827882 } else { value }
+        replace_id(r, start, columns * 3 + 1)
+    }
+    skip(r, 4)
+}
+
+fn trials_menu(t: &mut State, r: &mut Reader) {
+    let window = vint(r)
+    let menu = vint(r)
+    if menu < 0 || window < 0 || window > 255 {
+        r.bad = true
+        return
+    }
+    t.slots[0] = if menu == 13 { window + 1 } else { 0 }
+    nbt(r)
+}
+
+fn trials_hint(t: &State, r: &mut Reader) {
+    let window = trials_window(r)
+    let property = int16(r)
+    let p = r.at
+    let hint = int16(r) as i16 as i32
+    if property < 4 || property > 6 || hint < 0 || t.slots[0] != window + 1 { return }
+    let id = trials_enchantment_id(r, hint)
+    let raw: u16 = if id < 0 || id > 32767 { 65535 } else { id as u16 }
+    replace(r, p, &[(raw >> 8) as u8, raw as u8])
+}
+
+fn trials_look(t: &mut State, r: &mut Reader, key: i32) {
+    if key == 28 || key == 29 { skip(r, 24) }
+    if key == 29 || key == 30 {
+        t.yaw = angle(r)
+        t.pitch = angle(r)
+        t.slots[6] = 1
+    }
+    t.slots[7] = if flag(r) { 1 } else { 0 }
+}
+
+fn trials_use_item(t: &mut State, r: &mut Reader, target: i32, cuts: &mut [usize; >..]) {
+    let _ = vint(r)
+    let _ = vint(r)
+    let pos = r.at
+    if r.source == 767 {
+        let yaw = angle(r)
+        let pitch = angle(r)
+        if !done(r) { return }
+        if t.slots[6] == 0 || t.yaw != yaw || t.pitch != pitch {
+            t.yaw = yaw
+            t.pitch = pitch
+            t.slots[6] = 1
+            r.out.push(28)
+            r.out.extend(&r.bytes[pos..r.at])
+            r.out.push(t.slots[7] as u8)
+            cuts.push(r.out.len())
+        }
+    }
+    if !done(r) { return }
+    wire.put_varint(r.out, target)
+    r.out.extend(&r.bytes[0..pos])
+    if r.source == 766 {
+        put_bits(r.out, float.f32_bits(t.yaw))
+        put_bits(r.out, float.f32_bits(t.pitch))
+    }
+    r.mark = r.at
+}
+
+fn trials_chat(r: &mut Reader, player: bool) {
+    if player {
+        skip(r, 16)
+        let _ = vint(r)
+        if flag(r) { skip(r, 256) }
+        let _ = string(r, 256)
+        skip(r, 16)
+        for _i in 0..count(r, 20) {
+            if vint(r) == 0 { skip(r, 256) }
+        }
+        if flag(r) { nbt(r) }
+        if vint(r) == 2 { skip(r, count(r) * 8) }
+    } else { nbt(r) }
+    let pos = r.at
+    let id = vint(r)
+    if id < 0 || id == 2147483647 {
+        r.bad = true
+        return
+    }
+    if r.source == 766 {
+        replace_id(r, pos, id + 1)
+    } else if id > 0 {
+        replace_id(r, pos, id - 1)
+    } else {
+        // Inline chat and narration decorations have no legacy ID.
+        for _i in 0..2 {
+            let _ = string(r)
+            for _j in 0..count(r) {
+                let _ = vint(r)
+                if r.bad { return }
+            }
+            nbt(r)
+        }
+        replace_id(r, pos, 0)
+    }
+    nbt(r)
+    if flag(r) { nbt(r) }
+}
+
+static TRIALS_DISCS: [i32; 19] = [
+    1178, 1168, 1182, 1170, 1169, 1171, -1, -1, 1172, 1173,
+    1174, 1180, 1183, -1, 1181, 1175, 1176, 1179, 1177,
+]
+
+fn trials_record_event(t: &State, r: &mut Reader) {
+    let event = int32(r)
+    if event != 1010 {
+        r.at = 0
+        level_event(r)
+        return
+    }
+    skip(r, 8)
+    let data = int32(r)
+    let _ = flag(r)
+    if !done(r) { return }
+    var value: i32 = -1
+    for i in 0..19 {
+        let id = trials_saved(&t.saved, 237 + i, i as i32)
+        if r.source == 766 && TRIALS_DISCS[i] == data { value = id }
+        if r.target == 766 && id == data { value = TRIALS_DISCS[i] }
+    }
+    if value < 0 {
+        r.bytes[3] = 243 // Change play record (1010) to stop record (1011).
+        value = 0
+    }
+    for i in 0..4 { r.bytes[12 + i] = (value >> ((3 - i) * 8) as i32) as u8 }
+}
+
+fn trials_old_explosion(r: &mut Reader) {
+    skip(r, 28)
+    skip(r, count(r) * 3)
+    skip(r, 12)
+    let _ = vint(r)
+    trials_particle(r)
+    trials_particle(r)
+    sound_event(r)
+}

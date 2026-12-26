@@ -1,0 +1,132 @@
+// Operator commands and /perms share one parser and authorization path.
+use str
+use str.utf8
+
+struct Span { start: usize, end: usize }
+struct Args { data: [u8; ..1024], spans: [Span; ..64] }
+
+fn parse(line: &[u8]) -> Option<Args> {
+    if line.len() > 1024 || !utf8.valid(line) { return None }
+    var a = Args { data: [], spans: [] }
+    var i: usize = 0
+    while i < line.len() {
+        if line[i] == 32 || line[i] == 9 { i += 1; continue }
+        if a.spans.len() == 64 { return None }
+        let start = a.data.len()
+        var quoted = false
+        while i < line.len() {
+            let b = line[i]
+            if !quoted && (b == 32 || b == 9) { break }
+            if b < 32 || b == 127 { return None }
+            i += 1
+            if b == b'"' { quoted = !quoted } else if b == b'\\' && i < line.len() && (line[i] == b'\\' || line[i] == b'"') {
+                a.data.push(line[i])
+                i += 1
+            } else { a.data.push(b) }
+        }
+        if quoted { return None }
+        a.spans.push(Span { start: start, end: a.data.len() })
+    }
+    Some(a)
+}
+
+fn arg(a: &Args, i: usize) -> &[u8] {
+    if i >= a.spans.len() { return &a.data[0..0] }
+    &a.data[a.spans[i].start..a.spans[i].end]
+}
+
+fn is(a: &Args, i: usize, value: &[u8]) -> bool { str.eq_ignore_case(arg(a, i), value) }
+
+fn join_args(a: &Args, start: usize) -> Option<Text> {
+    var value: Text = []
+    for i in start..a.spans.len() {
+        let word = arg(a, i)
+        let extra: usize = if i == start { 0 } else { 1 }
+        if value.len() + extra + word.len() > MAX_TEXT { return None }
+        if extra != 0 { value.push(32) }
+        value.extend(word)
+    }
+    Some(value)
+}
+
+fn unit(c: u8) -> u64 {
+    match str.lower(c) {
+        b's' => 1,
+        b'm' => 60,
+        b'h' => 3600,
+        b'd' => 86400,
+        b'w' => 604800,
+        b'y' => 31536000,
+        _ => 0,
+    }
+}
+
+// Absolute Unix seconds, relative seconds, or compound times like 1d30m.
+fn expiry(value: &[u8], at: u64) -> Option<u64> {
+    if let Some(n) = str.parse_u64(value) {
+        if n >= 1000000000 { return if n > at { Some(n) } else { None } }
+        return if n == 0 { None } else { at +? n }
+    }
+    var i: usize = 0
+    var duration: u64 = 0
+    while i < value.len() {
+        let start = i
+        while i < value.len() && str.is_digit(value[i]) { i += 1 }
+        if start == i || i == value.len() { return None }
+        let n = match str.parse_u64(&value[start..i]) { Some(n) => n, None => return None }
+        var factor = unit(value[i])
+        i += 1
+        if factor == 60 && i < value.len() && str.lower(value[i]) == b'o' { factor = 2592000; i += 1 }
+        if factor == 0 { return None }
+        let d = match n *? factor { Some(d) => d, None => return None }
+        duration = match duration +? d { Some(x) => x, None => return None }
+    }
+    if duration == 0 { None } else { at +? duration }
+}
+
+fn context_args(a: &Args, start: usize, ctx: &mut Context) -> bool {
+    for i in start..a.spans.len() {
+        if !add_pair(ctx, arg(a, i)) { return false }
+    }
+    true
+}
+
+fn write_options(a: &Args, start: usize, n: &mut Node) -> bool {
+    var i = start
+    let at = now()
+    while i < a.spans.len() {
+        if is(a, i, "--duration") || is(a, i, "--expiry") {
+            if n.exp != 0 { return false }
+            let v = arg(a, i + 1)
+            n.exp = if is(a, i, "--expiry") { str.parse_u64(v).unwrap_or(0) } else { expiry(v, at).unwrap_or(0) }
+            if n.exp <= at { return false }
+            i += 2
+        } else {
+            if !add_pair(&mut n.ctx, arg(a, i)) { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+fn fail(out: &mut [u8; >..], message: &[u8]) -> bool {
+    out.extend(message)
+    false
+}
+
+fn authorized(actor: &[u8], server: &[u8], a: &Args) -> bool {
+    if actor.len() == 0 { return true }
+    if is(a, 0, "import") || is(a, 0, "export") { return false }
+    var key: [u8; >..] = []
+    key.extend("rift.perms.")
+    if a.spans.len() == 0 { key.extend("help") } else { key.extend(arg(a, 0)) }
+    if is(a, 0, "user") || is(a, 0, "group") || is(a, 0, "track") {
+        key.push(b'.')
+        if a.spans.len() == 2 { key.extend("info") } else { key.extend(arg(a, 2)) }
+        if !is(a, 0, "track") && (is(a, 2, "permission") || is(a, 2, "parent") || is(a, 2, "meta")) {
+            key.push(b'.')
+            key.extend(arg(a, 3))
+        }
+    }
+    has(actor, &key, server)
+}

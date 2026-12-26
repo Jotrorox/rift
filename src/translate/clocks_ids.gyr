@@ -1,0 +1,70 @@
+// Consecutive registry ID offsets for 1.21.11 and 26.1.
+static CLOCKS_ITEM_UP: [i32; 4] = [
+    0, 0, 230, 1,
+]
+static CLOCKS_ITEM_DOWN: [i32; 4] = [
+    0, 0, 230, -1,
+]
+static CLOCKS_SOUND_EVENT_UP: [i32; 76] = [
+    0, 0, 277, 9, 279, 11, 281, 7, 282, 10, 283, 6, 284, 9, 286, 18,
+    330, 24, 331, 25, 332, 18, 333, 22, 334, 18, 335, 25, 422, 26, 423, 27,
+    424, 25, 425, 22, 426, 25, 427, 29, 722, 31, 817, 32, 818, 33, 821, 34,
+    822, 35, 823, 36, 825, 37, 827, 38, 829, 39, 1128, 43, 1214, 50, 1215, 51,
+    1216, 49, 1217, 40, 1219, 57, 1724, 58, 1727, 62, 1729, 64,
+]
+static CLOCKS_SOUND_EVENT_DOWN: [i32; 144] = [
+    0, 0, 286, -9, 288, -7, 289, -6, 290, -11, 292, -10, 293, -9, 295, -18,
+    297, -16, 298, -15, 299, -20, 301, -19, 302, -18, 353, -19, 354, -24, 355, -22,
+    356, -25, 357, -27, 358, -25, 359, -28, 360, -25, 447, -22, 448, -26, 449, -25,
+    450, -27, 451, -25, 452, -30, 453, -29, 454, -31, 455, -29, 751, -560, 752, -561,
+    753, -31, 848, -32, 850, -33, 854, -34, 856, -35, 858, -36, 861, -37, 864, -38,
+    867, -39, 1167, -45, 1168, -46, 1169, -47, 1170, -48, 1171, -43, 1257, -40, 1259, -41,
+    1260, -46, 1261, -594, 1262, -46, 1263, -48, 1264, -50, 1265, -49, 1266, -51, 1267, -600,
+    1268, -54, 1269, -53, 1270, -55, 1271, -604, 1272, -58, 1273, -57, 1274, -59, 1275, -608,
+    1276, -57, 1781, -52, 1782, -58, 1785, -55, 1789, -62, 1791, -63, 1792, -58, 1793, -64,
+]
+static CLOCKS_BLOCK_UP: [i32; 6] = [
+    0, 0, 158, 1, 423, 2,
+]
+static CLOCKS_BLOCK_DOWN: [i32; 6] = [
+    0, 0, 158, -1, 424, -2,
+]
+static CLOCKS_BLOCK_STATE_UP: [i32; 8] = [
+    0, 0, 1381, 200, 2122, 201, 10441, 202,
+]
+static CLOCKS_BLOCK_STATE_DOWN: [i32; 16] = [
+    0, 0, 1381, -550, 1431, -600, 1481, -650, 1531, -700, 1581, -200, 2322, -201, 10642, -202,
+]
+static CLOCKS_PARTICLE_TYPE_UP: [i32; 4] = [
+    0, 0, 50, 2,
+]
+static CLOCKS_PARTICLE_TYPE_DOWN: [i32; 8] = [
+    0, 0, 50, -7, 51, -51, 52, -2,
+]
+
+fn clocks_id(source: i32, kind: Registry, id: i32) -> i32 {
+    if id < 0 { return -1 }
+    let up = source == 774
+    match kind {
+        Registry.Item => {
+            if id >= (if up { 1505 } else { 1506 }) { return -1 }
+            if up { shift(&CLOCKS_ITEM_UP, id) } else { shift(&CLOCKS_ITEM_DOWN, id) }
+        }
+        Registry.Sound => {
+            if id >= (if up { 1838 } else { 1902 }) { return -1 }
+            if up { shift(&CLOCKS_SOUND_EVENT_UP, id) } else { shift(&CLOCKS_SOUND_EVENT_DOWN, id) }
+        }
+        Registry.Block => {
+            if id >= (if up { 1166 } else { 1168 }) { return -1 }
+            if up { shift(&CLOCKS_BLOCK_UP, id) } else { shift(&CLOCKS_BLOCK_DOWN, id) }
+        }
+        Registry.BlockState => {
+            if id >= (if up { 29671 } else { 29873 }) { return -1 }
+            if up { shift(&CLOCKS_BLOCK_STATE_UP, id) } else { shift(&CLOCKS_BLOCK_STATE_DOWN, id) }
+        }
+        Registry.Entity => if id < 157 { id } else { -1 },
+        Registry.Stat => if id < 77 { id } else { -1 },
+        Registry.Effect => if id < 40 { id } else { -1 },
+        _ => id,
+    }
+}

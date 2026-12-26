@@ -1,0 +1,201 @@
+// Minecraft's anonymous network NBT is used by text components since 1.20.3,
+// and by client dialogs. The codecs are synchronous. Nothing retains a view
+// of the reusable JSON tape or its string scratch space across a call.
+use encoding.json
+use wire
+
+static var NODES: [json.Node; 16384] = [json.NODE; 16384]
+static var ESCAPES: [u8; 65535] = [0; 65535]
+
+fn be16(out: &mut [u8; >..], v: u16) {
+    out.push((v >> 8) as u8)
+    out.push(v as u8)
+}
+
+fn be32(out: &mut [u8; >..], v: u32) {
+    be16(out, (v >> 16) as u16)
+    be16(out, v as u16)
+}
+
+fn be64(out: &mut [u8; >..], v: u64) {
+    be32(out, (v >> 32) as u32)
+    be32(out, v as u32)
+}
+
+fn read16(data: &[u8], r: &mut wire.Reader) -> u16 {
+    let a = wire.u8_(data, r) as u16
+    (a << 8) | wire.u8_(data, r) as u16
+}
+
+fn read32(data: &[u8], r: &mut wire.Reader) -> u32 {
+    let a = read16(data, r) as u32
+    (a << 16) | read16(data, r) as u32
+}
+
+fn read64(data: &[u8], r: &mut wire.Reader) -> u64 {
+    let a = read32(data, r) as u64
+    (a << 32) | read32(data, r) as u64
+}
+
+fn mutf_json(out: &mut [u8; >..], value: json.Value) -> bool {
+    match value.text(&mut ESCAPES) { Some(s) => wire.mutf(out, s), None => false }
+}
+
+fn tag_of(v: json.Value) -> u8 {
+    match v.kind() {
+        json.Kind.Bool => 1,
+        json.Kind.Number => match v.as_i64() {
+            Some(n) => if n >= -2147483648 && n <= 2147483647 { 3 } else { 4 },
+            None => 6,
+        },
+        json.Kind.String => 8,
+        json.Kind.Array => 9,
+        json.Kind.Object => 10,
+        _ => 0,
+    }
+}
+
+// Lists must contain one tag type. Mojang's NbtOps represents heterogeneous
+// lists as compounds, wrapping each non-compound in a field named "".
+// Keep one iterator per open list or object so the depth limit also bounds
+// the encoder's memory use on deeply nested input.
+struct ComponentFields { fields: json.Iter, object: bool, tag: u8, wrapped: bool }
+
+fn nbt_payload(out: &mut [u8; >..], root: json.Value, kind: u8) -> bool {
+    var levels: [ComponentFields; ..32] = []
+    var item = root
+    var tag = kind
+    var wrapped = false
+    while true {
+        if levels.len() == 32 { return false }
+        match tag {
+            1 => out.push(if item.as_bool().unwrap_or(false) { 1 } else { 0 }),
+            3 => be32(out, item.as_i32().unwrap_or(0) as u32),
+            4 => be64(out, item.as_i64().unwrap_or(0) as u64),
+            6 => {
+                let bits = match item.as_f64_bits() { Some(b) => b, None => return false }
+                if bits & 0x7ff0000000000000 == 0x7ff0000000000000 { return false }
+                be64(out, bits)
+            }
+            8 => if !mutf_json(out, item) { return false },
+            9 | 10 => {
+                var typ: u8 = 0
+                if tag == 9 {
+                    var kinds = item.iter()
+                    while let Some(member) = kinds.next() {
+                        let t = tag_of(member)
+                        if t == 0 { return false }
+                        if typ == 0 { typ = t } else if typ != t { typ = 10 }
+                    }
+                    out.push(typ)
+                    be32(out, item.len() as u32)
+                }
+                levels.push(ComponentFields { fields: item.iter(), object: tag == 10, tag: typ, wrapped: wrapped })
+                wrapped = false
+            }
+            _ => return false,
+        }
+        if wrapped { out.push(0) }
+        while true {
+            if levels.len() == 0 { return true }
+            let i = levels.len() - 1
+            if let Some(child) = levels[i].fields.next() {
+                if levels[i].object && child.is_null() { continue }
+                item = child
+                tag = tag_of(item)
+                wrapped = !levels[i].object && levels[i].tag != tag
+                if levels[i].object {
+                    out.push(tag)
+                    if !mutf_json(out, item.key()) { return false }
+                } else if wrapped {
+                    out.push(tag)
+                    be16(out, 0)
+                }
+                break
+            }
+            if levels[i].object { out.push(0) }
+            if levels[i].wrapped { out.push(0) }
+            let _ = levels.pop()
+        }
+    }
+    true
+}
+
+// Append only a complete component. Invalid input never leaves a half tag
+// or a length prefix in the caller's packet.
+pub fn put_json(out: &mut [u8; >..], value: &[u8], nbt: bool) -> bool {
+    if value.len() > 262144 { return false }
+    let component = match json.parse(value, &mut NODES) { Ok(c) => c, Err(_) => return false }
+    if !component.is_object() && !component.is_string() && !(component.is_array() && component.len() > 0) { return false }
+    if nbt {
+        var encoded: [u8; >..] = []
+        let tag = tag_of(component)
+        encoded.push(tag)
+        if !nbt_payload(&mut encoded, component, tag) { return false }
+        out.extend(&encoded)
+    } else {
+        wire.put_string(out, value)
+    }
+    true
+}
+
+// Legacy chat clients use the nearest of the sixteen named colors.
+pub fn vanilla_color(name: &[u8]) -> Option<&[u8]> {
+    match color(name) { Some(rgb) => Some(COLORS[nearest(rgb)]), None => None }
+}
+
+fn skip_utf(data: &[u8], r: &mut wire.Reader) {
+    let n = read16(data, r)
+    let _ = wire.take(data, r, n as usize)
+}
+
+// Used when a backend supplies the display name for a player-list entry.
+#[recursive(max_depth = 72)]
+fn skip_payload(data: &[u8], r: &mut wire.Reader, tag: u8, depth: usize) {
+    if r.bad || depth >= 64 {
+        r.bad = true
+        return
+    }
+    match tag {
+        1 | 2 | 3 | 4 | 5 | 6 => {
+            let widths: [usize; 6] = [1, 2, 4, 8, 4, 8]
+            let _ = wire.take(data, r, widths[tag as usize - 1])
+        }
+        7 | 11 | 12 => {
+            let width: usize = if tag == 7 { 1 } else if tag == 11 { 4 } else { 8 }
+            let count = read32(data, r) as usize
+            if count > wire.left(data, r) / width { r.bad = true } else { let _ = wire.take(data, r, count * width) }
+        }
+        8 => skip_utf(data, r),
+        9 => {
+            let t = wire.u8_(data, r)
+            let count = read32(data, r) as usize
+            if count > wire.left(data, r) || t == 0 && count != 0 { r.bad = true; return }
+            for _i in 0..count {
+                skip_payload(data, r, t, depth + 1)
+                if r.bad { return }
+            }
+        }
+        10 => {
+            while !r.bad {
+                let t = wire.u8_(data, r)
+                if t == 0 { return }
+                skip_utf(data, r)
+                skip_payload(data, r, t, depth + 1)
+            }
+        }
+        _ => { r.bad = true }
+    }
+}
+
+fn skip_tag(data: &[u8], r: &mut wire.Reader) {
+    let tag = wire.u8_(data, r)
+    skip_payload(data, r, tag, 0)
+}
+
+// Older dimension registries have a named compound at the root.
+pub fn skip_named_compound(data: &[u8], r: &mut wire.Reader) {
+    if wire.u8_(data, r) != 10 { r.bad = true; return }
+    skip_utf(data, r)
+    skip_payload(data, r, 10, 0)
+}

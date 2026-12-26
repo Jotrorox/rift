@@ -1,0 +1,166 @@
+// Adjacent Caves & Cliffs and Nether release boundaries. Packet layouts
+// are selected by their stable kind in caves_routes.gyr, independently
+// from the ID on either side of the connection.
+use link.Fault
+use str.utf8
+use wire
+
+fn caves_pair(a: i32, b: i32) -> bool {
+    let lo = a.min(b)
+    let hi = a.max(b)
+    lo == 756 && hi == 757 || lo == 754 && hi == 755 || lo == 578 && hi == 735
+}
+
+fn caves(t: &mut State, source: i32, to: i32, down: bool, phase: u8, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if !caves_pair(source, to) { return Err(Fault.Invalid) }
+    if phase == LOGIN { out.extend(packet); return Ok(()) }
+    let routes = caves_routes(source, down)
+    if phase != PLAY || id < 0 || id as usize >= routes.len() { return Err(Fault.Invalid) }
+    let entry = routes[id as usize]
+    let kind = (entry >> 8) - 1
+    let dest = (entry & 255) - 1
+
+    if down && (kind == 19 || kind == 38 || kind == 46 || kind == 61) || !down && (kind == 9 || kind == 40) {
+        t.saved.clear()
+    }
+
+    // Most packets need at most a new discriminator.
+    if source >= 756 {
+        if source == 757 && down && id == 87 { return Ok(()) } // Simulation distance
+        let changed = if down {
+            match kind {
+                7 | 10 | 20 | 22 | 23 | 29 | 34 | 35 | 36 | 37 | 38 | 40 | 61 | 77 | 80 |
+                    91 | 92 | 98 | 101 | 102 => true,
+                18 | 76 | 83 | 85 | 86 => source == 757,
+                _ => false,
+            }
+        } else { kind == 5 || kind == 8 || kind == 40 }
+        if !changed {
+            if dest < 0 { return Err(Fault.Invalid) }
+            if dest == id { out.extend(packet) } else { wire.put_varint(out, dest); out.extend(body) }
+            return Ok(())
+        }
+    }
+
+    var scratch: [u8; >..<] = []
+    var r = reader(body, source, to, out)
+    if source == 754 || source == 755 { return caves_cliffs(t, &mut r, down, id, kind, dest, cuts, &mut scratch) }
+    if source < 756 { return caves_nether(t, &mut r, down, id, kind, dest, cuts, &mut scratch) }
+    if down && kind == 34 { return caves_chunk18(t, &mut r, cuts, &mut scratch) }
+    if down && (kind == 29 || kind == 37) { return caves_light18(t, &mut r, kind, &mut scratch) }
+    if down && kind == 10 { return caves_tile_update(&mut r, dest) }
+    if dest < 0 { return Err(Fault.Invalid) }
+    if down && kind == 102 { return caves_tags(&mut r, dest) }
+    wire.put_varint(out, dest)
+    if down {
+        match kind {
+            7 => client_packet(t, &mut r, 3, cuts),
+            18 => caves_commands(&mut r),
+            20 | 22 | 23 | 40 | 80 | 98 | 101 => caves_items(t, &mut r, kind),
+            35 => honey_event(&mut r),
+            36 => { let _ = caves_particle(&mut r, true) }
+            38 | 61 => caves_world(t, &mut r, kind == 38),
+            76 | 83 | 85 | 86 => caves_score(&mut r, kind),
+            77 => caves_metadata(t, &mut r),
+            91 | 92 => caves_sound(&mut r, kind == 91),
+            _ => { r.bad = true }
+        }
+    } else {
+        match kind {
+            5 => caves_settings(&mut r),
+            8 => caves_click(t, &mut r),
+            40 => { skip(&mut r, 2); slot(&mut r) }
+            _ => { r.bad = true }
+        }
+    }
+    caves_finish(&mut r)
+}
+
+fn caves_finish(r: &mut Reader) -> Result<(), Fault> {
+    if !done(r) { return Err(Fault.Invalid) }
+    flush_to(r, r.at)
+    if r.bad { Err(Fault.Invalid) } else { Ok(()) }
+}
+
+// The 1.17 text filter defaults off. The 1.18 server-list preference
+// defaults to the prior behaviour of permitting a listing.
+fn caves_settings(r: &mut Reader) {
+    let _ = string(r, 16)
+    skip(r, 1)
+    let _ = vint(r)
+    let _ = flag(r)
+    skip(r, 1)
+    let _ = vint(r)
+    for i in 0..2 {
+        let version: i32 = if i == 0 { 755 } else { 757 }
+        let start = r.at
+        if r.source >= version { let _ = flag(r) }
+        if r.source >= version && r.target < version { replace(r, start, &[]) }
+        if r.source < version && r.target >= version { replace(r, start, &[i as u8]) }
+    }
+}
+
+fn caves_sound(r: &mut Reader, entity: bool) {
+    let _ = registry_id(r, Registry.Sound)
+    let _ = vint(r)
+    if entity { let _ = vint(r) } else { skip(r, 12) }
+    skip(r, 8)
+}
+
+// Vanilla checks objective, team and score-holder lengths in UTF-16
+// code units. Use the same short name for all references to an objective.
+fn caves_name(r: &mut Reader, limit: usize) {
+    let start = r.at
+    let s = string(r)
+    var i: usize = 0
+    var units: usize = 0
+    var keep: usize = 0
+    while i < s.len() {
+        let (cp, width) = match utf8.decode(&s[i..s.len()]) {
+            Some(x) => x,
+            None => { r.bad = true; return }
+        }
+        units += if cp >= 65536 { 2 } else { 1 }
+        i += width
+        if units <= limit { keep = i }
+    }
+    if keep < s.len() {
+        flush_to(r, start)
+        wire.put_string(r.out, &s[0..keep])
+        r.mark = r.at
+    }
+}
+
+fn caves_score(r: &mut Reader, kind: i32) {
+    if kind == 76 {
+        skip(r, 1)
+        caves_name(r, 16)
+    } else if kind == 86 {
+        caves_name(r, 40)
+        let action = vint(r)
+        caves_name(r, 16)
+        if action == 0 { let _ = vint(r) } else if action != 1 { r.bad = true }
+    } else {
+        caves_name(r, 16)
+        let action = byte(r)
+        if action == 0 || action == 2 {
+            let _ = string(r, 262144)
+            if kind == 85 {
+                skip(r, 1)
+                let _ = string(r, 40)
+                let _ = string(r, 40)
+            }
+            let _ = vint(r)
+            if kind == 85 {
+                let _ = string(r, 262144)
+                let _ = string(r, 262144)
+            }
+        }
+        if kind == 85 && (action == 0 || action == 3 || action == 4) {
+            for _i in 0..count(r) {
+                let _ = string(r)
+                if r.bad { return }
+            }
+        } else if action > 2 { r.bad = true }
+    }
+}

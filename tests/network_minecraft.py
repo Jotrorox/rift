@@ -231,7 +231,7 @@ def check(binary, fixture_name):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=ROOT / "target/release/rift")
+    parser.add_argument("--binary", type=Path, default=ROOT / "rift")
     parser.add_argument("--server", action="append", choices=SWITCHABLE_SERVERS,
                         help="repeat to select fixtures; default: every switchable version")
     parser.add_argument("--accept-eula", action="store_true")

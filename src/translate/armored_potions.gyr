@@ -1,0 +1,119 @@
+use wire
+
+fn armored_potion_up(r: &mut Reader, tag: &mut Fields, b: &mut ArmoredBuilder, stew: bool) {
+    let name = field_text(r, field(r, tag, "Potion"))
+    let potion = armored_name_id(&ARMORED_NAMES_POTION, name)
+    let color = field(r, tag, "CustomPotionColor")
+    let effects_key = if stew { "effects" } else { "custom_potion_effects" }
+    let effects = field(r, tag, effects_key)
+    let n = armored_list_count(r, effects, 10)
+    if n < 0 && (stew || potion < 0 && color.kind != 3) { return }
+    if n > 256 { return }
+    let at = r.at
+    let end = r.end
+    var ids: [i32; 256] = [0; 256]
+    var parts: Fields = []
+    var valid = true
+    if n > 0 {
+        r.at = effects.value + 5
+        r.end = effects.stop
+        for i in 0..n as usize {
+            parts.clear()
+            fields(r, &mut parts)
+            let id = armored_name_id(&ARMORED_NAMES_MOB_EFFECT, field_text(r, field(r, &parts, "id")))
+            if r.bad || id < 0 { valid = false; break }
+            ids[i] = id
+        }
+        r.at = at
+        r.end = end
+    }
+    if !valid { return }
+    let emit = armored_add(r, b, if stew { 32 } else { 31 })
+    if potion >= 0 { let _ = armored_take(r, tag, "Potion") }
+    if color.kind == 3 { let _ = armored_take(r, tag, "CustomPotionColor") }
+    if n >= 0 { let _ = armored_take(r, tag, effects_key) }
+    if !emit { return }
+    if !stew {
+        r.out.push(if potion >= 0 { 1 } else { 0 })
+        if potion >= 0 { wire.put_varint(r.out, potion) }
+        r.out.push(if color.kind == 3 { 1 } else { 0 })
+        if color.kind == 3 { put_bits(r.out, field_bits(r, color)) }
+    }
+    wire.put_varint(r.out, n.max(0))
+    if n <= 0 { return }
+    r.at = effects.value + 5
+    r.end = effects.stop
+    for i in 0..n as usize {
+        wire.put_varint(r.out, ids[i])
+        parts.clear()
+        fields(r, &mut parts)
+        if stew {
+            let duration = field(r, &parts, "duration")
+            wire.put_varint(r.out, if duration.kind == 0 { 160 } else { armored_numeric(r, duration) })
+        } else {
+            for depth in 0..32 {
+                wire.put_varint(r.out, armored_numeric(r, field(r, &parts, "amplifier")) as i8 as i32)
+                wire.put_varint(r.out, armored_numeric(r, field(r, &parts, "duration")))
+                let ambient = field_flag(r, field(r, &parts, "ambient"), false)
+                let particles = field_flag(r, field(r, &parts, "show_particles"), true)
+                let icon = field_flag(r, field(r, &parts, "show_icon"), particles)
+                let hidden = field(r, &parts, "hidden_effect")
+                r.out.push(if ambient { 1 } else { 0 })
+                r.out.push(if particles { 1 } else { 0 })
+                r.out.push(if icon { 1 } else { 0 })
+                r.out.push(if hidden.kind == 10 { 1 } else { 0 })
+                if hidden.kind != 10 { break }
+                if depth == 31 { r.bad = true; break }
+                parts.clear()
+                children(r, hidden, &mut parts)
+            }
+        }
+        if r.bad { break }
+    }
+    r.at = at
+    r.end = end
+}
+
+fn armored_potion_down(r: &mut Reader, stew: bool) -> bool {
+    var precise = true
+    if !stew {
+        if flag(r) {
+            let potion = vint(r)
+            let old = armored_map(r, ArmoredSet.Potion, potion)
+            if old < 0 { r.bad = true; return false }
+            if potion >= 42 { precise = false }
+            name_field(r.out, "Potion", ARMORED_OLD_NAMES_POTION[old as usize])
+        }
+        if flag(r) { tag_name(r.out, 3, "CustomPotionColor"); put_bits(r.out, int32(r) as u32) }
+    }
+    let n = count(r, 256)
+    if n == 0 { return precise }
+    tag_name(r.out, 9, if stew { "effects" } else { "custom_potion_effects" })
+    r.out.push(10)
+    put_bits(r.out, n as u32)
+    for _i in 0..n {
+        let id = vint(r)
+        let old = armored_map(r, ArmoredSet.Effect, id)
+        if old < 0 { r.bad = true; return false }
+        if old != id { precise = false }
+        for depth in 0..32 {
+            name_field(r.out, "id", ARMORED_NAMES_MOB_EFFECT[old as usize])
+            if !stew { tag_name(r.out, 1, "amplifier"); r.out.push(vint(r) as u8) }
+            tag_name(r.out, 3, "duration")
+            put_bits(r.out, vint(r) as u32)
+            if !stew {
+                put_flag(r.out, "ambient", flag(r))
+                put_flag(r.out, "show_particles", flag(r))
+                put_flag(r.out, "show_icon", flag(r))
+            }
+            if stew || !flag(r) {
+                for _j in 0..depth + 1 { r.out.push(0) }
+                break
+            }
+            if depth == 31 { r.bad = true; return false }
+            tag_name(r.out, 10, "hidden_effect")
+        }
+        if r.bad { return false }
+    }
+    precise
+}

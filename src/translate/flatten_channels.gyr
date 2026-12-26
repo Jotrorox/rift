@@ -1,0 +1,191 @@
+// Protocol 393 uses resource locations on the plugin bus. Arbitrary old
+// channel names can contain capitals, '|', underscores or non-ASCII. The
+// escape form encodes bytes and can be reversed without per-client state.
+use link.Fault
+use str
+use str.utf8
+use wire
+
+static FLATTEN_OLD_CHANNELS: [&flash [u8]; 9] = [
+    "MC|Brand", "MC|BOpen", "MC|TrList", "MC|DebugPath", "MC|DebugNeighborsUpdate",
+    "REGISTER", "UNREGISTER", "BungeeCord", "WECUI",
+]
+static FLATTEN_CHANNELS: [&flash [u8]; 9] = [
+    "minecraft:brand", "minecraft:book_open", "minecraft:trader_list", "minecraft:debug/paths",
+    "minecraft:debug/neighbors_update", "minecraft:register", "minecraft:unregister", "bungeecord:main", "worldedit:cui",
+]
+static FLATTEN_CATEGORIES: [&flash [u8]; 10] = [
+    "master", "music", "record", "weather", "block", "hostile", "neutral", "player", "ambient", "voice",
+]
+
+fn flatten_ident(s: &[u8]) -> bool {
+    if s.len() == 0 { return false }
+    var colon = false
+    var path = false
+    for i in 0..s.len() {
+        let c = s[i]
+        if c >= b'a' && c <= b'z' || c >= b'0' && c <= b'9' || c == b'-' || c == b'_' || c == b'.' { continue }
+        if c == b'/' { path = true; continue }
+        if c == b':' && !colon && !path && i != 0 && i + 1 != s.len() { colon = true; continue }
+        return false
+    }
+    true
+}
+
+fn flatten_unescape(s: &[u8], out: &mut [u8; ..256]) -> bool {
+    var p: usize = 0
+    while p < s.len() {
+        if out.len() >= 60 { return false }
+        let c = s[p]
+        p += 1
+        if c == b'_' {
+            if p + 2 > s.len() { return false }
+            let a = match str.find(&FLATTEN_COLORS, s[p]) { Some(a) => a, None => return false }
+            let b = match str.find(&FLATTEN_COLORS, s[p + 1]) { Some(b) => b, None => return false }
+            let byte = (a * 16 + b) as u8
+            if byte == 0 { return false }
+            out.push(byte)
+            p += 2
+        } else { out.push(c) }
+    }
+    if out.len() == 0 || flatten_units(out) > 20 || str.starts_with(out, "MC|") { return false }
+    for i in 0..9 {
+        if flatten_equal(out, FLATTEN_OLD_CHANNELS[i]) { return false }
+    }
+    true
+}
+
+fn flatten_rename(old: bool, channel: &[u8], out: &mut [u8; ..256]) -> bool {
+    out.clear()
+    if channel.len() == 0 || channel.len() > 256 || str.find(channel, 0).is_some() { return false }
+    for i in 0..9 {
+        if flatten_equal(channel, if old { FLATTEN_OLD_CHANNELS[i] } else { FLATTEN_CHANNELS[i] }) {
+            let name = if old { FLATTEN_CHANNELS[i] } else { FLATTEN_OLD_CHANNELS[i] }
+            if !old && name.len() > 20 { return false }
+            out.extend(name)
+            return true
+        }
+    }
+    if old {
+        if flatten_units(channel) > 20 || str.starts_with(channel, "MC|") { return false }
+        if flatten_ident(channel) && !str.starts_with(channel, "rift:legacy/") && !str.starts_with(channel, "minecraft:") {
+            if str.find(channel, b':').is_none() { out.extend("minecraft:") }
+            out.extend(channel)
+            return true
+        }
+        out.extend("rift:legacy/")
+        for i in 0..channel.len() {
+            let c = channel[i]
+            if c >= b'a' && c <= b'z' || c >= b'0' && c <= b'9' || c == b'.' || c == b'-' || c == b'/' {
+                out.push(c)
+            } else {
+                out.push(b'_')
+                out.push(FLATTEN_COLORS[(c >> 4) as usize])
+                out.push(FLATTEN_COLORS[(c & 15) as usize])
+            }
+        }
+        return true
+    }
+    if !flatten_ident(channel) { return false }
+    if let Some(encoded) = str.strip_prefix(channel, "rift:legacy/") {
+        return flatten_unescape(encoded, out)
+    }
+    let raw = flatten_bare(channel)
+    if raw.len() > 20 { return false }
+    out.extend(raw)
+    true
+}
+
+fn flatten_register(r: &mut Reader, id: u8, key: &[u8]) {
+    let list = &r.bytes[r.at..r.end]
+    if !utf8.valid(list) { r.bad = true; return }
+    var at: usize = 0
+    var wrote = false
+    var name: [u8; ..256] = []
+    for i in 0..list.len() + 1 {
+        if i < list.len() && list[i] != 0 { continue }
+        if flatten_rename(r.source == 340, &list[at..i], &mut name) {
+            if !wrote { r.out.push(id); wire.put_string(r.out, key) } else { r.out.push(0) }
+            r.out.extend(&name)
+            wrote = true
+        }
+        at = i + 1
+    }
+    r.at = r.end
+    r.mark = r.at
+}
+
+fn flatten_payload(r: &mut Reader, down: bool) -> Result<(), Fault> {
+    let old = r.source == 340
+    let channel = string(r)
+    if r.bad || !utf8.valid(channel) { return Err(Fault.Invalid) }
+    r.mark = r.at
+    if old && down && flatten_equal(channel, "MC|StopSound") { flatten_stop(r); return Ok(()) }
+    if old && !down && flatten_plugin_channel(r, channel) { return Ok(()) }
+    var dest: [u8; ..256] = []
+    if !flatten_rename(old, channel, &mut dest) { r.at = r.end; r.mark = r.at; return Ok(()) }
+    let id: u8 = if down { if old { 25 } else { 24 } } else if old { 10 } else { 9 }
+    let modern: &[u8] = if old { &dest } else { channel }
+    if flatten_equal(modern, "minecraft:register") || flatten_equal(modern, "minecraft:unregister") {
+        flatten_register(r, id, &dest)
+        return Ok(())
+    }
+    r.out.push(id)
+    wire.put_string(r.out, &dest)
+    if down && flatten_equal(modern, "minecraft:trader_list") {
+        skip(r, 4)
+        for _i in 0..byte(r) {
+            flatten_stack(r)
+            flatten_stack(r)
+            if flag(r) { flatten_stack(r) }
+            let _ = flag(r)
+            skip(r, 8)
+            if r.bad { return Err(Fault.Invalid) }
+        }
+    } else { r.at = r.end }
+    Ok(())
+}
+
+fn flatten_sound_name(r: &mut Reader) {
+    let at = r.at
+    let sound = string(r)
+    let id = flatten_lookup(FLATTEN_SOUND_NAMES[flatten_row(r.source)], flatten_bare(sound))
+    let mapped = flatten_map(r.source, FLATTEN_SOUND_EVENT, id)
+    if mapped < 0 { return }
+    let name = flatten_name(FLATTEN_SOUND_NAMES[flatten_row(r.target)], mapped)
+    if name.len() == 0 || flatten_equal(name, flatten_bare(sound)) { return }
+    flush_to(r, at)
+    flatten_write_key(r.out, name)
+    r.mark = r.at
+}
+
+fn flatten_stop(r: &mut Reader) {
+    if r.source == 340 {
+        let category = string(r)
+        let at = r.at
+        let sound = string(r)
+        let flags: u8 = (if category.len() > 0 { 1 } else { 0 }) | (if sound.len() > 0 { 2 } else { 0 })
+        r.out.extend(&[76, flags])
+        if flags & 1 != 0 {
+            var id: u8 = 0
+            for i in 0..10 {
+                if flatten_equal(category, FLATTEN_CATEGORIES[i]) { id = i as u8; break }
+            }
+            r.out.push(id)
+        }
+        if flags & 2 != 0 {
+            r.at = at
+            r.mark = at
+            flatten_sound_name(r)
+        } else { r.mark = r.at }
+    } else {
+        let flags = byte(r)
+        let id = if flags & 1 != 0 { vint(r) } else { 0 }
+        if flags > 3 || id < 0 || id >= 10 { r.bad = true; return }
+        r.out.push(24)
+        wire.put_string(r.out, "MC|StopSound")
+        wire.put_string(r.out, if flags & 1 != 0 { FLATTEN_CATEGORIES[id as usize] } else { "" })
+        r.mark = r.at
+        if flags & 2 != 0 { flatten_sound_name(r) } else { r.out.push(0) }
+    }
+}

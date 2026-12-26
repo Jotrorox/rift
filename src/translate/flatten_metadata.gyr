@@ -1,0 +1,204 @@
+// The per-version metadata index records the source serializer, matching
+// target field and target serializer, in class hierarchy order. A value
+// with an unrecognized field index is still consumed using its wire type.
+use wire
+
+const FLATTEN_PLAYER: u8 = 253
+const FLATTEN_UNKNOWN: u8 = 254
+
+fn flatten_sleeping(t: &State, i: usize) -> bool {
+    t.classes[i / 8] & (1 << (i % 8) as u8) != 0
+}
+
+fn flatten_sleep_flag(t: &mut State, i: usize, active: bool) {
+    let mask: u8 = 1 << (i % 8) as u8
+    if active { t.classes[i / 8] |= mask } else { t.classes[i / 8] &= ~mask }
+}
+
+fn flatten_remove(t: &mut State, entity: i32) {
+    let pos = flatten_sound_pos(t, entity)
+    if pos != 0 { t.slots[12] &= ~(1 << ((pos - 64) / 16)) }
+    let i = id_index(&t.tracked, entity)
+    if i == t.tracked.len() { return }
+    let last = t.tracked.len() - 1
+    t.tracked[i] = t.tracked[last]
+    t.saved[i] = t.saved[last]
+    flatten_sleep_flag(t, i, flatten_sleeping(t, last))
+    let _ = t.tracked.pop()
+    let _ = t.saved.pop()
+}
+
+fn flatten_remember(t: &mut State, entity: i32, kind: u8) -> usize {
+    if t.tracked.len() == 512 {
+        let i = t.slots[6] as usize
+        t.slots[6] = (t.slots[6] + 1) % 512
+        flatten_remove(t, t.tracked[i])
+    }
+    let i = t.tracked.len()
+    t.tracked.push(entity)
+    t.saved.push(kind)
+    flatten_sleep_flag(t, i, false)
+    i
+}
+
+fn flatten_class(t: &State, entity: i32) -> u8 {
+    if entity == t.player { return FLATTEN_PLAYER }
+    let index = id_index(&t.tracked, entity)
+    if index == t.tracked.len() { FLATTEN_UNKNOWN } else { t.saved[index] }
+}
+
+fn flatten_kind(protocol: i32, serializer: i32) -> i32 {
+    if protocol == 340 && serializer >= 5 { serializer + 1 } else { serializer }
+}
+
+fn flatten_profession(id: i32) -> u8 {
+    match id {
+        1 => 9,
+        2 => 4,
+        3 => 1,
+        4 => 2,
+        5 => 11,
+        _ => 5,
+    }
+}
+
+fn flatten_job(id: i32) -> u8 {
+    match id {
+        3 | 9 => 1,
+        4 => 2,
+        1 | 10 | 13 | 14 => 3,
+        2 | 8 => 4,
+        11 => 5,
+        _ => 0,
+    }
+}
+
+fn flatten_meta_value(r: &mut Reader, source_kind: i32, to: i32, cart: bool) {
+    if source_kind == 1 && to == 16 {
+        let p = r.at
+        let profession = vint(r)
+        replace(r, p, &[2, flatten_profession(profession), 1])
+        return
+    }
+    if source_kind == 16 && to == 1 {
+        let p = r.at
+        let _ = vint(r)
+        let profession = vint(r)
+        let _ = vint(r)
+        replace(r, p, &[flatten_job(profession)])
+        return
+    }
+    if source_kind == 1 && to == 17 || source_kind == 17 && to == 1 {
+        let p = r.at
+        let raw = vint(r)
+        if raw == 2147483647 && to == 17 { r.bad = true; return }
+        let mapped = if raw <= 0 { 0 } else if to == 17 { raw + 1 } else { raw - 1 }
+        replace_id(r, p, mapped)
+        return
+    }
+    if source_kind == 3 && to == 5 {
+        let name = string(r)
+        r.out.push(if name.len() == 0 { 0 } else { 1 })
+        if name.len() != 0 { flatten_text(r, name, true, false) }
+        r.mark = r.at
+        return
+    }
+    if source_kind == 5 && to == 3 {
+        if flag(r) { flatten_plain(r, string(r, 262144)) } else { r.out.push(0) }
+        r.mark = r.at
+        return
+    }
+    match source_kind {
+        0 => skip(r, 1),
+        1 | 11 | 13 | 17 | 18 => {
+            let at = r.at
+            let raw = vint(r)
+            if !r.suppress && (cart || source_kind == 13 && raw != 0) {
+                let state = if r.source < 404 { flatten_packed_state(r, raw) } else { flatten_map(r.source, FLATTEN_BLOCK_STATE, raw) }
+                if state < 0 { r.bad = true; return }
+                replace_id(r, at, state)
+            }
+        }
+        2 => skip(r, 4),
+        3 => { let _ = string(r, 262144) }
+        4 => flatten_json(r),
+        5 => { if flag(r) { flatten_json(r) } }
+        6 => flatten_stack(r),
+        7 => { let _ = flag(r) }
+        8 => skip(r, 12),
+        9 => flatten_pos(r),
+        10 => { if flag(r) { flatten_pos(r) } }
+        12 => { if flag(r) { skip(r, 16) } }
+        14 => nbt(r, true),
+        15 => {
+            let p = r.at
+            let kind = vint(r)
+            let mapped = flatten_map(r.source, FLATTEN_PARTICLE_TYPE, kind)
+            if mapped < 0 { r.bad = true; return }
+            replace_id(r, p, mapped)
+            flatten_particle_data(r, kind)
+        }
+        16 => { let _ = vint(r); let _ = vint(r); let _ = vint(r) }
+        _ => { r.bad = true }
+    }
+}
+
+fn flatten_metadata(r: &mut Reader, entity: i32, class: u8, separate: bool, start: usize, cuts: &mut [usize; >..]) {
+    let table = FLATTEN_METADATA[flatten_row(r.source)]
+    let row = FLATTEN_DATA[table.base + class as usize] as usize
+    let cart = flatten_cart(r.source, class) >= 0
+    var bed: usize = 0
+    var entries: usize = 0
+    flush_to(r, r.at)
+    while !r.bad {
+        let index = byte(r)
+        if index == 255 { break }
+        let serializer = vint(r)
+        let last: i32 = if r.source == 477 { 18 } else if r.source == 340 { 13 } else { 15 }
+        if serializer < 0 || serializer > last || r.bad { r.bad = true; return }
+        if class == FLATTEN_PLAYER && r.source == 477 && index == 12 && serializer == 10 {
+            if flag(r) {
+                bed = r.at
+                flatten_pos(r)
+            }
+            r.mark = r.at
+            continue
+        }
+        var dest: u8 = 255
+        var output: u8 = 255
+        if row != 255 && index < 32 {
+            let p = table.base + 255 + row * 96 + index as usize * 3
+            if FLATTEN_DATA[p] as i32 == serializer {
+                dest = FLATTEN_DATA[p + 1]
+                output = FLATTEN_DATA[p + 2]
+            }
+        }
+        let source_kind = flatten_kind(r.source, serializer)
+        let to = flatten_kind(r.target, output as i32)
+        let keep = dest != 255 && (source_kind == to || source_kind == 1 && (to == 16 || to == 17) || (source_kind == 16 || source_kind == 17) && to == 1 || source_kind == 3 && to == 5 || source_kind == 5 && to == 3)
+        if keep {
+            if separate && entries == 0 {
+                if r.out.len() > start { cuts.push(r.out.len()) }
+                r.out.push(if r.target == 477 { 67 } else if r.target == 340 { 60 } else { 63 })
+                wire.put_varint(r.out, entity)
+            }
+            r.out.extend(&[dest, output])
+            entries += 1
+        }
+        r.mark = r.at
+        r.suppress = !keep
+        flatten_meta_value(r, source_kind, if keep { to } else { 255 }, cart && index == (if r.source == 477 { 10 } else { 9 }))
+        flush_to(r, r.at)
+        r.suppress = false
+        r.mark = r.at
+    }
+    if r.bad { return }
+    if !separate || entries > 0 { r.out.push(255) }
+    if bed != 0 {
+        if r.out.len() > start { cuts.push(r.out.len()) }
+        r.out.push(51)
+        wire.put_varint(r.out, entity)
+        r.out.extend(&r.bytes[bed..bed + 8])
+    }
+    r.mark = r.at
+}

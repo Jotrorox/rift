@@ -1,0 +1,119 @@
+// A 1.12 section is fully decoded before the palette is written. The
+// block entity list follows all sections on the wire and may add new
+// colours and shapes that are absent from the source palette.
+use wire
+
+struct FlattenLayout { start: usize, light: usize }
+static var FLATTEN_PALETTE: [u16; 8582] = [0; 8582]
+
+fn flatten_section_cell(section: usize, index: usize) -> usize {
+    flatten_grid(index & 15, section * 16 + index / 256, index / 16 & 15)
+}
+
+fn flatten_read_section(r: &mut Reader, section: usize, light: usize) -> FlattenLayout {
+    let at = r.at
+    let bad = FlattenLayout { start: at, light: 0 }
+    let sent = byte(r) as usize
+    let width: usize = if sent < 4 { 4 } else { sent }
+    let local = width <= 8
+    let old = r.source == 340
+    var palette: [u16; 256] = [0; 256]
+    var n: usize = 0
+    if local {
+        n = count(r, 1 << width)
+        if n == 0 { r.bad = true; return bad }
+        for j in 0..n {
+            let raw = vint(r)
+            let state = if old { flatten_map(340, FLATTEN_BLOCK_STATE, raw) } else { raw }
+            if state < 0 || state as usize >= FLATTEN_GEOMETRY.n { r.bad = true; return bad }
+            palette[j] = state as u16
+        }
+    } else if width != (if old { 13 } else { 14 }) || old && vint(r) != 0 { r.bad = true; return bad }
+    if count(r) != width * 64 || r.end - r.at < width * 512 + light { r.bad = true; return bad }
+    let bits = width as u64
+    let mask: u64 = (1 << bits) - 1
+    var packed: u64 = 0
+    var left: u64 = 0
+    for i in 0..4096 {
+        var index = packed
+        if left < bits {
+            let next = flatten_u64(r)
+            index |= next << left
+            packed = next >> (bits - left)
+            left += 64
+        } else { packed = packed >> bits }
+        left -= bits
+        let key = (index & mask) as usize
+        var state: u16 = 0
+        if local {
+            if key >= n { r.bad = true; return bad }
+            state = palette[key]
+        } else {
+            let value = if old { flatten_map(340, FLATTEN_BLOCK_STATE, key as i32) } else { key as i32 }
+            if value < 0 || value as usize >= FLATTEN_GEOMETRY.n { r.bad = true; return bad }
+            state = value as u16
+        }
+        FLATTEN_GRID[flatten_section_cell(section, i)] = state
+    }
+    let p = r.at
+    skip(r, light)
+    FlattenLayout { start: at, light: p }
+}
+
+fn flatten_pack(r: &mut Reader, values: &[u16], width: u64) {
+    wire.put_varint(r.out, width as i32 * 64)
+    var word: u64 = 0
+    var shift: u64 = 0
+    for i in 0..4096 {
+        let state = values[i] as u64
+        let id = if width > 8 { state } else { (FLATTEN_PALETTE[state as usize] - 1) as u64 }
+        word |= id << shift
+        shift += width
+        if shift >= 64 {
+            put_bits(r.out, (word >> 32) as u32)
+            put_bits(r.out, word as u32)
+            shift -= 64
+            word = id >> (width - shift)
+        }
+    }
+}
+
+fn flatten_write_section(r: &mut Reader, section: usize, layout: FlattenLayout, light: usize) {
+    r.at = layout.start
+    let sent = byte(r) as usize
+    var width: usize = if sent < 4 { 4 } else { sent }
+    var n: usize = 0
+    var palette: [u16; 256] = [0; 256]
+    if width <= 8 {
+        for j in 0..8582 { FLATTEN_PALETTE[j] = 0 }
+        n = count(r, 1 << width)
+        for j in 0..n {
+            let state = flatten_map(r.source, FLATTEN_BLOCK_STATE, vint(r))
+            if r.bad || state < 0 || state as usize >= FLATTEN_GEOMETRY.n { r.bad = true; return }
+            palette[j] = state as u16
+            FLATTEN_PALETTE[state as usize] = j as u16 + 1
+        }
+    }
+    var values: [u16; 4096] = [0; 4096]
+    for j in 0..4096 {
+        let index = flatten_section_cell(section, j)
+        let state = if r.source == 340 { flatten_join(index) as i32 } else { flatten_map(393, FLATTEN_BLOCK_STATE, FLATTEN_GRID[index] as i32) }
+        if state < 0 || state as usize >= FLATTEN_GEOMETRY.n { r.bad = true; return }
+        values[j] = state as u16
+        if width <= 8 && FLATTEN_PALETTE[state as usize] == 0 {
+            if n == 256 { width = 14; continue }
+            palette[n] = state as u16
+            n += 1
+            FLATTEN_PALETTE[state as usize] = n as u16
+            if n > 1 << width { width += 1 }
+        }
+    }
+    if width > 8 { width = if r.target == 340 { 13 } else { 14 } }
+    r.out.push(width as u8)
+    if width <= 8 {
+        wire.put_varint(r.out, n as i32)
+        for j in 0..n { wire.put_varint(r.out, palette[j] as i32) }
+    } else if r.target == 340 { r.out.push(0) }
+    flatten_pack(r, &values, width as u64)
+    r.out.extend(&r.bytes[layout.light..layout.light + light])
+}

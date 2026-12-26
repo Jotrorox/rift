@@ -1,0 +1,202 @@
+use wire
+
+fn trails_spawn(t: &mut State, r: &mut Reader, old: i32, cuts: &mut [usize; >..]) {
+    let entity = vint(r)
+    skip(r, 16)
+    let key = r.at
+    if old == 3 {
+        skip(r, 24)
+        let yaw = byte(r)
+        let pitch = byte(r)
+        if !done(r) { r.bad = true; return }
+        r.out.push(1)
+        r.out.extend(&r.bytes[0..key])
+        r.out.push(122) // Player.
+        r.out.extend(&r.bytes[key..key + 24])
+        r.out.extend(&[pitch, yaw, yaw, 0, 0, 0, 0, 0, 0, 0])
+        r.mark = r.at
+        untrack(t, entity)
+        return
+    }
+    let kind = vint(r)
+    if kind < 0 || kind >= 124 { r.bad = true; return }
+    let pos = r.at
+    skip(r, 24)
+    let pitch = byte(r)
+    let yaw = byte(r)
+    let head = byte(r)
+    let data = r.at
+    let value = vint(r)
+    let velocity = r.at
+    skip(r, 6)
+    if !done(r) { r.bad = true; return }
+    untrack(t, entity)
+    if kind == 122 && r.target == 763 {
+        // A 763 Spawn Player has no head rotation or velocity fields.
+        r.out.push(3)
+        r.out.extend(&r.bytes[0..key])
+        r.out.extend(&r.bytes[pos..pos + 24])
+        r.out.extend(&[yaw, pitch])
+        cuts.push(r.out.len())
+        r.out.push(0x42)
+        wire.put_varint(r.out, entity)
+        r.out.push(head)
+        if !all_zero(&r.bytes[velocity..r.end]) {
+            cuts.push(r.out.len())
+            r.out.push(0x54)
+            wire.put_varint(r.out, entity)
+            r.out.extend(&r.bytes[velocity..r.end])
+        }
+        r.mark = r.at
+        return
+    }
+    if kind == 8 || kind == 55 || kind == 100 {
+        // Only display entities acquired an extra metadata entry.
+        if !track(t, entity, 1) { r.bad = true; return }
+    }
+    r.out.push(1)
+    if kind == 36 {
+        let state = trails_state(r.source, value)
+        if state < 0 { r.bad = true; return }
+        flush_to(r, data)
+        wire.put_varint(r.out, state)
+        r.mark = velocity
+    }
+}
+
+fn trails_particle(r: &mut Reader, level: bool) {
+    let id = vint(r)
+    if id < 0 || id >= 95 { r.bad = true; return }
+    if level {
+        let _ = flag(r)
+        skip(r, 44)
+    }
+    match id {
+        2 | 3 | 25 => trails_block(r),
+        14 => skip(r, 16),
+        15 => skip(r, 28),
+        31 => skip(r, 4),
+        40 => trails_item(r),
+        41 => {
+            let key = trails_key(string(r))
+            if wire.equal(key, "block") { skip(r, 8) } else if wire.equal(key, "entity") {
+                let _ = vint(r)
+                skip(r, 4)
+            } else { r.bad = true }
+            let _ = vint(r)
+        }
+        93 => { let _ = vint(r) }
+        _ => {}
+    }
+}
+
+fn trails_meta_value(r: &mut Reader, kind: i32) {
+    match kind {
+        0 => skip(r, 1),
+        1 | 12 | 19 | 20 | 21 | 22 | 24 | 25 => { let _ = vint(r) }
+        2 => vlong(r),
+        3 => skip(r, 4),
+        4 | 5 => { let _ = string(r, 262144) }
+        6 => if flag(r) { let _ = string(r, 262144) },
+        7 => trails_item(r),
+        8 => { let _ = flag(r) }
+        9 | 26 => skip(r, 12),
+        10 => skip(r, 8),
+        11 => if flag(r) { skip(r, 8) },
+        13 => if flag(r) { skip(r, 16) },
+        14 | 15 => trails_block(r),
+        16 => trails_nbt(r),
+        17 => trails_particle(r, false),
+        18 => { for _i in 0..3 { let _ = vint(r) } }
+        23 => if flag(r) { let _ = string(r); skip(r, 8) },
+        27 => skip(r, 16),
+        _ => { r.bad = true }
+    }
+}
+
+fn trails_metadata(t: &State, r: &mut Reader) {
+    let display = metadata_class(t, vint(r)) == 1
+    while !r.bad {
+        let start = r.at
+        let index = byte(r)
+        if index == 255 { return }
+        let kind = vint(r)
+        if display && index >= 10 {
+            if r.source == 764 && index == 10 {
+                // Position/rotation interpolation duration has no old slot.
+                if kind != 1 { r.bad = true; return }
+                let _ = vint(r)
+                replace(r, start, &[])
+                continue
+            }
+            if r.source == 763 && index == 254 { r.bad = true; return }
+            r.bytes[start] = if r.source == 763 { index + 1 } else { index - 1 }
+        }
+        trails_meta_value(r, kind)
+    }
+}
+
+fn trails_attributes(r: &mut Reader) {
+    let _ = vint(r)
+    let start = r.at
+    let n = count(r, 65536)
+    let header = reserve(r, start)
+    var kept: usize = 0
+    for _i in 0..n {
+        let entry = r.at
+        let key = trails_key(string(r))
+        let supported = r.target != 763 || !wire.equal(key, "generic.max_absorption")
+        skip(r, 8)
+        skip(r, count(r) * 25)
+        if r.bad { return }
+        if supported { kept += 1 } else { replace(r, entry, &[]) }
+    }
+    finish_count(r, header, kept)
+}
+
+fn trails_audio(r: &mut Reader, entity: bool) {
+    let holder = vint(r)
+    if holder == 0 {
+        let _ = string(r)
+        if flag(r) { skip(r, 4) }
+    } else {
+        if holder < 0 { r.bad = true; return }
+        let sound = trails_sound(r.source, holder - 1)
+        if sound < 0 { r.bad = true; return }
+        replace_id(r, 0, sound + 1)
+    }
+    let category = vint(r)
+    if category < 0 || category >= 10 { r.bad = true; return }
+    if entity { let _ = vint(r) } else { skip(r, 12) }
+    skip(r, 16) // Volume, pitch and seed.
+}
+
+fn trails_entities(t: &mut State, r: &mut Reader, id: i32) {
+    match id {
+        0x26 => trails_particle(r, true),
+        0x3e => {
+            for _i in 0..count(r) {
+                let entity = vint(r)
+                if r.bad { return }
+                untrack(t, entity)
+            }
+        }
+        0x3f | 0x6c => {
+            let _ = vint(r)
+            let start = r.at
+            let effect = trails_effect(r.source, vint(r))
+            if effect < 0 { r.bad = true; return }
+            replace_id(r, start, effect)
+            if id == 0x6c {
+                skip(r, 1)
+                let _ = vint(r)
+                skip(r, 1)
+                if flag(r) { trails_nbt(r) }
+            }
+        }
+        0x52 => trails_metadata(t, r),
+        0x61 | 0x62 => trails_audio(r, id == 0x61),
+        0x6a => trails_attributes(r),
+        _ => { r.bad = true }
+    }
+}

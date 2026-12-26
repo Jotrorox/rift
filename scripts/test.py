@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Run the independent loopback suites against a pair of built executables."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+WIRE = [
+    ("protocol_wire",),
+    ("proxy",),
+    ("login",),
+    ("operations",),
+    ("stress", "--players", "64"),
+    ("network_wire",),
+    ("network_gyr",),
+    ("network_gyr", "--translated"),
+    ("network_gyr_preflight",),
+    ("bungeecord_wire",),
+    ("translate_wire",),
+    ("translate_matrix",),
+    ("translate_flatten",),
+    ("translate_caves",),
+    ("translate_wild",),
+    ("translate_trails",),
+    ("translate_trials",),
+    ("translate_armored",),
+    ("script_gyr",),
+    ("script_gyr_components",),
+    ("presentation_gyr",),
+    ("permissions_gyr",),
+    ("admin_gyr",),
+    ("managed_gyr",),
+]
+QUIC = [
+    ("bus_gyr",),
+    ("cluster_gyr",),
+    ("permissions_gyr_bus",),
+    ("network_gyr_cluster",),
+    ("managed_peers",),
+]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=ROOT / ("rift.exe" if os.name == "nt" else "rift"))
+    parser.add_argument("--quic", action="store_true", help="run the optional QUIC and Raft suites only")
+    parser.add_argument("--only", nargs="+", help="select one or more suite names")
+    args = parser.parse_args()
+    if sys.version_info < (3, 11) or not __debug__:
+        parser.error("use Python 3.11+ with assertions enabled")
+    binary = args.binary.resolve(strict=True)
+    suites = QUIC if args.quic else WIRE
+    if args.only:
+        unknown = set(args.only) - {name for name, *_ in suites}
+        if unknown:
+            parser.error("unknown suite: " + ", ".join(sorted(unknown)))
+        suites = [suite for suite in suites if suite[0] in args.only]
+    # Run each case in a fresh interpreter, with no inherited proxy settings.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RIFT_")}
+    failed = []
+    for name, *flags in suites:
+        script = ROOT / "tests" / (name + ".py")
+        label = " ".join((name, *flags))
+        print(f"\n--- {label} ---", flush=True)
+        started = time.monotonic()
+        result = subprocess.run([sys.executable, "-u", script, "--binary", binary, *flags], cwd=ROOT, env=env)
+        if result.returncode:
+            failed.append(label)
+        print(f"{label} finished in {time.monotonic() - started:.1f}s", flush=True)
+    print(f"\n{len(suites) - len(failed)} of {len(suites)} suites passed", flush=True)
+    if failed:
+        sys.exit("Failed: " + ", ".join(failed))
+
+
+if __name__ == "__main__":
+    main()

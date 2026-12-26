@@ -1,0 +1,74 @@
+// Sorted, lowercase key=value pairs make equality and slot replacement
+// independent of the order in a Lua table or command line.
+use str
+
+struct Context { text: [u8; ..MAX_CONTEXT], count: usize }
+const GLOBAL: Context = Context { text: [], count: 0 }
+
+fn reserved(key: &[u8]) -> bool {
+    equal(key, "server") || equal(key, "group") || equal(key, "world") ||
+        equal(key, "gamemode") || equal(key, "dimension")
+}
+
+fn add_context(ctx: &mut Context, key: &[u8], value: &[u8]) -> bool {
+    if !valid_name(key) || value.len() == 0 || value.len() > MAX_TEXT { return false }
+    var pair: [u8; ..321] = []
+    for c in key { pair.push(str.lower(c)) }
+    pair.push(b'=')
+    for c in value {
+        if c <= 32 || c == b'=' || c == 127 { return false }
+        pair.push(str.lower(c))
+    }
+    let k = &pair[0..key.len()]
+    if (equal(k, "server") || equal(k, "world")) && str.eq_ignore_case(value, "global") { return true }
+    var at: usize = 0
+    var it = str.fields(&ctx.text)
+    while let Some(p) = str.next(&mut it) {
+        if equal(p, &pair) { return true }
+        if reserved(k) && str.starts_with(p, &pair[0..key.len() + 1]) { return false }
+        if str.less(p, &pair) { at += p.len() + 1 }
+    }
+    let sep: usize = if ctx.count == 0 { 0 } else { 1 }
+    if ctx.count == 32 || ctx.text.len() + sep + pair.len() > MAX_CONTEXT { ctx.count = NO; return false }
+    if at > ctx.text.len() {
+        ctx.text.push(b' ')
+        ctx.text.extend(&pair)
+    } else {
+        let old = ctx.text
+        ctx.text.clear()
+        ctx.text.extend(&old[0..at])
+        ctx.text.extend(&pair)
+        if old.len() > at {
+            ctx.text.push(b' ')
+            ctx.text.extend(&old[at..old.len()])
+        }
+    }
+    ctx.count += 1
+    true
+}
+
+fn add_pair(ctx: &mut Context, pair: &[u8]) -> bool {
+    if equal(pair, "global") { return true }
+    if let Some((key, value)) = str.split_once(pair, b'=') { return add_context(ctx, key, value) }
+    false
+}
+
+fn merge(ctx: &mut Context, other: &Context) -> bool {
+    var it = str.fields(&other.text)
+    while let Some(p) = str.next(&mut it) { if !add_pair(ctx, p) { return false } }
+    true
+}
+
+fn subset(a: &Context, b: &Context) -> bool {
+    if a.count > b.count { return false }
+    var it = str.fields(&a.text)
+    var avail = str.fields(&b.text)
+    while let Some(p) = str.next(&mut it) {
+        loop {
+            let item = match str.next(&mut avail) { Some(item) => item, None => return false }
+            if equal(item, p) { break }
+            if !str.less(item, p) { return false }
+        }
+    }
+    true
+}

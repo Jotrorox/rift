@@ -1,0 +1,146 @@
+// Slot IDs use a signed short on both sides of this edge. The old data
+// value either selects a variant or becomes part of the stack's NBT.
+use str
+
+fn flatten_durable(id: i32) -> bool {
+    id >= 256 && id <= 259 || id == 261 || id >= 267 && id <= 279 || id >= 283 && id <= 286 ||
+        id >= 290 && id <= 294 || id >= 298 && id <= 317 || id == 346 || id == 359 ||
+        id == 398 || id == 442 || id == 443
+}
+
+fn flatten_variant(id: i32, damage: i32) -> i32 {
+    if damage >= 0 && damage <= 15 && id >= 0 && id <= 2267 {
+        let key = id as usize * 16 + damage as usize
+        var lo: usize = 0
+        var hi = FLATTEN_VARIANTS.n
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let p = FLATTEN_VARIANTS.base + mid * 6
+            let entry = flatten_short(p) * 16 + flatten_short(p + 2)
+            if entry == key { return flatten_short(p + 4) as i32 }
+            if entry < key { lo = mid + 1 } else { hi = mid }
+        }
+    }
+    flatten_map(340, FLATTEN_ITEM, id)
+}
+
+fn flatten_data(id: i32) -> (i32, i32) {
+    if id < 0 || id as usize >= FLATTEN_ITEMS.n { return (-1, 0) }
+    let p = FLATTEN_ITEMS.base + id as usize * 4
+    let item = flatten_short(p)
+    if item == 65535 { return (-1, 0) }
+    (item as i32, flatten_short(p + 2) as i32)
+}
+
+fn flatten_egg(id: i32, name: &[u8]) -> (i32, &[u8]) {
+    var p = FLATTEN_EGGS.base
+    while p < FLATTEN_EGGS.base + FLATTEN_EGGS.n {
+        let item = flatten_short(p) as i32
+        let n = FLATTEN_DATA[p + 2] as usize
+        let mob = &FLATTEN_DATA[p + 3..p + 3 + n]
+        if id == item || name.len() != 0 && flatten_equal(flatten_bare(mob), flatten_bare(name)) { return (item, mob) }
+        p += 3 + n
+    }
+    (-1, "")
+}
+
+fn flatten_legacy_stack(r: &mut Reader) {
+    let at = r.at
+    let raw = int16(r)
+    if raw == 65535 { return }
+    let count = byte(r)
+    let old = r.source == 340
+    var damage: i32 = if old { int16(r) as i16 as i32 } else { 0 }
+    let root = flatten_tag(r)
+    if r.bad || r.suppress { return }
+    if root.kind != 0 && root.kind != 10 { r.bad = true; return }
+    var id = raw as i32
+    var modern = id
+    if !old {
+        let (base, data) = flatten_data(id)
+        id = base
+        damage = data
+    }
+    let key: &[u8] = if id == 358 { "map" } else if flatten_durable(id) { "Damage" } else { "" }
+    var numeric = FLATTEN_MISSING
+    if key.len() != 0 {
+        numeric = flatten_child(r, root, key)
+        if !old { damage = flatten_numeric(r, numeric) }
+    }
+    if old {
+        if id == 425 {
+            let tag = flatten_child(r, root, "BlockEntityTag")
+            let base = flatten_child(r, tag, "Base")
+            damage = flatten_numeric(r, base, damage)
+        }
+        modern = flatten_variant(id, damage)
+    }
+    var entity = FLATTEN_MISSING
+    var egg = FLATTEN_MISSING
+    var mob: &[u8] = ""
+    if id == 383 {
+        entity = flatten_child(r, root, "EntityTag")
+        egg = flatten_child(r, entity, "id")
+        let name = field_text(r, egg)
+        let (item, entity_name) = flatten_egg(if old { -1 } else { modern }, if old { name } else { "" })
+        if item >= 0 {
+            if old { modern = item }
+            mob = entity_name
+        }
+    }
+    if id < 0 || modern < 0 || r.bad { r.bad = true; return }
+    flush_to(r, at)
+    flatten_word(r.out, if old { modern } else { id })
+    r.out.push(count)
+    if !old { flatten_word(r.out, damage) }
+    let add_numeric = old && key.len() > 0
+    let add_egg = !old && mob.len() != 0
+    let drop_entity = old && mob.len() != 0 && flatten_only(entity, egg)
+    if !add_numeric && !add_egg && (root.kind == 0 || root.value + 1 == root.stop ||
+        flatten_only(root, numeric) || drop_entity && flatten_only(root, entity)) {
+        r.out.push(0)
+        r.mark = r.at
+        return
+    }
+    r.out.extend(&[10, 0, 0])
+    if root.kind != 0 {
+        r.at = root.value
+        while !r.bad && r.at < root.stop {
+            let f = flatten_tag(r)
+            if f.kind == 0 { break }
+            let name = field_key(r, f)
+            if key.len() != 0 && flatten_equal(name, key) { continue }
+            if f.kind == 10 && flatten_equal(name, "display") {
+                flatten_display(r, f)
+            } else if f.kind == 9 && (flatten_equal(name, if old { "ench" } else { "Enchantments" }) || flatten_equal(name, "StoredEnchantments")) {
+                flatten_enchant(r, f, flatten_equal(name, "StoredEnchantments"))
+            } else if f.kind == 10 && flatten_equal(name, "BlockEntityTag") {
+                flatten_container(r, f, id == 425 || id == 442)
+            } else if f.kind == 9 && (flatten_equal(name, "CanDestroy") || flatten_equal(name, "CanPlaceOn")) {
+                flatten_targets(r, f)
+            } else if mob.len() != 0 && f.kind == 10 && flatten_equal(name, "EntityTag") {
+                if !drop_entity {
+                    tag_name(r.out, 10, "EntityTag")
+                    if add_egg { name_field(r.out, "id", mob) }
+                    if egg.kind != 0 {
+                        r.out.extend(&r.bytes[f.value..egg.start])
+                        r.out.extend(&r.bytes[egg.stop..f.stop])
+                    } else { r.out.extend(&r.bytes[f.value..f.stop]) }
+                }
+            } else { flatten_copy(r, f) }
+            r.at = f.stop
+        }
+        r.at = root.stop
+    }
+    if add_numeric {
+        tag_name(r.out, 3, key)
+        put_bits(r.out, damage as u32)
+    }
+    if add_egg && entity.kind != 10 {
+        tag_name(r.out, 10, "EntityTag")
+        name_field(r.out, "id", mob)
+        r.out.push(0)
+    }
+    r.out.push(0)
+    r.mark = r.at
+}

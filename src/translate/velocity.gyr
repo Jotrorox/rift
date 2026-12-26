@@ -1,0 +1,93 @@
+// LpVec3 shares one integer scale between three signed axes. The low
+// sixteen bits go out low byte first, followed by a network-order int.
+use fmt.float
+
+fn velocity(r: &mut Reader, spawning: bool, out: &mut [u8; >..]) {
+    if r.source < 773 {
+        var values: [i64; 3] = [0; 3]
+        var largest: i64 = 0
+        for i in 0..3 {
+            let v = int16(r) as i16 as i64
+            values[i] = v
+            if v > largest { largest = v } else if -v > largest { largest = -v }
+        }
+        if r.bad { return }
+        if largest == 0 {
+            out.push(0)
+            return
+        }
+        let scale = (largest + 7999) / 8000
+        let span = scale * 8000
+        var packed = scale as u64
+        for i in 0..3 {
+            let q = ((values[i] + span) * 16383 + span / 2) / span
+            packed |= (q as u64) << ((i * 15 + 3) as u64)
+        }
+        out.push(packed as u8)
+        out.push((packed >> 8) as u8)
+        put_bits(out, (packed >> 16) as u32)
+        if scale > 3 { out.push(1) }
+        return
+    }
+    let lowest = byte(r) as u64
+    if lowest == 0 {
+        out.extend(&[0, 0, 0, 0, 0, 0])
+        return
+    }
+    let middle = byte(r) as u64
+    let bits = ((int32(r) as u32 as u64) << 16) | (middle << 8) | lowest
+    var scale = lowest & 3
+    if lowest & 4 != 0 { scale |= (vint(r) as u32 as u64) << 2 }
+    for i in 0..3 {
+        let n = ((bits >> ((i * 15 + 3) as u64)) & 32767) as i64
+        let signed: i64 = if n > 32766 { 16383 } else { n - 16383 }
+        let raw = signed * (scale as i64) * 8000
+        let rounded = if spawning {
+            if raw < 0 { (raw - 8191) / 16383 } else { (raw + 8191) / 16383 }
+        } else { raw / 16383 }
+        let lo: i64 = if spawning { -32768 } else { -31200 }
+        let hi: i64 = if spawning { 32767 } else { 31200 }
+        let value = if rounded > hi { hi } else if rounded < lo { lo } else { rounded }
+        out.push((value as u16 >> 8) as u8)
+        out.push(value as u8)
+    }
+}
+
+fn angle(r: &mut Reader) -> f32 {
+    let bits = int32(r)
+    if (bits & 2147483647) >= 2139095040 {
+        r.bad = true
+        return 0.0
+    }
+    float_value(bits) as f32
+}
+
+fn rotation(t: &mut State, r: &mut Reader, teleport: bool) {
+    if r.source < 773 {
+        skip(r, 4)
+        replace(r, r.at, &[0])
+        skip(r, 4)
+        replace(r, r.at, &[0])
+        return
+    }
+    if teleport {
+        let _ = vint(r)
+        skip(r, 48)
+    }
+    let yaw = angle(r)
+    var relative_yaw = !teleport && flag(r)
+    let pitch = angle(r)
+    var relative_pitch = !teleport && flag(r)
+    if teleport {
+        let flags = int32(r)
+        relative_yaw = flags & 8 != 0
+        relative_pitch = flags & 16 != 0
+    }
+    t.yaw = if relative_yaw { t.yaw + yaw } else { yaw }
+    t.pitch = if relative_pitch { t.pitch + pitch } else { pitch }
+    if !teleport {
+        put_bits(r.out, float.f32_bits(t.yaw))
+        put_bits(r.out, float.f32_bits(t.pitch))
+        r.mark = r.at
+    }
+}

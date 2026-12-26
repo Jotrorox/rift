@@ -1,0 +1,26 @@
+// Resolve all the fields a player-list entry uses in a single permissions
+// snapshot. The primary group is fixed per user while prefixes and suffixes
+// can depend on the backend, game mode or other active contexts.
+pub struct TabName {
+    pub prefix: [u8; ..256],
+    pub suffix: [u8; ..256],
+    pub group: [u8; ..256],
+    pub weight: i32,
+}
+const EMPTY_TAB_NAME: TabName = TabName { prefix: [], suffix: [], group: [], weight: 0 }
+
+pub fn tab_name(player: &[u8], server: &[u8]) -> TabName {
+    if !ready() { return EMPTY_TAB_NAME }
+    let ctx = match player_context(player, server) { Some(ctx) => ctx, None => return EMPTY_TAB_NAME }
+    let s = current()
+    if !compile_subject(s, user(s, player), now()) { return EMPTY_TAB_NAME }
+    let g = &s.groups[PRIMARY]
+    var label = g.display
+    if label.len() == 0 { label.extend(&g.name) }
+    TabName {
+        prefix: metadata(s, "prefix", &ctx),
+        suffix: metadata(s, "suffix", &ctx),
+        group: label,
+        weight: g.weight,
+    }
+}

@@ -1,0 +1,127 @@
+use fmt
+use str
+use wire
+
+pub fn snapshot(out: &mut [u8; >..]) {
+    var count: usize = 0
+    var pending: usize = 0
+    for i in 0..USED {
+        if SUBS[i].interest.id != 0 {
+            count += 1
+            pending += SUBS[i].messages.size
+        }
+    }
+    out.extend("{\"listen\":\"")
+    wire.put_escaped(out, &LIVE.listen)
+    out.extend("\",\"connections\":")
+    str.push_u32(out, ACTIVE as u32)
+    out.extend(",\"subscriptions\":")
+    str.push_u32(out, count as u32)
+    out.extend(",\"queued\":")
+    str.push_u32(out, pending as u32)
+    out.extend(",\"published\":")
+    str.push_u64(out, PUBLISHED)
+    out.extend(",\"delivered\":")
+    str.push_u64(out, DELIVERED)
+    out.extend(",\"slow_consumers\":")
+    str.push_u64(out, SLOW)
+    out.extend(",\"dropped\":")
+    str.push_u64(out, DROPPED)
+    out.extend(",\"auth_failures\":")
+    str.push_u64(out, AUTH_FAILURES)
+    out.extend(",\"queue_bytes\":")
+    str.push_u32(out, (OCCUPIED * PAGE_SIZE) as u32)
+    out.extend(",\"inflight_bytes\":")
+    str.push_u32(out, RESERVED as u32)
+    out.push(b'}')
+}
+
+pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
+    if str.eq(line, "bus") || str.eq(line, "bus status") {
+        snapshot(out)
+        return true
+    }
+    if str.eq(line, "bus streams") {
+        out.push(b'[')
+        for i in 0..LIVE.retained.len() {
+            if i != 0 { out.push(b',') }
+            let s = &LOG[i]
+            var pending: usize = 0
+            for j in 0..s.consumers.len() { pending += s.consumers[j].pending.len() }
+            fmt.push(out, "{{\"name\":\"{}\",\"messages\":{},\"bytes\":{},\"first\":{},\"next\":{},", &LIVE.retained[i].name,
+                s.next - s.first, s.size, s.first, s.next)
+            fmt.push(out, "\"consumers\":{},\"pending\":{},\"persistent\":{},\"unavailable\":{}}}",
+                s.consumers.len(), pending, LIVE.storage.len() > 0, STORAGE_FAILED)
+        }
+        out.push(b']')
+        return true
+    }
+    if str.eq(line, "bus subscriptions") {
+        out.push(b'[')
+        var first = true
+        for i in 0..USED {
+            let sub = &SUBS[i]
+            if sub.interest.id == 0 { continue }
+            if !first { out.push(b',') }
+            first = false
+            out.extend("{\"subject\":\"")
+            wire.put_escaped(out, &sub.interest.filter.subject)
+            out.extend("\",\"queue\":\"")
+            wire.put_escaped(out, &sub.interest.filter.queue)
+            out.extend("\",\"scope\":\"")
+            out.extend(if sub.interest.filter.local { "local" } else { "cluster" })
+            out.extend("\",\"source\":\"")
+            out.extend(if sub.script { "lua" } else { "quic" })
+            out.extend("\",\"queued\":")
+            str.push_u32(out, sub.messages.size as u32)
+            out.push(b'}')
+        }
+        out.push(b']')
+        return true
+    }
+    if str.starts_with(line, "bus publish ") {
+        let args = &line[12..line.len()]
+        let pos = str.find(args, b' ').unwrap_or(args.len())
+        let subject = &args[0..pos]
+        let payload = &args[(pos + 1).min(args.len())..args.len()]
+        if !valid_subject(subject, false) || under(subject, "rift") { return false }
+        let count = match publish_as(subject, payload, "", "") { Some(n) => n, None => return false }
+        out.extend("{\"delivered\":")
+        str.push_u32(out, count as u32)
+        out.push(b'}')
+        return true
+    }
+    false
+}
+
+// Keep cardinality independent of subjects, queues and authenticated users.
+pub fn metrics(out: &mut [u8; >..]) {
+    var count: usize = 0
+    var pending: usize = 0
+    var retained: usize = 0
+    var bytes: usize = 0
+    var consumers: usize = 0
+    var unacked: usize = 0
+    for i in 0..USED {
+        if SUBS[i].interest.id != 0 {
+            count += 1
+            pending += SUBS[i].messages.size
+        }
+    }
+    for i in 0..LIVE.retained.len() {
+        let s = &LOG[i]
+        retained += (s.next - s.first) as usize
+        bytes += s.size
+        consumers += s.consumers.len()
+        for j in 0..s.consumers.len() { unacked += s.consumers[j].pending.len() }
+    }
+    fmt.push(out, "rift_bus_connections_active {}\n", ACTIVE)
+    fmt.push(out, "rift_bus_authentication_failures_total {}\n", AUTH_FAILURES)
+    fmt.push(out, "rift_bus_subscriptions {}\nrift_bus_queued {}\n", count, pending)
+    fmt.push(out, "rift_bus_published_total {}\nrift_bus_delivered_total {}\n", PUBLISHED, DELIVERED)
+    fmt.push(out, "rift_bus_slow_consumers_total {}\nrift_bus_dropped_total {}\n", SLOW, DROPPED)
+    fmt.push(out, "rift_bus_queue_bytes {}\nrift_bus_inflight_bytes {}\n", OCCUPIED * PAGE_SIZE, RESERVED)
+    fmt.push(out, "rift_bus_retained_messages {}\nrift_bus_retained_bytes {}\n", retained, bytes)
+    fmt.push(out, "rift_bus_consumers {}\nrift_bus_pending_acks {}\n", consumers, unacked)
+    fmt.push(out, "rift_bus_storage_failed {}\n", if STORAGE_FAILED { 1 } else { 0 })
+}

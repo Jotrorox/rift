@@ -1,0 +1,230 @@
+use translate
+use str
+use wire
+
+#[test]
+fn translation_armored_inventory_and_costs() {
+    var up = translate.new(766, 765)
+    var down = translate.new(765, 766)
+    let old: [u8; 10] = [21, 0, 7, 0, 1, 1, 161, 6, 8, 0]
+    let now: [u8; 10] = [21, 0, 7, 0, 1, 8, 164, 6, 0, 0]
+    armored_expect(&mut up, true, &old, &now)
+    armored_expect(&mut down, true, &now, &old)
+    armored_expect(&mut up, false, &[50, 0, 1, 8, 164, 6, 0, 0], &[47, 0, 1, 1, 161, 6, 8, 0])
+    armored_expect(&mut down, false, &[47, 0, 1, 1, 161, 6, 8, 0], &[50, 0, 1, 8, 164, 6, 0, 0])
+    armored_expect(&mut down, true, &[21, 0, 7, 0, 1, 0], &[21, 0, 7, 0, 1, 0])
+    var trade: [u8; >..] = [43, 1, 1, 1, 1, 2, 0, 1, 161, 6, 8, 0, 1, 1, 1, 0]
+    var costs: [u8; >..] = [45, 1, 1, 1, 2, 0, 8, 164, 6, 0, 0, 1, 1, 1, 0]
+    for _i in 0..29 { trade.push(0); costs.push(0) }
+    armored_expect(&mut up, true, &trade, &costs)
+    armored_expect(&mut down, true, &costs, &trade)
+    armored_reject(&mut down, true, &[21, 0, 7, 0, 1, 1, 1, 1, 0, 56])
+    armored_reject(&mut down, true, &[21, 0, 7, 0, 1, 1, 1, 1, 1, 3, 10, 3])
+}
+
+#[test]
+fn translation_armored_named_item() {
+    var up = translate.new(766, 765)
+    var down = translate.new(765, 766)
+    var old: [u8; >..] = [21, 0, 7, 0, 1, 1, 194, 6, 1, 10]
+    armored_named(&mut old, 3, "Damage")
+    old.extend(&[0, 0, 0, 42])
+    armored_named(&mut old, 1, "Unbreakable")
+    old.push(1)
+    armored_named(&mut old, 9, "Enchantments")
+    old.extend(&[10, 0, 0, 0, 1])
+    armored_named(&mut old, 8, "id")
+    assert(wire.mutf(&mut old, "minecraft:sharpness"))
+    armored_named(&mut old, 2, "lvl")
+    old.extend(&[0, 5, 0])
+    armored_named(&mut old, 10, "display")
+    armored_named(&mut old, 8, "Name")
+    assert(wire.mutf(&mut old, "{\"text\":\"Blade 😀\"}"))
+    armored_named(&mut old, 9, "Lore")
+    old.extend(&[8, 0, 0, 0, 1])
+    assert(wire.mutf(&mut old, "\"Rift\""))
+    old.extend(&[0, 0])
+    var now: [u8; >..] = [21, 0, 7, 0, 1, 1, 197, 6, 5, 0, 3, 42, 4, 1, 9, 1, 13, 5, 1, 5, 10]
+    armored_named(&mut now, 8, "text")
+    assert(wire.mutf(&mut now, "Blade 😀"))
+    now.extend(&[0, 7, 1, 8])
+    assert(wire.mutf(&mut now, "Rift"))
+    armored_expect(&mut up, true, &old, &now)
+    armored_expect(&mut down, true, &now, &old)
+}
+
+#[test]
+fn translation_armored_component_preservation() {
+    var up = translate.new(766, 765)
+    var down = translate.new(765, 766)
+    // An armadillo scute, a rarity override, a removed default and a
+    // plugin-defined key have to survive a round trip through a 765 slot.
+    var original: [u8; >..] = [21, 0, 0, 0, 5, 2, 156, 6, 2, 1, 8, 2, 0, 10]
+    armored_named(&mut original, 8, "rift:test")
+    assert(wire.mutf(&mut original, "preserved"))
+    original.extend(&[0, 1])
+    var legacy: [u8; >..] = []
+    translate.rewrite(&mut down, &original, true, translate.PLAY, &mut legacy).unwrap()
+    assert(str.contains(&legacy, "rift:766"))
+    assert(str.contains(&legacy, "rift:test"))
+    armored_expect(&mut up, true, &legacy, &original)
+    legacy[legacy.len() - 3] = 100
+    var roundtrip: [u8; >..] = []
+    translate.rewrite(&mut up, &legacy, true, translate.PLAY, &mut roundtrip).unwrap()
+    assert(str.contains(&roundtrip, "rift:766"))
+}
+
+#[test]
+fn translation_armored_nested_stack_slots_and_removals() {
+    var up = translate.new(766, 765)
+    var down = translate.new(765, 766)
+    for depth in 1..11 {
+        var item: [u8; >..] = [21, 0, 0, 0, 5]
+        for _i in 0..depth {
+            // A chest with two empty slots, one occupied slot and a
+            // removed default. Removals come after the nested inventory.
+            item.extend(&[1, 171, 2, 1, 1, 51, 3, 0, 0])
+        }
+        item.extend(&[3, 1, 0, 0])
+        for _i in 0..depth { item.push(1) }
+        var legacy: [u8; >..] = []
+        translate.rewrite(&mut down, &item, true, translate.PLAY, &mut legacy).unwrap()
+        assert(str.contains(&legacy, "BlockEntityTag"))
+        assert(str.contains(&legacy, "Slot"))
+        assert(str.contains(&legacy, "rift:766"))
+        armored_expect(&mut up, true, &legacy, &item)
+        armored_reject(&mut down, true, &item[0..item.len() - 1])
+    }
+}
+
+fn armored_fixture_registry(t: &mut translate.State, key: &[u8], name: &[u8]) {
+    var packet: [u8; >..] = [7]
+    wire.put_string(&mut packet, key)
+    packet.push(1)
+    wire.put_string(&mut packet, name)
+    packet.push(0)
+    armored_expect(t, true, &packet, &[], translate.CONFIG)
+}
+
+fn armored_held_item(t: &mut translate.State, source: &[u8], key: &[u8]) {
+    var legacy: [u8; >..] = []
+    translate.rewrite(t, source, true, translate.PLAY, &mut legacy).unwrap()
+    assert(str.contains(&legacy, key))
+    var click: [u8; >..] = [47]
+    click.extend(&legacy[3..legacy.len()])
+    var expected: [u8; >..] = [50]
+    expected.extend(&source[3..source.len()])
+    armored_expect(t, false, &click, &expected)
+}
+
+#[test]
+fn translation_armored_dynamic_item_holder_ids() {
+    var t = translate.new(765, 766)
+    let before = translate.retained_bytes()
+    armored_fixture_registry(&mut t, "minecraft:trim_material", "minecraft:gold")
+    armored_fixture_registry(&mut t, "minecraft:trim_pattern", "minecraft:sentry")
+    armored_fixture_registry(&mut t, "minecraft:banner_pattern", "minecraft:stripe_top")
+    var output: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut t, &[3], true, translate.CONFIG, &mut output, &mut cuts).unwrap()
+    assert(translate.retained_bytes() == before)
+    armored_held_item(&mut t, &[21, 0, 0, 0, 1, 1, 225, 6, 1, 0, 35, 1, 1, 1], "minecraft:gold")
+    armored_held_item(&mut t, &[21, 0, 0, 0, 2, 1, 138, 9, 1, 0, 48, 1, 1, 11], "ts")
+}
+
+#[test]
+fn translation_armored_wolf_equipment_and_custom_pattern() {
+    var down = translate.new(765, 766)
+    var up = translate.new(766, 765)
+    armored_expect(&mut down, true, &[91, 42, 6, 1, 1, 0, 0], &[])
+    armored_expect(&mut down, true, &[91, 42, 134, 0, 0, 0], &[89, 42, 0, 0])
+    armored_expect(&mut down, true, &[91, 42, 129, 0, 134, 0, 2, 0], &[89, 42, 129, 0, 2, 0])
+    armored_expect(&mut down, true, &[91, 42, 129, 0, 6, 1, 1, 0, 0], &[89, 42, 1, 0])
+    armored_reject(&mut down, true, &[91, 42, 6, 1, 1, 0])
+    armored_reject(&mut up, true, &[89, 42, 6, 0])
+    let custom: [u8; 14] = [21, 0, 0, 0, 1, 1, 138, 9, 1, 0, 48, 1, 93, 11]
+    var legacy: [u8; >..] = []
+    translate.rewrite(&mut down, &custom, true, translate.PLAY, &mut legacy).unwrap()
+    assert(str.contains(&legacy, "rift:766"))
+    armored_expect(&mut up, true, &legacy, &custom)
+}
+
+#[test]
+fn translation_armored_custom_display_entries_and_item_names() {
+    var up = translate.new(766, 765)
+    var down = translate.new(765, 766)
+    var custom: [u8; >..] = [21, 0, 0, 0, 1, 1, 1, 1, 10]
+    armored_named(&mut custom, 10, "display")
+    armored_named(&mut custom, 8, "rift:description")
+    assert(wire.mutf(&mut custom, "plugin data"))
+    armored_named(&mut custom, 8, "Name")
+    assert(wire.mutf(&mut custom, "\"Rift\""))
+    custom.push(0)
+    armored_named(&mut custom, 3, "HideFlags")
+    custom.extend(&[0, 0, 1, 4, 0])
+    var encoded: [u8; >..] = []
+    translate.rewrite(&mut up, &custom, true, translate.PLAY, &mut encoded).unwrap()
+    assert(str.contains(&encoded, "rift:description"))
+    assert(!str.contains(&encoded, "Name"))
+    armored_expect(&mut down, true, &encoded, &custom)
+    for i in 0..2 {
+        var item: [u8; >..] = [21, 0, 0, 0, 1, 1, 1, 1 + i as u8, 0]
+        if i == 1 { item.extend(&[5, 8, 0, 1, 65]) }
+        item.extend(&[6, 8, 0, 1, 66])
+        var legacy: [u8; >..] = []
+        translate.rewrite(&mut down, &item, true, translate.PLAY, &mut legacy).unwrap()
+        assert(str.contains(&legacy, "Name"))
+        armored_expect(&mut up, true, &legacy, &item)
+    }
+}
+
+fn armored_projected(id: i32, component: &[u8], key: &[u8]) {
+    var down = translate.new(765, 766)
+    var source: [u8; >..] = [21, 0, 0, 0, 5, 1]
+    wire.put_varint(&mut source, id)
+    source.extend(&[1, 0])
+    source.extend(component)
+    armored_held_item(&mut down, &source, key)
+}
+
+#[test]
+fn translation_armored_compass_buckets_and_blocks() {
+    var compass: [u8; >..] = [43, 1]
+    wire.put_string(&mut compass, "minecraft:the_nether")
+    compass.extend(&[255, 254, 253, 252, 251, 250, 249, 248, 0])
+    armored_projected(928, &compass, "LodestoneTracked")
+    armored_projected(1200, &[40, 4], "minecraft:feel_goat_horn")
+    armored_projected(919, &[38, 10, 3, 0, 3, 65, 103, 101, 255, 255, 254, 244, 0], "Age")
+    armored_projected(1166, &[42, 9, 8, 0, 0, 0, 1, 0, 1, 97], "Recipes")
+    var props: [u8; >..] = [52, 2]
+    wire.put_string(&mut props, "waterlogged")
+    wire.put_string(&mut props, "true")
+    wire.put_string(&mut props, "facing")
+    wire.put_string(&mut props, "east")
+    armored_projected(299, &props, "BlockStateTag")
+    armored_projected(299, &[54, 8, 0, 3, 75, 101, 121], "Lock")
+    armored_projected(1220, &[53, 1, 10, 0, 11, 132, 2], "MinOccupationTicks")
+    armored_projected(288, &[50, 2, 153, 7, 153, 7], "minecraft:brick")
+    armored_projected(1105, &[47, 3, 97, 58, 98], "note_block_sound")
+    var loot: [u8; >..] = [55, 10]
+    armored_named(&mut loot, 8, "loot_table")
+    assert(wire.mutf(&mut loot, "rift:cache"))
+    armored_named(&mut loot, 4, "seed")
+    loot.extend(&[255, 254, 253, 252, 251, 250, 249, 248, 0])
+    armored_projected(299, &loot, "LootTableSeed")
+}
+
+#[test]
+fn translation_armored_adventure_block_predicates() {
+    var data: [u8; >..] = [11, 2, 1, 2, 1, 1, 1]
+    wire.put_string(&mut data, "facing")
+    data.push(1)
+    wire.put_string(&mut data, "west")
+    data.extend(&[0, 1, 0])
+    wire.put_string(&mut data, "minecraft:logs")
+    data.extend(&[0, 0, 0])
+    armored_projected(837, &data, "minecraft:stone[facing=west]")
+    data[0] = 10
+    armored_projected(837, &data, "#minecraft:logs")
+    armored_projected(837, &[11, 1, 1, 3, 1, 2, 0, 0, 1], "rift:766")
+}

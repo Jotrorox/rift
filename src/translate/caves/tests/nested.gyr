@@ -1,0 +1,53 @@
+use translate
+
+fn nested_stack(out: &mut [u8; >..], newer: bool) {
+    out.extend(&[if newer { 22 } else { 23 }, 1, 0, 7, 1, 1, 1, 10, 0, 0])
+    tag(out, 10, "BlockEntityTag")
+    tag(out, 9, "Items")
+    out.push(10)
+    num(out, 1)
+    text_tag(out, "id", if newer { "minecraft:netherite_sword" } else { "minecraft:diamond_sword" })
+    tag(out, 10, "tag")
+    tag(out, 9, "ChargedProjectiles")
+    out.push(10)
+    num(out, 1)
+    text_tag(out, "id", if newer { "minecraft:crimson_planks" } else { "minecraft:acacia_planks" })
+    out.extend(&[0, 0, 0, 0])
+    tag(out, 10, "custom")
+    text_tag(out, "id", "minecraft:netherite_sword")
+    out.extend(&[0, 0])
+}
+
+#[test]
+fn caves_nested_inventory_only_changes_stack_ids() {
+    var down = translate.new(578, 735)
+    var newer: [u8; >..] = []
+    var older: [u8; >..] = []
+    nested_stack(&mut newer, true)
+    nested_stack(&mut older, false)
+    check(&mut down, true, &newer, &older)
+    reject(&mut down, true, &newer[0..newer.len() - 3])
+}
+
+fn spawn_tag(out: &mut [u8; >..], packet: u8, name: &[u8]) {
+    out.extend(&[packet, 0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 0])
+    tag(out, 10, "SpawnData")
+    text_tag(out, "id", name)
+    out.extend(&[0, 0])
+}
+
+#[test]
+fn caves_spawner_mob_names() {
+    var down = translate.new(754, 755)
+    var newer: [u8; >..] = []
+    var older: [u8; >..] = []
+    spawn_tag(&mut newer, 10, "minecraft:glow_squid")
+    spawn_tag(&mut older, 9, "minecraft:squid")
+    check(&mut down, true, &newer, &older)
+    var nether = translate.new(735, 578)
+    var pig: [u8; >..] = []
+    var renamed: [u8; >..] = []
+    spawn_tag(&mut pig, 10, "minecraft:zombie_pigman")
+    spawn_tag(&mut renamed, 9, "minecraft:zombified_piglin")
+    check(&mut nether, true, &pig, &renamed)
+}

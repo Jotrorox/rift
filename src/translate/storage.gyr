@@ -1,0 +1,154 @@
+// Some protocol boundaries separate data that the other version carries
+// together. Retain only the in-flight pieces. All stages share this pool,
+// including short-lived replies. A native connection owns no pages.
+use link
+use link.Fault
+use str
+use wire
+
+const PAGE_SIZE: usize = 4096
+const PAGE_COUNT: usize = 32768
+struct Page { bytes: [u8; ..PAGE_SIZE], next: usize }
+struct Pages { first: usize, last: usize, size: usize }
+const NO_PAGES: Pages = Pages { first: 0, last: 0, size: 0 }
+static var ARENA: [Page; PAGE_COUNT] = [Page { bytes: [], next: 0 }; PAGE_COUNT]
+static var RETURNED: usize = 0
+static var USED: usize = 0
+static var FREE_PAGES: usize = PAGE_COUNT
+
+pub fn retained_bytes() -> usize { (PAGE_COUNT - FREE_PAGES) * PAGE_SIZE }
+
+fn release_pages(list: &mut Pages) {
+    if list.first == 0 { return }
+    ARENA[list.last - 1].next = RETURNED
+    RETURNED = list.first
+    FREE_PAGES += (list.size + PAGE_SIZE - 1) / PAGE_SIZE
+    list.first = 0
+    list.last = 0
+    list.size = 0
+}
+
+fn has_room(list: &Pages, n: usize) -> bool {
+    if n > link.MAX_PACKET - list.size { return false }
+    let tail = if list.last == 0 { 0 } else { PAGE_SIZE - ARENA[list.last - 1].bytes.len() }
+    n <= tail + FREE_PAGES * PAGE_SIZE
+}
+
+fn append_pages(list: &mut Pages, data: &[u8]) {
+    var pos: usize = 0
+    while pos < data.len() {
+        if list.last == 0 || ARENA[list.last - 1].bytes.len() == PAGE_SIZE {
+            var id = RETURNED
+            if id == 0 { USED += 1; id = USED } else { RETURNED = ARENA[id - 1].next }
+            FREE_PAGES -= 1
+            if list.first == 0 { list.first = id } else { ARENA[list.last - 1].next = id }
+            list.last = id
+            ARENA[id - 1].bytes.clear()
+            ARENA[id - 1].next = 0
+        }
+        let tail = &mut ARENA[list.last - 1]
+        let end = (pos + PAGE_SIZE - tail.bytes.len()).min(data.len())
+        tail.bytes.extend(&data[pos..end])
+        list.size += end - pos
+        pos = end
+    }
+}
+
+// A codec can update fixed records in its own cache without copying the
+// whole buffer. Shared registry data is always read-only. The returned
+// slice is invalidated by store, extend_store and discard.
+fn private_page(t: &mut State, index: usize = 0) -> &mut [u8] {
+    if t.shared_registry != 0 || index >= (t.storage.size + PAGE_SIZE - 1) / PAGE_SIZE { return &mut t.saved[0..0] }
+    var id = t.storage.first
+    for _i in 0..index { id = ARENA[id - 1].next }
+    &mut ARENA[id - 1].bytes
+}
+
+fn copy_pages(list: &Pages, out: &mut [u8; >..]) {
+    var id = list.first
+    while id != 0 {
+        out.extend(&ARENA[id - 1].bytes)
+        id = ARENA[id - 1].next
+    }
+}
+
+// Registries often account for tens of KiB of identical data per player.
+// Only immutable, byte-for-byte identical registries may share pages. The
+// last owner returns the data to the pool. Collisions use private storage.
+const REGISTRY_SLOTS: usize = 4096
+struct SharedRegistry { contents: Pages, owners: usize }
+static var REGISTRY_CACHE: [SharedRegistry; REGISTRY_SLOTS] = [SharedRegistry { contents: NO_PAGES, owners: 0 }; REGISTRY_SLOTS]
+
+fn identical(list: &Pages, bytes: &[u8]) -> bool {
+    if list.size != bytes.len() { return false }
+    var pos: usize = 0
+    var id = list.first
+    while id != 0 {
+        let page = &ARENA[id - 1]
+        let end = pos + page.bytes.len()
+        if end > bytes.len() || !wire.equal(&page.bytes, &bytes[pos..end]) { return false }
+        pos = end
+        id = page.next
+    }
+    pos == bytes.len()
+}
+
+fn store_registry(t: &mut State, bytes: &[u8]) -> Result<(), Fault> {
+    if bytes.len() == 0 || bytes.len() > link.MAX_PACKET { return Err(Fault.Invalid) }
+    let slot = str.hash(bytes) as usize % REGISTRY_SLOTS
+    let entry = &mut REGISTRY_CACHE[slot]
+    if entry.owners != 0 && !identical(&entry.contents, bytes) { return store(t, bytes) }
+    if entry.owners == 0 {
+        if !has_room(&entry.contents, bytes.len()) { return Err(Fault.Invalid) }
+        append_pages(&mut entry.contents, bytes)
+    }
+    entry.owners += 1
+    discard(t)
+    t.shared_registry = slot + 1
+    t.cached = bytes.len()
+    Ok(())
+}
+
+fn discard(t: &mut State) {
+    if t.shared_registry > 0 {
+        let entry = &mut REGISTRY_CACHE[t.shared_registry - 1]
+        entry.owners -= 1
+        if entry.owners == 0 { release_pages(&mut entry.contents) }
+        t.shared_registry = 0
+    }
+    release_pages(&mut t.storage)
+    t.cached = 0
+}
+
+fn extend_store(t: &mut State, bytes: &[u8]) -> Result<(), Fault> {
+    if t.shared_registry != 0 || !has_room(&t.storage, bytes.len()) { return Err(Fault.Invalid) }
+    append_pages(&mut t.storage, bytes)
+    t.cached = t.storage.size
+    Ok(())
+}
+
+fn store(t: &mut State, bytes: &[u8]) -> Result<(), Fault> {
+    discard(t)
+    extend_store(t, bytes)
+}
+
+fn restore(t: &State, out: &mut [u8; >..]) {
+    if t.shared_registry != 0 { copy_pages(&REGISTRY_CACHE[t.shared_registry - 1].contents, out) } else {
+        copy_pages(&t.storage, out)
+    }
+}
+
+// Replies are packets in the input protocol. They travel back through
+// preceding stages and never bypass an intermediate codec.
+fn respond(t: &mut State, packet: &[u8]) -> Result<(), Fault> {
+    save_frame(&mut t.responses, packet)
+}
+
+fn save_frame(list: &mut Pages, packet: &[u8]) -> Result<(), Fault> {
+    let n = packet.len()
+    if n == 0 || n > link.MAX_PACKET || !has_room(list, n + 4) { return Err(Fault.Invalid) }
+    let size = [(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, n as u8]
+    append_pages(list, &size)
+    append_pages(list, packet)
+    Ok(())
+}

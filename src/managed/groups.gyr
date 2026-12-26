@@ -1,0 +1,118 @@
+use config
+use control
+use policy
+
+// Use the same overrides as the admission queue so a full instance does
+// not prevent a player from using another member with room.
+pub fn admission_limit(i: usize) -> usize {
+    let direct = policy.capacity(i)
+    if direct > 0 { return direct }
+    let inherited = policy.capacity(group_base(i))
+    if inherited > 0 { inherited } else { capacity(i) }
+}
+
+fn room(i: usize) -> bool {
+    let limit = admission_limit(i)
+    limit == 0 || SERVERS[i].reservations < limit
+}
+
+// A group occupies consecutive slots, named "arena", "arena-2", ... .
+// Addressing the first name balances over all active members. Addressing
+// a numbered member directly bypasses balancing, never admission checks.
+pub fn choose(i: usize) -> Option<usize> {
+    if i >= config.NBACKENDS || CLOSING { return None }
+    let g = LIVE[i].group
+    if g.slots == 0 || i != g.first {
+        return if eligible(i) { Some(i) } else { None }
+    }
+    if paused(i) { return None }
+    var selected = config.NONE
+    for j in g.first..g.first + g.slots {
+        if !eligible(j) || control.CORDON[j] { continue }
+        if selected == config.NONE {
+            selected = j
+            continue
+        }
+        let busy = SERVERS[j].reservations
+        let best = SERVERS[selected].reservations
+        let free = room(j)
+        let old_free = room(selected)
+        if free != old_free {
+            if free { selected = j }
+        } else if (if g.fill && free { busy > best } else { busy < best }) {
+            selected = j
+        }
+    }
+    // A group with zero minimum can still wake its first instance on demand.
+    if g.scale && LIVE[i].policy.wake && (selected == config.NONE || !room(selected)) &&
+        (now_ms() >= SERVERS[i].scale_at || members(g) == 0) {
+        if let Some(j) = free_member(g) {
+            if !persist(j, Change.Add) { return None }
+            activate(j, true)
+            SERVERS[i].scale_at = now_ms() + g.cooldown_ms as u64
+            return Some(j)
+        }
+    }
+    if selected == config.NONE { None } else { Some(selected) }
+}
+
+fn free_member(g: Group) -> Option<usize> {
+    for j in g.first..g.first + g.slots {
+        let s = &SERVERS[j]
+        if !s.active && !s.removing && !s.stopping && s.state == State.Stopped && s.pid == 0 && !control.CORDON[j] { return Some(j) }
+    }
+    None
+}
+
+// Queue lengths include only players still waiting for a transfer.
+// Stored on the first slot to match the queue's group-wide ordering.
+pub fn set_waiting(i: usize, n: usize) {
+    if i < MAX && LIVE[i].group.slots > 0 { SERVERS[group_base(i)].waiting = n.min(65535) }
+}
+
+fn members(g: Group) -> usize {
+    var count: usize = 0
+    for j in g.first..g.first + g.slots { if SERVERS[j].active { count += 1 } }
+    count
+}
+
+fn retire(i: usize) {
+    SERVERS[i].active = false
+    SERVERS[i].removing = LIVE[i].policy.storage == Storage.Disposable
+    request_stop(i, true)
+}
+
+fn desired(g: Group, load: usize) -> usize {
+    let places = (g.capacity * g.percent + 99) / 100
+    let need = (load + places - 1) / places + g.spare
+    need.max(g.minimum).min(g.slots)
+}
+
+// Scale by one member per cooldown. A manual stop stays in effect. Retire
+// the last idle member first to keep the group's first slot stable.
+fn scale(g: Group, now: u64) {
+    if OWNER >= g.first && OWNER < g.first + g.slots { return }
+    let waiting = SERVERS[g.first].waiting
+    var load: usize = if waiting >= g.queue_threshold { waiting } else { 0 }
+    var live: usize = 0
+    var last = config.NONE
+    for j in g.first..g.first + g.slots {
+        let s = &SERVERS[j]
+        if !s.active { continue }
+        load += s.reservations
+        if s.disabled || exhausted(j) { continue }
+        live += 1
+        if s.reservations == 0 && !s.stopping { last = j }
+        if s.state == State.Stopped && !s.stopping { SERVERS[j].start = true }
+    }
+    let need = desired(g, load)
+    if live < need {
+        let i = match free_member(g) { Some(v) => v, None => return }
+        if !persist(i, Change.Add) { SERVERS[g.first].scale_at = now + 5000; return }
+        activate(i, true)
+    } else if live > need && last != config.NONE {
+        if !may_remove(last) || !persist(last, Change.Remove) { SERVERS[g.first].scale_at = now + 5000; return }
+        retire(last)
+    } else { return }
+    SERVERS[g.first].scale_at = now + g.cooldown_ms as u64
+}

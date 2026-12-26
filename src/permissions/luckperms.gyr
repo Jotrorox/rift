@@ -1,0 +1,430 @@
+// LuckPerms 5 JSON interchange. A malformed node aborts the entire import,
+// including --replace, so skipping a denial cannot silently broaden grants.
+use config
+use encoding.flate
+use encoding.json
+use fmt
+use os.file
+use os.sys
+use str
+
+const MAX_EXPANSION: usize = 256
+struct Imported { nodes: usize, expired: usize }
+static var LP_CONTEXTS: [Context; ..MAX_EXPANSION] = []
+static var LP_PATTERNS: [Text; ..MAX_EXPANSION] = []
+static var PACKER: flate.Deflater<32768> = flate.Deflater.new()
+
+fn exchange_path(name: &[u8]) -> Option<[u8; ..1024]> {
+    if name.len() == 0 || name.len() > 200 || name[0] == b'.' || name.len() + config.BASE_DIR.len() > 1024 { return None }
+    if !str.ends_with(name, ".json") && !str.ends_with(name, ".json.gz") { return None }
+    for c in name { if !str.is_alnum(c) && c != b'_' && c != b'-' && c != b'.' { return None } }
+    var path: [u8; ..1024] = []
+    path.extend(&config.BASE_DIR)
+    path.extend(name)
+    if equal(&path, &STATES[LIVE].path) { return None }
+    Some(path)
+}
+
+fn option_value(values: &mut [Text; ..MAX_EXPANSION], key: &[u8], v: json.Value) -> bool {
+    let value = match json_text(v) { Some(t) => t, None => return false }
+    if (str.eq_ignore_case(key, "server") || str.eq_ignore_case(key, "world")) && str.eq_ignore_case(&value, "global") { return true }
+    for i in 0..values.len() { if str.eq_ignore_case(&values[i], &value) { return true } }
+    if values.len() == MAX_EXPANSION { return false }
+    values.push(lower_text(&value))
+    true
+}
+
+// LuckPerms means any value per key. Form the product across keys so
+// Rift's all-pairs subset test preserves that meaning exactly.
+fn expand_contexts(v: json.Value) -> bool {
+    LP_CONTEXTS.clear()
+    LP_CONTEXTS.push(GLOBAL)
+    if !json.exists(v) { return true }
+    if !json.is_object(v) { return false }
+    var it = json.iter(v)
+    while let Some(item) = json.next(&mut it) {
+        let key = match json_text(json.key(item)) { Some(k) => k, None => return false }
+        var values: [Text; ..MAX_EXPANSION] = []
+        if json.is_array(item) {
+            if json.len(item) == 0 { return false }
+            var options = json.iter(item)
+            while let Some(opt) = json.next(&mut options) {
+                if !option_value(&mut values, &key, opt) { return false }
+            }
+        } else if !option_value(&mut values, &key, item) { return false }
+        if values.len() == 0 { continue }
+        if values.len() * LP_CONTEXTS.len() > MAX_EXPANSION { return false }
+        var next: [Context; ..MAX_EXPANSION] = []
+        for i in 0..LP_CONTEXTS.len() {
+            for j in 0..values.len() {
+                let value = &values[j]
+                var c = LP_CONTEXTS[i]
+                let service = str.eq_ignore_case(&key, "server") && !json.has(v, "group") && str.eq_ignore_case(&service_group(value), value)
+                if service { if !add_context(&mut c, "group", value) { return false } } else if !add_context(&mut c, &key, value) { return false }
+                next.push(c)
+            }
+        }
+        LP_CONTEXTS = next
+    }
+    true
+}
+
+// Expand a.{b,c}.(d|e) iteratively with one common expansion budget.
+fn expand_keys(key: &[u8]) -> bool {
+    LP_PATTERNS.clear()
+    LP_PATTERNS.push([])
+    var i: usize = 0
+    while i < key.len() {
+        let start = i
+        while i < key.len() && key[i] != b'{' && key[i] != b'(' { i += 1 }
+        for j in 0..LP_PATTERNS.len() {
+            if LP_PATTERNS[j].len() + (i - start) > MAX_TEXT { return false }
+            LP_PATTERNS[j].extend(&key[start..i])
+        }
+        if i == key.len() { break }
+        let brace = key[i] == b'{'
+        let end: u8 = if brace { b'}' } else { b')' }
+        let sep: u8 = if brace { b',' } else { b'|' }
+        let j = match str.find_from(key, end, i + 1) { Some(j) => j, None => return false }
+        var next: [Text; ..MAX_EXPANSION] = []
+        for k in 0..LP_PATTERNS.len() {
+            var it = str.split(&key[i + 1..j], sep)
+            while let Some(part) = str.next(&mut it) {
+                var pattern = LP_PATTERNS[k]
+                if part.len() == 0 || pattern.len() + part.len() > MAX_TEXT || next.len() == MAX_EXPANSION { return false }
+                pattern.extend(part)
+                next.push(pattern)
+            }
+        }
+        LP_PATTERNS = next
+        i = j + 1
+    }
+    for j in 0..LP_PATTERNS.len() { if !valid_node(&LP_PATTERNS[j]) { return false } }
+    LP_PATTERNS.len() != 0 && LP_PATTERNS.len() * LP_CONTEXTS.len() <= MAX_EXPANSION
+}
+
+fn dot_at(text: &[u8]) -> usize {
+    var i: usize = 0
+    while i < text.len() {
+        if text[i] == b'.' { return i }
+        if text[i] == b'\\' { i += 1 }
+        i += 1
+    }
+    text.len()
+}
+
+fn unescape(raw: &[u8]) -> Option<Text> {
+    var value: Text = []
+    var i: usize = 0
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() && (raw[i + 1] == b'.' || raw[i + 1] == b'\\') { i += 1 }
+        if value.len() == MAX_TEXT { return None }
+        value.push(raw[i])
+        i += 1
+    }
+    Some(value)
+}
+
+fn append_import(s: &mut State, n: Node, report: &mut Imported) -> bool {
+    for i in 0..LP_CONTEXTS.len() {
+        if !put(s, Node { ctx: LP_CONTEXTS[i], ..n }) { return false }
+        report.nodes += 1
+    }
+    true
+}
+
+fn import_node(s: &mut State, owner: usize, v: json.Value, at: u64, report: &mut Imported) -> bool {
+    if json.eq(json.get(v, "type"), "regex_permission") { return false }
+    var raw: [u8; 1100] = [0; 1100]
+    let key = match json.text(json.get(v, "key"), &mut raw) { Some(k) => k, None => return false }
+    if key.len() > 1100 || key.len() == 0 { return false }
+    var n = node(owner, PERM, IMPORT)
+    if json.has(v, "value") {
+        n.allow = match json.as_bool(json.get(v, "value")) { Some(b) => b, None => return false }
+    }
+    if json.has(v, "expiry") {
+        n.exp = match json.as_u64(json.get(v, "expiry")) { Some(e) => e, None => return false }
+        if n.exp != 0 && n.exp <= at { report.expired += 1; return true }
+    }
+    if !expand_contexts(json.get(v, "context")) { return false }
+    if let Some((kind, rest)) = str.split_once(key, b'.') {
+        if str.eq_ignore_case(kind, "group") {
+            if !valid_name(rest) { return false }
+            n.kind = PARENT
+            n.key = lower_text(rest)
+            return append_import(s, n, report)
+        }
+        if str.eq_ignore_case(kind, "weight") || str.eq_ignore_case(kind, "displayname") {
+            if !n.allow || owner >= GROUPS || s.groups[owner].source == CONFIG || n.exp != 0 ||
+                LP_CONTEXTS.len() != 1 || LP_CONTEXTS[0].count != 0 { return false }
+            if str.eq_ignore_case(kind, "weight") {
+                s.groups[owner].weight = match str.parse_i32(rest) { Some(w) => w, None => return false }
+            } else {
+                if rest.len() > MAX_TEXT { return false }
+                s.groups[owner].display = []
+                s.groups[owner].display.extend(rest)
+            }
+            s.groups[owner].source = IMPORT
+            report.nodes += 1
+            return true
+        }
+        if str.eq_ignore_case(kind, "prefix") || str.eq_ignore_case(kind, "suffix") || str.eq_ignore_case(kind, "meta") {
+            if !n.allow { return false }
+            let dot = dot_at(rest)
+            if dot == rest.len() { return false }
+            let id = &rest[0..dot]
+            n.text = match unescape(&rest[dot + 1..rest.len()]) { Some(t) => t, None => return false }
+            if str.eq_ignore_case(kind, "meta") {
+                n.kind = META
+                let field = match unescape(id) { Some(t) => t, None => return false }
+                if !key_valid(META, &field) { return false }
+                n.key = lower_text(&field)
+            } else {
+                n.kind = if str.eq_ignore_case(kind, "prefix") { PREFIX } else { SUFFIX }
+                n.priority = match str.parse_i32(id) { Some(p) => p, None => return false }
+            }
+            return append_import(s, n, report)
+        }
+    }
+    if !expand_keys(key) { return false }
+    for i in 0..LP_PATTERNS.len() {
+        n.key = lower_text(&LP_PATTERNS[i])
+        if !append_import(s, n, report) { return false }
+    }
+    true
+}
+
+fn import_subjects(s: &mut State, list: json.Value, groups: bool, at: u64, report: &mut Imported) -> bool {
+    if !json.exists(list) { return true }
+    if !json.is_object(list) { return false }
+    var it = json.iter(list)
+    while let Some(item) = json.next(&mut it) {
+        if !json.is_object(item) { return false }
+        let name = match json_text(json.key(item)) { Some(t) => t, None => return false }
+        var owner = NO
+        if groups {
+            owner = ensure_group(s, &name, IMPORT)
+            if owner == NO { return false }
+        } else {
+            if uuid(&name).is_none() { return false }
+            owner = ensure_user(s, &name)
+            if owner == NO { return false }
+            if json.has(item, "username") {
+                let login = match json_text(json.get(item, "username")) { Some(t) => t, None => return false }
+                if !valid_username(&login) { return false }
+                if s.users[owner - GROUPS].name.len() == 0 && user(s, &login) == NO {
+                    rename(s, owner, &login)
+                }
+            }
+            if json.has(item, "primaryGroup") {
+                let primary = match json_text(json.get(item, "primaryGroup")) { Some(t) => t, None => return false }
+                if !valid_name(&primary) || s.users[owner - GROUPS].source == CONFIG { return false }
+                s.users[owner - GROUPS].primary = normalized(&primary)
+                s.users[owner - GROUPS].source = IMPORT
+            }
+        }
+        let nodes = json.get(item, "nodes")
+        if !json.exists(nodes) { continue }
+        if !json.is_array(nodes) { return false }
+        var ni = json.iter(nodes)
+        while let Some(v) = json.next(&mut ni) {
+            if !import_node(s, owner, v, at, report) { return false }
+        }
+    }
+    true
+}
+
+fn import_json(s: &mut State, bytes: &[u8], replace: bool, report: &mut Imported) -> bool {
+    let doc = match json.parse(bytes, &mut TAPE) { Ok(d) => d, Err(_) => return false }
+    if !json.is_object(doc) || (!json.has(doc, "groups") && !json.has(doc, "users") && !json.has(doc, "tracks")) { return false }
+    if replace { drop_source(s, IMPORT) }
+    let at = now()
+    if !import_subjects(s, json.get(doc, "groups"), true, at, report) ||
+        !import_subjects(s, json.get(doc, "users"), false, at, report) { return false }
+    let tracks = json.get(doc, "tracks")
+    if json.exists(tracks) {
+        if !json.is_object(tracks) { return false }
+        var it = json.iter(tracks)
+        while let Some(t) = json.next(&mut it) {
+            let name = match json_text(json.key(t)) { Some(v) => v, None => return false }
+            if !read_track(s, &name, json.get(t, "groups"), IMPORT) { return false }
+        }
+    }
+    true
+}
+
+fn import_file(s: &mut State, a: &Args, report: &mut Imported) -> bool {
+    if a.spans.len() != 2 && !(a.spans.len() == 3 && is(a, 2, "--replace")) { return false }
+    let path = match exchange_path(arg(a, 1)) { Some(p) => p, None => return false }
+    var raw: [u8; >..] = []
+    if file.is_link(&path) || !read_limited(&path, &mut raw) { return false }
+    let replace = is(a, 2, "--replace")
+    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        var unpacked: [u8; >..] = []
+        if flate.gzip_decompress(&raw, &mut unpacked, MAX_FILE).is_err() { return false }
+        return import_json(s, &unpacked, replace, report)
+    }
+    import_json(s, &raw, replace, report)
+}
+
+fn lp_escape(out: &mut [u8; >..], s: &[u8]) {
+    for c in s {
+        if c == b'.' || c == b'\\' { out.push(b'\\') }
+        out.push(c)
+    }
+}
+
+fn lp_key(out: &mut [u8; >..], n: &Node) {
+    if n.kind == PERM { out.extend(&n.key); return }
+    if n.kind == PARENT { out.extend("group."); out.extend(&n.key); return }
+    out.extend(kind_name(n.kind))
+    out.push(b'.')
+    if n.kind == META { lp_escape(out, &n.key) } else { str.push_i32(out, n.priority) }
+    out.push(b'.')
+    lp_escape(out, &n.text)
+}
+
+fn lp_contexts(out: &mut [u8; >..], ctx: &Context) -> bool {
+    if ctx.count == 0 { return true }
+    var it = str.fields(&ctx.text)
+    var mapped = GLOBAL
+    let has_server = str.starts_with(&ctx.text, "server=") || str.contains(&ctx.text, " server=")
+    while let Some(p) = str.next(&mut it) {
+        let (key, value) = str.split_once(p, b'=').unwrap()
+        // LuckPerms would read this as an OR, potentially turning a
+        // restricted grant into a more permissive one. Refuse conversion.
+        if str.starts_with(str.rest(&it), &p[0..key.len() + 1]) { return false }
+        let rename = equal(key, "group") && !has_server
+        if rename { if !add_context(&mut mapped, "server", value) { return false } } else if !add_context(&mut mapped, key, value) { return false }
+    }
+    out.extend(",\"context\":")
+    write_contexts(out, &mapped)
+    true
+}
+
+fn lp_nodes(s: &State, owner: usize, out: &mut [u8; >..]) -> bool {
+    out.extend("\"nodes\":[")
+    var comma = false
+    if owner < GROUPS {
+        let g = &s.groups[owner]
+        if g.weight != 0 {
+            fmt.push(out, "{{\"type\":\"weight\",\"key\":\"weight.{}\",\"value\":true}}", g.weight)
+            comma = true
+        }
+        if g.display.len() != 0 {
+            if comma { out.push(b',') }
+            out.extend("{\"type\":\"display_name\",\"key\":")
+            var key: [u8; >..] = []
+            key.extend("displayname.")
+            key.extend(&g.display)
+            quote(out, &key)
+            out.extend(",\"value\":true}")
+            comma = true
+        }
+    }
+    var cursor = first(owner)
+    while cursor != 0 {
+        let n = &s.nodes[cursor - 1]
+        cursor = NEXT[cursor - 1] as usize
+        if comma { out.push(b',') }
+        comma = true
+        out.extend("{\"type\":")
+        quote(out, if n.kind == PARENT { "inheritance" } else { kind_name(n.kind) })
+        out.extend(",\"key\":")
+        var key: [u8; >..] = []
+        lp_key(&mut key, n)
+        quote(out, &key)
+        out.extend(",\"value\":")
+        boolean(out, n.allow)
+        if n.exp != 0 {
+            out.extend(",\"expiry\":")
+            str.push_u64(out, n.exp)
+        }
+        if !lp_contexts(out, &n.ctx) { return false }
+        out.push(b'}')
+    }
+    out.extend("]}")
+    true
+}
+
+fn lp_document(s: &State, out: &mut [u8; >..]) -> Option<usize> {
+    out.extend("{\"groups\":{")
+    for i in 0..s.groups.len() {
+        if i != 0 { out.push(b',') }
+        quote(out, &s.groups[i].name)
+        out.extend(":{")
+        if !lp_nodes(s, i, out) { return None }
+    }
+    out.extend("},\"users\":{")
+    var skipped: usize = 0
+    var comma = false
+    for i in 0..s.users.len() {
+        let u = &s.users[i]
+        if first(GROUPS + i) == 0 && u.primary.len() == 0 { continue }
+        if u.uuid.len() != 32 { skipped += 1; continue }
+        if comma { out.push(b',') }
+        comma = true
+        out.push(b'"')
+        for j in 0..32 {
+            if j == 8 || j == 12 || j == 16 || j == 20 { out.push(b'-') }
+            out.push(u.uuid[j])
+        }
+        out.extend("\":{")
+        if u.name.len() != 0 {
+            out.extend("\"username\":")
+            quote(out, &u.name)
+            out.push(b',')
+        }
+        if u.primary.len() != 0 {
+            out.extend("\"primaryGroup\":")
+            quote(out, &u.primary)
+            out.push(b',')
+        }
+        if !lp_nodes(s, GROUPS + i, out) { return None }
+    }
+    out.extend("},\"tracks\":{")
+    for i in 0..s.tracks.len() {
+        if i != 0 { out.push(b',') }
+        quote(out, &s.tracks[i].name)
+        out.extend(":{\"groups\":")
+        track_json(&s.tracks[i], out)
+        out.push(b'}')
+    }
+    out.extend("}}\n")
+    Some(skipped)
+}
+
+fn exclusive_file(path: &[u8], data: &[u8]) -> bool {
+    var f = match file.open_with(path, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, 0x180) {
+        Ok(f) => f,
+        Err(_) => return false,
+    }
+    let written = file.write(&mut f, data).is_ok() && file.sync(&f).is_ok()
+    let closed = file.close(f).is_ok()
+    if !written || !closed { let _ = file.remove(path); return false }
+    true
+}
+
+fn export_file(a: &Args, out: &mut [u8; >..]) -> bool {
+    if a.spans.len() != 2 { return fail(out, reason(Issue.Syntax)) }
+    let name = arg(a, 1)
+    let path = match exchange_path(name) {
+        Some(p) => p,
+        None => return fail(out, "Use a new .json or .json.gz filename beside the configuration."),
+    }
+    var data: [u8; >..] = []
+    let missing = match lp_document(current(), &mut data) {
+        Some(n) => n,
+        None => return fail(out, "LuckPerms cannot represent a context requiring several values of one key."),
+    }
+    if data.len() > MAX_FILE { return fail(out, "Permission export is too large.") }
+    let ok = if str.ends_with(name, ".gz") {
+        var packed: [u8; >..] = []
+        let _ = flate.gzip_compress(&mut PACKER, &data, &mut packed, flate.LEVEL_DEFAULT)
+        exclusive_file(&path, &packed)
+    } else { exclusive_file(&path, &data) }
+    if !ok { return fail(out, "Cannot write permission export. Existing files are never overwritten.") }
+    fmt.push(out, "Exported permissions to {}.", name)
+    if missing != 0 { fmt.push(out, " Skipped {} users without UUIDs.", missing) }
+    true
+}

@@ -1,0 +1,326 @@
+// The last 1.13 release and 1.14 both use a presence flag followed by
+// the item registry ID, count and a named NBT root. Earlier protocols
+// instead encode the unoccupied slot as a signed short.
+use str
+use wire
+
+fn flatten_stack(r: &mut Reader) {
+    if r.source < 404 { flatten_legacy_stack(r); return }
+    if !flag(r) { return }
+    let _ = flatten_id(r, FLATTEN_ITEM)
+    skip(r, 1)
+    flatten_lore(r)
+}
+
+fn flatten_inventory(r: &mut Reader, id: u8) {
+    if id == 21 {
+        skip(r, 1)
+        let n = int16(r)
+        if n > 32767 { r.bad = true; return }
+        for _i in 0..n {
+            flatten_stack(r)
+            if r.bad { return }
+        }
+        return
+    }
+    if id == 23 { skip(r, 3); flatten_stack(r); return }
+    if id == 66 {
+        let _ = vint(r)
+        let _ = vint(r)
+        flatten_stack(r)
+        return
+    }
+    // Advancement display icons are items, including optional background
+    // textures and the lists of criterion keys surrounding them.
+    let _ = flag(r)
+    for _i in 0..count(r) {
+        let _ = string(r)
+        if flag(r) { let _ = string(r) }
+        if flag(r) {
+            flatten_json(r)
+            flatten_json(r)
+            flatten_stack(r)
+            let _ = vint(r)
+            if int32(r) & 1 != 0 { let _ = string(r) }
+            skip(r, 8)
+        }
+        advancement_keys(r)
+        for _j in 0..count(r) {
+            advancement_keys(r)
+            if r.bad { return }
+        }
+        if r.bad { return }
+    }
+    advancement_keys(r)
+    for _i in 0..count(r) {
+        let _ = string(r)
+        for _j in 0..count(r) {
+            let _ = string(r)
+            if flag(r) { skip(r, 8) }
+            if r.bad { return }
+        }
+        if r.bad { return }
+    }
+}
+
+fn flatten_menu(kind: &[u8], slots: u8) -> u8 {
+    if flatten_equal(kind, "dispenser") || flatten_equal(kind, "dropper") { return 6 }
+    if flatten_equal(kind, "anvil") { return 7 }
+    if flatten_equal(kind, "beacon") { return 8 }
+    if flatten_equal(kind, "brewing_stand") { return 10 }
+    if flatten_equal(kind, "crafting_table") { return 11 }
+    if flatten_equal(kind, "enchanting_table") { return 12 }
+    if flatten_equal(kind, "furnace") { return 13 }
+    if flatten_equal(kind, "hopper") { return 15 }
+    if flatten_equal(kind, "villager") { return 18 }
+    if flatten_equal(kind, "shulker_box") { return 19 }
+    if slots == 0 { 0 } else { ((slots - 1) / 9).min(5) }
+}
+
+fn flatten_legacy_menu(menu: i32) -> &[u8] {
+    match menu {
+        6 => "minecraft:dispenser",
+        7 => "minecraft:anvil",
+        8 | 16 => "minecraft:beacon",
+        9 | 13 | 14 | 20 | 21 => "minecraft:furnace",
+        10 => "minecraft:brewing_stand",
+        11 => "minecraft:crafting_table",
+        12 | 22 => "minecraft:enchanting_table",
+        15 | 17 => "minecraft:hopper",
+        18 => "minecraft:villager",
+        19 => "minecraft:shulker_box",
+        _ => "minecraft:chest",
+    }
+}
+
+fn flatten_slots(menu: i32) -> u8 {
+    match menu {
+        6 => 9,
+        7 | 11 | 12 | 22 => 0,
+        8 | 16 => 1,
+        9 | 13 | 14 | 18 | 20 | 21 => 3,
+        10 | 15 | 17 => 5,
+        19 => 27,
+        _ => (menu as u8 + 1) * 9,
+    }
+}
+
+fn flatten_screen(r: &mut Reader, id: u8, start: usize) {
+    if r.source < 404 { flatten_messages(r, 20); return }
+    if id == 86 {
+        let window = byte(r)
+        let slots = vint(r)
+        let horse = int32(r)
+        if slots < 0 || slots > 255 || r.bad { r.bad = true; return }
+        r.out[start] = 20
+        r.out.push(window)
+        wire.put_string(r.out, "EntityHorse")
+        wire.put_string(r.out, "{\"translate\":\"entity.minecraft.horse\"}")
+        r.out.push(slots as u8)
+        put_bits(r.out, horse as u32)
+    } else if r.source == 404 {
+        let window = byte(r)
+        let kind = string(r, 32)
+        let title = string(r, 262144)
+        let slots = byte(r)
+        if flatten_equal(kind, "EntityHorse") {
+            r.out[start] = 31
+            r.out.push(window)
+            wire.put_varint(r.out, slots as i32)
+            put_bits(r.out, int32(r) as u32)
+        } else {
+            wire.put_varint(r.out, window as i32)
+            r.out.push(flatten_menu(flatten_bare(kind), slots))
+            wire.put_string(r.out, title)
+        }
+    } else {
+        let window = vint(r)
+        let menu = vint(r)
+        let title = string(r, 262144)
+        if menu < 0 || menu >= 23 || window < 0 || window > 255 { r.bad = true; return }
+        r.out.push(window as u8)
+        wire.put_string(r.out, flatten_legacy_menu(menu))
+        wire.put_string(r.out, title)
+        r.out.push(flatten_slots(menu))
+    }
+    r.mark = r.at
+}
+
+fn flatten_channel(t: &mut State, r: &mut Reader, id: u8, start: usize) {
+    if r.source == 404 {
+        let name = flatten_bare(string(r))
+        if flatten_equal(name, "trader_list") {
+            r.out[start] = 39
+            r.mark = r.at
+            flatten_trades(t, r)
+        } else if flatten_equal(name, "book_open") {
+            r.out[start] = 45
+            r.mark = r.at
+            let _ = vint(r)
+        } else { r.at = r.end }
+    } else if id == 88 {
+        r.out[start] = 25
+        wire.put_string(r.out, "minecraft:trader_list")
+        flatten_trades(t, r)
+    } else if id == 89 {
+        r.out[start] = 25
+        wire.put_string(r.out, "minecraft:book_open")
+        let _ = vint(r)
+    } else { r.at = r.end }
+}
+
+fn flatten_trades(t: &mut State, r: &mut Reader) {
+    let up = r.source == 404
+    let window = if up { int32(r) } else { vint(r) }
+    if window < 0 || window > 255 || r.bad { r.bad = true; return }
+    if up {
+        wire.put_varint(r.out, window)
+        t.slots[4] = window + 1
+    } else { put_bits(r.out, window as u32) }
+    r.mark = r.at
+    for _i in 0..byte(r) {
+        // The special price follows the ingredients on the wire. Retain
+        // the first cost's output offset, even when its item ID changed width.
+        flush_to(r, r.at)
+        var cost: usize = 0
+        if flag(r) {
+            let _ = flatten_id(r, FLATTEN_ITEM)
+            flush_to(r, r.at)
+            cost = r.out.len()
+            skip(r, 1)
+            flatten_lore(r)
+        }
+        flatten_stack(r)
+        if flag(r) { flatten_stack(r) }
+        let _ = flag(r)
+        skip(r, 8)
+        flush_to(r, r.at)
+        if r.bad { return }
+        if up {
+            r.out.extend(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        } else {
+            skip(r, 4)
+            let offer = int32(r)
+            skip(r, 4)
+            if cost != 0 {
+                let adjusted = r.out[cost] as i64 + offer as i64
+                r.out[cost] = adjusted.min(64).max(1) as u8
+            }
+            r.mark = r.at
+        }
+    }
+    if up {
+        flush_to(r, r.at)
+        r.out.extend(&[0, 0, 0])
+    } else {
+        let stop = r.at
+        let _ = vint(r)
+        let _ = vint(r)
+        let _ = flag(r)
+        replace(r, stop, &[])
+    }
+}
+
+// A 1.14 client autofills trade slots, while a 1.13 server expects the
+// client to leave them untouched. The unmatched end-drag causes a
+// container resynchronization without placing or taking an ingredient.
+fn flatten_trade_click(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    let _ = vint(r)
+    if r.source != 477 || t.slots[4] == 0 || r.bad { return }
+    t.slots[5] = if t.slots[5] <= -32767 { -1 } else { t.slots[5] - 1 }
+    let action = t.slots[5]
+    flatten_next(r, cuts, 8)
+    r.out.extend(&[(t.slots[4] - 1) as u8, 252, 25, 2, (action >> 8) as u8, action as u8, 5, 1, 1, 1, 0])
+}
+
+fn flatten_books(r: &mut Reader, clientbound: bool) {
+    let action = vint(r)
+    if !clientbound && action == 0 { let _ = string(r); return }
+    if action < 0 || action > (if clientbound { 2 } else { 1 }) { r.bad = true; return }
+    for _i in 0..4 { let _ = flag(r) }
+    // Only the serverbound settings gained smoker and blast furnace
+    // switches in 1.14. Unlocks keep four flags until protocol 751.
+    if clientbound {
+        advancement_keys(r)
+        if action == 0 { advancement_keys(r) }
+    } else {
+        let pos = r.at
+        if r.source == 477 {
+            for _i in 0..4 { let _ = flag(r) }
+            replace(r, pos, &[])
+        } else { replace(r, pos, &[0, 0, 0, 0]) }
+    }
+}
+
+fn flatten_ingredient(r: &mut Reader) {
+    for _i in 0..count(r) {
+        flatten_stack(r)
+        if r.bad { return }
+    }
+}
+
+fn flatten_recipes(r: &mut Reader, id: u8) {
+    if id == 45 { skip(r, 1); let _ = string(r); return }
+    if id == 52 { flatten_books(r, true); return }
+    let up = r.source == 404
+    let start = r.at
+    let total = count(r, 65536)
+    let pos = reserve(r, start)
+    var kept: usize = 0
+    for _i in 0..total {
+        let p = r.at
+        let first = string(r)
+        let second = string(r)
+        let name = if up { first } else { second }
+        let kind = flatten_bare(if up { second } else { first })
+        let cut = flatten_equal(kind, "stonecutting")
+        let heat = flatten_equal(kind, "blasting") || flatten_equal(kind, "smoking") || flatten_equal(kind, "campfire_cooking")
+        let keep = if up {
+            !flatten_equal(kind, "crafting_special_repairitem") && !flatten_equal(kind, "crafting_special_banneraddpattern")
+        } else { !heat && !cut && !flatten_equal(kind, "crafting_special_suspiciousstew") }
+        flush_to(r, p)
+        if keep {
+            if up {
+                wire.put_varint(r.out, kind.len() as i32 + 10)
+                r.out.extend("minecraft:")
+                r.out.extend(kind)
+                wire.put_string(r.out, name)
+            } else {
+                wire.put_string(r.out, name)
+                wire.put_string(r.out, kind)
+            }
+            kept += 1
+        }
+        r.mark = r.at
+        r.suppress = !keep
+        if flatten_equal(kind, "crafting_shapeless") {
+            let _ = string(r)
+            for _j in 0..count(r, 9) {
+                flatten_ingredient(r)
+                if r.bad { return }
+            }
+            flatten_stack(r)
+        } else if flatten_equal(kind, "crafting_shaped") {
+            let w = count(r, 1024)
+            let h = count(r, 1024)
+            let _ = string(r)
+            for _j in 0..w * h {
+                flatten_ingredient(r)
+                if r.bad { return }
+            }
+            flatten_stack(r)
+        } else if heat || cut || flatten_equal(kind, "smelting") {
+            let _ = string(r)
+            flatten_ingredient(r)
+            flatten_stack(r)
+            if !cut {
+                skip(r, 4)
+                let _ = vint(r)
+            }
+        } else if !str.starts_with(kind, "crafting_special_") { r.bad = true }
+        if !keep { r.mark = r.at }
+        r.suppress = false
+        if r.bad { return }
+    }
+    finish_count(r, pos, kept)
+}

@@ -1,0 +1,197 @@
+// Only the supervisor touches the Raft node and store. Peer tasks own
+// their sockets and exchange bytes with that owner through one mailbox
+// per direction. No borrowed log entry survives a mutation or an await.
+use bus
+use bytes
+use exec.event
+use fmt
+use hal.timer
+use os
+use os.clock
+use os.sys
+use quic
+use quic.peers
+use raft
+use raft.disk
+use raft.wire
+
+const FRAME: usize = 1048576
+struct Outbox { data: [u8; FRAME], len: usize, active: bool, result: [u8; wire.REPLY_SIZE], answered: bool }
+struct Inbox { data: [u8; ..FRAME], waiting: u32, result: [u8; wire.REPLY_SIZE], ready: bool }
+static var OUT: [Outbox; bus.PEERS] = [Outbox { data: [0; FRAME], len: 0, active: false, result: [0; wire.REPLY_SIZE], answered: false }; bus.PEERS]
+static var IN: [Inbox; bus.PEERS] = [Inbox { data: [], waiting: 0, result: [0; wire.REPLY_SIZE], ready: false }; bus.PEERS]
+
+async fn send_request(peer: usize, route: &mut peers.Route) -> bool {
+    let slot = &mut OUT[peer]
+    if slot.len == 0 || slot.active || slot.answered { return true }
+    slot.active = true
+    let kind = peers.Kind { code: CONSENSUS, class: peers.Class.Control }
+    var buf: [u8; wire.REPLY_SIZE + 1] = [0; wire.REPLY_SIZE + 1]
+    let result = await peers.call(route, kind, &slot.data[0..slot.len], &mut buf, 2.s())
+    slot.active = false
+    slot.len = 0
+    if result.unwrap_or(0) != buf.len() { return false }
+    for i in 0..wire.REPLY_SIZE { slot.result[i] = buf[i + 1] }
+    slot.answered = true
+    true
+}
+
+async fn receive_request(peer: usize, s: &mut quic.Stream, packet: &[u8]) -> bool {
+    let slot = &mut IN[peer]
+    if LIVE.store.len() == 0 || packet.len() < 9 || packet.len() > FRAME || slot.waiting != 0 { return false }
+    slot.data.clear()
+    slot.data.extend(packet)
+    slot.waiting = event.me()
+    while !slot.ready { await event.pending() }
+    let reply = slot.result
+    slot.ready = false
+    slot.waiting = 0
+    if reply[0] == 0 { return false }
+    (await peers.respond(s, peers.OK, &reply, 2.s())).is_ok()
+}
+
+fn fatal(message: &[u8]) -> never {
+    fmt.eprintln("rift: fatal: cluster {}: {}", &LIVE.name, message)
+    os.exit(1)
+}
+
+fn flush(store: &mut disk.Store, node: &mut raft.Node) {
+    if disk.flush(store, node).is_err() { fatal("failed to persist consensus checkpoint") }
+}
+
+fn transition(store: &mut disk.Store, node: &mut raft.Node) {
+    for i in 0..LIVE.members.len() {
+        let remote_id = LIVE.members[i].id
+        let sent = &mut OUT[i]
+        if sent.answered {
+            sent.answered = false
+            if let Ok(reply) = wire.decode_reply(&sent.result) {
+                if reply.sender == remote_id && reply.target == LIVE.id {
+                    if raft.respond(node, reply).is_err() { fatal("inconsistent consensus response") }
+                    if reply.term == raft.term(node) && reply.success { HEARD[i] = clock.monotonic_us() }
+                }
+            }
+        }
+        let recv = &mut IN[i]
+        if recv.waiting == 0 || recv.ready { continue }
+        recv.result[0] = 0
+        if let Ok(request) = wire.decode_request(&recv.data[9..recv.data.len()]) {
+            if request.sender == remote_id && request.target == LIVE.id {
+                if let Ok(reply) = raft.receive(node, &request) {
+                    if reply.success && recv.data[0] == 1 && raft.leader(node) == remote_id && reply.term == request.term {
+                        OBSERVED_TERM = request.term
+                        OBSERVED_INDEX = bytes.get_u64be(&recv.data, 1)
+                        OBSERVED_AT = clock.monotonic_us()
+                    }
+                    let _ = wire.encode_reply(&reply, &mut recv.result)
+                }
+            }
+        }
+        // No reply can leave this node until its state is on disk.
+        flush(store, node)
+        recv.ready = true
+        event.wake_set(recv.waiting)
+    }
+    submit_access(node)
+    if coordinated() { submit_admission(node) }
+    if REQUESTS.len() != 0 {
+        if raft.leader(node) == LIVE.id {
+            for i in 0..REQUESTS.len() {
+                if raft.last_index(node) - raft.committed(node) >= 128 { break }
+                if raft.propose(node, &REQUESTS[i]).is_err() { break }
+            }
+        }
+        REQUESTS.clear()
+    }
+    flush(store, node)
+    if TERM != raft.term(node) { HEARD = [0; bus.PEERS] }
+    LEADER = raft.leader(node)
+    TERM = raft.term(node)
+    while let Some(step) = raft.next_committed(node, APPLIED) {
+        match step {
+            raft.Update.Noop(i) => {
+                if let Some(e) = raft.entry(node, i) { COMMITTED_TERM = e.term }
+                APPLIED = i
+            }
+            raft.Update.Config(e) => { APPLIED = e.index; COMMITTED_TERM = e.term }
+            raft.Update.Snapshot(e) => {
+                COMMITTED_TERM = e.term
+                if restore_checkpoint(e.data).is_err() { fatal("invalid state snapshot") }
+                APPLIED = e.index
+                COMPACTED = e.index
+            }
+            raft.Update.Command(e) => {
+                COMMITTED_TERM = e.term
+                if apply_change(e.data, e.index).is_err() { fatal("invalid state command") }
+                APPLIED = e.index
+            }
+        }
+    }
+    next_access()
+    if COMPACT_NOW || APPLIED - COMPACTED >= 64 {
+        COMPACT_NOW = false
+        var image: [u8; >..] = []
+        checkpoint(&mut image)
+        if raft.compact(node, APPLIED, &image).is_err() { fatal("cannot compact state log") }
+        flush(store, node)
+        COMPACTED = APPLIED
+    }
+    while let Some(frame) = raft.poll(node) {
+        let peer = if frame.target < LIVE.id { frame.target - 1 } else { frame.target - 2 }
+        let slot = &mut OUT[peer]
+        if slot.active || slot.answered { continue }
+        slot.data[0] = if recent_quorum() && LEADER == LIVE.id { 1 } else { 0 }
+        bytes.set_u64be(&mut slot.data, 1, APPLIED)
+        slot.len = match wire.encode_request(&frame, &mut slot.data[9..FRAME]) {
+            Ok(n) => n + 9,
+            Err(_) => fatal("consensus frame too large"),
+        }
+    }
+}
+
+async fn consensus(listener: &mut quic.Listener) {
+    var node = raft.new()
+    var store = match disk.open(&LIVE.store, LIVE.group_id, LIVE.id, LIVE.members.len() + 1) {
+        Ok(v) => v,
+        Err(_) => fatal("cannot lock storage_path"),
+    }
+    var seed: [u8; 8] = [0; 8]
+    sys.random(&mut seed)
+    if disk.start(&mut store, &mut node, bytes.get_u64be(&seed, 0), LIVE.bootstrap).is_err() {
+        let _ = disk.close(store)
+        fatal("cannot start state storage, check membership, bootstrap and checkpoint files")
+    }
+    var next = clock.monotonic_us() + 75000
+    loop {
+        accept(listener)
+        let now = clock.monotonic_us()
+        if now >= next {
+            next = now + 75000
+            if raft.tick(&mut node).is_err() { fatal("consensus tick failed") }
+        }
+        transition(&mut store, &mut node)
+        await timer.after(2.ms())
+    }
+}
+
+// A leader must have committed an entry in this term and heard from a
+// majority recently. A follower additionally needs the leader's commit
+// index and a fresh indication of that leader's quorum.
+static var COMMITTED_TERM: u64 = 0
+static var HEARD: [u64; bus.PEERS] = [0; bus.PEERS]
+static var OBSERVED_TERM: u64 = 0
+static var OBSERVED_INDEX: u64 = 0
+static var OBSERVED_AT: u64 = 0
+
+fn recent_quorum() -> bool {
+    if LEADER == 0 || TERM == 0 || COMMITTED_TERM != TERM { return false }
+    let now = clock.monotonic_us()
+    if LEADER != LIVE.id {
+        return OBSERVED_TERM == TERM && OBSERVED_INDEX <= APPLIED && now - OBSERVED_AT < 1000000
+    }
+    var votes: usize = 1
+    for i in 0..LIVE.members.len() {
+        if HEARD[i] != 0 && now - HEARD[i] < 1000000 { votes += 1 }
+    }
+    votes > (LIVE.members.len() + 1) / 2
+}

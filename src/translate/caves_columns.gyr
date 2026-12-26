@@ -1,0 +1,185 @@
+// Columns from 1.15 to 1.17 share a sparse section mask. 1.16 changes
+// long packing. 1.17 allows a different vertical extent and no longer
+// accepts partial chunks. In the latter case send per-section updates.
+use link
+use link.Fault
+use str
+use wire
+
+fn caves_heightmaps(r: &mut Reader, start: usize, stop: usize, sections: usize, shift: i32) {
+    if r.source >= 754 && sections == 16 && shift == 0 {
+        r.out.extend(&r.bytes[start..stop])
+        return
+    }
+    let here = r.at
+    let end = r.end
+    r.at = start
+    r.end = stop
+    if byte(r) != 10 { r.bad = true; return }
+    let _ = nbt_string(r)
+    if r.bad { return }
+    r.out.extend(&r.bytes[start..r.at])
+    let width = caves_bits(sections * 16 + 1)
+    var heights: [i32; 256] = [0; 256]
+    while !r.bad {
+        let f = caves_field(r)
+        if f.kind == 0 { r.out.push(0); break }
+        if f.kind != 12 {
+            caves_skip_field(r, f)
+            if !r.bad { r.out.extend(&r.bytes[f.start..r.at]) }
+            continue
+        }
+        let n = int32(r)
+        if n != caves_words(256, width, r.source != 578) as i32 { r.bad = true; break }
+        caves_unpack(r, &mut heights, width, r.source != 578)
+        if r.bad { break }
+        for i in 0..256 { heights[i] = (heights[i] + shift * 16).max(0).min(256) }
+        r.out.extend(&r.bytes[f.start..f.value])
+        put_bits(r.out, caves_words(256, 9, r.target != 578) as u32)
+        caves_pack(r.out, &heights, 9, r.target != 578)
+    }
+    if !done(r) { r.bad = true }
+    r.at = here
+    r.end = end
+}
+
+fn caves_update_section(out: &mut [u8; >..], x: i32, z: i32, section: usize, values: &[i32]) {
+    out.push(63)
+    let pos = ((x as u64 & 4194303) << 42) | ((z as u64 & 4194303) << 20) | section as u64
+    caves_put_long(out, pos)
+    out.push(0)
+    wire.put_varint(out, 4096)
+    for i in 0..4096 {
+        let local = ((i & 15) << 8) | (i & 240) | (i >> 8)
+        wire.put_varint(out, (values[i] << 12) | local as i32)
+    }
+}
+
+fn caves_old_tile(r: &mut Reader, out: &mut [u8; >..], partial: bool, base: usize, cuts: &mut [usize; >..]) -> bool {
+    let start = r.at
+    if byte(r) != 10 { r.bad = true; return false }
+    let _ = nbt_string(r)
+    let header = r.at
+    var list: Fields = []
+    fields(r, &mut list)
+    if r.bad { return false }
+    let fx = field(r, &list, "x")
+    let fy = field(r, &list, "y")
+    let fz = field(r, &list, "z")
+    if fx.kind != 3 || fy.kind != 3 || fz.kind != 3 { r.bad = true; return false }
+    let y = field_bits(r, fy) as i32
+    let kind = caves_tile_kind(field_text(r, field(r, &list, "id")))
+    if r.target < 755 && (y < 0 || y > 255 || kind == 33) { return false }
+    if partial {
+        let action = id_index(&CAVES_ACTION, kind)
+        if action == 0 || action == CAVES_ACTION.len() { return false }
+        let x = field_bits(r, fx)
+        let z = field_bits(r, fz)
+        if out.len() > base { cuts.push(out.len()) }
+        out.push(10)
+        caves_put_long(out, ((x as u64 & 67108863) << 38) | ((z as u64 & 67108863) << 12) | (y as u64 & 4095))
+        out.push(action as u8)
+    }
+    if r.source < 754 || kind == 8 {
+        out.extend(&r.bytes[start..header])
+        let _ = caves_nbt_fields(r, out, &list, false)
+    } else { out.extend(&r.bytes[start..r.at]) }
+    true
+}
+
+fn caves_chunk_old(t: &mut State, r: &mut Reader, dest: i32, cuts: &mut [usize; >..], staged: &mut [u8; >..<]) -> Result<(), Fault> {
+    let base = r.out.len()
+    let x = int32(r)
+    let z = int32(r)
+    let full = r.source == 755 || flag(r)
+    if r.source == 735 { let _ = flag(r) }
+    let mask = caves_mask(r)
+    let maps = r.at
+    nbt(r, true)
+    if r.bad || r.bytes[maps] != 10 { return Err(Fault.Invalid) }
+    let after_maps = r.at
+    var cells: [i32; 16384] = [0; 16384]
+    var sections: usize = 16
+    if full {
+        let n = if r.source >= 754 { count(r, cells.len()) } else { 1024 }
+        if n == 0 || n % 64 != 0 || r.source < 755 && n != 1024 { return Err(Fault.Invalid) }
+        sections = n / 64
+        if r.source == 755 && t.slots[0] != 0 && sections != t.slots[0] as usize { return Err(Fault.Invalid) }
+        for i in 0..n {
+            if r.source >= 754 {
+                cells[i] = vint(r)
+                if cells[i] < 0 { return Err(Fault.Invalid) }
+            } else {
+                let biome = caves_biome_id(r.source, int32(r))
+                cells[i] = if biome < 0 { 1 } else { biome }
+            }
+            if r.bad { return Err(Fault.Invalid) }
+        }
+    }
+    for i in sections..320 {
+        if caves_bit(&mask, i) { return Err(Fault.Invalid) }
+    }
+    let shift: i32 = if r.source == 755 { t.slots[1] } else { 0 }
+    let partial = !full && r.target == 755
+    let size = count(r)
+    let packet = r.end
+    r.end = r.at + size
+    var result: [u64; 5] = [0; 5]
+    var values: [i32; 4096] = [0; 4096]
+    for i in 0..sections {
+        if !caves_bit(&mask, i) { continue }
+        if int16(r) > 4096 { return Err(Fault.Invalid) }
+        caves_container(r, &mut values, true)
+        if r.bad { return Err(Fault.Invalid) }
+        if partial {
+            if r.out.len() > base { cuts.push(r.out.len()) }
+            caves_update_section(r.out, x, z, i, &values)
+            continue
+        }
+        let index = i as i32 + shift
+        if index < 0 || index >= 16 { continue }
+        caves_set_bit(&mut result, index as usize)
+        let air: i32 = match r.target { 578 => 9129, 735 => 9665, 754 => 9669, _ => 9915 }
+        var non_air: usize = 0
+        for j in 0..4096 {
+            if values[j] != 0 && values[j] != air && values[j] != air + 1 { non_air += 1 }
+        }
+        staged.push((non_air >> 8) as u8)
+        staged.push(non_air as u8)
+        caves_put_container(staged, &values, r.target, true)
+    }
+    if !done(r) { return Err(Fault.Invalid) }
+    r.end = packet
+    let section_bytes = staged.len()
+    var kept: i32 = 0
+    for _i in 0..count(r, 65536) {
+        if partial {
+            let _ = caves_old_tile(r, r.out, true, base, cuts)
+        } else if caves_old_tile(r, staged, false, base, cuts) { kept += 1 }
+        if r.bad || staged.len() > link.MAX_PACKET { return Err(Fault.Invalid) }
+    }
+    if !done(r) { return Err(Fault.Invalid) }
+    if partial { return Ok(()) }
+    wire.put_varint(r.out, dest)
+    r.out.extend(&r.bytes[0..8])
+    if r.target < 755 { r.out.push(if full { 1 } else { 0 }) }
+    if r.target == 735 { r.out.push(if full { 1 } else { 0 }) }
+    caves_put_mask(r.out, &result, r.target)
+    caves_heightmaps(r, maps, after_maps, sections, shift)
+    if r.bad { return Err(Fault.Invalid) }
+    if full {
+        if r.target >= 754 { wire.put_varint(r.out, 1024) }
+        for i in 0..16 {
+            let source = (i as i32 - shift).max(0).min(sections as i32 - 1) as usize
+            for j in 0..64 {
+                let value = cells[source * 64 + j]
+                if r.target >= 754 { wire.put_varint(r.out, value) } else { put_bits(r.out, value as u32) }
+            }
+        }
+    }
+    wire.put_varint(r.out, section_bytes as i32)
+    r.out.extend(&staged[0..section_bytes])
+    wire.put_varint(r.out, kept)
+    r.out.extend(&staged[section_bytes..staged.len()])
+    Ok(())
+}

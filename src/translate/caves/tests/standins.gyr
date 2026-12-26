@@ -1,0 +1,126 @@
+use str
+use translate
+use wire
+
+fn standin_click(out: &mut [u8; >..], version: i32, index: u8, stack: &[u8]) {
+    out.extend(&[if version < 755 { 9 } else { 8 }, 3])
+    if version >= 756 { out.push(4) }
+    out.extend(&[0, index, 0])
+    if version < 755 { out.extend(&[0, 7]) }
+    out.push(0)
+    if version >= 755 { out.push(0) }
+    out.extend(stack)
+}
+
+fn standin_slot(out: &mut [u8; >..], version: i32, id: i32, custom: bool) {
+    out.extend(&[22, 3])
+    if version >= 756 { out.push(4) }
+    out.extend(&[0, 7])
+    if !custom { item(out, id); return }
+    out.push(1)
+    wire.put_varint(out, id)
+    out.extend(&[1, 10, 0, 0])
+    tag(out, 10, "display")
+    text_tag(out, "Name", "{\"text\":\"Dawn\"}")
+    out.push(0)
+    int_tag(out, "CustomModelData", 3)
+    out.push(0)
+}
+
+#[test]
+fn caves_standins_restore_once_on_the_observed_slot() {
+    let source: [i32; 3] = [735, 755, 757]
+    let target: [i32; 3] = [578, 754, 756]
+    let ids: [i32; 3] = [606, 8, 1027]
+    let names: [&[u8]; 3] = ["Netherite Sword", "Deepslate", "Music Disc Otherside"]
+    for i in 0..3 {
+        var t = translate.new(target[i], source[i])
+        let offset: usize = if i == 2 { 5 } else { 4 }
+        var packet: [u8; >..] = []
+        standin_slot(&mut packet, source[i], ids[i], false)
+        var visible: [u8; >..] = []
+        translate.rewrite(&mut t, &packet, true, translate.PLAY, &mut visible).unwrap()
+        assert(str.contains(&visible, names[i]) && !str.contains(&visible, "rift:"))
+        var wrong: [u8; >..] = []
+        standin_click(&mut wrong, target[i], 9, &visible[offset..visible.len()])
+        var untouched: [u8; >..] = []
+        translate.rewrite(&mut t, &wrong, false, translate.PLAY, &mut untouched).unwrap()
+        assert(str.contains(&untouched, names[i]))
+        var click: [u8; >..] = []
+        var expected: [u8; >..] = []
+        standin_click(&mut click, target[i], 7, &visible[offset..visible.len()])
+        standin_click(&mut expected, source[i], 7, &packet[offset..packet.len()])
+        check(&mut t, false, &click, &expected)
+        var repeated: [u8; >..] = []
+        translate.rewrite(&mut t, &click, false, translate.PLAY, &mut repeated).unwrap()
+        assert(str.contains(&repeated, names[i]))
+    }
+}
+
+#[test]
+fn caves_standins_bound_to_server_data() {
+    var t = translate.new(578, 735)
+    var packet: [u8; >..] = []
+    standin_slot(&mut packet, 735, 606, true)
+    var visible: [u8; >..] = []
+    translate.rewrite(&mut t, &packet, true, translate.PLAY, &mut visible).unwrap()
+    assert(str.contains(&visible, "Dawn") && !str.contains(&visible, "Netherite Sword"))
+    var click: [u8; >..] = []
+    var expected: [u8; >..] = []
+    standin_click(&mut click, 578, 7, &visible[4..visible.len()])
+    standin_click(&mut expected, 735, 7, &packet[4..packet.len()])
+    check(&mut t, false, &click, &expected)
+    check(&mut t, true, &packet, &visible)
+    // The visible count and model data are part of the issued snapshot.
+    let model = click.len() - 2
+    click[model] = 4
+    var altered: [u8; >..] = []
+    translate.rewrite(&mut t, &click, false, translate.PLAY, &mut altered).unwrap()
+    assert(altered[9] == 211 && altered[10] == 4) // Diamond sword (595)
+    click[model] = 3
+    check(&mut t, true, &packet, &visible)
+    click[11] = 2
+    var doubled: [u8; >..] = []
+    translate.rewrite(&mut t, &click, false, translate.PLAY, &mut doubled).unwrap()
+    assert(doubled[9] == 211 && doubled[10] == 4)
+    check(&mut t, true, &packet, &visible)
+    var creative: [u8; >..] = [38, 0, 7]
+    creative.extend(&visible[4..visible.len()])
+    var result: [u8; >..] = []
+    translate.rewrite(&mut t, &creative, false, translate.PLAY, &mut result).unwrap()
+    assert(result[4] == 211 && result[5] == 4)
+    click[11] = 1
+    var after_creative: [u8; >..] = []
+    translate.rewrite(&mut t, &click, false, translate.PLAY, &mut after_creative).unwrap()
+    assert(after_creative[9] == 211 && after_creative[10] == 4)
+    check(&mut t, true, &packet, &visible)
+    check(&mut t, true, &[22, 3, 0, 7, 0], &[23, 3, 0, 7, 0])
+    var stale: [u8; >..] = []
+    translate.rewrite(&mut t, &click, false, translate.PLAY, &mut stale).unwrap()
+    assert(stale[9] == 211 && stale[10] == 4)
+}
+
+#[test]
+fn caves_standins_invalidate_changed_slots() {
+    var t = translate.new(578, 735)
+    var packet: [u8; >..] = []
+    standin_slot(&mut packet, 735, 606, false)
+    var visible: [u8; >..] = []
+    translate.rewrite(&mut t, &packet, true, translate.PLAY, &mut visible).unwrap()
+    var click: [u8; >..] = []
+    standin_click(&mut click, 578, 7, &visible[4..visible.len()])
+    // Drag and double-click can affect slots beyond the one in the packet.
+    for mode in 5..7 {
+        check(&mut t, true, &packet, &visible)
+        let other: [u8; 9] = [9, 3, 0, 4, 0, 0, 6, mode as u8, 0]
+        check(&mut t, false, &other, &other)
+        var stale: [u8; >..] = []
+        translate.rewrite(&mut t, &click, false, translate.PLAY, &mut stale).unwrap()
+        assert(str.contains(&stale, "Netherite Sword"))
+    }
+    check(&mut t, true, &packet, &visible)
+    click[4] = 12
+    var invalid_button: [u8; >..] = []
+    translate.rewrite(&mut t, &click, false, translate.PLAY, &mut invalid_button).unwrap()
+    assert(str.contains(&invalid_button, "Netherite Sword"))
+}

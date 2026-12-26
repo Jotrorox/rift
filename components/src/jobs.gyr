@@ -1,0 +1,78 @@
+// The proxy owns the bounded job queue. A background.run import returns
+// as soon as the payload is copied. The primary instance receives the
+// outcome later through job-done, serialized with its ordinary callbacks.
+use component_io as ipc
+use str
+use wasm
+use wasm.rift
+use wasm.wasi
+
+fn submit_job(w: &mut wasi.Writer, reply: wasi.Slot, bytes: &[u8]) -> Result<(), wasm.Error> {
+    if WORKER { return reject(w, reply, "a background worker cannot submit jobs") }
+    if bytes.len() > ipc.JOB_LIMIT { return reject(w, reply, "job input exceeds 16 KiB") }
+    ipc.start(&mut OUT, ipc.SERVICE)
+    ipc.put(&mut OUT, ipc.SUBMIT_JOB)
+    ipc.bytes(&mut OUT, bytes)
+    if !send() || !receive() { return Err(wasm.Error.Host) }
+    var r = ipc.reader()
+    if ipc.byte(&IN, &mut r) != ipc.REPLY { return Err(wasm.Error.Signature) }
+    let handle = ipc.read_wide(&IN, &mut r)
+    let reason = ipc.read(&IN, &mut r)
+    if !ipc.done(&IN, &r) { return Err(wasm.Error.Signature) }
+    if handle == 0 { return reject(w, reply, reason) }
+    wasi.set_unsigned(w, wasi.set_case(w, reply, "ok")?, handle)
+}
+
+fn job_done(p: &mut rift.Plugin, w: &mut wasi.Writer, r: &mut ipc.Reader) -> Result<(), wasm.Error> {
+    let root = rift.begin(p, w, "job-done")?
+    wasi.set_unsigned(w, wasi.at_item(w, root, 0)?, ipc.read_wide(&IN, r))?
+    let outcome = wasi.at_item(w, root, 1)?
+    let ok = ipc.byte(&IN, r)
+    let bytes = ipc.read(&IN, r)
+    if ok == 1 { return wasi.set_bytes(w, wasi.set_case(w, outcome, "ok")?, bytes) }
+    if ok != 0 { return Err(wasm.Error.Signature) }
+    wasi.set_text(w, wasi.set_case(w, outcome, "err")?, bytes)
+}
+
+fn send_outcome(value: wasi.Value) -> Result<(), wasm.Error> {
+    let ok = str.eq(wasi.case(value)?, "ok")
+    let data = payload(value)?
+    let bytes = if ok { wasi.blob_bytes(data)? } else { wasi.text(data)? }
+    ipc.start(&mut OUT, ipc.OUTCOME)
+    if bytes.len() <= ipc.JOB_LIMIT {
+        ipc.put(&mut OUT, if ok { 1 } else { 0 })
+        ipc.bytes(&mut OUT, bytes)
+    } else {
+        ipc.put(&mut OUT, 0)
+        ipc.bytes(&mut OUT, "job output exceeds 16 KiB")
+    }
+    if !send() { return Err(wasm.Error.Host) }
+    Ok(())
+}
+
+// The worker is an independent process and instance. It processes one
+// payload at a time in submission order, using the ordinary guest limits.
+fn jobs(p: &mut rift.Plugin, app: &wasi.App, w: &mut wasi.Writer, settings: &[u8]) -> Result<(), wasm.Error> {
+    let init = rift.begin(p, w, "work-init")?
+    wasi.set_text(w, wasi.at_item(w, init, 0)?, settings)?
+    call(p, app, w)?
+    if rift.phase(p) != rift.Phase.Ready {
+        let _ = fail(wasi.text(payload(wasi.returned(&p.instance, app)?)?)?)
+        return Ok(())
+    }
+    ipc.start(&mut OUT, ipc.READY)
+    if !send() { return Err(wasm.Error.Host) }
+    while receive() {
+        var r = ipc.reader()
+        let op = ipc.byte(&IN, &mut r)
+        if op == ipc.STOP { break }
+        if op != ipc.WORK { return Err(wasm.Error.Signature) }
+        let bytes = ipc.read(&IN, &mut r)
+        if bytes.len() > ipc.JOB_LIMIT || !ipc.done(&IN, &r) { return Err(wasm.Error.Limit) }
+        let job = rift.begin(p, w, "work")?
+        wasi.set_bytes(w, wasi.at_item(w, job, 0)?, bytes)?
+        call(p, app, w)?
+        send_outcome(wasi.returned(&p.instance, app)?)?
+    }
+    Ok(())
+}

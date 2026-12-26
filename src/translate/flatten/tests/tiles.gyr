@@ -1,0 +1,103 @@
+use translate
+use wire
+use str
+
+fn legacy_tile_column(packet: &mut [u8; >..], id: u8, palette: &[u8], pair: u8) {
+    packet.extend(&[id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    wire.put_varint(packet, palette.len() as i32 + 2 + 2048 + 4096)
+    packet.extend(palette)
+    packet.extend(&[128, 2])
+    for i in 0..6144 { packet.push(if i == 7 { pair } else { 0 }) }
+}
+
+#[test]
+fn legacy_tile_column_conversion() {
+    let baseline = translate.retained_bytes()
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    let bed = b"\x0a\0\0\x08\0\x02id\0\x0dminecraft:bed\x03\0\x01x\0\0\0\0\x03\0\x01y\0\0\0\0\x03\0\x01z\0\0\0\0"
+    let flower = b"\x0a\0\0\x08\0\x02id\0\x14minecraft:flower_pot\x03\0\x01x\0\0\0\x01\x03\0\x01y\0\0\0\0\x03\0\x01z\0\0\0\0"
+    let color = b"\x03\0\x05color\0\0\0\x05"
+    let poppy = b"\x08\0\x04Item\0\x14minecraft:red_flower\x03\0\x04Data\0\0\0\0"
+    // The old states encode a red bed and a flower pot. The bed entity
+    // supplies the actual colour. The pot data lives in the new state.
+    var old: [u8; >..] = []
+    legacy_tile_column(&mut old, 32, &[4, 3, 0, 160, 3, 193, 17], 33)
+    old.push(2)
+    old.extend(bed)
+    old.extend(color)
+    old.push(0)
+    old.extend(flower)
+    old.extend(poppy)
+    old.push(0)
+    var new: [u8; >..] = []
+    legacy_tile_column(&mut new, 34, &[4, 4, 0, 211, 7, 154, 41, 195, 6], 35)
+    new.push(1)
+    new.extend(bed)
+    new.push(0)
+    converted(&mut up, true, &old, &new)
+    // An unmodified server may supply no entities. Restore both from
+    // the palette and verify all coordinates and NBT types.
+    var absent: [u8; >..] = []
+    legacy_tile_column(&mut absent, 34, &[4, 3, 0, 195, 6, 154, 41], 33)
+    absent.push(0)
+    converted(&mut down, true, &absent, &old)
+    absent[absent.len() - 1] = 1
+    absent.extend(bed)
+    absent.push(0)
+    converted(&mut down, true, &absent, &old)
+    invalid(&mut up, true, &old[0..old.len() - 1])
+    legacy_unload(&mut up, 0)
+    assert(translate.retained_bytes() == baseline)
+}
+
+#[test]
+fn legacy_tile_state_updates() {
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    // Bed, banner and skull updates arrive after their base blocks.
+    converted(&mut up, true, b"\x0b\0\0\0\0\0\0\0\0\xa0\x03", b"\x0b\0\0\0\0\0\0\0\0\xd3\x07")
+    let old = b"\x09\0\0\0\0\0\0\0\0\x0b\x0a\0\0\x03\0\x05color\0\0\0\x05\0"
+    let new = b"\x09\0\0\0\0\0\0\0\0\x0b\x0a\0\0\0"
+    let lime = b"\x0b\0\0\0\0\0\0\0\0\xc3\x06"
+    pair(&mut up, true, old, lime, new)
+    converted(&mut up, true, old, new)
+    converted(&mut up, true, b"\x0b\0\0\0\0\0\0\0\0\xa1\x03", b"\x0b\0\0\0\0\0\0\0\0\xc7\x06")
+    converted(&mut up, true, b"\x0b\0\0\0\0\0\0\0\0\x80\x16", b"\x0b\0\0\0\0\0\0\0\0\xc6\x35")
+    pair(&mut up, true, b"\x09\0\0\0\0\0\0\0\0\x06\x0a\0\0\x03\0\x04Base\0\0\0\x01\0",
+        b"\x0b\0\0\0\0\0\0\0\0\xa6\x37", b"\x09\0\0\0\0\0\0\0\0\x06\x0a\0\0\0")
+    converted(&mut up, true, b"\x0b\0\0\0\0\0\0\0\0\x81\x12", b"\x0b\0\0\0\0\0\0\0\0\xcf\x2a")
+    pair(&mut up, true, b"\x09\0\0\0\0\0\0\0\0\x04\x0a\0\0\x01\0\x09SkullType\x01\x01\0\x03Rot\x04\0",
+        b"\x0b\0\0\0\0\0\0\0\0\xe3\x2a", b"\x09\0\0\0\0\0\0\0\0\x04\x0a\0\0\0")
+    legacy_unload(&mut up, 0)
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut down, lime, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 11 && out[11] == 9 && out[20] == 11)
+    assert(str.ends_with(&out, b"\x03\0\x05color\0\0\0\x05\0"))
+    converted(&mut down, true, new, old)
+    converted(&mut down, true, &[31, 0, 0, 0, 0, 0, 0, 0, 0], &[29, 0, 0, 0, 0, 0, 0, 0, 0])
+    converted(&mut down, true, new, new)
+}
+
+#[test]
+fn legacy_notes_and_explosions() {
+    var up = translate.new(393, 340)
+    let note = b"\x0a\0\0\0\0\0\0\0\0\x02\x04\x19"
+    let pling = b"\x0a\0\0\0\0\0\0\0\0\x02\x04\x49"
+    pair(&mut up, true, note, pling, b"\x0b\0\0\0\0\0\0\0\0\xe5\x02")
+    converted(&mut up, true, note, pling)
+    assert(legacy_multi(&mut up, &[[17, 1, 1360, 3475], [33, 1, 1360, 3490]]))
+    // Explosion at origin destroys the eastern fence.
+    var explosion: [u8; 36] = [0; 36]
+    explosion[0] = 28
+    explosion[20] = 1
+    explosion[21] = 2
+    explosion[22] = 1
+    explosion[23] = 1
+    var expected = explosion
+    expected[0] = 30
+    pair(&mut up, true, &explosion, &expected, b"\x0b\0\0\0\x40\x04\0\0\x01\xa3\x1b")
+    invalid(&mut up, true, &explosion[0..35])
+    legacy_unload(&mut up, 0)
+}

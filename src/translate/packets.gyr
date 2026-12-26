@@ -1,0 +1,485 @@
+use wire
+// Packet fields carrying registry IDs. Reuse component, metadata and
+// particle codecs wherever the same layout appears inside other packets.
+fn server_packet(r: &mut Reader, id: i32) {
+    if id == 55 {
+        // Creative inventory. Each supplied component has its own length.
+        skip(r, 2)
+        stack(r, true, 0)
+        return
+    }
+    // Container click, including the cursor and all changed slots.
+    let _ = vint(r)
+    let _ = vint(r)
+    skip(r, 3)
+    let _ = vint(r)
+    for _i in 0..count(r, 128) {
+        skip(r, 2)
+        hashed_stack(r)
+    }
+    hashed_stack(r)
+}
+
+fn client_packet(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]) {
+    match id {
+        1 => spawn_entity(t, r, cuts),
+        7 => {
+            skip(r, 10)
+            let _ = registry_id(r, Registry.Block)
+        }
+        8 => {
+            skip(r, 8)
+            let _ = registry_id(r, Registry.BlockState)
+        }
+        10 => {
+            if byte(r) > 3 { r.bad = true }
+            let _ = flag(r)
+        }
+        16 => commands(r),
+        39 => chunk(r),
+        40 => level_event(r),
+        43 | 75 => {
+            if id == 43 { t.player = int32(r) }
+            t.sneaking = false
+            t.tracked.clear()
+            r.at = r.end
+        }
+        70 => {
+            for _i in 0..count(r) {
+                let entity = vint(r)
+                if r.bad { return }
+                untrack(t, entity)
+            }
+        }
+        77 => section_changes(r),
+        112 => {
+            let flags = byte(r)
+            if flags > 3 { r.bad = true }
+            if flags & 1 != 0 { category(r) }
+            if flags & 2 != 0 { let _ = string(r) }
+        }
+        124 => {
+            let _ = vint(r)
+            attributes(r, false)
+        }
+        127 => tags(t, r),
+        3 => {
+            // Statistics. Categories 1 to 5 count operations on an item.
+            for _i in 0..count(r) {
+                let stat = vint(r)
+                if stat < 0 || stat > 8 { r.bad = true }
+                let kind = if stat == 0 { Registry.Block } else if stat <= 5 { Registry.Item } else if stat == 8 { Registry.Stat } else { Registry.Entity }
+                let _ = registry_id(r, kind)
+                let _ = vint(r)
+                if r.bad { return }
+            }
+        }
+        18 | 20 => {
+            let _ = vint(r) // container
+            let _ = vint(r) // state
+            if id == 18 {
+                for _i in 0..count(r) {
+                    stack(r, false, 0)
+                    if r.bad { return }
+                }
+            } else { skip(r, 2) }
+            stack(r, false, 0)
+        }
+        32 => {
+            skip(r, 24) // explosion center and optional knockback
+            if flag(r) { skip(r, 24) }
+            particle(r)
+            sound_event(r)
+        }
+        41 => {
+            let _ = flag(r)
+            let _ = flag(r)
+            skip(r, 44)
+            particle(r)
+        }
+        45 => {
+            let _ = vint(r)
+            for _i in 0..count(r) {
+                cost(r)
+                stack(r, false, 0)
+                if flag(r) { cost(r) }
+                let _ = flag(r)
+                skip(r, 24)
+                if r.bad { return }
+            }
+            let _ = vint(r)
+            let _ = vint(r)
+            let _ = flag(r)
+            let _ = flag(r)
+        }
+        56 => {
+            let _ = vint(r)
+            recipe(r)
+        }
+        67 => {
+            for _i in 0..count(r) {
+                let _ = vint(r)
+                recipe(r)
+                let _ = vint(r)
+                let _ = vint(r)
+                if flag(r) {
+                    for _j in 0..count(r) {
+                        holder_set(r, Registry.Item)
+                        if r.bad { return }
+                    }
+                }
+                skip(r, 1)
+                if r.bad { return }
+            }
+            let _ = flag(r)
+        }
+        89 => stack(r, false, 0),
+        92 => metadata(t, r),
+        95 => {
+            let _ = vint(r)
+            equipment(r)
+        }
+        101 => {
+            let _ = vint(r)
+            stack(r, false, 0)
+        }
+        109 | 110 => {
+            sound_event(r)
+            category(r)
+            if id == 109 { let _ = vint(r) } else { skip(r, 12) }
+            skip(r, 16)      // volume, pitch, seed
+        }
+        123 => advancements(r),
+        126 => {
+            for _i in 0..count(r) {
+                let _ = string(r)
+                for _j in 0..count(r) {
+                    item_id(r)
+                    if r.bad { return }
+                }
+                if r.bad { return }
+            }
+            for _i in 0..count(r) {
+                holder_set(r, Registry.Item)
+                display(r, 0)
+                if r.bad { return }
+            }
+        }
+        _ => { r.bad = true }
+    }
+}
+
+fn advancements(r: &mut Reader) {
+    let _ = flag(r)
+    for _i in 0..count(r) {
+        let _ = string(r)
+        if flag(r) { let _ = string(r) }
+        let displayed = flag(r)
+        var position: usize = 0
+        if displayed {
+            if r.source <= 764 {
+                if r.source == 735 && r.target == 578 {
+                    caves_text(r)
+                    caves_text(r)
+                } else {
+                    let _ = string(r, 262144)
+                    let _ = string(r, 262144)
+                }
+                slot(r)
+            } else {
+                nbt(r)
+                nbt(r)
+                if clocks_pair(r.source, r.target) { clocks_template(r, 0) } else if r.source >= 775 { stack_template(r, 0) } else { stack(r, false, 0) }
+            }
+            let _ = vint(r)
+            if int32(r) & 1 != 0 { let _ = string(r) }
+            position = r.at
+            if r.source != 777 { skip(r, 8) }
+        }
+        if r.source < 764 { advancement_keys(r) }
+        for _j in 0..count(r) {
+            advancement_keys(r)
+            if r.bad { return }
+        }
+        if r.source >= 763 { let _ = flag(r) }
+        // Position moved from the optional display to the end of
+        // the advancement itself in 26.3.
+        if r.source == 777 {
+            let start = r.at
+            skip(r, 8)
+            if r.bad { return }
+            if displayed {
+                flush_to(r, position)
+                r.out.extend(&r.bytes[start..r.at])
+            }
+            flush_to(r, start)
+            r.mark = r.at
+        } else if r.target == 777 {
+            if displayed {
+                flush_to(r, position)
+                if r.bad { return }
+                r.mark = position + 8
+                flush_to(r, r.at)
+                r.out.extend(&r.bytes[position..position + 8])
+            } else {
+                flush_to(r, r.at)
+                r.out.extend(&[0, 0, 0, 0, 0, 0, 0, 0])
+            }
+        }
+        if r.bad { return }
+    }
+    advancement_keys(r)
+    for _i in 0..count(r) {
+        let _ = string(r)
+        for _j in 0..count(r) {
+            let _ = string(r)
+            if flag(r) { skip(r, 8) }
+            if r.bad { return }
+        }
+        if r.bad { return }
+    }
+    if spring_pair(r.source, r.target) {
+        let p = r.at
+        if r.source == 770 { let _ = flag(r); replace(r, p, &[]) } else { replace(r, p, &[1]) }
+    } else if r.source >= 770 { let _ = flag(r) }
+}
+
+fn advancement_keys(r: &mut Reader) {
+    for _i in 0..count(r) {
+        let _ = string(r)
+        if r.bad { return }
+    }
+}
+
+fn particle(r: &mut Reader) {
+    let start = r.at
+    var id = vint(r)
+    if spring_pair(r.source, r.target) {
+        if id < 0 || id >= (if r.source == 769 { 112 } else { 114 }) { r.bad = true; return }
+        if r.source == 769 {
+            id = shift(&SPRING_PARTICLE_TYPE_UP, id)
+            replace_id(r, start, id)
+        } else {
+            if id == 35 { skip(r, 4) }
+            replace_id(r, start, shift(&SPRING_PARTICLE_TYPE_DOWN, id))
+            if id == 35 { return }
+        }
+    }
+    if clocks_pair(r.source, r.target) {
+        if id < 0 || id >= (if r.source == 774 { 115 } else { 117 }) { r.bad = true; return }
+        if r.source == 774 { replace_id(r, start, shift(&CLOCKS_PARTICLE_TYPE_UP, id)) } else {
+            replace_id(r, start, shift(&CLOCKS_PARTICLE_TYPE_DOWN, id))
+            if id == 50 || id == 51 { return }
+            if id > 51 { id -= 2 }
+        }
+    } else if r.source >= 775 {
+        if id < 0 || id >= (if r.source == 775 { 117 } else if r.source == 776 { 125 } else { 128 }) {
+            r.bad = true
+            return
+        }
+        let common = if r.source == 775 { shift(&SULFUR_PARTICLE_TYPE_UP, id) } else if r.source == 777 { shift(&POPLAR_PARTICLE_TYPE_DOWN, id) } else { id }
+        let mapped = if r.target == 775 { shift(&SULFUR_PARTICLE_TYPE_DOWN, common) } else if r.target == 777 { shift(&POPLAR_PARTICLE_TYPE_UP, common) } else { common }
+        replace_id(r, start, mapped)
+        if r.source >= 776 && common >= 7 && common <= 10 {
+            let p = r.at
+            skip(r, if common == 7 || common == 10 { 4 } else { 8 })
+            if r.target == 775 { replace(r, p, &[]) }
+            return
+        }
+        if r.source >= 776 { id = shift(&SULFUR_PARTICLE_TYPE_DOWN, common) }
+        if id == 50 || id == 51 { return }
+        if id > 51 { id -= 2 }
+    }
+    if id < 0 || id >= (if r.source >= 773 { 115 } else { 114 }) {
+        r.bad = true
+        return
+    }
+    if r.source >= 773 {
+        if id == 5 {
+            // Copper fire has no options. Use the blue soul fire stand-in.
+            if r.target < 773 { replace_id(r, start, 39) }
+            return
+        }
+        if r.target < 773 && id > 5 { replace_id(r, start, id - 1) }
+        if id == 8 || id == 42 || id == 16 || id == 46 {
+            let p = r.at
+            skip(r, if id == 8 || id == 42 { 4 } else { 8 })
+            if r.target < 773 { replace(r, p, &[]) }
+            return
+        }
+        if id > 5 { id -= 1 }
+    } else if r.target >= 773 && id >= 5 {
+        replace_id(r, start, id + 1)
+        if id == 7 { replace(r, r.at, &[63, 128, 0, 0]) }
+        if id == 41 { replace(r, r.at, &[255, 255, 255, 255]) }
+        if id == 15 || id == 45 { replace(r, r.at, &[255, 255, 255, 255, 63, 128, 0, 0]) }
+    }
+    match id {
+        1 | 2 | 28 | 108 | 112 => { let _ = registry_id(r, Registry.BlockState) }
+        102 => { let _ = vint(r) }
+        13 => skip(r, 8),
+        14 => skip(r, 12),
+        20 | 35 | 37 => skip(r, 4),
+        46 => if clocks_pair(r.source, r.target) { clocks_template(r, 0) } else if r.source >= 775 { stack_template(r, 0) } else { stack(r, false, 0) },
+        47 => {
+            match vint(r) {
+                0 => skip(r, 8),
+                1 => {
+                    let _ = vint(r)
+                    skip(r, 4)
+                }
+                _ => { r.bad = true }
+            }
+            let _ = vint(r)
+        }
+        48 => {
+            skip(r, 28)
+            let _ = vint(r)
+        }
+        _ => if id < 0 || id >= 114 { r.bad = true },
+    }
+}
+
+#[recursive(max_depth = 40)]
+fn display(r: &mut Reader, depth: usize) {
+    if depth >= 32 || r.bad {
+        r.bad = true
+        return
+    }
+    let start = r.at
+    var kind = vint(r)
+    let clocks = clocks_pair(r.source, r.target)
+    if clocks {
+        if r.source == 774 {
+            if kind < 0 || kind > 7 { r.bad = true; return }
+            replace_id(r, start, if kind < 2 { kind } else if kind < 5 { kind + 2 } else { kind + 3 })
+        } else if kind == 2 || kind == 3 || kind == 7 {
+            // Decorated displays have no older equivalent. Keep the
+            // underlying item, or the target of a dye application.
+            replace(r, start, &[])
+            if kind == 7 {
+                let p = r.at
+                let outer = r.suppress
+                r.suppress = true
+                display(r, depth + 1)
+                r.suppress = outer
+                replace(r, p, &[])
+            }
+            display(r, depth + 1)
+            if kind == 3 {
+                let p = r.at
+                let raw = vint(r)
+                if raw < 0 || raw >= 110 { r.bad = true }
+                replace(r, p, &[])
+            }
+            return
+        } else {
+            if kind < 0 || kind > 10 { r.bad = true; return }
+            kind = if kind < 2 { kind } else if kind < 7 { kind - 2 } else { kind - 3 }
+            replace_id(r, start, kind)
+        }
+    } else if r.source >= 775 {
+        match kind {
+            0 | 1 => {}
+            2 => display(r, depth + 1),
+            3 => {
+                display(r, depth + 1)
+                if component_id(r) < 0 { r.bad = true }
+            }
+            4 => item_id(r),
+            5 => stack_template(r, depth + 1),
+            6 => if r.source == 777 {
+                let pos = r.at
+                let direct = vint(r)
+                if direct == 0 {
+                    replace(r, pos, &[])
+                    let _ = string(r)
+                } else if direct < 0 || direct - 1 > (r.end - r.at) as i32 { r.bad = true } else {
+                    // A direct holder set is a composite of item displays.
+                    flush_to(r, start)
+                    r.out.push(10)
+                    wire.put_varint(r.out, direct - 1)
+                    r.mark = r.at
+                    for _i in 0..(direct - 1) as usize {
+                        flush_to(r, r.at)
+                        r.out.push(4)
+                        item_id(r)
+                        if r.bad { return }
+                    }
+                }
+            } else {
+                if r.target == 777 { replace(r, r.at, &[0]) }
+                let _ = string(r)
+            },
+            7 | 8 | 9 => {
+                display(r, depth + 1)
+                display(r, depth + 1)
+                if kind == 8 { trim_pattern(r) }
+            }
+            10 => { for _i in 0..count(r) {
+                display(r, depth + 1)
+                if r.bad { return }
+            } }
+            _ => { r.bad = true }
+        }
+        return
+    }
+    match kind {
+        0 | 1 => {}
+        2 => item_id(r),
+        3 => if clocks { clocks_template(r, depth + 1) } else { stack(r, false, depth + 1) },
+        4 => { let _ = string(r) }
+        5 | 6 => {
+            let trim = kind == 5
+            display(r, depth + 1)
+            display(r, depth + 1)
+            if trim && spring_pair(r.source, r.target) {
+                let p = r.at
+                let outer = r.suppress
+                r.suppress = true
+                if r.source == 769 { display(r, depth + 1) } else { trim_pattern(r) }
+                r.suppress = outer
+                replace(r, p, &[if r.target == 770 { 1 } else { 0 }])
+            } else if trim { trim_pattern(r) }
+        }
+        7 => { for _i in 0..count(r) {
+            display(r, depth + 1)
+            if r.bad { return }
+        } }
+        _ => { r.bad = true }
+    }
+}
+
+fn recipe(r: &mut Reader) {
+    let kind = vint(r)
+    match kind {
+        0 | 1 => {
+            if kind == 1 {
+                let _ = vint(r)
+                let _ = vint(r)
+            }
+            for _i in 0..count(r) {
+                display(r, 0)
+                if r.bad { return }
+            }
+            display(r, 0)
+            display(r, 0)
+        }
+        2 => {
+            for _i in 0..4 { display(r, 0) }
+            let _ = vint(r)
+            skip(r, 4)
+        }
+        3 => { for _i in 0..3 { display(r, 0) } }
+        4 => { for _i in 0..5 { display(r, 0) } }
+        _ => { r.bad = true }
+    }
+}
+
+fn equipment(r: &mut Reader) {
+    loop {
+        let part = byte(r)
+        stack(r, false, 0)
+        if r.bad || part & 128 == 0 { return }
+    }
+}

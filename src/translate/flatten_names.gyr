@@ -1,0 +1,24 @@
+// Vanilla 1.12 recipes presented in the 1.13 wire format, the tag set,
+// command root and bidirectional indexes for named registries.
+const FLATTEN_NAMES: [u8] = comptime io.read_bytes("data/translation/flatten_legacy.nbt")
+
+const FLATTEN_RECIPES: FlattenRange = FlattenRange { base: 21, n: 37271 }
+const FLATTEN_INITIAL_TAGS: FlattenRange = FlattenRange { base: 37315, n: 2337 }
+const FLATTEN_COMMANDS: FlattenRange = FlattenRange { base: 39671, n: 51 }
+const FLATTEN_OLD_RECIPES: FlattenRange = FlattenRange { base: 39741, n: 443 }
+const FLATTEN_NEW_RECIPES: FlattenRange = FlattenRange { base: 48830, n: 443 }
+const FLATTEN_RESULTS: FlattenRange = FlattenRange { base: 57872, n: 443 }
+const FLATTEN_LEGACY_BLOCK: FlattenRange = FlattenRange { base: 58774, n: 256 }
+const FLATTEN_LEGACY_ITEM: FlattenRange = FlattenRange { base: 63427, n: 2268 }
+const FLATTEN_LEGACY_ENTITY: FlattenRange = FlattenRange { base: 81777, n: 201 }
+const FLATTEN_LEGACY_CUSTOM: FlattenRange = FlattenRange { base: 83683, n: 52 }
+const FLATTEN_ENCHANTS: FlattenRange = FlattenRange { base: 84886, n: 34 }
+const FLATTEN_MODERN_ITEMS: FlattenRange = FlattenRange { base: 85450, n: 785 }
+const FLATTEN_MODERN_BLOCKS: FlattenRange = FlattenRange { base: 100773, n: 593 }
+
+static FLATTEN_SOUND_NAMES: [FlattenRange; 4] = [
+    FlattenRange { base: 112823, n: 549 },
+    FlattenRange { base: 127727, n: 662 },
+    FlattenRange { base: 146068, n: 662 },
+    FlattenRange { base: 164409, n: 795 },
+]

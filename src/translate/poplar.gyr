@@ -1,0 +1,267 @@
+use wire
+
+fn poplar_wire_id(id: i32) -> i32 {
+    if id < 37 { id } else if id < 82 { id + 1 } else if id < 121 { id + 2 } else { id + 3 }
+}
+
+// BitSet.toLongArray encodes a big-endian word at a time. BitSet.toByteArray
+// transmits low bytes first, omitting trailing zeroes. This applies both
+// to light masks and to the unsigned filter mask after a signed chat body.
+fn poplar_mask(r: &mut Reader) {
+    flush_to(r, r.at)
+    let n = count(r, 4096)
+    let pos = r.at
+    if r.target == 777 {
+        skip(r, n * 8)
+        if r.bad { return }
+        var used = n * 8
+        while used != 0 && r.bytes[pos + ((used - 1) ^ 7)] == 0 { used -= 1 }
+        wire.put_varint(r.out, used as i32)
+        for i in 0..used { r.out.push(r.bytes[pos + (i ^ 7)]) }
+    } else {
+        skip(r, n)
+        if r.bad { return }
+        var used = n
+        while used != 0 && r.bytes[pos + used - 1] == 0 { used -= 1 }
+        let words = (used + 7) / 8
+        wire.put_varint(r.out, words as i32)
+        for i in 0..(words * 8) {
+            let index = i ^ 7
+            r.out.push(if index < used { r.bytes[pos + index] } else { 0 })
+        }
+    }
+    r.mark = r.at
+}
+
+fn poplar_light(r: &mut Reader) {
+    for _i in 0..4 { poplar_mask(r) }
+    for _i in 0..2 {
+        for _j in 0..count(r, 258) {
+            let length = count(r, 2048)
+            if length != 2048 { r.bad = true }
+            skip(r, length)
+            if r.bad { return }
+        }
+    }
+}
+
+fn poplar_filter(r: &mut Reader) {
+    let _ = vint(r)
+    skip(r, 16)
+    let _ = vint(r)
+    if flag(r) { skip(r, 256) }
+    let _ = string(r, 256)
+    skip(r, 16)
+    for _i in 0..count(r, 20) {
+        if vint(r) == 0 { skip(r, 256) }
+        if r.bad { return }
+    }
+    if flag(r) { nbt(r) }
+    let filter = vint(r)
+    if filter == 2 { poplar_mask(r) } else if filter != 0 && filter != 1 { r.bad = true }
+    r.at = r.end
+}
+
+fn poplar_map(r: &mut Reader) {
+    let _ = vint(r)
+    skip(r, 1)
+    let _ = flag(r)
+    if flag(r) {
+        for _i in 0..count(r) {
+            let pos = r.at
+            let icon = vint(r)
+            if icon < 0 || icon >= 40 { r.bad = true }
+            if r.source == 777 { replace_id(r, pos, shift(&POPLAR_MAP_DECORATION_TYPE_DOWN, icon)) }
+            skip(r, 3)
+            if flag(r) { nbt(r) }
+            if r.bad { return }
+        }
+    }
+    r.at = r.end
+}
+
+fn poplar_animate(r: &mut Reader, swing: bool) {
+    let raw = vint(r)
+    let entity = if r.source == 775 && raw == 0 { ZERO_ENTITY } else { raw }
+    var action: u8 = 0
+    if swing {
+        let hand = vint(r)
+        let animation = vint(r)
+        let _ = vint(r)
+        if hand < 0 || hand > 1 { r.bad = true }
+        r.mark = r.at
+        if animation == 0 { return }
+        action = if hand == 0 { 0 } else { 3 }
+    } else {
+        action = byte(r)
+        r.mark = r.at
+        if r.target == 777 {
+            if action == 0 || action == 3 {
+                r.out.push(123)
+                wire.put_varint(r.out, entity)
+                r.out.extend(&[if action == 0 { 0 } else { 1 }, 1, 6])
+                return
+            }
+            if action == 2 { action = 0 } else if action == 4 || action == 5 { action -= 3 } else { return }
+        } else if action == 0 { action = 2 } else if action <= 2 { action += 3 } else { return }
+    }
+    r.out.push(2)
+    wire.put_varint(r.out, entity)
+    r.out.push(action)
+}
+
+fn poplar_event(r: &mut Reader, cuts: &mut [usize; >..]) {
+    let id = int32(r)
+    let position = block_position(r)
+    let raw = int32(r)
+    let global = flag(r)
+    if !done(r) { return }
+    r.mark = r.at
+    if r.source == 777 && (id == 1053 || id == 1054 || id >= 2015 && id <= 2020) { return }
+    let block = id == 2001 || id == 2014 || id == 3008
+    let data = if block { remap(r, Registry.BlockState, raw) } else { raw }
+    if block && data < 0 {
+        r.bad = true
+        return
+    }
+    r.out.push(if r.target == 777 { 47 } else { 46 })
+    put_bits(r.out, if id == 2014 && r.source == 777 { 2001 } else { id as u32 })
+    r.out.extend(&r.bytes[4..12])
+    put_bits(r.out, data as u32)
+    r.out.push(if global { 1 } else { 0 })
+    if r.target == 777 && (id == 2002 || id == 2007) {
+        cuts.push(r.out.len())
+        r.out.push(47)
+        put_bits(r.out, if id == 2002 { 1053 } else { 1054 })
+        r.out.extend(&r.bytes[4..12])
+        r.out.extend(&[0, 0, 0, 0, 0])
+    } else if r.target == 777 && id == 3003 {
+        cuts.push(r.out.len())
+        r.out.push(119)
+        wire.put_varint(r.out, 844)
+        r.out.push(4)
+        let bits = position as i64
+        put_bits(r.out, ((bits >> 38) * 8 + 4) as u32)
+        put_bits(r.out, (((bits << 52) >> 52) * 8 + 4) as u32)
+        put_bits(r.out, (((bits << 26) >> 38) * 8 + 4) as u32)
+        r.out.extend(&[63, 128, 0, 0, 63, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+}
+
+fn poplar_brew(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    let menu = vint(r)
+    let slot = int16(r)
+    skip(r, 2)
+    if !done(r) { return }
+    r.mark = r.at
+    if r.source == 777 && t.brew == menu && slot >= 2 { return }
+    r.out.push(19)
+    r.out.extend(r.bytes)
+    if t.brew == menu && t.send_brew {
+        t.send_brew = false
+        for i in 0..2 {
+            cuts.push(r.out.len())
+            r.out.push(19)
+            wire.put_varint(r.out, menu)
+            if i == 0 { r.out.extend(&[0, 2, 1, 144]) } else { r.out.extend(&[0, 3, 0, 20]) }
+        }
+    }
+}
+
+// 26.3 puts the variable-length particle before the position and replaces
+// the older single speed with three components. Reserve the older header
+// before converting the options, whose block or item IDs can change width.
+fn poplar_particles(r: &mut Reader) {
+    let newer = r.source == 777
+    let dest = r.out.len()
+    if newer {
+        for _i in 0..46 { r.out.push(0) }
+        particle(r)
+        flush_to(r, r.at)
+    }
+    let flags = r.at
+    let _ = flag(r)
+    let _ = flag(r)
+    skip(r, 36) // three doubles for the position, three floats for the spread
+    let speed = r.at
+    var scalar = int32(r)
+    if newer {
+        for _i in 0..2 {
+            let component = int32(r)
+            if float_value(component) > float_value(scalar) { scalar = component }
+        }
+        let amount = vint(r)
+        let mode = vint(r)
+        if !done(r) || amount < 0 || mode < 0 || mode > 2 { r.bad = true; return }
+        for i in 0..38 { r.out[dest + i] = r.bytes[flags + i] }
+        for i in 0..4 {
+            let shift = ((3 - i) * 8) as u32
+            r.out[dest + 38 + i] = ((scalar as u32) >> shift) as u8
+            r.out[dest + 42 + i] = ((amount as u32) >> shift) as u8
+        }
+        r.mark = r.at
+    } else {
+        let amount = int32(r)
+        if r.bad { return }
+        r.mark = r.at
+        particle(r)
+        if !done(r) { r.bad = true; return }
+        flush_to(r, r.at)
+        r.out.extend(&r.bytes[flags..speed])
+        for _i in 0..3 { put_bits(r.out, scalar as u32) }
+        wire.put_varint(r.out, amount.max(0))
+        r.out.push(0) // default randomization
+    }
+}
+
+fn poplar_play(t: &mut State, r: &mut Reader, id: i32, sent: i32, cuts: &mut [usize; >..]) {
+    match id {
+        2 => return poplar_animate(r, sent == 123),
+        19 => return poplar_brew(t, r, cuts),
+        46 => return poplar_event(r, cuts),
+        53 | 54 | 56 => return poplar_movement(r, id, cuts),
+        _ => {}
+    }
+    wire.put_varint(r.out, if r.target == 777 { poplar_wire_id(id) } else { id })
+    match id {
+        16 => commands(r),
+        17 => {
+            let _ = vint(r)
+            t.brew = -1
+            t.send_brew = false
+        }
+        35 => poplar_sync(r),
+        38 => {
+            let event = byte(r)
+            let value = float_value(int32(r))
+            if event == 3 && value >= 0.0 && value <= 3.0 {
+                t.mode = (value + 0.5) as u8
+                if t.mode == 1 { t.hit_delay = 0 }
+            }
+        }
+        47 => poplar_particles(r),
+        48 => {
+            let _ = vint(r)
+            let _ = vint(r)
+            poplar_light(r)
+        }
+        51 => poplar_map(r),
+        59 => {
+            let menu = vint(r)
+            let kind = vint(r)
+            t.brew = if kind == 11 { menu } else { -1 }
+            t.send_brew = kind == 11 && r.target == 777
+            nbt(r)
+        }
+        60 => {
+            skip(r, 8)
+            let pos = r.at
+            if r.source == 777 {
+                let side = vint(r)
+                replace_id(r, pos, if side == 1 { 1 } else { 0 })
+            } else { let _ = flag(r) }
+        }
+        65 => poplar_filter(r),
+        _ => { r.bad = true }
+    }
+}

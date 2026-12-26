@@ -849,45 +849,5 @@
     "checksum": "7c4e7d61ee31f83faa578b9969f12c29c74281a4129f6aefea0bd8de309a4226",
     "filename": "pumpkin-0.2.0-macos-arm64",
     "java": 25
-  },
-  "spigot-1.12.2": {
-    "version": "1.12.2",
-    "protocol": 340,
-    "build": "buildtools",
-    "url": "https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar",
-    "filename": "spigot-1.12.2.jar",
-    "java": 8
-  },
-  "spigot-1.16.5": {
-    "version": "1.16.5",
-    "protocol": 754,
-    "build": "buildtools",
-    "url": "https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar",
-    "filename": "spigot-1.16.5.jar",
-    "java": 8
-  },
-  "spigot-1.20.4": {
-    "version": "1.20.4",
-    "protocol": 765,
-    "build": "buildtools",
-    "url": "https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar",
-    "filename": "spigot-1.20.4.jar",
-    "java": 17
-  },
-  "spigot-1.21.11": {
-    "version": "1.21.11",
-    "protocol": 774,
-    "build": "buildtools",
-    "url": "https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar",
-    "filename": "spigot-1.21.11.jar",
-    "java": 21
-  },
-  "spigot-26.3": {
-    "version": "26.3",
-    "protocol": 777,
-    "build": "buildtools",
-    "url": "https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar",
-    "filename": "spigot-26.3.jar",
-    "java": 25
   }
 }

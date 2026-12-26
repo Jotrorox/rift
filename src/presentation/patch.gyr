@@ -1,0 +1,92 @@
+// Merge into an isolated copy of the active menu. Crucially, a rejected
+// patch leaves the visible items, state ID and callback table unchanged.
+use encoding.json
+use lua
+use lua.HostValue
+
+fn copy_fields(m: &mut lua.VM, source: HostValue, destination: HostValue, skip_slots: bool) -> Result<bool, lua.Error> {
+    if !table(m, source) || !table(m, destination) { return Ok(false) }
+    var at = HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, source, at)? {
+        at = key
+        let name = match lua.value_bytes(m, key) { Ok(k) => k, Err(_) => return Ok(false) }
+        if skip_slots && (equal(name, "slot") || equal(name, "slots")) { continue }
+        lua.table_set(m, destination, key, value)?
+    }
+    Ok(true)
+}
+
+// Coalesce explicit placements by identity. A thousand changes to one
+// position still leave one placement in the saved definition. An explicit
+// empty cell shadows its layout even when a later patch changes the key.
+fn merge_slots(m: &mut lua.VM, def: HostValue, patch: HostValue, n: usize) -> Result<bool, lua.Error> {
+    var cells: [HostValue; 54] = [HostValue.Nil; 54]
+    if !explicit_slots(m, def, n, &mut cells, true)? || !explicit_slots(m, patch, n, &mut cells, true)? { return Ok(false) }
+    let slots = lua.new_table(m)?
+    var count: i64 = 0
+    for i in 0..n {
+        let v = cells[i]
+        if absent(v) { continue }
+        let item = lua.new_table(m)?
+        if !copy_fields(m, v, item, true)? { return Ok(false) }
+        let positions = lua.new_table(m)?
+        var entries: i64 = 0
+        for j in i..n {
+            if lua.same_value(m, cells[j], v)? {
+                entries += 1
+                lua.table_set(m, positions, HostValue.Integer(entries), HostValue.Integer(j as i64))?
+                cells[j] = HostValue.Nil
+            }
+        }
+        lua.set_field(m, item, "slots", positions)?
+        count += 1
+        lua.table_set(m, slots, HostValue.Integer(count), item)?
+    }
+    lua.set_field(m, def, "slots", slots)?
+    Ok(true)
+}
+
+fn patch_menu(m: &mut lua.VM, slot: usize, id: &[u8], raw: HostValue) -> Result<bool, lua.Error> {
+    if !owns_screen(slot) { return Ok(false) }
+    let s = &SCREENS[OPEN[slot] - 1]
+    if !s.menu || !equal(value_part(s, s.id), id) { return Ok(false) }
+    let patch = screen_table(m, raw)?
+    if !fields(m, patch, &["title", "text", "typing", "state", "keys", "slots"])? { return Ok(false) }
+    let data = match json.parse(&s.definition, &mut NODES) { Ok(root) => root, Err(_) => return Ok(false) }
+    let def = as_lua(m, data, 0)?
+    if !table(m, def) { return Ok(false) }
+    var reopen = false
+    let keys: [&[u8]; 4] = ["title", "text", "typing", "state"]
+    for i in 0..4 {
+        let item = lua.get_field(m, patch, keys[i])?
+        if !absent(item) {
+            if i < 2 { reopen = true }
+            lua.set_field(m, def, keys[i], item)?
+        } else if i == 1 && s.anvil {
+            let current = lua.new_string(m, &s.text)?
+            lua.set_field(m, def, keys[i], current)?
+        }
+    }
+    let changed = lua.get_field(m, patch, "keys")?
+    if !absent(changed) {
+        let old = lua.get_field(m, def, "keys")?
+        let target = if absent(old) { lua.new_table(m)? } else { old }
+        if !copy_fields(m, changed, target, false)? { return Ok(false) }
+        lua.set_field(m, def, "keys", target)?
+    }
+    if !absent(lua.get_field(m, patch, "slots")?) && !merge_slots(m, def, patch, s.buttons.len())? { return Ok(false) }
+    prepare_screen(slot, m, def, true, true, reopen)
+}
+
+pub fn update_menu(m: &mut lua.VM, slot: usize, id: &[u8], patch: &[u8]) -> bool {
+    if patch.len() > BODY_LIMIT { return false }
+    let root = match json.parse(patch, &mut NODES) { Ok(v) => v, Err(_) => return false }
+    if !root.is_object() { return false }
+    let mark = lua.value_mark(m)
+    let ok = match as_lua(m, root, 0) {
+        Ok(v) => patch_menu(m, slot, id, v).unwrap_or(false),
+        Err(_) => false,
+    }
+    let _ = lua.release_values(m, mark)
+    ok
+}

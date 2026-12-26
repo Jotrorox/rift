@@ -1,0 +1,55 @@
+use component_io as ipc
+use config
+
+#[test]
+fn component_messages_round_trip_binary_and_wide_values() {
+    var frame = ipc.EMPTY
+    ipc.start(&mut frame, ipc.CALL)
+    ipc.put(&mut frame, ipc.BUS as u8)
+    ipc.wide(&mut frame, 0xabcdef0123456789)
+    ipc.number(&mut frame, 0x80818283)
+    ipc.bytes(&mut frame, "utf8 ✓")
+    ipc.bytes(&mut frame, &[0, 0xff, 0, 1, 0])
+    ipc.bytes(&mut frame, "")
+    assert(ipc.finish(&mut frame))
+    assert(ipc.size(&frame) == frame.end - 2)
+    var r = ipc.reader()
+    assert(ipc.byte(&frame, &mut r) == ipc.CALL)
+    assert(ipc.byte(&frame, &mut r) == ipc.BUS as u8)
+    assert(ipc.read_wide(&frame, &mut r) == 0xabcdef0123456789)
+    assert(ipc.read_number(&frame, &mut r) == 0x80818283)
+    assert(config.equal(ipc.read(&frame, &mut r), "utf8 ✓"))
+    assert(config.equal(ipc.read(&frame, &mut r), &[0, 0xff, 0, 1, 0]))
+    assert(!ipc.done(&frame, &r))
+    assert(ipc.read(&frame, &mut r).len() == 0)
+    assert(ipc.done(&frame, &r))
+    let _ = ipc.byte(&frame, &mut r)
+    assert(!ipc.done(&frame, &r))
+}
+
+#[test]
+fn component_messages_reject_truncation_overflow_and_trailing_fields() {
+    var frame = ipc.EMPTY
+    ipc.start(&mut frame, ipc.SERVICE)
+    ipc.bytes(&mut frame, "five!")
+    assert(ipc.finish(&mut frame))
+    var r = ipc.reader()
+    assert(ipc.byte(&frame, &mut r) == ipc.SERVICE)
+    frame.end -= 1
+    assert(ipc.read(&frame, &mut r).len() == 0)
+    assert(!ipc.done(&frame, &r))
+    ipc.start(&mut frame, ipc.SERVICE)
+    let bytes: [u8; 65532] = [1; 65532]
+    ipc.bytes(&mut frame, &bytes)
+    assert(ipc.finish(&mut frame))
+    assert(ipc.size(&frame) == ipc.LIMIT)
+    ipc.put(&mut frame, 0)
+    assert(!ipc.finish(&mut frame))
+    ipc.start(&mut frame, ipc.REPLY)
+    ipc.put(&mut frame, 1)
+    ipc.bytes(&mut frame, &bytes)
+    assert(!ipc.finish(&mut frame))
+    ipc.start(&mut frame, ipc.STOP)
+    assert(ipc.finish(&mut frame))
+    assert(ipc.size(&frame) == 1)
+}

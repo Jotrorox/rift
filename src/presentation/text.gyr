@@ -1,0 +1,257 @@
+// The Lua binding uses explicit forms for styled text. Bare text stays plain.
+// Keep the language key until delivery so a single broadcast can be localized
+// independently for each connected player.
+use encoding.json
+use str
+use str.utf8
+use wire
+
+fn identifier(s: &[u8], max: usize) -> bool {
+    if s.len() == 0 || s.len() > max { return false }
+    for c in s {
+        if c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c >= b'0' && c <= b'9' { continue }
+        if c != 95 && c != 45 && c != 46 && c != 58 && c != 47 { return false }
+    }
+    true
+}
+
+fn locale(lang: &[u8]) -> [u8; ..32] {
+    var out: [u8; ..32] = []
+    if lang.len() > 32 { return out }
+    for c in lang {
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            out.push(lower(c))
+        } else if c == 95 || c == 45 {
+            out.push(95)
+        } else {
+            out.clear()
+            return out
+        }
+    }
+    out
+}
+
+fn lookup(cfg: &Settings, key: &[u8], lang: &[u8]) -> Option<Part> {
+    let want = locale(lang)
+    let generic = &want[0..str.find(&want, 95).unwrap_or(want.len())]
+    let fallback = view(cfg, cfg.default_lang)
+    var rank: u8 = 0
+    var best: Option<Part> = None
+    for msg in cfg.messages {
+        if !equal(key, view(cfg, msg.key)) { continue }
+        let entry = view(cfg, msg.lang)
+        let score: u8 = if want.len() > 0 && equal(entry, &want) { 4 } else if generic.len() > 0 && equal(entry, generic) { 3 } else if equal(entry, fallback) { 2 } else if entry.len() == 0 { 1 } else { 0 }
+        if score > rank {
+            best = Some(msg.text)
+            rank = score
+        }
+    }
+    best
+}
+
+fn escape_arg(out: &mut [u8; >..], s: &[u8]) {
+    for c in s {
+        if c == b'<' || c == 92 { out.push(92) }
+        out.push(c)
+    }
+}
+
+// Arguments occupy NUL-delimited key/value pairs. They are always text, not
+// fragments of markup, and substitution never visits the result again.
+fn substitute(out: &mut [u8; >..], source: &[u8], args: &[u8]) -> bool {
+    var i: usize = 0
+    while i < source.len() {
+        if out.len() > 32767 { return false }
+        let c = source[i]
+        i += 1
+        if c == 92 && i < source.len() {
+            out.push(92)
+            out.push(source[i])
+            i += 1
+            continue
+        }
+        if c != b'<' { out.push(c); continue }
+        let end = match tag_end(source, i) { Some(j) => j, None => { out.push(c); continue } }
+        let name = &source[i..end]
+        var found = false
+        var k: usize = 0
+        while k < args.len() {
+            let sep = match str.find_from(args, 0, k) { Some(m) => m, None => return false }
+            let last = str.find_from(args, 0, sep + 1).unwrap_or(args.len())
+            if equal(name, &args[k..sep]) {
+                escape_arg(out, &args[sep + 1..last])
+                found = true
+                break
+            }
+            k = last + 1
+        }
+        if !found { out.extend(&source[i - 1..end + 1]) }
+        i = end + 1
+    }
+    out.len() <= 32767
+}
+
+fn message(out: &mut [u8; >..], cfg: &Settings, request: &[u8], protocol: i32, lang: &[u8], as_legacy: bool) -> bool {
+    let n = str.find(request, 0).unwrap_or(request.len())
+    let key = &request[0..n]
+    let p = match lookup(cfg, key, lang) { Some(p) => p, None => return false }
+    let template = view(cfg, p)
+    if n == request.len() { return styled(out, cfg, template, protocol, true, as_legacy) }
+    var filled: [u8; >..] = []
+    if !substitute(&mut filled, template, &request[n + 1..request.len()]) { return false }
+    styled(out, cfg, &filled, protocol, true, as_legacy)
+}
+
+fn plain_json(out: &mut [u8; >..], s: &[u8]) {
+    out.extend("{\"text\":")
+    quote(out, s)
+    out.push(b'}')
+}
+
+fn valid_json(root: json.Value) -> bool {
+    root.is_string() || root.is_array() && root.len() > 0 || root.is_object() &&
+        (root.has("text") || root.has("translate") || root.has("keybind") || root.has("selector") ||
+            root.has("score") || root.has("nbt") || root.has("object"))
+}
+
+#[recursive(max_depth = 40)]
+fn flatten_json(out: &mut [u8; >..], v: json.Value, parent: Decor, prev: &mut Decor, colorize: bool, depth: usize) -> bool {
+    if depth >= 32 { return false }
+    var s = parent
+    if v.is_object() {
+        if let Some(name) = v.get("color").as_str() { s.rgb = color(name).unwrap_or(AUTO) }
+        for i in 0..5 {
+            if let Some(on) = v.get(DECOR[i]).as_bool() {
+                let b: u8 = 1 << i
+                s.yes = (s.yes & ~b) | (if on { b } else { 0 })
+            }
+        }
+    }
+    let text = if v.is_object() {
+        if v.has("text") { v.get("text") } else if v.has("fallback") { v.get("fallback") } else { v.get("translate") }
+    } else { v }
+    if let Some(literal) = text.text(&mut ESCAPES) {
+        if literal.len() != 0 {
+            if colorize { legacy_style(out, prev, s) }
+            out.extend(literal)
+        }
+    }
+    let nested = if v.is_array() { v } else { v.get("extra") }
+    var parts = nested.iter()
+    while let Some(item) = parts.next() {
+        if !flatten_json(out, item, s, prev, colorize, depth + 1) { return false }
+    }
+    true
+}
+
+// as_legacy is for hover samples, the version name and pre-JSON item labels.
+fn render(out: &mut [u8; >..], cfg: &Settings, value: &[u8], protocol: i32, lang: &[u8], as_legacy: bool) -> bool {
+    if value.len() > LIMIT_TEXT || !utf8.valid(value) { return false }
+    if str.starts_with(value, "mini:") { return styled(out, cfg, &value[5..value.len()], protocol, true, as_legacy) }
+    if str.starts_with(value, "legacy:") { return styled(out, cfg, &value[7..value.len()], protocol, false, as_legacy) }
+    if str.starts_with(value, "message:") { return message(out, cfg, &value[8..value.len()], protocol, lang, as_legacy) }
+    if str.starts_with(value, "json:") {
+        let s = &value[5..value.len()]
+        let root = match json.parse(s, &mut NODES) { Ok(c) => c, Err(_) => return false }
+        if root.is_object() && root.has("plain") {
+            if root.len() != 1 { return false }
+            let raw = match root.get("plain").text(&mut ESCAPES) { Some(s) => s, None => return false }
+            if as_legacy { out.extend(raw) } else { plain_json(out, raw) }
+            return true
+        }
+        if root.is_object() && (root.has("mini") || root.has("message") || root.has("legacy")) {
+            return authored_json(out, cfg, root, protocol, lang, as_legacy)
+        }
+        if !valid_json(root) { return false }
+        if as_legacy {
+            var prev = UNSET
+            return flatten_json(out, root, UNSET, &mut prev, true, 0)
+        }
+        return vanilla(out, root, protocol, 0)
+    }
+    let s = if str.starts_with(value, "plain:") { &value[6..value.len()] } else { value }
+    if as_legacy { out.extend(s) } else { plain_json(out, s) }
+    true
+}
+
+fn put_literal(out: &mut [u8; >..], s: &[u8], nbt: bool) {
+    // Replace invalid or truncated UTF-8 rather than disconnecting a client.
+    let safe = &s[0..utf8.valid_up_to(s)]
+    if nbt {
+        out.push(8)
+        let n = utf8.valid_up_to(&safe[0..safe.len().min(32767)])
+        let _ = wire.mutf(out, &safe[0..n])
+    } else {
+        wire.put_text(out, safe, false)
+    }
+}
+
+pub fn put_text(out: &mut [u8; >..], value: &[u8], protocol: i32, nbt: bool, lang: &[u8]) {
+    if str.starts_with(value, "plain:") {
+        put_literal(out, &value[6..value.len()], nbt)
+        return
+    }
+    if str.starts_with(value, "mini:") || str.starts_with(value, "legacy:") ||
+        str.starts_with(value, "message:") || str.starts_with(value, "json:") {
+        var encoded: [u8; >..] = []
+        if render(&mut encoded, &CONFIGS[CURRENT], value, protocol, lang, false) && put_json(out, &encoded, nbt) { return }
+    }
+    put_literal(out, value, nbt)
+}
+
+pub fn put_message(out: &mut [u8; >..], key: &[u8], fallback: &[u8], protocol: i32, nbt: bool, lang: &[u8]) {
+    var encoded: [u8; >..] = []
+    if message(&mut encoded, &CONFIGS[CURRENT], key, protocol, lang, false) && put_json(out, &encoded, nbt) { return }
+    put_text(out, fallback, protocol, nbt, lang)
+}
+
+fn equal(a: &[u8], b: &[u8]) -> bool { str.cmp(a, b) == str.Ordering.Equal }
+
+// Same conversions for Lua and components. The caller collects JSON for
+// 204, unstyled text for 205, or section-sign formatting for 206.
+pub fn convert(value: &[u8], language: &[u8], kind: u32, out: &mut [u8; >..]) -> bool {
+    if kind < 204 || kind > 206 || language.len() > 0 && locale(language).len() == 0 { return false }
+    if kind != 205 { return render(out, &CONFIGS[CURRENT], value, 777, language, kind == 206) }
+    var rendered: [u8; >..] = []
+    if !render(&mut rendered, &CONFIGS[CURRENT], value, 777, language, false) { return false }
+    let root = match json.parse(&rendered, &mut NODES) { Ok(c) => c, Err(_) => return false }
+    var prev = UNSET
+    flatten_json(out, root, UNSET, &mut prev, false, 0)
+}
+
+// A component guest can send the same shorthand objects as Lua. Read
+// arguments before the template, since escaped JSON strings share scratch.
+fn authored_json(out: &mut [u8; >..], cfg: &Settings, root: json.Value, protocol: i32, lang: &[u8], as_legacy: bool) -> bool {
+    let kind: &[u8] = if root.has("mini") { "mini" } else if root.has("message") { "message" } else { "legacy" }
+    let has_args = root.has("args")
+    if root.len() != (if has_args { 2 } else { 1 }) { return false }
+    var args: [u8; >..] = []
+    if has_args {
+        let values = root.get("args")
+        if !values.is_object() || values.len() > 32 { return false }
+        var entries = values.iter()
+        while let Some(item) = entries.next() {
+            let key = match item.key().text(&mut ESCAPES) { Some(s) => s, None => return false }
+            if !identifier(key, 64) { return false }
+            if args.len() > 0 { args.push(0) }
+            args.extend(key)
+            args.push(0)
+            let raw = if item.is_number() { item.raw() } else {
+                match item.text(&mut ESCAPES) { Some(s) => s, None => return false }
+            }
+            if raw.len() > 2048 || str.find(raw, 0).is_some() { return false }
+            args.extend(raw)
+        }
+    }
+    let value = match root.get(kind).text(&mut ESCAPES) { Some(s) => s, None => return false }
+    let localized = equal(kind, "message")
+    let source = if localized {
+        let pos = match lookup(cfg, value, lang) { Some(p) => p, None => return false }
+        view(cfg, pos)
+    } else { value }
+    if equal(kind, "legacy") { return styled(out, cfg, source, protocol, false, as_legacy) }
+    if args.len() == 0 { return styled(out, cfg, source, protocol, true, as_legacy) }
+    var filled: [u8; >..] = []
+    if !substitute(&mut filled, source, &args) { return false }
+    styled(out, cfg, &filled, protocol, true, as_legacy)
+}

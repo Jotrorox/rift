@@ -1,0 +1,145 @@
+// Item compounds nested in shulker boxes carry item names. The ItemStack
+// codec uses numeric IDs only for the outer slot.
+use str
+
+fn flatten_inner_item(r: &mut Reader, entry: Field) {
+    let old = r.source == 340
+    let name = flatten_child(r, entry, "id")
+    let data = flatten_child(r, entry, "Damage")
+    let tag = flatten_child(r, entry, "tag")
+    let wear = flatten_child(r, tag, "Damage")
+    let raw = flatten_bare(field_text(r, name))
+    var damage = flatten_numeric(r, data)
+    var id = flatten_lookup(FLATTEN_LEGACY_ITEM, raw)
+    var mapped = flatten_variant(id, damage)
+    if !old {
+        mapped = flatten_lookup(FLATTEN_MODERN_ITEMS, raw)
+        let (base, variant) = flatten_data(mapped)
+        id = base
+        damage = if flatten_durable(id) { flatten_numeric(r, wear) } else { variant }
+    }
+    let display = if old { flatten_name(FLATTEN_MODERN_ITEMS, mapped) } else { flatten_name(FLATTEN_LEGACY_ITEM, id) }
+    if r.bad || display.len() == 0 { flatten_copy(r, entry); return }
+    tag_name(r.out, 8, "id")
+    flatten_name_tag(r.out, display)
+    if !old {
+        tag_name(r.out, 2, "Damage")
+        flatten_word(r.out, damage)
+    }
+    let moved = flatten_durable(id) && (wear.kind != 0 || old && damage != 0)
+    if moved && (old || !flatten_only(tag, wear)) {
+        tag_name(r.out, 10, "tag")
+        if old {
+            tag_name(r.out, 3, "Damage")
+            put_bits(r.out, damage as u32)
+        }
+        if tag.kind == 10 {
+            if wear.kind == 0 { r.out.extend(&r.bytes[tag.value..tag.stop]) } else {
+                r.out.extend(&r.bytes[tag.value..wear.start])
+                r.out.extend(&r.bytes[wear.stop..tag.stop])
+            }
+        } else { r.out.push(0) }
+    }
+    r.at = entry.value
+    while !r.bad && r.at < entry.stop {
+        let f = flatten_tag(r)
+        if f.kind == 0 { break }
+        if f.start == name.start || f.start == data.start || moved && f.start == tag.start { continue }
+        flatten_copy(r, f)
+    }
+    r.out.push(0)
+}
+
+fn flatten_dye(r: &mut Reader, f: Field) {
+    let n = flatten_numeric(r, f, -1)
+    if n < 0 || n > 15 { flatten_copy(r, f); return }
+    tag_name(r.out, 3, field_key(r, f))
+    put_bits(r.out, (15 - n) as u32)
+}
+
+fn flatten_pattern(r: &mut Reader, entry: Field) {
+    r.at = entry.value
+    while !r.bad && r.at < entry.stop {
+        let f = flatten_tag(r)
+        if f.kind == 0 { break }
+        if flatten_equal(field_key(r, f), "Color") { flatten_dye(r, f) } else { flatten_copy(r, f) }
+    }
+    r.out.push(0)
+}
+
+fn flatten_container(r: &mut Reader, f: Field, colors: bool) {
+    r.out.extend(&r.bytes[f.start..f.value])
+    r.at = f.value
+    while !r.bad && r.at < f.stop {
+        let child = flatten_tag(r)
+        if child.kind == 0 { break }
+        let name = field_key(r, child)
+        let items = flatten_equal(name, "Items")
+        if colors && flatten_equal(name, "Base") { flatten_dye(r, child) } else if child.kind == 9 && r.bytes[child.value] == 10 && (items || colors && flatten_equal(name, "Patterns")) {
+            r.at = child.value + 1
+            let n = int32(r)
+            if n < 0 { r.bad = true; return }
+            r.out.extend(&r.bytes[child.start..r.at])
+            for _i in 0..n {
+                let entry = flatten_list_entry(r)
+                if r.bad { return }
+                if items { flatten_inner_item(r, entry) } else { flatten_pattern(r, entry) }
+                r.at = entry.stop
+            }
+        } else { flatten_copy(r, child) }
+        r.at = child.stop
+    }
+    r.out.push(0)
+}
+
+fn flatten_old_block(key: &[u8]) -> i32 {
+    if key.len() > 0 && key.len() <= 3 {
+        var n: i32 = 0
+        for i in 0..key.len() {
+            if key[i] < b'0' || key[i] > b'9' { return flatten_lookup(FLATTEN_LEGACY_BLOCK, key) }
+            n = n * 10 + (key[i] - b'0') as i32
+        }
+        if n < 256 { return n }
+    }
+    flatten_lookup(FLATTEN_LEGACY_BLOCK, key)
+}
+
+fn flatten_targets(r: &mut Reader, f: Field) {
+    if r.bytes[f.value] != 8 { flatten_copy(r, f); return }
+    let old = r.source == 340
+    let table = if old { FLATTEN_MODERN_BLOCKS } else { FLATTEN_LEGACY_BLOCK }
+    r.at = f.value + 1
+    let size = int32(r)
+    if size < 0 { r.bad = true; return }
+    r.out.extend(&r.bytes[f.start..r.at])
+    let pos = r.out.len() - 4
+    var emitted: [bool; 593] = [false; 593]
+    var scanned: [bool; 256] = [false; 256]
+    var kept: usize = 0
+    for _i in 0..size {
+        let key = flatten_bare(nbt_string(r))
+        if r.bad { return }
+        let id = if old { flatten_old_block(key) } else { flatten_lookup(FLATTEN_MODERN_BLOCKS, key) }
+        if id < 0 { continue }
+        if old {
+            if scanned[id as usize] { continue }
+            scanned[id as usize] = true
+        }
+        let variants: usize = if old { 16 } else { 1 }
+        for d in 0..variants {
+            var next = flatten_map(r.source, FLATTEN_BLOCK, id)
+            if old {
+                let item = flatten_name(FLATTEN_MODERN_ITEMS, flatten_variant(id, d as i32))
+                let block = flatten_lookup(table, item)
+                if block >= 0 { next = block }
+            }
+            if next < 0 || next as usize >= table.n || emitted[next as usize] { continue }
+            let name = flatten_name(table, next)
+            if name.len() == 0 { continue }
+            flatten_name_tag(r.out, name)
+            emitted[next as usize] = true
+            kept += 1
+        }
+    }
+    flatten_length(r.out, pos, kept)
+}

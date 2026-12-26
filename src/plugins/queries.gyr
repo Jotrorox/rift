@@ -1,0 +1,98 @@
+use component_io as ipc
+use config
+use exec.event
+use permissions
+use players
+use presentation
+use str
+use str.utf8
+
+pub struct Ping { pub maintenance: bool, pub online: usize, pub maximum: usize }
+
+fn read_patch(f: &ipc.Frame, patch: &mut presentation.Override) -> bool {
+    var r = ipc.Reader { at: 8, bad: false }
+    let motd = ipc.read(f, &mut r)
+    let version = ipc.read(f, &mut r)
+    if motd.len() > 4096 || version.len() > 512 || !utf8.valid(motd) || !utf8.valid(version) { return false }
+    patch.motd.extend(motd)
+    patch.version.extend(version)
+    if ipc.byte(f, &mut r) == 1 { patch.protocol = Some(ipc.read_number(f, &mut r) as i32) }
+    if ipc.byte(f, &mut r) == 1 { patch.online = Some(ipc.read_number(f, &mut r)) }
+    if ipc.byte(f, &mut r) == 1 { patch.maximum = Some(ipc.read_number(f, &mut r)) }
+    patch.has_sample = ipc.byte(f, &mut r) == 1
+    if patch.has_sample {
+        let count = ipc.byte(f, &mut r) as usize
+        if count > 32 { return false }
+        for _n in 0..count {
+            let item = ipc.read(f, &mut r)
+            if item.len() == 0 || item.len() > 512 || !utf8.valid(item) { return false }
+            var line: [u8; ..512] = []
+            line.extend(item)
+            patch.sample.push(line)
+        }
+    }
+    let icon = ipc.read(f, &mut r)
+    if icon.len() > 49152 { return false }
+    patch.favicon.extend(icon)
+    ipc.done(f, &r)
+}
+
+pub async fn status(ctx: &Context, ping: &Ping, patch: &mut presentation.Override) -> bool {
+    let deadline = event.now() +% 250000
+    for i in 0..COUNT {
+        if !requested(i, ipc.STATUS) { continue }
+        let k = match await reserve(i, deadline) { Some(k) => k, None => continue }
+        let guard = Reservation { slot: k }
+        let f = &mut QUEUE[k]
+        ipc.start(f, ipc.CALL)
+        ipc.put(f, ipc.STATUS as u8)
+        ipc.bytes(f, &config.LISTENERS[ctx.listener].name)
+        ipc.number(f, ctx.protocol as u32)
+        ipc.bytes(f, config.trim_host(ctx.host))
+        ipc.bytes(f, ctx.ip)
+        ipc.bytes(f, server(ctx.target))
+        ipc.put(f, if ping.maintenance { 1 } else { 0 })
+        ipc.wide(f, presentation.visible_count(ping.online) as u64)
+        ipc.wide(f, ping.maximum as u64)
+        if !await answered(k, deadline) { close(guard); return false }
+        if REQUESTS[k].result.action == ipc.OVERRIDE {
+            let ok = read_patch(&QUEUE[k], patch)
+            close(guard)
+            return ok
+        }
+        close(guard)
+    }
+    false
+}
+
+fn read_choices(f: &ipc.Frame, result: &mut config.Suggestions) -> bool {
+    var r = ipc.Reader { at: 8, bad: false }
+    let n = ipc.byte(f, &mut r) as usize
+    if n > 32 { return false }
+    for _i in 0..n {
+        let text = ipc.read(f, &mut r)
+        if text.len() == 0 || text.len() > 64 || !utf8.valid(text) { return false }
+        var word: [u8; ..64] = []
+        for c in text {
+            if c <= 32 || c == 127 { return false }
+            word.push(c)
+        }
+        result.values.push(word)
+    }
+    ipc.done(f, &r)
+}
+
+pub async fn suggest(ctx: &Context, result: &mut config.Suggestions) {
+    let name = &ctx.line[0..str.find(ctx.line, b' ').unwrap_or(ctx.line.len())]
+    let registration = match command(name) { Some(j) => j, None => return }
+    let cmd = &COMMANDS[registration]
+    if cmd.info.suggest != config.Suggest.Dynamic { return }
+    if cmd.info.permission.len() > 0 && !permissions.has(ctx.name, &cmd.info.permission, server(players.SLOTS[ctx.slot].backend)) { return }
+    let deadline = event.now() +% 250000
+    let k = match await reserve(cmd.owner, deadline) { Some(k) => k, None => return }
+    let guard = Reservation { slot: k }
+    header(&mut QUEUE[k], ctx, &cmd.canonical)
+    if !await answered(k, deadline) { close(guard); return }
+    if REQUESTS[k].result.action == ipc.CHOICES && !read_choices(&QUEUE[k], result) { result.values.clear() }
+    close(guard)
+}

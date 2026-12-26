@@ -1,0 +1,78 @@
+// Adapt Rift's own Prometheus samples to JSON so the operator API and the
+// scraper report exactly the same counters and labels. Duration sums
+// can have a fractional part with up to six decimal places.
+use stats
+use str
+
+fn labels(text: &[u8], out: &mut [u8; >..]) -> bool {
+    var at: usize = 0
+    while at < text.len() {
+        let start = at
+        while at < text.len() && (str.is_alnum(text[at]) || text[at] == b'_') { at += 1 }
+        if at == start || at + 2 >= text.len() || text[at] != b'=' || text[at + 1] != b'"' { return false }
+        if start > 0 { out.push(b',') }
+        quote(out, &text[start..at])
+        out.push(b':')
+        at += 1
+        let first = at
+        at += 1
+        // The label writer escapes quotes, backslashes and newlines in the
+        // same way as JSON. Preserve these bytes, including escaped quotes.
+        while at < text.len() && text[at] != b'"' {
+            if text[at] == b'\\' { at += 1 }
+            at += 1
+        }
+        if at >= text.len() { return false }
+        at += 1
+        out.extend(&text[first..at])
+        if at == text.len() { break }
+        if text[at] != b',' { return false }
+        at += 1
+    }
+    true
+}
+
+fn sample(line: &[u8], out: &mut [u8; >..]) -> bool {
+    let (key, raw) = match str.rsplit_once(line, b' ') { Some(v) => v, None => return false }
+    let (whole, fraction) = match str.split_once(raw, b'.') {
+        Some((integer, digits)) => {
+            if digits.len() == 0 || digits.len() > 6 { return false }
+            for c in digits { if !str.is_digit(c) { return false } }
+            (integer, digits)
+        }
+        None => (raw, &raw[0..0]),
+    }
+    let value = match str.parse_u64(whole) { Some(v) => v, None => return false }
+    let end = str.find(key, b'{').unwrap_or(key.len())
+    out.extend("{\"metric\":")
+    quote(out, &key[0..end])
+    out.extend(",\"labels\":{")
+    if end < key.len() {
+        if key[key.len() - 1] != b'}' || !labels(&key[end + 1..key.len() - 1], out) { return false }
+    }
+    out.extend("},\"value\":")
+    str.push_u64(out, value)
+    if fraction.len() != 0 { out.push(b'.'); out.extend(fraction) }
+    out.push(b'}')
+    true
+}
+
+fn metrics_json(reply: &mut [u8; >..]) -> u16 {
+    var out: [u8; >..] = []
+    var text: [u8; >..] = []
+    stats.render(&mut text)
+    out.extend("{\"time\":")
+    str.push_u64(&mut out, timestamp())
+    out.extend(",\"samples\":[")
+    var lines = str.lines(&text)
+    var first = true
+    while let Some(line) = lines.next() {
+        if line.len() == 0 || line[0] == b'#' { continue }
+        if !first { out.push(b',') }
+        first = false
+        if !sample(line, &mut out) { return error(reply, 503, "Unknown metric format.") }
+    }
+    out.extend("]}")
+    reply.extend(&out)
+    200
+}

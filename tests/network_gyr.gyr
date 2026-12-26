@@ -1,0 +1,526 @@
+// Wire-format unit tests. tests/network_gyr.py exercises the actual sockets.
+use config
+use network
+use players
+use str
+use wire
+
+fn equal(a: &[u8], b: &[u8]) -> bool { str.cmp(a, b) == str.Ordering.Equal }
+
+fn command_packet(protocol: i32, packet: &[u8], expected: &[u8], acknowledgement: &[u8]) {
+    match network.inspect(protocol, packet, false) {
+        network.Incoming.Message(line) => {
+            assert(line.command)
+            assert(equal(&line.text, expected))
+            assert(equal(&line.ack, acknowledgement))
+        }
+        _ => assert(false),
+    }
+}
+
+fn forwarded(protocol: i32, packet: &[u8]) -> bool {
+    match network.inspect(protocol, packet, false) {
+        network.Incoming.Forward => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn legacy_slash_and_unsigned_command_packets() {
+    command_packet(47, &[1, 4, 47, 104, 117, 98], "hub", "")
+    command_packet(758, &[3, 4, 47, 104, 117, 98], "hub", "")
+    command_packet(766, &[4, 3, 104, 117, 98], "hub", "")
+    command_packet(777, &[7, 3, 104, 117, 98], "hub", "")
+    match network.inspect(47, &[1, 3, 104, 117, 98], false) {
+        network.Incoming.Message(line) => assert(!line.command && equal(&line.text, "hub")),
+        _ => assert(false),
+    }
+}
+
+#[test]
+fn signing_era_keeps_last_seen_update_and_never_steals_signed_arguments() {
+    var cmd: [u8; >..] = []
+    cmd.push(4)
+    wire.put_string(&mut cmd, "server hub")
+    for _i in 0..16 { cmd.push(0) } // timestamp and salt
+    cmd.push(0) // unsigned
+    cmd.push(0) // preview
+    var ack: [u8; >..] = []
+    ack.push(3)
+    ack.push(5)
+    for i in 0..5 {
+        for _k in 0..16 { ack.push(i as u8) }
+        wire.put_varint(&mut ack, 256)
+        for _k in 0..256 { ack.push(0x7f) }
+    }
+    ack.push(0)
+    cmd.extend(&ack[1..ack.len()])
+    command_packet(760, &cmd, "server hub", &ack)
+    // Nonempty argument signature list. Forward the whole packet unchanged.
+    var signed: [u8; >..] = []
+    signed.push(7)
+    wire.put_string(&mut signed, "server hub")
+    for _i in 0..16 { signed.push(0) }
+    signed.push(1)
+    wire.put_string(&mut signed, "name")
+    for _i in 0..256 { signed.push(1) }
+    signed.extend(&[0, 0, 0, 0, 1])
+    assert(forwarded(774, &signed))
+}
+
+#[test]
+fn signed_packet_with_no_arguments_keeps_only_its_offset() {
+    var cmd: [u8; >..] = []
+    cmd.push(7)
+    wire.put_string(&mut cmd, "hub")
+    for _i in 0..16 { cmd.push(1) }
+    cmd.extend(&[0, 0x81, 1, 0, 0, 0, 1])
+    command_packet(774, &cmd, "hub", &[5, 0x81, 1])
+    assert(forwarded(774, &cmd[0..cmd.len() - 1])) // missing checksum
+    cmd.push(0)
+    assert(forwarded(774, &cmd)) // trailing data
+}
+
+#[test]
+fn suggestion_ranges_count_utf16_units() {
+    var request = network.Suggestion { id: 44, text: [] }
+    request.text.extend("/server 🚀")
+    var out: [u8; >..] = []
+    assert(network.suggest(774, players.MAX, &request, &mut out))
+    assert(equal(&out, &[15, 44, 8, 2, 0]))
+    request.text.clear()
+    request.text.extend("/server")
+    assert(!network.suggest(774, players.MAX, &request, &mut out))
+}
+
+#[test]
+fn command_parser_registries_preserve_backend_argument_properties() {
+    let protocols: [i32; 10] = [393, 758, 759, 761, 762, 765, 766, 770, 771, 777]
+    for v in protocols {
+        let id: u8 = if v == 758 { 18 } else if v == 759 { 15 } else if v == 761 { 14 } else if v == 762 || v >= 770 { 16 } else { 17 }
+        var packet: [u8; >..] = []
+        packet.push(id)
+        packet.extend(&[2, 0, 1, 1, 0x16, 0])
+        wire.put_string(&mut packet, "custom")
+        if v < 759 { wire.put_string(&mut packet, "brigadier:double") } else { packet.push(2) }
+        packet.push(3) // upper and lower floating-point bounds
+        for i in 0..16 { packet.push(i as u8) }
+        wire.put_string(&mut packet, "minecraft:ask_server")
+        packet.push(0)
+        var out: [u8; >..] = []
+        assert(network.command_tree(v, &packet, &mut out))
+        assert(str.contains(&out, &packet[5..packet.len() - 1]))
+        assert(str.contains(&out, "server"))
+        assert(str.contains(&out, "hub"))
+        for i in 0..packet.len() {
+            var partial: [u8; >..] = []
+            assert(!network.command_tree(v, &packet[0..i], &mut partial))
+            assert(partial.len() == 0)
+        }
+    }
+}
+
+#[test]
+fn unknown_parsers_and_malformed_nodes_preserve_the_original_tree() {
+    var out: [u8; >..] = []
+    assert(!network.command_tree(774, &[16, 1, 0, 1, 1, 0], &mut out)) // child index
+    assert(!network.command_tree(774, &[16, 1, 0, 0, 1], &mut out)) // root index
+    assert(!network.command_tree(774, &[16, 2, 0, 1, 1, 2, 0, 1, 65, 99, 0], &mut out))
+    assert(!network.command_tree(774, &[16, 1, 0x10, 0, 0], &mut out)) // root suggestion flag
+    assert(!network.command_tree(774, &[16, 1, 0x40, 0, 0], &mut out)) // unknown flag
+    assert(!network.command_tree(774, &[16, 2, 0, 1, 1, 2, 0, 1, 65, 6, 4, 0], &mut out)) // entity flags
+    assert(out.len() == 0)
+    assert(network.command_tree(777, &[16, 2, 0, 1, 1, 2, 0, 1, 65, 61, 0], &mut out))
+}
+
+#[test]
+fn restricted_redirects_only_shadow_matching_root_children() {
+    var tree: [u8; >..] = []
+    tree.extend(&[16, 3, 0, 2, 1, 2, 0x29, 0, 2])
+    wire.put_string(&mut tree, "Server")
+    tree.extend(&[0x21, 0])
+    wire.put_string(&mut tree, "other")
+    tree.push(0)
+    var out: [u8; >..] = []
+    assert(!network.command_tree(770, &tree, &mut out))
+    assert(network.command_tree(771, &tree, &mut out))
+    // The existing "other" edge leads the five proxy-command literals.
+    // Both original nodes, including the redirect, remain byte-exact.
+    assert(out[3] == 6 && out[4] == 2 && out[5] == 3)
+    assert(str.contains(&out, &tree[6..tree.len() - 1]))
+}
+
+#[test]
+fn play_compression_is_specific_to_1_8_and_reads_exactly_one_threshold() {
+    var out: [u8; >..] = []
+    let packets: [[u8; ..6]; 3] = [[0x46, 0], [0x46, 0x80, 2], [0x46, 0xfe, 0xff, 0xff, 0xff, 0x0f]]
+    let thresholds: [i32; 3] = [0, 256, -1]
+    for i in 0..packets.len() {
+        let value = match network.down(47, players.MAX, &packets[i], false, &mut out) {
+            network.Action.Compression(v) => v,
+            _ => -2,
+        }
+        assert(value == thresholds[i])
+    }
+    let malformed: [[u8; ..3]; 3] = [[0x46], [0x46, 0x80], [0x46, 0, 0]]
+    for packet in malformed {
+        let dropped = match network.down(47, players.MAX, &packet, false, &mut out) {
+            network.Action.Drop => true,
+            _ => false,
+        }
+        assert(dropped)
+    }
+    let ordinary = match network.down(107, players.MAX, &[0x46, 0], false, &mut out) {
+        network.Action.Forward => true,
+        _ => false,
+    }
+    assert(ordinary && out.len() == 0)
+}
+
+#[test]
+fn legacy_world_checks_every_field_before_a_transfer() {
+    let join: [u8; 12] = [1, 0, 0, 0, 2, 9, 0, 2, 20, 1, 100, 0]
+    for n in 0..join.len() {
+        var a: [u8; >..] = []
+        var b: [u8; >..] = []
+        assert(!network.world(47, &join[0..n], &mut a, &mut b))
+    }
+    var bad_join: [u8; >..] = []
+    var bad_respawn: [u8; >..] = []
+    assert(!network.world(47, &[1, 0, 0, 0, 2, 9, 0, 2, 20, 1, 255, 0], &mut bad_join, &mut bad_respawn))
+    var a: [u8; >..] = []
+    var b: [u8; >..] = []
+    assert(network.world(47, &join, &mut a, &mut b))
+    assert(equal(&a, &[1, 0, 0, 0, 2, 9, 255, 2, 20, 1, 100, 0]))
+    assert(equal(&b, &[7, 0, 0, 0, 0, 2, 1, 1, 100]))
+}
+
+#[test]
+fn registry_lengths_and_nesting_are_bounded() {
+    var prefix: [u8; >..] = []
+    prefix.extend(&[0x28, 0, 0, 0, 12, 0, 1, 0, 0]) // entity, hardcore, modes, no worlds
+    var join: [u8; >..] = []
+    var respawn: [u8; >..] = []
+    var bad: [u8; >..] = []
+    bad.extend(&prefix)
+    bad.extend(&[10, 0, 0, 7, 0, 0, 0x7f, 0xff, 0xff, 0xff])
+    assert(!network.world(763, &bad, &mut join, &mut respawn))
+    for _i in 0..100 { prefix.extend(&[10, 0, 0]) }
+    for _i in 0..100 { prefix.push(0) }
+    assert(!network.world(763, &prefix, &mut join, &mut respawn))
+}
+
+#[test]
+fn both_reserved_channels_are_filtered_in_configuration_and_play() {
+    let protocols: [i32; 4] = [47, 764, 765, 777]
+    let aliases: [&[u8]; 2] = ["BungeeCord", "bungeecord:main"]
+    for protocol in protocols {
+        let id: u8 = if protocol == 47 { 23 } else if protocol == 764 { 15 } else if protocol == 765 { 16 } else { 22 }
+        for alias in aliases {
+            var packet: [u8; >..] = []
+            packet.push(id)
+            wire.put_string(&mut packet, alias)
+            for _i in 0..8192 { packet.push(1) }
+            match network.inspect(protocol, &packet, false) {
+                network.Incoming.Drop => {}
+                _ => assert(false),
+            }
+            if protocol >= 764 {
+                packet[0] = if protocol == 777 { 2 } else { 1 }
+                match network.inspect(protocol, &packet, true) {
+                    network.Incoming.Drop => {}
+                    _ => assert(false),
+                }
+                assert(!network.reserved_configuration(protocol, &packet))
+                packet[0] -= 1 // clientbound configuration custom payload
+                assert(network.reserved_configuration(protocol, &packet))
+            }
+        }
+    }
+}
+
+fn add_player(name: &[u8], n: u8) -> usize {
+    var s: [u8; ..16] = []
+    s.extend(name)
+    let slot = players.reserve(s, [n; 16]).unwrap()
+    players.SLOTS[slot].protocol = 774
+    players.joined(slot, 0)
+    slot
+}
+
+fn bungee_request(slot: usize, op: &[u8], name: &[u8], argument: &[u8], extra: &[u8], out: &mut [u8; >..]) -> bool {
+    var q: [u8; >..] = []
+    q.push(24)
+    wire.put_string(&mut q, "BungeeCord")
+    assert(wire.mutf(&mut q, op))
+    if name.len() > 0 { assert(wire.mutf(&mut q, name)) }
+    if argument.len() > 0 { assert(wire.mutf(&mut q, argument)) }
+    q.extend(extra)
+    match network.down(774, slot, &q, true, out) {
+        network.Action.Reply => true,
+        network.Action.Drop => false,
+        _ => { assert(false); false }
+    }
+}
+
+#[test]
+fn bungee_lookups_use_canonical_names_and_exact_packet_sizes() {
+    config.NBACKENDS = 2
+    config.BACKENDS[0].name.extend("lobby")
+    config.BACKENDS[1].name.extend("games")
+    let bob = add_player("Bob", 42)
+    let alice = add_player("Alice", 43)
+    var out: [u8; >..] = []
+    assert(bungee_request(bob, "PlayerList", "LOBBY", "", "", &mut out))
+    var expected: [u8; >..] = []
+    expected.push(21)
+    wire.put_string(&mut expected, "bungeecord:main")
+    assert(wire.mutf(&mut expected, "PlayerList"))
+    assert(wire.mutf(&mut expected, "lobby"))
+    assert(wire.mutf(&mut expected, "Alice, Bob"))
+    assert(equal(&out, &expected))
+    assert(!bungee_request(alice, "Connect", "games", "", &[0], &mut out))
+    assert(!players.pending(alice))
+    assert(!bungee_request(alice, "ConnectOther", "bob", "games", "", &mut out))
+    var body: [u8; >..] = []
+    match players.take(bob, &mut body) {
+        Some(players.Action.Move(k)) => assert(k == 1),
+        _ => assert(false),
+    }
+    players.release(bob)
+    players.release(alice)
+}
+
+#[test]
+fn large_player_lists_stop_at_the_plugin_limit_but_counts_do_not() {
+    config.NBACKENDS = 1
+    config.BACKENDS[0].name.extend("lobby")
+    let first = add_player("Player", 41)
+    let digits = "0123456789"
+    let places: [usize; 4] = [1000, 100, 10, 1]
+    // One six-byte name and 1819 sixteen-byte names, including delimiters,
+    // the selector and both Java string prefixes, fill exactly 32767 bytes.
+    for i in 1..1820 {
+        var name: [u8; ..16] = []
+        for place in places { name.push(digits[(i / place) % 10]) }
+        name.extend("network_test")
+        var uuid: [u8; 16] = [0; 16]
+        uuid[0] = (i >> 8) as u8
+        uuid[1] = i as u8
+        let slot = players.reserve(name, uuid).unwrap()
+        players.joined(slot, 0)
+    }
+    var list: [u8; >..] = []
+    assert(bungee_request(first, "PlayerList", "ALL", "", "", &mut list))
+    assert(list.len() == 32767 + 17) // packet id and channel
+    let _ = add_player("Bob", 42)
+    var out: [u8; >..] = []
+    assert(!bungee_request(first, "PlayerList", "ALL", "", "", &mut out))
+    assert(out.len() == 0)
+    assert(bungee_request(first, "PlayerCount", "ALL", "", "", &mut out))
+    assert(equal(&out[out.len() - 4..out.len()], &[0, 0, 7, 29]))
+    for i in 0..players.limit() { players.release(i) }
+}
+
+#[test]
+fn modified_utf8_surrogates_are_round_tripped_and_malformed_requests_ignored() {
+    config.NBACKENDS = 1
+    config.BACKENDS[0].name.extend("lobby")
+    let alice = add_player("Alice", 43)
+    var out: [u8; >..] = []
+    let bad: [u8; 5] = [0, 3, 0xed, 0xa0, 0x80]
+    assert(!bungee_request(alice, "Message", "Alice", "", &bad, &mut out))
+    assert(!players.pending(alice))
+    let valid: [u8; 10] = [0, 8, 0xc0, 0x80, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80]
+    assert(!bungee_request(alice, "Message", "Alice", "", &valid, &mut out))
+    var body: [u8; >..] = []
+    match players.take(alice, &mut body) {
+        Some(players.Action.ToClient) => {}
+        _ => assert(false),
+    }
+    assert(equal(&body, &[0x77, 8, 0, 8, 0xc0, 0x80, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80, 0]))
+    players.release(alice)
+}
+
+fn spawn_info(packet: &mut [u8; >..], protocol: i32, mode: u8, world: &[u8]) {
+    if protocol < 766 { wire.put_string(packet, "minecraft:overworld") } else { packet.push(2) }
+    wire.put_string(packet, world)
+    for _i in 0..8 { packet.push(0) }
+    packet.push(mode)
+    if protocol == 777 { wire.put_varint(packet, -1) } else { packet.push(255) }
+    packet.extend(&[0, 0, 1]) // debug, flat, has death location
+    wire.put_string(packet, "minecraft:the_end")
+    for _i in 0..8 { packet.push(0) }
+    packet.push(0) // portal cooldown
+    if protocol >= 768 { packet.push(63) } // sea level
+}
+
+#[test]
+fn modern_world_keys_modes_and_game_events_are_versioned() {
+    let joins: [u8; 14] = [41, 41, 43, 43, 44, 44, 43, 43, 43, 48, 48, 49, 49, 50]
+    let respawns: [u8; 14] = [67, 69, 71, 71, 76, 76, 75, 75, 75, 80, 80, 82, 82, 84]
+    let events: [u8; 14] = [32, 32, 34, 34, 35, 35, 34, 34, 34, 38, 38, 38, 38, 39]
+    let starts: [u8; 14] = [101, 103, 105, 105, 112, 112, 111, 111, 111, 116, 116, 118, 118, 120]
+    for i, join in joins {
+        let v = 764 + i as i32
+        var out: [u8; >..] = []
+        match network.down(v, players.MAX, &[starts[i]], false, &mut out) {
+            network.Action.Reconfigure => {}
+            _ => assert(false),
+        }
+        if let network.Action.Reconfigure = network.down(v, players.MAX, &[starts[i], 0], false, &mut out) { assert(false) }
+        var packet: [u8; >..] = []
+        packet.extend(&[join, 0, 0, 0, 1, 0, 1]) // id, entity, hardcore, world count
+        wire.put_string(&mut packet, "minecraft:overworld")
+        packet.extend(&[20, 8, 8, 0, 1, 0])
+        spawn_info(&mut packet, v, 1, "arena:desert")
+        if v >= 776 { packet.push(0) }
+        if v >= 766 { packet.push(1) }
+        let first = network.world_context(v, &packet).unwrap()
+        assert(!first.in_place && equal(&first.dimension, "arena:desert") && equal(&first.gamemode, "creative"))
+        match network.down(v, players.MAX, &packet, false, &mut out) {
+            network.Action.Join => {}
+            _ => assert(false),
+        }
+        packet.push(0)
+        assert(network.world_context(v, &packet).is_none())
+        var respawn: [u8; >..] = []
+        respawn.push(respawns[i])
+        spawn_info(&mut respawn, v, 3, "minecraft:the_end")
+        respawn.push(1) // data kept
+        let second = network.world_context(v, &respawn).unwrap()
+        assert(!second.in_place && equal(&second.dimension, "minecraft:the_end") && equal(&second.gamemode, "spectator"))
+        match network.down(v, players.MAX, &respawn, false, &mut out) {
+            network.Action.Respawn => {}
+            _ => assert(false),
+        }
+        for k in 0..respawn.len() { assert(network.world_context(v, &respawn[0..k]).is_none()) }
+        let event = network.world_context(v, &[events[i], 3, 0x40, 0, 0, 0]).unwrap()
+        assert(event.in_place && equal(&event.gamemode, "adventure"))
+        assert(network.world_context(v, &[events[i], 3, 0x40, 0x80, 0, 0]).is_none())
+        assert(network.world_context(v, &[events[i], 7, 0x40, 0, 0, 0]).is_none())
+    }
+}
+
+#[test]
+fn classic_join_and_respawn_resolve_the_real_dimension() {
+    let first = network.world_context(47, &[1, 0, 0, 0, 1, 9, 0, 2, 20, 1, 100, 0]).unwrap()
+    assert(equal(&first.dimension, "minecraft:overworld") && equal(&first.gamemode, "creative"))
+    let second = network.world_context(47, &[7, 255, 255, 255, 255, 2, 0, 1, 100]).unwrap()
+    assert(equal(&second.dimension, "minecraft:the_nether") && equal(&second.gamemode, "survival"))
+    let custom = network.world_context(47, &[7, 0, 0, 0, 2, 2, 7, 1, 100]).unwrap()
+    assert(custom.dimension.len() == 0 && custom.gamemode.len() == 0)
+}
+
+fn check_suggestion(slot: usize, input: &[u8], expected: &[u8]) {
+    var request = network.Suggestion { id: 8, text: [] }
+    request.text.extend(input)
+    var out: [u8; >..] = []
+    assert(network.suggest(774, slot, &request, &mut out))
+    assert(equal(&out, expected))
+}
+
+#[test]
+fn command_suggestions_observe_visibility_permissions_and_current_server() {
+    config.NBACKENDS = 2
+    config.BACKENDS[0].name.extend("home")
+    config.BACKENDS[1].name.extend("game")
+    let alice = add_player("Alice", 1)
+    let bob = add_player("Bob", 2)
+    config.NCOMMANDS = 1
+    config.COMMANDS[0].extend("ask")
+    config.COMMAND_INFO[0].suggest = config.Suggest.Players
+    check_suggestion(alice, "/ask b", &[15, 8, 5, 1, 1, 3, 66, 111, 98, 0])
+    config.COMMAND_INFO[0].permission.extend("example.hidden")
+    check_suggestion(alice, "/ask b", &[15, 8, 5, 1, 0])
+    config.COMMAND_INFO[0].permission.clear()
+    config.COMMAND_INFO[0].suggest = config.Suggest.Servers
+    check_suggestion(alice, "/ask ", &[15, 8, 5, 0, 1, 4, 103, 97, 109, 101, 0])
+    check_suggestion(alice, "/server h", &[15, 8, 8, 1, 0])
+    check_suggestion(alice, "/server   g", &[15, 8, 10, 1, 1, 4, 103, 97, 109, 101, 0])
+    check_suggestion(alice, "/server Bob g", &[15, 8, 8, 5, 0])
+    check_suggestion(alice, "/queue l", &[15, 8, 7, 1, 1, 5, 108, 101, 97, 118, 101, 0])
+    config.COMMAND_INFO[0].suggest = config.Suggest.Values
+    var word: [u8; ..64] = []
+    word.extend("yes")
+    config.COMMAND_INFO[0].values.push(word)
+    check_suggestion(alice, "/ask 🚀 Y", &[15, 8, 8, 1, 1, 3, 121, 101, 115, 0])
+    var tree: [u8; >..] = []
+    assert(network.command_tree(774, &[16, 1, 0, 0, 0], &mut tree))
+    assert(str.contains(&tree, "ask"))
+    assert(str.contains(&tree, "minecraft:ask_server"))
+    var request = network.Suggestion { id: 42, text: [] }
+    request.text.extend("/vanilla b")
+    var out: [u8; >..] = []
+    assert(!network.suggest(774, alice, &request, &mut out))
+    assert(out.len() == 0)
+    players.release(bob)
+    players.release(alice)
+}
+
+#[test]
+fn forward_keeps_one_carrier_per_destination_and_exact_bytes() {
+    config.NBACKENDS = 2
+    config.BACKENDS[0].name.extend("home")
+    config.BACKENDS[1].name.extend("game")
+    let source = add_player("Alice", 1)
+    let replaced = add_player("Bob", 2)
+    let carol = add_player("Carol", 3)
+    players.joined(carol, 1)
+    players.SLOTS[carol].protocol = 47
+    players.release(replaced)
+    let dave = add_player("Dave", 4)
+    players.joined(dave, 1)
+    assert(dave < carol) // oldest carrier has the higher slot number
+    var out: [u8; >..] = []
+    assert(!bungee_request(source, "Forward", "ALL", "rift:test", &[0, 3, 0, 255], &mut out))
+    assert(!players.pending(carol))
+    assert(!bungee_request(source, "Forward", "ALL", "rift:test", &[0, 3, 0, 255, 0], &mut out))
+    assert(!players.pending(dave) && !players.pending(source))
+    var packet: [u8; >..] = []
+    match players.take(carol, &mut packet) {
+        Some(players.Action.ToBackend(k)) => assert(k == 1),
+        _ => assert(false),
+    }
+    var expected: [u8; >..] = []
+    expected.push(0x17)
+    wire.put_string(&mut expected, "BungeeCord")
+    assert(wire.mutf(&mut expected, "rift:test"))
+    expected.extend(&[0, 3, 0, 255, 0])
+    assert(equal(&packet, &expected))
+    players.release(source)
+    players.release(carol)
+    players.release(dave)
+}
+
+#[test]
+fn plugin_messages_use_the_recipients_protocol_and_literal_text() {
+    config.NBACKENDS = 1
+    config.BACKENDS[0].name.extend("home")
+    let sender = add_player("Alice", 1)
+    let target = add_player("Bob", 2)
+    players.SLOTS[target].protocol = 47
+    var out: [u8; >..] = []
+    assert(!bungee_request(sender, "Message", "bOb", "mini:<red>hello", "", &mut out))
+    var packet: [u8; >..] = []
+    match players.take(target, &mut packet) {
+        Some(players.Action.ToClient) => {}
+        _ => assert(false),
+    }
+    var expected: [u8; >..] = []
+    expected.push(2)
+    wire.put_string(&mut expected, "{\"text\":\"mini:<red>hello\"}")
+    expected.push(1)
+    assert(equal(&packet, &expected))
+    assert(!bungee_request(sender, "KickPlayerRaw", "Bob", "null", "", &mut out))
+    assert(!players.pending(target))
+    assert(!bungee_request(sender, "KickPlayerRaw", "Bob", "{\"text\":\"Bye\"}", "", &mut out))
+    var bye: [u8; >..] = []
+    match players.take(target, &mut bye) {
+        Some(players.Action.Disconnect) => {}
+        _ => assert(false),
+    }
+    assert(bye[0] == 64 && bye[1] == 14 && equal(&bye[2..bye.len()], "{\"text\":\"Bye\"}"))
+    players.release(sender)
+    players.release(target)
+}

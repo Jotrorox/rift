@@ -1,0 +1,70 @@
+use hal.host.Errno
+use hal.timer
+use os.cgroup
+use os.file
+use os.path
+use os.process
+use os.sys
+use str
+
+// Linux fcntl.h. Refuse to follow a replacement symlink at open time.
+const NOFOLLOW: i32 = 0x20000
+const SUPPORTS_KEEP: bool = true
+const CGROUPS: bool = true
+
+// In addition to the world, grant just the system locations needed by
+// standard launchers, dynamic loaders, time zones, DNS and the JVM.
+fn confine(i: usize, cmd: &mut process.Command) -> Result<(), Errno> {
+    var real: [u8; >..<] = []
+    let _ = path.canonicalize(&mut real, &SERVERS[i].workdir)?
+    process.allow_path(cmd, &real, process.Access.All)
+    process.env(cmd, "TMPDIR", &real)
+    let exec: [&[u8]; 5] = ["/bin", "/lib", "/lib64", "/usr", "/sbin"]
+    for folder in exec {
+        if file.stat(folder).is_ok() { process.allow_path(cmd, folder, process.Access.ReadExecute) }
+    }
+    let read: [&[u8]; 21] = [
+        "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/hosts", "/etc/host.conf",
+        "/etc/nsswitch.conf", "/etc/resolv.conf", "/etc/localtime", "/etc/passwd", "/etc/group",
+        "/etc/ssl", "/dev/random", "/dev/urandom", "/proc/self", "/proc/cpuinfo", "/proc/meminfo",
+        "/proc/stat", "/proc/version", "/proc/sys/kernel", "/sys/devices/system/cpu", "/sys/fs/cgroup", "/etc/os-release",
+    ]
+    for p in read {
+        if file.stat(p).is_ok() { process.allow_path(cmd, p, process.Access.Read) }
+    }
+    process.allow_path(cmd, "/dev/null", process.Access.ReadWrite)
+    var grants = str.split(&LIVE[i].limits.grants, 0)
+    while let Some(grant) = grants.next() {
+        if grant.len() < 2 { continue }
+        real.clear()
+        let _ = path.canonicalize(&mut real, &grant[1..grant.len()])?
+        process.allow_path(cmd, &real, if grant[0] == b'w' { process.Access.All } else { process.Access.ReadExecute })
+    }
+    Ok(())
+}
+
+fn protect_child(i: usize, cmd: &mut process.Command) -> Result<(), Errno> {
+    process.parent_death(cmd, 9)
+    let limits = &LIVE[i].limits
+    if limits.isolate { confine(i, cmd)? }
+    if limits.cgroup.len() > 0 {
+        cgroup.create(&limits.cgroup, limits.memory_mb as u64 * 1048576, limits.pids as u64)?
+        SERVERS[i].limited = true
+        cgroup.attach(cmd, &limits.cgroup)
+    }
+    Ok(())
+}
+
+async fn finish_limits(i: usize) {
+    if !SERVERS[i].limited { return }
+    let leaf = &LIVE[i].limits.cgroup
+    let _ = cgroup.kill_all(leaf)
+    for _ in 0..50 {
+        match cgroup.remove(leaf) {
+            Ok(_) => { SERVERS[i].limited = false; return }
+            Err(e) => if e.code == sys.ENOENT { SERVERS[i].limited = false; return },
+        }
+        await timer.after(10.ms())
+    }
+    record(i, "cannot remove managed cgroup")
+}

@@ -1,0 +1,130 @@
+use fmt.float
+use link.Fault
+use wire
+
+fn clocks_input(t: &mut State, source: i32, to: i32, sent: i32, body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if sent >= (if source == 775 { 69 } else { 66 }) { return Err(Fault.Invalid) }
+    let id = if source == 775 || sent == 0 { sent } else if sent < 56 { sent + 1 } else if sent < 60 { sent + 2 } else { sent + 3 }
+    let target = if to == 775 || id == 0 { id } else if id < 57 { id - 1 } else if id < 62 { id - 2 } else { id - 3 }
+    var r = reader(body, source, to, out)
+    r.enchantments = &t.saved
+    // Coalesce only a matching pair of adjacent interactions.
+    let previous = t.serial
+    t.serial = 0
+    if id == 26 {
+        clocks_interact(t, &mut r, previous, cuts)
+    } else if id == 1 || id == 62 {
+        let entity = vint(&mut r)
+        out.push(25)
+        wire.put_varint(out, entity)
+        out.extend(&[1, if t.sneaking { 1 } else { 0 }])
+    } else if id == 12 {
+        let action = vint(&mut r)
+        if action < 0 || action > (if source == 775 { 2 } else { 1 }) { return Err(Fault.Invalid) }
+        if action != 2 { out.extend(&[target as u8, action as u8]) }
+    } else if id == 57 {
+        // Old servers have no rule editor. Leave all commands on the
+        // normal command and permission path.
+        for _i in 0..count(&mut r, 65536) {
+            let _ = string(&mut r)
+            let _ = string(&mut r)
+            if r.bad { return Err(Fault.Invalid) }
+        }
+    } else {
+        out.push(target as u8)
+        if id == 18 || id == 56 { server_packet(&mut r, id - 1) } else if id == 43 {
+            let flags = byte(&mut r)
+            if flags >= 128 { return Err(Fault.Invalid) }
+            t.sneaking = flags & 32 != 0
+        } else { r.at = r.end }
+        flush_to(&mut r, r.at)
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    Ok(())
+}
+
+fn clocks_interact(t: &mut State, r: &mut Reader, previous: i32, cuts: &mut [usize; >..]) {
+    let entity = vint(r)
+    if r.source == 775 {
+        let hand = vint(r)
+        if hand < 0 || hand > 1 { r.bad = true; return }
+        r.out.push(25)
+        wire.put_varint(r.out, entity)
+        r.out.push(2)
+        clocks_unpack(r)
+        let secondary = byte(r)
+        if secondary > 1 { r.bad = true; return }
+        t.sneaking = secondary == 1
+        r.out.extend(&[hand as u8, secondary])
+        cuts.push(r.out.len())
+        r.out.push(25)
+        wire.put_varint(r.out, entity)
+        r.out.extend(&[0, hand as u8, secondary])
+        return
+    }
+    let action = vint(r)
+    if action == 1 {
+        let _ = flag(r)
+        r.out.push(if t.mode == 3 { 62 } else { 1 })
+        wire.put_varint(r.out, entity)
+        return
+    }
+    if action != 0 && action != 2 { r.bad = true; return }
+    var hit: [f64; 3] = [0.0; 3]
+    if action == 2 { for i in 0..3 { hit[i] = angle(r) as f64 } }
+    let hand = vint(r)
+    let secondary = byte(r)
+    if r.bad || hand < 0 || hand > 1 || secondary > 1 { r.bad = true; return }
+    if action == 0 && previous == hand + 1 && t.slots[2] == entity { return }
+    if action == 2 {
+        t.serial = hand + 1
+        t.slots[2] = entity
+    }
+    r.out.push(26)
+    wire.put_varint(r.out, entity)
+    r.out.push(hand as u8)
+    clocks_pack(r, &hit)
+    r.out.push(secondary)
+}
+
+// The hit point uses LpVec3 at full precision. Velocity's intermediate
+// 1/8000-block shorts would clip large entities and tiny offsets.
+fn clocks_unpack(r: &mut Reader) {
+    let low = byte(r) as u64
+    if low == 0 {
+        for _i in 0..3 { put_bits(r.out, 0) }
+        return
+    }
+    let middle = byte(r) as u64
+    let bits = ((int32(r) as u32 as u64) << 16) | (middle << 8) | low
+    var scale = low & 3
+    if low & 4 != 0 { scale |= (vint(r) as u32 as u64) << 2 }
+    for i in 0..3 {
+        let value = ((bits >> ((i * 15 + 3) as u64)) & 32767).min(32766)
+        let x = (value as f64 / 16383.0 - 1.0) * (scale as f64)
+        put_bits(r.out, float.f32_bits(x as f32))
+    }
+}
+
+fn clocks_pack(r: &mut Reader, hit: &[f64]) {
+    let limit: f64 = 17179869183.0
+    var length: f64 = 0.0
+    for i in 0..3 {
+        let n = hit[i]
+        if n > length { length = n } else if -n > length { length = -n }
+    }
+    if length < 0.00003051944088384301 { r.out.push(0); return }
+    if length > limit { length = limit }
+    var scale = length as u64
+    if (scale as f64) < length { scale += 1 }
+    var bits = if scale > 3 { (scale & 3) | 4 } else { scale }
+    for i in 0..3 {
+        let n = if hit[i] > limit { limit } else if hit[i] < -limit { -limit } else { hit[i] }
+        let value = ((n / (scale as f64) + 1.0) * 16383.0 + 0.5) as u64
+        bits |= value << ((i * 15 + 3) as u64)
+    }
+    r.out.push(bits as u8)
+    r.out.push((bits >> 8) as u8)
+    put_bits(r.out, (bits >> 16) as u32)
+    if scale > 3 { wire.put_varint(r.out, (scale >> 2) as i32) }
+}

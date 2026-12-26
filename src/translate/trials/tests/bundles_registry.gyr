@@ -1,0 +1,111 @@
+use presentation.catalog
+use str
+use translate
+use wire
+
+fn custom_enchantment(out: &mut [u8; >..], newer: bool) {
+    out.extend("\x0a\x08\x00\x09attribute\x00\x06unused\x0a\x00\x07effects")
+    out.extend("\x09\x00\x14minecraft:attributes\x0a\x00\x00\x00\x03")
+    out.extend("\x08\x00\x09attribute")
+    if newer { out.extend("\x00\x14minecraft:max_health") } else { out.extend("\x00\x1cminecraft:generic.max_health") }
+    out.extend("\x00\x08\x00\x09attribute")
+    out.extend("\x00\x16minecraft:mining_speed")
+    out.extend("\x00\x08\x00\x09attribute")
+    if newer { out.extend("\x00\x18minecraft:sneaking_speed") } else { out.extend("\x00\x1fminecraft:player.sneaking_speed") }
+    out.extend(&[0, 0, 0])
+}
+
+#[test]
+fn trials_bundle_custom_enchantment_effects() {
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    var old: [u8; >..] = [7]
+    wire.put_string(&mut old, "minecraft:enchantment")
+    old.push(1)
+    wire.put_string(&mut old, "example:example")
+    old.push(1)
+    var first: [u8; >..] = []
+    var second: [u8; >..] = []
+    custom_enchantment(&mut first, false)
+    custom_enchantment(&mut second, true)
+    old.extend(&first)
+    var mapped: [u8; >..] = []
+    translate.rewrite(&mut up, &old, true, translate.CONFIG, &mut mapped).unwrap()
+    assert(str.find_str(&mapped, &second).is_some())
+    var back: [u8; >..] = []
+    translate.rewrite(&mut down, &mapped, true, translate.CONFIG, &mut back).unwrap()
+    assert(str.find_str(&back, &first).is_some())
+}
+
+#[test]
+fn trials_all_shared_item_ids() {
+    for source in 766..770 {
+        for to in 766..770 {
+            if source + 1 != to && to + 1 != source { continue }
+            var t = translate.new(to, source)
+            var slots: [u8; >..] = []
+            var wanted: [u8; >..] = []
+            var count: i32 = 0
+            for id in 0..1450 {
+                if let Some(mapped) = catalog.remap_item(source, to, id) {
+                    count += 1
+                    item(&mut slots, id)
+                    item(&mut wanted, mapped)
+                }
+            }
+            assert(count > 1300)
+            var before: [u8; >..] = [19, 0, 2]
+            var after: [u8; >..] = [19, 0, 2]
+            wire.put_varint(&mut before, count)
+            wire.put_varint(&mut after, count)
+            before.extend(&slots)
+            after.extend(&wanted)
+            before.push(0)
+            after.push(0)
+            check(&mut t, true, &before, &after)
+        }
+    }
+}
+
+fn tag_mapping(source: i32, target: i32, registry: &[u8], raw: u8, mapped: u8) {
+    var t = translate.new(target, source)
+    var tags: [u8; >..] = [if source < 768 { 120 } else { 127 }, 1]
+    wire.put_string(&mut tags, registry)
+    tags.push(1)
+    wire.put_string(&mut tags, "example:index")
+    tags.extend(&[1, raw])
+    var out: [u8; >..] = []
+    translate.rewrite(&mut t, &tags, true, translate.PLAY, &mut out).unwrap()
+    var expected: [u8; ..24] = []
+    expected.extend("example:index")
+    expected.extend(&[1, mapped])
+    assert(str.find_str(&out, &expected).is_some())
+}
+
+#[test]
+fn trials_synchronized_tag_ids() {
+    tag_mapping(766, 767, "minecraft:painting_variant", 0, 23)
+    tag_mapping(767, 766, "minecraft:painting_variant", 23, 0)
+    tag_mapping(766, 767, "minecraft:enchantment", 13, 32)
+    tag_mapping(767, 766, "minecraft:enchantment", 32, 13)
+    tag_mapping(767, 768, "minecraft:instrument", 0, 4)
+    tag_mapping(768, 767, "minecraft:instrument", 4, 0)
+    var t = translate.new(767, 768)
+    var pack: [u8; >..] = [7]
+    wire.put_string(&mut pack, "minecraft:instrument")
+    pack.push(2)
+    wire.put_string(&mut pack, "example:trumpet")
+    pack.push(0)
+    wire.put_string(&mut pack, "minecraft:ponder_goat_horn")
+    pack.push(0)
+    check(&mut t, true, &pack, &[], translate.CONFIG)
+    var tags: [u8; >..] = [13, 1]
+    wire.put_string(&mut tags, "minecraft:instrument")
+    tags.push(1)
+    wire.put_string(&mut tags, "example:music")
+    var expected: [u8; >..] = []
+    expected.extend(&tags)
+    expected.extend(&[1, 0])
+    tags.extend(&[2, 0, 1])
+    check(&mut t, true, &tags, &expected, translate.CONFIG)
+}

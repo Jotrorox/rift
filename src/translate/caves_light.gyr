@@ -1,0 +1,207 @@
+// Light sections include one extra section below and above the world.
+// A zero offset is absent, -1 is explicitly empty, and a positive offset
+// addresses 2048 bytes in the original packet or in the held updates.
+use link.Fault
+use wire
+
+struct CavesLight { trust: bool, sky: [i32; 258], block: [i32; 258] }
+
+fn caves_mask(r: &mut Reader) -> [u64; 5] {
+    var mask: [u64; 5] = [0; 5]
+    if r.source < 755 {
+        mask[0] = vint(r) as u32 as u64
+    } else {
+        for i in 0..count(r, 5) { mask[i] = caves_long(r) }
+    }
+    mask
+}
+
+fn caves_bit(mask: &[u64; 5], i: usize) -> bool {
+    mask[i / 64] & (1 << (i % 64) as u64) != 0
+}
+
+fn caves_set_bit(mask: &mut [u64; 5], i: usize) {
+    mask[i / 64] |= 1 << (i % 64) as u64
+}
+
+fn caves_put_mask(out: &mut [u8; >..], mask: &[u64; 5], version: i32) {
+    if version < 755 { wire.put_varint(out, mask[0] as i32); return }
+    var n: usize = 5
+    while n > 0 && mask[n - 1] == 0 { n -= 1 }
+    wire.put_varint(out, n as i32)
+    for i in 0..n { caves_put_long(out, mask[i]) }
+}
+
+fn caves_read_arrays(r: &mut Reader, data: &[u64; 5], empty: &[u64; 5], offsets: &mut [i32; 258]) {
+    let n: i32 = if r.source >= 755 { vint(r) } else { 0 }
+    let limit: usize = if r.source >= 755 { 258 } else { 18 }
+    var present: i32 = 0
+    for i in 0..320 {
+        let sent = caves_bit(data, i)
+        let dark = caves_bit(empty, i)
+        if !sent && !dark { continue }
+        if i >= limit || sent && dark { r.bad = true; return }
+        if dark { offsets[i] = -1; continue }
+        if vint(r) != 2048 { r.bad = true; return }
+        offsets[i] = r.at as i32 + 1
+        skip(r, 2048)
+        if r.bad { return }
+        present += 1
+    }
+    if r.source >= 755 && n != present { r.bad = true }
+}
+
+fn caves_read_light(r: &mut Reader, into: &mut CavesLight) {
+    into.trust = if r.source >= 735 { flag(r) } else { true }
+    let sky = caves_mask(r)
+    let blocks = caves_mask(r)
+    let dark_sky = caves_mask(r)
+    let dark_blocks = caves_mask(r)
+    if r.bad { return }
+    caves_read_arrays(r, &sky, &dark_sky, &mut into.sky)
+    caves_read_arrays(r, &blocks, &dark_blocks, &mut into.block)
+}
+
+fn caves_light_mask(out: &mut [u8; >..], offsets: &[i32; 258], empty: bool, version: i32, shift: i32) -> i32 {
+    var mask: [u64; 5] = [0; 5]
+    var count: i32 = 0
+    let limit: i32 = if version >= 755 { 258 } else { 18 }
+    for i in 0..258 {
+        let at = i as i32 + shift
+        if at < 0 || at >= limit { continue }
+        if (empty && offsets[i] < 0) || (!empty && offsets[i] > 0) {
+            caves_set_bit(&mut mask, at as usize)
+            count += 1
+        }
+    }
+    caves_put_mask(out, &mask, version)
+    count
+}
+
+fn caves_write_arrays(r: &mut Reader, offsets: &[i32; 258], n: i32, shift: i32) {
+    let limit: i32 = if r.target >= 755 { 258 } else { 18 }
+    if r.target >= 755 { wire.put_varint(r.out, n) }
+    if n == 0 { return }
+    for i in 0..258 {
+        let at = i as i32 + shift
+        if at < 0 || at >= limit || offsets[i] <= 0 { continue }
+        let start = offsets[i] as usize - 1
+        wire.put_varint(r.out, 2048)
+        r.out.extend(&r.bytes[start..start + 2048])
+    }
+}
+
+fn caves_put_light(r: &mut Reader, light: &CavesLight, shift: i32) {
+    if r.target >= 735 { r.out.push(if light.trust { 1 } else { 0 }) }
+    let sky = caves_light_mask(r.out, &light.sky, false, r.target, shift)
+    let blocks = caves_light_mask(r.out, &light.block, false, r.target, shift)
+    let _ = caves_light_mask(r.out, &light.sky, true, r.target, shift)
+    let _ = caves_light_mask(r.out, &light.block, true, r.target, shift)
+    caves_write_arrays(r, &light.sky, sky, shift)
+    caves_write_arrays(r, &light.block, blocks, shift)
+}
+
+// Cache column positions exactly. The first 256 share the per-stage
+// entity slots (unused on this edge). Additional positions share the
+// bounded page store with pre-chunk light records, using a zero length.
+fn caves_column(t: &mut State, x: i32, z: i32, forget: bool) -> bool {
+    var i: usize = 0
+    while i + 1 < t.tracked.len() {
+        if t.tracked[i] == x && t.tracked[i + 1] == z {
+            if forget {
+                let last = t.tracked.len() - 2
+                t.tracked[i] = t.tracked[last]
+                t.tracked[i + 1] = t.tracked[last + 1]
+                let _ = t.tracked.pop()
+                let _ = t.tracked.pop()
+            }
+            return true
+        }
+        i += 2
+    }
+    false
+}
+
+fn caves_hold(t: &mut State, x: i32, z: i32, tail: &[u8]) -> Result<(), Fault> {
+    if t.slots[3] >= 16384 { return Err(Fault.Invalid) }
+    let n = tail.len()
+    let record = [(x >> 24) as u8, (x >> 16) as u8, (x >> 8) as u8, x as u8,
+        (z >> 24) as u8, (z >> 16) as u8, (z >> 8) as u8, z as u8,
+        (n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, n as u8]
+    extend_store(t, &record)?
+    extend_store(t, tail)?
+    t.slots[3] += 1
+    Ok(())
+}
+
+// 37 probes whether a light update can pass through immediately. 29
+// forgets the column and its held records. 34 combines every update for
+// this column in arrival order, overwriting only the sections it names.
+fn caves_history(t: &mut State, x: i32, z: i32, kind: i32, out: &mut [u8; >..], saved: &mut [u8; >..<]) -> Result<bool, Fault> {
+    let known = caves_column(t, x, z, kind == 29)
+    if known && kind != 34 { return Ok(true) }
+    if kind == 37 && t.cached == 0 { return Ok(false) }
+    saved.clear()
+    restore(t, saved)
+    var h = reader(saved, 756, 757, out)
+    var light = CavesLight { trust: false, sky: [0; 258], block: [0; 258] }
+    var keep: usize = 0
+    var found = known
+    if kind != 37 { discard(t) }
+    while h.at < h.end {
+        let start = h.at
+        let cx = int32(&mut h)
+        let cz = int32(&mut h)
+        let n = int32(&mut h) as usize
+        if h.bad || n > h.end - h.at { return Err(Fault.Invalid) }
+        let end = h.at + n
+        if cx == x && cz == z {
+            if n == 0 {
+                found = true
+                if kind == 37 { return Ok(true) }
+            }
+            if kind != 37 {
+                extend_store(t, &h.bytes[keep..start])?
+                keep = end
+                t.slots[3] -= 1
+                if n != 0 && kind == 34 {
+                    let after = h.end
+                    h.end = end
+                    caves_read_light(&mut h, &mut light)
+                    if !done(&h) { return Err(Fault.Invalid) }
+                    h.end = after
+                }
+            }
+        }
+        h.at = end
+    }
+    if kind != 37 { extend_store(t, &h.bytes[keep..h.end])? }
+    if kind == 34 {
+        if !known {
+            if t.tracked.len() < 512 {
+                t.tracked.push(x)
+                t.tracked.push(z)
+            } else { caves_hold(t, x, z, &[])? }
+        }
+        caves_put_light(&mut h, &light, 0)
+    }
+    Ok(found)
+}
+
+fn caves_light18(t: &mut State, r: &mut Reader, kind: i32, scratch: &mut [u8; >..<]) -> Result<(), Fault> {
+    let x = if kind == 29 { int32(r) } else { vint(r) }
+    let z = if kind == 29 { int32(r) } else { vint(r) }
+    let pos = r.at
+    if kind == 37 {
+        var light = CavesLight { trust: false, sky: [0; 258], block: [0; 258] }
+        caves_read_light(r, &mut light)
+    }
+    if !done(r) { return Err(Fault.Invalid) }
+    if r.source == 756 {
+        let loaded = caves_history(t, x, z, kind, r.out, scratch)?
+        if kind == 37 && !loaded { return caves_hold(t, x, z, &r.bytes[pos..r.at]) }
+    }
+    wire.put_varint(r.out, kind)
+    r.out.extend(r.bytes)
+    Ok(())
+}

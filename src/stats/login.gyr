@@ -1,0 +1,54 @@
+use str
+
+pub static var CONNECT_TIMEOUTS: u64 = 0
+pub static var LOGIN_TIMEOUTS: u64 = 0
+pub static var CONFIG_TIMEOUTS: u64 = 0
+pub static var JOIN_TIMEOUTS: u64 = 0
+
+// Keep exact microseconds and update one bin per admission. Only a scrape
+// needs the cumulative counts and base-unit decimal representation.
+const BOUNDS: [u64; 15] = [
+    1000, 5000, 10000, 25000, 50000, 100000, 250000, 500000,
+    1000000, 2500000, 5000000, 10000000, 30000000, 60000000, 120000000,
+]
+static var BINS: [u64; 16] = [0; 16]
+static var SUM_US: u64 = 0
+
+pub fn record_login(elapsed: u64) {
+    var i: usize = 0
+    while i < BOUNDS.len() && elapsed > BOUNDS[i] { i += 1 }
+    BINS[i] += 1
+    SUM_US += elapsed
+}
+
+fn seconds(out: &mut [u8; >..], us: u64) {
+    str.push_u64(out, us / 1000000)
+    var fraction = us % 1000000
+    if fraction == 0 { return }
+    out.push(b'.')
+    var divisor: u64 = 100000
+    while fraction != 0 {
+        out.push(b'0' + (fraction / divisor) as u8)
+        fraction = fraction % divisor
+        divisor = divisor / 10
+    }
+}
+
+fn login_metrics(out: &mut [u8; >..]) {
+    metric(out, "rift_backend_timeouts_total{phase=\"connect\"}", CONNECT_TIMEOUTS)
+    metric(out, "rift_backend_timeouts_total{phase=\"login\"}", LOGIN_TIMEOUTS)
+    metric(out, "rift_backend_timeouts_total{phase=\"configuration\"}", CONFIG_TIMEOUTS)
+    metric(out, "rift_backend_timeouts_total{phase=\"join\"}", JOIN_TIMEOUTS)
+    out.extend("# TYPE rift_login_duration_seconds histogram\n")
+    var count: u64 = 0
+    for i in 0..BINS.len() {
+        count += BINS[i]
+        out.extend("rift_login_duration_seconds_bucket{le=\"")
+        if i < BOUNDS.len() { seconds(out, BOUNDS[i]) } else { out.extend("+Inf") }
+        metric(out, "\"}", count)
+    }
+    metric(out, "rift_login_duration_seconds_count", count)
+    out.extend("rift_login_duration_seconds_sum ")
+    seconds(out, SUM_US)
+    out.push(10)
+}

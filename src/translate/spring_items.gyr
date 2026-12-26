@@ -1,0 +1,285 @@
+// The first component-patch release with a combined tooltip component
+// also introduced independent lengths on creative inventory payloads.
+use wire
+
+static SPRING_KEYS_UP: [i32; 67] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, -1, -1, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    27, 28, 29, 30, 31, 32, 34, 35, 36, 37, 38, 39, 40, 41, 42, 44, 45, 46, 47, 48, 49, 50, 51,
+    52, 54, 55, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70]
+static SPRING_KEYS_DOWN: [i32; 71] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, -1, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, -1,
+    27, 28, 29, 30, 31, 32, -1, 33, 34, 35, 36, 37, 38, 39, 40, 41, -1, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, -1, 51, 52, -1, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66]
+static SPRING_FLAGS: [i32; 9] = [4, 10, 11, 12, 13, 34, 35, 47, 55]
+static SPRING_ADDITIONAL: [u8; 17] = [63, 68, 51, 67, 41, 40, 66, 70, 59, 60, 52, 37, 89, 65, 42, 79, 46]
+
+fn spring_key(r: &mut Reader, raw: i32) -> i32 {
+    if raw < 0 || raw >= (if r.source == 769 { 67 } else { 96 }) {
+        r.bad = true
+        return -1
+    }
+    if r.source == 769 { SPRING_KEYS_UP[raw as usize] } else if raw >= 71 { -1 } else { SPRING_KEYS_DOWN[raw as usize] }
+}
+
+#[recursive(max_depth = 144)]
+fn spring_stack(r: &mut Reader, depth: usize, creative: bool = false) {
+    if depth >= 32 || r.bad {
+        r.bad = true
+        return
+    }
+    let quantity = vint(r)
+    if quantity < 0 { r.bad = true }
+    if quantity <= 0 { return }
+    item_id(r)
+    spring_patch(r, true, creative, depth)
+}
+
+fn spring_cost(r: &mut Reader) {
+    item_id(r)
+    if vint(r) <= 0 { r.bad = true }
+    spring_patch(r, false, false, 0)
+}
+
+struct SpringTooltip {
+    hide: bool,
+    additional: bool,
+    flags: u16,
+    positions: [usize; 9],
+}
+
+fn spring_flag(kind: i32) -> usize {
+    for i in 0..SPRING_FLAGS.len() {
+        if SPRING_FLAGS[i] == kind { return i }
+    }
+    SPRING_FLAGS.len()
+}
+
+fn spring_hide(r: &mut Reader, tips: &mut SpringTooltip) {
+    tips.hide = flag(r)
+    for _i in 0..count(r, 256) {
+        let id = vint(r)
+        if id < 0 || id >= 96 {
+            r.bad = true
+            return
+        }
+        let index = spring_flag(id)
+        if index < 9 { tips.flags |= 1 << (index as u16) }
+        for j in 0..SPRING_ADDITIONAL.len() {
+            if SPRING_ADDITIONAL[j] as i32 == id { tips.additional = true }
+        }
+    }
+}
+
+fn spring_tooltip(r: &mut Reader, tips: &SpringTooltip, creative: bool) -> usize {
+    if r.bad || r.suppress { return 0 }
+    if !tips.hide && !tips.additional && tips.flags == 0 { return 0 }
+    flush_to(r, r.at)
+    if r.source == 770 {
+        // The flag list may precede or follow its target components.
+        for i in 0..9 {
+            let at = tips.positions[i]
+            if at != 0 && at <= r.out.len() && tips.flags & (1 << (i as u16)) != 0 { r.out[at - 1] = 0 }
+        }
+        if tips.additional { r.out.push(15) }
+        if tips.hide { r.out.push(16) }
+        return (if tips.hide { 1 } else { 0 }) + (if tips.additional { 1 } else { 0 })
+    }
+    var hidden: [u8; ..26] = []
+    for i in 0..9 {
+        if tips.flags & (1 << (i as u16)) != 0 { hidden.push(SPRING_FLAGS[i] as u8) }
+    }
+    if tips.additional { hidden.extend(&SPRING_ADDITIONAL) }
+    r.out.push(15)
+    if creative { r.out.push((hidden.len() + 2) as u8) }
+    r.out.extend(&[if tips.hide { 1 } else { 0 }, hidden.len() as u8])
+    r.out.extend(&hidden)
+    1
+}
+
+#[recursive(max_depth = 144)]
+fn spring_patch(r: &mut Reader, patch: bool, creative: bool, depth: usize) {
+    if depth >= 32 || r.bad { r.bad = true; return }
+    let start = r.at
+    let added = count(r, 256)
+    let add = reserve(r, start)
+    let second = r.at
+    let removed = if patch { count(r, 256) } else { 0 }
+    let del = if patch { reserve(r, second) } else { 0 }
+    var adds: usize = 0
+    var dels: usize = 0
+    var tips = SpringTooltip { hide: false, additional: false, flags: 0, positions: [0; 9] }
+    for _i in 0..added {
+        let first = r.at
+        let raw = vint(r)
+        let mapped = spring_key(r, raw)
+        if r.bad { return }
+        let up = r.source == 769
+        let end = r.end
+        if creative && !up {
+            let n = count(r)
+            r.end = r.at + n
+        }
+        if mapped < 0 {
+            if raw == 15 && !up { spring_hide(r, &mut tips) } else if up {
+                if raw == 16 { tips.hide = true } else { tips.additional = true }
+            } else if creative { r.at = r.end } else {
+                let mode = r.suppress
+                r.suppress = true
+                component(r, raw, depth + 1)
+                r.suppress = mode
+            }
+            replace(r, first, &[])
+        } else {
+            if !r.suppress {
+                flush_to(r, first)
+                wire.put_varint(r.out, mapped)
+                r.mark = r.at
+            }
+            let length = if up && creative { reserve(r, r.at) } else { 0 }
+            let kind = if up { mapped } else { raw }
+            spring_value(r, kind, depth)
+            let index = spring_flag(kind)
+            if index < 9 {
+                if up {
+                    let p = r.at
+                    if !flag(r) { tips.flags |= 1 << (index as u16) }
+                    replace(r, p, &[])
+                } else if !r.suppress {
+                    flush_to(r, r.at)
+                    r.out.push(1)
+                    tips.positions[index] = r.out.len()
+                }
+            }
+            if up && creative { finish_size(r, length) }
+            adds += 1
+        }
+        if creative && !up && !done(r) { r.bad = true }
+        r.end = end
+        if r.bad { return }
+    }
+    adds += spring_tooltip(r, &tips, creative)
+    var cleared = false
+    for _i in 0..removed {
+        let pos = r.at
+        let raw = vint(r)
+        let mapped = spring_key(r, raw)
+        if r.bad { return }
+        if mapped >= 0 {
+            replace_id(r, pos, mapped)
+            dels += 1
+        } else if !cleared && raw == 15 && r.source == 770 {
+            replace(r, pos, &[15, 16])
+            dels += 2
+            cleared = true
+        } else if !cleared && (raw == 15 || raw == 16) && r.source == 769 && !tips.hide && !tips.additional && tips.flags == 0 {
+            replace(r, pos, &[15])
+            dels += 1
+            cleared = true
+        } else { replace(r, pos, &[]) }
+    }
+    if patch { finish_count(r, del, dels) }
+    finish_count(r, add, adds)
+}
+
+fn spring_modifiers(r: &mut Reader) {
+    let pos = r.at
+    let n = count(r)
+    let prefix = reserve(r, pos)
+    var kept: usize = 0
+    for _i in 0..n {
+        let start = r.at
+        let key = vint(r)
+        if key < 0 || key >= 32 { r.bad = true }
+        let _ = string(r)
+        skip(r, 8)
+        let _ = vint(r)
+        let slot = vint(r)
+        if slot < 0 || slot > (if r.source == 770 { 10 } else { 9 }) { r.bad = true }
+        if r.bad { return }
+        if slot == 10 { replace(r, start, &[]) } else { kept += 1 }
+    }
+    finish_count(r, prefix, kept)
+}
+
+fn spring_trim(r: &mut Reader) {
+    for i in 0..2 {
+        if vint(r) != 0 { continue }
+        let _ = string(r)
+        let pos = r.at
+        if r.source == 769 {
+            let _ = vint(r)
+            replace(r, pos, &[])
+        } else {
+            // Inline custom defaults have no corresponding ingredient.
+            // Registry entries use their original vanilla names instead.
+            replace(r, pos, &[0])
+        }
+        if i == 0 {
+            for _j in 0..count(r) {
+                let _ = string(r)
+                let _ = string(r)
+                if r.bad { return }
+            }
+        }
+        nbt(r)
+        if i == 1 { let _ = flag(r) }
+    }
+}
+
+#[recursive(max_depth = 144)]
+fn spring_value(r: &mut Reader, id: i32, depth: usize) {
+    let up = r.source == 769
+    match id {
+        4 => {}
+        10 | 34 | 35 | 55 => component(r, id, depth + 1),
+        11 | 12 => {
+            for _i in 0..count(r) {
+                trials_predicate(r)
+                let p = r.at
+                if up { replace(r, p, &[0, 0]) } else {
+                    let mode = r.suppress
+                    r.suppress = true
+                    components(r, false, false, depth + 1)
+                    for _j in 0..count(r, 64) {
+                        let _ = vint(r)
+                        nbt(r)
+                        if r.bad { break }
+                    }
+                    r.suppress = mode
+                    replace(r, p, &[])
+                }
+                if r.bad { return }
+            }
+        }
+        13 => spring_modifiers(r),
+        22 => spring_stack(r, depth + 1),
+        25 | 28 => {
+            // An old server has no saddle slot. Body is the closest
+            // wearable slot when downgrading an equippable item.
+            if !up && id == 28 && r.at < r.end && r.bytes[r.at] == 7 { r.bytes[r.at] = 6 }
+            trials_value(r, SPRING_KEYS_DOWN[id as usize], depth)
+            let p = r.at
+            if up { replace(r, p, &[if id == 25 { 1 } else { 0 }]) } else { let _ = flag(r); replace(r, p, &[]) }
+        }
+        40 | 41 | 66 => {
+            for _i in 0..count(r, if id == 66 { 256 } else { 8388608 }) {
+                spring_stack(r, depth + 1)
+                if r.bad { return }
+            }
+        }
+        47 => spring_trim(r),
+        52 => {
+            if up { replace(r, r.at, &[1]) } else {
+                let pos = r.at
+                if !flag(r) {
+                    let _ = string(r)
+                    replace(r, pos, &[1])
+                    return
+                }
+                replace(r, pos, &[])
+            }
+            trials_instrument(r)
+        }
+        _ => if up { trials_value(r, SPRING_KEYS_DOWN[id as usize], depth) } else { component(r, id, depth + 1) },
+    }
+}

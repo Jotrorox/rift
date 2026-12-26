@@ -1,0 +1,213 @@
+use wire
+
+fn trials_window(r: &mut Reader, signed: bool = false) -> i32 {
+    let pos = r.at
+    let id = if r.source >= 768 { vint(r) } else if signed { byte(r) as i8 as i32 } else { byte(r) as i32 }
+    if r.target >= 768 && r.source < 768 { replace_id(r, pos, id) }
+    if r.target < 768 && r.source >= 768 {
+        if signed && (id < -128 || id > 127) || !signed && (id < 0 || id > 255) { r.bad = true } else { replace(r, pos, &[id as u8]) }
+    }
+    id
+}
+
+fn trials_slot(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]) {
+    if id == 21 && r.source == 767 && r.target == 768 && r.end > 0 && r.bytes[0] >= 254 {
+        let cursor = byte(r) == 255
+        let _ = vint(r)
+        let slot = int16(r)
+        if cursor { r.out.push(90) } else {
+            r.out.push(102)
+            wire.put_varint(r.out, slot as i16 as i32)
+        }
+        r.mark = r.at
+        trials_stack(r, 0)
+        return
+    }
+    if id == 90 || id == 102 {
+        if r.target < 768 {
+            r.out.push(21)
+            if id == 90 {
+                r.out.push(255)
+                wire.put_varint(r.out, t.window)
+                r.out.extend(&[255, 255])
+            } else {
+                let slot = vint(r)
+                if slot < -32768 || slot > 32767 { r.bad = true }
+                r.out.extend(&[254, 0, (slot >> 8) as u8, slot as u8])
+                r.mark = r.at
+            }
+        } else {
+            r.out.push(id as u8)
+            if id == 102 { let _ = vint(r) }
+        }
+        trials_stack(r, 0)
+        return
+    }
+    r.out.push(id as u8)
+    let container = trials_window(r, id == 21)
+    let state = vint(r)
+    if container == 0 || r.target == 767 && r.source == 768 { t.window = state }
+    if id == 19 {
+        for _i in 0..count(r) {
+            trials_stack(r, 0)
+            if r.bad { return }
+        }
+    } else {
+        let slot = int16(r)
+        if r.target == 767 && r.source == 768 && container == 0 && slot >= 5 && slot <= 8 && t.slots[0] != 0 && t.slots[5] != 0 {
+            // A legacy client with another menu open ignores inventory
+            // armour changes. Mirror this change as player equipment.
+            flush_to(r, r.at)
+            let first = r.out.len()
+            trials_stack(r, 0)
+            flush_to(r, r.at)
+            if !done(r) { return }
+            let last = r.out.len()
+            cuts.push(last)
+            r.out.push(91)
+            wire.put_varint(r.out, t.player)
+            r.out.push(10 - slot as u8)
+            for i in first..last { r.out.push(r.out[i]) }
+            return
+        }
+    }
+    trials_stack(r, 0)
+}
+
+fn trials_click(r: &mut Reader) {
+    let _ = trials_window(r)
+    let _ = vint(r)
+    skip(r, 3)
+    let _ = vint(r)
+    for _i in 0..count(r, 128) {
+        skip(r, 2)
+        trials_stack(r, 0)
+        if r.bad { return }
+    }
+    trials_stack(r, 0)
+}
+
+fn trials_merchant(r: &mut Reader) {
+    let _ = vint(r)
+    for _i in 0..count(r) {
+        trials_cost(r)
+        trials_stack(r, 0)
+        if flag(r) { trials_cost(r) }
+        let _ = flag(r)
+        skip(r, 24)
+        if r.bad { return }
+    }
+    let _ = vint(r)
+    let _ = vint(r)
+    let _ = flag(r)
+    let _ = flag(r)
+}
+
+fn trials_held(t: &mut State, r: &mut Reader) {
+    let slot = if r.source == 769 { vint(r) } else { byte(r) as i8 as i32 }
+    if slot < -128 || slot > 127 {
+        r.bad = true
+        return
+    }
+    if r.target == 769 { replace_id(r, 0, slot) } else { replace(r, 0, &[slot as u8]) }
+    t.selected = slot
+}
+
+fn trials_pick(t: &State, r: &mut Reader) {
+    let slot = vint(r)
+    r.mark = r.at
+    if slot < 9 || slot > 35 || t.selected < 0 || t.selected > 8 { return }
+    // A legacy pick names a main inventory slot. Swap it with the
+    // selected hotbar button on the synchronized player menu.
+    r.out.extend(&[16, 0])
+    wire.put_varint(r.out, t.window)
+    r.out.extend(&[0, slot as u8, t.selected as u8, 2, 0, 0])
+}
+
+#[recursive(max_depth = 40)]
+fn trials_display(r: &mut Reader, depth: usize) {
+    if r.bad || depth >= 32 {
+        r.bad = true
+        return
+    }
+    match vint(r) {
+        0 | 1 => {}
+        2 => item_id(r),
+        3 => trials_stack(r, 0),
+        4 => { let _ = string(r) }
+        5 => { for _i in 0..3 { trials_display(r, depth + 1) } }
+        6 => { for _i in 0..2 { trials_display(r, depth + 1) } }
+        7 => {
+            for _i in 0..count(r) {
+                trials_display(r, depth + 1)
+                if r.bad { return }
+            }
+        }
+        _ => { r.bad = true }
+    }
+}
+
+fn trials_recipe_display(r: &mut Reader) {
+    let kind = vint(r)
+    match kind {
+        0 | 1 => {
+            if kind == 1 {
+                let _ = vint(r)
+                let _ = vint(r)
+            }
+            for _i in 0..count(r) {
+                trials_display(r, 0)
+                if r.bad { return }
+            }
+            trials_display(r, 0)
+            trials_display(r, 0)
+        }
+        2 => {
+            for _i in 0..4 { trials_display(r, 0) }
+            let _ = vint(r)
+            skip(r, 4)
+        }
+        3 => { for _i in 0..3 { trials_display(r, 0) } }
+        4 => { for _i in 0..5 { trials_display(r, 0) } }
+        _ => { r.bad = true }
+    }
+}
+
+fn trials_recipe_packet(r: &mut Reader, id: i32) {
+    if id == 57 {
+        let _ = vint(r)
+        trials_recipe_display(r)
+        return
+    }
+    if id == 68 {
+        for _i in 0..count(r) {
+            let _ = vint(r)
+            trials_recipe_display(r)
+            let _ = vint(r)
+            let _ = vint(r)
+            if flag(r) {
+                for _j in 0..count(r) {
+                    holder_set(r, Registry.Item)
+                    if r.bad { return }
+                }
+            }
+            skip(r, 1)
+            if r.bad { return }
+        }
+        let _ = flag(r)
+        return
+    }
+    for _i in 0..count(r) {
+        let _ = string(r)
+        for _j in 0..count(r) {
+            item_id(r)
+            if r.bad { return }
+        }
+        if r.bad { return }
+    }
+    for _i in 0..count(r) {
+        holder_set(r, Registry.Item)
+        trials_display(r, 0)
+        if r.bad { return }
+    }
+}

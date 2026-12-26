@@ -1,0 +1,151 @@
+// Derive the permission contexts the wire actually names. Context decoding
+// never stops a relay. A malformed Join Game still starts a fresh world and
+// must forget the previous server's dimension and mode.
+use permissions
+use players
+use presentation
+use str.utf8
+use wire
+
+pub struct Context {
+    pub dimension: [u8; ..256],
+    pub gamemode: [u8; ..16],
+    pub in_place: bool,
+}
+
+fn context(name: &[u8], mode: i32, in_place: bool) -> Context {
+    var info = Context { dimension: [], gamemode: [], in_place: in_place }
+    if name.len() <= 256 && utf8.valid(name) { info.dimension.extend(name) }
+    match mode {
+        0 => info.gamemode.extend("survival"),
+        1 => info.gamemode.extend("creative"),
+        2 => info.gamemode.extend("adventure"),
+        3 => info.gamemode.extend("spectator"),
+        _ => {}
+    }
+    info
+}
+
+fn int32(data: &[u8], r: &mut wire.Reader) -> i32 {
+    var value: u32 = 0
+    for _i in 0..4 { value = (value << 8) | wire.u8_(data, r) as u32 }
+    value as i32
+}
+
+fn change_mode(data: &[u8], r: &mut wire.Reader) -> Option<Context> {
+    if wire.left(data, r) != 5 || wire.u8_(data, r) != 3 { return None }
+    // Game Event encodes the four mode ids as IEEE-754 binary32 values.
+    let mode: i32 = match int32(data, r) {
+        0 => 0,
+        0x3f800000 => 1,
+        0x40000000 => 2,
+        0x40400000 => 3,
+        _ => return None,
+    }
+    Some(context("", mode, true))
+}
+
+fn modern_spawn(protocol: i32, data: &[u8], r: &mut wire.Reader, join: bool) -> Option<Context> {
+    if join {
+        let _ = wire.take(data, r, 4)
+        let _ = boolean(data, r)
+        let count = wire.varint(data, r)
+        if r.bad || count < 0 || count as usize > wire.left(data, r) { return None }
+        for _i in 0..count as usize {
+            let _ = text_field(data, r, 32767)
+            if r.bad { return None }
+        }
+        for _i in 0..3 { let _ = wire.varint(data, r) }
+        for _i in 0..3 { let _ = boolean(data, r) }
+    }
+    // CommonPlayerSpawnInfo starts with the dimension type. The following
+    // resource key identifies the player's actual dimension.
+    if protocol < 766 { let _ = text_field(data, r, 32767) } else { let _ = wire.varint(data, r) }
+    let (a, b) = text_field(data, r, 32767)
+    let _ = wire.take(data, r, 8)
+    let mode = if protocol >= 777 {
+        let current = wire.varint(data, r)
+        let _ = wire.varint(data, r)
+        current
+    } else {
+        let current = wire.u8_(data, r)
+        let _ = wire.u8_(data, r)
+        current as i32
+    }
+    let _ = boolean(data, r)
+    let _ = boolean(data, r)
+    if boolean(data, r) {
+        let _ = text_field(data, r, 32767)
+        let _ = wire.take(data, r, 8)
+    }
+    let _ = wire.varint(data, r)
+    if protocol >= 768 { let _ = wire.varint(data, r) }
+    if join {
+        if protocol >= 776 { let _ = boolean(data, r) }
+        if protocol >= 766 { let _ = boolean(data, r) }
+    } else {
+        let _ = wire.u8_(data, r) // data kept across respawn
+    }
+    if r.bad || r.at != data.len() { return None }
+    Some(context(&data[a..b], mode, false))
+}
+
+fn legacy_spawn(protocol: i32, data: &[u8], r: &mut wire.Reader) -> Option<Context> {
+    if protocol < 735 {
+        let dimension = int32(data, r)
+        if protocol < 477 { let _ = wire.u8_(data, r) }
+        if protocol >= 573 { let _ = wire.take(data, r, 8) }
+        let mode = (wire.u8_(data, r) & 7) as i32
+        let _ = text_field(data, r, 16)
+        if r.bad || r.at != data.len() { return None }
+        return Some(context(match dimension {
+            -1 => "minecraft:the_nether",
+            0 => "minecraft:overworld",
+            1 => "minecraft:the_end",
+            _ => "",
+        }, mode, false))
+    }
+    if protocol >= 751 && protocol <= 758 { presentation.skip_named_compound(data, r) } else { let _ = text_field(data, r, 32767) }
+    let (a, b) = text_field(data, r, 32767)
+    let _ = wire.take(data, r, 8)
+    var mode = wire.u8_(data, r)
+    if protocol < 751 { mode &= 7 }
+    let _ = wire.u8_(data, r)
+    let _ = boolean(data, r)
+    let _ = boolean(data, r)
+    let _ = wire.u8_(data, r)
+    if protocol >= 759 && boolean(data, r) {
+        let _ = text_field(data, r, 32767)
+        let _ = wire.take(data, r, 8)
+    }
+    if protocol >= 763 { let _ = wire.varint(data, r) }
+    if r.bad || r.at != data.len() { return None }
+    Some(context(&data[a..b], mode as i32, false))
+}
+
+pub fn world_context(protocol: i32, packet: &[u8]) -> Option<Context> {
+    var r = wire.reader()
+    let id = wire.varint(packet, &mut r)
+    if r.bad || id < 0 { return None }
+    let ids = play(protocol)
+    if id == ids.event { return change_mode(packet, &mut r) }
+    if id != ids.join && id != ids.respawn { return None }
+    if protocol >= 764 { return modern_spawn(protocol, packet, &mut r, id == ids.join) }
+    if id == ids.respawn { return legacy_spawn(protocol, packet, &mut r) }
+    var join: [u8; >..] = []
+    var respawn: [u8; >..] = []
+    if !world(protocol, packet, &mut join, &mut respawn) { return None }
+    var cursor = wire.reader()
+    let _ = wire.varint(&respawn, &mut cursor)
+    legacy_spawn(protocol, &respawn, &mut cursor)
+}
+
+fn observe_world(protocol: i32, slot: usize, packet: &[u8], join: bool) {
+    if slot >= players.limit() || !players.SLOTS[slot].active { return }
+    let name = &players.SLOTS[slot].name
+    if let Some(info) = world_context(protocol, packet) {
+        if info.in_place { permissions.gamemode(name, &info.gamemode) } else { permissions.world(name, &info.dimension, &info.gamemode) }
+    } else if join {
+        permissions.world(name, "", "")
+    }
+}

@@ -409,5 +409,5 @@ def check(binary):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=ROOT / "target" / "release" / "rift")
+    parser.add_argument("--binary", type=Path, default=ROOT / "rift")
     check(parser.parse_args().binary.resolve())

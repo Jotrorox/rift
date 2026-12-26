@@ -1,0 +1,193 @@
+// The bridge tracks only classes whose metadata layout changes. Resolve
+// class IDs in 1.21.9 order, before applying any older mob stand-ins.
+use str
+use wire
+
+const AVATAR: u8 = 1
+const NAUTILUS: u8 = 4
+const HANGING: u8 = 5
+const HAPPY_GHAST: u8 = 6
+const COPPER_GOLEM: u8 = 7
+const MANNEQUIN: u8 = 8
+
+fn copper_class(r: &Reader, id: i32) -> u8 {
+    if r.source == 774 && (id == 88 || id == 152) { return NAUTILUS }
+    let kind = if r.source == 774 { mount_id(774, Registry.Entity, id) } else if r.source < 773 { copper_id(r.source, 773, Registry.Entity, id) } else { id }
+    match kind {
+        11 => if r.source == 774 || r.target == 774 { BEE } else { 0 },
+        27 => COPPER_GOLEM,
+        57 => if r.target == 770 { HAPPY_GHAST } else { 0 },
+        59 | 72 | 91 => if r.source == 770 || r.target == 770 { HANGING } else { 0 },
+        82 => MANNEQUIN,
+        145 => if r.source == 774 || r.target == 774 { WOLF } else { 0 },
+        151 => AVATAR,
+        _ => 0,
+    }
+}
+
+fn copper_spawn(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    let entity = vint(r)
+    skip(r, 16)
+    let id = registry_id(r, Registry.Entity)
+    skip(r, 24)
+    flush_to(r, r.at)
+    if r.bad { return }
+    var speed: [u8; >..] = []
+    if r.source >= 773 { velocity(r, true, &mut speed) }
+    let angles = r.at
+    skip(r, 3)
+    let data = vint(r)
+    let falling: i32 = if r.source < 773 { 49 } else if r.source == 773 { 50 } else { 51 }
+    let value = if id == falling { remap(r, Registry.BlockState, data) } else { data }
+    if r.source < 773 { velocity(r, true, r.out) }
+    if !done(r) || id == falling && value < 0 {
+        r.bad = true
+        return
+    }
+    r.out.extend(&r.bytes[angles..angles + 3])
+    wire.put_varint(r.out, value)
+    r.out.extend(&speed)
+    r.mark = r.at
+    untrack(t, entity)
+    let class = copper_class(r, id)
+    if class != 0 && !track(t, entity, class) { r.bad = true }
+    if class == HANGING && r.source == 770 {
+        if data < 0 || data > 5 {
+            r.bad = true
+            return
+        }
+        cuts.push(r.out.len())
+        r.out.push(97)
+        wire.put_varint(r.out, entity)
+        r.out.extend(&[8, 12, data as u8, 255])
+    }
+}
+
+fn copper_metadata(t: &State, r: &mut Reader) {
+    let entity = vint(r)
+    let class = if t.player == entity { AVATAR } else { metadata_class(t, entity) }
+    let up = r.source < 773
+    while !r.bad {
+        let start = r.at
+        let index = byte(r)
+        if index == 255 || r.bad { return }
+        let pos = r.at
+        let raw = vint(r)
+        if r.bad || raw < 0 || raw > (if up { 34 } else if r.source == 774 { 38 } else { 36 }) {
+            r.bad = true
+            return
+        }
+        let kind = if r.source == 774 && raw > 28 { raw - 1 } else { raw }
+        if class == NAUTILUS && index >= 17 || class == MANNEQUIN && index >= 15 || class == COPPER_GOLEM && index >= 16 || class == HAPPY_GHAST && index >= 16 {
+            discard_metadata(r, kind)
+            replace(r, start, &[])
+            continue
+        }
+        if class == HANGING && index >= 8 {
+            if up {
+                if index > 9 { r.bad = true } else { r.bytes[start] = index + 1 }
+            } else if index == 8 {
+                if raw != 12 { r.bad = true }
+                let _ = vint(r)
+                replace(r, start, &[])
+                continue
+            } else {
+                if index > 10 { r.bad = true } else { r.bytes[start] = index - 1 }
+            }
+        }
+        if class == AVATAR && index >= 15 && index <= 20 {
+            if index >= 19 {
+                shoulder(r, pos, raw)
+                continue
+            }
+            r.bytes[start] = if up {
+                match index { 15 => 17, 16 => 18, 17 => 16, _ => 15 }
+            } else {
+                match index { 15 => 18, 16 => 17, 17 => 15, _ => 16 }
+            }
+            if r.target == 774 && index == 18 {
+                replace_id(r, pos, 38)
+                if raw != 0 || byte(r) > 1 { r.bad = true }
+                continue
+            }
+        }
+        if class == BEE && index == 18 || class == WOLF && index == 21 {
+            anger(t.clock, r, pos, raw)
+            continue
+        }
+        if r.source == 774 && raw == 38 {
+            replace_id(r, pos, 0)
+            let value = r.at
+            let arm = vint(r)
+            if arm < 0 || arm > 1 { r.bad = true } else { replace(r, value, &[arm as u8]) }
+            continue
+        }
+        if up {
+            if raw == 16 {
+                nbt(r)
+                replace(r, start, &[])
+                continue
+            }
+            let mapped = if raw >= 33 { raw + 1 } else if raw >= 17 { raw - 1 } else { raw }
+            replace_id(r, pos, if r.target == 774 && mapped >= 28 { mapped + 1 } else { mapped })
+            metadata_value(r, raw)
+        } else if r.source == 774 && raw == 28 || kind == 32 || kind == 33 || kind == 36 {
+            discard_metadata(r, kind)
+            replace(r, start, &[])
+        } else {
+            let mapped = if kind >= 34 { kind - 1 } else if kind >= 16 { kind + 1 } else { kind }
+            replace_id(r, pos, mapped)
+            metadata_value(r, mapped)
+        }
+    }
+}
+
+fn discard_metadata(r: &mut Reader, kind: i32) {
+    match kind {
+        0 => skip(r, 1),
+        6 => if flag(r) { nbt(r) },
+        8 => { let _ = flag(r) }
+        13 => if flag(r) { skip(r, 16) },
+        28 | 32 | 33 | 37 => { let _ = vint(r) }
+        36 => {
+            let target = r.target
+            r.target = r.source
+            profile(r)
+            r.target = target
+        }
+        _ => { r.bad = true }
+    }
+}
+
+// Older shoulder slots contain an entire parrot tag. The new form only
+// carries its variant as an optional integer (zero denotes an empty slot).
+fn shoulder(r: &mut Reader, pos: usize, raw: i32) {
+    if r.source < 773 {
+        if raw != 16 || byte(r) != 10 {
+            r.bad = true
+            return
+        }
+        var entries: Fields = []
+        fields(r, &mut entries)
+        let id = field_text(r, field(r, &entries, "id"))
+        let variant = field_bits(r, field(r, &entries, "Variant"))
+        let parrot = str.eq(id, "minecraft:parrot") || str.eq(id, "parrot")
+        let code: u8 = if !parrot { 0 } else if variant < 5 { variant as u8 + 1 } else { 1 }
+        replace(r, pos, &[19, code])
+        return
+    }
+    let n = vint(r)
+    if raw != 19 || n < 0 || n > 5 || r.bad {
+        r.bad = true
+        return
+    }
+    flush_to(r, pos)
+    r.out.extend(&[16, 10])
+    if n > 0 {
+        name_field(r.out, "id", "minecraft:parrot")
+        tag_name(r.out, 3, "Variant")
+        put_bits(r.out, (n - 1) as u32)
+    }
+    r.out.push(0)
+    r.mark = r.at
+}

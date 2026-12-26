@@ -1,0 +1,140 @@
+// The current world stays live until the destination is ready. Both futures
+// run on this player's task. Only the original relay owns the client socket.
+// A close or a kick cancels the destination without interrupting a write to
+// the client, even when the candidate is still waiting for a managed server.
+use exec.event
+use exec.full.join
+use hal.timer
+use link
+use link.Link
+use mem
+use players
+use policy
+use queue
+use translate
+use wire
+
+enum Progress { Idle, Pending, Ready, Cancel }
+static var IN_FLIGHT: usize = 0
+static var STAGE: [Progress; players.MAX] = [Progress.Idle; players.MAX]
+
+fn completed(slot: usize) -> bool {
+    if let Progress.Ready = STAGE[slot] { return true }
+    false
+}
+
+fn moving(slot: usize) -> bool {
+    if let Progress.Idle = STAGE[slot] { return false }
+    true
+}
+
+async fn cancelled(slot: usize) {
+    loop {
+        if let Progress.Cancel = STAGE[slot] { return }
+        await event.pending()
+    }
+}
+
+// Use a snapshot for the new login. Settings, brand and the play state
+// continue changing in the original player until the actual handover.
+fn snapshot(p: &Player) -> Player {
+    Player {
+        started: p.started,
+        protocol: p.protocol, ids: p.ids, phase: Phase.Login, listener: p.listener,
+        host: p.host, port: p.port, peer: p.peer, peer_port: p.peer_port, name: p.name,
+        uuid: p.uuid, world_id: p.world_id, key: p.key, key_start: p.key_start, key_end: p.key_end,
+        settings: p.settings, brand: p.brand, slot: p.slot, negotiated: false, admitted: false, playing: false, switch_reason: [], failure: [],
+    }
+}
+
+async fn prepare(p: &mut Player, t: &mut translate.Route, props: &mem.Buffer<u8>,
+    body: &mut mem.Buffer<u8>, to: usize) -> Result<(Link, Reservation), Failure> {
+    let slot = p.slot
+    // During a mass transfer keep the old worlds usable as the candidate
+    // budget fills. A cancelled client must not hold or wait for a permit.
+    while IN_FLIGHT >= policy.STAGING {
+        if let Progress.Cancel = STAGE[slot] { return Err(Failure.Gone) }
+        await timer.after(10.ms())
+    }
+    IN_FLIGHT += 1
+    let choices = [to]
+    let result: Result<(Link, Reservation), Failure> = select {
+        _ = cancelled(slot) => Err(Failure.Gone),
+        attempt = change(p, t, props, body, &choices, false) => attempt,
+    }
+    IN_FLIGHT -= 1
+    STAGE[slot] = Progress.Ready
+    event.wake_set(event.me())
+    result
+}
+
+async fn current(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Route,
+    body: &mut mem.Buffer<u8>) -> Flow {
+    let flow = await relay(p, c, b, t, body)
+    match flow {
+        Flow.Continue => {}
+        Flow.Lost => {}
+        _ => {
+            STAGE[p.slot] = Progress.Cancel
+            event.wake_set(event.me())
+        }
+    }
+    flow
+}
+
+// Once both sides have stopped writing, either commit the staged connection
+// or release it and report what happened to the original world.
+async fn finish_transfer(p: &mut Player, c: &mut Link, fresh: &mut translate.Route, body: &mut mem.Buffer<u8>,
+    staged: &mem.Buffer<u8>, candidate: &Player, flow: Flow,
+    result: Result<(Link, Reservation), Failure>) -> Result<Link, Failure> {
+    match result {
+        Ok((next, lease)) => {
+            let usable = match flow { Flow.Continue => true, Flow.Lost => true, _ => false }
+            if usable && in_play(p) && access(p, lease.to) {
+                mem.clear(body)
+                if wire.append(body, mem.values(staged)) {
+                    joined(p, lease, fresh, false)
+                    return Ok(next)
+                }
+            }
+            next.close()
+            close(lease)
+            reason(p, "The transfer could not be completed.")
+        }
+        Err(_) => { p.failure = candidate.failure }
+    }
+    queue.failure(p.slot)
+    match flow {
+        Flow.Continue => {
+            if tell(p, c, "", &p.failure).is_err() || (await link.flush(c)).is_err() { return Err(Failure.Gone) }
+            Err(Failure.Retry)
+        }
+        Flow.Reconfigure => Err(Failure.Reconfigure),
+        Flow.Kicked => Err(Failure.Kicked),
+        Flow.Lost => Err(Failure.Lost),
+        _ => Err(Failure.Gone),
+    }
+}
+
+async fn replacement(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Route,
+    fresh: &mut translate.Route, props: &mem.Buffer<u8>, body: &mut mem.Buffer<u8>, flow: Flow) -> Result<Link, Failure> {
+    if let Flow.Reconfigure = flow { return Err(Failure.Reconfigure) }
+    var end = flow
+    if let Flow.Move(to) = flow {
+        var staged = mem.empty<u8>()
+        var candidate = snapshot(p)
+        STAGE[p.slot] = Progress.Pending
+        let (old, prepared) = await join(current(p, c, b, t, body), prepare(&mut candidate, fresh, props, &mut staged, to))
+        STAGE[p.slot] = Progress.Idle
+        let result = await finish_transfer(p, c, fresh, body, &staged, &candidate, old, prepared)
+        let _ = mem.release(staged)
+        match result {
+            Ok(next) => return Ok(next),
+            Err(Failure.Kicked) => { end = Flow.Kicked }
+            Err(Failure.Lost) => { end = Flow.Lost }
+            Err(e) => return Err(e),
+        }
+    }
+    translate.reset(t)
+    await recover(p, c, fresh, props, body, end)
+}

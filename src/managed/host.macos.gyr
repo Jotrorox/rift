@@ -1,0 +1,11 @@
+use hal.host.Errno
+use os.process
+
+// Darwin fcntl.h.
+const NOFOLLOW: i32 = 0x0100
+
+const SUPPORTS_KEEP: bool = true
+const CGROUPS: bool = false
+
+fn protect_child(i: usize, cmd: &mut process.Command) -> Result<(), Errno> { Ok(()) }
+async fn finish_limits(i: usize) {}

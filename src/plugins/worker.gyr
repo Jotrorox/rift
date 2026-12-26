@@ -1,0 +1,414 @@
+// One worker task per Wasm component. Only that task touches its nonblocking
+// pipes. There is no per-component VM, compiler or untrusted code in Rift.
+use component_io as ipc
+use config
+use exec.event
+use exec.full.with_timeout
+use fmt
+use hal.host.Errno
+use hal.timer
+use os
+use os.clock
+use os.file
+use os.path
+use os.process
+use os.sys
+use os.wake
+use presentation
+use str
+
+const CONTRACT: [u8] = comptime io.read_bytes("wit/rift-plugin.wit")
+enum State { Starting, Prepared, Running, Stopped }
+struct Worker {
+    state: State, task: u32, hooks: u32, due: u64,
+    screen: u8, slot: usize, player: u64, drew: bool,
+}
+const EMPTY_WORKER: Worker = Worker {
+    state: State.Starting, task: 0, hooks: 0, due: 0,
+    screen: 0, slot: config.NONE, player: 0, drew: false,
+}
+static var WORKERS: [Worker; MAX] = [EMPTY_WORKER; MAX]
+static var TX: [ipc.Frame; MAX * 2] = [ipc.EMPTY; MAX * 2]
+static var RX: [ipc.Frame; MAX * 2] = [ipc.EMPTY; MAX * 2]
+static var WAITER: u32 = 0
+static var START: bool = false
+static var CLOSING: bool = false
+static var RUNNER: [u8; ..4096] = []
+
+fn requested(i: usize, kind: usize) -> bool { WORKERS[i].hooks & ((1 as u32) << (kind as u32)) != 0 }
+pub fn enabled(kind: usize) -> bool {
+    if kind >= ipc.COUNT { return false }
+    for i in 0..COUNT { if requested(i, kind) { return true } }
+    false
+}
+
+fn runner() -> bool {
+    var exe: [u8; >..] = []
+    var resolved: [u8; >..] = []
+    var sibling: [u8; >..] = []
+    if path.exe_path(&mut exe).is_err() || path.canonicalize(&mut resolved, &exe).is_err() { return false }
+    path.join(&mut sibling, path.dirname(&resolved), "rift-component")
+    sibling.extend(sys.EXE_SUFFIX)
+    if sibling.len() > 4096 || !file.is_file(&sibling) { return false }
+    RUNNER.extend(&sibling)
+    true
+}
+
+fn launch(i: usize, background: bool, input: &file.File, output: &file.File) -> Result<process.Child, Errno> {
+    var cmd = process.command(&RUNNER)
+    process.arg(&mut cmd, if background { "--work" } else { "--serve" })
+    process.arg(&mut cmd, &LIVE[i].file)
+    process.env_clear(&mut cmd)
+    process.stdin(&mut cmd, input)
+    process.stdout(&mut cmd, output)
+    process.start(&cmd)
+}
+
+fn open(i: usize, background: bool = false) -> Result<(process.Child, file.File, file.File), Errno> {
+    let process.Pipe { read: input, write: feed } = process.pipe()?
+    let pipes = match process.pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = file.close(input)
+            let _ = file.close(feed)
+            return Err(e)
+        }
+    }
+    let process.Pipe { read: capture, write: output } = pipes
+    let child: Result<process.Child, Errno> = if sys.set_nonblocking(file.fd(&feed)).is_err() || sys.set_nonblocking(file.fd(&capture)).is_err() {
+        Err(Errno { code: sys.EIO })
+    } else { launch(i, background, &input, &output) }
+    let _ = file.close(input)
+    let _ = file.close(output)
+    match child {
+        Ok(c) => Ok((c, feed, capture)),
+        Err(e) => {
+            let _ = file.close(feed)
+            let _ = file.close(capture)
+            Err(e)
+        }
+    }
+}
+
+// The descriptors here are always pipes. Use sys_read and sys_write
+// directly so Windows uses ReadFile and WriteFile without trying Winsock
+// on a pipe handle. Gyr's Windows completion port watches sockets only.
+// Yield between PIPE_NOWAIT retries, keeping the exchange cancellable.
+async fn pipe_ready(end: &file.File, interest: wake.Interest) -> bool {
+    if sys.EXE_SUFFIX.len() != 0 {
+        await timer.after(1.ms())
+        return true
+    }
+    (await wake.ready(file.fd(end), interest)).is_ok()
+}
+
+async fn send(i: usize, feed: &file.File) -> bool {
+    if !ipc.finish(&mut TX[i]) { return false }
+    var at: usize = 0
+    while at < TX[i].end {
+        match sys_write(file.fd(feed), &TX[i].data[at..TX[i].end]) {
+            Ok(0) => {
+                if sys.EXE_SUFFIX.len() == 0 { return false }
+                await timer.after(1.ms())
+            }
+            Ok(n) => { at += n }
+            Err(e) => {
+                if e.code == sys.EINTR { continue }
+                if e.code != sys.EAGAIN || !await pipe_ready(feed, wake.Interest.Write) { return false }
+            }
+        }
+    }
+    true
+}
+
+async fn receive(i: usize, capture: &mut file.File) -> bool {
+    var at: usize = 0
+    RX[i].end = 2
+    while at < RX[i].end {
+        match sys_read(file.fd(capture), &mut RX[i].data[at..RX[i].end]) {
+            Ok(0) => return false,
+            Ok(n) => {
+                at += n
+                if at == 2 {
+                    let length = ipc.size(&RX[i])
+                    if length == 0 { return false }
+                    RX[i].end += length
+                }
+            }
+            Err(e) => {
+                if e.code == sys.EINTR { continue }
+                if e.code != sys.EAGAIN || !await pipe_ready(capture, wake.Interest.Read) { return false }
+            }
+        }
+    }
+    true
+}
+
+fn due(i: usize, delay: u32) {
+    WORKERS[i].due = if delay == 0 { 0 } else { clock.monotonic_us() + delay as u64 * 1000 }
+}
+
+fn fail(i: usize, what: &[u8]) -> bool {
+    let msg = fmt.text(n = 512, "component {}: {}", &LIVE[i].name, &what[0..what.len().min(440)])
+    if !START { return problem(msg.bytes()) }
+    fmt.eprintln("rift: error: {}", msg.bytes())
+    false
+}
+
+async fn exchange(i: usize, feed: &file.File, capture: &mut file.File, boot: bool) -> bool {
+    loop {
+        if !await send(i, feed) || !await receive(i, capture) { return fail(i, "worker pipe closed") }
+        var r = ipc.reader()
+        let op = ipc.byte(&RX[i], &mut r)
+        if op == ipc.FAIL { return fail(i, ipc.read(&RX[i], &mut r)) }
+        if op == ipc.SERVICE {
+            if !await service(i, &mut r) { return fail(i, "invalid service operation") }
+            continue
+        }
+        if boot {
+            if op != ipc.READY { return fail(i, "expected registration") }
+            let hooks = ipc.read_number(&RX[i], &mut r)
+            if START && hooks != WORKERS[i].hooks { return fail(i, "component hook registration changed") }
+            WORKERS[i].hooks = hooks
+            if LIVE[i].http && !requested(i, ipc.HTTP) { return fail(i, "http=true requires an explicit HTTP hook") }
+            due(i, ipc.read_number(&RX[i], &mut r))
+            if !read_commands(i, &RX[i], &mut r) { return fail(i, "invalid or duplicate command registration") }
+        } else {
+            if op != ipc.RESULT { return fail(i, "expected a hook result") }
+            due(i, ipc.read_number(&RX[i], &mut r))
+            if !decision(i, &mut r) { return fail(i, "invalid hook decision") }
+        }
+        return true
+    }
+}
+
+async fn call(i: usize, feed: &file.File, capture: &mut file.File, boot: bool) -> bool {
+    let limit = if boot { 5.s() } else { 1.s() }
+    match await with_timeout(limit, exchange(i, feed, capture, boot)) {
+        Ok(ok) => ok,
+        Err(_) => fail(i, "worker deadline exceeded"),
+    }
+}
+
+fn transition(i: usize, state: State) {
+    WORKERS[i].state = state
+    config.observe(i + 1, state == State.Running && requested(i, ipc.EVENT))
+    config.COMPONENTS[i].running = state == State.Running
+    event.wake_set(WAITER)
+}
+
+fn boot(i: usize, background: bool = false) {
+    let n = if background { i + MAX } else { i }
+    var store: [u8; >..] = []
+    if !background {
+        store.extend(&config.BASE_DIR)
+        store.extend(".rift-")
+        store.extend(&LIVE[i].name)
+        store.extend(".store")
+    }
+    ipc.start(&mut TX[n], ipc.BOOT)
+    ipc.bytes(&mut TX[n], ipc.SIGNATURE)
+    ipc.bytes(&mut TX[n], &CONTRACT)
+    ipc.bytes(&mut TX[n], &LIVE[i].name)
+    ipc.bytes(&mut TX[n], &LIVE[i].settings)
+    ipc.bytes(&mut TX[n], &store)
+    ipc.bytes(&mut TX[n], &LIVE[i].allow)
+}
+
+async fn supervise(i: usize, child: &mut process.Child, feed: &file.File, capture: &mut file.File) -> bool {
+    boot(i)
+    if !await call(i, feed, capture, true) { return false }
+    if !await start_jobs(i) { return false }
+    transition(i, State.Prepared)
+    while !START && !CLOSING { await event.pending() }
+    if CLOSING { return true }
+    ipc.start(&mut TX[i], ipc.ACTIVATE)
+    if !await call(i, feed, capture, false) { return false }
+    transition(i, State.Running)
+    if ATTEMPT[i] != 0 {
+        restore_subscriptions(i)
+        restarted(i, true)
+    }
+    while !CLOSING && ATTEMPT[i] == WANTED[i] {
+        // A busy guest cannot starve the rest of the executor. A timer
+        // alternates with the oldest player or observer event.
+        let now = clock.monotonic_us()
+        if WORKERS[i].due != 0 && WORKERS[i].due <= now {
+            ipc.start(&mut TX[i], ipc.TICK)
+            if !await call(i, feed, capture, false) { return false }
+            config.CALLBACKS += 1
+            config.COMPONENTS[i].callbacks += 1
+        }
+        if let Some(slot) = next(i) {
+            let serial = REQUESTS[slot].serial
+            copy(i, slot)
+            let ok = await call(i, feed, capture, false)
+            config.CALLBACKS += 1
+            config.COMPONENTS[i].callbacks += 1
+            if !ok { return false }
+            complete(i, slot, serial)
+            continue
+        }
+        match process.try_wait(child) {
+            Ok(None) => {}
+            _ => return fail(i, "worker exited unexpectedly"),
+        }
+        let current = clock.monotonic_us()
+        let when = WORKERS[i].due
+        if when != 0 && when <= current { continue }
+        let us = if when == 0 { 1000000 } else { (when - current).min(1000000) }
+        event.schedule(event.now() +% us as u32)
+        await event.pending()
+    }
+    true
+}
+
+async fn attempt(i: usize) {
+    transition(i, State.Starting)
+    if ATTEMPT[i] != 0 {
+        RENEW = [false; MAX_SUBS]
+        if !unchanged(i) {
+            let _ = fail(i, "component file changed")
+            transition(i, State.Stopped)
+            return
+        }
+    }
+    let (process_, feed, read) = match open(i) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fail(i, os.strerror(e))
+            transition(i, State.Stopped)
+            return
+        }
+    }
+    var child = process_
+    var capture = read
+    let ok = await supervise(i, &mut child, &feed, &mut capture)
+    WORKERS[i].screen = 0
+    if WORKERS[i].state == State.Running { presentation.retire_owner(i + 1) }
+    transition(i, State.Stopped)
+    abandon(i)
+    await stop_jobs(i)
+    if !ok { config.FAILURES += 1; config.COMPONENTS[i].failures += 1 }
+    await reap(i, child, feed, capture, ok)
+}
+
+async fn reap(i: usize, var child: process.Child, feed: file.File, capture: file.File, ok: bool) {
+    if ok {
+        ipc.start(&mut TX[i], ipc.STOP)
+        let _ = await with_timeout(200.ms(), send(i, &feed))
+    }
+    let _ = file.close(feed)
+    let _ = file.close(capture)
+    let end = clock.monotonic_us() + 500000
+    loop {
+        if let Ok(Some(_)) = process.try_wait(&mut child) { break }
+        if !ok || clock.monotonic_us() >= end { let _ = process.kill(&child, 9); break }
+        await timer.after(2.ms())
+    }
+    let _ = process.wait(child)
+}
+
+// Keep the small supervising task after a trap. Only an explicit operator
+// request can start another instance, with the original file and contracts.
+static var WANTED: [u64; MAX] = [0; MAX]
+static var ATTEMPT: [u64; MAX] = [0; MAX]
+static var TICKET: u64 = 0
+static var CALLER: u32 = 0
+static var RECOVERED: [u64; 8] = [0; 8]
+
+fn restarted(i: usize, ok: bool) {
+    if !config.RESTARTING_COMPONENT || ATTEMPT[i] != TICKET { return }
+    if ok { RECOVERED[(TICKET % 8) as usize] = TICKET }
+    config.RESTARTING_COMPONENT = false
+    event.wake_set(CALLER)
+    CALLER = 0
+}
+
+fn unchanged(i: usize) -> bool {
+    let spec = &LIVE[i]
+    match file.lstat(&spec.file) {
+        Ok(st) => st.kind == file.Kind.File && st.size == spec.size && st.mtime == spec.mtime,
+        Err(_) => false,
+    }
+}
+
+#[pool(3)]
+async fn task(i: usize) {
+    WORKERS[i].task = event.me()
+    while !CLOSING {
+        ATTEMPT[i] = WANTED[i]
+        await attempt(i)
+        restarted(i, false)
+        while !CLOSING && ATTEMPT[i] == WANTED[i] { await event.pending() }
+    }
+    transition(i, State.Stopped)
+    WORKERS[i].task = 0
+    event.wake_set(WAITER)
+}
+
+pub async fn restart(name: &[u8]) -> bool {
+    if !START || CLOSING || config.PENDING || config.RESTARTING_COMPONENT { return false }
+    for i in 0..COUNT {
+        if !config.equal(name, &LIVE[i].name) { continue }
+        if !unchanged(i) || WORKERS[i].task == 0 { return false }
+        TICKET += 1
+        let ticket = TICKET
+        WANTED[i] = ticket
+        config.RESTARTING_COMPONENT = true
+        CALLER = event.me()
+        event.wake_set(WORKERS[i].task)
+        while ticket == TICKET && config.RESTARTING_COMPONENT && !CLOSING { await event.pending() }
+        return RECOVERED[(ticket % 8) as usize] == ticket
+    }
+    false
+}
+
+fn wake_all() { for i in 0..COUNT { event.wake_set(WORKERS[i].task) } }
+
+async fn ready(state: State) -> bool {
+    for i in 0..COUNT {
+        while WORKERS[i].state != state {
+            if WORKERS[i].state == State.Stopped { return false }
+            await event.pending()
+        }
+    }
+    true
+}
+
+pub async fn shutdown() {
+    if COUNT == 0 { return }
+    WAITER = event.me()
+    CLOSING = true
+    config.RESTARTING_COMPONENT = false
+    event.wake_set(CALLER)
+    wake_all()
+    for i in 0..COUNT {
+        while WORKERS[i].task != 0 || WORKERS[i].state != State.Stopped { await event.pending() }
+    }
+    WAITER = 0
+}
+
+pub async fn start(check: bool, names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
+    STARTED = true
+    if COUNT == 0 { return true }
+    if !runner() { return problem("install rift-component next to the Rift executable to use Wasm components") }
+    WAITER = event.me()
+    for i in 0..COUNT {
+        if (spawn task(i)).is_err() {
+            for j in i..COUNT { WORKERS[j].state = State.Stopped }
+            await shutdown()
+            return problem("no task slot for a Wasm component")
+        }
+    }
+    if !await ready(State.Prepared) || !compatible(names, plugins) {
+        await shutdown()
+        return false
+    }
+    if check { await shutdown(); return true }
+    START = true
+    wake_all()
+    if !await ready(State.Running) { await shutdown(); return false }
+    WAITER = 0
+    true
+}

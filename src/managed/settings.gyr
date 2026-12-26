@@ -1,0 +1,573 @@
+// Configuration is parsed synchronously into a private candidate. All
+// paths, argument and environment strings are independent of the Lua VM.
+use config
+use fmt
+use lua
+use lua.HostValue
+use os.env
+use os.path
+use os.socket
+use str
+use str.utf8
+
+fn invalid(what: &[u8], field: &[u8]) -> lua.Error {
+    var e = lua.Error { line: 0, message: [] }
+    e.message.extend("managed: ")
+    e.message.extend(what)
+    if field.len() > 0 {
+        e.message.extend(": ")
+        e.message.extend(&field[0..field.len().min(96)])
+    }
+    e
+}
+
+fn missing(v: HostValue) -> bool { match v { HostValue.Nil => true, _ => false } }
+
+fn fields(m: &mut lua.VM, t: HostValue, allowed: &[u8]) -> Result<(), lua.Error> {
+    var at = HostValue.Nil
+    while let Some((key, _)) = lua.table_next(m, t, at)? {
+        at = key
+        let k = lua.value_bytes(m, key)?
+        var it = str.fields(allowed)
+        var ok = false
+        while let Some(s) = it.next() {
+            if str.eq(s, k) { ok = true; break }
+        }
+        if !ok { return Err(invalid("unknown field", k)) }
+    }
+    Ok(())
+}
+
+fn count_array(m: &mut lua.VM, t: HostValue, limit: usize, label: &[u8]) -> Result<usize, lua.Error> {
+    var at = HostValue.Nil
+    var count: usize = 0
+    var last: usize = 0
+    while let Some((key, _)) = lua.table_next(m, t, at)? {
+        at = key
+        match key {
+            HostValue.Integer(i) => {
+                if i < 1 || i as usize > limit { return Err(invalid("array index out of range", label)) }
+                last = last.max(i as usize)
+                count += 1
+            }
+            _ => return Err(invalid("expected a dense array", label)),
+        }
+    }
+    if count != last { return Err(invalid("expected a dense array", label)) }
+    Ok(count)
+}
+
+fn number(v: HostValue, lo: usize, hi: usize, label: &[u8]) -> Result<usize, lua.Error> {
+    if let HostValue.Integer(n) = v {
+        if n >= 0 && n as usize >= lo && n as usize <= hi { return Ok(n as usize) }
+    }
+    Err(invalid("expected an integer in range", label))
+}
+
+fn count(m: &mut lua.VM, t: HostValue, key: &[u8], default: usize, lo: usize, hi: usize) -> Result<usize, lua.Error> {
+    let v = lua.get_field(m, t, key)?
+    if missing(v) { return Ok(default) }
+    number(v, lo, hi, key)
+}
+
+fn flag(m: &mut lua.VM, t: HostValue, key: &[u8], default: bool) -> Result<bool, lua.Error> {
+    match lua.get_field(m, t, key)? {
+        HostValue.Nil => Ok(default),
+        HostValue.Bool(b) => Ok(b),
+        _ => Err(invalid("expected a boolean", key)),
+    }
+}
+
+fn valid_name(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 32 || !str.is_alnum(s[0]) { return false }
+    for c in s {
+        if !str.is_alnum(c) && c != b'_' && c != b'-' && c != b'.' { return false }
+    }
+    true
+}
+
+fn checked_name(m: &lua.VM, key: HostValue) -> Result<[u8; ..32], lua.Error> {
+    let s = lua.value_bytes(m, key)?
+    if !valid_name(s) { return Err(invalid("invalid server or template name", s)) }
+    var n: [u8; ..32] = []
+    n.extend(s)
+    Ok(n)
+}
+
+// Neither slot assignments nor the serialized environment should depend
+// on the traversal order of a Lua table.
+fn sorted_keys(m: &mut lua.VM, t: HostValue, max: usize, label: &[u8]) -> Result<[HostValue; ..112], lua.Error> {
+    var keys: [HostValue; ..112] = []
+    var at = HostValue.Nil
+    while let Some((key, _)) = lua.table_next(m, t, at)? {
+        at = key
+        if keys.len() == max { return Err(invalid("too many entries", label)) }
+        let name = lua.value_bytes(m, key)?
+        var index = keys.len()
+        keys.push(key)
+        while index > 0 && str.less(name, lua.value_bytes(m, keys[index - 1])?) {
+            keys[index] = keys[index - 1]
+            index -= 1
+        }
+        keys[index] = key
+    }
+    Ok(keys)
+}
+
+fn value(m: &mut lua.VM, t: HostValue, key: &[u8], default: &[u8]) -> Result<[u8; ..1024], lua.Error> {
+    let v = lua.get_field(m, t, key)?
+    var out: [u8; ..1024] = []
+    if missing(v) { out.extend(default) } else {
+        let s = lua.value_bytes(m, v)?
+        if s.len() > 1024 || str.find(s, 0).is_some() { return Err(invalid("invalid or overlong string", key)) }
+        out.extend(s)
+    }
+    Ok(out)
+}
+
+fn resolved(s: &[u8]) -> Result<[u8; ..1024], lua.Error> {
+    if s.len() == 0 || s.len() > 960 { return Err(invalid("empty or invalid path", "")) }
+    for c in s { if c < 32 { return Err(invalid("control character in path", "")) } }
+    var scratch: [u8; >..<] = []
+    path.join(&mut scratch, &config.BASE_DIR, s)
+    var full: [u8; >..<] = []
+    if !path.is_abs(&scratch) {
+        var cwd: [u8; >..] = []
+        if env.cwd(&mut cwd).is_err() { return Err(invalid("cannot resolve working directory", "")) }
+        path.join(&mut full, &cwd, &scratch)
+    } else { full.extend(&scratch) }
+    if full.len() > 1024 { return Err(invalid("path exceeds 1024 bytes", "")) }
+    scratch.clear()
+    path.clean(&mut scratch, &full)
+    // Canonicalize only the existing parents. The leaf is left untouched
+    // so the caller can reject a symlink or an unexpected file type.
+    var end = path.dirname(&scratch).len()
+    full.clear()
+    while end > 1 {
+        if path.canonicalize(&mut full, &scratch[0..end]).is_ok() { break }
+        let next = path.dirname(&scratch[0..end]).len()
+        if next >= end { break }
+        end = next
+    }
+    if full.len() == 0 { end = 0 }
+    full.extend(&scratch[end..scratch.len()])
+    if full.len() > 960 { return Err(invalid("resolved path exceeds 960 bytes", "")) }
+    if !utf8.valid(&full) { return Err(invalid("expected a UTF-8 path", "")) }
+    var out: [u8; ..1024] = []
+    out.extend(&full)
+    Ok(out)
+}
+
+fn numeric_host(i: usize) -> bool {
+    let b = &config.BACKENDS[i]
+    let host = &config.BACKEND_HOSTS[i]
+    match b.addr.ip {
+        socket.IpAddr.V4(octets) => {
+            let ip = fmt.text(n = 15, "{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
+            str.eq(host, ip.bytes())
+        }
+        socket.IpAddr.V6(_) => str.find(host, b':').is_some(),
+    }
+}
+
+fn local_address(a: socket.SocketAddr) -> bool {
+    if a.port == 0 { return false }
+    match a.ip {
+        socket.IpAddr.V4(b) => b[0] == 127,
+        socket.IpAddr.V6(b) => {
+            for i in 0..15 { if b[i] != 0 { return false } }
+            b[15] == 1
+        }
+    }
+}
+
+fn expand(out: &mut [u8; >..], s: &[u8], i: usize, g: Group) {
+    let server = &config.BACKENDS[i]
+    var p: usize = 0
+    while p < s.len() {
+        let rest = &s[p..s.len()]
+        if str.starts_with(rest, "{name}") {
+            out.extend(&server.name)
+            p += 6
+        } else if str.starts_with(rest, "{group}") {
+            if g.slots > 0 { out.extend(&config.BACKENDS[g.first].name) }
+            p += 7
+        } else if str.starts_with(rest, "{port}") {
+            str.push_u64(out, server.addr.port as u64)
+            p += 6
+        } else {
+            out.push(s[p])
+            p += 1
+        }
+    }
+}
+
+fn push_arg(d: &mut Spec, s: &[u8]) -> Result<(), lua.Error> {
+    if s.len() + d.argv.len() + 1 > MAX_ARGS || str.find(s, 0).is_some() {
+        return Err(invalid("NUL or more than 16 KiB in command and environment", &d.name))
+    }
+    d.argv.extend(s)
+    d.argv.push(0)
+    Ok(())
+}
+
+fn read_command(m: &mut lua.VM, t: HostValue, d: &mut Spec, i: usize) -> Result<(), lua.Error> {
+    let argv = lua.get_field(m, t, "command")?
+    // push_arg copies each expansion after checking the shared 16 KiB limit.
+    var entry: [u8; >..<] = []
+    if missing(argv) {
+        if d.recipe.name.len() == 0 { return Err(invalid("missing command", &d.name)) }
+        let heap = count(m, t, "memory_mb", 1024, 128, 1048576)?
+        push_arg(d, "java")?
+        let low = fmt.text(n = 32, "-Xms{}M", heap)
+        let high = fmt.text(n = 32, "-Xmx{}M", heap)
+        push_arg(d, low.bytes())?
+        push_arg(d, high.bytes())?
+        push_arg(d, "-jar")?
+        push_arg(d, "server.jar")?
+        push_arg(d, "nogui")?
+    } else {
+        if !missing(lua.get_field(m, t, "memory_mb")?) { return Err(invalid("memory_mb only applies to the default command", &d.name)) }
+        let n = count_array(m, argv, 128, "command")?
+        if n == 0 { return Err(invalid("empty command", &d.name)) }
+        for j in 0..n {
+            let item = lua.table_get(m, argv, HostValue.Integer(j as i64 + 1))?
+            let s = lua.value_bytes(m, item)?
+            if s.len() > MAX_ARGS { return Err(invalid("command argument too long", &d.name)) }
+            entry.clear()
+            expand(&mut entry, s, i, d.group)
+            if j == 0 && entry.len() == 0 { return Err(invalid("empty executable", &d.name)) }
+            push_arg(d, &entry)?
+        }
+    }
+    d.env_start = d.argv.len()
+    let vars = lua.get_field(m, t, "env")?
+    if missing(vars) { return Ok(()) }
+    let keys = sorted_keys(m, vars, 112, "env")?
+    for key in &keys {
+        let val = lua.table_get(m, vars, key)?
+        let name = lua.value_bytes(m, key)?
+        if name.len() == 0 || name.len() > 255 || str.is_digit(name[0]) { return Err(invalid("invalid environment variable name", &d.name)) }
+        for c in name {
+            if !str.is_alnum(c) && c != b'_' { return Err(invalid("invalid environment variable name", &d.name)) }
+        }
+        entry.clear()
+        entry.extend(name)
+        entry.push(b'=')
+        match val {
+            HostValue.Integer(n) => str.push_i64(&mut entry, n),
+            _ => {
+                let s = lua.value_bytes(m, val)?
+                if s.len() > MAX_ARGS { return Err(invalid("environment value too long", name)) }
+                expand(&mut entry, s, i, d.group)
+            }
+        }
+        push_arg(d, &entry)?
+    }
+    Ok(())
+}
+
+fn add_asset(list: &mut [u8; ..MAX_LAYERS], source: &[u8]) -> Result<(), lua.Error> {
+    let full = resolved(source)?
+    if full.len() + list.len() + 1 > MAX_LAYERS { return Err(invalid("template paths exceed 4096 bytes", "")) }
+    list.extend(&full)
+    list.push(0)
+    Ok(())
+}
+
+fn read_assets(m: &mut lua.VM, t: HostValue, field: &[u8], list: &mut [u8; ..MAX_LAYERS]) -> Result<(), lua.Error> {
+    let v = lua.get_field(m, t, field)?
+    if missing(v) { return Ok(()) }
+    if let Ok(pathname) = lua.value_bytes(m, v) { return add_asset(list, pathname) }
+    let n = count_array(m, v, 32, field)?
+    for j in 0..n {
+        let item = lua.table_get(m, v, HostValue.Integer(j as i64 + 1))?
+        add_asset(list, lua.value_bytes(m, item)?)?
+    }
+    Ok(())
+}
+
+fn read_recipe(m: &mut lua.VM, t: HostValue, name: [u8; ..32]) -> Result<Recipe, lua.Error> {
+    fields(m, t, "directory server_jar configs plugins map accept_eula")?
+    var r = NO_RECIPE
+    r.name = name
+    let jar = value(m, t, "server_jar", "")?
+    if jar.len() > 0 { r.jar = resolved(&jar)? }
+    let map = value(m, t, "map", "")?
+    if map.len() > 0 { r.map = resolved(&map)? }
+    r.eula = flag(m, t, "accept_eula", false)?
+    let layer = value(m, t, "directory", "")?
+    if layer.len() > 0 { add_asset(&mut r.layers, &layer)? }
+    read_assets(m, t, "configs", &mut r.layers)?
+    read_assets(m, t, "plugins", &mut r.plugins)?
+    if r.jar.len() == 0 && r.layers.len() == 0 { return Err(invalid("template needs a jar or a folder", &name)) }
+    Ok(r)
+}
+
+fn read_spec(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usize, g: Group) -> Result<(), lua.Error> {
+    let b = &config.BACKENDS[i]
+    if !numeric_host(i) || !local_address(b.addr) && !(NEXT_EXPORT[i] && private_game(b.addr)) {
+        return Err(invalid("expected a literal loopback address or an exported private address with a nonzero port", &b.name))
+    }
+    if g.slots == 0 {
+        fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb storage isolation limits keep_running keep_timeout_ms")?
+    } else {
+        fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb storage isolation limits port_range balance instances scaling version translation")?
+    }
+    let d = &mut NEXT[i]
+    d.name = b.name
+    let address = socket.display_socket_addr(&b.addr)
+    d.address.extend(address.bytes())
+    d.group = g
+    d.policy.autostart = flag(m, t, "autostart", false)?
+    d.policy.wake = flag(m, t, "start_on_connect", true)?
+    d.policy.inherit = flag(m, t, "inherit_env", true)?
+    d.policy.idle_ms = count(m, t, "idle_timeout_ms", 0, 0, DAY)?
+    d.policy.start_ms = count(m, t, "start_timeout_ms", 120000, 1, DAY)?
+    d.policy.stop_ms = count(m, t, "stop_timeout_ms", 30000, 1, DAY)?
+    d.policy.retry_ms = count(m, t, "restart_delay_ms", 5000, 1, DAY)?
+    d.policy.retries = count(m, t, "restart_retries", 3, 0, 100)?
+    let stop = value(m, t, "stop_command", "stop")?
+    if stop.len() == 0 || stop.len() >= MAX_LINE || str.find(&stop, 10).is_some() || str.find(&stop, 13).is_some() {
+        return Err(invalid("stop_command must be a single line of up to 511 bytes", &d.name))
+    }
+    d.stop.extend(&stop)
+    d.stop.push(10)
+    let template = value(m, t, "template", "")?
+    if template.len() > 0 {
+        if missing(templates) || !valid_name(&template) { return Err(invalid("unknown template", &template)) }
+        let item = lua.get_field(m, templates, &template)?
+        if missing(item) { return Err(invalid("unknown template", &template)) }
+        var name: [u8; ..32] = []
+        name.extend(&template)
+        d.recipe = read_recipe(m, item, name)?
+    }
+    let storage = value(m, t, "storage", "persistent")?
+    if str.eq(&storage, "ephemeral") {
+        if template.len() == 0 { return Err(invalid("ephemeral storage requires a template", &d.name)) }
+        d.policy.storage = Storage.Ephemeral
+    } else if str.eq(&storage, "disposable") {
+        if template.len() == 0 || g.slots == 0 { return Err(invalid("disposable storage requires a group with a template", &d.name)) }
+        d.policy.storage = Storage.Disposable
+    } else if !str.eq(&storage, "persistent") { return Err(invalid("unknown storage policy", &d.name)) }
+    let directory = value(m, t, "directory", if g.slots > 0 { "servers/{name}" } else { "" })?
+    if directory.len() == 0 || g.slots > 0 && !str.contains(&directory, "{name}") {
+        return Err(invalid("directory required, group paths must include {name}", &d.name))
+    }
+    var folder: [u8; >..] = []
+    expand(&mut folder, &directory, i, g)
+    d.directory = resolved(&folder)?
+    if flag(m, t, "keep_running", false)? {
+        if !SUPPORTS_KEEP || d.policy.storage != Storage.Persistent || g.slots != 0 {
+            return Err(invalid("keep_running requires a named persistent server on Linux or macOS", &d.name))
+        }
+        if path.dirname(&d.directory).len() == d.directory.len() || path.basename(&d.directory).len() > 240 {
+            return Err(invalid("keep_running needs a dedicated directory", &d.name))
+        }
+        d.policy.keep_ms = count(m, t, "keep_timeout_ms", 60000, 1000, 600000)?
+    } else if !missing(lua.get_field(m, t, "keep_timeout_ms")?) {
+        return Err(invalid("keep_timeout_ms requires keep_running", &d.name))
+    }
+    read_limits(m, t, d)?
+    read_command(m, t, d, i)
+}
+
+fn add_group(m: &mut lua.VM, t: HostValue, templates: HostValue, name: [u8; ..32]) -> Result<(), lua.Error> {
+    let ports = lua.get_field(m, t, "port_range")?
+    if missing(ports) || count_array(m, ports, 2, "port_range")? != 2 { return Err(invalid("expected a two-element port_range", &name)) }
+    let first = number(lua.table_get(m, ports, HostValue.Integer(1))?, 1, 65535, "port_range")?
+    let last = number(lua.table_get(m, ports, HostValue.Integer(2))?, first, 65535, "port_range")?
+    let slots = last - first + 1
+    var g = SOLO
+    g.first = config.NBACKENDS
+    g.slots = slots
+    let mode = value(m, t, "balance", "least_players")?
+    g.fill = str.eq(&mode, "fill")
+    if !g.fill && !str.eq(&mode, "least_players") { return Err(invalid("unknown balance policy", &name)) }
+    let scaling = lua.get_field(m, t, "scaling")?
+    if !missing(scaling) {
+        if !missing(lua.get_field(m, t, "instances")?) { return Err(invalid("cannot set both scaling and instances", &name)) }
+        fields(m, scaling, "min_instances max_instances spare_instances capacity_per_instance target_occupancy_percent cooldown_ms queue_threshold")?
+        g.scale = true
+        g.slots = count(m, scaling, "max_instances", slots, 1, slots)?
+        g.minimum = count(m, scaling, "min_instances", 1, 0, g.slots)?
+        g.spare = count(m, scaling, "spare_instances", 0, 0, g.slots)?
+        g.capacity = number(lua.get_field(m, scaling, "capacity_per_instance")?, 1, 100000, "capacity_per_instance")?
+        g.percent = count(m, scaling, "target_occupancy_percent", 80, 1, 100)?
+        g.queue_threshold = count(m, scaling, "queue_threshold", 1, 1, 65535)?
+        g.cooldown_ms = count(m, scaling, "cooldown_ms", 5000, 1, DAY)?
+        g.initial = desired(g, 0)
+    } else {
+        g.initial = count(m, t, "instances", 1, 0, slots)?
+    }
+    if g.slots > MAX - config.NBACKENDS { return Err(invalid("group exceeds available backend slots", &name)) }
+    for j in 0..g.slots {
+        // Validate the full generated name, including any numeric suffix.
+        var label: [u8; ..56] = []
+        label.extend(&name)
+        if j != 0 {
+            let suffix = fmt.text(n = 24, "-{}", j + 1)
+            label.extend(suffix.bytes())
+        }
+        if label.len() > 32 || config.backend(&label).is_some() { return Err(invalid("duplicate or overlong group member name", &label)) }
+        let i = config.NBACKENDS
+        config.BACKENDS[i].name = []
+        config.BACKENDS[i].name.extend(&label)
+        config.BACKENDS[i].addr = socket.localhost((first + j) as u16)
+        config.BACKENDS[i].more.clear()
+        config.BACKEND_HOSTS[i] = []
+        config.BACKEND_HOSTS[i].extend("127.0.0.1")
+        config.NBACKENDS += 1
+        read_spec(m, t, templates, i, g)?
+    }
+    Ok(())
+}
+
+fn same_policy(a: Policy, b: Policy) -> bool {
+    a.autostart == b.autostart && a.wake == b.wake && a.inherit == b.inherit && a.idle_ms == b.idle_ms &&
+        a.start_ms == b.start_ms && a.stop_ms == b.stop_ms && a.retry_ms == b.retry_ms &&
+        a.retries == b.retries && a.storage == b.storage && a.keep_ms == b.keep_ms
+}
+
+fn same_group(a: Group, b: Group) -> bool {
+    a.first == b.first && a.slots == b.slots && a.initial == b.initial && a.scale == b.scale &&
+        a.minimum == b.minimum && a.spare == b.spare && a.capacity == b.capacity && a.percent == b.percent &&
+        a.cooldown_ms == b.cooldown_ms && a.queue_threshold == b.queue_threshold && a.fill == b.fill
+}
+
+fn same(a: &Spec, b: &Spec) -> bool {
+    same_limits(&a.limits, &b.limits) && same_policy(a.policy, b.policy) && same_group(a.group, b.group) && a.env_start == b.env_start && a.recipe.eula == b.recipe.eula &&
+        str.eq(&a.name, &b.name) && str.eq(&a.address, &b.address) && str.eq(&a.directory, &b.directory) &&
+        str.eq(&a.argv, &b.argv) && str.eq(&a.stop, &b.stop) && str.eq(&a.recipe.name, &b.recipe.name) &&
+        str.eq(&a.recipe.jar, &b.recipe.jar) && str.eq(&a.recipe.layers, &b.recipe.layers) &&
+        str.eq(&a.recipe.plugins, &b.recipe.plugins) && str.eq(&a.recipe.map, &b.recipe.map)
+}
+
+fn uses_assets(folder: &[u8], recipe: &Recipe) -> bool {
+    if contains(folder, &recipe.jar) || contains(folder, &recipe.map) { return true }
+    var layers = str.split(&recipe.layers, 0)
+    while let Some(s) = layers.next() { if contains(folder, s) { return true } }
+    var plugins = str.split(&recipe.plugins, 0)
+    while let Some(s) = plugins.next() { if contains(folder, s) { return true } }
+    false
+}
+
+fn overlaps(a: &[u8], b: &[u8]) -> bool { contains(a, b) || contains(b, a) }
+
+// Credentials must not enter any game tree, template copy or archive.
+fn check_keeper_path(d: &Spec) -> Result<(), lua.Error> {
+    let p = sidecar(&d.directory, "")
+    if contains(&p, &NEXT_STATE) || overlaps(&p, &NEXT_BACKUP.directory) {
+        return Err(invalid("keep state and backups outside keeper directories", &d.name))
+    }
+    if config.PATH.len() > 0 && contains(&p, &resolved(path.basename(&config.PATH))?) {
+        return Err(invalid("configuration is inside a keeper directory", &d.name))
+    }
+    for j in 0..config.NBACKENDS {
+        let other = &NEXT[j]
+        if other.name.len() == 0 { continue }
+        let recipe = &other.recipe
+        if overlaps(&p, &other.directory) || uses_assets(&p, recipe) || contains(&recipe.map, &p) {
+            return Err(invalid("keeper directory overlaps another server or template", &d.name))
+        }
+        var layers = str.split(&recipe.layers, 0)
+        while let Some(s) = layers.next() {
+            if contains(s, &p) { return Err(invalid("keeper directory is inside a template", &d.name)) }
+        }
+        var plugins = str.split(&recipe.plugins, 0)
+        while let Some(s) = plugins.next() {
+            if contains(s, &p) { return Err(invalid("keeper directory is inside a plugin source", &d.name)) }
+        }
+    }
+    Ok(())
+}
+
+fn distinct(i: usize) -> Result<(), lua.Error> {
+    let d = &NEXT[i]
+    let port = config.BACKENDS[i].addr.port
+    let disposable = d.policy.storage == Storage.Disposable
+    if d.policy.keep_ms != 0 { check_keeper_path(d)? }
+    if contains(&d.directory, &NEXT_STATE) { return Err(invalid("keep managed_state outside server directories", &d.name)) }
+    if disposable && config.PATH.len() > 0 {
+        let script = resolved(path.basename(&config.PATH))?
+        if contains(&d.directory, &script) { return Err(invalid("configuration is inside a disposable directory", &d.name)) }
+    }
+    for j in 0..config.NBACKENDS {
+        if disposable && uses_assets(&d.directory, &NEXT[j].recipe) {
+            return Err(invalid("template source is inside a disposable directory", &d.name))
+        }
+        if i == j { continue }
+        let addr = config.BACKENDS[j].addr
+        if addr.port == port && (local_address(addr) || NEXT[j].name.len() != 0 || config.same(addr, config.BACKENDS[i].addr)) {
+            return Err(invalid("duplicate managed port", &d.name))
+        }
+        let other = &NEXT[j].directory
+        if contains(&d.directory, other) && (disposable || d.directory.len() == other.len()) {
+            return Err(invalid("duplicate or overlapping managed directory", &d.name))
+        }
+    }
+    for j in 0..config.NLISTENERS {
+        if config.LISTENERS[j].addr.port == port { return Err(invalid("managed port overlaps a listener", &d.name)) }
+    }
+    Ok(())
+}
+
+// Policy can resolve the staged group definitions without consulting LIVE.
+// Only the first slot of each group is named in the Lua configuration.
+pub fn pending_groups() -> [usize; MAX] {
+    var sizes: [usize; MAX] = [0; MAX]
+    for i in 0..config.NBACKENDS {
+        if NEXT[i].group.first == i { sizes[i] = NEXT[i].group.slots }
+    }
+    sizes
+}
+
+// The caller has parsed named backends but not routes yet. Expanding groups
+// here gives routes and Lua hooks the same lookup as ordinary backends.
+pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    for i in 0..MAX {
+        if NEXT[i].name.len() > 0 { NEXT[i] = NONE }
+    }
+    read_exports(m, t)?
+    let templates = lua.get_field(m, t, "templates")?
+    if !missing(templates) {
+        var at = HostValue.Nil
+        while let Some((key, item)) = lua.table_next(m, templates, at)? {
+            at = key
+            let name = checked_name(m, key)?
+            let _ = read_recipe(m, item, name)?
+        }
+    }
+    let named = lua.get_field(m, t, "managed_servers")?
+    if !missing(named) {
+        var at = HostValue.Nil
+        while let Some((key, item)) = lua.table_next(m, named, at)? {
+            at = key
+            let name = checked_name(m, key)?
+            let i = match config.backend(&name) {
+                Some(i) => i,
+                None => return Err(invalid("server has no backend", &name)),
+            }
+            read_spec(m, item, templates, i, SOLO)?
+        }
+    }
+    let groups = lua.get_field(m, t, "service_groups")?
+    if !missing(groups) {
+        let keys = sorted_keys(m, groups, MAX, "service_groups")?
+        for key in &keys {
+            let item = lua.table_get(m, groups, key)?
+            let name = checked_name(m, key)?
+            add_group(m, item, templates, name)?
+        }
+    }
+    check_state(m, t)?
+    check_backups(m, t)?
+    for i in 0..MAX {
+        if NEXT_EXPORT[i] && (NEXT[i].name.len() == 0 || NEXT[i].group.slots != 0) {
+            return Err(invalid("export requires a named managed server", &config.BACKENDS[i].name))
+        }
+        if NEXT[i].name.len() > 0 { distinct(i)? }
+        if CONFIGURED && !same(&LIVE[i], &NEXT[i]) { return Err(invalid("managed definitions changed, restart required", "")) }
+    }
+    Ok(true)
+}

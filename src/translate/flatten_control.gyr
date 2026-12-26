@@ -1,0 +1,178 @@
+// Client operations that 1.12 carried on special plugin channels became
+// individual serverbound packets. Both encodings are validated here.
+use str
+use wire
+
+static FLATTEN_CONTROLS: [&flash [u8]; 9] = [
+    "MC|BEdit", "MC|BSign", "MC|PickItem", "MC|ItemName", "MC|TrSel",
+    "MC|Beacon", "MC|AutoCmd", "MC|AdvCmd", "MC|Struct",
+]
+const FLATTEN_CONTROL_IDS: [u8; 9] = [11, 11, 21, 28, 31, 32, 34, 35, 37]
+static FLATTEN_MODES: [&flash [u8]; 14] = [
+    "SEQUENCE", "AUTO", "REDSTONE", "SAVE", "LOAD", "CORNER", "DATA",
+    "NONE", "LEFT_RIGHT", "FRONT_BACK", "NONE", "CLOCKWISE_90", "CLOCKWISE_180", "COUNTERCLOCKWISE_90",
+]
+
+fn flatten_plugin_channel(r: &mut Reader, channel: &[u8]) -> bool {
+    for i in 0..9 {
+        if flatten_equal(channel, FLATTEN_CONTROLS[i]) {
+            flatten_control(r, FLATTEN_CONTROL_IDS[i], i)
+            return true
+        }
+    }
+    false
+}
+
+fn flatten_plugin_request(r: &mut Reader, id: u8) {
+    if id == 11 {
+        if r.end <= r.at { r.bad = true; return }
+        flatten_control(r, id, if r.bytes[r.end - 1] == 1 { 1 } else { 0 })
+        return
+    }
+    for i in 2..9 {
+        if id == FLATTEN_CONTROL_IDS[i] { flatten_control(r, id, i); return }
+    }
+    r.bad = true
+}
+
+fn flatten_control_pos(r: &mut Reader) {
+    if r.source == 340 {
+        let x = int32(r) as u64
+        let y = int32(r) as u64
+        let z = int32(r) as u64
+        let bits = ((x & 67108863) << 38) | ((y & 4095) << 26) | (z & 67108863)
+        put_bits(r.out, (bits >> 32) as u32)
+        put_bits(r.out, bits as u32)
+    } else {
+        let bits = flatten_u64(r)
+        put_bits(r.out, (bits as i64 >> 38) as u32)
+        put_bits(r.out, (((bits >> 26) as u32 << 20) as i32 >> 20) as u32)
+        put_bits(r.out, ((bits as u32 << 6) as i32 >> 6) as u32)
+    }
+}
+
+fn flatten_mode(r: &mut Reader, base: usize, n: usize) {
+    if r.source == 340 {
+        let name = string(r, 32)
+        for i in 0..n {
+            if flatten_equal(name, FLATTEN_MODES[base + i]) { r.out.push(i as u8); return }
+        }
+        r.bad = true
+    } else {
+        let key = vint(r)
+        if key < 0 || key as usize >= n { r.bad = true; return }
+        wire.put_string(r.out, FLATTEN_MODES[base + key as usize])
+    }
+}
+
+fn flatten_command_block(r: &mut Reader) {
+    flatten_control_pos(r)
+    wire.put_string(r.out, string(r))
+    if r.source == 340 {
+        let track = flag(r)
+        flatten_mode(r, 0, 3)
+        let conditional = flag(r)
+        let automatic = flag(r)
+        r.out.push(track as u8 | ((conditional as u8) << 1) | ((automatic as u8) << 2))
+    } else {
+        let mode = vint(r)
+        let flags = byte(r)
+        if mode < 0 || mode >= 3 || flags > 7 { r.bad = true; return }
+        r.out.push(flags & 1)
+        wire.put_string(r.out, FLATTEN_MODES[mode as usize])
+        r.out.push((flags >> 1) & 1)
+        r.out.push((flags >> 2) & 1)
+    }
+}
+
+fn flatten_structure(r: &mut Reader) {
+    let old = r.source == 340
+    flatten_control_pos(r)
+    let action = if old { byte(r) as i32 - 1 } else { vint(r) }
+    if action < 0 || action > 3 { r.bad = true; return }
+    r.out.push(if old { action as u8 } else { action as u8 + 1 })
+    flatten_mode(r, 3, 4)
+    wire.put_string(r.out, string(r, 64))
+    for i in 0..6 {
+        if old {
+            let lower: i32 = if i < 3 { -32 } else { 0 }
+            r.out.push(int32(r).max(lower).min(32) as u8)
+        } else {
+            put_bits(r.out, byte(r) as i8 as i32 as u32)
+        }
+    }
+    flatten_mode(r, 7, 3)
+    flatten_mode(r, 10, 4)
+    wire.put_string(r.out, string(r, 128))
+    var flags: u8 = 0
+    if old {
+        for i in 0..3 {
+            if flag(r) { flags |= 1 << i }
+        }
+    }
+    let at = r.at
+    skip(r, 4)
+    vlong(r)
+    let stop = r.at
+    if !old {
+        flags = byte(r)
+        if flags > 7 { r.bad = true; return }
+        for i in 0..3 { r.out.push((flags >> i) & 1) }
+    }
+    r.out.extend(&r.bytes[at..stop])
+    if old { r.out.push(flags) }
+}
+
+fn flatten_control(r: &mut Reader, id: u8, which: usize) {
+    let old = r.source == 340
+    if old {
+        if id == 35 {
+            let kind = byte(r)
+            if kind == 0 {
+                // Older clients cannot express the mode and switch flags
+                // required to edit this block. Only the minecart is exact.
+                skip(r, 12)
+                let _ = string(r)
+                let _ = flag(r)
+                r.mark = r.at
+                return
+            }
+            if kind != 1 { r.bad = true; return }
+        }
+        r.out.push(id)
+    } else {
+        r.out.push(9)
+        wire.put_string(r.out, FLATTEN_CONTROLS[which])
+    }
+    match id {
+        11 => {
+            flatten_stack(r)
+            flush_to(r, r.at)
+            if old { r.out.push(if which == 1 { 1 } else { 0 }) } else { let _ = flag(r) }
+        }
+        21 => wire.put_varint(r.out, vint(r)),
+        28 => {
+            if old && r.at == r.end { r.out.push(0) } else { wire.put_string(r.out, string(r)) }
+        }
+        31 | 32 => {
+            let n: usize = if id == 31 { 1 } else { 2 }
+            for _i in 0..n {
+                var value = if old { int32(r) } else { vint(r) }
+                if id == 32 && value != 0 { value = flatten_map(r.source, FLATTEN_MOB_EFFECT, value).max(0) }
+                if old { wire.put_varint(r.out, value) } else { put_bits(r.out, value as u32) }
+            }
+        }
+        34 => flatten_command_block(r),
+        35 => {
+            if old { wire.put_varint(r.out, int32(r)) } else {
+                r.out.push(1)
+                put_bits(r.out, vint(r) as u32)
+            }
+            wire.put_string(r.out, string(r))
+            r.out.push(flag(r) as u8)
+        }
+        37 => flatten_structure(r),
+        _ => { r.bad = true }
+    }
+    r.mark = r.at
+}

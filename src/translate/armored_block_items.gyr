@@ -1,0 +1,145 @@
+// Block-entity item fields that moved to separate components in 766.
+// The remaining compound, if any, is copied as block_entity_data.
+use presentation.catalog
+use wire
+
+fn armored_block_up(r: &mut Reader, parts: &mut Fields, b: &mut ArmoredBuilder) {
+    let lock = armored_take(r, parts, "Lock")
+    if lock.kind != 0 && armored_add(r, b, 54) {
+        r.out.push(lock.kind)
+        r.out.extend(&r.bytes[lock.value..lock.stop])
+    }
+    let table = field(r, parts, "LootTable")
+    if table.kind == 8 {
+        let seed = field(r, parts, "LootTableSeed")
+        if armored_add(r, b, 55) {
+            r.out.push(10)
+            tag_name(r.out, 8, "loot_table")
+            r.out.extend(&r.bytes[table.value..table.stop])
+            if seed.kind == 4 {
+                tag_name(r.out, 4, "seed")
+                r.out.extend(&r.bytes[seed.value..seed.stop])
+            }
+            r.out.push(0)
+        }
+        let _ = armored_take(r, parts, "LootTable")
+        if seed.kind == 4 { let _ = armored_take(r, parts, "LootTableSeed") }
+    }
+    let sound = field(r, parts, "note_block_sound")
+    if sound.kind == 8 {
+        if armored_add(r, b, 47) { armored_write_string(r, sound) }
+        let _ = armored_take(r, parts, "note_block_sound")
+    }
+    let pot = field(r, parts, "sherds")
+    let n = armored_list_count(r, pot, 8)
+    if n >= 0 && n <= 4 {
+        var ids: [i32; 4] = [0; 4]
+        var pos = pot.value + 5
+        for i in 0..n as usize {
+            if pot.stop - pos < 2 { r.bad = true; return }
+            let len = ((r.bytes[pos] as usize) << 8) | r.bytes[pos + 1] as usize
+            pos += 2
+            if len > pot.stop - pos { r.bad = true; return }
+            ids[i] = catalog.item_id(766, &r.bytes[pos..pos + len]).unwrap_or(-1)
+            pos += len
+            if ids[i] < 0 { return }
+        }
+        if armored_add(r, b, 50) {
+            wire.put_varint(r.out, n)
+            for i in 0..n as usize { wire.put_varint(r.out, ids[i]) }
+        }
+        let _ = armored_take(r, parts, "sherds")
+    }
+    let bees = field(r, parts, "Bees")
+    if bees.kind == 9 && armored_bees_up(r, bees, b) { let _ = armored_take(r, parts, "Bees") }
+}
+
+fn armored_bees_up(r: &mut Reader, f: Field, b: &mut ArmoredBuilder) -> bool {
+    let n = armored_list_count(r, f, 10)
+    if n < 0 || n > 256 { return false }
+    if !armored_add(r, b, 53) { return true }
+    let at = r.at
+    let end = r.end
+    r.at = f.value + 5
+    r.end = f.stop
+    var child: Fields = []
+    wire.put_varint(r.out, n)
+    for _i in 0..n as usize {
+        child.clear()
+        fields(r, &mut child)
+        if r.bad { break }
+        let data = field(r, &child, "EntityData")
+        r.out.push(10)
+        if data.kind == 10 { r.out.extend(&r.bytes[data.value..data.stop]) } else { r.out.push(0) }
+        wire.put_varint(r.out, armored_numeric(r, field(r, &child, "TicksInHive")))
+        wire.put_varint(r.out, armored_numeric(r, field(r, &child, "MinOccupationTicks")))
+    }
+    r.at = at
+    r.end = end
+    true
+}
+
+fn armored_block_down(r: &mut Reader, values: &ArmoredPatch) {
+    let sound = values[47]
+    if sound.kind == 1 {
+        r.at = sound.value
+        r.end = sound.stop
+        tag_name(r.out, 8, "note_block_sound")
+        armored_read_string(r)
+    }
+    let pot = values[50]
+    if pot.kind == 1 {
+        r.at = pot.value
+        r.end = pot.stop
+        let n = count(r, 4)
+        tag_name(r.out, 9, "sherds")
+        r.out.push(8)
+        put_bits(r.out, n as u32)
+        for _i in 0..n {
+            let mapped = armored_map(r, ArmoredSet.Item, vint(r))
+            let name = match catalog.item_name(765, mapped) { Some(v) => v, None => { r.bad = true; return } }
+            armored_prefixed_name(r.out, name)
+        }
+    }
+    let hive = values[53]
+    if hive.kind == 1 {
+        r.at = hive.value
+        r.end = hive.stop
+        let n = count(r, 256)
+        tag_name(r.out, 9, "Bees")
+        r.out.push(10)
+        put_bits(r.out, n as u32)
+        for _i in 0..n {
+            let pos = r.at
+            nbt(r)
+            if r.bad || r.bytes[pos] != 10 { r.bad = true; return }
+            tag_name(r.out, 10, "EntityData")
+            r.out.extend(&r.bytes[pos + 1..r.at])
+            tag_name(r.out, 3, "TicksInHive")
+            put_bits(r.out, vint(r) as u32)
+            tag_name(r.out, 3, "MinOccupationTicks")
+            put_bits(r.out, vint(r) as u32)
+            r.out.push(0)
+        }
+    }
+    let lock = values[54]
+    if lock.kind == 1 {
+        tag_name(r.out, r.bytes[lock.value], "Lock")
+        r.out.extend(&r.bytes[lock.value + 1..lock.stop])
+    }
+    let loot = values[55]
+    if loot.kind == 1 {
+        var parts: Fields = []
+        children(r, Field { kind: 10, start: loot.value, value: loot.value + 1, stop: loot.stop }, &mut parts)
+        let table = field(r, &parts, "loot_table")
+        if table.kind == 8 {
+            tag_name(r.out, 8, "LootTable")
+            r.out.extend(&r.bytes[table.value..table.stop])
+        }
+        let seed = field(r, &parts, "seed")
+        if seed.kind == 4 {
+            tag_name(r.out, 4, "LootTableSeed")
+            r.out.extend(&r.bytes[seed.value..seed.stop])
+        }
+    }
+}

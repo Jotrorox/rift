@@ -1,0 +1,28 @@
+use config
+use forwarding
+use policy
+use session
+use str
+use wire
+
+#[test]
+fn legacy_forwarding_owns_the_token_and_escapes_mod_markers() {
+    var props: [u8; >..] = []
+    props.push(2)
+    wire.put_string(&mut props, "textures")
+    wire.put_string(&mut props, "skin")
+    props.push(1)
+    wire.put_string(&mut props, "proof")
+    wire.put_string(&mut props, "bungeeguard-token")
+    wire.put_string(&mut props, "ignored")
+    props.push(0)
+    config.SECRET.extend("tok\"en")
+    policy.CURRENT.forwarding = policy.Mode.BungeeGuard
+    var host: [u8; >..] = []
+    assert(forwarding.host(&mut host, "mc.test\0FML\0", "127.0.0.1", &[1; 16], &props))
+    assert(str.starts_with(&host, "mc.test\0127.0.0.1\001010101010101010101010101010101\0["))
+    assert(str.contains(&host, "\"signature\":\"proof\""))
+    assert(str.contains(&host, "\\u0001FML\\u0001"))
+    assert(str.count_str(&host, "bungeeguard-token") == 1)
+    assert(!str.contains(&host, "ignored") && str.contains(&host, "tok\\\"en"))
+}

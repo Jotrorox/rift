@@ -1,36 +1,43 @@
--- Local Lua plugins work without a QUIC listener. See docs/messaging.md for TLS
--- and per-plugin credentials when accepting external server plugins.
-rift.config.listeners = { public = "0.0.0.0:25565" }
-rift.config.backends = { lobby = "127.0.0.1:25566" }
-rift.config.routes = { public = "lobby" }
-rift.config.messaging = {
-    subscription_capacity = 1024,
-    subscriptions = {
-        { subject = "plugins.echo", queue = "echo-workers" },
-    },
-    -- Optional QUIC listener (UDP), disabled until these fields are supplied:
-    -- listen = "127.0.0.1:4222",
-    -- certificate = "messaging-cert.pem",
-    -- private_key = "messaging-key.pem",
-    -- principals = {
-    --     { name = "paper", token_env = "RIFT_PAPER_TOKEN",
-    --       publish = { "plugins.>", "_INBOX.>" },
-    --       subscribe = { "plugins.>", "rift.events.>" } },
-    --     { name = "operator", token_env = "RIFT_OPERATOR_TOKEN",
-    --       publish = { "rift.control.*" }, subscribe = { "rift.events.>" },
-    --       control = true },
-    -- },
-    streams = {
-        jobs = {
-            subjects = { "plugins.jobs.>" },
-            max_messages = 100000,
-            max_bytes = 64 * 1024 * 1024,
-            -- storage_path = "data/jobs", -- Omit for memory-only retention.
+-- Local callbacks work without a network broker. See docs/messaging.md
+-- for a client, certificate requirements and the binary protocol.
+return {
+    listeners = { public = "127.0.0.1:25565" },
+    backends = { lobby = "127.0.0.1:25566" },
+    routes = { public = "lobby" },
+
+    -- Set RIFT_ADMIN_TOKEN to enable the CLI and 'rift admin bus'.
+    -- admin = { listen = "127.0.0.1:9091" },
+
+    messaging = {
+        subscription_capacity = 64,
+        subscriptions = {
+            { subject = "game.echo", queue = "echo-workers" },
+            { subject = "rift.events.players", scope = "local" },
         },
+
+        -- To add a QUIC listener, supply these files and a unique
+        -- RIFT_GAME_TOKEN of at least 32 bytes, then uncomment this block.
+        -- listen = "127.0.0.1:7443",
+        -- certificate = "broker.pem",
+        -- private_key = "broker.key",
+        -- principals = {
+        --     {
+        --         name = "game-client", token_env = "RIFT_GAME_TOKEN",
+        --         publish = { "game.>" },
+        --         subscribe = { "game.>", "rift.events.players" },
+        --     },
+        -- },
+        -- storage_path = "bus.bin",
+        -- streams = {
+        --     jobs = { subjects = { "game.jobs.>" }, max_messages = 128 },
+        -- },
     },
+
+    on_message = function(m)
+        if m.subject == "game.echo" and m.reply then
+            rift.publish(m.reply, m.payload)
+        elseif m.subject == "rift.events.players" then
+            rift.publish("game.presence", m.payload)
+        end
+    end,
 }
-rift.config.on_message = function(message)
-    if message.subject == "plugins.echo" and message.reply then
-        rift.publish(message.reply, message.payload)
-    end
-end

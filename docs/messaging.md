@@ -1,392 +1,290 @@
 # Messaging
 
-Rift has one message bus: a subject broker shared by routing hooks, HTTP
-hooks, Lua message handlers, Rust components and external server plugins.
-Payloads are arbitrary bytes, so plugins can use JSON, protobuf or their own
-binary format.
+Rift routes binary messages between Lua callbacks, registered components and
+authenticated QUIC clients. [Cluster peers](clustering.md) exchange live
+subscriptions. Retained streams belong to the proxy that stores them.
 
-## Who can use the bus
+## Run a local handler
 
-| Client | Connects with | Read |
-| --- | --- | --- |
-| Rust code inside Rift | `rift::messaging::Broker` | [Use the bus in process](#use-the-bus-in-process) |
-| Server plugins in any language | QUIC | [Accept server plugins over QUIC](#accept-server-plugins-over-quic) |
-| Java servers and services | QUIC, the `rift-messaging` client | [Java clients](#java-clients) |
-| Lua callbacks | `rift.publish`, `on_message` | [Messaging from Lua](messaging-lua.md) |
-
-The subjects Rift itself serves are the
-[built-in bus subjects](messaging-subjects.md).
-
-A Paper plugin that only needs servers, players and messages should use the
-[network API](network-java.md) instead of shading a bus client. Existing
-plugins that use the BungeeCord plugin channel can enable
-[BungeeCord compatibility](bungeecord.md), which works over Minecraft
-connections, independently of this broker.
-
-## Subjects and delivery
-
-The bus follows NATS-style subjects, queue groups and request/reply.
-
-- `*` matches one token; a terminal `>` matches one or more tokens.
-  Publishers use literal subjects.
-- Without a queue group, every matching subscription receives a copy. With
-  one, only one matching member receives a given publication.
-- Core publish/subscribe has no history. Subscribe before publishing or
-  declaring a responder ready.
-- Publishers do not wait for slow subscribers. A full subscriber queue
-  disconnects that subscriber and reports `SlowConsumer`; a publish report
-  counts slow consumers separately from successful deliveries.
-- The broker bounds payload size, subject size, subscription count and
-  subscriber queue capacity.
-- Consumers that cannot lose messages should use
-  [retained streams](#retained-streams) with explicit acknowledgement.
-
-> [!NOTE]
-> Rift uses its own [wire protocol](messaging-protocol.md). Existing NATS
-> clients do not speak it.
-
-The broker runs in one process, without replication, transactions or
-exactly-once processing. For those systems' full semantics, see the official
-[NATS concepts](https://docs.nats.io/nats-concepts/overview) and
-[JetStream documentation](https://docs.nats.io/nats-concepts/jetstream).
-
-### In a cluster
-
-The peers of a [cluster](clustering.md) each run a broker, and the brokers
-federate: a message reaches every subscriber in the cluster that should
-see it, forwarded at most once to each peer. Which subjects cross peers
-depends on their [scope](clustering.md#subject-scopes): Rift's request
-subjects are answered by the peer a client is connected to, events about
-replicated state come from each subscriber's own peer, session events come
-from the peer where they happen (Lua and plugins see only their own
-peer's, so plugin code sees each event once), and user subjects cross
-peers. A subscription to a user subject can ask for `"local"` scope to hear
-only its own peer; the default is `"cluster"`. A queue group delivers each
-message to one member in the whole cluster, preferring a member on the
-publisher's peer. See [the protocol](messaging-protocol.md#clusters) for
-what clients notice.
-
-## Use the bus in process
-
-Pass clones of the same `Broker` to your components. A new broker is an
-independent bus.
-
-```rust
-use bytes::Bytes;
-use rift::messaging::Broker;
-
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let broker = Broker::default();
-let mut events = broker.subscribe("game.player.*", None)?;
-let result = broker.publish("game.player.join", Bytes::from_static(b"hello"))?;
-assert_eq!(result.delivered, 1);
-assert_eq!(events.recv().await?.payload, "hello");
-# Ok(())
-# }
-```
-
-`publish` does not await network, disk or subscriber processing; `recv` and
-`request` are asynchronous. Cloned messages share payload allocations. Drop a
-subscription to unregister it.
-
-## Accept server plugins over QUIC
-
-The listener is off until you configure it. It uses UDP, independent of
-Minecraft's TCP listener.
+A handler can receive player events without opening a messaging port. The
+[local example](../examples/messaging.lua) also answers requests on `game.echo`. Put the following in `rift.lua`.
 
 ```lua
-messaging = {
-    listen = "127.0.0.1:4222",
-    certificate = "messaging-cert.pem",
-    private_key = "messaging-key.pem",
-    principals = {
-        {
-            name = "paper",
-            token_env = "RIFT_PAPER_TOKEN",
-            publish = { "game.>", "_INBOX.>" },
-            subscribe = { "game.>", "rift.events.>" },
-        },
-        {
-            name = "operator",
-            token_env = "RIFT_OPERATOR_TOKEN",
-            publish = { "rift.control.*" },
-            subscribe = { "rift.events.>" },
-            control = true,
-        },
+return {
+  listeners = { public = "127.0.0.1:25565" },
+  backends = { lobby = "127.0.0.1:25566" },
+  routes = { public = "lobby" },
+  admin = { listen = "127.0.0.1:9091" },
+  messaging = {
+    subscriptions = {
+      { subject = "game.echo", queue = "echo-workers" },
+      { subject = "rift.events.players", scope = "local" },
     },
+  },
+  on_message = function(m)
+    if m.subject == "game.echo" and m.reply then
+      rift.publish(m.reply, m.payload)
+    elseif m.subject == "rift.events.players" then
+      rift.publish("game.presence", m.payload)
+    end
+  end,
 }
 ```
 
-Set this as `rift.config.messaging = { ... }` in a script, or inside a legacy
-returned configuration table.
+```sh
+export RIFT_ADMIN_TOKEN="$(openssl rand -hex 32)"
+./rift check rift.lua
+./rift --config rift.lua
+```
 
-- **TLS.** `certificate` and `private_key` are PEM files. The certificate
-  must carry the DNS or IP name clients verify, and clients need the matching
-  trusted CA.
-- **Paths.** Certificate and storage paths are relative to Rift's working
-  directory.
-- **Limits.** Connection limits and timeouts are under
-  [authenticated QUIC configuration](messaging-lua.md#authenticated-quic-configuration).
-- **Managed servers** can get their own logins without being listed here. See
-  [bus logins for instances](bus-logins.md),
-  which also describes `advertise` and `advertise_server_name`, the address
-  and certificate name handed to them.
+From another shell with the same admin token, run `./rift admin bus` or
+`./rift admin bus subscriptions`. The latter lists each pattern, queue group,
+scope, source and pending count. Try `./rift admin bus publish game.echo hello`
+to see the number of accepted deliveries. The CLI accepts user subjects
+outside `rift` and sends no reply address.
 
-> [!WARNING]
-> Messaging configuration changes, including credentials and stream limits,
-> require a restart. Lua callback source can reload while connections,
-> subscriptions and queued messages remain intact.
-
-## Principals and permissions
-
-Each entry of `principals` is one login for external clients:
+`rift.publish(subject, payload, reply)` returns the number of enqueued
+deliveries. Omit the third argument for a one-way publication. Payloads are Lua
+strings and may contain zero bytes. A callback receives one table per matching
+subscription.
 
 | Field | Meaning |
 | --- | --- |
-| `name` | The login name |
-| `token_env` | Environment variable holding the token, read at startup. A token is 32–1024 bytes without control characters |
-| `publish`, `subscribe` | Subject patterns the login may publish or subscribe to. Empty by default |
-| `control` | `true` is needed, besides a grant, for the [control subjects](messaging-subjects.md#control-subjects) |
-| `players` | `true` is needed, besides a grant, to publish on the [player API](messaging-subjects.md#player-api) |
-| `preset` | `"backend"` adds the grants of a [backend permission principal](#backend-permission-principals) |
+| `subject` | Actual subject of the publication |
+| `payload` | Original bytes |
+| `reply` | Reply subject, or `nil` |
+| `principal` | Authenticated publisher name, or `nil` for internal messages |
+| `subscription` | Pattern that matched the publication |
+| `queue_group` | Group name, or the empty string for fan-out |
 
-Keep grants as narrow as the plugin needs. Whatever the grants say:
+Rift publishes JSON on `rift.events.players` with `event` (`join`, `switch` or
+`leave`), `name`, `uuid` and `server`. Reloading a callback preserves its
+configured queues. Changes to `messaging` require a restart. Omitting
+`messaging` or setting it to `false` leaves the network listener off.
 
-- External clients cannot publish on `rift.events`.
-- Reply subjects of remote clients must be authorized `_INBOX.*` subjects.
-- Rift records which principal sent each remote message, so handlers know the
-  caller without trusting the payload.
+## Connect a client
 
-Local Lua configuration is trusted and uses the local broker directly. The
-exact matching rules are in the
-[protocol](messaging-protocol.md#authentication-and-permissions).
-
-### Backend permission principals
-
-A backend that replicates [permissions](permissions.md) needs the
-`rift.perms.*` subjects of the [permission protocol](permissions-protocol.md).
-Instead of listing them, give its principal the `backend` preset:
+Add the following fields inside `messaging` to accept QUIC connections over
+UDP. Use a PEM chain with the leaf first and a matching unencrypted P-256 or
+Ed25519 private key in PKCS#8 or SEC 1 format. File paths are relative to the
+Lua file. The client must trust the issuing CA and verify the host or IP in the
+leaf certificate's subject alternative names.
 
 ```lua
+listen = "127.0.0.1:7443",
+certificate = "broker.pem",
+private_key = "broker.key",
 principals = {
-    { name = "server.survival-1", token_env = "RIFT_SURVIVAL_1_TOKEN", preset = "backend" },
+  {
+    name = "game-client",
+    token_env = "RIFT_GAME_TOKEN",
+    publish = { "game.>" },
+    subscribe = { "game.>", "rift.events.players" },
+  },
+  {
+    name = "worker",
+    token_env = "RIFT_WORKER_TOKEN",
+    subscribe = { "game.tasks.>" },
+    publish = { "_INBOX.>" },
+  },
 },
 ```
 
-Name the principal `server.<backend>`: Rift trusts it to speak for that
-backend's players and nobody else's. The preset adds these grants to whatever
-`publish` and `subscribe` the entry also lists:
+Set each variable to a different high-entropy secret before running `check`
+or starting the proxy. Use `openssl rand -hex 32` to generate each value.
+Tokens must contain 32–1,024 bytes with no ASCII control characters. Keep
+them stable across restarts and distribute each token only to its own client.
+Each principal has separate publish and subscribe lists, both empty by default.
+Rift accepts up to 32 principals and 32 patterns per list.
 
-| Grant | Subjects |
+Subjects contain 1–255 visible ASCII bytes, with nonempty dot-separated
+tokens. Patterns can use `*` for exactly one token or terminal `>` for one or
+more remaining tokens. `game.>` covers `game.tasks` and `game.tasks.save`.
+The bare subject `game` needs its own grant. A subscription fits only when one
+grant covers the whole requested pattern. Names of principals, queues,
+streams and consumers contain 1–64 ASCII letters, digits, dots, underscores or
+hyphens. Matching is case-sensitive.
+
+* Every matching ungrouped subscription receives a copy. For each matching
+  queue name the broker chooses one member, preferring local members and then
+  the least recently served. `scope = "local"` keeps a subscription off the
+  network between proxies. The default scope is `"cluster"`.
+* A request creates a random broker inbox. Callers need publish access to the
+  requested subject. Responders need publish access to the supplied inbox.
+  A manually supplied reply address must be a literal `_INBOX.` subject that
+  the publisher can subscribe to. Grant each owner its own prefix, for example
+  `_INBOX.billing.>`. A broad inbox subscription can observe others' replies.
+* Live delivery is at most once. There is no replay after a disconnect. An
+  acknowledgement confirms broker acceptance. It gives no guarantee that an
+  application processed the message. Order is defined within a publisher
+  stream. Short-lived publishers can send a PING after a batch.
+* A full QUIC subscriber queue terminates the subscription with an error.
+  A full script queue drops its backlog and keeps the newest message.
+  Slow remote consumers can also lose deliveries. Check `rift admin bus` and
+  the aggregate `rift_bus_` metrics.
+
+## Broker limits
+
+All settings below are positive integers in the `messaging` table.
+
+| Setting | Default | Maximum |
+| --- | ---: | ---: |
+| `subscription_capacity` | 64 | 128 |
+| `max_payload_bytes` | 1,048,576 | 1,048,576 |
+| `max_connections` | 64 | 128 |
+| `max_connections_per_principal` | 16 | 128 |
+| `max_connections_per_address` | 32 | 128 |
+| `max_streams_per_connection` | 16 | 64 |
+| `handshake_timeout_ms` | 5,000 | 120,000 |
+| `io_timeout_ms` | 30,000 | 120,000 |
+
+Address limits count individual IPv4 addresses and IPv6 /64 prefixes.
+Requests and subscriptions share 256 local subscription slots. There are up to
+32 configured script subscriptions and 32 dynamic component subscriptions.
+The live broker shares each payload across subscribers and budgets 16 MiB for
+queued payloads and 16 MiB for incoming frames and pull responses. The pool
+holds up to 2,048 different live messages. Reaching a pool limit can reject an
+operation before its individual size limit.
+
+## Built-in requests
+
+Use REQUEST with one JSON object, up to 16 KiB, and read the returned MESSAGE
+payload as JSON. Success has the shape `{"ok":true,"data":...}`. A malformed
+argument or unavailable operation produces `{"ok":false,"error":"..."}`.
+An unauthorized subject produces a protocol ERROR. Built-in requests run at
+the receiving proxy. They can look up remote players or send them actions.
+Manual publication to a service needs a reply address.
+
+A principal always needs an explicit publish grant. Additionally,
+`rift.control.*` requires `control = true` and `rift.players.*` requires
+`players = true`. Prefer individual grants. A subscriber needs `control`
+for any pattern intersecting the control, player, network, permission,
+node or server namespaces. External publication to `rift.events`,
+`rift.node` and `rift.server` is reserved for Rift.
+
+| Subject | Request fields and result |
 | --- | --- |
-| Publish | `rift.perms.hello`, `rift.perms.subject.*`, `rift.perms.groups.*`, `rift.perms.apply`, `rift.perms.register`, `rift.perms.command`, `rift.perms.context`, [`rift.server.state`](messaging-subjects.md#server-state) and `rift.network.*` (the [network API](messaging-subjects.md#network-api)) |
-| Subscribe | `rift.perms.update`, `rift.perms.update.>`, `rift.events.permissions` and `rift.perms.changes` (the retained change log) |
+| `rift.network.servers` | Optional `server` filter. Returns backends with group, state, players and capacity |
+| `rift.network.players`, `rift.players.list` | Optional `server` and `prefix`. Returns names, UUIDs, servers, peers and protocols |
+| `rift.network.player`, `rift.players.get` | `player` or `target` respectively. Returns one player or `null` |
+| `rift.players.names` | Optional `server` and `prefix`. Returns an array of names |
+| `rift.players.message`, `rift.players.kick` | `target` and `text` or `reason`. Returns whether the action was accepted |
+| `rift.players.broadcast` | `text`. Returns local recipient count and also forwards to connected peers |
+| `rift.players.transfer` | `target` and `server`. Returns whether the move was queued |
+| `rift.network.connect` | `player` and `server`. Without `players`, only `server.NAME` may move its own local players |
+| `rift.perms.revision`, `rift.perms.subject.get` | `{}` for local committed revision, or `uuid` for a compiled permission subject |
+| `rift.control.status`, `rift.control.cluster`, `rift.control.plugins` | `{}` for proxy, peer or plugin state |
+| `rift.control.servers`, `rift.control.groups` | `{}` for managed server and group state |
+| `rift.control.maintenance`, `rift.control.drain` | Boolean `enabled`. Drain also requires `backend`. Changes the local proxy |
+| `rift.control.transfer` | `backend` and a `target` or local `connection_id` |
+| `rift.control.start`, `stop`, `restart`, `remove` | Use the `rift.control.` prefix and pass `name` |
+| `rift.control.create`, `rift.control.reload` | `group` to create a server or `{}` to queue a reload |
 
-A backend can neither forge updates nor read another backend's requests:
-
-- Only Rift itself publishes `rift.perms.update`, `rift.perms.update.>` and
-  `rift.perms.changes`.
-- Only principals with `control = true` may subscribe to the request subjects
-  (`rift.perms.hello`, `rift.perms.subject.*`, …).
-
-## Rust clients
-
-```rust
-use bytes::Bytes;
-use rift::messaging::quic::{Client, tls_client_config};
-
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let client = Client::connect(
-    "127.0.0.1:4222".parse()?, "localhost",
-    tls_client_config("messaging-cert.pem")?,
-    &std::env::var("RIFT_PAPER_TOKEN")?,
-).await?;
-let mut messages = client.subscribe("game.player.*", None).await?;
-let mut publisher = client.publisher().await?;
-publisher.publish("game.player.join", None, Bytes::from_static(b"hello")).await?;
-publisher.flush().await?; // Barrier: preceding publications reached the broker.
-let message = messages.recv().await?;
-assert_eq!(message.payload, "hello");
-# Ok(())
-# }
-```
-
-- Keep one connection and publisher open instead of reconnecting for each
-  message.
-- `Client::publish` waits for broker acceptance. `Publisher::publish`
-  pipelines unconfirmed writes for throughput; `flush` checks acceptance of
-  earlier writes. Neither means a live subscriber has finished processing.
-- Each subscription and request has its own QUIC stream.
-
-Other languages can implement the small
-[binary protocol](messaging-protocol.md) using a QUIC library.
-
-## Java clients
-
-`rift-messaging` is the same client for the JVM (Java 21 or newer), from the
-Maven repository described under [artifacts](permissions-java.md#artifacts):
-
-```kotlin
-dependencies {
-    implementation("io.github.jotrorox.rift:rift-messaging:0.2.0")
-    implementation("io.github.jotrorox.rift:rift-control:0.2.0") // RiftControl, RiftEvents
-}
-```
-
-```java
-MessagingClient bus = MessagingClient.builder()
-        .address("127.0.0.1", 4222).serverName("localhost")
-        .trust(Path.of("messaging-cert.pem"))
-        .token(System.getenv("RIFT_PAPER_TOKEN"))
-        .build();   // or builder().fromEnvironment() on a server Rift manages
-bus.connected().join();
-bus.subscribe("game.player.*", null, message -> System.out.println(message.text()));
-bus.publish("game.player.join", "hello".getBytes(StandardCharsets.UTF_8));
-```
-
-- The client connects in the background, reconnects with backoff and
-  re-establishes its subscriptions.
-- For a cluster, add every peer with `addAddress(host, port)` (or
-  `addAddress(host, port, serverName)`); `fromEnvironment()` reads them
-  from `RIFT_BUS_ADDRESSES`. After losing a connection the client moves on
-  to the next address at once.
-- `subscribe(pattern, queue, SubscriptionScope.LOCAL, handler)` hears only
-  the peer the client is connected to.
-- Every operation returns a `CompletableFuture` that completes on a client
-  thread, never on a server thread.
-- Publications and requests fail fast while disconnected and are never
-  retried.
-
-`rift-control` adds typed access to the
-[control subjects and events](messaging-subjects.md#java-control-and-events),
-and the client itself reads and writes [retained streams](#java-streams).
-
-## Lua
-
-Use `rift.publish` in `on_route`, `on_http` and `on_message`. See
-[messaging from Lua](messaging-lua.md), or start from
-[`examples/messaging.lua`](../examples/messaging.lua). Rust and QUIC clients
-are the lower-overhead path when Lua VM creation is too expensive.
+Targets accept names and dashed UUIDs. Text and reasons fit in 2,048 UTF-8
+bytes. Treat network directory access and compiled permissions as privileged
+data. Managed commands and player moves report acceptance, so check the
+resulting state separately.
 
 ## Retained streams
 
-A stream keeps records for replay and acknowledgement. Streams are separate
-from live publication, to keep storage out of the hot path:
-
-- Only explicit `stream_publish` / `Stream::publish` calls append a retained
-  record. Ordinary publications do not persist.
-- Stream publications do not fan out to live subscriptions. Publish once to
-  each API when you want both; the two operations are not an atomic
-  transaction.
+Add the following inside a broker with a listener and principals. The parent
+directory must exist. Without `storage_path`, records and cursors live only
+until the process exits.
 
 ```lua
--- Inside messaging:
+storage_path = "bus.bin",
 streams = {
-    jobs = {
-        subjects = { "game.jobs.>" },
-        storage_path = "data/jobs", -- Omit for memory-only storage.
-        max_messages = 100000,
-        max_bytes = 67108864,
-        max_payload_bytes = 65536,
-    },
+  jobs = {
+    subjects = { "game.tasks.>" },
+    max_messages = 256,
+    max_bytes = 1048576,
+    max_payload_bytes = 65536,
+    max_consumers = 32,
+  },
 },
 ```
 
-The QUIC client exposes `stream_publish`, `consumer`, `fetch`, `ack` and
-`delete_consumer`:
+Use STREAM_PUBLISH explicitly. It stores a record without also publishing it
+live. Each stream has its own sequence starting at 1. Its subject list must
+cover the subject, and the same principal grants as live messaging apply.
+Built-in services cannot be stored. Records are local to one broker. Connect
+publishers and consumers of a durable queue to the same proxy.
 
-- `ConsumerConfig` selects a filter, starting sequence, acknowledgement
-  deadline and maximum in-flight records.
-- Fetch returns sequence numbers and delivery counts. Acknowledge only after
-  processing.
-- Unacknowledged records become available again after the deadline, and after
-  reopening a file store.
-- Durable names are scoped to the authenticated principal. Reopen the same
-  name with the same configuration to resume.
-- Use a distinct consumer per independent subscription, or share a name among
-  workers in the same principal.
-- One principal may hold a quarter of a stream's `max_consumers`. Delete
-  consumers that are no longer used.
+Open a consumer with a name, filter, start sequence, acknowledgement wait and
+pending limit. Use start 0 for the oldest available record. The filter must
+fit both the caller's subscription rights and the stream's patterns. Reopen
+with the same settings to resume. Consumers are scoped to the principal name.
+Renaming or reassigning a principal affects ownership of the stored cursors.
 
-### Storage and durability
+FETCH returns immediately. It redelivers expired pending records first and
+then reads newer matching records up to the batch and pending limits.
+Acknowledge each sequence only after processing it. Out-of-order ACKs are
+allowed. A non-pending sequence produces an error. On restart unacknowledged
+records are immediately eligible for redelivery. Consumers should tolerate
+duplicate work. Retention wins over pending acknowledgements. When a byte or
+count limit is reached, the oldest records and their pending entries expire.
+Delete a consumer to reset its cursor and pending deliveries.
 
-- Memory streams survive client reconnects but disappear when Rift exits.
-- File streams persist records and consumer state. They support one writer
-  process per storage directory, without replication or host-failure
-  redundancy.
-- Retention bounds apply regardless of unacknowledged messages: records
-  evicted by the count or byte limits cannot be redelivered.
-- With the default `sync_on_write = true`, acknowledgements wait for file
-  synchronization, so disk latency is part of durable operations. Disabling
-  it permits loss of acknowledged writes on power failure.
-- Unix also synchronizes directory metadata; Windows has weaker power-loss
-  guarantees for compaction renames.
+There are at most four streams. The defaults and ceilings per stream are 256
+records, 1 MiB of payloads and 32 consumers. `max_payload_bytes` defaults to
+the smaller of the stream and broker byte limits. Each principal can own
+one quarter of a stream's configured consumers, rounded down with a minimum
+of one. Choose a wait of 1–3,600,000 ms and a pending limit of 1–64.
 
-### The permission change stream
+Persistent mode synchronously writes and flushes a checksummed checkpoint
+before acknowledging changes. It atomically replaces the file and syncs its
+directory. This favors small queues with modest write rates. A slow disk can
+delay other proxy traffic. The adjacent `.lock` file prevents concurrent use.
+Keep the directory private. Back up the data file and use the same stream
+names and compatible limits when restoring. Rift rejects unreadable or corrupt
+checkpoints and disables retained operations after a write failure. Fix the
+storage problem and restart the proxy. `./rift admin bus streams` reports each
+stream's retained bytes, sequence range, consumer count and pending deliveries.
 
-Rift declares one stream itself: `rift.perms.changes`, every committed
-permission change in revision order (see the
-[protocol](permissions-protocol.md#revisions-and-ordering)).
+## Wire protocol
 
-- It is file-backed in the directory beside the instance database
-  (`rift.perms-changes/` next to `rift.sqlite3`), or in memory without a
-  configuration file.
-- It holds the latest 100,000 changes.
-- Read it with a durable consumer on stream `rift.perms.changes` and filter
-  `rift.perms.changes`; the `backend` preset grants that.
+Use QUIC v1 and ALPN `rift-messaging/1`. On client bidirectional stream 0,
+send exactly one AUTH frame and finish the sending half. Wait for OK before
+opening operation streams. Failed authentication closes the connection.
+The transport uses a 60-second idle timeout and 15-second keepalives.
 
-### Java: streams
+All integers are unsigned big endian. Frame each body with its byte count as
+a `u32`. The count includes the one-byte opcode and excludes the length
+prefix. Acceptable body lengths are 1–1,114,112 bytes. Each `str` is a `u16`
+byte count followed by that many bytes. Use an empty string for no reply or
+queue. The payload consumes the rest of the body and can be empty.
 
-The [Java client](#java-clients) has the same operations:
+| Opcode | Name | Fields after opcode | Response |
+| ---: | --- | --- | --- |
+| 1 | AUTH | token:str | OK |
+| 2 | OK | none | — |
+| 3 | ERROR | code:u16, message:str | — |
+| 4 | PUBLISH | subject:str, reply:str, payload | No success response |
+| 5 | PUBLISH_ACK | subject:str, reply:str, payload | OK |
+| 6 | SUBSCRIBE | pattern:str, queue:str, optional scope:u8 | OK then MESSAGE frames |
+| 7 | MESSAGE | subject:str, reply:str, payload | — |
+| 8 | PING | none | OK |
+| 9 | REQUEST | timeout_ms:u32, subject:str, payload | One MESSAGE or ERROR |
+| 10 | STREAM_PUBLISH | stream:str, subject:str, reply:str, payload | STORED |
+| 11 | STORED | sequence:u64, timestamp_ms:u64 | — |
+| 12 | CONSUMER_OPEN | stream:str, name:str, filter:str, start_sequence:u64, ack_wait_ms:u32, max_ack_pending:u32 | OK |
+| 13 | CONSUMER_FETCH | stream:str, name:str, limit:u32 | DELIVERY frames then OK |
+| 14 | DELIVERY | sequence:u64, timestamp_ms:u64, count:u32, subject:str, reply:str, payload | — |
+| 15 | ACK | stream:str, name:str, sequence:u64 | OK |
+| 16 | CONSUMER_DELETE | stream:str, name:str | OK |
 
-```java
-bus.streamPublish("jobs", "game.jobs.build", payload)
-        .thenAccept(stored -> log("stored as " + stored.sequence()));
+PUBLISH, PUBLISH_ACK and PING may be pipelined on one stream. Use a separate
+stream for every other operation. SUBSCRIBE scope is 0 for cluster (default)
+or 1 for local. Cancel a subscription by resetting the stream. Finishing the
+sending half alone leaves it subscribed. REQUEST accepts 1–120,000 ms.
+FETCH accepts 1–64 records. Timestamps count milliseconds since the Unix
+epoch. ERROR closes the operation stream. Code 1 indicates denied access and
+code 2 covers protocol errors, capacity, timeouts and missing responders.
 
-ConsumerConfig config = ConsumerConfig.builder("game.jobs.>")
-        .ackWait(Duration.ofSeconds(60))
-        .maxAckPending(32)
-        .build();
-StreamConsumer worker = bus.consumer("jobs", "builder", config).join();
-for (Delivery job : worker.fetch(16).join()) {
-    build(job.message().payload());   // job.isRedelivery() when it was fetched before
-    worker.ack(job).join();           // only after processing
-}
-worker.delete();                      // when the consumer is no longer needed
-```
-
-- `fetch` returns what is available now, up to 256 records, and does not wait
-  for new ones, so a worker polls.
-- A `StreamConsumer` stays usable across reconnects because Rift holds its
-  position. Calls fail fast while disconnected.
-- Rift refuses with a `MessagingException`: an unknown stream, a subject the
-  stream does not store, or the same consumer name reopened with different
-  settings.
-
-## Measure latency and throughput
-
-```sh
-cargo test --locked --all-targets -- --test-threads=1
-cargo run --locked --release --example messaging_bench -- 20000
-```
-
-The benchmark checks delivered payloads and reports:
-
-- local publish/receive and warm QUIC loopback round-trip latency (p50, p95,
-  p99) for 64-byte payloads, plus pipelined throughput, excluding connection
-  and TLS setup and persistence;
-- memory stream publish/fetch/ack;
-- synchronized file publication in the OS temporary directory, including disk
-  synchronization and blocking-worker dispatch.
-
-It is informational, with no timing thresholds in CI. Run it repeatedly on the
-target hardware under representative fanout and payloads.
-
-The OS temporary directory may be memory-backed. To measure a specific
-filesystem, point `TMPDIR` at a directory on it, for example from a source
-checkout on Unix:
+The [independent client tests](../tests/bus_gyr.py) include a complete QUIC
+client, temporary certificates, byte framing and restart checks.
 
 ```sh
-mkdir -p target
-TMPDIR="$PWD/target" cargo run --locked --release --example messaging_bench -- 20000
+python3 -m pip install aioquic==1.2.0
+python3 tests/bus_gyr.py --binary ./rift
 ```

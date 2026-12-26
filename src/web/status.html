@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Network status · Rift</title>
+  <link rel="icon" type="image/svg+xml" href="/rift.svg">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/status.js"></script>
+</head>
+<body>
+  <main id="status">
+    <div class="public">
+      <div class="brand"><img src="/rift.svg" alt="" width="30" height="33">Rift</div>
+      <p class="muted" id="host"></p>
+      <section class="summary">
+        <div>
+          <h1 id="health" aria-live="polite">Checking status…</h1>
+          <p id="detail">Waiting for the Minecraft proxy.</p>
+        </div>
+        <img src="/portal.svg" alt="" width="165" height="201">
+      </section>
+      <dl>
+        <div><dt>Players online</dt><dd id="players">—</dd></div>
+        <div><dt>Available servers</dt><dd id="available">—</dd></div>
+        <div><dt>Uptime</dt><dd id="uptime">—</dd></div>
+      </dl>
+      <footer>
+        <span id="checked" class="muted"></span>
+        <a href="/status">Status JSON</a>
+      </footer>
+      <noscript>See the status JSON for current network information.</noscript>
+    </div>
+  </main>
+</body>
+</html>

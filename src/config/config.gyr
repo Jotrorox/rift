@@ -1,0 +1,197 @@
+// Configuration shared by network tasks. The Lua owner replaces these values
+// as one synchronous operation, never yielding with a partial table.
+use os.socket
+use str
+
+pub const MAX_LISTENERS: usize = 16
+pub const MAX_BACKENDS: usize = 64
+pub const MAX_HOSTS: usize = 256
+pub const MAX_COMMANDS: usize = 64
+pub const NONE: usize = 65535
+
+pub enum Suggest { None, Players, Servers, Values, Dynamic }
+pub struct Suggestions { pub values: [[u8; ..64]; ..32] }
+
+// Keep the unfinished argument, including a final empty argument after a
+// space. Repeated spaces between arguments do not change their position.
+pub fn argument(line: &[u8]) -> (usize, usize, usize) {
+    var start = str.find(line, b' ').unwrap_or(line.len())
+    while start < line.len() && line[start] == b' ' { start += 1 }
+    var word = start
+    var position: usize = 1
+    for i in start..line.len() {
+        if line[i] != b' ' { continue }
+        if i > word { position += 1 }
+        word = i + 1
+    }
+    (start, word, position)
+}
+
+pub struct CommandInfo {
+    pub console: bool,
+    pub permission: [u8; ..256],
+    pub suggest: Suggest,
+    pub values: [[u8; ..64]; ..32],
+}
+pub const OPEN_COMMAND: CommandInfo = CommandInfo { console: false, permission: [], suggest: Suggest.None, values: [] }
+pub static var COMMAND_INFO: [CommandInfo; MAX_COMMANDS] = [OPEN_COMMAND; MAX_COMMANDS]
+
+pub struct Listener { pub name: [u8; ..32], pub addr: socket.SocketAddr, pub route: usize }
+pub struct Backend {
+    pub name: [u8; ..32],
+    pub addr: socket.SocketAddr,
+    pub more: [socket.IpAddr; ..15],
+}
+pub struct Host { pub listener: usize, pub name: [u8; ..255], pub backend: usize }
+
+const NOWHERE: socket.SocketAddr = socket.SocketAddr { ip: socket.IpAddr.V4([0; 4]), port: 0 }
+
+pub static var LISTENERS: [Listener; MAX_LISTENERS] = [Listener { name: [], addr: NOWHERE, route: NONE }; MAX_LISTENERS]
+pub static var NLISTENERS: usize = 0
+pub static var BACKENDS: [Backend; MAX_BACKENDS] = [Backend { name: [], addr: NOWHERE, more: [] }; MAX_BACKENDS]
+pub static var BACKEND_HOSTS: [[u8; ..255]; MAX_BACKENDS] = [[]; MAX_BACKENDS]
+pub static var NBACKENDS: usize = 0
+pub static var HOSTS: [Host; MAX_HOSTS] = [Host { listener: 0, name: [], backend: 0 }; MAX_HOSTS]
+pub static var NHOSTS: usize = 0
+pub static var COMMANDS: [[u8; ..32]; MAX_COMMANDS] = [[]; MAX_COMMANDS]
+pub static var NCOMMANDS: usize = 0
+pub static var METRICS: Option<socket.SocketAddr> = None
+pub static var ONLINE: bool = false
+pub static var SECRET: [u8; ..1024] = []
+pub static var FALLBACK: bool = false
+pub static var ON_STATUS: bool = false
+pub static var ON_ROUTE: bool = false
+pub static var ON_LOGIN: bool = false
+pub static var ON_JOIN: bool = false
+pub static var ON_LEAVE: bool = false
+pub static var ON_TRANSFER: bool = false
+pub static var ON_SWITCH: bool = false
+pub static var ON_KICK: bool = false
+pub static var ON_CHAT: bool = false
+pub static var ON_COMMAND: bool = false
+
+pub static var PATH: [u8; ..1024] = []
+pub static var BASE_DIR: [u8; ..1024] = []
+pub static var REVISION: u64 = 0
+pub static var LAST_ERROR: [u8; ..512] = []
+
+pub fn set_path(path: &[u8]) {
+    PATH.clear()
+    PATH.extend(path)
+    BASE_DIR.clear()
+    var end: usize = 0
+    for i, c in path { if c == b'/' || c == b'\\' { end = i + 1 } }
+    if end == 0 { BASE_DIR.extend("./") } else { BASE_DIR.extend(&path[0..end]) }
+}
+
+// Both paths have already passed through os.path.canonicalize. Respect
+// native path boundaries, including a literal backslash in a POSIX name.
+pub fn inside(base: &[u8], file: &[u8]) -> bool {
+    if base.len() == 0 || file.len() <= base.len() || !str.starts_with(file, base) { return false }
+    let separator = if base[0] == b'/' { b'/' } else { b'\\' }
+    base[base.len() - 1] == separator || file[base.len()] == separator
+}
+
+// The name before :port. IPv6 literals must be in brackets.
+pub fn host_part(s: &[u8]) -> Option<&[u8]> {
+    var colon = s.len()
+    for i, c in s {
+        if c == b':' { colon = i }
+        if c <= 32 || c == 127 { return None }
+    }
+    if colon == s.len() || colon == 0 { return None }
+    if s[0] == b'[' {
+        if colon < 4 || s[colon - 1] != b']' { return None }
+        let ip = &s[1..colon - 1]
+        if str.find(ip, b':').is_none() { return None }
+        return Some(ip)
+    }
+    for i in 0..colon { if s[i] == b':' || s[i] == b']' || s[i] == b'[' { return None } }
+    Some(&s[0..colon])
+}
+
+// "127.0.0.1:25565", "localhost:25565" or "[::1]:25565".
+pub fn address(s: &[u8]) -> Option<socket.SocketAddr> {
+    var rest: [socket.IpAddr; ..15] = []
+    addresses(s, &mut rest)
+}
+
+// Resolve once at configuration time. Never block the executor on DNS for
+// each status ping, health check, player login or transfer.
+pub fn addresses(s: &[u8], rest: &mut [socket.IpAddr; ..15]) -> Option<socket.SocketAddr> {
+    let host = match host_part(s) { Some(h) => h, None => return None }
+    if host.len() > 255 { return None }
+    let colon = host.len() + (if s[0] == b'[' { 2 } else { 0 })
+    for c in &s[colon + 1..s.len()] { if c < b'0' || c > b'9' { return None } }
+    let port = match str.parse_u32(&s[colon + 1..s.len()]) { Some(p) => p, None => return None }
+    if port > 65535 { return None }
+    var found: [socket.IpAddr; 16] = [socket.IpAddr.V4([0; 4]); 16]
+    rest.clear()
+    match socket.resolve(host, &mut found) {
+        Ok(n) => {
+            if n == 0 { return None }
+            for i in 1..n { rest.push(found[i]) }
+        }
+        Err(_) => return None,
+    }
+    Some(socket.SocketAddr { ip: found[0], port: port as u16 })
+}
+
+// Shared comparison for bounded command, hook and route strings.
+pub fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+pub fn reserved(name: &[u8]) -> bool {
+    var words = str.fields("server hub lobby perms queue")
+    while let Some(word) = words.next() { if str.eq_ignore_case(name, word) { return true } }
+    false
+}
+
+pub fn backend(name: &[u8]) -> Option<usize> {
+    for i in 0..NBACKENDS { if equal(&BACKENDS[i].name, name) { return Some(i) } }
+    None
+}
+
+pub fn listener(name: &[u8]) -> Option<usize> {
+    for i in 0..NLISTENERS { if equal(&LISTENERS[i].name, name) { return Some(i) } }
+    None
+}
+
+pub fn command_index(name: &[u8]) -> Option<usize> {
+    for i in 0..NCOMMANDS { if str.eq_ignore_case(&COMMANDS[i], name) { return Some(i) } }
+    None
+}
+
+pub fn command(name: &[u8]) -> bool { command_index(name).is_some() }
+
+pub fn trim_host(name: &[u8]) -> &[u8] {
+    var n = name.len()
+    for i, c in name { if c == 0 { n = i; break } }
+    if n > 0 && name[n - 1] == b'.' { n -= 1 }
+    &name[0..n]
+}
+
+// Exact names win, then the longest matching *.suffix, then the listener's
+// default. A wildcard requires a label before the dot, so the bare suffix
+// never matches. Matching is ASCII case-insensitive.
+pub fn route(listener: usize, host: &[u8]) -> Option<usize> {
+    if listener >= NLISTENERS { return None }
+    let h = trim_host(host)
+    var selected = LISTENERS[listener].route
+    var best: usize = 0
+    for i in 0..NHOSTS {
+        if HOSTS[i].listener != listener { continue }
+        let name = &HOSTS[i].name
+        if str.starts_with(name, "*.") {
+            let n = name.len() - 1
+            if n > best && h.len() > n && str.eq_ignore_case(&h[h.len() - n..h.len()], &name[1..name.len()]) {
+                best = n
+                selected = HOSTS[i].backend
+            }
+        } else if str.eq_ignore_case(name, h) { return Some(HOSTS[i].backend) }
+    }
+    if selected == NONE { None } else { Some(selected) }
+}

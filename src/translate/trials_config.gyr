@@ -1,0 +1,85 @@
+use str
+use wire
+
+fn trials_config(t: &mut State, r: &mut Reader, down: bool, id: i32, cuts: &mut [usize; >..]) {
+    if !down {
+        if id > 7 {
+            r.bad = true
+            return
+        }
+        wire.put_varint(r.out, id)
+        if id == 0 && (r.source < 768) != (r.target < 768) { trials_preferences(r) } else { r.at = r.end }
+        return
+    }
+    if id > (if r.source == 766 { 14 } else { 16 }) {
+        r.bad = true
+        return
+    }
+    if id >= 15 && r.target == 766 {
+        r.mark = r.end
+        r.at = r.end
+        return
+    }
+    if id == 7 {
+        trials_registry(t, r)
+        return
+    }
+    if id == 13 || id == 3 { trials_missing(t, r, cuts) }
+    wire.put_varint(r.out, id)
+    if id == 13 {
+        trials_tags(t, r, cuts)
+    } else if id == 12 {
+        trials_features(r)
+    } else if id == 3 {
+        t.registries = 0
+    } else { r.at = r.end }
+}
+
+fn trials_preferences(r: &mut Reader) {
+    let _ = string(r, 16)
+    skip(r, 1)
+    let _ = vint(r)
+    let _ = flag(r)
+    skip(r, 1)
+    let _ = vint(r)
+    let _ = flag(r)
+    let _ = flag(r)
+    if r.source >= 768 {
+        let start = r.at
+        let setting = vint(r)
+        if setting < 0 || setting > 2 { r.bad = true }
+        replace(r, start, &[])
+    } else { replace(r, r.at, &[0]) }
+}
+
+fn trials_features(r: &mut Reader) {
+    let n = count(r)
+    let prefix = reserve(r, 0)
+    var kept: usize = 0
+    var supplied = false
+    for _i in 0..n {
+        let p = r.at
+        let key = string(r)
+        if r.bad { return }
+        let winter = trials_equal(key, "minecraft:winter_drop")
+        let bundles = trials_equal(key, "minecraft:bundle")
+        let trials = trials_equal(key, "minecraft:update_1_21")
+        let experiment = trials_equal(key, "minecraft:redstone_experiments") || trials_equal(key, "minecraft:minecart_improvements")
+        let requested = r.target == 766 && trials || r.target == 767 && bundles || r.target == 768 && winter
+        let unknown = r.source.max(r.target) < 769 && str.starts_with(key, "minecraft:") &&
+            !winter && !bundles && !trials && !experiment && !str.eq(key, "minecraft:vanilla") && !str.eq(key, "minecraft:trade_rebalance")
+        let remove = unknown || winter && r.target != 768 || bundles && r.target > 767 || trials && r.target != 766 || experiment && r.target < 768
+        if remove || requested && supplied { replace(r, p, &[]) } else {
+            if requested { supplied = true }
+            kept += 1
+        }
+    }
+    flush_to(r, r.at)
+    if r.target < r.source && !supplied {
+        if r.target == 766 { wire.put_string(r.out, "minecraft:update_1_21") }
+        if r.target == 767 { wire.put_string(r.out, "minecraft:bundle") }
+        if r.target == 768 { wire.put_string(r.out, "minecraft:winter_drop") }
+        kept += 1
+    }
+    finish_count(r, prefix, kept)
+}

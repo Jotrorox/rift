@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Rift · Operator console</title>
+  <link rel="icon" type="image/svg+xml" href="/rift.svg">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <main id="gate">
+    <div class="login">
+      <div class="landscape" aria-hidden="true"></div>
+      <section>
+        <div class="brand"><img src="/rift.svg" alt="" width="31" height="34">Rift</div>
+        <h1>Operator console</h1>
+        <p id="host" class="muted"></p>
+        <noscript>Enable JavaScript to sign in or use the Rift admin CLI.</noscript>
+        <form id="login">
+          <label for="token">Access token</label>
+          <input required id="token" type="password" maxlength="1024" autocomplete="off" spellcheck="false" aria-describedby="hint">
+          <p id="hint" class="muted">Use your web operator token. Reloading this page signs you out.</p>
+          <button type="submit" class="primary">Sign in</button>
+          <p id="login-error" class="warning" role="alert"></p>
+        </form>
+      </section>
+    </div>
+  </main>
+  <div id="workspace" hidden>
+    <a class="skip" href="#content">Skip to content</a>
+    <aside>
+      <div class="brand"><img src="/rift.svg" alt="" width="28" height="31">Rift</div>
+      <button type="button" id="menu" aria-controls="sections" aria-expanded="false">Sections</button>
+      <nav id="sections" aria-label="Operator console"></nav>
+      <div class="identity"><span id="operator"></span><button id="leave" type="button" class="plain">Sign out</button></div>
+    </aside>
+    <main id="content" tabindex="-1">
+      <header class="titlebar">
+        <h1 id="title"></h1>
+        <div class="actions">
+          <span id="updated" class="muted"></span>
+          <button id="refresh" type="button">Refresh</button>
+        </div>
+      </header>
+      <p class="warning" role="alert" id="failure"></p>
+      <div id="view"></div>
+    </main>
+    <div role="status" id="notice"></div>
+    <dialog aria-labelledby="dialog-title">
+      <form method="dialog" id="dialog-form">
+        <h2 id="dialog-title"></h2>
+        <div id="dialog-fields"></div>
+        <div class="actions">
+          <button type="button" id="cancel">Cancel</button>
+          <button class="primary" type="submit" id="confirm">Confirm</button>
+        </div>
+      </form>
+    </dialog>
+  </div>
+</body>
+</html>

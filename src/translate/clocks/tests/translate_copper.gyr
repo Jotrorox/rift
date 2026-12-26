@@ -1,0 +1,287 @@
+use presentation.catalog
+use str
+use translate
+use wire
+
+fn copper_stack(version: i32, name: &[u8]) -> [u8; >..] {
+    var packet: [u8; >..] = [18, 0, 0, 0, 1]
+    wire.put_varint(&mut packet, catalog.item_id(version, name).unwrap())
+    packet.extend(&[0, 0])
+    packet
+}
+
+fn check_copper_item(t: &mut translate.State, source: &[u8], target: &[u8]) {
+    var packet = copper_stack(t.backend, source)
+    var expected = copper_stack(t.client, target)
+    check_translation(t, true, &packet, &expected)
+}
+
+#[test]
+fn translation_copper_items() {
+    // All items with a common registry name in all twelve directions.
+    for source in 770..775 {
+        for target in 770..775 {
+            if (source < 773) == (target < 773) { continue }
+            assert(translate.supports(source, target))
+            var state = translate.new(target, source)
+            var slots: [u8; >..] = []
+            var wanted: [u8; >..] = []
+            var count: i32 = 0
+            for id in 0..1505 {
+                if let Some(mapped) = catalog.remap_item(source, target, id) {
+                    slots.push(1)
+                    wire.put_varint(&mut slots, id)
+                    slots.extend(&[0, 0])
+                    wanted.push(1)
+                    wire.put_varint(&mut wanted, mapped)
+                    wanted.extend(&[0, 0])
+                    count += 1
+                }
+            }
+            assert(count > 1390)
+            var packet: [u8; >..] = [18, 0, 0]
+            var expected: [u8; >..] = [18, 0, 0]
+            wire.put_varint(&mut packet, count)
+            wire.put_varint(&mut expected, count)
+            packet.extend(&slots)
+            packet.push(0)
+            expected.extend(&wanted)
+            expected.push(0)
+            check_translation(&mut state, true, &packet, &expected)
+        }
+    }
+    var old = translate.new(770, 774)
+    check_copper_item(&mut old, "waxed_copper_chest", "chest")
+    check_copper_item(&mut old, "copper_spear", "stone_sword")
+    check_copper_item(&mut old, "iron_chain", "chain")
+}
+
+#[test]
+fn translation_copper_spawn_dimension() {
+    let before = translate.retained_bytes()
+    var up = translate.new(773, 772)
+    var down = translate.new(772, 773)
+    let lengths: [usize; 5] = [512, 513, 32767, 20, 32768]
+    for n in &lengths {
+        var key: [u8; ..32771] = []
+        var size = n
+        while size > 127 { key.push(128 | size as u8); size >>= 7 }
+        key.push(size as u8)
+        let end = n + key.len()
+        key.extend("rift:")
+        while key.len() < end { key.push(97) }
+        var world: [u8; ..32800] = [75, 0]
+        world.extend(&key)
+        world.extend(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 255, 0, 0, 0, 0, 63, 3])
+        if n == 32768 { reject_translation(&mut up, true, &world); break }
+        var newer: [u8; ..32800] = [80]
+        newer.extend(&world[1..world.len()])
+        check_translation(&mut up, true, &world, &newer)
+        check_translation(&mut down, true, &newer, &world)
+        let held = if n > 512 { (n + 4095) / 4096 * 4096 } else { 0 }
+        assert(translate.retained_bytes() == before + held)
+        let point: [u8; 13] = [90, 1, 2, 3, 4, 5, 6, 7, 8, 63, 128, 0, 0]
+        var spawn_point: [u8; ..32800] = [95]
+        spawn_point.extend(&key)
+        spawn_point.extend(&point[1..13])
+        spawn_point.extend(&[0, 0, 0, 0])
+        check_translation(&mut up, true, &point, &spawn_point)
+        check_translation(&mut down, true, &spawn_point, &point)
+    }
+    assert(translate.retained_bytes() == before)
+}
+
+#[test]
+fn translation_copper_rotation_and_motion() {
+    var up = translate.new(773, 772)
+    var down = translate.new(772, 773)
+    check_translation(&mut up, true, &[94, 55, 0, 0, 0, 0, 0, 0], &[99, 55, 0])
+    check_translation(&mut down, true, &[99, 55, 0], &[94, 55, 0, 0, 0, 0, 0, 0])
+    check_translation(&mut up, true, &[94, 55, 31, 64, 224, 192, 15, 160], &[99, 55, 241, 255, 191, 254, 0, 3])
+    check_translation(&mut down, true, &[99, 55, 241, 255, 191, 254, 0, 3], &[94, 55, 31, 64, 224, 192, 15, 160])
+    check_translation(&mut up, true, &[94, 55, 121, 224, 134, 32, 0, 0], &[99, 55, 36, 243, 127, 254, 6, 107, 1])
+    check_translation(&mut down, true, &[99, 55, 36, 243, 127, 254, 6, 107, 1], &[94, 55, 121, 223, 134, 33, 0, 0])
+    reject_translation(&mut down, true, &[99, 55, 36, 243, 127, 254, 6, 107])
+    check_translation(&mut up, true, &[66, 63, 128, 0, 0, 64, 0, 0, 0], &[71, 63, 128, 0, 0, 0, 64, 0, 0, 0, 0])
+    check_translation(&mut down, false, &[31, 63, 128, 0, 0, 64, 0, 0, 0, 1], &[31, 63, 128, 0, 0, 64, 0, 0, 0, 1])
+    check_translation(&mut down, true, &[71, 63, 128, 0, 0, 1, 64, 0, 0, 0, 1], &[66, 64, 0, 0, 0, 64, 128, 0, 0])
+    check_translation(&mut down, true, &[71, 63, 128, 0, 0, 1, 64, 0, 0, 0, 0], &[66, 64, 64, 0, 0, 64, 0, 0, 0])
+    reject_translation(&mut down, true, &[71, 63, 128, 0, 0, 2, 64, 0, 0, 0, 0])
+}
+
+fn copper_mob(id: i32, packed: bool, value: i32 = 0) -> [u8; >..] {
+    var mob: [u8; >..] = [1, 42]
+    for _i in 0..16 { mob.push(0) }
+    wire.put_varint(&mut mob, id)
+    for _i in 0..24 { mob.push(0) }
+    if packed { mob.extend(&[241, 255, 191, 254, 0, 3]) }
+    mob.extend(&[17, 4, 9])
+    wire.put_varint(&mut mob, value)
+    if !packed { mob.extend(&[31, 64, 224, 192, 15, 160]) }
+    mob
+}
+
+fn check_copper_mob(t: &mut translate.State, source: i32, target: i32, data: i32 = 0, value: i32 = 0) {
+    var packet = copper_mob(source, t.backend >= 773, data)
+    var expected = copper_mob(target, t.client >= 773, value)
+    check_translation(t, true, &packet, &expected)
+}
+
+#[test]
+fn translation_copper_entities() {
+    var up = translate.new(774, 770)
+    var down = translate.new(770, 774)
+    check_copper_mob(&mut up, 148, 155)
+    check_copper_mob(&mut down, 155, 148)
+    var old: [u8; >..] = [92, 42, 18, 0, 1, 17, 0, 6, 15, 3, 63, 128, 0, 0, 16, 1, 8, 19, 16, 10, 8, 0, 2, 105, 100, 0, 16]
+    old.extend("minecraft:parrot")
+    old.extend(&[3, 0, 7])
+    old.extend("Variant")
+    old.extend(&[0, 0, 0, 3, 0, 20, 16, 10, 0, 255])
+    let new: [u8; 24] = [97, 42, 15, 38, 1, 16, 0, 6, 17, 3, 63, 128, 0, 0, 18, 1, 8, 19, 19, 4, 20, 19, 0, 255]
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_copper_mob(&mut down, 28, 2)
+    check_translation(&mut down, true, &[97, 42, 16, 34, 2, 17, 33, 1, 255], &[92, 42, 255])
+    check_copper_mob(&mut down, 83, 5)
+    check_translation(&mut down, true, &[97, 42, 15, 38, 1, 17, 37, 0, 0, 0, 0, 0, 0, 0, 0, 255], &[92, 42, 255])
+    check_copper_mob(&mut up, 49, 51, 2399, 3167)
+    check_copper_mob(&mut down, 51, 49, 2911, 6150)
+}
+
+#[test]
+fn translation_copper_profiles() {
+    var up = translate.new(773, 772)
+    var down = translate.new(772, 773)
+    var old: [u8; >..] = [89, 1, 1, 1, 0, 61, 1, 2, 65, 66, 1]
+    var new: [u8; >..] = [94, 1, 1, 1, 0, 61, 1]
+    for i in 0..16 {
+        old.push(i as u8)
+        new.push(i as u8)
+    }
+    old.push(0)
+    new.extend(&[2, 65, 66, 0, 0, 0, 0, 0])
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut up, true, &[89, 1, 1, 1, 0, 61, 0, 0, 0], &[94, 1, 1, 1, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0])
+    check_translation(&mut down, true, &[94, 1, 1, 1, 0, 61, 0, 0, 0, 0, 1, 1, 65, 0, 0, 0], &[89, 1, 1, 1, 0, 61, 0, 0, 0])
+}
+
+#[test]
+fn translation_copper_typed_data() {
+    var up = translate.new(773, 772)
+    var down = translate.new(772, 773)
+    var old: [u8; >..] = [89, 1, 1, 3, 0, 49, 10, 8, 0, 2, 105, 100, 0, 16]
+    old.extend("minecraft:zombie")
+    old.extend(&[1, 0, 1, 120, 1, 0, 51, 10, 8, 0, 2, 105, 100, 0, 25])
+    old.extend("minecraft:brushable_block")
+    old.extend(&[0, 68, 1, 10, 8, 0, 2, 105, 100, 0, 13])
+    old.extend("minecraft:bee")
+    old.extend(&[0, 1, 2])
+    var new: [u8; >..] = [94, 1, 1, 3, 0, 49, 147, 1, 10, 1, 0, 1, 120, 1, 0, 51, 41, 10, 0, 68, 1, 11, 10, 0, 1, 2]
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut up, true, &[89, 1, 1, 2, 1, 49, 10, 0, 1, 17, 2], &[94, 1, 1, 1, 1, 1, 17, 2])
+    check_translation(&mut up, true, &[89, 1, 1, 1, 0, 68, 1, 10, 0, 0, 1], &[94, 1, 1, 1, 0, 68, 0])
+    var creative: [u8; >..] = [55, 0, 1, 1, 1, 1, 0, 49, 25, 10, 8, 0, 2, 105, 100, 0, 16]
+    creative.extend("minecraft:zombie")
+    creative.push(0)
+    check_translation(&mut down, false, &creative, &[55, 0, 1, 1, 1, 1, 0, 49, 4, 147, 1, 10, 0])
+    check_translation(&mut up, false, &[55, 0, 1, 1, 1, 1, 0, 49, 4, 147, 1, 10, 0], &creative)
+}
+
+#[test]
+fn translation_copper_debug_and_conduct() {
+    var old = translate.new(770, 774)
+    var new = translate.new(774, 770)
+    var data: [u8; >..] = []
+    assert(translate.rewrite(&mut old, &[19, 1, 65], true, translate.CONFIG, &mut data).is_err())
+    assert(data.len() == 0)
+    translate.rewrite(&mut new, &[9], false, translate.CONFIG, &mut data).unwrap()
+    assert(data.len() == 0)
+    check_translation(&mut old, true, &[27, 0], &[])
+    check_translation(&mut old, false, &[21, 0], &[22, 1, 0])
+    check_translation(&mut old, false, &[21, 0], &[])
+    check_translation(&mut new, false, &[22, 2, 0, 6], &[21, 0])
+    for _i in 0..99 { check_translation(&mut new, false, &[12], &[11]) }
+    var cuts: [usize; >..] = []
+    translate.batch(&mut new, &[12], false, translate.PLAY, &mut data, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 1 && str.eq(&data, &[11, 21, 0]))
+    check_translation(&mut new, false, &[22, 0], &[])
+    for _i in 0..150 { check_translation(&mut new, false, &[12], &[11]) }
+    reject_translation(&mut new, false, &[22, 1, 16])
+}
+
+fn shelf_chunk(version: i32) -> [u8; >..] {
+    var packet: [u8; >..] = []
+    packet.push(if version == 773 { 44 } else { 39 })
+    for _i in 0..9 { packet.push(0) }
+    packet.extend(&[7, 0, 1, 0])
+    wire.put_varint(&mut packet, if version == 773 { 2911 } else { 6150 })
+    packet.extend(&[0, 0])
+    if version == 773 {
+        packet.extend(&[3, 1, 0, 1, 40, 10, 0, 1, 0, 2, 41, 10, 0, 1, 0, 3, 48, 10, 0])
+    } else { packet.extend(&[1, 1, 0, 2, 40, 10, 0]) }
+    packet.extend(&[0, 0, 0, 0, 0, 0])
+    packet
+}
+
+#[test]
+fn translation_copper_chunks() {
+    var down = translate.new(772, 773)
+    var up = translate.new(773, 772)
+    var packet = shelf_chunk(773)
+    var expected = shelf_chunk(772)
+    check_translation(&mut down, true, &packet, &expected)
+    check_translation(&mut down, true, &[6, 0, 1, 2, 3, 4, 5, 6, 7, 40, 10, 0], &[])
+    check_translation(&mut down, true, &[6, 0, 1, 2, 3, 4, 5, 6, 7, 48, 10, 0], &[])
+    check_translation(&mut up, true, &[6, 0, 1, 2, 3, 4, 5, 6, 7, 40, 10, 0], &[6, 0, 1, 2, 3, 4, 5, 6, 7, 41, 10, 0])
+    reject_translation(&mut down, true, &[6, 0, 1, 2, 3, 4, 5, 6, 7, 40, 10])
+    reject_translation(&mut down, true, &[6, 0, 1, 2, 3, 4, 5, 6, 7, 49, 10, 0])
+}
+
+#[test]
+fn translation_copper_particles() {
+    var up = translate.new(773, 772)
+    var down = translate.new(772, 773)
+    var old: [u8; >..] = [32]
+    var new: [u8; >..] = [36]
+    for _i in 0..24 {
+        old.push(0)
+        new.push(0)
+    }
+    old.extend(&[0, 15, 1])
+    new.extend(&[64, 128, 0, 0, 0, 0, 0, 0, 0, 16, 255, 255, 255, 255, 63, 128, 0, 0, 1, 0])
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    new[new.len() - 1] = 1
+    new.extend(&[8, 63, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    check_translation(&mut down, true, &new, &old)
+    reject_translation(&mut down, true, &new[0..new.len() - 1])
+    check_translation(&mut down, true, &[97, 5, 18, 16, 5, 255], &[92, 5, 18, 17, 39, 255])
+}
+
+#[test]
+fn translation_copper_configuration() {
+    var up = translate.new(774, 770)
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    var packet: [u8; >..] = [13, 1]
+    wire.put_string(&mut packet, "minecraft:item")
+    packet.push(0)
+    translate.batch(&mut up, &packet, true, translate.CONFIG, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 3)
+    assert(out[0] == 7 && out[cuts[0]] == 7 && out[cuts[1]] == 7 && out[cuts[2]] == 13)
+    assert(out[cuts[2] + 1] == 3)
+    var finish: [u8; >..] = []
+    translate.rewrite(&mut up, &[3], true, translate.CONFIG, &mut finish).unwrap()
+    assert(str.eq(&finish, &[3]))
+    var second: [u8; >..] = []
+    var more: [usize; >..] = []
+    translate.batch(&mut up, &[3], true, translate.CONFIG, &mut second, &mut more).unwrap()
+    assert(more.len() == 3 && second[more[2]] == 3)
+    var down = translate.new(770, 774)
+    check_translation(&mut down, true, &[132, 1, 0], &[127, 0])
+    check_translation(&mut up, true, &[75, 0, 3, 97, 58, 98], &[80, 0, 3, 97, 58, 98])
+    check_translation(&mut up, true, &[90, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0], &[95, 3, 97, 58, 98, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0])
+}

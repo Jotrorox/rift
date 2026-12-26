@@ -1,0 +1,98 @@
+// Compare affected neighbours once, after all incoming blocks have been
+// placed. Each external column gets one packet, including when a later
+// column load completes the shape of an already visible boundary block.
+use wire
+
+static var FLATTEN_FIRST: usize = 0
+static var FLATTEN_LAST: usize = 0
+static var FLATTEN_WATCHED: bool = false
+static var FLATTEN_PRIOR: [u16; 104000] = [0; 104000]
+
+fn flatten_send_position(out: &mut [u8; >..], x: i32, y: i32, z: i32) {
+    let v = ((x as u64 & 67108863) << 38) | ((y as u64 & 4095) << 26) | (z as u64 & 67108863)
+    put_bits(out, (v >> 32) as u32)
+    put_bits(out, v as u32)
+}
+
+fn flatten_x(i: usize) -> i32 { (i % 20) as i32 - 2 }
+fn flatten_z(i: usize) -> i32 { (i / 20 % 20) as i32 - 2 }
+fn flatten_y(i: usize) -> i32 { (i / 400) as i32 - 2 }
+
+fn flatten_watch(i: usize) {
+    if FLATTEN_PRIOR[i] == 0 && flatten_dependent(FLATTEN_GRID[i]) {
+        FLATTEN_PRIOR[i] = flatten_join(i) + 1
+        FLATTEN_WATCHED = true
+    }
+}
+
+fn flatten_watch_sides(i: usize) {
+    for d in 0..6 {
+        let j = flatten_side(i, d)
+        flatten_watch(j)
+        if d >= 2 {
+            flatten_watch(flatten_side(j, 0))
+            flatten_watch(flatten_side(j, 1))
+        }
+    }
+    // A block explicitly present in an incoming batch is already sent.
+    FLATTEN_PRIOR[i] = 65535
+}
+
+fn flatten_watch_edges(mask: i32, full: bool) {
+    for y in 0..256 {
+        let section = y / 16
+        if !full && mask & (1 << section) == 0 {
+            if y % 16 == 0 && section > 0 && mask & (1 << (section - 1)) != 0 ||
+                y % 16 == 15 && section < 15 && mask & (1 << (section + 1)) != 0 {
+                for j in 0..256 { flatten_watch(flatten_grid(j & 15, y, j / 16)) }
+            }
+            continue
+        }
+        for j in 0..16 {
+            flatten_watch(flatten_grid(0, y, j) - 1)
+            flatten_watch(flatten_grid(16, y, j))
+            flatten_watch(flatten_grid(j, y, 0) - FLATTEN_EDGE)
+            flatten_watch(flatten_grid(j, y, 16))
+        }
+    }
+}
+
+fn flatten_group(i: usize) -> usize {
+    ((flatten_z(i) >> 4) + 1) as usize * 3 + ((flatten_x(i) >> 4) + 1) as usize
+}
+
+fn flatten_send_edges(r: &mut Reader, cuts: &mut [usize; >..], x: i32, z: i32) {
+    if !FLATTEN_WATCHED { return }
+    var counts: [usize; 9] = [0; 9]
+    for i in FLATTEN_FIRST..FLATTEN_LAST {
+        let before = FLATTEN_PRIOR[i]
+        if before == 0 { continue }
+        FLATTEN_PRIOR[i] = 0
+        if before == 65535 { continue }
+        let state = flatten_join(i)
+        if state == FLATTEN_UNSEEN || state + 1 == before { continue }
+        FLATTEN_PRIOR[i] = state + 1
+        counts[flatten_group(i)] += 1
+    }
+    for k in 0..9 {
+        let n = counts[k]
+        if n == 0 { continue }
+        flatten_next(r, cuts, if n == 1 { 11 } else { 15 })
+        if n > 1 {
+            put_bits(r.out, (x + (k % 3) as i32 - 1) as u32)
+            put_bits(r.out, (z + (k / 3) as i32 - 1) as u32)
+            wire.put_varint(r.out, n as i32)
+        }
+        for i in FLATTEN_FIRST..FLATTEN_LAST {
+            let state = FLATTEN_PRIOR[i]
+            if state == 0 || flatten_group(i) != k { continue }
+            if n == 1 {
+                flatten_send_position(r.out, x * 16 + flatten_x(i), flatten_y(i), z * 16 + flatten_z(i))
+            } else {
+                r.out.push(((flatten_x(i) & 15) * 16 + (flatten_z(i) & 15)) as u8)
+                r.out.push(flatten_y(i) as u8)
+            }
+            wire.put_varint(r.out, state as i32 - 1)
+        }
+    }
+}

@@ -1,0 +1,79 @@
+use encoding.cbor
+use encoding.num
+use fmt.float
+use str
+
+fn effects_name(r: &Reader, data: &[Field], name: &[u8]) -> &[u8] {
+    let old = field_text(r, field(r, data, "effects"))
+    let sky = field_text(r, field(r, data, "skybox"))
+    let light = field_text(r, field(r, data, "cardinal_light"))
+    let cycles = field_text(r, field(r, data, "timelines"))
+    let key = if old.len() == 0 { name } else { old }
+    if str.eq(key, "minecraft:the_end") || str.eq(key, "the_end") || str.eq(sky, "end") ||
+        str.eq(cycles, "#minecraft:in_end") { return "minecraft:the_end" }
+    if str.eq(key, "minecraft:the_nether") || str.eq(key, "the_nether") || str.eq(light, "nether") ||
+        str.eq(cycles, "#minecraft:in_nether") { return "minecraft:the_nether" }
+    "minecraft:overworld"
+}
+
+fn dimension_environment(r: &mut Reader, data: &[Field], name: &[u8]) {
+    // Preserve all shared dimension settings, in particular min_y, height,
+    // coordinate scale, skylight and spawn-light providers from data packs.
+    for i in 0..data.len() {
+        let f = data[i]
+        let key = field_key(r, f)
+        if str.eq(key, "effects") || str.eq(key, "natural") || str.eq(key, "piglin_safe") ||
+            str.eq(key, "bed_works") || str.eq(key, "respawn_anchor_works") || str.eq(key, "has_raids") ||
+            str.eq(key, "ultrawarm") || str.eq(key, "fixed_time") || str.eq(key, "cloud_height") ||
+            str.eq(key, "skybox") || str.eq(key, "cardinal_light") || str.eq(key, "timelines") ||
+            str.eq(key, "has_fixed_time") || str.eq(key, "attributes") { continue }
+        r.out.extend(&r.bytes[f.start..f.stop])
+    }
+    let effects = effects_name(r, data, name)
+    let nether = str.eq(effects, "minecraft:the_nether")
+    let overworld = str.eq(effects, "minecraft:overworld")
+    if r.target == 774 {
+        if field(r, data, "fixed_time").kind != 0 { put_flag(r.out, "has_fixed_time", true) }
+        if nether {
+            name_field(r.out, "cardinal_light", "nether")
+            name_field(r.out, "skybox", "none")
+            name_field(r.out, "timelines", "#minecraft:in_nether")
+        } else if overworld { name_field(r.out, "timelines", "#minecraft:in_overworld") } else {
+            name_field(r.out, "skybox", "end")
+            name_field(r.out, "timelines", "#minecraft:in_end")
+        }
+        tag_name(r.out, 10, "attributes")
+        if !environment(r.out, effects, true) { r.bad = true }
+        let cloud = field(r, data, "cloud_height")
+        if cloud.kind == 3 {
+            tag_name(r.out, 5, "minecraft:visual/cloud_height")
+            put_bits(r.out, float.f32_bits((field_bits(r, cloud) as i32) as f32))
+        } else if cloud.kind == 5 { copy_field(r, cloud, "minecraft:visual/cloud_height") }
+        r.out.push(0)
+        return
+    }
+    var attrs: Fields = []
+    children(r, field(r, data, "attributes"), &mut attrs)
+    let skylight = field_flag(r, field(r, data, "has_skylight"), true)
+    name_field(r.out, "effects", effects)
+    put_flag(r.out, "natural", overworld && skylight)
+    put_flag(r.out, "bed_works", overworld)
+    put_flag(r.out, "respawn_anchor_works", nether)
+    put_flag(r.out, "has_raids", !nether)
+    put_flag(r.out, "piglin_safe", !field_flag(r, field(r, &attrs, "minecraft:gameplay/piglins_zombify"), true))
+    put_flag(r.out, "ultrawarm", field_flag(r, field(r, &attrs, "minecraft:gameplay/water_evaporates"), false))
+    if field_flag(r, field(r, data, "has_fixed_time"), false) {
+        tag_name(r.out, 4, "fixed_time")
+        put_bits(r.out, 0)
+        put_bits(r.out, if nether { 18000 } else { 6000 })
+    }
+    let cloud = field(r, &attrs, "minecraft:visual/cloud_height")
+    if cloud.kind == 3 { copy_field(r, cloud, "cloud_height") }
+    if cloud.kind == 5 {
+        let height = num.from_bits(cbor.f32_to_f64_bits(field_bits(r, cloud)))
+        if height >= -2147483648.0 && height < 2147483648.0 {
+            tag_name(r.out, 3, "cloud_height")
+            put_bits(r.out, height.floor() as i32 as u32)
+        } else { r.bad = true }
+    }
+}

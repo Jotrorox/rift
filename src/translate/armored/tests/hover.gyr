@@ -1,0 +1,77 @@
+use str
+use translate
+use wire
+
+fn armored_hover_example(version: i32, name: &[u8], amount: u8, detail: bool) -> [u8; >..] {
+    var p: [u8; >..] = []
+    p.push(if version == 765 { 105 } else { 108 })
+    p.push(10)
+    armored_named(&mut p, 8, "text")
+    assert(wire.mutf(&mut p, "Inspect"))
+    armored_named(&mut p, 9, "extra")
+    p.extend(&[10, 0, 0, 0, 2])
+    for _i in 0..2 {
+        armored_named(&mut p, 8, "text")
+        assert(wire.mutf(&mut p, "this"))
+        armored_named(&mut p, 10, "hoverEvent")
+        // Read action independently of compound order.
+        armored_named(&mut p, 10, "contents")
+        armored_named(&mut p, 8, "id")
+        assert(wire.mutf(&mut p, name))
+        if detail && version == 765 {
+            armored_named(&mut p, 8, "tag")
+            assert(wire.mutf(&mut p, "{Damage:34,CustomModelData:567,Unbreakable:1b,display:{Name:'{\"text\":\"Blade 🧪\"}',Lore:['\"first, line\"','\"second\"']}}"))
+        }
+        if detail && version == 766 {
+            armored_named(&mut p, 10, "components")
+            armored_named(&mut p, 3, "minecraft:damage")
+            p.extend(&[0, 0, 0, 34])
+            armored_named(&mut p, 3, "minecraft:custom_model_data")
+            p.extend(&[0, 0, 2, 55])
+            armored_named(&mut p, 10, "minecraft:unbreakable")
+            p.push(0)
+            armored_named(&mut p, 8, "minecraft:custom_name")
+            assert(wire.mutf(&mut p, "{\"text\":\"Blade 🧪\"}"))
+            armored_named(&mut p, 9, "minecraft:lore")
+            p.extend(&[8, 0, 0, 0, 2])
+            assert(wire.mutf(&mut p, "\"first, line\""))
+            assert(wire.mutf(&mut p, "\"second\""))
+            p.push(0)
+        }
+        if amount > 1 || version == 766 {
+            armored_named(&mut p, 3, "count")
+            p.extend(&[0, 0, 0, amount])
+        }
+        p.push(0)
+        armored_named(&mut p, 8, "action")
+        assert(wire.mutf(&mut p, "show_item"))
+        p.extend(&[0, 0])
+    }
+    p.extend(&[0, 1])
+    p
+}
+
+#[test]
+fn translation_armored_hover_events() {
+    var up = translate.new(766, 765)
+    var down = translate.new(765, 766)
+    for i in 0..2 {
+        let old = armored_hover_example(765, "minecraft:diamond_sword", 1, i == 1)
+        let modern = armored_hover_example(766, "minecraft:diamond_sword", 1, i == 1)
+        armored_expect(&mut up, true, &old, &modern)
+        armored_expect(&mut down, true, &modern, &old)
+        armored_reject(&mut down, true, &modern[0..modern.len() - 3])
+    }
+    let old = armored_hover_example(765, "minecraft:iron_axe", 16, false)
+    let modern = armored_hover_example(766, "minecraft:mace", 16, false)
+    armored_expect(&mut down, true, &modern, &old)
+    let old_scute = armored_hover_example(765, "minecraft:scute", 3, false)
+    let modern_scute = armored_hover_example(766, "minecraft:turtle_scute", 3, false)
+    armored_expect(&mut up, true, &old_scute, &modern_scute)
+    var text: [u8; >..] = [105, 8]
+    assert(wire.mutf(&mut text, "This literal says show_item"))
+    text.push(1)
+    var expected: [u8; >..] = [108]
+    expected.extend(&text[1..text.len()])
+    armored_expect(&mut up, true, &text, &expected)
+}

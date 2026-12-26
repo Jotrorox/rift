@@ -1,0 +1,226 @@
+// Protocol 764 moved registries, feature flags and tags into a phase
+// between login and play. Save packets at the boundary, so each outer
+// stage processes them in its own protocol's order and namespace.
+use link
+use link.Fault
+use wire
+
+struct Bridge {
+    first: Pages,
+    held: Pages,
+    announcements: Pages,
+    joined: bool,
+    features: bool,
+    tags: bool,
+}
+
+const EMPTY_BRIDGE: Bridge = Bridge { first: NO_PAGES, held: NO_PAGES, announcements: NO_PAGES, joined: false, features: false, tags: false }
+
+fn release_bridge(b: &mut Bridge) {
+    release_pages(&mut b.first)
+    release_pages(&mut b.held)
+    release_pages(&mut b.announcements)
+    b.joined = false
+    b.features = false
+    b.tags = false
+}
+
+pub fn old_backend(r: &Route) -> bool { r.client >= 764 && r.backend < 764 }
+pub fn old_client(r: &Route) -> bool { r.client < 764 && r.backend >= 764 }
+
+fn transition(r: &Route) -> Result<usize, Fault> {
+    for i in 0..r.steps.len() {
+        let t = &STATES[r.steps[i]]
+        if (t.client < 764) != (t.backend < 764) { return Ok(i) }
+    }
+    Err(Fault.Invalid)
+}
+
+pub fn primed(r: &Route) -> bool { r.bridge.joined }
+
+// A simultaneous login can broadcast chat to a player before its Join
+// Game. Convert each message while preparing the candidate so an invalid
+// one cannot cause a committed transfer to fail. Only publish after Join.
+pub fn hold_announcement(r: &mut Route, packet: &[u8]) -> Result<(), Fault> {
+    var data: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    // This is always play traffic. Enter the same traversal as the other
+    // bridge packets to keep the transfer path within Gyr's call-depth limit.
+    traverse(r, 0, r.steps.len(), true, PLAY, packet, &mut data, &mut cuts)?
+    if cuts.len() != 0 && cuts[0] != data.len() { return Err(Fault.Invalid) }
+    if data.len() == 0 { return Ok(()) }
+    if data.len() > link.MAX_PACKET { return Err(Fault.Invalid) }
+    var size: [u8; ..5] = []
+    link.small_varint(&mut size, data.len() as i32)
+    let messages = &mut r.bridge.announcements
+    if !has_room(messages, size.len() + data.len()) { return Err(Fault.Invalid) }
+    append_pages(messages, &size)
+    append_pages(messages, &data)
+    Ok(())
+}
+
+pub fn take_announcements(r: &mut Route, out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if r.bridge.announcements.size == 0 { return Ok(()) }
+    var pending: [u8; >..] = []
+    copy_pages(&r.bridge.announcements, &mut pending)
+    release_pages(&mut r.bridge.announcements)
+    var cursor = wire.reader()
+    while cursor.at < pending.len() {
+        let (a, b) = wire.string(&pending, &mut cursor, link.MAX_PACKET)
+        if cursor.bad || a == b || out.len() + b - a > MAX_BATCH || cuts.len() >= MAX_CUTS { return Err(Fault.Invalid) }
+        if out.len() != 0 { cuts.push(out.len()) }
+        out.extend(&pending[a..b])
+    }
+    Ok(())
+}
+
+fn remember_play(r: &mut Route, index: usize, packet: &[u8]) -> Result<bool, Fault> {
+    var p = wire.reader()
+    let id = wire.varint(packet, &mut p)
+    if p.bad || id < 0 { return Err(Fault.Invalid) }
+    let t = &mut STATES[r.steps[index]]
+    // A server can fence login on a play ping before Join. The client
+    // has no play namespace yet. Reply at this edge and let the earlier
+    // stages convert the response (including a pre-340 VarInt token).
+    if !r.bridge.joined && (id == 0x23 || id == 0x32) {
+        let n: usize = if id == 0x23 { 8 } else { 4 }
+        if wire.left(packet, &p) != n { return Err(Fault.Invalid) }
+        var ack: [u8; ..9] = []
+        ack.push(if id == 0x23 { 0x12 } else { 0x20 })
+        ack.extend(&packet[p.at..packet.len()])
+        respond(t, &ack)?
+        return Ok(false)
+    }
+    var configured: [u8; >..] = []
+    if id == 0x28 {
+        if r.bridge.joined { return Err(Fault.Invalid) }
+        trails_registry(t, packet, &mut configured)?
+        save_frame(&mut r.bridge.first, &configured)?
+        r.bridge.joined = true
+    } else if id == 0x6b || id == 0x6e || id == 0x17 {
+        if !trails_config(t, packet, true, &mut configured)? { return Err(Fault.Invalid) }
+        save_frame(&mut r.bridge.first, &configured)?
+        if id == 0x6b { r.bridge.features = true }
+        if id == 0x6e { r.bridge.tags = true }
+        return Ok(r.bridge.joined && r.bridge.features && r.bridge.tags)
+    } else if !r.bridge.joined { return Err(Fault.Invalid) }
+    save_frame(&mut r.bridge.held, packet)?
+    // Vanilla can send difficulty, abilities, held slot and recipes
+    // between Join Game and its feature flags or Update Tags packet.
+    let preamble = id == 0x28 || id == 0x0c || id == 0x34 || id == 0x4d || id == 0x6d
+    Ok(!preamble || r.bridge.features && r.bridge.tags)
+}
+
+// Extract the 763 registry now but run the remaining play conversions
+// only after their newer configuration stages have consumed the codec.
+pub fn prime(r: &mut Route, packet: &[u8]) -> Result<bool, Fault> {
+    if !old_backend(r) { return Err(Fault.Invalid) }
+    let index = transition(r)?
+    var data: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    traverse(r, index + 1, r.steps.len(), true, PLAY, packet, &mut data, &mut cuts)?
+    var pos: usize = 0
+    var ready = false
+    for i in 0..cuts.len() + 1 {
+        let end = if i == cuts.len() { data.len() } else { cuts[i] }
+        if end > pos && remember_play(r, index, &data[pos..end])? { ready = true }
+        pos = end
+    }
+    Ok(ready)
+}
+
+fn save_defaults(b: &mut Bridge) -> Result<(), Fault> {
+    var data: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    trails_defaults(!b.features, !b.tags, &mut data, &mut cuts)?
+    var pos: usize = 0
+    for i in 0..cuts.len() + 1 {
+        let end = if i == cuts.len() { data.len() } else { cuts[i] }
+        if end > pos { save_frame(&mut b.first, &data[pos..end])? }
+        pos = end
+    }
+    save_frame(&mut b.first, &[2])
+}
+
+// For a client in play, the backend's configuration must be accepted in
+// full before the first Join. Deliver feature flags before plugin data and
+// tags, after the world reset, in the order expected by older clients.
+pub fn collect_configuration(r: &mut Route, packet: &[u8], finish: bool) -> Result<(), Fault> {
+    if !old_client(r) || !r.configuring { return Err(Fault.Invalid) }
+    let index = transition(r)?
+    var data: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    traverse(r, index, r.steps.len(), true, CONFIG, packet, &mut data, &mut cuts)?
+    var pos: usize = 0
+    for i in 0..cuts.len() + 1 {
+        let end = if i == cuts.len() { data.len() } else { cuts[i] }
+        if end > pos {
+            if data[pos] == 0x6b { save_frame(&mut r.bridge.first, &data[pos..end])? } else {
+                save_frame(&mut r.bridge.held, &data[pos..end])?
+            }
+        }
+        pos = end
+    }
+    if finish {
+        if STATES[r.steps[index]].cached == 0 { return Err(Fault.Invalid) }
+        r.configuring = false
+    }
+    Ok(())
+}
+
+fn replay_saved(r: &Route, index: usize, phase: u8, data: &[u8],
+    out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    var pos: usize = 0
+    while pos < data.len() {
+        if data.len() - pos < 4 { return Err(Fault.Invalid) }
+        var n: usize = 0
+        for _i in 0..4 { n = (n << 8) | data[pos] as usize; pos += 1 }
+        if n == 0 || n > data.len() - pos { return Err(Fault.Invalid) }
+        var converted: [u8; >..<] = []
+        var ends: [usize; >..<] = []
+        traverse(r, 0, index, true, phase, &data[pos..pos + n], &mut converted, &mut ends)?
+        if converted.len() > 0 {
+            if out.len() > 0 { cuts.push(out.len()) }
+            for at in &ends { cuts.push(out.len() + at) }
+            out.extend(&converted)
+        }
+        if out.len() > MAX_BATCH || cuts.len() > MAX_CUTS { return Err(Fault.Invalid) }
+        pos += n
+    }
+    Ok(())
+}
+
+// The newer client acknowledges login or Start Configuration before
+// receiving these packets. The old backend never receives either ack.
+pub fn offer(r: &mut Route, c: &mut link.Link) -> Result<(), Fault> {
+    if !old_backend(r) || !r.bridge.joined { return Err(Fault.Invalid) }
+    let index = transition(r)?
+    save_defaults(&mut r.bridge)?
+    var data: [u8; >..] = []
+    copy_pages(&r.bridge.first, &mut data)
+    release_pages(&mut r.bridge.first)
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    replay_saved(r, index, CONFIG, &data, &mut out, &mut cuts)?
+    enqueue(c, &out, &cuts)
+}
+
+pub fn take_held(r: &mut Route, out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let edge = transition(r)?
+    let through = if old_backend(r) { edge + 1 } else { edge }
+    var data: [u8; >..] = []
+    copy_pages(&r.bridge.first, &mut data)
+    copy_pages(&r.bridge.held, &mut data)
+    replay_saved(r, through, PLAY, &data, out, cuts)?
+    take_announcements(r, out, cuts)?
+    release_bridge(&mut r.bridge)
+    Ok(())
+}
+
+pub fn send_held(r: &mut Route, c: &mut link.Link) -> Result<(), Fault> {
+    if !old_client(r) { return Ok(()) }
+    var data: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    take_held(r, &mut data, &mut cuts)?
+    enqueue(c, &data, &cuts)
+}

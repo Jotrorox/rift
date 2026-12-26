@@ -1,0 +1,225 @@
+// Configuration was introduced at 764. Sessions own acknowledgements,
+// buffering and phase changes. This file converts the packets that have
+// a representation on both sides.
+use link.Fault
+use wire
+
+// Named TAG_Byte_Array "tags" holding one full 1.20.2 Update Tags packet.
+// Use it only when the older backend omits its own tag data.
+const TRAILS_TAGS: [u8] = comptime io.read_bytes("data/translation/trails_tags.nbt")
+
+pub fn trails_defaults(features: bool, tags: bool, out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if features {
+        out.extend(&[7, 1])
+        wire.put_string(out, "minecraft:vanilla")
+    }
+    if tags {
+        if features { cuts.push(out.len()) }
+        out.extend(&TRAILS_TAGS[11..TRAILS_TAGS.len()])
+    }
+    Ok(())
+}
+
+fn trails_key(value: &[u8]) -> &[u8] {
+    if value.len() >= 10 && wire.equal(&value[0..10], "minecraft:") { return &value[10..value.len()] }
+    value
+}
+
+fn trails_features(r: &mut Reader) {
+    let n = count(r, 4096)
+    let pos = reserve(r, 0)
+    var kept: usize = 0
+    for _i in 0..n {
+        let start = r.at
+        let key = string(r)
+        if r.bad { return }
+        let plain = trails_key(key)
+        let allowed = plain.len() == key.len() || wire.equal(plain, "vanilla") || wire.equal(plain, "bundle") ||
+            r.target == 764 && wire.equal(plain, "trade_rebalance")
+        if !allowed {
+            replace(r, start, &[])
+        } else { kept += 1 }
+    }
+    finish_count(r, pos, kept)
+}
+
+// 1.20.2 merges entity_roar and entity_shake into entity_action and
+// adds unequip immediately after teleport.
+fn trails_event(source: i32, id: i32) -> i32 {
+    if id < 0 || id >= 60 { return -1 }
+    if source == 763 {
+        if id > 20 && id <= 44 { return id - 1 }
+    } else {
+        if id == 44 { return 22 } // Equip is the nearest old event.
+        if id > 20 && id < 44 { return id + 1 }
+    }
+    id
+}
+
+// Damage type IDs come from the server's registry. A data pack can
+// reorder them, and a missing type cannot be placed in a new tag.
+fn trails_damage_tag(t: &State, out: &mut [u8; >..], start: usize, end: usize) {
+    let count = out.len()
+    out.push(0)
+    for i in start..end {
+        let n = t.registry_indices[i]
+        if n == 0 { continue }
+        out[count] += 1
+        wire.put_varint(out, n as i32 - 1)
+    }
+}
+
+fn trails_tag_extras(t: &State, out: &mut [u8; >..], missing: u8) -> usize {
+    var count: usize = 0
+    if missing & 1 != 0 {
+        wire.put_string(out, "minecraft:camel_sand_step_sound_blocks")
+        out.extend(&[19, 34, 36, 35])
+        for n in 662..678 { wire.put_varint(out, n as i32) }
+        count += 1
+    }
+    if missing & 2 != 0 {
+        wire.put_string(out, "minecraft:concrete_powder")
+        out.push(16)
+        for n in 662..678 { wire.put_varint(out, n as i32) }
+        count += 1
+    }
+    if missing & 4 != 0 {
+        wire.put_string(out, "minecraft:non_controlling_rider")
+        out.extend(&[2, 88, 62])
+        count += 1
+    }
+    if missing & 8 != 0 {
+        wire.put_string(out, "minecraft:always_kills_armor_stands")
+        trails_damage_tag(t, out, 0, 5)
+        count += 1
+    }
+    if missing & 16 != 0 {
+        wire.put_string(out, "minecraft:no_knockback")
+        trails_damage_tag(t, out, 5, 8)
+        count += 1
+    }
+    count
+}
+
+fn trails_tags(t: &State, r: &mut Reader) {
+    for _i in 0..count(r, 4096) {
+        let registry = trails_key(string(r))
+        let event = wire.equal(registry, "game_event")
+        let effect = wire.equal(registry, "mob_effect")
+        let sound = wire.equal(registry, "sound_event")
+        let attributes = wire.equal(registry, "attribute")
+        let loot = wire.equal(registry, "loot_function_type")
+        var missing: u8 = 0
+        if r.target == 764 {
+            if wire.equal(registry, "block") { missing = 3 }
+            if wire.equal(registry, "entity_type") { missing = 4 }
+            if wire.equal(registry, "damage_type") { missing = 24 }
+        }
+        let start = r.at
+        let n = count(r, 65536)
+        let prefix = reserve(r, start)
+        for _j in 0..n {
+            let key = trails_key(string(r))
+            if wire.equal(key, "camel_sand_step_sound_blocks") { missing &= 254 }
+            if wire.equal(key, "concrete_powder") { missing &= 253 }
+            if wire.equal(key, "non_controlling_rider") { missing &= 251 }
+            if wire.equal(key, "always_kills_armor_stands") { missing &= 247 }
+            if wire.equal(key, "no_knockback") { missing &= 239 }
+            let pos = r.at
+            let entries = count(r)
+            let rewrite = event || effect || sound || attributes || loot
+            let prefix_ids = if rewrite { reserve(r, pos) } else { 0 }
+            var written: usize = 0
+            var known: [u64; 24] = [0; 24]
+            for _k in 0..entries {
+                let idx = r.at
+                let id = vint(r)
+                if r.bad || id < 0 { r.bad = true; return }
+                if !rewrite { continue }
+                let mapped = if event { trails_event(r.source, id) } else if effect { trails_effect(r.source, id) } else if sound { trails_sound(r.source, id) } else if loot {
+                    if id < 26 { id } else { -1 }
+                } else if id < 11 { id } else if r.source == 763 {
+                    if id < 13 { id + 1 } else { -1 }
+                } else {
+                    if id < 14 { id - 1 } else { -1 }
+                }
+                if mapped < 0 { replace(r, idx, &[]); continue }
+                // A many-to-one mapping should not duplicate tag entries.
+                let word = mapped as usize / 64
+                let bit: u64 = 1 << (mapped % 64) as u64
+                if known[word] & bit != 0 { replace(r, idx, &[]); continue }
+                known[word] |= bit
+                written += 1
+                if mapped != id { replace_id(r, idx, mapped) }
+            }
+            if rewrite { finish_count(r, prefix_ids, written) }
+            if r.bad { return }
+        }
+        if r.bad { return }
+        flush_to(r, r.at)
+        let added = trails_tag_extras(t, r.out, missing)
+        finish_count(r, prefix, n + added)
+    }
+}
+
+fn trails_payload(r: &mut Reader, down: bool) {
+    let key = string(r)
+    if down && r.target == 764 && wire.equal(key, "minecraft:brand") {
+        // Old clients ignored trailing bytes. Modern clients reject them.
+        let _ = string(r)
+        flush_to(r, r.at)
+        r.mark = r.end
+    }
+    r.at = r.end
+}
+
+fn trails_config_id(source: i32, down: bool, id: i32) -> i32 {
+    if source == 763 {
+        if down {
+            return match id {
+                0x17 => 0, 0x1a => 1, 0x23 => 3, 0x32 => 4,
+                0x40 => 6, 0x6b => 7, 0x6e => 8, _ => -1,
+            }
+        }
+        // While the newer server configures an old client can update
+        // settings and send plugin messages. Other play packets are stale.
+        return match id { 0x08 => 0, 0x0d => 1, _ => -1 }
+    }
+    if down {
+        return match id {
+            0 => 0x17, 1 => 0x1a, 3 => 0x23, 4 => 0x32,
+            6 => 0x40, 7 => 0x6b, 8 => 0x6e, _ => -1,
+        }
+    }
+    match id { 0 => 0x08, 1 => 0x0d, 3 => 0x12, 4 => 0x20, 5 => 0x24, _ => -1 }
+}
+
+// Return false for a packet that the surrounding phase bridge must handle.
+pub fn trails_config(t: &mut State, packet: &[u8], down: bool, out: &mut [u8; >..]) -> Result<bool, Fault> {
+    let source = if down { t.backend } else { t.client }
+    let to = if down { t.client } else { t.backend }
+    var p = wire.reader()
+    let id = wire.varint(packet, &mut p)
+    if p.bad || id < 0 { return Err(Fault.Invalid) }
+    let mapped = trails_config_id(source, down, id)
+    if mapped < 0 { return Ok(false) }
+    let config_id = if source == 764 { id } else { mapped }
+    var data: [u8; >..] = []
+    data.extend(&packet[p.at..packet.len()])
+    var r = reader(&mut data, source, to, out)
+    wire.put_varint(out, mapped)
+    if config_id == 3 || config_id == 4 {
+        skip(&mut r, if config_id == 3 { 8 } else { 4 })
+    } else if down && config_id == 0 || !down && config_id == 1 {
+        trails_payload(&mut r, down)
+    } else if down && config_id == 7 {
+        trails_features(&mut r)
+    } else if down && config_id == 8 {
+        trails_tags(t, &mut r)
+    } else {
+        r.at = r.end
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(true)
+}

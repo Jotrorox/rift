@@ -1,0 +1,181 @@
+// Beds became ordinary blocks in 26.2. A 26.1 client draws them only
+// when a matching block entity appears in the chunk or after an update.
+use wire
+
+fn bed_state(id: i32) -> bool { id >= 1931 && id < 2187 }
+
+fn sulfur_block_entity(r: &mut Reader) -> bool {
+    let pos = r.at
+    let id = vint(r)
+    if r.bad || id < 0 || id >= 49 {
+        r.bad = true
+        return false
+    }
+    if r.source != 775 && r.target != 775 { return true }
+    if r.source == 775 && id == 25 || r.target == 775 && id == 48 { return false }
+    if id >= 25 { replace_id(r, pos, if r.source == 775 { id - 1 } else { id + 1 }) }
+    true
+}
+
+fn block_position(r: &mut Reader) -> u64 {
+    let high = int32(r) as u32 as u64
+    (high << 32) | int32(r) as u32 as u64
+}
+
+fn sulfur_blocks(t: &mut State, r: &mut Reader, multi: bool, cuts: &mut [usize; >..]) {
+    let section = block_position(r)
+    var beds: [u64; >..] = []
+    let n: usize = if multi { count(r, 4096) } else { 1 }
+    for _i in 0..n {
+        let start = r.at
+        let packed = vint(r)
+        let state = remap(r, Registry.BlockState, if multi { packed >> 12 } else { packed })
+        if r.bad || state < 0 {
+            r.bad = true
+            return
+        }
+        replace_id(r, start, if multi { (state << 12) | (packed & 4095) } else { state })
+        let bed = r.target == 775 && bed_state(state)
+        if !bed && t.hit_delay == 0 { continue }
+        var block = section
+        if multi {
+            let index = packed as u64
+            let x = ((section >> 42) << 4) | ((index >> 8) & 15)
+            let z = (((section >> 20) & 4194303) << 4) | ((index >> 4) & 15)
+            let y = ((section & 255) << 4) | (index & 15)
+            block = (x << 38) | (z << 12) | y
+        }
+        if bed { beds.push(block) }
+        if t.hit_delay != 0 && t.mining == block { t.hit_delay = 0 }
+    }
+    if !done(r) { return }
+    flush_to(r, r.at)
+    for i in 0..beds.len() {
+        cuts.push(r.out.len())
+        r.out.push(6)
+        put_bits(r.out, (beds[i] >> 32) as u32)
+        put_bits(r.out, beds[i] as u32)
+        r.out.extend(&[25, 10, 0])
+    }
+}
+
+fn bed_index(base: i32, index: usize) -> u32 {
+    let y = base + (index >> 8) as i32
+    let xz = ((index & 15) << 4) | ((index >> 4) & 15)
+    ((xz as u32) << 16) | y as u16 as u32
+}
+
+fn sulfur_palette(r: &mut Reader, base: i32, beds: &mut [u32; >..]) {
+    let pos = r.at
+    let bits = byte(r) as usize
+    if bits == 0 {
+        let state = registry_id(r, Registry.BlockState)
+        if r.target == 775 && bed_state(remap(r, Registry.BlockState, state)) { for i in 0..4096 { beds.push(bed_index(base, i)) } }
+        return
+    }
+    if bits > 8 && bits != (if r.source == 777 { 16 } else { 15 }) {
+        r.bad = true
+        return
+    }
+    let width: usize = if bits < 4 { 4 } else { bits }
+    let packed: usize = if r.target == 777 { 16 } else { 15 }
+    if bits > 8 && !r.bad { r.bytes[pos] = packed as u8 }
+    let per_word = 64 / width
+    var bed: [bool; 256] = [false; 256]
+    var slots: usize = 0
+    if width <= 8 {
+        slots = count(r, 1 << width)
+        if slots == 0 { r.bad = true }
+        var found = false
+        for i in 0..slots {
+            let original = registry_id(r, Registry.BlockState)
+            bed[i] = r.target == 775 && bed_state(remap(r, Registry.BlockState, original))
+            if r.bad { return }
+            found = found || bed[i]
+        }
+        if !found {
+            skip(r, ((4096 + per_word - 1) / per_word) * 8)
+            return
+        }
+    }
+    let mask: u64 = (1 << (width as u64)) - 1
+    for i in 0..((4096 + per_word - 1) / per_word) {
+        let start = r.at
+        let raw = block_position(r)
+        if r.bad { return }
+        var word: u64 = 0
+        for j in 0..per_word {
+            let index = i * per_word + j
+            if index >= 4096 { break }
+            let at = (j * width) as u64
+            let value = ((raw >> at) & mask) as usize
+            if width <= 8 {
+                if value >= slots {
+                    r.bad = true
+                    return
+                }
+                if bed[value] { beds.push(bed_index(base, index)) }
+            } else {
+                let state = remap(r, Registry.BlockState, value as i32)
+                if state < 0 {
+                    r.bad = true
+                    return
+                }
+                if r.target == 775 && bed_state(state) { beds.push(bed_index(base, index)) }
+                word |= (state as u64) << (j * packed) as u64
+            }
+        }
+        if width >= 15 && raw != word {
+            for j in 0..8 { r.bytes[start + j] = (word >> ((7 - j) * 8) as u64) as u8 }
+        }
+    }
+}
+
+fn sulfur_chunk(t: &State, r: &mut Reader) {
+    skip(r, 8)
+    for _i in 0..count(r) {
+        let heightmap = vint(r)
+        if heightmap < 0 || heightmap >= 6 { r.bad = true }
+        skip(r, count(r) * 8)
+        if r.bad { return }
+    }
+    let start = r.at
+    let size = count(r)
+    let pos = reserve(r, start)
+    let end = r.end
+    r.end = r.at + size
+    var beds: [u32; >..] = []
+    var section: i32 = 0
+    while !r.bad && r.at < r.end {
+        // Non-air blocks and fluid counts are both unsigned shorts.
+        if section >= 256 || int16(r) > 4096 || int16(r) > 4096 {
+            r.bad = true
+            return
+        }
+        sulfur_palette(r, t.window + section * 16, &mut beds)
+        let _ = palette(r, false)
+        section += 1
+    }
+    if r.bad { return }
+    finish_size(r, pos)
+    r.end = end
+    let first = r.at
+    let count = count(r)
+    let prefix = reserve(r, first)
+    var kept: usize = 0
+    for _i in 0..count {
+        let entry = r.at
+        skip(r, 3)
+        let mapped = sulfur_block_entity(r)
+        nbt(r)
+        if r.bad { return }
+        if mapped { kept += 1 } else { replace(r, entry, &[]) }
+    }
+    flush_to(r, r.at)
+    for i in 0..beds.len() {
+        let p = beds[i]
+        r.out.extend(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 25, 0])
+    }
+    finish_count(r, prefix, kept + beds.len())
+    if r.source == 777 || r.target == 777 { poplar_light(r) } else { r.at = r.end }
+}

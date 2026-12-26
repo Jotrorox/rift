@@ -1,0 +1,266 @@
+// The same executable can own one world in a detached session. It receives
+// only its launch parameters through an inherited, unlinked descriptor.
+// The game never sees the controller's session key or the proxy environment.
+use bytes
+use config
+use crypto.sha256
+use fmt
+use hal.host.{Errno, STDIN_RAW, fd_from_raw}
+use os.dir
+use os.env
+use os.file
+use os.path
+use os.process
+use os.signal
+use os.sys
+use os.temp
+use str
+
+const KEEPER_MODE: &[u8] = "--rift-keeper"
+const BOOT_VERSION: &[u8] = "RIFTKP01"
+const BOOT_CAP: usize = 32768
+static var BOOT: [u8; BOOT_CAP] = [0; BOOT_CAP]
+static var CLAIMING: usize = 0
+static var CLAIM_FAILED: bool = false
+static var RELEASED: [bool; MAX] = [false; MAX]
+static var REATTACHED: [bool; MAX] = [false; MAX]
+
+pub fn keeper_mode() -> bool {
+    if !SUPPORTS_KEEP || env.count() != 2 || env.arg_len(1).unwrap_or(0) != KEEPER_MODE.len() { return false }
+    var buf: [u8; 32] = [0; 32]
+    let n = env.arg(1, &mut buf).unwrap_or(0)
+    str.eq(&buf[0..n], KEEPER_MODE)
+}
+
+fn sidecar(folder: &[u8], part: &[u8]) -> [u8; ..1024] {
+    var p: [u8; ..1024] = []
+    p.extend(folder)
+    p.extend(".rift-keeper")
+    if part.len() > 0 { p.push(b'/'); p.extend(part) }
+    p
+}
+
+fn control_file(i: usize, part: &[u8]) -> [u8; ..1024] { sidecar(&LIVE[i].directory, part) }
+
+fn private_folder(i: usize) -> Result<(), Errno> {
+    let folder = control_file(i, "")
+    if absent(&folder) {
+        dir.create_all(path.dirname(&folder))?
+        let p = sys.cpath(&folder)?
+        sys.mkdir(sys.first(&p), 0x1C0)?
+    }
+    let m = file.lstat(&folder)?
+    if m.kind != file.Kind.Dir || m.mode & 0x3F != 0 { return Err(INVALID) }
+    Ok(())
+}
+
+fn exclusive(i: usize, part: &[u8]) -> Result<file.File, Errno> {
+    let guard = regular(&control_file(i, part), sys.O_CREAT | sys.O_RDWR)?
+    if file.try_lock(&guard).unwrap_or(false) { return Ok(guard) }
+    let _ = file.close(guard)
+    Err(CONFLICT)
+}
+
+// A stale credential record never proves liveness. An owner lock must
+// already be held, then the running owner must answer a fresh challenge.
+fn owner_present(i: usize) -> Result<bool, Errno> {
+    let lock = regular(&control_file(i, "owner.lock"), sys.O_RDWR | sys.O_CREAT)?
+    let acquired = file.try_lock(&lock)
+    let _ = file.close(lock)
+    Ok(!acquired?)
+}
+
+// Hold the actual directory as well as the sibling owner lock. Replacing
+// the world with a different directory at the same path must not make
+// that directory eligible for reattachment or a new ownership marker.
+fn open_world(i: usize) -> Result<file.File, Errno> {
+    let f = file.open_with(&LIVE[i].directory, sys.O_RDONLY | NOFOLLOW | sys.O_NONBLOCK, 0)?
+    if let Ok(meta) = file.fstat(&f) {
+        if meta.kind == file.Kind.Dir { return Ok(f) }
+    }
+    let _ = file.close(f)
+    Err(INVALID)
+}
+
+fn world_locked(i: usize) -> bool {
+    let f = match open_world(i) { Ok(f) => f, Err(_) => return false }
+    let locked = match file.try_lock(&f) { Ok(free) => !free, Err(_) => false }
+    let _ = file.close(f)
+    locked
+}
+
+fn guarded(i: usize) -> bool {
+    if !SUPPORTS_KEEP { return false }
+    let folder = &LIVE[i].directory
+    LIVE[i].policy.keep_ms != 0 || path.basename(folder).len() <= 240 &&
+        path.dirname(folder).len() != folder.len() && !absent(&control_file(i, ""))
+}
+
+fn world_offline(i: usize) -> bool {
+    !guarded(i) || !owner_present(i).unwrap_or(true)
+}
+
+// Remove only a stale Rift credential record, while holding the same
+// exclusive owner lock a live keeper would need. A new helper must never
+// race a controller that is reading the previous session's credentials.
+fn retire_session(i: usize) -> Result<(), Errno> {
+    let path_ = control_file(i, "session")
+    if absent(&path_) { return Ok(()) }
+    let lock = exclusive(i, "owner.lock")?
+    let result = if read_record_file(i).is_some() { file.remove(&path_) } else { Err(INVALID) }
+    let _ = file.close(lock)
+    result
+}
+
+fn validate_owner(i: usize) -> Result<(), Errno> {
+    if !owner_present(i)? { return retire_session(i) }
+    // A changed definition (including turning keeping off) must not
+    // expose a live world to a second launch, backup or restore.
+    if LIVE[i].policy.keep_ms == 0 || session(i).is_none() { return Err(CONFLICT) }
+    SERVERS[i].start = true
+    Ok(())
+}
+
+fn claim(i: usize) -> Result<file.File, Errno> {
+    private_folder(i)?
+    let lock = exclusive(i, "controller.lock")?
+    match validate_owner(i) {
+        Ok(_) => Ok(lock),
+        Err(e) => { let _ = file.close(lock); Err(e) }
+    }
+}
+
+fn put_item(w: &mut bytes.Writer, data: &[u8]) -> Result<(), bytes.Error> {
+    bytes.write_u16be(w, data.len() as u16)?
+    bytes.write_bytes(w, data)
+}
+
+fn get_item<N: usize>(r: &mut bytes.Reader, out: &mut [u8; ..N]) -> Result<(), bytes.Error> {
+    let n = bytes.read_u16be(r)? as usize
+    if n > N { return Err(bytes.Error.Length) }
+    out.extend(bytes.read_bytes(r, n)?)
+    Ok(())
+}
+
+// The exact launch binding also covers the configured environment,
+// template and confinement. No secret arguments enter the session file.
+fn encode_boot(i: usize) -> Result<usize, bytes.Error> {
+    let d = &LIVE[i]
+    var w = bytes.writer(&mut BOOT)
+    bytes.write_bytes(&mut w, BOOT_VERSION)?
+    put_item(&mut w, &d.name)?
+    put_item(&mut w, &d.address)?
+    put_item(&mut w, &d.directory)?
+    put_item(&mut w, &d.recipe.name)?
+    put_item(&mut w, &d.argv)?
+    put_item(&mut w, &d.stop)?
+    bytes.write_u16be(&mut w, d.env_start as u16)?
+    bytes.write_u32be(&mut w, d.policy.start_ms as u32)?
+    bytes.write_u32be(&mut w, d.policy.stop_ms as u32)?
+    bytes.write_u32be(&mut w, d.policy.keep_ms as u32)?
+    bytes.write_u8(&mut w, if d.policy.inherit { 1 } else { 0 })?
+    bytes.write_u8(&mut w, if d.limits.isolate { 1 } else { 0 })?
+    put_item(&mut w, &d.limits.grants)?
+    put_item(&mut w, path.dirname(&d.limits.cgroup))?
+    bytes.write_u32be(&mut w, d.limits.memory_mb as u32)?
+    bytes.write_u32be(&mut w, d.limits.pids as u32)?
+    Ok(bytes.written(&w).len())
+}
+
+fn decode_boot(data: &[u8]) -> Result<(), bytes.Error> {
+    let d = &mut LIVE[0]
+    var r = bytes.reader(data)
+    if !str.eq(bytes.read_bytes(&mut r, 8)?, BOOT_VERSION) { return Err(bytes.Error.Tag) }
+    get_item(&mut r, &mut d.name)?
+    get_item(&mut r, &mut d.address)?
+    get_item(&mut r, &mut d.directory)?
+    get_item(&mut r, &mut d.recipe.name)?
+    get_item(&mut r, &mut d.argv)?
+    get_item(&mut r, &mut d.stop)?
+    d.env_start = bytes.read_u16be(&mut r)? as usize
+    d.policy.start_ms = bytes.read_u32be(&mut r)? as usize
+    d.policy.stop_ms = bytes.read_u32be(&mut r)? as usize
+    d.policy.keep_ms = bytes.read_u32be(&mut r)? as usize
+    d.policy.inherit = bytes.read_u8(&mut r)? != 0
+    d.limits.isolate = bytes.read_u8(&mut r)? != 0
+    get_item(&mut r, &mut d.limits.grants)?
+    var delegated: [u8; ..900] = []
+    get_item(&mut r, &mut delegated)?
+    d.limits.memory_mb = bytes.read_u32be(&mut r)? as usize
+    d.limits.pids = bytes.read_u32be(&mut r)? as usize
+    if bytes.remaining(&r) != 0 || !valid_name(&d.name) || !path.is_native_abs(&d.directory) ||
+        d.directory.len() > 960 || d.policy.keep_ms < 1000 || d.policy.keep_ms > 600000 ||
+        d.policy.start_ms == 0 || d.policy.start_ms > DAY || d.policy.stop_ms == 0 || d.policy.stop_ms > DAY ||
+        d.env_start < 2 || d.env_start > d.argv.len() || d.argv[0] == 0 || d.argv[d.env_start - 1] != 0 ||
+        d.stop.len() < 2 || d.stop[d.stop.len() - 1] != 10 { return Err(bytes.Error.Tag) }
+    if delegated.len() > 0 {
+        if !CGROUPS || !path.is_native_abs(&delegated) { return Err(bytes.Error.Tag) }
+        let leaf = fmt.text(n = 80, "/rift-keeper-{}-{}", signal.id(), &d.name)
+        d.limits.cgroup.extend(&delegated)
+        d.limits.cgroup.extend(leaf.bytes())
+    }
+    let address = match config.address(&d.address) { Some(a) => a, None => return Err(bytes.Error.Tag) }
+    if !local_address(address) && !private_game(address) { return Err(bytes.Error.Tag) }
+    config.NBACKENDS = 1
+    config.BACKENDS[0].name = d.name
+    config.BACKENDS[0].addr = address
+    SERVERS[0].active = true
+    SERVERS[0].state = State.Starting
+    SERVERS[0].workdir = d.directory
+    Ok(())
+}
+
+fn read_boot() -> Option<[u8; 32]> {
+    // The launcher gives us a private, already unlinked regular file.
+    // Never block on a terminal or pipe if invoked by hand.
+    let fd = fd_from_raw(STDIN_RAW)
+    let info = match sys.fstat(&fd) {
+        Ok(m) => m,
+        Err(_) => { let _ = sys.close(fd); return None }
+    }
+    if info.fmt != sys.S_IFREG || info.perm & 0x3F != 0 || info.size == 0 || info.size >= BOOT_CAP as u64 {
+        let _ = sys.close(fd)
+        return None
+    }
+    var n: usize = 0
+    while n < info.size as usize {
+        let read = sys.read(&fd, &mut BOOT[n..info.size as usize]).unwrap_or(0)
+        if read == 0 { break }
+        n += read
+    }
+    let _ = sys.close(fd)
+    if n != info.size as usize || decode_boot(&BOOT[0..n]).is_err() { return None }
+    Some(sha256.digest_of(&BOOT[0..n]))
+}
+
+fn launch_detached(i: usize, settings: &mut file.File, sink: &file.File) -> Result<process.Child, Errno> {
+    let n = encode_boot(i).unwrap_or(0)
+    if n == 0 { return Err(INVALID) }
+    file.write(settings, &BOOT[0..n])?
+    let _ = file.seek(settings, file.Seek.Start(0))?
+    var executable: [u8; >..] = []
+    let _ = path.exe_path(&mut executable)?
+    var cmd = process.command(&executable)
+    process.arg(&mut cmd, KEEPER_MODE)
+    process.detached(&mut cmd)
+    base_environment(i, &mut cmd)
+    process.stdin(&mut cmd, settings)
+    process.stdout(&mut cmd, sink)
+    process.stderr(&mut cmd, sink)
+    process.start(&cmd)
+}
+
+fn launch_keeper(i: usize) -> Result<process.Child, Errno> {
+    retire_session(i)?
+    var name: [u8; >..] = []
+    var input = temp.create_file_in(&control_file(i, ""), ".start-", &mut name)?
+    if let Err(e) = file.remove(&name) { let _ = file.close(input); return Err(e) }
+    let sink = match file.open_with("/dev/null", sys.O_RDWR, 0) {
+        Ok(f) => f,
+        Err(e) => { let _ = file.close(input); return Err(e) }
+    }
+    let result = launch_detached(i, &mut input, &sink)
+    let _ = file.close(sink)
+    let _ = file.close(input)
+    result
+}

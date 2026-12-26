@@ -1,0 +1,132 @@
+use str
+use wire
+
+fn trials_tag_delta(source: i32, target: i32) -> &[Tag] {
+    if source == 766 { return &TRIALS_TAGS_766_767 }
+    if target == 766 { return &TRIALS_TAGS_767_766 }
+    if source == 767 { return &TRIALS_TAGS_767_768 }
+    if source == 769 { return &TRIALS_TAGS_769_768 }
+    if target == 769 { return &TRIALS_TAGS_768_769 }
+    &TRIALS_TAGS_768_769[0..0]
+}
+
+fn trials_tag_entry(t: &State, r: &mut Reader, tag: Tag) {
+    wire.put_string(r.out, tag.key)
+    let base = trials_base(tag.registry)
+    if base == 256 {
+        wire.put_varint(r.out, tag.entries.len() as i32)
+        for i in 0..tag.entries.len() { wire.put_varint(r.out, tag.entries[i]) }
+        return
+    }
+    let pos = r.out.len()
+    r.out.push(0)
+    var kept: u8 = 0
+    for i in 0..tag.entries.len() {
+        var index = tag.entries[i] as usize
+        if base == 0 {
+            for j in 0..42 {
+                if TRIALS_ENCHANTMENT_ORDER[j] == tag.entries[i] { index = j }
+            }
+        }
+        let id = trials_saved(&t.saved, base + index, tag.entries[i])
+        if id >= 0 {
+            wire.put_varint(r.out, id)
+            kept += 1
+        }
+    }
+    r.out[pos] = kept
+}
+
+fn trials_tag_kind(reg: &[u8]) -> Registry {
+    if trials_equal(reg, "minecraft:item") { return Registry.Item }
+    if trials_equal(reg, "minecraft:block") { return Registry.Block }
+    if trials_equal(reg, "minecraft:entity_type") { return Registry.Entity }
+    if trials_equal(reg, "minecraft:sound_event") { return Registry.Sound }
+    if trials_equal(reg, "minecraft:mob_effect") { return Registry.Effect }
+    Registry.Plain
+}
+
+fn trials_tags(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    let extra = trials_tag_delta(r.source, r.target)
+    var supplied: u64 = 0
+    let start = r.at
+    let registries = count(r)
+    let prefix = reserve(r, start)
+    var total: usize = 0
+    for _i in 0..registries {
+        let reg_pos = r.at
+        let name = string(r)
+        let drop = r.target == 766 && trials_equal(name, "minecraft:jukebox_song")
+        let kind = trials_tag_kind(name)
+        let base = trials_base(name)
+        let synchronized = (base == 0 || base == 42) && r.source.min(r.target) == 766 ||
+            base == 72 && r.source.min(r.target) == 767
+        let p = r.at
+        let n = count(r)
+        let pos = if drop { 0 } else { reserve(r, p) }
+        var tags = n
+        for _j in 0..n {
+            let key = string(r)
+            for i in 0..extra.len() {
+                if trials_equal(name, extra[i].registry) && trials_equal(key, extra[i].key) { supplied |= 1 << (i as u64) }
+            }
+            let q = r.at
+            let entries = count(r)
+            let ids = if synchronized { reserve(r, q) } else { 0 }
+            var kept: usize = 0
+            for _k in 0..entries {
+                if synchronized {
+                    let before = r.at
+                    let raw = vint(r)
+                    if raw < 0 { r.bad = true }
+                    let mapped = if base == 0 { trials_enchantment_id(r, raw) } else if base == 42 { trials_synced_id(r, raw, 767, base, &TRIALS_PAINTING_VARIANT_ORDER) } else { trials_synced_id(r, raw, 768, base, &TRIALS_INSTRUMENT_ORDER) }
+                    if mapped < 0 { replace(r, before, &[]) } else {
+                        replace_id(r, before, mapped)
+                        kept += 1
+                    }
+                } else { let _ = registry_id(r, kind) }
+                if r.bad { return }
+            }
+            if synchronized { finish_count(r, ids, kept) }
+            if r.bad { return }
+        }
+        if drop {
+            replace(r, reg_pos, &[])
+            continue
+        }
+        flush_to(r, r.at)
+        for i in 0..extra.len() {
+            if supplied & (1 << (i as u64)) == 0 && trials_equal(name, extra[i].registry) {
+                trials_tag_entry(t, r, extra[i])
+                supplied |= 1 << (i as u64)
+                tags += 1
+            }
+        }
+        finish_count(r, pos, tags)
+        if r.source == 768 && r.target == 767 && kind == Registry.Item && !r.bad {
+            trials_book(t, r, TRIALS_BOOK_TAGS, pos as i32, cuts)
+        }
+        total += 1
+        if r.bad { return }
+    }
+    // A brand new synchronized registry may have no group in the
+    // source's tag packet. Emit its tag group once.
+    flush_to(r, r.at)
+    for i in 0..extra.len() {
+        if supplied & (1 << (i as u64)) != 0 { continue }
+        wire.put_string(r.out, extra[i].registry)
+        let pos = r.out.len()
+        r.out.push(0)
+        var tags: u8 = 0
+        for j in i..extra.len() {
+            if str.eq(extra[i].registry, extra[j].registry) {
+                trials_tag_entry(t, r, extra[j])
+                supplied |= 1 << (j as u64)
+                tags += 1
+            }
+        }
+        r.out[pos] = tags
+        total += 1
+    }
+    finish_count(r, prefix, total)
+}
