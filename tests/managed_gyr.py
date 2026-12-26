@@ -159,7 +159,10 @@ return {{
             def started():
                 assert proc.poll() is None, self.log.read_text()
                 try:
-                    self.request()
+                    # The admin and game sockets bind before startup finishes.
+                    # An empty service group can keep admission closed afterward.
+                    if self.request(endpoint="/api/status")["admission"] == "startup":
+                        return False
                     with socket.create_connection(("127.0.0.1", self.front), timeout=1):
                         return True
                 except (OSError, http.client.HTTPException):

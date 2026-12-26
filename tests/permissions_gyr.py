@@ -47,12 +47,12 @@ class Console:
         self.port = port
         self.token = token
 
-    def request(self, action=None, success=True):
+    def request(self, action=None, success=True, *, endpoint="/api/perms"):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
         headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "text/plain"}
         try:
             if action is None:
-                conn.request("GET", "/api/perms", headers=headers)
+                conn.request("GET", endpoint, headers=headers)
             else:
                 conn.request("POST", "/api/command", action.encode("utf-8"), headers)
             response = conn.getresponse()
@@ -99,10 +99,12 @@ def proxy(binary, path):
                 text = log.read_text(encoding="utf-8", errors="replace")
                 port = re.search(r"rift: web on 127\.0\.0\.1:(\d+)", text)
                 if port and "listening on" in text:
-                    break
+                    # The web listener opens before the operator API accepts plugin commands.
+                    console = Console(int(port[1]), token)
+                    if console.request(endpoint="/api/status")["admission"] != "startup":
+                        break
                 assert process.poll() is None and time.monotonic() < deadline, text
                 time.sleep(0.01)
-            console = Console(int(port[1]), token)
             console.listener = int(re.search(r"listening on 127\.0\.0\.1:(\d+)", text)[1])
             yield console
         finally:

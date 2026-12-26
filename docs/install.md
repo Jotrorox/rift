@@ -46,10 +46,11 @@ Debian-family machine with a current Meson package, install `build-essential`,
 `git`, `meson`, `ninja-build`, `patch` and `ca-certificates`. On macOS, use the
 command-line developer tools and install Meson and Ninja.
 
-Budget about 10 GiB of available RAM and swap combined for the compiler.
-Release code generation can exceed 8 GiB. Run the Make targets serially
-on smaller builders. See [performance](performance.md) for measuring
-the running proxy under your own workload.
+For a source build, budget about 16 GiB of available RAM and swap combined.
+The compiler used 13.1 GiB at peak during a Linux ARM64 release build.
+Run the Make targets serially on smaller builders. See
+[performance](performance.md) for measuring the running proxy under your
+own workload.
 
 ```sh
 make build
