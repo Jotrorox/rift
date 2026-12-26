@@ -2,6 +2,7 @@
 // independent of the snapshot inode, which is replaced on every commit.
 // A command records its intent before the worker can act on it.
 use config
+use database
 use encoding.json
 use fmt
 use hal.host.Errno
@@ -49,6 +50,10 @@ fn change_at(i: usize, target: usize, change: Change) -> Registration {
             Change.Purge => { r.removing = false }
         }
     }
+    if group_base(i) == target && i == pause_slot(LIVE[i].group) {
+        if change == Change.Resume { r.paused = false }
+        if change == Change.Pause { r.paused = true }
+    }
     if group_base(i) == target && r.active {
         if change == Change.Resume { r.disabled = false }
         if change == Change.Pause { r.disabled = true }
@@ -57,7 +62,7 @@ fn change_at(i: usize, target: usize, change: Change) -> Registration {
 }
 
 fn persist(target: usize, change: Change) -> bool {
-    if STATE.len() == 0 { return true }
+    if STATE.len() == 0 && !database.enabled() { return true }
     // Ordinary named backends restart from configuration.
     if target < MAX && LIVE[target].group.slots == 0 { return true }
     var out: [u8; >..] = []
@@ -65,12 +70,13 @@ fn persist(target: usize, change: Change) -> bool {
     var count: usize = 0
     for i in 0..config.NBACKENDS {
         let d = &LIVE[i]
-        if d.group.slots == 0 { continue }
+        if d.group.slots == 0 || !owns(i) { continue }
         if count > 0 { out.push(b',') }
         count += 1
         let r = change_at(i, target, change)
-        fmt.push(&mut out, "{{\"name\":\"{}\",\"group\":\"{}\",\"port\":{},", &d.name, &LIVE[d.group.first].name, config.BACKENDS[i].addr.port)
+        fmt.push(&mut out, "{{\"name\":\"{}\",\"group\":\"{}\",\"port\":{},", &d.name, &config.BACKENDS[d.group.first].name, config.BACKENDS[i].addr.port)
         fmt.push(&mut out, "\"active\":{},\"disabled\":{},\"paused\":{},\"removing\":{}", r.active, r.disabled, r.paused, r.removing)
+        if distributed(i) { fmt.push(&mut out, ",\"owner\":\"{}\"", &LIVE[i].place.owner) }
         if r.removing {
             out.extend(",\"pending_directory\":\"")
             wire.put_escaped(&mut out, &d.directory)
@@ -80,6 +86,7 @@ fn persist(target: usize, change: Change) -> bool {
     }
     fmt.push(&mut out, "],\"slot_count\":{}}}\n", count)
     if out.len() > MAX_STATE { return false }
+    if database.enabled() { return database.write(database.Component.Managed, &out) }
     if let Err(e) = file.write_atomic_mode(&STATE, &out, 0x180) {
         fmt.eprintln("rift: cannot save managed_state: {}", os.strerror(e))
         return false
@@ -92,13 +99,14 @@ fn read_record(v: json.Value) -> bool {
     let i = config.backend(label).unwrap_or(config.NONE)
     if i == config.NONE || SAVED[i].known { return false }
     let g = NEXT[i].group
-    if g.slots == 0 || !json.eq(json.get(v, "group"), &NEXT[g.first].name) { return false }
+    if g.slots == 0 || NEXT[i].name.len() == 0 || !json.eq(json.get(v, "group"), &config.BACKENDS[g.first].name) { return false }
+    if !config.equal(json.get(v, "owner").as_str().unwrap_or(""), &NEXT[i].place.owner) { return false }
     if json.get(v, "port").as_u16().unwrap_or(0) != config.BACKENDS[i].addr.port { return false }
     let active = match json.get(v, "active").as_bool() { Some(b) => b, None => return false }
     let disabled = match json.get(v, "disabled").as_bool() { Some(b) => b, None => return false }
     let paused = match json.get(v, "paused").as_bool() { Some(b) => b, None => return false }
     let removing = match json.get(v, "removing").as_bool() { Some(b) => b, None => return false }
-    if paused && i != g.first { return false }
+    if paused && !valid_pause_slot(i, g) { return false }
     if removing && (active || !disabled || NEXT[i].policy.storage != Storage.Disposable ||
         !json.eq(json.get(v, "pending_directory"), &NEXT[i].directory)) { return false }
     SAVED[i] = Registration { known: true, active: active, disabled: disabled, paused: paused, removing: removing }
@@ -107,13 +115,23 @@ fn read_record(v: json.Value) -> bool {
 
 fn load_state(name: &[u8]) -> bool {
     SAVED = [UNSET; MAX]
+    if database.enabled() {
+        let n = match database.read_into(database.Component.Managed, &mut STATE_BYTES[0..MAX_STATE]) {
+            Some(n) => n, None => return false,
+        }
+        return n == 0 || parse_state(&STATE_BYTES[0..n])
+    }
     if absent(name) { return true }
     var f = match regular(name, sys.O_RDONLY) { Ok(f) => f, Err(_) => return false }
     let n = file.read_all(&mut f, &mut STATE_BYTES).unwrap_or(0)
     let _ = file.close(f)
     if n == 0 || n > MAX_STATE { return false }
+    parse_state(&STATE_BYTES[0..n])
+}
+
+fn parse_state(data: &[u8]) -> bool {
     var nodes: [json.Node; 1600] = [json.NODE; 1600]
-    let obj = match json.parse(&STATE_BYTES[0..n], &mut nodes) { Ok(v) => v, Err(_) => return false }
+    let obj = match json.parse(data, &mut nodes) { Ok(v) => v, Err(_) => return false }
     let entries = obj.get("slots")
     if obj.get("version").as_u32() != Some(1) || !entries.is_array() { return false }
     var it = entries.iter()
@@ -125,15 +143,15 @@ fn load_state(name: &[u8]) -> bool {
     obj.get("slot_count").as_u32() == Some(count)
 }
 
-// Read only during validation. Startup re-reads under the exclusive lock.
+// Stage file or SQL settings before validating managed directories. Opening
+// the database, including any standby wait, is the last configuration step.
 fn check_state(m: &mut lua.VM, t: lua.HostValue) -> Result<(), lua.Error> {
     let setting = value(m, t, "managed_state", "")?
     NEXT_STATE = []
     if setting.len() > 0 { NEXT_STATE = resolved(&setting)? }
-    if CONFIGURED {
-        if !str.eq(&NEXT_STATE, &STATE) { return Err(invalid("changing managed_state requires a restart", "")) }
-    } else if NEXT_STATE.len() > 0 && !load_state(&NEXT_STATE) {
-        return Err(invalid("unreadable, corrupt or incompatible managed_state", ""))
+    read_database(m, t)?
+    if CONFIGURED && !str.eq(&NEXT_STATE, &STATE) {
+        return Err(invalid("changing managed_state requires a restart", ""))
     }
     Ok(())
 }
@@ -168,6 +186,10 @@ fn recover() -> bool {
         s.removing = r.removing
         s.start = r.active && !r.disabled && (LIVE[i].group.scale || LIVE[i].policy.autostart)
     }
+    if !within_budget() {
+        fmt.eprintln("rift: saved registrations exceed cluster.services.capacity")
+        return false
+    }
     persist(config.NONE, Change.Current)
 }
 
@@ -177,7 +199,9 @@ pub async fn ready() -> bool {
 }
 
 pub async fn run() {
-    if STATE.len() == 0 {
+    if database.enabled() {
+        if recover() { await run_workers() }
+    } else if STATE.len() == 0 {
         await run_workers()
     } else {
         match acquire() {

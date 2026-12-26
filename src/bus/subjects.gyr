@@ -1,6 +1,7 @@
 // A grant is a language of subjects. A subscription must be contained in
 // that language, not just intersect one of its strings.
 use str
+use wire
 use crypto.hkdf
 use crypto.sha256
 
@@ -105,11 +106,34 @@ fn can_subscribe(p: &Principal, pattern: &[u8]) -> bool {
 
 fn can_publish(p: &Principal, subject: &[u8], reply: &[u8]) -> bool {
     if !valid_subject(subject, false) || !authorized(&p.publish, subject) { return false }
-    if reply.len() > 0 && (!str.starts_with(reply, "_INBOX.") || !can_subscribe(p, reply) || !valid_subject(reply, false)) { return false }
+    if reply.len() > 0 && (!str.starts_with(reply, "_INBOX.") || str.starts_with(reply, DECISION_PREFIX) ||
+        !can_subscribe(p, reply) || !valid_subject(reply, false)) { return false }
     if under(subject, "rift.events") || under(subject, "rift.node") || under(subject, "rift.server") { return false }
-    if under(subject, "rift.perms") && !under(subject, "rift.perms.subject") && !str.eq(subject, "rift.perms.revision") { return false }
+    if str.eq(subject, "rift.perms.command") || str.eq(subject, "rift.perms.context") {
+        // A broad read grant such as rift.perms.> must never grant writes.
+        // Actor ownership and the verb's permission are checked by the service.
+        for i in 0..p.publish.len() {
+            if str.eq(&p.publish[i], subject) {
+                return str.starts_with(&p.name, "server.") || (p.control && str.eq(subject, "rift.perms.command"))
+            }
+        }
+        return false
+    }
+    if under(subject, "rift.perms") {
+        return str.eq(subject, "rift.perms.revision") || str.eq(subject, "rift.perms.subject.get") ||
+            str.eq(subject, "rift.perms.groups.get") || str.eq(subject, "rift.perms.group.get")
+    }
     if under(subject, "rift.control") && !p.control { return false }
     if under(subject, "rift.players") && !p.players { return false }
+    // A previous wildcard grant for online actions must never expose
+    // retained addresses or implicitly grant language preference edits.
+    match subject {
+        "rift.players.lookup" | "rift.players.search" | "rift.players.set_language" => {
+            for grant in p.publish { if wire.equal(&grant, subject) { return true } }
+            return false
+        }
+        _ => {}
+    }
     true
 }
 

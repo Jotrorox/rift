@@ -1,0 +1,15 @@
+return {
+    listeners = { public = "127.0.0.1:25565" },
+    backends = { lobby = "127.0.0.1:25566" },
+    routes = { public = "lobby" },
+    plugins = {
+        decisions = { login = { subject = "policy.login" } },
+    },
+    components = {
+        policy = {
+            path = "policy.wasm",
+            config_json = '{"blocked_name":"Blocked"}',
+            allow = { "bus.subscribe", "bus.publish" },
+        },
+    },
+}

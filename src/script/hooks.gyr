@@ -51,6 +51,8 @@ struct Runtime {
     counts: [usize; EVENTS],
     names: [[u8; ..32]; config.MAX_COMMANDS],
     ncommands: usize,
+    current_job: JobRun,
+    edits: usize,
     timers: [Timer; MAX_TIMERS],
     ntimers: usize,
     serial: i64,
@@ -65,7 +67,7 @@ fn runtime() -> Runtime {
         commands: HostValue.Nil, http: HostValue.Nil, http_ids: [], suggesters: HostValue.Nil, functions: HostValue.Nil,
         plugins: [[]; config.MAX_PLUGINS], nplugins: 0, files: 0, bytes: 0, loading: true, declared: 0,
         counts: [0; EVENTS], names: [[]; config.MAX_COMMANDS], ncommands: 0,
-        timers: [EMPTY_TIMER; MAX_TIMERS], ntimers: 0, serial: 0, subject: [], server: [],
+        current_job: NO_JOB, edits: 0, timers: [EMPTY_TIMER; MAX_TIMERS], ntimers: 0, serial: 0, subject: [], server: [],
     }
 }
 
@@ -189,6 +191,7 @@ fn commands(m: &mut lua.VM, rt: &mut Runtime, table: HostValue) -> Result<(), lu
 }
 
 fn register_hooks(m: &mut lua.VM, rt: &mut Runtime) -> Result<bool, lua.Error> {
+    NEXT_DECISIONS = [NO_POLICY; 4]
     let conf = rt.root
     let direct = lua.get_field(m, conf, "commands")?
     commands(m, rt, direct)?
@@ -201,6 +204,8 @@ fn register_hooks(m: &mut lua.VM, rt: &mut Runtime) -> Result<bool, lua.Error> {
             let name = lua.value_bytes(m, key)?
             if config.equal(name, "commands") {
                 commands(m, rt, value)?
+            } else if config.equal(name, "decisions") {
+                if !remote_policies(m, value)? { return Ok(false) }
             } else {
                 let event = match event_id(name) { Some(i) => i, None => return Ok(problem("unknown plugin hook", name)) }
                 on(m, rt, event, value, true)?
@@ -226,7 +231,8 @@ fn player_fields(m: &mut lua.VM, ctx: HostValue, p: &players.Player) -> Result<(
     put(m, ctx, "host", &p.host)?
     put(m, ctx, "hostname", config.trim_host(&p.host))?
     put(m, ctx, "peer_ip", &p.peer)?
-    put(m, ctx, "language", &p.locale)?
+    put(m, ctx, "locale", &p.locale)?
+    put(m, ctx, "language", players.language(p))?
     if p.listener < config.NLISTENERS { put(m, ctx, "listener", &config.LISTENERS[p.listener].name)? }
     if p.backend < config.NBACKENDS {
         let server = &config.BACKENDS[p.backend].name
@@ -256,6 +262,7 @@ fn context(m: &mut lua.VM, rt: &mut Runtime, s: &Slot) -> Result<HostValue, lua.
         if s.player >= players.limit() || !players.SLOTS[s.player].active { return Err(error("player has left")) }
         let p = &players.SLOTS[s.player]
         player_fields(m, t, p)?
+        if p.joined && s.q.ask != Ask.Suggest { rt.current_job.caller = Caller.Player(s.player, p.id) }
         if p.backend < config.NBACKENDS { rt.server = config.BACKENDS[p.backend].name }
     } else {
         put(m, t, "listener", &config.LISTENERS[q.listener].name)?
@@ -263,18 +270,10 @@ fn context(m: &mut lua.VM, rt: &mut Runtime, s: &Slot) -> Result<HostValue, lua.
         put(m, t, "hostname", config.trim_host(&q.host))?
         put(m, t, "peer_ip", &q.ip)?
         lua.set_field(m, t, "protocol", HostValue.Integer(q.protocol as i64))?
-        if q.ask == Ask.Login {
-            put(m, t, "name", &q.name)?
-            put(m, t, "uuid", &q.uuid)?
-            if let Some(slot) = players.find(&q.name) {
-                lua.set_field(m, t, "connection_id", HostValue.Integer(players.SLOTS[slot].id as i64))?
-            }
-            lua.set_field(m, t, "authenticated", HostValue.Bool(config.ONLINE))?
-        }
     }
     if q.ask != Ask.Route { lua.set_field(m, t, "has_permission", HostValue.Native(HAS_SELF))? } else if let Some(i) = config.route(q.listener, &q.host) { put(m, t, "default_backend", &config.BACKENDS[i].name)? }
     if s.target < config.NBACKENDS {
-        put(m, t, if q.ask == Ask.Login { "default_server" } else { "target" }, &config.BACKENDS[s.target].name)?
+        put(m, t, if q.ask == Ask.Login || q.ask == Ask.Initial { "default_server" } else { "target" }, &config.BACKENDS[s.target].name)?
     }
     match q.ask {
         Ask.Chat | Ask.Command | Ask.Suggest => {
@@ -330,13 +329,20 @@ fn decide(m: &mut lua.VM, v: HostValue, event: usize) -> Result<Answer, lua.Erro
         let to = match config.backend(lua.value_bytes(m, value)?) { Some(i) => i, None => return Err(error("hook returned an unknown backend")) }
         return Ok(Answer { backend: to, handled: true, ..NO_ANSWER })
     }
-    var encoded: [u8; >..] = []
-    if !presentation.to_text(m, value, &mut encoded)? || encoded.len() == 0 || encoded.len() > 1024 || !utf8.valid(&encoded) {
+    var a = Answer { handled: true, ..NO_ANSWER }
+    if !decision_text(m, value, &mut a.text)? {
         return Err(error("expected a 1 to 1024 byte UTF-8 message"))
     }
-    var a = Answer { handled: true, ..NO_ANSWER }
-    a.text.extend(&encoded)
     Ok(a)
+}
+
+fn decision_text(m: &mut lua.VM, value: HostValue, out: &mut [u8; ..1024]) -> Result<bool, lua.Error> {
+    var encoded: [u8; >..] = []
+    if !presentation.to_text(m, value, &mut encoded)? || encoded.len() == 0 || encoded.len() > 1024 || !utf8.valid(&encoded) {
+        return Ok(false)
+    }
+    out.extend(&encoded)
+    Ok(true)
 }
 
 fn player_call(m: &mut lua.VM, rt: &mut Runtime, i: usize) -> Result<Invocation, lua.Error> {
@@ -344,18 +350,8 @@ fn player_call(m: &mut lua.VM, rt: &mut Runtime, i: usize) -> Result<Invocation,
     if s.q.ask == Ask.Status { return ping(m, rt, i) }
     if s.q.ask == Ask.Suggest { return complete_command(m, rt, i) }
     let ctx = context(m, rt, s)?
-    let event = match s.q.ask {
-        Ask.Route => ROUTE,
-        Ask.Login => LOGIN,
-        Ask.Join => JOIN,
-        Ask.Leave => LEAVE,
-        Ask.Transfer => TRANSFER,
-        Ask.Switch => SWITCH,
-        Ask.Kick => KICK,
-        Ask.Chat => CHAT,
-        Ask.Command => COMMAND,
-        Ask.Status | Ask.Suggest => return Err(error("unexpected event")),
-    }
+    let event = event_for(s.q.ask)
+    if event == EVENTS { return Err(error("unexpected event")) }
     if event == COMMAND {
         if let Some(k) = command_index(rt, command_name(&s.line)) {
             let node = &config.COMMAND_INFO[k].permission

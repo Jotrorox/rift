@@ -8,9 +8,11 @@ use wasm
 use wasm.rift
 use wasm.wasi
 
+static var RELEASE: [u8; ..128] = []
+
 fn grants(allowed: &[u8]) -> Option<u64> {
-    let services = supported()
-    if str.eq(allowed, "*") { return Some(services) }
+    if str.eq(allowed, "*") { return Some(supported(false)) }
+    let services = supported(true)
     var mask: u64 = 0
     var it = str.fields(allowed)
     while let Some(word) = it.next() {
@@ -28,20 +30,26 @@ fn grants(allowed: &[u8]) -> Option<u64> {
     Some(mask)
 }
 
-fn supported() -> u64 {
+fn supported(explicit: bool) -> u64 {
     var mask: u64 = 0
     for f in &rift.HOST {
         match f.id {
+            rift.PERMISSIONS_SET | rift.PERMISSIONS_SET_META | rift.PERMISSIONS_ADD_GROUP | rift.PERMISSIONS_REMOVE_GROUP |
+                rift.SERVERS_CREATE | rift.SERVERS_REMOVE | rift.SERVERS_START | rift.SERVERS_STOP | rift.SERVERS_DOWNLOAD | rift.SERVERS_CONTROL |
+                rift.BUS_REQUEST | rift.BUS_STREAM_PUBLISH => if explicit { mask |= rift.grant(f.id) },
             rift.PLAYERS_GET | rift.PLAYERS_LIST | rift.PLAYERS_NAMES | rift.PLAYERS_MESSAGE |
+                rift.PLAYERS_LOOKUP | rift.PLAYERS_SEARCH | rift.PLAYERS_SET_LANGUAGE |
                 rift.PLAYERS_BROADCAST | rift.PLAYERS_TRANSFER | rift.PLAYERS_KICK |
                 rift.PLAYERS_MENU | rift.PLAYERS_CLOSE_MENU | rift.PLAYERS_DIALOG | rift.PLAYERS_CLEAR_DIALOG |
                 rift.PLAYERS_ACTION_BAR | rift.PLAYERS_TITLE | rift.PLAYERS_BOSS_BAR | rift.PLAYERS_UPDATE_MENU |
-                rift.TEXT_RENDER | rift.TEXT_PLAIN | rift.TEXT_TO_LEGACY |
+                rift.TEXT_RENDER | rift.TEXT_PLAIN | rift.TEXT_TO_LEGACY | rift.TEXT_TO_MINI |
+                rift.PERMISSIONS_GROUPS | rift.PERMISSIONS_LIST_GROUPS |
                 rift.PLAYERS_TAB_LIST | rift.PERMISSIONS_HAS | rift.PERMISSIONS_META |
                 rift.BUS_PUBLISH | rift.BUS_SUBSCRIBE | rift.BUS_UNSUBSCRIBE |
                 rift.STORE_GET | rift.STORE_SET | rift.STORE_DELETE | rift.STORE_INCREMENT | rift.STORE_LIST |
                 rift.TIMERS_AFTER | rift.TIMERS_EVERY | rift.TIMERS_CANCEL |
-                rift.LOG_LOG | rift.META_NAME | rift.META_CLOCK | rift.META_TIME | rift.META_API |
+                rift.LOG_LOG | rift.META_NAME | rift.META_VERSION | rift.META_CLOCK | rift.META_TIME | rift.META_API |
+                rift.BACKGROUND_DEFER | rift.BACKGROUND_RESOLVE |
                 rift.BACKGROUND_IS_WORKER | rift.BACKGROUND_RUN => { mask |= rift.grant(f.id) }
             _ => {}
         }
@@ -74,6 +82,9 @@ fn text_field(v: wasi.Value) -> Result<(), wasm.Error> {
 fn op(id: u32) -> Result<u8, wasm.Error> {
     Ok(match id {
         rift.PLAYERS_GET => ipc.LOOKUP,
+        rift.PLAYERS_LOOKUP => ipc.HISTORY_GET,
+        rift.PLAYERS_SEARCH => ipc.HISTORY_SEARCH,
+        rift.PLAYERS_SET_LANGUAGE => ipc.SET_LANGUAGE,
         rift.PLAYERS_LIST => ipc.LIST,
         rift.PLAYERS_NAMES => ipc.NAMES,
         rift.PLAYERS_MESSAGE => ipc.SEND,
@@ -92,6 +103,7 @@ fn op(id: u32) -> Result<u8, wasm.Error> {
         rift.TEXT_RENDER => ipc.TEXT_RENDER,
         rift.TEXT_PLAIN => ipc.TEXT_PLAIN,
         rift.TEXT_TO_LEGACY => ipc.TEXT_LEGACY,
+        rift.TEXT_TO_MINI => ipc.TEXT_MINI,
         rift.PERMISSIONS_HAS => ipc.HAS,
         rift.PERMISSIONS_META => ipc.META,
         rift.BUS_PUBLISH => ipc.PUBLISH,
@@ -107,14 +119,15 @@ fn request(kind: u8, args: wasi.Value) -> Result<(), wasm.Error> {
     let first = wasi.item(args, 0)?
     match kind {
         ipc.NAMES | ipc.LIST => ipc.bytes(&mut OUT, optional(first)?),
-        ipc.BROADCAST | ipc.TEXT_RENDER | ipc.TEXT_PLAIN | ipc.TEXT_LEGACY => text_field(first)?,
+        ipc.BROADCAST | ipc.TEXT_RENDER | ipc.TEXT_PLAIN | ipc.TEXT_LEGACY | ipc.TEXT_MINI => text_field(first)?,
         ipc.UNSUBSCRIBE => ipc.wide(&mut OUT, wasi.unsigned(first)?),
         _ => ipc.bytes(&mut OUT, wasi.text(first)?),
     }
     match kind {
         ipc.SEND | ipc.KICK_PLAYER | ipc.ACTION_BAR => text_field(wasi.item(args, 1)?)?,
         ipc.MOVE | ipc.HAS | ipc.META | ipc.SHOW_MENU | ipc.SHOW_DIALOG => ipc.bytes(&mut OUT, wasi.text(wasi.item(args, 1)?)?),
-        ipc.SUBSCRIBE | ipc.CLOSE_MENU | ipc.TEXT_RENDER | ipc.TEXT_PLAIN | ipc.TEXT_LEGACY => ipc.bytes(&mut OUT, optional(wasi.item(args, 1)?)?),
+        ipc.HISTORY_SEARCH => ipc.number(&mut OUT, wasi.unsigned(wasi.item(args, 1)?)? as u32),
+        ipc.SUBSCRIBE | ipc.CLOSE_MENU | ipc.TEXT_RENDER | ipc.TEXT_PLAIN | ipc.TEXT_LEGACY | ipc.TEXT_MINI | ipc.SET_LANGUAGE => ipc.bytes(&mut OUT, optional(wasi.item(args, 1)?)?),
         ipc.PUBLISH => {
             ipc.bytes(&mut OUT, wasi.blob_bytes(wasi.item(args, 1)?)?)
             ipc.bytes(&mut OUT, optional(wasi.item(args, 2)?)?)
@@ -142,10 +155,21 @@ fn player(w: &mut wasi.Writer, item: wasi.Slot, r: &mut ipc.Reader) -> Result<()
     wasi.set_signed(w, wasi.at_field(w, item, "protocol")?, ipc.read_number(&IN, r) as i32 as i64)?
     let fields: [&[u8]; 4] = ["name", "uuid", "server", "ip"]
     for field in &fields { wasi.set_text(w, wasi.at_field(w, item, field)?, ipc.read(&IN, r))? }
-    let lang = ipc.read(&IN, r)
-    option(w, wasi.at_field(w, item, "locale")?, lang)?
-    option(w, wasi.at_field(w, item, "language")?, lang)?
-    option(w, wasi.at_field(w, item, "visible-to")?, ipc.read(&IN, r))
+    option(w, wasi.at_field(w, item, "locale")?, ipc.read(&IN, r))?
+    option(w, wasi.at_field(w, item, "language")?, ipc.read(&IN, r))?
+    option(w, wasi.at_field(w, item, "visible-to")?, ipc.read(&IN, r))?
+    read_properties(w, item, r)
+}
+
+fn player_record(w: &mut wasi.Writer, item: wasi.Slot, r: &mut ipc.Reader) -> Result<(), wasm.Error> {
+    wasi.set_text(w, wasi.at_field(w, item, "uuid")?, ipc.read(&IN, r))?
+    wasi.set_text(w, wasi.at_field(w, item, "name")?, ipc.read(&IN, r))?
+    wasi.set_unsigned(w, wasi.at_field(w, item, "first-seen")?, ipc.read_wide(&IN, r))?
+    wasi.set_unsigned(w, wasi.at_field(w, item, "last-seen")?, ipc.read_wide(&IN, r))?
+    wasi.set_text(w, wasi.at_field(w, item, "last-ip")?, ipc.read(&IN, r))?
+    wasi.set_text(w, wasi.at_field(w, item, "last-server")?, ipc.read(&IN, r))?
+    wasi.set_bool(w, wasi.at_field(w, item, "online")?, ipc.byte(&IN, r) != 0)?
+    option(w, wasi.at_field(w, item, "language")?, ipc.read(&IN, r))
 }
 
 fn response(kind: u8, w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
@@ -163,7 +187,7 @@ fn response(kind: u8, w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.
     match kind {
         ipc.BROADCAST | ipc.SUBSCRIBE | ipc.PUBLISH => wasi.set_unsigned(w, dest, n as u64)?,
         ipc.META => option(w, dest, msg)?,
-        ipc.TEXT_RENDER | ipc.TEXT_PLAIN | ipc.TEXT_LEGACY => wasi.set_text(w, dest, msg)?,
+        ipc.TEXT_RENDER | ipc.TEXT_PLAIN | ipc.TEXT_LEGACY | ipc.TEXT_MINI => wasi.set_text(w, dest, msg)?,
         ipc.NAMES | ipc.LIST => {
             if n > 8192 { return Err(wasm.Error.Limit) }
             wasi.set_list(w, dest, n)?
@@ -173,6 +197,12 @@ fn response(kind: u8, w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.
             }
         }
         ipc.LOOKUP => if n != 0 { player(w, wasi.set_case(w, dest, "some")?, &mut r)? },
+        ipc.HISTORY_GET => if n != 0 { player_record(w, wasi.set_case(w, dest, "some")?, &mut r)? },
+        ipc.HISTORY_SEARCH => {
+            if n > 100 { return Err(wasm.Error.Limit) }
+            wasi.set_list(w, dest, n)?
+            for i in 0..n { player_record(w, wasi.at_item(w, dest, i)?, &mut r)? }
+        }
         _ => wasi.set_bool(w, dest, n != 0)?,
     }
     if !ipc.done(&IN, &r) { return Err(wasm.Error.Signature) }
@@ -185,7 +215,7 @@ fn serve(id: u32, p: &wasi.Instance, app: &wasi.App, w: &mut wasi.Writer) -> Res
         // Foreign imports needed by the primary may be linked, but work
         // cannot invoke them, even during module initialization.
         match id {
-            rift.LOG_LOG | rift.META_NAME | rift.META_API | rift.META_CLOCK | rift.META_TIME |
+            rift.LOG_LOG | rift.META_NAME | rift.META_VERSION | rift.META_API | rift.META_CLOCK | rift.META_TIME |
                 rift.BACKGROUND_IS_WORKER | rift.BACKGROUND_RUN => {}
             _ => return Err(wasm.Error.Host),
         }
@@ -204,11 +234,17 @@ fn serve(id: u32, p: &wasi.Instance, app: &wasi.App, w: &mut wasi.Writer) -> Res
             fmt.eprintln("rift: component {} [{}] {}", &NAME, level, &line)
             Ok(())
         }
+        rift.META_VERSION => wasi.set_text(w, reply, &RELEASE),
         rift.META_NAME => wasi.set_text(w, reply, &NAME),
         rift.META_API => wasi.set_text(w, reply, "0.3.0"),
         rift.META_CLOCK => wasi.set_float(w, reply, (clock.monotonic_ns() - START) as f64 / 1000000000.0),
         rift.META_TIME => wasi.set_signed(w, reply, (clock.realtime_ns() / 1000000000) as i64),
         rift.BACKGROUND_IS_WORKER => wasi.set_bool(w, reply, WORKER),
+        rift.PERMISSIONS_SET | rift.PERMISSIONS_ADD_GROUP | rift.PERMISSIONS_REMOVE_GROUP |
+            rift.PERMISSIONS_GROUPS | rift.PERMISSIONS_LIST_GROUPS | rift.PERMISSIONS_SET_META => permission_call(id, args, w, reply),
+        rift.BUS_REQUEST | rift.BUS_STREAM_PUBLISH => bus_call(id, args, w, reply),
+        rift.SERVERS_CREATE | rift.SERVERS_REMOVE | rift.SERVERS_START | rift.SERVERS_STOP | rift.SERVERS_DOWNLOAD | rift.SERVERS_CONTROL => server_call(id, args, w, reply),
+        rift.BACKGROUND_DEFER | rift.BACKGROUND_RESOLVE => deferred_call(id, args, w, reply),
         rift.BACKGROUND_RUN => submit_job(w, reply, wasi.blob_bytes(wasi.item(args, 0)?)?),
         rift.TIMERS_EVERY | rift.TIMERS_AFTER | rift.TIMERS_CANCEL => schedule(id, args, w, reply),
         rift.STORE_GET | rift.STORE_SET | rift.STORE_DELETE | rift.STORE_INCREMENT | rift.STORE_LIST => store(id, args, w, reply),

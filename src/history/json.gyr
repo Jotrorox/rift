@@ -1,0 +1,24 @@
+// Both the authenticated operator API and bus use this record shape.
+use auth
+use fmt
+use wire
+
+fn quote(out: &mut [u8; >..], s: &[u8]) {
+    out.push(b'"')
+    wire.put_escaped(out, s)
+    out.push(b'"')
+}
+
+pub fn write_json(i: usize, out: &mut [u8; >..]) {
+    let r = &RECORDS[i]
+    fmt.push(out, "{{\"uuid\":\"{}\",\"first_seen\":{},\"last_seen\":{},\"online\":{},\"name\":",
+        &auth.dashed(&r.uuid), r.first_seen, r.last_seen, online(i))
+    quote(out, &r.name)
+    out.extend(",\"last_ip\":")
+    quote(out, &r.last_ip)
+    out.extend(",\"last_server\":")
+    quote(out, &r.last_server)
+    out.extend(",\"language\":")
+    if r.language.len() == 0 { out.extend("null") } else { quote(out, &r.language) }
+    out.push(b'}')
+}

@@ -10,8 +10,6 @@ use str
 
 const MAX_EXPANSION: usize = 256
 struct Imported { nodes: usize, expired: usize }
-static var LP_CONTEXTS: [Context; ..MAX_EXPANSION] = []
-static var LP_PATTERNS: [Text; ..MAX_EXPANSION] = []
 static var PACKER: flate.Deflater<32768> = flate.Deflater.new()
 
 fn exchange_path(name: &[u8]) -> Option<[u8; ..1024]> {
@@ -37,8 +35,8 @@ fn option_value(values: &mut [Text; ..MAX_EXPANSION], key: &[u8], v: json.Value)
 // LuckPerms means any value per key. Form the product across keys so
 // Rift's all-pairs subset test preserves that meaning exactly.
 fn expand_contexts(v: json.Value) -> bool {
-    LP_CONTEXTS.clear()
-    LP_CONTEXTS.push(GLOBAL)
+    SCRATCH.contexts.clear()
+    SCRATCH.contexts.push(GLOBAL)
     if !json.exists(v) { return true }
     if !json.is_object(v) { return false }
     var it = json.iter(v)
@@ -53,33 +51,33 @@ fn expand_contexts(v: json.Value) -> bool {
             }
         } else if !option_value(&mut values, &key, item) { return false }
         if values.len() == 0 { continue }
-        if values.len() * LP_CONTEXTS.len() > MAX_EXPANSION { return false }
+        if values.len() * SCRATCH.contexts.len() > MAX_EXPANSION { return false }
         var next: [Context; ..MAX_EXPANSION] = []
-        for i in 0..LP_CONTEXTS.len() {
+        for i in 0..SCRATCH.contexts.len() {
             for j in 0..values.len() {
                 let value = &values[j]
-                var c = LP_CONTEXTS[i]
+                var c = SCRATCH.contexts[i]
                 let service = str.eq_ignore_case(&key, "server") && !json.has(v, "group") && str.eq_ignore_case(&service_group(value), value)
                 if service { if !add_context(&mut c, "group", value) { return false } } else if !add_context(&mut c, &key, value) { return false }
                 next.push(c)
             }
         }
-        LP_CONTEXTS = next
+        SCRATCH.contexts = next
     }
     true
 }
 
 // Expand a.{b,c}.(d|e) iteratively with one common expansion budget.
 fn expand_keys(key: &[u8]) -> bool {
-    LP_PATTERNS.clear()
-    LP_PATTERNS.push([])
+    SCRATCH.patterns.clear()
+    SCRATCH.patterns.push([])
     var i: usize = 0
     while i < key.len() {
         let start = i
         while i < key.len() && key[i] != b'{' && key[i] != b'(' { i += 1 }
-        for j in 0..LP_PATTERNS.len() {
-            if LP_PATTERNS[j].len() + (i - start) > MAX_TEXT { return false }
-            LP_PATTERNS[j].extend(&key[start..i])
+        for j in 0..SCRATCH.patterns.len() {
+            if SCRATCH.patterns[j].len() + (i - start) > MAX_TEXT { return false }
+            SCRATCH.patterns[j].extend(&key[start..i])
         }
         if i == key.len() { break }
         let brace = key[i] == b'{'
@@ -87,20 +85,20 @@ fn expand_keys(key: &[u8]) -> bool {
         let sep: u8 = if brace { b',' } else { b'|' }
         let j = match str.find_from(key, end, i + 1) { Some(j) => j, None => return false }
         var next: [Text; ..MAX_EXPANSION] = []
-        for k in 0..LP_PATTERNS.len() {
+        for k in 0..SCRATCH.patterns.len() {
             var it = str.split(&key[i + 1..j], sep)
             while let Some(part) = str.next(&mut it) {
-                var pattern = LP_PATTERNS[k]
+                var pattern = SCRATCH.patterns[k]
                 if part.len() == 0 || pattern.len() + part.len() > MAX_TEXT || next.len() == MAX_EXPANSION { return false }
                 pattern.extend(part)
                 next.push(pattern)
             }
         }
-        LP_PATTERNS = next
+        SCRATCH.patterns = next
         i = j + 1
     }
-    for j in 0..LP_PATTERNS.len() { if !valid_node(&LP_PATTERNS[j]) { return false } }
-    LP_PATTERNS.len() != 0 && LP_PATTERNS.len() * LP_CONTEXTS.len() <= MAX_EXPANSION
+    for j in 0..SCRATCH.patterns.len() { if !valid_node(&SCRATCH.patterns[j]) { return false } }
+    SCRATCH.patterns.len() != 0 && SCRATCH.patterns.len() * SCRATCH.contexts.len() <= MAX_EXPANSION
 }
 
 fn dot_at(text: &[u8]) -> usize {
@@ -126,8 +124,8 @@ fn unescape(raw: &[u8]) -> Option<Text> {
 }
 
 fn append_import(s: &mut State, n: Node, report: &mut Imported) -> bool {
-    for i in 0..LP_CONTEXTS.len() {
-        if !put(s, Node { ctx: LP_CONTEXTS[i], ..n }) { return false }
+    for i in 0..SCRATCH.contexts.len() {
+        if !put(s, Node { ctx: SCRATCH.contexts[i], ..n }) { return false }
         report.nodes += 1
     }
     true
@@ -156,7 +154,7 @@ fn import_node(s: &mut State, owner: usize, v: json.Value, at: u64, report: &mut
         }
         if str.eq_ignore_case(kind, "weight") || str.eq_ignore_case(kind, "displayname") {
             if !n.allow || owner >= GROUPS || s.groups[owner].source == CONFIG || n.exp != 0 ||
-                LP_CONTEXTS.len() != 1 || LP_CONTEXTS[0].count != 0 { return false }
+                SCRATCH.contexts.len() != 1 || SCRATCH.contexts[0].count != 0 { return false }
             if str.eq_ignore_case(kind, "weight") {
                 s.groups[owner].weight = match str.parse_i32(rest) { Some(w) => w, None => return false }
             } else {
@@ -187,8 +185,8 @@ fn import_node(s: &mut State, owner: usize, v: json.Value, at: u64, report: &mut
         }
     }
     if !expand_keys(key) { return false }
-    for i in 0..LP_PATTERNS.len() {
-        n.key = lower_text(&LP_PATTERNS[i])
+    for i in 0..SCRATCH.patterns.len() {
+        n.key = lower_text(&SCRATCH.patterns[i])
         if !append_import(s, n, report) { return false }
     }
     true
@@ -314,7 +312,7 @@ fn lp_nodes(s: &State, owner: usize, out: &mut [u8; >..]) -> bool {
         if g.display.len() != 0 {
             if comma { out.push(b',') }
             out.extend("{\"type\":\"display_name\",\"key\":")
-            var key: [u8; >..] = []
+            var key: [u8; ..268] = []
             key.extend("displayname.")
             key.extend(&g.display)
             quote(out, &key)

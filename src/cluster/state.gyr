@@ -5,6 +5,7 @@ use bytes
 use config
 use control
 use permissions
+use players
 use str
 use str.utf8
 
@@ -14,10 +15,16 @@ const CHANGE: usize = VALUE + 69
 const ASSIGN: u8 = 1
 const ACCESS: u8 = 2
 const ADMISSION: u8 = 3
-const VERSION: [u8] = "RCS4"
+const VERSION: [u8] = "RCS6"
 static var COMPACT_NOW: bool = false
 struct Entry { key: [u8; ..64], value: [u8; ..VALUE] }
-static var STATE: [Entry; ..KEYS] = []
+// The committed vectors are reconstructed together on snapshot install.
+// Keep them separate from speculative requests and per-connection state.
+struct Committed {
+    entries: [Entry; ..KEYS], seats: [Seat; ..players.MAX],
+    permissions: [u8; ..PERMISSION_LIMIT], advertised: [u8; ..255],
+}
+static var IMAGE: Committed = Committed { entries: [], seats: [], permissions: [], advertised: [] }
 static var REQUESTS: [[u8; ..CHANGE]; ..64] = []
 static var LEADER: usize = 0
 static var TERM: u64 = 0
@@ -25,19 +32,19 @@ static var APPLIED: u64 = 0
 static var COMPACTED: u64 = 0
 
 pub fn get(key: &[u8]) -> Option<&[u8]> {
-    for i in 0..STATE.len() {
-        if str.eq(&STATE[i].key, key) { return Some(&STATE[i].value) }
+    for i in 0..IMAGE.entries.len() {
+        if equal_bytes(&IMAGE.entries[i].key, key) { return Some(&IMAGE.entries[i].value) }
     }
     None
 }
 
 fn state_json(out: &mut [u8; >..]) {
     out.push(b'{')
-    for i in 0..STATE.len() {
+    for i in 0..IMAGE.entries.len() {
         if i != 0 { out.push(b',') }
-        quoted(out, &STATE[i].key)
+        quoted(out, &IMAGE.entries[i].key)
         out.push(b':')
-        quoted(out, &STATE[i].value)
+        quoted(out, &IMAGE.entries[i].value)
     }
     out.push(b'}')
 }
@@ -45,8 +52,8 @@ fn state_json(out: &mut [u8; >..]) {
 fn valid_change(key: &[u8], value: &[u8]) -> bool {
     if !bus.valid_name(key) || !utf8.valid(value) || value.len() > VALUE { return false }
     if str.starts_with(key, "control.") {
-        if !str.eq(key, "control.maintenance") && !(str.starts_with(key, "control.cordon.") && key.len() > 15) { return false }
-        if !str.eq(value, "on") && !str.eq(value, "off") { return false }
+        if !equal_bytes(key, "control.maintenance") && !(str.starts_with(key, "control.cordon.") && key.len() > 15) { return false }
+        if !equal_bytes(value, "on") && !equal_bytes(value, "off") { return false }
     }
     true
 }
@@ -64,49 +71,55 @@ fn propose(key: &[u8], value: &[u8]) -> bool {
     enqueue(key, value)
 }
 
+// Short log entries use the same u16 length prefix as bus.read_string.
+// Build directly in the bounded proposal buffer.
+fn command_string(out: &mut [u8; ..CHANGE], value: &[u8]) {
+    out.push((value.len() >> 8) as u8)
+    out.push(value.len() as u8)
+    out.extend(value)
+}
+
 fn enqueue(key: &[u8], value: &[u8]) -> bool {
     if LIVE.store.len() == 0 || LEADER != LIVE.id || !recent_quorum() || REQUESTS.len() == 64 || !valid_change(key, value) { return false }
     // Reserve room conservatively for other queued insertions.
-    if value.len() != 0 && STATE.len() + REQUESTS.len() >= KEYS && get(key).is_none() { return false }
-    var buf: [u8; >..] = []
-    buf.push(ASSIGN)
-    bus.put_string(&mut buf, key)
-    bus.put_string(&mut buf, value)
+    if value.len() != 0 && IMAGE.entries.len() + REQUESTS.len() >= KEYS && get(key).is_none() { return false }
     var entry: [u8; ..CHANGE] = []
-    entry.extend(&buf)
+    entry.push(ASSIGN)
+    command_string(&mut entry, key)
+    command_string(&mut entry, value)
     REQUESTS.push(entry)
     true
 }
 
 fn restore_control(key: &[u8], value: &[u8]) {
-    let enabled = str.eq(value, "on")
-    if str.eq(key, "control.maintenance") { control.MAINTENANCE = enabled }
+    let enabled = equal_bytes(value, "on")
+    if equal_bytes(key, "control.maintenance") { control.MAINTENANCE = enabled }
     if str.starts_with(key, "control.cordon.") {
         if let Some(i) = config.backend(&key[15..key.len()]) { control.CORDON[i] = enabled }
     }
 }
 
 fn update(key: &[u8], value: &[u8]) {
-    var at = STATE.len()
-    for i in 0..STATE.len() {
-        if str.eq(&STATE[i].key, key) { at = i; break }
+    var at = IMAGE.entries.len()
+    for i in 0..IMAGE.entries.len() {
+        if equal_bytes(&IMAGE.entries[i].key, key) { at = i; break }
     }
     if value.len() == 0 {
-        if at != STATE.len() {
-            let last = STATE.pop().unwrap()
-            if at < STATE.len() { STATE[at] = last }
+        if at != IMAGE.entries.len() {
+            let last = IMAGE.entries.pop().unwrap()
+            if at < IMAGE.entries.len() { IMAGE.entries[at] = last }
         }
         return
     }
-    if at == STATE.len() {
+    if at == IMAGE.entries.len() {
         // Simultaneous proposals can fill the last free slot. All replicas
         // reject the same overflow entry after nonblocking admission.
-        if STATE.len() == KEYS { return }
-        STATE.push(Entry { key: [], value: [] })
-        STATE[at].key.extend(key)
+        if IMAGE.entries.len() == KEYS { return }
+        IMAGE.entries.push(Entry { key: [], value: [] })
+        IMAGE.entries[at].key.extend(key)
     }
-    STATE[at].value.clear()
-    STATE[at].value.extend(value)
+    IMAGE.entries[at].value.clear()
+    IMAGE.entries[at].value.extend(value)
     restore_control(key, value)
 }
 
@@ -131,7 +144,11 @@ fn apply_change(data: &[u8], index: u64) -> Result<(), bytes.Error> {
                 permissions.revision() != base + 1 { return Err(bytes.Error.Tag) }
             COMPACT_NOW = true
         }
+        DEPLOY => return apply_deployment(r.rest(), index),
         ADMISSION => return apply_admission(r.rest(), index),
+        STREAM => return apply_stream_request(&mut r),
+        LUA_LEASE => return apply_lua_lease(&mut r),
+        MEMBERSHIP => return apply_membership(&mut r),
         _ => return Err(bytes.Error.Tag),
     }
     Ok(())
@@ -139,10 +156,11 @@ fn apply_change(data: &[u8], index: u64) -> Result<(), bytes.Error> {
 
 fn restore_checkpoint(data: &[u8]) -> Result<(), bytes.Error> {
     var r = bytes.reader(data)
-    if !str.eq(r.read_bytes(4)?, &VERSION) { return Err(bytes.Error.Tag) }
+    if !equal_bytes(r.read_bytes(4)?, &VERSION) { return Err(bytes.Error.Tag) }
+    restore_membership(&mut r)?
     let keys = r.read_u8()? as usize
     if keys > KEYS { return Err(bytes.Error.Tag) }
-    STATE.clear()
+    IMAGE.entries.clear()
     for _ in 0..keys {
         let key = bus.read_string(&mut r)?
         let value = bus.read_string(&mut r)?
@@ -152,20 +170,29 @@ fn restore_checkpoint(data: &[u8]) -> Result<(), bytes.Error> {
     let size = r.read_u32be()? as usize
     if size != 0 && !restore_permissions(r.read_bytes(size)?) { return Err(bytes.Error.Tag) }
     if coordinated() { restore_admission(&mut r)? }
+    if LIVE.configuration { restore_deployment(&mut r)? }
+    restore_leases(&mut r)?
+    bus.restore_streams(&mut r)?
+    STREAM_LOG_BYTES = 0
     if !r.is_done() { return Err(bytes.Error.Tag) }
     Ok(())
 }
 
 fn checkpoint(buf: &mut [u8; >..]) {
     buf.extend(&VERSION)
-    buf.push(STATE.len() as u8)
-    for i in 0..STATE.len() {
-        bus.put_string(buf, &STATE[i].key)
-        bus.put_string(buf, &STATE[i].value)
+    membership_image(buf)
+    buf.push(IMAGE.entries.len() as u8)
+    for i in 0..IMAGE.entries.len() {
+        bus.put_string(buf, &IMAGE.entries[i].key)
+        bus.put_string(buf, &IMAGE.entries[i].value)
     }
     var size: [u8; 4] = [0; 4]
-    bytes.set_u32be(&mut size, 0, PERMISSION_IMAGE.len() as u32)
+    bytes.set_u32be(&mut size, 0, IMAGE.permissions.len() as u32)
     buf.extend(&size)
-    buf.extend(&PERMISSION_IMAGE)
+    buf.extend(&IMAGE.permissions)
     if coordinated() { admission_image(buf) }
+    if LIVE.configuration { put_deployment(buf) }
+    lease_image(buf)
+    bus.stream_image(buf)
+    STREAM_LOG_BYTES = 0
 }

@@ -239,6 +239,7 @@ async fn operation(var stream: quic.Stream, principal: usize) {
         ResultCode.Empty => await error_frame(&mut stream, 2, "no responders available"),
         ResultCode.Timeout => await error_frame(&mut stream, 2, "request timed out"),
         ResultCode.Slow => await error_frame(&mut stream, 2, "slow consumer"),
+        ResultCode.Unavailable => await error_frame(&mut stream, 2, "stream leader unavailable"),
     }
     let _ = quic.finish(&mut stream)
     quic.close_stream(stream)

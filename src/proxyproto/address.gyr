@@ -1,0 +1,55 @@
+// Strict address literals only. The TLS client uses the same parser as
+// the socket layer to choose the certificate's IP or DNS identity.
+use std.ipaddr.IpAddr
+use std.str
+
+fn v4(s: &[u8]) -> Option<[u8; 4]> {
+    var bytes: [u8; 4] = [0; 4]
+    var it = str.split(s, b'.')
+    for i in 0..4 {
+        let octet = match it.next() { Some(v) => v, None => return None }
+        if octet.len() > 3 || (octet.len() > 1 && octet[0] == b'0') { return None }
+        let v = str.parse_u32(octet).unwrap_or(256)
+        if v > 255 { return None }
+        bytes[i] = v as u8
+    }
+    if it.next().is_some() { None } else { Some(bytes) }
+}
+
+// Parse one side of the optional :: compression marker. A dotted IPv4
+// suffix occupies the last two words of the address.
+fn words(s: &[u8], final: bool, out: &mut [u8; ..16]) -> bool {
+    if s.len() == 0 { return true }
+    var it = str.split(s, b':')
+    while let Some(word) = it.next() {
+        if out.len() == 16 || word.len() == 0 { return false }
+        if final && str.find(word, b'.').is_some() {
+            if out.len() > 12 || it.next().is_some() { return false }
+            let bytes = match v4(word) { Some(b) => b, None => return false }
+            out.extend(&bytes)
+            return true
+        }
+        if word.len() > 4 { return false }
+        let n = match str.parse_hex(word) { Some(v) => v, None => return false }
+        out.push((n >> 8) as u8)
+        out.push(n as u8)
+    }
+    true
+}
+
+pub fn parse_ip(s: &[u8]) -> Option<IpAddr> {
+    if s.len() == 0 || s.len() > 45 { return None }
+    if str.find(s, b':').is_none() {
+        return match v4(s) { Some(bytes) => Some(IpAddr.V4(bytes)), None => None }
+    }
+    var before: [u8; ..16] = []
+    var after: [u8; ..16] = []
+    if let Some(i) = str.find_str(s, "::") {
+        if !words(&s[0..i], false, &mut before) || !words(&s[i + 2..s.len()], true, &mut after) { return None }
+        if before.len() + after.len() >= 16 { return None }
+    } else if !words(s, true, &mut before) || before.len() != 16 { return None }
+    var bytes: [u8; 16] = [0; 16]
+    for i in 0..before.len() { bytes[i] = before[i] }
+    for i in 0..after.len() { bytes[16 - after.len() + i] = after[i] }
+    Some(IpAddr.V6(bytes))
+}

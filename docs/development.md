@@ -1,8 +1,9 @@
 # Developing Rift
 
-The two runtime programs and their shared protocol are Gyr projects.
-The build uses Gyr's bundled libraries and the local
-[component protocol](../components/protocol/src/component_io.gyr).
+The proxy, component worker and database worker are Gyr projects.
+The build uses Gyr's bundled libraries and two local protocols for
+[WebAssembly](../components/protocol/src/component_io.gyr) and
+[database requests](../database/protocol/src/database_io.gyr).
 A Lua file supplies configuration. Web assets are read at compile time.
 Python is used by the independent client and backend test fixtures and
 release tooling.
@@ -20,7 +21,10 @@ release tooling.
 | [listing](../src/listing/listing.gyr), [policy](../src/policy/read.gyr), [queue](../src/queue/queue.gyr) | Status, validation, routing and fair admission |
 | [script](../src/script/script.gyr) and [plugins](../src/plugins/worker.gyr) | Lua ownership and isolated component workers |
 | [components](../components/src/main.gyr) | WebAssembly component interpreter and host imports |
-| [managed](../src/managed/supervisor.gyr) | Process lifetime, local provisioning and backups |
+| [database](../database/src/main.gyr) and [history](../src/history/history.gyr) | SQL sessions, controller ownership, snapshots and player records |
+| [cluster](../src/cluster/cluster.gyr) and [bus](../src/bus/bus.gyr) | Raft, deployment, admission, messaging, services and retained streams |
+| [managed](../src/managed/supervisor.gyr) and [placement](../src/managed/placement.gyr) | Process supervision, provisioning and service groups across hosts |
+| [outbound](../src/outbound/outbound.gyr) and [S3](../src/s3/objects.gyr) | HTTP clients, software downloads and backup mirroring |
 | [admin](../src/admin/admin.gyr), [web](../src/web/web.gyr), [stats](../src/stats/stats.gyr) | Operator API, dashboard, CLI and metrics |
 
 The session owns one client stream and one active backend stream. A
@@ -62,8 +66,8 @@ goes through the [player directory](../src/players/players.gyr).
 
 ## Build and test
 
-Follow [installation](install.md) for the compiler. To run every local
-test, provide OpenSSL and a Python 3.11+ virtual environment.
+Follow [installation](install.md) for the compiler. The standard suites
+use Git, OpenSSL and a Python 3.11+ virtual environment.
 
 ```sh
 python3 -m venv .venv
@@ -73,15 +77,18 @@ make fmt-check docs-check check test quic
 
 | Command | Scope |
 | --- | --- |
-| `make check` | Check the proxy and component projects against their lockfiles |
+| `make check` | Check all three programs against their lockfiles |
 | `make unit` | Gyr tests in `tests` and all module test directories under `src` |
 | `make wire` | Independent local peers, Lua and Wasm guests, forwarding, packet conversion, operator APIs, process supervision and recovery |
 | `make matrix` | All 1,722 cross-version sessions, including terrain sections, biome palettes, heightmaps and lighting |
-| `make quic` | Mutual TLS, QUIC clients, Raft failover, reservations, snapshots, replicated permissions and [remote game startup](managed-peers.md) |
+| `make quic` | Mutual TLS, Raft membership and recovery, shared settings, streams, jobs, permissions, remote decisions and [remote game startup](managed-peers.md) |
+| `make capacity` | Run four local replicas through large checkpoints, leader changes and restarts. Run separately from timing-sensitive suites |
+| `make dashboard` | Use Node.js 24 and npm to exercise the proxy's embedded operator and status pages in jsdom |
+| `make sdk` | Build and run the [C](plugins-c.md), [Go](plugins-go.md) and [Rust](plugins-rust.md) examples with their guest toolchains. Select one with `make sdk-c`, `make sdk-go` or `make sdk-rust` |
 | `make docs-check` | Check relative links and headings against the set of files in a distribution |
 | `make stress` | Keep 1,024 concurrent players online, reject excess connections and reuse every name in the next wave |
 | `make integration` | Two real Pumpkin processes, eight client versions and four simultaneous players switching servers and recovering from a crash |
-| `make fmt` | Apply the pinned Gyr formatter to both programs and the native tests |
+| `make fmt` | Apply the pinned Gyr formatter to all Gyr projects and the native tests |
 
 For a shorter cycle after `make build`, pass one or more suite names.
 
@@ -90,6 +97,42 @@ make unit SUITES=src/translate/routing/tests
 python3 scripts/test.py --binary ./rift --only proxy operations network_gyr_preflight
 .venv/bin/python scripts/test.py --binary ./rift --quic --only cluster_gyr
 ```
+
+### Optional service tests
+
+The [installer tests](../tests/templates_gyr.py) normally use local catalogs.
+To check provider API changes, fetch a release published by Paper, Folia,
+Mojang, Purpur and Fabric. This downloads several hundred MiB to a temporary
+directory, checks the recorded sizes and digests, and verifies the jar contents
+without running any downloaded code. Use the same dependencies as `make quic`.
+
+```sh
+.venv/bin/python tests/templates_gyr.py --binary ./rift --live-version 26.3
+```
+
+The standard wire tests use SQLite and an independent local S3 fixture.
+For a real S3-compatible service, supply a SeaweedFS executable to the
+[S3 harness](../tests/s3_seaweed.py). It runs in a temporary directory
+and checks multipart upload and remote-only restore.
+
+```sh
+.venv/bin/python tests/s3_seaweed.py --binary ./rift --weed /path/to/weed
+```
+
+Use **empty, disposable databases** for the [SQL tests](../tests/database_gyr.py).
+These tests replace data and test ownership, standby takeover and portable
+copies. Set `RIFT_TEST_POSTGRES_URL` and `RIFT_TEST_MARIADB_URL` for the
+selected drivers and optionally `RIFT_TEST_DATABASE_CA` for a test CA
+bundle. See [database connection settings](database.md).
+
+```sh
+.venv/bin/python tests/database_gyr.py --binary ./rift --postgres --mariadb
+```
+
+See the [Java network API](network-java.md) and [permission adapters](permissions-backends.md)
+for their own build tools and live integration checks.
+
+### Protocol matrix
 
 The [wire matrix](../tests/translate_matrix.py) uses a separate socket for
 each endpoint and independently recorded [vanilla registries](../tests/fixtures/README.md#world-registries).
@@ -179,8 +222,11 @@ smaller set of files. Use the locked Make targets for routine testing.
 ```sh
 make toolchain
 compiler="build/.gyr-$(cat gyr.version)/bin/gyr"
+export GYR_STD="$PWD/build/.rift-std/std"
 "$compiler" build --release -o rift .
 "$compiler" build --release -o rift-component components
+"$compiler" build --release -o rift-database database
+unset GYR_STD
 make check test
 ```
 
@@ -193,7 +239,8 @@ make package source
 
 Choose the host suffix that matches your platform. The verifier checks the
 archive hash, file list, file modes, every bundled source file against
-the checkout, both executable formats and the embedded version. On
+the checkout, the three executable formats and the embedded version. On
 the native host it starts the extracted CLI from another working directory,
-initializes and validates a configuration, and checks a Wasm component.
+initializes and validates a configuration, then checks a Wasm component
+and SQLite together. On Unix it repeats that check through a symlink.
 The release workflow also exercises the Windows package on a Windows runner.

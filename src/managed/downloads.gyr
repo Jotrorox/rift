@@ -1,0 +1,185 @@
+// The installer owns these buffers. Keep catalog documents bounded and
+// stream artifacts directly into the private file while hashing each byte.
+use crypto.sha1
+use crypto.sha256
+use exec.full.with_timeout
+use fmt
+use hal.host.Errno
+use hal.timer
+use http
+use os.file
+use outbound
+use str
+use stream.Stream
+
+const JAR_LIMIT: usize = 512 * 1024 * 1024
+const METADATA_LIMIT: usize = 8 * 1024 * 1024
+static var DOCUMENT: [u8; METADATA_LIMIT] = [0; METADATA_LIMIT]
+static var DOCUMENT_SIZE: usize = 0
+static var DOWNLOAD_BUFFER: [u8; 65536] = [0; 65536]
+static var HEAD_BYTES: [u8; 16384] = [0; 16384]
+const REQUEST_HEADERS: &[u8] = "User-Agent: Rift/1.0.0-gyr (+https://github.com/Jotrorox/rift)\r\nConnection: close\r\nAccept-Encoding: identity\r\n"
+const JSON_HEADERS: &[u8] = "User-Agent: Rift/1.0.0-gyr (+https://github.com/Jotrorox/rift)\r\nConnection: close\r\nAccept-Encoding: identity\r\nAccept: application/json\r\n"
+
+struct Payload {
+    hash: sha256.Soft,
+    legacy: sha1.Sha1,
+    need_legacy: bool,
+    size: usize,
+    location: [u8; ..2048],
+}
+
+fn payload(legacy: bool) -> Payload {
+    Payload { hash: sha256.new(), legacy: sha1.new(), need_legacy: legacy, size: 0, location: [] }
+}
+
+fn redirect(base: &outbound.Url, location: &[u8]) -> Option<outbound.Url> {
+    if location.len() == 0 { return None }
+    var bytes: [u8; >..] = []
+    if !str.starts_with(location, "https://") && !str.starts_with(location, "http://") {
+        bytes.extend(if base.secure { "https:" } else { "http:" })
+        if !str.starts_with(location, "//") {
+            bytes.extend("//")
+            bytes.extend(&base.authority)
+            if location[0] != b'/' {
+                let query = str.find(&base.path, b'?').unwrap_or(base.path.len())
+                var end = query
+                if location[0] != b'?' {
+                    if str.find(location, b':').is_some() { return None }
+                    while end > 0 && base.path[end - 1] != b'/' { end -= 1 }
+                }
+                bytes.extend(&base.path[0..end])
+            }
+        }
+    }
+    bytes.extend(location)
+    if let Some(target) = outbound.parse(&bytes) {
+        if !base.secure || target.secure { return Some(target) }
+    }
+    None
+}
+
+fn read_redirect(h: &http.MessageHead, p: &mut Payload) -> Result<(), Errno> {
+    let dest = http.get(&h.headers, "location").unwrap_or("")
+    if dest.len() == 0 || dest.len() > 2048 { return Err(install_failed("invalid software redirect")) }
+    p.location.extend(dest)
+    Ok(())
+}
+
+async fn read_download<T: Stream>(s: &mut T, u: &outbound.Url, target: Option<&mut file.File>, p: &mut Payload) -> Result<(), Errno> {
+    let artifact = target.is_some()
+    let headers = if artifact { REQUEST_HEADERS } else { JSON_HEADERS }
+    if (await http.request_head(s, http.Get, &u.authority, &u.path, "", headers, Some(0))).is_err() {
+        return Err(install_failed("could not write software request"))
+    }
+    var reader = http.reader()
+    let head = match await http.read_response_head(s, &mut reader, &mut HEAD_BYTES) {
+        Ok(h) => h,
+        Err(_) => return Err(install_failed("invalid HTTP response from software provider")),
+    }
+    match head.status {
+        301 | 302 | 303 | 307 | 308 => return read_redirect(&head, p),
+        200 => {}
+        _ => {
+            let msg = fmt.text(n = 64, "software provider returned HTTP {}", head.status)
+            return Err(install_failed(msg.bytes()))
+        }
+    }
+    if let Some(encoding) = http.get(&head.headers, "content-encoding") {
+        if !str.eq_ignore_case(encoding, "identity") { return Err(install_failed("unexpected HTTP content encoding")) }
+    }
+    let limit = if artifact { JAR_LIMIT } else { METADATA_LIMIT }
+    if head.content_length.unwrap_or(0) > limit { return Err(install_failed("software response exceeds the size limit")) }
+    var batch: usize = 0
+    loop {
+        let n = match await http.read_body(s, &mut reader, &mut DOWNLOAD_BUFFER) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return Err(install_failed("incomplete software response")),
+        }
+        if n > limit - p.size { return Err(install_failed("software response exceeds the size limit")) }
+        let block = &DOWNLOAD_BUFFER[0..n]
+        if let Some(f) = target {
+            file.write(f, block)?
+            sha256.update(&mut p.hash, block)
+        } else {
+            for j, b in block { DOCUMENT[p.size + j] = b }
+        }
+        if p.need_legacy { sha1.update(&mut p.legacy, block) }
+        p.size += n
+        batch += n
+        if batch >= 262144 {
+            if install_stopped() { return Err(STOPPED) }
+            batch = 0
+            await timer.after(1.ms())
+        }
+    }
+    if p.size == 0 { return Err(install_failed("empty software response")) }
+    Ok(())
+}
+
+async fn get_once(u: &outbound.Url, target: Option<&mut file.File>, p: &mut Payload) -> Result<(), Errno> {
+    let raw = match await with_timeout(15.s(), outbound.dial(u)) {
+        Ok(Ok(s)) => s,
+        Ok(Err(_)) | Err(_) => return Err(install_failed("cannot connect to the software provider")),
+    }
+    if u.secure {
+        let cfg = outbound.trust(u)
+        var s = match await with_timeout(15.s(), outbound.encrypt(raw, &cfg)) {
+            Ok(Ok(c)) => c,
+            Ok(Err(_)) | Err(_) => return Err(install_failed("cannot verify the software provider TLS connection")),
+        }
+        let result = await read_download(&mut s, u, target, p)
+        s.close()
+        result
+    } else {
+        var s = raw
+        let result = await read_download(&mut s, u, target, p)
+        s.close()
+        result
+    }
+}
+
+async fn http_fetch(url: &[u8], target: Option<&mut file.File>, p: &mut Payload) -> Result<(), Errno> {
+    var u = match outbound.parse(url) {
+        Some(parsed) => parsed,
+        None => return Err(install_failed("invalid software download URL")),
+    }
+    for _ in 0..6 {
+        p.location.clear()
+        await get_once(&u, target, p)?
+        if p.location.len() == 0 { return Ok(()) }
+        u = match redirect(&u, &p.location) {
+            Some(next) => next,
+            None => return Err(install_failed("insecure or invalid software redirect")),
+        }
+    }
+    Err(install_failed("too many software redirects"))
+}
+
+async fn cancel_fetch() {
+    while !install_stopped() { await timer.after(50.ms()) }
+}
+
+// The losing select arm closes its TCP stream and TLS slot. The file is
+// owned by the caller so interrupted downloads can still be cleaned up.
+async fn get_software(url: &[u8], target: Option<&mut file.File>, p: &mut Payload) -> Result<(), Errno> {
+    if install_stopped() { return Err(STOPPED) }
+    select {
+        result = http_fetch(url, target, p) => result,
+        _ = cancel_fetch() => Err(STOPPED),
+    }
+}
+
+async fn metadata_request(url: &[u8], expected: &[u8]) -> Result<(), Errno> {
+    var p = payload(expected.len() != 0)
+    match await with_timeout(30.s(), get_software(url, None, &mut p)) {
+        Err(_) => return Err(install_failed("software catalog timed out")),
+        Ok(result) => result?,
+    }
+    DOCUMENT_SIZE = p.size
+    if p.need_legacy && !str.eq_ignore_case(expected, &hex_digest(&sha1.finish(&mut p.legacy))) {
+        return Err(install_failed("Minecraft version metadata digest mismatch"))
+    }
+    Ok(())
+}

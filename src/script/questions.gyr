@@ -7,7 +7,7 @@ use plugins
 use exec.event
 use players
 
-pub enum Ask { Route, Login, Join, Leave, Transfer, Switch, Chat, Command, Kick, Status, Suggest }
+pub enum Ask { Route, Login, Initial, Join, Leave, Transfer, Switch, Chat, Command, Kick, Status, Suggest }
 
 pub struct Question {
     pub ask: Ask,
@@ -40,6 +40,7 @@ const FAILURE: Answer = Answer { failed: true, ..NO_ANSWER }
 static var ASKS: [Slot; SLOTS] = [Slot { state: FREE, turn: 0, who: 0, q: NO_QUESTION, player: config.NONE, target: config.NONE, line: [], a: NO_ANSWER }; SLOTS]
 static var TURN: u64 = 0
 static var WAITING: u32 = 0
+static var LIVE_HOOKS: [usize; EVENTS] = [0; EVENTS]
 
 fn free_slot() -> usize {
     for i in 0..SLOTS { if ASKS[i].state == FREE { return i } }
@@ -77,23 +78,11 @@ fn submit(i: usize, q: Question, player: usize, target: usize, line: &[u8]) {
     event.wake_set(OWNER)
 }
 
-async fn enqueue(q: Question, player: usize, target: usize, line: &[u8]) -> Answer {
-    if OWNER == 0 || q.listener >= config.NLISTENERS || line.len() > 2048 { return FAILURE }
-    var i = free_slot()
-    while i == SLOTS {
-        WAITING |= event.me()
-        await event.pending()
-        i = free_slot()
-    }
-    let guard = Reservation { slot: i }
-    submit(i, q, player, target, line)
-    while ASKS[i].state != ANSWERED { await event.pending() }
-    let a = ASKS[i].a
-    close(guard)
-    if a.failed || (a.handled && (q.ask != Ask.Login || a.backend == config.NONE)) { return a }
-    let kind = match q.ask {
+fn event_for(ask: Ask) -> usize {
+    match ask {
         Ask.Route => ROUTE,
         Ask.Login => LOGIN,
+        Ask.Initial => INITIAL,
         Ask.Join => JOIN,
         Ask.Leave => LEAVE,
         Ask.Transfer => TRANSFER,
@@ -101,22 +90,58 @@ async fn enqueue(q: Question, player: usize, target: usize, line: &[u8]) -> Answ
         Ask.Kick => KICK,
         Ask.Chat => CHAT,
         Ask.Command => COMMAND,
-        Ask.Status | Ask.Suggest => return FAILURE,
+        Ask.Status | Ask.Suggest => EVENTS,
     }
-    if !plugins.enabled(kind) && !(kind == LOGIN && plugins.enabled(INITIAL)) && !(kind == COMMAND && plugins.enabled(CHAT)) { return a }
-    let ctx = plugins.Context {
-        kind: kind, slot: player, listener: q.listener, protocol: q.protocol,
-        name: &q.name, uuid: &q.uuid, host: &q.host, ip: &q.ip,
-        target: if a.backend != config.NONE { a.backend } else { target }, line: line,
+}
+
+async fn enqueue(q: Question, player: usize, target: usize, line: &[u8]) -> Answer {
+    let kind = event_for(q.ask)
+    if kind == EVENTS || OWNER == 0 || q.listener >= config.NLISTENERS || line.len() > 2048 { return FAILURE }
+    var a = NO_ANSWER
+    if LIVE_HOOKS[kind] != 0 || kind == COMMAND {
+        var i = free_slot()
+        while i == SLOTS {
+            WAITING |= event.me()
+            await event.pending()
+            i = free_slot()
+        }
+        let guard = Reservation { slot: i }
+        submit(i, q, player, target, line)
+        while ASKS[i].state != ANSWERED { await event.pending() }
+        a = ASKS[i].a
+        close(guard)
+        // Choosing a destination cannot bypass an admission check.
+        let redirected = a.backend != config.NONE && (kind == LOGIN || kind == TRANSFER)
+        if a.failed || (a.handled && !redirected) { return a }
     }
-    let result = await plugins.dispatch(&ctx)
-    if !result.failed && !result.handled { return a }
-    Answer { failed: result.failed, handled: result.handled, backend: result.backend, text: result.text }
+    let to = if a.backend != config.NONE { a.backend } else { target }
+    if plugins.enabled(kind) || (kind == COMMAND && plugins.enabled(CHAT)) {
+        let ctx = plugins.Context {
+            kind: kind, slot: player, listener: q.listener, protocol: q.protocol,
+            name: &q.name, uuid: &q.uuid, host: &q.host, ip: &q.ip,
+            target: to, line: line,
+        }
+        let result = await plugins.dispatch(&ctx)
+        if result.failed || result.handled {
+            return Answer { failed: result.failed, handled: result.handled, backend: result.backend, text: result.text }
+        }
+    }
+    // No interpreter reservation or component request spans a network wait.
+    if remote_enabled(kind) {
+        let result = await remote_decision(kind, player, to, line)
+        if result.failed || result.handled { return result }
+    }
+    a
 }
 
 pub async fn ask(q: Question) -> Answer { await enqueue(q, config.NONE, config.NONE, "") }
 
-pub async fn login(q: Question, backend: usize) -> Answer { await enqueue(q, config.NONE, backend, "") }
+// Complete admission before letting any initial-server hook select a world.
+pub async fn login(player: usize, backend: usize) -> Answer {
+    let a = await hook(Ask.Login, player, backend, "")
+    if a.failed || a.handled { return a }
+    await hook(Ask.Initial, player, backend, "")
+}
 
 pub async fn hook(ask: Ask, player: usize, backend: usize, line: &[u8]) -> Answer {
     if player >= players.limit() || !players.SLOTS[player].active { return FAILURE }

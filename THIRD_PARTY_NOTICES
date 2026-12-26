@@ -1,6 +1,10 @@
 Rift includes software from the Gyr standard library and the bundled
-Lua, QUIC, Raft and WebAssembly libraries. The compiler source revision
-is recorded in gyr.version.
+Lua, QUIC, Raft, WebAssembly, SQLite, PostgreSQL and MySQL libraries.
+The compiler source revision is recorded in gyr.version.
+
+The optional Java companion ships the Gradle wrapper under the Apache
+License, Version 2.0. Its license is included as META-INF/LICENSE inside
+java/gradle/wrapper/gradle-wrapper.jar.
 
 Gyr
 https://github.com/Jotrorox/gyr

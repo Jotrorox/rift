@@ -117,7 +117,8 @@ fn fail(out: &mut [u8; >..], message: &[u8]) -> bool {
 fn authorized(actor: &[u8], server: &[u8], a: &Args) -> bool {
     if actor.len() == 0 { return true }
     if is(a, 0, "import") || is(a, 0, "export") { return false }
-    var key: [u8; >..] = []
+    // At most the 1024-byte input plus the namespace and separators.
+    var key: [u8; ..1040] = []
     key.extend("rift.perms.")
     if a.spans.len() == 0 { key.extend("help") } else { key.extend(arg(a, 0)) }
     if is(a, 0, "user") || is(a, 0, "group") || is(a, 0, "track") {

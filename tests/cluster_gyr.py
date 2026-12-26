@@ -20,14 +20,14 @@ from minecraft import ROOT
 from proxy import Backend, Player, offline
 
 
-async def eventually(call, predicate, timeout=12):
+async def eventually(call, predicate, timeout=12, *, interval=.05):
     until = time.monotonic() + timeout
     value = None
     while time.monotonic() < until:
         value = call()
         if predicate(value):
             return value
-        await asyncio.sleep(.05)
+        await asyncio.sleep(interval)
     raise AssertionError(f"condition not met, last value {value!r}")
 
 
@@ -363,6 +363,14 @@ async def shared_queues(nodes, lobby, games):
         await queues_ready(nodes, 3, 1)
         second.command("queue games")
         assert b"position 2" in second.message()
+        # Ask the player's own proxy as soon as its committed count reaches
+        # two. Waiting for the other members can hide a one-tick window where
+        # the ticket is still considered pending and gets counted twice.
+        await eventually(lambda: c.command("cluster"), lambda s: s["queues"]["waiting"] == 2,
+                         timeout=5, interval=0)
+        second.command("queue")
+        immediate = second.message()
+        assert b"position 1" in immediate, immediate
         await queues_ready(nodes, 3, 2)
         second.command("queue")
         assert b"position 1" in second.message()

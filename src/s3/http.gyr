@@ -1,0 +1,180 @@
+// The managed backup worker serializes all object-store operations. Bodies
+// are streamed in bounded blocks, including individual multipart PUTs.
+use control
+use crypto.sha256
+use exec.full.with_timeout
+use hal.timer
+use http
+use os.file
+use outbound
+use stream.Stream
+
+pub enum Error { Connect, Transport, Rejected, Timeout, Interrupted, File, Limit, Response, Clock }
+
+pub fn explain(e: Error) -> &[u8] {
+    match e {
+        Error.Connect => "S3 connection or certificate validation failed",
+        Error.Transport => "S3 connection closed or invalid HTTP response",
+        Error.Rejected => "S3 request rejected",
+        Error.Timeout => "S3 request timed out",
+        Error.Interrupted => "S3 operation interrupted by shutdown",
+        Error.File => "S3 transfer failed to read or write the local file",
+        Error.Limit => "S3 response or object exceeds the configured limit",
+        Error.Response => "unexpected S3 response",
+        Error.Clock => "cannot format the current UTC time",
+    }
+}
+
+pub static var STATUS: u16 = 0
+const CHUNK: usize = 65536
+const PAGE: usize = 1048576
+static var BUFFER: [u8; CHUNK] = [0; CHUNK]
+
+struct Scratch {
+    response: [u8; ..PAGE],
+    etag: [u8; ..128],
+    scan: Listing,
+    xml: [u8; ..MANIFEST],
+}
+static var SCRATCH: Scratch = Scratch { response: [], etag: [], scan: Listing { objects: [] }, xml: [] }
+
+struct Request {
+    method: http.Method, target: &[u8], headers: &[u8], body: &[u8],
+    offset: u64, size: usize, limit: u64,
+}
+
+async fn part_digest(f: &file.File, offset: u64, size: usize) -> Result<[u8; 32], Error> {
+    var hash = sha256.new()
+    var pos: usize = 0
+    while pos < size {
+        let n = CHUNK.min(size - pos)
+        if file.read_exact_at(f, &mut BUFFER[0..n], offset + pos as u64).is_err() { return Err(Error.File) }
+        sha256.update(&mut hash, &BUFFER[0..n])
+        pos += n
+        if pos % (4 * CHUNK) == 0 { await timer.after(1.ms()) }
+        if control.DRAINING { return Err(Error.Interrupted) }
+    }
+    Ok(sha256.finish(&mut hash))
+}
+
+async fn write_part<T: Stream>(conn: &mut T, req: &Request, f: &file.File) -> Result<(), Error> {
+    var pos: usize = 0
+    while pos < req.size {
+        let n = CHUNK.min(req.size - pos)
+        if file.read_exact_at(f, &mut BUFFER[0..n], req.offset + pos as u64).is_err() { return Err(Error.File) }
+        if (await conn.write(&BUFFER[0..n])).is_err() { return Err(Error.Transport) }
+        pos += n
+        if pos % (4 * CHUNK) == 0 { await timer.after(1.ms()) }
+        if control.DRAINING { return Err(Error.Interrupted) }
+    }
+    Ok(())
+}
+
+async fn exchange<T: Stream>(conn: &mut T, host: &[u8], req: &Request, archive: Option<&mut file.File>) -> Result<(), Error> {
+    let content: &[u8] = if req.body.len() > 0 { "application/xml" } else { "" }
+    if (await http.request_head(conn, req.method, host, req.target, content, req.headers, Some(req.size))).is_err() {
+        return Err(Error.Transport)
+    }
+    if req.body.len() > 0 {
+        if (await conn.write(req.body)).is_err() { return Err(Error.Transport) }
+    } else if req.size > 0 {
+        if let Some(f) = archive { (await write_part(conn, req, f))? } else { return Err(Error.File) }
+    }
+    var reader = http.reader()
+    var head: [u8; 16384] = [0; 16384]
+    let response = match await http.read_response_head(conn, &mut reader, &mut head) {
+        Ok(v) => v,
+        Err(_) => return Err(Error.Transport),
+    }
+    STATUS = response.status
+    if req.method == http.Delete && STATUS == 404 { return Ok(()) }
+    if STATUS != 200 && !(req.method == http.Delete && STATUS == 204) { return Err(Error.Rejected) }
+    if let Some(etag) = http.get(&response.headers, "etag") {
+        if etag.len() > 128 { return Err(Error.Response) }
+        SCRATCH.etag.extend(etag)
+    }
+    if response.content_length.unwrap_or(0) as u64 > req.limit { return Err(Error.Limit) }
+    var total: u64 = 0
+    var turns: usize = 0
+    loop {
+        let n = match await http.read_body(conn, &mut reader, &mut BUFFER) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return Err(Error.Transport),
+        }
+        total += n as u64
+        if total > req.limit { return Err(Error.Limit) }
+        if req.method == http.Get && archive.is_some() {
+            if let Some(f) = archive {
+                if file.write(f, &BUFFER[0..n]).is_err() { return Err(Error.File) }
+            }
+        } else {
+            if n > PAGE - SCRATCH.response.len() { return Err(Error.Limit) }
+            SCRATCH.response.extend(&BUFFER[0..n])
+        }
+        turns += 1
+        if turns % 16 == 0 { await timer.after(1.ms()) }
+        if control.DRAINING { return Err(Error.Interrupted) }
+    }
+    Ok(())
+}
+
+async fn connection(bucket: &Bucket, req: &Request, archive: Option<&mut file.File>) -> Result<(), Error> {
+    let remote = &bucket.endpoint
+    let raw = match await outbound.dial(remote) { Ok(c) => c, Err(_) => return Err(Error.Connect) }
+    if remote.secure {
+        let cfg = outbound.trust(remote, &bucket.ca)
+        var conn = match await outbound.encrypt(raw, &cfg) { Ok(c) => c, Err(_) => return Err(Error.Connect) }
+        let result = await exchange(&mut conn, &remote.authority, req, archive)
+        await conn.shutdown()
+        conn.close()
+        result
+    } else {
+        var conn = raw
+        let result = await exchange(&mut conn, &remote.authority, req, archive)
+        conn.close()
+        result
+    }
+}
+
+async fn send(bucket: &Bucket, method: http.Method, key: &[u8], query: &[u8], body: &[u8], archive: Option<&mut file.File>,
+    offset: u64, length: usize, limit: u64) -> Result<(), Error> {
+    STATUS = 0
+    SCRATCH.response.clear()
+    SCRATCH.etag.clear()
+    let digest = if length != 0 {
+        match archive {
+            Some(f) => (await part_digest(f, offset, length))?,
+            None => return Err(Error.File),
+        }
+    } else { sha256.digest_of(body) }
+    var target: [u8; ..URI] = []
+    var headers: [u8; ..HEAD] = []
+    if !sign(bucket, method, key, query, &digest, &mut target, &mut headers) { return Err(Error.Clock) }
+    let req = Request {
+        method: method, target: &target, headers: &headers, body: body,
+        offset: offset, size: length + body.len(), limit: limit,
+    }
+    // The losing select arm releases the stream even if the object
+    // service stalls. A multipart abort still gets one second to finish.
+    if control.DRAINING {
+        if method != http.Delete || query.len() == 0 { return Err(Error.Interrupted) }
+        return match await with_timeout(1.s(), connection(bucket, &req, archive)) {
+            Ok(result) => result,
+            Err(_) => Err(Error.Timeout),
+        }
+    }
+    select {
+        result = connection(bucket, &req, archive) => result,
+        _ = timer.after(bucket.timeout_ms.ms()) => Err(Error.Timeout),
+        _ = control.draining() => Err(Error.Interrupted),
+    }
+}
+
+async fn request(bucket: &Bucket, method: http.Method, key: &[u8], query: &[u8], body: &[u8] = "") -> Result<(), Error> {
+    await send(bucket, method, key, query, body, None, 0, 0, PAGE as u64)
+}
+
+pub async fn download(bucket: &Bucket, key: &[u8], out: &mut file.File, limit: u64) -> Result<(), Error> {
+    await send(bucket, http.Get, key, "", "", Some(out), 0, 0, limit)
+}

@@ -13,9 +13,10 @@ for configuration, version aliases and how older clients display newer content.
 
 ## Run locally
 
-An extracted distribution contains `rift` and `rift-component`. Keep them
-together if you use WebAssembly plugins. From a source checkout, first run
-`make build` with Git, Make, a C11 toolchain, Meson and Ninja installed.
+Start with `rift`. The distribution includes two optional Gyr workers.
+Keep `rift-component` beside the proxy for WebAssembly plugins and
+`rift-database` for SQL storage. From a source checkout, first run
+`make build` with Git, Make, a C11 toolchain, Meson, Ninja and `patch` installed.
 The build fetches the [pinned Gyr revision](gyr.version) or uses a local
 checkout containing it. See [installation](docs/install.md) for all targets.
 
@@ -73,9 +74,11 @@ configuration active. Listener changes need a restart.
 | Route traffic and change servers | [Lua configuration](docs/lua.md), [queues](docs/queues.md), [switching](docs/network-protocol.md), [BungeeCord messaging](docs/bungeecord.md) |
 | Admit public traffic | [Authentication](docs/authentication.md), [hardening](docs/hardening.md), [deployment](docs/deployment.md) |
 | Operate the proxy | [Admin CLI](docs/admin.md), [dashboard and HTTP API](docs/http.md), [monitoring](docs/monitoring.md), [operations](docs/operations.md) |
-| Run game processes | [Managed servers and service groups](docs/managed-servers.md), [multiple hosts](docs/managed-peers.md), [backups](docs/backups.md) |
-| Coordinate multiple proxies | [QUIC messaging](docs/messaging.md), [clustering and Raft](docs/clustering.md) |
-| Extend a network | [Permissions](docs/permissions.md), [Lua and Wasm plugins](docs/plugins.md), [WIT interface](wit/rift-plugin.wit) |
+| Run game processes | [Managed servers](docs/managed-servers.md), [Git templates and game downloads](docs/templates.md), [distributed service groups](docs/managed-peers.md) |
+| Keep state and recover worlds | [SQL storage and standby](docs/database.md), [local snapshots](docs/backups.md), [S3](docs/backups.md#mirror-snapshots-to-s3) |
+| Coordinate multiple proxies | [Messaging and replicated streams](docs/messaging.md), [membership and recovery](docs/clustering.md), [shared configuration](docs/cluster-configuration.md) |
+| Extend a network | [Lua services, jobs and leases](docs/host-services.md), [remote policy decisions](docs/remote-decisions.md), [C, Go and Rust plugin SDKs](docs/plugins.md#guest-sdks), [WIT interface](wit/rift-plugin.wit) |
+| Connect backend plugins | [Java client](docs/network-java.md), [permissions](docs/permissions.md), [Paper and Pumpkin adapters](docs/permissions-backends.md) |
 | Customize the client | [Server and tab lists](docs/server-list.md), [text](docs/text.md), [inventory menus](docs/menus.md), [dialogs](docs/dialogs.md) |
 | Build and verify Rift | [Installation](docs/install.md), [architecture and tests](docs/development.md), [performance](docs/performance.md) |
 

@@ -15,7 +15,7 @@ pub const ACTIVATE: u8 = 10
 pub const WORK: u8 = 11
 pub const OUTCOME: u8 = 12
 pub const JOB_LIMIT: usize = 16384
-pub const SIGNATURE: &[u8] = "rift:component/2"
+pub const SIGNATURE: &[u8] = "rift:component/3"
 
 pub const CONTINUE: u8 = 0
 pub const DENY: u8 = 1
@@ -78,6 +78,15 @@ pub const TEXT_RENDER: u8 = 22
 pub const TEXT_PLAIN: u8 = 23
 pub const TEXT_LEGACY: u8 = 24
 pub const SUBMIT_JOB: u8 = 25
+pub const HISTORY_GET: u8 = 26
+pub const HISTORY_SEARCH: u8 = 27
+pub const SET_LANGUAGE: u8 = 28
+pub const PERMISSION_CALL: u8 = 29
+pub const SERVER_CALL: u8 = 30
+pub const BUS_CALL: u8 = 31
+pub const DEFER: u8 = 32
+pub const RESOLVE: u8 = 33
+pub const TEXT_MINI: u8 = 34
 
 pub struct Frame {
     pub data: [u8; 65537],

@@ -146,6 +146,8 @@ health = {
 | [Permissions](permissions.md) | `rift_permissions_ready`, `rift_permissions_replicated`, `rift_permissions_revision`, `rift_permissions_save_failures_total`, `rift_permissions_import_failures_total` | Check `rift admin perms` for synchronization, destination rules and recent edits. |
 | [Messaging](messaging.md) | `rift_bus_queued`, `rift_bus_queue_bytes`, `rift_bus_pending_acks`, `rift_bus_slow_consumers_total`, `rift_bus_dropped_total`, `rift_bus_storage_failed` | Inspect `rift admin bus`, `rift admin bus subscriptions` and `rift admin bus streams`. Check disk space and permissions if storage has failed. |
 | [Cluster](clustering.md) | `rift_cluster_peers_connected`, `rift_cluster_peers`, `rift_cluster_lost_total`, `rift_cluster_raft_enabled`, `rift_cluster_raft_has_leader`, `rift_cluster_raft_ready`, `rift_cluster_raft_applied` | Inspect `rift admin cluster` on each peer. Only expect quorum when replicated state is enabled. |
+| [Configuration](cluster-configuration.md) | `rift_cluster_configuration_index`, `rift_cluster_configuration_installed`, `rift_cluster_configuration_ready` | Compare committed and installed indices on each host. Check `rift admin cluster configuration` for a conflict or rejected reload. |
+| [Durable streams](messaging.md) | `rift_bus_streams_replicated`, `rift_bus_streams_unavailable` | Check the leader and `rift admin bus streams` before retrying a failed publish. |
 | [Replicated queues](queues.md) | `rift_cluster_queue_ready`, `rift_cluster_queue_waiting`, `rift_cluster_queue_reserved` | Check that the local peer is registered and the cluster has quorum. Replicas report shared totals, so summing them can double-count players. |
 
 ## Example queries

@@ -32,7 +32,7 @@ fn event_prefix(out: &mut [u8; >..], slot: usize) {
     out.extend(",\"hostname\":")
     quote(out, config.trim_host(&p.host))
     out.extend(",\"language\":")
-    quote(out, &p.locale)
+    quote(out, players.language(p))
     out.extend(",\"protocol\":")
     str.push_i32(out, p.protocol)
     out.extend(",\"server\":")
@@ -56,7 +56,7 @@ fn enqueue(plugin: usize, menu: bool, data: &[u8]) -> bool {
 }
 
 #[recursive(max_depth = 40)]
-fn as_lua(m: &mut lua.VM, v: json.Value, depth: usize) -> Result<HostValue, lua.Error> {
+pub fn as_lua(m: &mut lua.VM, v: json.Value, depth: usize) -> Result<HostValue, lua.Error> {
     if depth >= 32 { return Ok(HostValue.Nil) }
     if let Some(b) = v.as_bool() { return Ok(HostValue.Bool(b)) }
     if let Some(n) = v.as_i64() { return Ok(HostValue.Integer(n)) }
@@ -67,6 +67,7 @@ fn as_lua(m: &mut lua.VM, v: json.Value, depth: usize) -> Result<HostValue, lua.
     var i: i64 = 0
     var items = v.iter()
     while let Some(item) = items.next() {
+        let mark = lua.value_mark(m)
         let value = as_lua(m, item, depth + 1)?
         if v.is_array() {
             i += 1
@@ -74,6 +75,7 @@ fn as_lua(m: &mut lua.VM, v: json.Value, depth: usize) -> Result<HostValue, lua.
         } else if let Some(key) = item.key().text(&mut ESCAPES) {
             lua.set_field(m, t, key, value)?
         }
+        lua.release_values(m, mark)?
     }
     Ok(t)
 }
@@ -137,6 +139,7 @@ pub fn bind(m: &mut lua.VM, api: HostValue) -> Result<(), lua.Error> {
     lua.set_field(m, text, "render", HostValue.Native(204))?
     lua.set_field(m, text, "plain", HostValue.Native(205))?
     lua.set_field(m, text, "to_legacy", HostValue.Native(206))?
+    lua.set_field(m, text, "to_mini", HostValue.Native(207))?
     lua.set_field(m, api, "text", text)?
     let p = lua.get_field(m, api, "players")?
     if table(m, p) { bind_actions(m, p)? }
@@ -154,7 +157,7 @@ pub fn host(m: &mut lua.VM, req: lua.Request, out: &mut [u8; >..]) -> Result<lua
         let reply = lua.new_string(m, &encoded)?
         return lua.resume_values(m, &[reply], out)
     }
-    if req.id >= 204 && req.id <= 206 {
+    if req.id >= 204 && req.id <= 207 {
         if req.count > 2 { return lua.raise_values(m, "expected text and optional language", out) }
         let reply = convert_text(m, first, second, req.id)?
         if absent(reply) { return lua.raise_values(m, "invalid text, message or language", out) }

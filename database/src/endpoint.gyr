@@ -1,0 +1,61 @@
+// Keep the URL out of the Lua VM, generated server files and diagnostics.
+// Percent decoding happens after splitting URL delimiters. Unknown TLS
+// options are rejected instead of silently weakening the requested policy.
+use database_io.{Start, Backend}
+use encoding.url
+use str
+use str.utf8
+
+struct Login {
+    host: [u8; ..255], port: u16, secure: bool,
+    user: [u8; ..1024], password: [u8; ..1024], db: [u8; ..1024],
+}
+
+fn decoded(raw: &[u8]) -> Option<[u8; ..1024]> {
+    var buf: [u8; 1024] = [0; 1024]
+    let n = match url.decode(raw, &mut buf) { Ok(k) => k, Err(_) => return None }
+    let bytes = &buf[0..n]
+    if str.find(bytes, 0).is_some() || !utf8.valid(bytes) { return None }
+    var out: [u8; ..1024] = []
+    out.extend(bytes)
+    Some(out)
+}
+
+fn valid_host(host: &[u8]) -> bool {
+    if host.len() == 0 || host.len() > 255 { return false }
+    for c in host {
+        if !str.is_alnum(c) && c != b'.' && c != b':' && c != b'-' && c != b'_' { return false }
+    }
+    true
+}
+
+fn endpoint(start: &Start) -> Option<Login> {
+    let settings = &start.settings
+    let u = match url.parse(&start.url) { Ok(v) => v, Err(_) => return None }
+    if !u.has_authority || u.has_fragment || !valid_host(u.host) || u.host[0] == b'*' ||
+        u.path.len() < 2 || u.path[0] != b'/' || str.find(&u.path[1..u.path.len()], b'/').is_some() { return None }
+    let pg = settings.backend == Backend.Postgres
+    if pg {
+        if !str.eq(u.scheme, "postgres") && !str.eq(u.scheme, "postgresql") { return None }
+    } else if !str.eq(u.scheme, "mariadb") && !str.eq(u.scheme, "mysql") { return None }
+    let port: u16 = if u.port.len() == 0 { if pg { 5432 } else { 3306 } } else { url.port_number(&u).unwrap_or(0) }
+    if port == 0 { return None }
+    let (a, b) = str.split_once(u.userinfo, b':').unwrap_or((u.userinfo, ""))
+    let user = match decoded(a) { Some(v) => v, None => return None }
+    let password = match decoded(b) { Some(v) => v, None => return None }
+    var db = match decoded(&u.path[1..u.path.len()]) { Some(v) => v, None => return None }
+    if user.len() == 0 || db.len() == 0 { return None }
+    if !pg && settings.schema.len() != 0 { db = settings.schema }
+    var secure = true
+    if u.has_query {
+        if (pg && str.eq(u.query, "sslmode=disable")) || (!pg && str.eq(u.query, "require_ssl=false")) {
+            secure = false
+        } else if pg {
+            if !str.eq(u.query, "sslmode=verify-full") && !str.eq(u.query, "sslmode=require") { return None }
+        } else if !str.eq(u.query, "require_ssl=true") { return None }
+    }
+    if !secure && settings.ca.len() > 0 { return None }
+    var login = Login { host: [], port: port, secure: secure, user: user, password: password, db: db }
+    login.host.extend(u.host)
+    Some(login)
+}

@@ -1,7 +1,10 @@
 // Two statically allocated tasks alternate as the active interpreter. The
 // other owns a fresh candidate only while a reload is pending. A rejected
 // candidate can neither disturb live Lua closures nor replace their timers.
+use admin
+use cluster
 use config
+use control
 use plugins
 use exec.event
 use fmt
@@ -61,7 +64,13 @@ fn put(m: &mut lua.VM, t: HostValue, name: &[u8], value: &[u8]) -> Result<(), lu
 // publishing state. It shares the startup VM's data stacks.
 pub static var CHECK_ONLY: bool = false
 
+fn staging() -> bool {
+    READY != 0 && cluster.distributed() &&
+        (config.REQUEST == config.Request.Read || config.REQUEST == config.Request.Write)
+}
+
 fn prepare(m: &mut lua.VM, rt: &mut Runtime, check_only: bool) -> bool {
+    let stage = staging()
     config.LAST_ERROR.clear()
     var source: [u8; >..] = []
     var stamp = config.PUBLISHED_STAMP
@@ -84,9 +93,35 @@ fn prepare(m: &mut lua.VM, rt: &mut Runtime, check_only: bool) -> bool {
     }
     output(&out)
     if check_only && valid { return true }
-    if !valid || config.REQUEST == config.Request.Validate {
+    if !valid || config.REQUEST == config.Request.Validate || config.REQUEST == config.Request.Probe || stage {
         revert()
+        if valid && stage && config.REQUEST == config.Request.Read {
+            config.SOURCE.clear()
+            config.SOURCE.extend(&source)
+            config.pending_file(stamp)
+        }
+        if valid && config.REQUEST == config.Request.Probe {
+            var disk: [u8; >..] = []
+            if read_source(&config.PATH, &mut disk).is_none() ||
+                (!cluster.recognized(&disk) && !config.equal(&source, &disk)) {
+                return bad("peer configuration contains an unpublished edit")
+            }
+        }
         return valid
+    }
+    if config.REQUEST == config.Request.Install {
+        var old: [u8; >..] = []
+        if read_source(&config.PATH, &mut old).is_none() || !config.unchanged() || !cluster.may_install(&old, &source) {
+            revert()
+            return bad("local configuration changed or is unknown to the cluster, inspect cluster configuration")
+        }
+        if !config.equal(&source, &old) {
+            if !admin.archive_source(&old) || !config.unchanged() || file.write_atomic_mode(&config.PATH, &source, 0x180).is_err() {
+                revert()
+                return bad("could not archive and install the committed configuration")
+            }
+        }
+        stamp = file.stamp(&config.PATH).unwrap_or(file.Stamp { mtime: 0, size: 0 })
     }
     if config.REQUEST == config.Request.Write && (!config.unchanged() || file.write_atomic_mode(&config.PATH, &source, 0x180).is_err()) {
         revert()
@@ -97,6 +132,7 @@ fn prepare(m: &mut lua.VM, rt: &mut Runtime, check_only: bool) -> bool {
     }
     config.PUBLISHED_STAMP = stamp
     commit(rt)
+    cluster.loaded_source(&source)
     config.REVISION += 1
     true
 }
@@ -114,39 +150,66 @@ fn retire(m: &mut lua.VM) {
 pub async fn run(path: [u8; ..1024]) {
     config.set_path(&path)
     config.WORKERS |= event.me()
-    if !CHECK_ONLY { spawn standby() }
     loop {
         while READY != 0 && (!config.PENDING || OWNER == event.me()) { await event.pending() }
         var vm = lua.create()
-        await worker(&mut vm)
+        var rt = runtime()
+        var ok = prepare(&mut vm, &mut rt, CHECK_ONLY)
+        if READY == 0 && ok && !CHECK_ONLY {
+            let storage: Result<Option<file.File>, lua.Error> = if cluster.is_witness() { Ok(None) } else { open_storage() }
+            match storage {
+                Ok(lock) => if let Err(busy) = spawn standby(lock) {
+                    if let Some(f) = busy.lock { let _ = file.close(f) }
+                    ok = bad("cannot start the standby interpreter")
+                },
+                Err(e) => { ok = bad(&e.message) }
+            }
+        }
+        await worker(&mut vm, &mut rt, ok)
         retire(&mut vm)
         if READY == 2 || CHECK_ONLY { return }
     }
 }
 
-async fn standby() {
+#[pool(1)]
+async fn standby(lock: Option<file.File>) {
     config.WORKERS |= event.me()
-    loop {
-        while !config.PENDING || OWNER == event.me() { await event.pending() }
+    while !control.CLOSING {
+        while !control.CLOSING && (!config.PENDING || OWNER == event.me()) { await event.pending() }
+        if control.CLOSING { break }
         var vm = lua.create()
-        await worker(&mut vm)
+        var rt = runtime()
+        let ok = prepare(&mut vm, &mut rt, false)
+        await worker(&mut vm, &mut rt, ok)
         retire(&mut vm)
     }
+    if let Some(f) = lock { let _ = file.close(f) }
 }
 
-async fn worker(m: &mut lua.VM) {
-    var rt = runtime()
-    var ok = prepare(m, &mut rt, CHECK_ONLY)
-    if READY == 0 && ok {
+async fn worker(m: &mut lua.VM, rt: &mut Runtime, var ok: bool) {
+    if staging() && ok {
+        if await cluster.deploy() {
+            // Keep the caller's ticket open. The standby loop retires this
+            // validation VM and builds a fresh one for atomic publication.
+            config.REQUEST = config.Request.Install
+            return
+        }
+        ok = false
+    }
+    if config.REQUEST == config.Request.Probe { cluster.validated_probe(ok) }
+    if config.REQUEST == config.Request.Install { cluster.installed() }
+    if READY == 0 && ok && !cluster.is_witness() {
         ok = await plugins.start(CHECK_ONLY, &rt.names[0..rt.ncommands], &rt.plugins[0..rt.nplugins])
     }
-    let activate = ok && !CHECK_ONLY && config.REQUEST != config.Request.Validate
+    let activate = ok && !CHECK_ONLY && config.REQUEST != config.Request.Validate && config.REQUEST != config.Request.Probe
     if activate {
         OWNER = event.me()
-        config.observe(0, rt.counts[LOCAL_EVENT] > 0)
-        plugins.augment()
-        plugins.bind(rt.counts[MESSAGE] > 0)
-        presentation.listen()
+        if !cluster.is_witness() {
+            config.observe(0, rt.counts[LOCAL_EVENT] > 0)
+            plugins.augment()
+            plugins.bind(rt.counts[MESSAGE] > 0)
+            presentation.listen()
+        }
         event.wake_set(config.WORKERS)
     }
     if READY == 0 {
@@ -157,10 +220,11 @@ async fn worker(m: &mut lua.VM) {
         config.complete(ok)
     }
     if !activate { return }
-    while OWNER == event.me() {
-        if poll(m, &mut rt) {
+    while OWNER == event.me() && !control.CLOSING {
+        if cluster.is_witness() { await event.pending(); continue }
+        if poll(m, rt) {
             event.wake_set(OWNER)
-        } else if let Some(deadline) = next_deadline(&rt) {
+        } else if let Some(deadline) = next_deadline(rt) {
             let now = clock.monotonic_us()
             if now >= deadline { event.wake_set(OWNER) } else { event.schedule(event.now() +% (deadline - now).min(1000000000) as u32) }
         }

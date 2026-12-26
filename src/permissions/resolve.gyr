@@ -6,9 +6,15 @@ const MAX_ENTRIES: usize = 4096
 const MAX_PATHS: usize = 1024
 struct Path { owner: usize, ctx: Context, exp: u64, depth: usize, hidden: bool }
 struct Entry { owner: usize, index: usize, ctx: Context, exp: u64, rank: usize }
-static var PATHS: [Path; ..MAX_PATHS] = []
-static var BLOCKS: [Path; ..MAX_PATHS] = []
-static var ENTRIES: [Entry; ..MAX_ENTRIES] = []
+// The synchronous resolver and importer reuse bounded storage across calls.
+struct PermissionScratch {
+    paths: [Path; ..MAX_PATHS],
+    blocks: [Path; ..MAX_PATHS],
+    entries: [Entry; ..MAX_ENTRIES],
+    contexts: [Context; ..MAX_EXPANSION],
+    patterns: [Text; ..MAX_EXPANSION],
+}
+static var SCRATCH: PermissionScratch = PermissionScratch { paths: [], blocks: [], entries: [], contexts: [], patterns: [] }
 static var DEPTH: [usize; GROUPS] = [0; GROUPS]
 static var PRIMARY: usize = 0
 static var HIDDEN: bool = false
@@ -52,15 +58,15 @@ fn dominates(a: &Path, b: &Path) -> bool {
 
 fn visit(p: Path, blocking: bool) -> bool {
     if blocking {
-        for i in 0..BLOCKS.len() {
-            if BLOCKS[i].owner == p.owner && subset(&BLOCKS[i].ctx, &p.ctx) { return true }
+        for i in 0..SCRATCH.blocks.len() {
+            if SCRATCH.blocks[i].owner == p.owner && subset(&SCRATCH.blocks[i].ctx, &p.ctx) { return true }
         }
     }
-    for i in 0..PATHS.len() {
-        if dominates(&PATHS[i], &p) { return true }
+    for i in 0..SCRATCH.paths.len() {
+        if dominates(&SCRATCH.paths[i], &p) { return true }
     }
-    if PATHS.len() == MAX_PATHS { return false }
-    PATHS.push(p)
+    if SCRATCH.paths.len() == MAX_PATHS { return false }
+    SCRATCH.paths.push(p)
     true
 }
 
@@ -80,8 +86,8 @@ fn edges(s: &State, parent: &Path, at: u64, blocking: bool) -> bool {
         if n.allow {
             if !visit(p, blocking) { return false }
         } else if !blocking {
-            if BLOCKS.len() == MAX_PATHS { return false }
-            BLOCKS.push(p)
+            if SCRATCH.blocks.len() == MAX_PATHS { return false }
+            SCRATCH.blocks.push(p)
         }
     }
     true
@@ -90,12 +96,12 @@ fn edges(s: &State, parent: &Path, at: u64, blocking: bool) -> bool {
 // Gather all reachable negative edges before excluding any group. A global
 // block excludes every path, a scoped block only paths already so restricted.
 fn walk(s: &State, root: &Path, at: u64, blocking: bool) -> bool {
-    PATHS.clear()
+    SCRATCH.paths.clear()
     if !edges(s, root, at, blocking) { return false }
     if !visit(Path { owner: 0, ctx: GLOBAL, exp: 0, depth: 1, hidden: false }, blocking) { return false }
     var i: usize = 0
-    while i < PATHS.len() {
-        if !edges(s, &PATHS[i], at, blocking) { return false }
+    while i < SCRATCH.paths.len() {
+        if !edges(s, &SCRATCH.paths[i], at, blocking) { return false }
         i += 1
     }
     true
@@ -134,8 +140,8 @@ fn primary(s: &State, owner: usize, at: u64) -> usize {
 
 fn emit(s: &State, p: &Path, rank: usize, at: u64) -> bool {
     if rank != 0 {
-        if ENTRIES.len() == MAX_ENTRIES { return false }
-        ENTRIES.push(Entry { owner: p.owner, index: NO, ctx: p.ctx, exp: p.exp, rank: rank })
+        if SCRATCH.entries.len() == MAX_ENTRIES { return false }
+        SCRATCH.entries.push(Entry { owner: p.owner, index: NO, ctx: p.ctx, exp: p.exp, rank: rank })
     }
     var cursor = first(p.owner)
     while cursor != 0 {
@@ -148,8 +154,8 @@ fn emit(s: &State, p: &Path, rank: usize, at: u64) -> bool {
             if ctx.count == NO { return false }
             continue
         }
-        if ENTRIES.len() == MAX_ENTRIES { return false }
-        ENTRIES.push(Entry { owner: p.owner, index: i, ctx: ctx, exp: expires(p.exp, n.exp), rank: rank })
+        if SCRATCH.entries.len() == MAX_ENTRIES { return false }
+        SCRATCH.entries.push(Entry { owner: p.owner, index: i, ctx: ctx, exp: expires(p.exp, n.exp), rank: rank })
     }
     true
 }
@@ -157,24 +163,24 @@ fn emit(s: &State, p: &Path, rank: usize, at: u64) -> bool {
 fn compile_subject(s: &State, owner: usize, at: u64) -> bool {
     if CACHED && LAST_USER == owner && LAST_TIME == at { return true }
     CACHED = false
-    BLOCKS.clear()
-    ENTRIES.clear()
+    SCRATCH.blocks.clear()
+    SCRATCH.entries.clear()
     let root = Path { owner: owner, ctx: GLOBAL, exp: 0, depth: 0, hidden: false }
     if !walk(s, &root, at, false) { return false }
-    if BLOCKS.len() != 0 && !walk(s, &root, at, true) { return false }
+    if SCRATCH.blocks.len() != 0 && !walk(s, &root, at, true) { return false }
     for i in 0..s.groups.len() { DEPTH[i] = NO }
     // A longer lasting or less restricted path may have arrived after
     // the first one. Remove the earlier duplicate before computing rank.
-    for i in 0..PATHS.len() {
-        for j in i + 1..PATHS.len() {
-            if dominates(&PATHS[j], &PATHS[i]) {
-                PATHS[i].hidden = true
+    for i in 0..SCRATCH.paths.len() {
+        for j in i + 1..SCRATCH.paths.len() {
+            if dominates(&SCRATCH.paths[j], &SCRATCH.paths[i]) {
+                SCRATCH.paths[i].hidden = true
                 break
             }
         }
-        if !PATHS[i].hidden {
-            let g = PATHS[i].owner
-            DEPTH[g] = DEPTH[g].min(PATHS[i].depth)
+        if !SCRATCH.paths[i].hidden {
+            let g = SCRATCH.paths[i].owner
+            DEPTH[g] = DEPTH[g].min(SCRATCH.paths[i].depth)
         }
     }
     PRIMARY = primary(s, owner, at)
@@ -192,17 +198,17 @@ fn compile_subject(s: &State, owner: usize, at: u64) -> bool {
     }
     for rank, g in order {
         var paths: [usize; ..MAX_PATHS] = []
-        for i in 0..PATHS.len() {
-            if PATHS[i].owner != g || PATHS[i].hidden { continue }
+        for i in 0..SCRATCH.paths.len() {
+            if SCRATCH.paths[i].owner != g || SCRATCH.paths[i].hidden { continue }
             var j = paths.len()
             paths.push(i)
-            while j > 0 && str.less(&PATHS[i].ctx.text, &PATHS[paths[j - 1]].ctx.text) {
+            while j > 0 && str.less(&SCRATCH.paths[i].ctx.text, &SCRATCH.paths[paths[j - 1]].ctx.text) {
                 paths[j] = paths[j - 1]
                 j -= 1
             }
             paths[j] = i
         }
-        for i in paths { if !emit(s, &PATHS[i], rank + 1, at) { return false } }
+        for i in paths { if !emit(s, &SCRATCH.paths[i], rank + 1, at) { return false } }
     }
     LAST_USER = owner
     LAST_TIME = at
@@ -234,8 +240,8 @@ fn score(s: &State, e: &Entry, key: &[u8]) -> usize {
 
 fn better(m: &Match, best: &Match) -> bool {
     if m.spec != best.spec { return m.spec > best.spec }
-    let a = &ENTRIES[m.index]
-    let b = &ENTRIES[best.index]
+    let a = &SCRATCH.entries[m.index]
+    let b = &SCRATCH.entries[best.index]
     if a.ctx.count != b.ctx.count { return a.ctx.count > b.ctx.count }
     if a.rank != b.rank { return a.rank < b.rank }
     !m.allow && best.allow
@@ -243,8 +249,8 @@ fn better(m: &Match, best: &Match) -> bool {
 
 fn winner(s: &State, key: &[u8], active: &Context) -> Match {
     var best = UNSET
-    for i in 0..ENTRIES.len() {
-        let e = &ENTRIES[i]
+    for i in 0..SCRATCH.entries.len() {
+        let e = &SCRATCH.entries[i]
         let spec = score(s, e, key)
         if spec == 0 || !subset(&e.ctx, active) { continue }
         let m = Match { index: i, spec: spec, allow: e.index == NO || s.nodes[e.index].allow }
@@ -263,13 +269,13 @@ fn check_in(player: &[u8], key: &[u8], active: &Context, at: u64) -> Option<bool
 
 fn meta_index(s: &State, kind: u8, key: &[u8], active: &Context) -> usize {
     var best = NO
-    for i in 0..ENTRIES.len() {
-        let e = &ENTRIES[i]
+    for i in 0..SCRATCH.entries.len() {
+        let e = &SCRATCH.entries[i]
         if e.index == NO { continue }
         let n = &s.nodes[e.index]
         if n.kind != kind || (kind == META && !str.eq_ignore_case(&n.key, key)) || !subset(&e.ctx, active) { continue }
         if best != NO {
-            let prev = &ENTRIES[best]
+            let prev = &SCRATCH.entries[best]
             let other = &s.nodes[prev.index]
             if n.priority < other.priority { continue }
             if n.priority == other.priority && (e.rank > prev.rank ||
@@ -277,7 +283,7 @@ fn meta_index(s: &State, kind: u8, key: &[u8], active: &Context) -> usize {
         }
         best = i
     }
-    if best == NO { NO } else { ENTRIES[best].index }
+    if best == NO { NO } else { SCRATCH.entries[best].index }
 }
 
 fn metadata(s: &State, key: &[u8], active: &Context) -> Text {
@@ -292,8 +298,8 @@ fn metadata(s: &State, key: &[u8], active: &Context) -> Text {
 }
 
 fn member(s: &State, name: &[u8], active: &Context) -> bool {
-    for i in 0..ENTRIES.len() {
-        let e = &ENTRIES[i]
+    for i in 0..SCRATCH.entries.len() {
+        let e = &SCRATCH.entries[i]
         if e.index == NO && str.eq_ignore_case(&s.groups[e.owner].name, name) && subset(&e.ctx, active) { return true }
     }
     false

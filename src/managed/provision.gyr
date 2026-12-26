@@ -1,8 +1,9 @@
-// Local templates are assembled privately in a fresh sibling directory.
+// Templates are assembled privately in a fresh sibling directory.
 // Publish complete persistent worlds by rename. Only disposable directories
 // bearing their ownership record, or a temporary copy we just made, are
 // candidates for removal.
 use config
+use crypto.sha256
 use fmt
 use hal.host.Errno
 use hal.timer
@@ -11,7 +12,10 @@ use os.file
 use os.path
 use os.sys
 use os.temp
+use policy
 use str
+use str.utf8
+use wire
 
 const INVALID: Errno = Errno { code: sys.EINVAL }
 const STOPPED: Errno = Errno { code: sys.EINTR }
@@ -24,14 +28,15 @@ fn abort_seed(i: usize) -> bool {
 // Shared scratch is used only inside copy_chunk, which never suspends.
 static var CHUNK: [u8; 65536] = [0; 65536]
 
-fn copy_chunk(source: &mut file.File, target: &mut file.File) -> Result<bool, Errno> {
+fn copy_chunk(source: &mut file.File, target: &mut file.File, hash: Option<&mut sha256.Soft>) -> Result<bool, Errno> {
     let n = file.read(source, &mut CHUNK)?
     if n == 0 { return Ok(false) }
+    if let Some(h) = hash { sha256.update(h, &CHUNK[0..n]) }
     file.write(target, &CHUNK[0..n])?
     Ok(true)
 }
 
-async fn copy_asset(i: usize, source: &[u8], target: &[u8]) -> Result<(), Errno> {
+async fn copy_asset(i: usize, source: &[u8], target: &[u8], expected: &[u8] = "") -> Result<(), Errno> {
     var reader = regular(source, sys.O_RDONLY)?
     var writer = match regular(target, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC) {
         Ok(f) => f,
@@ -39,8 +44,9 @@ async fn copy_asset(i: usize, source: &[u8], target: &[u8]) -> Result<(), Errno>
     }
     var result: Result<(), Errno> = Ok(())
     var chunks: usize = 0
+    var hash = sha256.new()
     loop {
-        match copy_chunk(&mut reader, &mut writer) {
+        match copy_chunk(&mut reader, &mut writer, if expected.len() == 0 { None } else { Some(&mut hash) }) {
             Ok(false) => break,
             Ok(true) => {}
             Err(e) => { result = Err(e); break }
@@ -56,6 +62,12 @@ async fn copy_asset(i: usize, source: &[u8], target: &[u8]) -> Result<(), Errno>
     let done = file.close(writer)
     result?
     done?
+    // Verify the exact bytes committed to the new server even if a cached
+    // file was changed between the installer's check and this copy.
+    if expected.len() != 0 && !config.equal(expected, &hex_digest(&sha256.finish(&mut hash))) {
+        record(i, "cached software changed during provisioning")
+        return Err(DAMAGED)
+    }
     let perms = mode?
     // Preserve executable launch scripts without copying suid or group bits.
     file.chmod(target, if perms.mode & 0x49 == 0 { 0x180 } else { 0x1C0 })
@@ -86,8 +98,11 @@ fn validate_source(root: &[u8], destination: &[u8]) -> Result<(), Errno> {
 
 // A pooled worker cannot retain a data-stack slice across suspension.
 // The current layer and leaf paths live in the worker's own backend slot.
-static var FOLDER: [[u8; ..1024]; MAX] = [[]; MAX]
-static var TARGET: [[u8; ..1024]; MAX] = [[]; MAX]
+struct CopyPaths {
+    folder: [u8; ..1024],
+    target: [u8; ..1024],
+}
+static var PATHS: [CopyPaths; MAX] = [CopyPaths { folder: [], target: [] }; MAX]
 
 fn joined_path(out: &mut [u8; ..1024], parent: &[u8], name: &[u8]) -> Result<(), Errno> {
     // POSIX permits backslashes in filenames. os.path treats them as
@@ -127,13 +142,16 @@ async fn copy_tree(i: usize, source: &[u8], target: &[u8]) -> Result<(), Errno> 
             Ok(None) => break,
             Err(e) => { result = Err(e); break }
         }
+        if str.eq_ignore_case(dir.walk_name(&walk), ".rift-source") { continue }
         let src = dir.walk_path(&walk)
         let start = if src[source.len()] == b'/' { source.len() + 1 } else { source.len() }
-        result = joined_path(&mut TARGET[i], target, &src[start..src.len()])
-        if result.is_err() { break }
+        PATHS[i].target = match file_path(target, &src[start..src.len()]) {
+            Ok(p) => p,
+            Err(e) => { result = Err(e); break }
+        }
         result = match entry.kind {
-            dir.Kind.Dir => dir.create_all(&TARGET[i]),
-            dir.Kind.File => await copy_asset(i, src, &TARGET[i]),
+            dir.Kind.Dir => dir.create_all(&PATHS[i].target),
+            dir.Kind.File => await copy_asset(i, src, &PATHS[i].target),
             dir.Kind.Link | dir.Kind.Other => Err(INVALID),
         }
         if result.is_err() { break }
@@ -206,7 +224,7 @@ struct Removal { name: [u8; ..1024], kind: dir.Kind }
 // Removing a child can invalidate the directory position that the walker
 // uses when returning from another subtree. Close the walk before changing
 // anything, then start a new one if there were more than 64 entries.
-fn remove_batch(folder: &[u8], marked: bool) -> Result<bool, Errno> {
+fn remove_batch(folder: &[u8], keep: &[u8]) -> Result<bool, Errno> {
     if file.lstat(folder)?.kind != file.Kind.Dir { return Err(INVALID) }
     var walk = dir.walk_contents_first(folder)?
     var result: Result<(), Errno> = Ok(())
@@ -217,7 +235,7 @@ fn remove_batch(folder: &[u8], marked: bool) -> Result<bool, Errno> {
             Ok(None) => break,
             Err(e) => { result = Err(e); break }
         }
-        if marked && entry.depth == 1 && str.eq(dir.walk_name(&walk), ".rift-instance") { continue }
+        if keep.len() != 0 && entry.depth == 1 && config.equal(dir.walk_name(&walk), keep) { continue }
         var item = Removal { name: [], kind: entry.kind }
         item.name.extend(dir.walk_path(&walk))
         pending.push(item)
@@ -231,7 +249,8 @@ fn remove_batch(folder: &[u8], marked: bool) -> Result<bool, Errno> {
 // Keep the ownership marker until all other entries have been removed
 // so that an interrupted disposable removal can be resumed.
 async fn remove_tree(folder: &[u8], marked: bool) -> Result<(), Errno> {
-    while remove_batch(folder, marked)? { await timer.after(1.ms()) }
+    let keep = if marked { ".rift-instance" } else { "" }
+    while remove_batch(folder, keep)? { await timer.after(1.ms()) }
     if marked { remove_marker(folder)? }
     dir.remove(folder)
 }
@@ -269,8 +288,12 @@ fn properties(i: usize) -> Result<(), Errno> {
         let _ = file.read_to(&name, &mut old)?
     }
     var data: [u8; >..] = []
+    var whitelist = false
+    var secure_profile = false
     var lines = str.lines(&old)
     while let Some(line) = lines.next() {
+        if property(line, "white-list") { whitelist = true }
+        if property(line, "enforce-secure-profile") { secure_profile = true }
         if property(line, "server-port") || property(line, "server-ip") || property(line, "online-mode") ||
             property(line, "prevent-proxy-connections") || d.recipe.map.len() > 0 && property(line, "level-name") { continue }
         data.extend(line)
@@ -279,7 +302,40 @@ fn properties(i: usize) -> Result<(), Errno> {
     let ip = config.host_part(&d.address).unwrap()
     fmt.push(&mut data, "\nserver-ip={}\nserver-port={}\nonline-mode=false\nprevent-proxy-connections=false\n", ip, config.BACKENDS[i].addr.port)
     if d.recipe.map.len() > 0 { data.extend("level-name=world\n") }
+    if package_index(&d.recipe.name) != config.NONE {
+        if !whitelist { data.extend("white-list=false\n") }
+        if !secure_profile && policy.CURRENT.forwarding == policy.Mode.Off { data.extend("enforce-secure-profile=false\n") }
+    }
     file.write_atomic_mode(&name, &data, 0x180)
+}
+
+// Preserve any explicit configuration from template layers. The generated
+// files contain forwarding credentials and belong to this world only.
+fn forwarding_files(i: usize) -> Result<(), Errno> {
+    let k = package_index(&LIVE[i].recipe.name)
+    if k == config.NONE { return Ok(()) }
+    let kind = &ASSETS.packages[k].kind
+    if !config.equal(kind, "paper") && !config.equal(kind, "folia") && !config.equal(kind, "purpur") { return Ok(()) }
+    let dest = &SERVERS[i].workdir
+    let mode = policy.CURRENT.forwarding
+    if mode == policy.Mode.Off { return Ok(()) }
+    var text: [u8; >..] = []
+    let velocity = mode == policy.Mode.Velocity
+    if !velocity {
+        let spigot = file_path(dest, "spigot.yml")?
+        if absent(&spigot) { file.write_atomic_mode(&spigot, "settings:\n  bungeecord: true\n", 0x180)? }
+        if mode == policy.Mode.BungeeCord { return Ok(()) }
+    }
+    let name = file_path(dest, if velocity { "config/paper-global.yml" } else { "plugins/BungeeGuard/config.yml" })?
+    if !absent(&name) { return Ok(()) }
+    if !utf8.valid(&config.SECRET) { return Err(INVALID) }
+    if velocity {
+        fmt.push(&mut text, "proxies:\n  velocity:\n    enabled: true\n    online-mode: {}\n    secret: \"", config.ONLINE)
+    } else { text.extend("allowed-tokens:\n  - \"") }
+    wire.put_escaped(&mut text, &config.SECRET)
+    text.extend("\"\n")
+    dir.create_all(path.dirname(&name))?
+    file.write_atomic_mode(&name, &text, 0x180)
 }
 
 async fn seed(i: usize) -> Result<(), Errno> {
@@ -290,27 +346,32 @@ async fn seed(i: usize) -> Result<(), Errno> {
         if root.len() > 0 { await copy_tree(i, root, dest)? }
     }
     if r.jar.len() > 0 {
-        joined_path(&mut TARGET[i], dest, "server.jar")?
-        await copy_asset(i, &r.jar, &TARGET[i])?
+        PATHS[i].target = file_path(dest, "server.jar")?
+        let k = package_index(&r.name)
+        if k == config.NONE { await copy_asset(i, &r.jar, &PATHS[i].target)? } else {
+            let digest = &ARTIFACTS[package_task(k) - MAX].digest
+            if digest.len() != 64 { return Err(DAMAGED) }
+            await copy_asset(i, &r.jar, &PATHS[i].target, digest)?
+        }
     }
     if r.plugins.len() > 0 {
-        joined_path(&mut FOLDER[i], dest, "plugins")?
-        dir.create_all(&FOLDER[i])?
+        PATHS[i].folder = file_path(dest, "plugins")?
+        dir.create_all(&PATHS[i].folder)?
         var plugins = str.split(&r.plugins, 0)
         while let Some(plugin) = plugins.next() {
             if plugin.len() == 0 { continue }
             let m = file.lstat(plugin)?
             if m.kind == file.Kind.Dir {
-                await copy_tree(i, plugin, &FOLDER[i])?
+                await copy_tree(i, plugin, &PATHS[i].folder)?
             } else {
-                joined_path(&mut TARGET[i], &FOLDER[i], path.basename(plugin))?
-                await copy_asset(i, plugin, &TARGET[i])?
+                PATHS[i].target = file_path(&PATHS[i].folder, path.basename(plugin))?
+                await copy_asset(i, plugin, &PATHS[i].target)?
             }
         }
     }
     if r.map.len() > 0 {
-        joined_path(&mut FOLDER[i], dest, "world")?
-        await copy_tree(i, &r.map, &FOLDER[i])?
+        PATHS[i].folder = file_path(dest, "world")?
+        await copy_tree(i, &r.map, &PATHS[i].folder)?
     }
     finish_seed(i)
 }
@@ -318,6 +379,7 @@ async fn seed(i: usize) -> Result<(), Errno> {
 // Keep the path and marker buffers out of the pooled supervisor frame.
 fn finish_seed(i: usize) -> Result<(), Errno> {
     properties(i)?
+    forwarding_files(i)?
     let dest = &SERVERS[i].workdir
     if LIVE[i].recipe.eula {
         file.write_atomic_mode(&file_path(dest, "eula.txt")?, "eula=true\n", 0x180)?
@@ -352,8 +414,13 @@ async fn provision(i: usize) -> Result<(), Errno> {
         SERVERS[i].workdir = d.directory
         return Ok(())
     }
+    await prepare_assets(i)?
+    if abort_seed(i) { return Err(STOPPED) }
     stage(i, ephemeral)?
-    await seed(i)?
+    COPYING[i] = true
+    let seeded = await seed(i)
+    COPYING[i] = false
+    seeded?
     if abort_seed(i) { return Err(STOPPED) }
     if !ephemeral {
         if !absent(&d.directory) { return Err(CONFLICT) }

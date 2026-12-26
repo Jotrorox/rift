@@ -13,7 +13,7 @@ use os.stdio
 use plugins
 use str
 
-const HELP: &[u8] = "usage: rift admin [--address HOST:PORT] [--token-env NAME] COMMAND\n\n  status | players | servers | groups | metrics [json] | plugins [restart COMPONENT] | audit\n  plugins run COMMAND [args] | plugins http GET ID /PATH | plugins http POST ID /PATH [FILE]\n  maintenance on|off | drain SERVER on|off | reload | shutdown\n  transfer PLAYER SERVER | message PLAYER TEXT | kick PLAYER REASON\n  broadcast TEXT | start SERVER | stop SERVER | restart SERVER\n  console SERVER COMMAND | logs SERVER | create GROUP | remove SERVER\n  backup SERVER | backups [SERVER] | restore SERVER [latest|ID]\n  group start|stop GROUP | perms [COMMAND] | bus [COMMAND] | cluster [COMMAND]\n  config | history | config validate FILE | config save FILE CURRENT_REVISION\n  config rollback REVISION CURRENT_REVISION\n\nThe default address is 127.0.0.1:9091 and the default token variable is RIFT_ADMIN_TOKEN.\n"
+const HELP: &[u8] = "usage: rift admin [--address HOST:PORT] [--token-env NAME] COMMAND\n\n  status | players | servers | groups | metrics [json] | plugins [restart COMPONENT] | audit\n  plugins run COMMAND [args] | plugins http GET ID /PATH | plugins http POST ID /PATH [FILE]\n  maintenance on|off | drain SERVER on|off | reload | shutdown\n  directory [PLAYER | search PREFIX [LIMIT]] | language PLAYER LOCALE|default\n  transfer PLAYER SERVER | message PLAYER TEXT | kick PLAYER REASON\n  broadcast TEXT | start SERVER | stop SERVER | restart SERVER\n  console SERVER COMMAND | logs SERVER | create GROUP [PEER] | remove SERVER\n  templates | sync SOURCE | download TEMPLATE [refresh]\n  backup SERVER [upload [latest|ID] | refresh] | backups [SERVER]\n  restore SERVER [s3] [latest|ID]\n  group start|stop GROUP [PEER] | perms [COMMAND] | bus [COMMAND] | cluster [COMMAND]\n  config | history | config validate FILE | config save FILE CURRENT_REVISION\n  config rollback REVISION CURRENT_REVISION | config adopt REVISION\n\nThe default address is 127.0.0.1:9091 and the default token variable is RIFT_ADMIN_TOKEN.\n"
 
 fn usage_cli() -> i32 { stdio.err(HELP); 2 }
 
@@ -129,7 +129,7 @@ pub async fn cli() -> i32 {
         route.extend(PLUGIN_HTTP)
         route.extend(&id)
         route.extend(&suffix)
-    } else if str.eq(&command_name, "config") && count - index > 1 {
+    } else if str.eq(&command_name, "config") && count - index > 1 && !str.eq(&action, "adopt") {
         var input: [u8; ..MAX_LINE] = []
         if !arg_at(index + 2, &mut input) { return usage_cli() }
         if str.eq(&action, "validate") && count - index == 3 {

@@ -1,6 +1,7 @@
 // A cluster commits one self-contained image, never a command to reevaluate
 // using a follower's clock, local players, or import files.
 use cluster
+use database
 use crypto.sha256
 use encoding.json
 use fmt
@@ -31,6 +32,7 @@ fn encode_replica(s: &State, out: &mut [u8; >..]) {
 pub fn replicated_config(digest: &mut [u8; 32]) -> bool {
     let candidate = &mut STATES[1 - LIVE]
     let active = &STATES[LIVE]
+    if database.permissions() { return bad("cluster permissions require database.permissions = false") }
     if candidate.path.len() != 0 { return bad("cluster permissions cannot use a local permissions.file") }
     if !portable_users(candidate) { return bad("cluster permissions require configured users by UUID") }
     if !active.replicated && active.revision != 0 { return bad("enabling cluster permissions needs a restart") }
@@ -40,6 +42,10 @@ pub fn replicated_config(digest: &mut [u8; 32]) -> bool {
     encode_replica(candidate, &mut definition)
     if definition.len() + HEADER > IMAGE_LIMIT { return bad("permission rules exceed the cluster image limit") }
     write_access(candidate, &mut definition)
+    for i in 0..candidate.report_contexts.len() {
+        definition.push(0)
+        definition.extend(&candidate.report_contexts[i])
+    }
     candidate.baseline = sha256.digest_of(&definition)
     for i in 0..32 { digest[i] = candidate.baseline[i] }
     if active.replicated {
@@ -80,6 +86,7 @@ pub fn install_replica(image: &[u8]) -> bool {
     if !read_state(s, doc) || s.revision <= live.revision || s.log.len() == 0 ||
         s.log[s.log.len() - 1].revision != s.revision || !portable_users(s) { return false }
     for i in 0..live.access.len() { s.access.push(live.access[i]) }
+    s.report_contexts = live.report_contexts
     if !bind_online(s) { return false }
     commit()
     MUTATIONS +%= 1

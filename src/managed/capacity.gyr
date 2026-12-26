@@ -1,0 +1,102 @@
+// Host budgets cover every local managed registration. A cold admission
+// reserves a slot during cooldown, and a retiring child keeps its charge
+// until it has actually stopped. No other proxy can debit this host.
+use config
+use lua
+use lua.HostValue
+
+const MAX_GAME_MB: usize = 16777216
+pub const MAX_HOST_MB: usize = MAX * MAX_GAME_MB
+
+pub struct HostUsage {
+    pub instances: usize,
+    pub allocated_mb: usize,
+    pub instance_limit: usize,
+    pub memory_limit_mb: usize,
+}
+const UNBOUNDED: HostUsage = HostUsage { instances: 0, allocated_mb: 0, instance_limit: 0, memory_limit_mb: 0 }
+static var HOST: HostUsage = UNBOUNDED
+static var NEXT_HOST: HostUsage = UNBOUNDED
+
+fn read_capacity(m: &mut lua.VM, services: HostValue) -> Result<(), lua.Error> {
+    let c = lua.get_field(m, services, "capacity")?
+    if missing(c) { return Ok(()) }
+    fields(m, c, "max_instances memory_mb")?
+    NEXT_HOST.instance_limit = count(m, c, "max_instances", 0, 1, MAX)?
+    NEXT_HOST.memory_limit_mb = count(m, c, "memory_mb", 0, 1, MAX_HOST_MB)?
+    Ok(())
+}
+
+fn read_reservation(m: &mut lua.VM, t: HostValue, d: &mut Spec) -> Result<(), lua.Error> {
+    let heap = if missing(lua.get_field(m, t, "command")?) { count(m, t, "memory_mb", 1024, 128, 1048576)? } else { 0 }
+    let minimum = heap.max(d.limits.memory_mb).max(1)
+    let fallback = if heap == 0 && d.limits.memory_mb == 0 { 1024 } else { minimum }
+    d.reservation_mb = count(m, t, "reservation_mb", fallback, minimum, MAX_GAME_MB)?
+    Ok(())
+}
+
+fn room_on_host(u: HostUsage, mb: usize) -> bool {
+    (u.instance_limit == 0 || u.instances < u.instance_limit) &&
+        (u.memory_limit_mb == 0 || u.allocated_mb + mb <= u.memory_limit_mb)
+}
+
+fn initial_registration(i: usize, d: &Spec) -> bool {
+    let g = d.group
+    // Let the owners place the distributed minimum after discovering
+    // one another's headroom. It need not fit on the first host.
+    g.slots == 0 || !(g.scale && d.place.owner.len() > 0) && i < g.first + g.initial
+}
+
+fn check_capacity() -> Result<(), lua.Error> {
+    if CONFIGURED {
+        if HOST.instance_limit != NEXT_HOST.instance_limit || HOST.memory_limit_mb != NEXT_HOST.memory_limit_mb {
+            return Err(invalid("changing host capacity requires a restart", ""))
+        }
+        return Ok(())
+    }
+    var u = NEXT_HOST
+    for i in 0..config.NBACKENDS {
+        let d = &NEXT[i]
+        if d.name.len() == 0 { continue }
+        let r = SAVED[i]
+        let used = if r.known { r.active || r.removing } else { initial_registration(i, d) }
+        if !used { continue }
+        if !room_on_host(u, d.reservation_mb) {
+            return Err(invalid("initial or saved registrations exceed cluster.services.capacity", &d.name))
+        }
+        u.instances += 1
+        u.allocated_mb += d.reservation_mb
+    }
+    Ok(())
+}
+
+fn charged(i: usize) -> bool {
+    let s = &SERVERS[i]
+    s.active || s.reservations != 0 || s.stopping || s.pid != 0 || s.removing
+}
+
+pub fn host_usage() -> HostUsage {
+    var u = HOST
+    for i in 0..config.NBACKENDS {
+        if owns(i) && charged(i) { u.instances += 1; u.allocated_mb += LIVE[i].reservation_mb }
+    }
+    u
+}
+
+fn within_budget() -> bool {
+    let u = host_usage()
+    (u.instance_limit == 0 || u.instances <= u.instance_limit) &&
+        (u.memory_limit_mb == 0 || u.allocated_mb <= u.memory_limit_mb)
+}
+
+fn fits_host(i: usize) -> bool {
+    if HOST.instance_limit == 0 && HOST.memory_limit_mb == 0 || charged(i) { return true }
+    room_on_host(host_usage(), LIVE[i].reservation_mb)
+}
+
+pub fn service_usage(i: usize, u: HostUsage) { REMOTE[i].usage = u }
+
+fn owner_usage(i: usize) -> HostUsage {
+    if owns(i) { return host_usage() }
+    if remote_status(i) > UNEXPORTED { REMOTE[i].usage } else { UNBOUNDED }
+}

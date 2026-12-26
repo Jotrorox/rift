@@ -115,7 +115,7 @@ fn tab_line(out: &mut [u8; >..], p: &players.Player, source: &[u8], total: usize
         value.push(source[i])
         i += 1
     }
-    put_text(out, &value, p.protocol, p.protocol >= 765, &p.locale)
+    put_text(out, &value, p.protocol, p.protocol >= 765, players.language(p))
 }
 
 fn blank_header(c: &mut link.Link, protocol: i32) -> Result<(), link.Fault> {
@@ -219,7 +219,7 @@ fn update_player(c: &mut link.Link, viewer: &players.Player, name: &[u8], props:
         }
     }
     packet.push(if display.len() > 0 { 1 } else { 0 })
-    if display.len() > 0 { put_text(&mut packet, display, protocol, protocol >= 765, &viewer.locale) }
+    if display.len() > 0 { put_text(&mut packet, display, protocol, protocol >= 765, players.language(viewer)) }
     if ordered { wire.put_varint(&mut packet, weight) }
     if add && protocol >= 759 && protocol < 761 { packet.push(0) } // no chat key
     link.queue(c, &packet)
@@ -249,7 +249,7 @@ fn shared_group(cfg: &Settings, a: usize, b: usize) -> bool {
     false
 }
 
-fn sync_entry(slot: usize, c: &mut link.Link, uuid: &[u8; 16], name: &[u8], server: &[u8], props: &[u8], elsewhere: bool) -> Result<(), link.Fault> {
+fn sync_entry(slot: usize, c: &mut link.Link, uuid: &[u8; 16], name: &[u8], server: &[u8], profile_slot: usize, elsewhere: bool) -> Result<(), link.Fault> {
     let viewer = &players.SLOTS[slot]
     let cfg = &CONFIGS[CURRENT]
     if !elsewhere && !cfg.tabs.all || !visible(viewer, name, server) { return Ok(()) }
@@ -269,6 +269,9 @@ fn sync_entry(slot: usize, c: &mut link.Link, uuid: &[u8; 16], name: &[u8], serv
     let order: u64 = if viewer.protocol >= 768 { (weight as u32 as u64) << 1 } else { 0 }
     let hash: u64 = if display.len() == 0 { 0 } else { (str.hash(&display) ^ order) | 1 }
     if add || e.display != hash {
+        // Only new entries carry a profile. Avoid reading skin data for
+        // every viewer on a display-only refresh.
+        let props: &[u8] = if add { players.properties(profile_slot) } else { "" }
         update_player(c, viewer, name, props, uuid, add, &display, weight)?
         e.display = hash
     }
@@ -286,7 +289,7 @@ fn sync_roster(slot: usize, c: &mut link.Link) -> Result<(), link.Fault> {
             let p = &players.SLOTS[i]
             if !p.joined { continue }
             let elsewhere = p.backend != viewer.backend && (cfg.tabs.network || shared_group(cfg, viewer.backend, p.backend))
-            sync_entry(slot, c, &p.uuid, &p.name, &config.BACKENDS[p.backend].name, &SKINS[i], elsewhere)?
+            sync_entry(slot, c, &p.uuid, &p.name, &config.BACKENDS[p.backend].name, i, elsewhere)?
         }
         for i in 0..cluster.count() {
             if let Some(p) = cluster.remote(i) {
@@ -295,7 +298,7 @@ fn sync_roster(slot: usize, c: &mut link.Link) -> Result<(), link.Fault> {
                 if !same && cfg.tabs.group {
                     if let Some(at) = config.backend(&p.backend) { elsewhere = shared_group(cfg, viewer.backend, at) }
                 }
-                sync_entry(slot, c, &p.uuid, &p.name, &p.backend, "", elsewhere)?
+                sync_entry(slot, c, &p.uuid, &p.name, &p.backend, config.NONE, elsewhere)?
             }
         }
     }
@@ -380,5 +383,4 @@ pub fn leave(slot: usize) {
     switched(slot)
     free_custom(slot)
     forget_bars(slot, true)
-    SKINS[slot].clear()
 }

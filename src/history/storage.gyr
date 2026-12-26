@@ -1,0 +1,79 @@
+// Each record carries its storage index and checksum. The worker streams
+// them in slot order separated by newlines, so startup uses one SQL query
+// and verifies dense, unique, bounded entries before accepting players.
+use bytes
+use database
+use encoding.base64
+use math.crc32c
+use str
+use str.utf8
+
+fn store(i: usize, r: &Record) -> bool {
+    if !database.enabled() { return true }
+    var raw: [u8; 256] = [0; 256]
+    var w = bytes.writer(&mut raw)
+    w.write_u16be(i as u16).unwrap()
+    w.write_bytes(&r.uuid).unwrap()
+    w.write_u64be(r.first_seen).unwrap()
+    w.write_u64be(r.last_seen).unwrap()
+    w.write_u64be(r.stamp).unwrap()
+    w.write_bytes(&r.name).unwrap()
+    w.write_u8(0).unwrap()
+    w.write_bytes(&r.last_ip).unwrap()
+    w.write_u8(0).unwrap()
+    w.write_bytes(&r.last_server).unwrap()
+    w.write_u8(0).unwrap()
+    w.write_bytes(&r.language).unwrap()
+    let check = crc32c.of(w.written())
+    w.write_u32be(check).unwrap()
+    var encoded: [u8; 344] = [0; 344]
+    let n = base64.encode(w.written(), &mut encoded).unwrap()
+    database.write(database.Component.History, &encoded[0..n])
+}
+
+fn unpack(value: &[u8]) -> Result<Record, bytes.Error> {
+    var raw: [u8; 256] = [0; 256]
+    let n = base64.decode(value, &mut raw).unwrap_or(0)
+    if n < 4 || bytes.get_u32be(&raw, n - 4) != crc32c.of(&raw[0..n - 4]) { return Err(bytes.Error.Tag) }
+    var r = bytes.reader(&raw[0..n - 4])
+    if r.read_u16be()? as usize != COUNT { return Err(bytes.Error.Tag) }
+    var record = EMPTY
+    let uuid = r.read_bytes(16)?
+    for i in 0..16 { record.uuid[i] = uuid[i] }
+    if by_uuid(&record.uuid).is_some() { return Err(bytes.Error.Tag) }
+    record.first_seen = r.read_u64be()?
+    record.last_seen = r.read_u64be()?
+    record.stamp = r.read_u64be()?
+    if record.first_seen > record.last_seen || record.stamp == 0 || record.stamp > 9223372036854775807 {
+        return Err(bytes.Error.Tag)
+    }
+    let name = r.read_until(0)?
+    let ip = r.read_until(0)?
+    let server = r.read_until(0)?
+    let language = r.read_bytes(r.remaining())?
+    if name.len() == 0 || name.len() > 16 || ip.len() > 47 || server.len() > 63 ||
+        !utf8.valid(name) || !utf8.valid(ip) || !utf8.valid(server) || !valid_language(language) {
+        return Err(bytes.Error.Tag)
+    }
+    record.name.extend(name)
+    record.last_ip.extend(ip)
+    record.last_server.extend(server)
+    record.language.extend(language)
+    Ok(record)
+}
+
+pub fn restore() -> bool {
+    if !database.enabled() || !database.track_players() { return true }
+    var image: [u8; >..] = []
+    if !database.read(database.Component.History, &mut image) { return false }
+    var at: usize = 0
+    while at < image.len() {
+        if COUNT == CAPACITY { return false }
+        let rest = &image[at..image.len()]
+        let n = str.find(rest, 10).unwrap_or(rest.len())
+        let record = match unpack(&rest[0..n]) { Ok(v) => v, Err(_) => return false }
+        insert(COUNT, record)
+        at += n + 1
+    }
+    true
+}

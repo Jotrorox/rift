@@ -19,7 +19,7 @@ use wire
 
 fn component(p: &Player, out: &mut [u8; >..], key: &[u8], s: &[u8], nbt: bool) {
     var lang: [u8; ..32] = []
-    if p.slot < players.MAX { lang = players.SLOTS[p.slot].locale }
+    if p.slot < players.MAX { lang.extend(players.language(&players.SLOTS[p.slot])) }
     if key.len() > 0 { presentation.put_message(out, key, s, p.protocol, nbt, &lang) } else { presentation.put_text(out, s, p.protocol, nbt, &lang) }
 }
 

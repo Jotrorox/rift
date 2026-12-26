@@ -1,24 +1,107 @@
 // A world report is valid only for the session and backend which supplied
 // it. Slot reuse, disconnects and server changes cannot leak old contexts.
 use config
+use encoding.json
+use os.clock
 use players
 use str
 use str.utf8
 
-struct Report { id: u64, backend: usize, dimension: Text, mode: [u8; ..16] }
-static var REPORTS: [Report; players.MAX] = [Report { id: 0, backend: 0, dimension: [], mode: [] }; players.MAX]
+struct Report { id: u64, backend: usize, dimension: Text, mode: [u8; ..16], custom: Context, deadline: u64 }
+const NO_REPORT: Report = Report { id: 0, backend: 0, dimension: [], mode: [], custom: GLOBAL, deadline: 0 }
+static var REPORTS: [Report; players.MAX] = [NO_REPORT; players.MAX]
 static var REPORTING: bool = false
+static var NEXT_REPORT: u64 = 0
+static var REPORT_CHANGED: bool = false
 
 fn bind_report(slot: usize) {
     let p = &players.SLOTS[slot]
     let r = &mut REPORTS[slot]
     if r.id != p.id || r.backend != p.backend {
+        REPORTS[slot] = NO_REPORT
         r.id = p.id
         r.backend = p.backend
-        r.dimension = []
-        r.mode = []
     }
     REPORTING = true
+}
+
+fn same_context_policy(a: &State, b: &State) -> bool {
+    if a.report_contexts.len() != b.report_contexts.len() { return false }
+    for i in 0..a.report_contexts.len() {
+        if !equal(&a.report_contexts[i], &b.report_contexts[i]) { return false }
+    }
+    true
+}
+
+fn revoke_reports() {
+    for slot in 0..players.limit() { REPORTS[slot].deadline = 0 }
+    NEXT_REPORT = 0
+    REPORT_CHANGED = false
+    players.refresh()
+}
+
+fn schedule_report(deadline: u64) {
+    if NEXT_REPORT == 0 || deadline < NEXT_REPORT { NEXT_REPORT = deadline }
+}
+
+// Reads check the deadline directly. A roster that is otherwise idle must
+// also drop decorations and visibility supplied by an expired report.
+fn expire_reports() {
+    // Many players can change region on one server tick. Wake viewers once
+    // for the whole batch. Permission checks use the new values immediately.
+    if REPORT_CHANGED {
+        REPORT_CHANGED = false
+        players.refresh()
+    }
+    if NEXT_REPORT == 0 { return }
+    let at = clock.monotonic_us()
+    if at < NEXT_REPORT { return }
+    NEXT_REPORT = 0
+    var changed = false
+    for slot in 0..players.limit() {
+        let deadline = REPORTS[slot].deadline
+        if deadline == 0 { continue }
+        if deadline > at { schedule_report(deadline); continue }
+        REPORTS[slot].deadline = 0
+        changed = true
+    }
+    if changed { players.refresh() }
+}
+
+fn reportable(ctx: &Context) -> bool {
+    let s = current()
+    if s.report_contexts.len() == 0 || ctx.count > 16 || ctx.text.len() > 192 { return false }
+    var pairs = str.fields(&ctx.text)
+    while let Some(pair) = str.next(&mut pairs) {
+        let (key, _) = str.split_once(pair, b'=').unwrap()
+        var allowed = false
+        for i in 0..s.report_contexts.len() {
+            if equal(key, &s.report_contexts[i]) { allowed = true; break }
+        }
+        if !allowed { return false }
+    }
+    true
+}
+
+// Only the broker calls this, synchronously after matching server.NAME to
+// the player's current backend. Reports are transient, complete replacements.
+pub fn report_contexts(slot: usize, contexts: json.Value, ttl_ms: u64) -> bool {
+    if !ready() || ttl_ms < 500 || ttl_ms > 15000 || !json.is_object(contexts) { return false }
+    if slot >= players.limit() || !players.SLOTS[slot].joined { return false }
+    var custom = GLOBAL
+    if !read_contexts(contexts, &mut custom) || !reportable(&custom) { return false }
+    bind_report(slot)
+    let r = &mut REPORTS[slot]
+    let at = clock.monotonic_us()
+    let changed = !equal(&r.custom.text, &custom.text) || (r.deadline <= at && custom.count != 0)
+    r.custom = custom
+    r.deadline = 0
+    if custom.count != 0 {
+        r.deadline = at + ttl_ms * 1000
+        schedule_report(r.deadline)
+    }
+    if changed { REPORT_CHANGED = true }
+    true
 }
 
 fn valid_mode(mode: &[u8]) -> bool {
@@ -31,6 +114,12 @@ pub fn world(name: &[u8], dimension: &[u8], mode: &[u8]) {
     let r = &mut REPORTS[slot]
     let old_dimension = r.dimension
     let old_mode = r.mode
+    // The session resets the world before publishing a backend switch.
+    // Rejoining the old backend must not revive the previous report.
+    if mode.len() == 0 && dimension.len() == 0 && r.deadline != 0 {
+        r.deadline = 0
+        players.refresh()
+    }
     r.dimension = []
     r.mode = []
     var test = GLOBAL
@@ -52,7 +141,7 @@ pub fn gamemode(name: &[u8], mode: &[u8]) {
 
 fn player_context(player: &[u8], server: &[u8]) -> Option<Context> {
     var ctx = match server_context(server) { Some(c) => c, None => return None }
-    if !WORLD_SCOPED || !REPORTING || server.len() == 0 { return Some(ctx) }
+    if (!WORLD_SCOPED && NEXT_REPORT == 0) || !REPORTING || server.len() == 0 { return Some(ctx) }
     if let Some(slot) = players.find(player) {
         let p = &players.SLOTS[slot]
         let r = &REPORTS[slot]
@@ -60,6 +149,7 @@ fn player_context(player: &[u8], server: &[u8]) -> Option<Context> {
             str.eq_ignore_case(&config.BACKENDS[p.backend].name, server) {
             if r.mode.len() != 0 && !add_context(&mut ctx, "gamemode", &r.mode) { return None }
             if r.dimension.len() != 0 && !add_context(&mut ctx, "dimension", &r.dimension) { return None }
+            if r.deadline != 0 && clock.monotonic_us() < r.deadline && !merge(&mut ctx, &r.custom) { return None }
         }
     }
     Some(ctx)

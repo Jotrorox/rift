@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the independent loopback suites against a pair of built executables."""
+"""Run the independent loopback suites against the built executables."""
 
 import argparse
 import os
@@ -32,8 +32,12 @@ WIRE = [
     ("script_gyr_components",),
     ("presentation_gyr",),
     ("permissions_gyr",),
+    ("permissions_lua",),
     ("admin_gyr",),
     ("managed_gyr",),
+    ("database_gyr",),
+    ("host_services",),
+    ("s3_gyr",),
 ]
 QUIC = [
     ("bus_gyr",),
@@ -41,6 +45,15 @@ QUIC = [
     ("permissions_gyr_bus",),
     ("network_gyr_cluster",),
     ("managed_peers",),
+    ("cluster_configuration",),
+    ("cluster_membership",),
+    ("cluster_streams",),
+    ("managed_groups",),
+    ("templates_gyr",),
+    ("s3_gyr", "--tls"),
+    ("host_services_cluster",),
+    ("decisions_gyr",),
+    ("permissions_backends",),
 ]
 
 

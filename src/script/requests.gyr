@@ -1,0 +1,228 @@
+// HTTP I/O runs in two socket tasks. Requests carry value copies of the
+// approved endpoint, headers and body. A reload drops undispatched work and
+// retires every outstanding callback along with its Lua interpreter.
+use cluster
+use config
+use control
+use exec.event
+use exec.full.with_timeout
+use http
+use lua
+use lua.HostValue
+use os.clock
+use outbound
+use str
+use stream.Stream
+
+enum Stage { Free, Queued, Busy, Done }
+enum Outcome { Success, Timeout, Connect, Tls, Protocol, Large }
+struct Exchange {
+    stage: Stage, owner: u64, ticket: i64, deadline: u64,
+    job: JobRun, method: http.Method, url: outbound.Url, ca: [u8; ..outbound.CA_BYTES],
+    headers: HeaderLines, body: [u8; ..HTTP_BODY], status: u16, result: Outcome,
+}
+const EMPTY_EXCHANGE: Exchange = Exchange {
+    stage: Stage.Free, owner: 0, ticket: 0, deadline: 0, job: NO_JOB, method: http.Get, url: outbound.EMPTY_URL, ca: [],
+    headers: [], body: [], status: 0, result: Outcome.Success,
+}
+static var CALLS: [Exchange; HTTP_QUEUE] = [EMPTY_EXCHANGE; HTTP_QUEUE]
+static var LAST_TICKET: i64 = 0
+static var HTTP_CURSOR: usize = 0
+
+fn commit_integrations() {
+    INTEGRATIONS = NEXT_INTEGRATIONS
+    for i in 0..HTTP_QUEUE {
+        if CALLS[i].stage != Stage.Busy { CALLS[i].stage = Stage.Free }
+    }
+}
+
+fn http_busy(name: &[u8]) -> bool {
+    for i in 0..HTTP_QUEUE {
+        if CALLS[i].stage != Stage.Free && str.eq(&CALLS[i].job.name, name) { return true }
+    }
+    false
+}
+
+fn still_valid(q: &Exchange) -> bool { q.owner == config.REVISION && job_valid(&q.job) }
+
+fn next_http() -> Option<u64> {
+    var due: u64 = 0
+    for i in 0..HTTP_QUEUE {
+        let q = &CALLS[i]
+        if q.stage == Stage.Done { return Some(0) }
+        if q.stage == Stage.Queued && (due == 0 || q.deadline < due) { due = q.deadline }
+    }
+    if due == 0 { None } else { Some(due) }
+}
+
+fn http_key(i: usize) -> HostValue { HostValue.Integer((MAX_TIMERS + i + 1) as i64) }
+
+fn enqueue_http(m: &mut lua.VM, rt: &Runtime, req: lua.Request, a: HostValue, b: HostValue, c: HostValue) -> Result<HostValue, lua.Error> {
+    if control.DRAINING || cluster.is_witness() { return Err(error("HTTP integrations unavailable")) }
+    let callback = if req.count == 2 { b } else { c }
+    if !is_function(m, callback) { return Err(error("expected an HTTP completion function")) }
+    let name = lua.value_bytes(m, a)?
+    var index = INTEGRATIONS.len()
+    for i in 0..INTEGRATIONS.len() {
+        if str.eq(name, &INTEGRATIONS[i].name) { index = i; break }
+    }
+    if index == INTEGRATIONS.len() { return Err(error("unknown HTTP integration")) }
+    let cfg = &INTEGRATIONS[index]
+    for i in 0..HTTP_QUEUE {
+        if CALLS[i].stage != Stage.Free { continue }
+        let q = &mut CALLS[i]
+        configure_request(m, if req.count == 2 { HostValue.Nil } else { b }, cfg, q)?
+        let now = clock.monotonic_us()
+        q.deadline = now + cfg.timeout
+        q.job = rt.current_job
+        if q.job.until != 0 {
+            if now >= q.job.until { return Err(error("job HTTP budget exhausted")) }
+            q.deadline = q.deadline.min(q.job.until)
+        }
+        lua.table_set(m, rt.functions, http_key(i), callback)?
+        LAST_TICKET += 1
+        q.ticket = LAST_TICKET
+        q.owner = config.REVISION
+        q.status = 0
+        q.stage = Stage.Queued
+        // Both workers can be busy. Each drains the oldest pending request
+        // before exiting, so saturated workers need no separate wake-up.
+        let _ = spawn deliver_http()
+        return Ok(HostValue.Integer(q.ticket))
+    }
+    Err(error("HTTP queue is full"))
+}
+
+fn next_exchange() -> Option<usize> {
+    var first = HTTP_QUEUE
+    for i in 0..HTTP_QUEUE {
+        if CALLS[i].stage == Stage.Queued && (first == HTTP_QUEUE || CALLS[i].ticket < CALLS[first].ticket) { first = i }
+    }
+    if first == HTTP_QUEUE { None } else { Some(first) }
+}
+
+#[pool(2)]
+async fn deliver_http() {
+    while let Some(i) = next_exchange() {
+        let q = &mut CALLS[i]
+        q.stage = Stage.Busy
+        let now = clock.monotonic_us()
+        if now >= q.deadline || !still_valid(q) {
+            q.result = Outcome.Timeout
+        } else {
+            let left = q.deadline - now
+            q.result = match await with_timeout(left.us(), send_http(q)) {
+                Ok(result) => result,
+                Err(_) => Outcome.Timeout,
+            }
+        }
+        if q.owner == config.REVISION {
+            q.stage = Stage.Done
+            event.wake_set(OWNER)
+        } else { q.stage = Stage.Free }
+    }
+}
+
+async fn send_http(q: &mut Exchange) -> Outcome {
+    let raw = match await outbound.dial(&q.url) { Ok(c) => c, Err(_) => return Outcome.Connect }
+    if !q.url.secure {
+        var conn = raw
+        let result = await exchange_http(&mut conn, q)
+        conn.close()
+        return result
+    }
+    let cfg = outbound.trust(&q.url, &q.ca)
+    var conn = match await outbound.encrypt(raw, &cfg) { Ok(c) => c, Err(_) => return Outcome.Tls }
+    let result = await exchange_http(&mut conn, q)
+    conn.close()
+    result
+}
+
+async fn exchange_http<T: Stream>(conn: &mut T, q: &mut Exchange) -> Outcome {
+    if !still_valid(q) { return Outcome.Timeout }
+    if (await http.request_head(conn, q.method, &q.url.authority, &q.url.path, "", &q.headers, Some(q.body.len()))).is_err() ||
+        (q.body.len() > 0 && (await conn.write(&q.body)).is_err()) { return Outcome.Connect }
+    q.body.clear()
+    q.headers.clear()
+    var reader = http.reader()
+    var buf: [u8; FIELD_BYTES] = [0; FIELD_BYTES]
+    let head = match await http.read_response_head(conn, &mut reader, &mut buf, q.method == http.Head) {
+        Ok(h) => h,
+        Err(http.Error.HeadTooLarge) => return Outcome.Large,
+        Err(_) => return Outcome.Protocol,
+    }
+    if head.status < 200 || head.status > 599 { return Outcome.Protocol }
+    var at: usize = 0
+    var count: usize = 0
+    while let Some(field) = http.at(&head.headers, at) {
+        at = field.next
+        count += 1
+        if count > MAX_FIELDS || q.headers.len() + field.name.len() + field.value.len() + 2 > FIELD_BYTES { return Outcome.Large }
+        for c in field.name { q.headers.push(str.lower(c)) }
+        q.headers.push(0)
+        q.headers.extend(field.value)
+        q.headers.push(0)
+    }
+    let status = head.status
+    var chunk: [u8; 4096] = [0; 4096]
+    loop {
+        let n = match await http.read_body(conn, &mut reader, &mut chunk) {
+            Ok(n) => n,
+            Err(http.Error.BodyTooLarge) => return Outcome.Large,
+            Err(_) => return Outcome.Protocol,
+        }
+        if n == 0 { break }
+        if n > HTTP_BODY - q.body.len() { return Outcome.Large }
+        q.body.extend(&chunk[0..n])
+    }
+    q.status = status
+    Outcome.Success
+}
+
+fn outcome_message(result: Outcome) -> &[u8] {
+    match result {
+        Outcome.Success => "",
+        Outcome.Timeout => "timeout",
+        Outcome.Connect => "connection failed",
+        Outcome.Tls => "TLS verification or handshake failed",
+        Outcome.Protocol => "invalid or incomplete HTTP response",
+        Outcome.Large => "HTTP response too large",
+    }
+}
+
+fn http_complete(m: &mut lua.VM, rt: &mut Runtime) -> Result<Invocation, lua.Error> {
+    for offset in 0..HTTP_QUEUE {
+        let i = (HTTP_CURSOR + offset) % HTTP_QUEUE
+        let q = &mut CALLS[i]
+        if q.stage == Stage.Queued && clock.monotonic_us() >= q.deadline {
+            q.stage = Stage.Done
+            q.result = Outcome.Timeout
+        }
+        if q.stage != Stage.Done { continue }
+        q.stage = Stage.Free
+        let callback = lua.table_get(m, rt.functions, http_key(i))?
+        lua.table_set(m, rt.functions, http_key(i), HostValue.Nil)?
+        if !still_valid(q) { continue }
+        HTTP_CURSOR = i + 1
+        let response = lua.new_table(m)?
+        let headers = lua.new_table(m)?
+        lua.set_field(m, response, "id", HostValue.Integer(q.ticket))?
+        let status: i64 = if q.result == Outcome.Success { q.status as i64 } else { 0 }
+        lua.set_field(m, response, "status", HostValue.Integer(status))?
+        lua.set_field(m, response, "headers", headers)?
+        if q.result == Outcome.Success {
+            put(m, response, "body", &q.body)?
+            var fields = str.split(&q.headers, 0)
+            while let Some(name) = fields.next() {
+                if name.len() == 0 { break }
+                if let Some(value) = fields.next() { put(m, headers, name, value)? }
+            }
+        } else {
+            put(m, response, "body", "")?
+            put(m, response, "error", outcome_message(q.result))?
+        }
+        rt.current_job = q.job
+        return Ok(Invocation.Single(Reply.Timer, callback, response))
+    }
+    Ok(Invocation.Pass)
+}

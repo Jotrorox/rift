@@ -1,3 +1,4 @@
+use cluster
 use fmt
 use str
 use wire
@@ -50,8 +51,9 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
             for j in 0..s.consumers.len() { pending += s.consumers[j].pending.len() }
             fmt.push(out, "{{\"name\":\"{}\",\"messages\":{},\"bytes\":{},\"first\":{},\"next\":{},", &LIVE.retained[i].name,
                 s.next - s.first, s.size, s.first, s.next)
-            fmt.push(out, "\"consumers\":{},\"pending\":{},\"persistent\":{},\"unavailable\":{}}}",
-                s.consumers.len(), pending, LIVE.storage.len() > 0, STORAGE_FAILED)
+            fmt.push(out, "\"consumers\":{},\"pending\":{},\"persistent\":{},\"replicated\":{},\"unavailable\":{}}}",
+                s.consumers.len(), pending, LIVE.storage.len() > 0 || LIVE.replicated, LIVE.replicated,
+                STORAGE_FAILED || (LIVE.replicated && cluster.stream_leader() == 0))
         }
         out.push(b']')
         return true
@@ -124,4 +126,7 @@ pub fn metrics(out: &mut [u8; >..]) {
     fmt.push(out, "rift_bus_retained_messages {}\nrift_bus_retained_bytes {}\n", retained, bytes)
     fmt.push(out, "rift_bus_consumers {}\nrift_bus_pending_acks {}\n", consumers, unacked)
     fmt.push(out, "rift_bus_storage_failed {}\n", if STORAGE_FAILED { 1 } else { 0 })
+    fmt.push(out, "rift_bus_streams_replicated {}\n", if LIVE.replicated { 1 } else { 0 })
+    fmt.push(out, "rift_bus_streams_unavailable {}\n", if STORAGE_FAILED || (LIVE.replicated && cluster.stream_leader() == 0) { 1 } else { 0 })
+    decision_metrics(out)
 }

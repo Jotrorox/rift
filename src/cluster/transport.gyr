@@ -5,6 +5,7 @@
 use bus
 use bytes
 use config
+use control
 use fmt
 use hal.timer
 use mem
@@ -12,14 +13,15 @@ use os.clock
 use players
 use quic
 use quic.peers
-use str
+use raft
 
-const ALPN: [u8] = "rift-cluster/2"
+const ALPN: [u8] = "rift-cluster/3"
 const INTEREST: u8 = 1
 const ROSTER: u8 = 2
 const DELIVERY: u8 = 3
 const CONSENSUS: u8 = 4
-const PEER_LIMIT: usize = 1114112
+const RETIRE: u8 = 6
+const PEER_LIMIT: usize = FRAME + 2
 const MAX_INBOUND: usize = 16
 const RPC_TIMEOUT: Duration = 5.s()
 
@@ -32,30 +34,38 @@ const DISCONNECTED: Link = Link {
 }
 static var LINKS: [Link; bus.PEERS] = [DISCONNECTED; bus.PEERS]
 static var ACCEPTED: usize = 0
+static var ROUTED: usize = 0
+static var REVOKED: u32 = 0
 
 fn credentials() -> peers.Credentials {
     peers.Credentials { chain: &LIVE.certificate, key: &LIVE.key, ca: &LIVE.ca }
 }
 
-fn identity(secrets: &[peers.Secret]) -> peers.Identity {
-    peers.Identity { alpn: &ALPN, name: &LIVE.name, token: &LIVE.token, secrets: secrets, metadata: "" }
+fn identity(secrets: &[peers.Secret], info: &[u8]) -> peers.Identity {
+    peers.Identity { alpn: &ALPN, name: &LIVE.name, token: &LIVE.token, secrets: secrets, metadata: info }
 }
 
 struct Roster {}
 fn admit(_policy: &Roster, peer: &peers.Peer) -> bool {
-    if let peers.Class.Control = peer.class { member(&peer.name).is_some() } else { false }
+    if let peers.Class.Control = peer.class {
+        let i = match member(&peer.name) { Some(i) => i, None => return false }
+        let id = LIVE.members[i].id
+        return !omitted(id) && !retired(id) && !retired(LIVE.id) && equal_bytes(&peer.metadata, &metadata(id))
+    }
+    false
 }
 
 fn apply(peer: usize, code: u8, data: &[u8]) -> bool {
     // Mapped transport buffers must not be retained by bytes.Reader.
     var packet: [u8; >..] = []
     packet.extend(data)
-    if code == INTEREST { return bus.install(peer, &packet).is_ok() }
-    if code == ROSTER { return replace_players(peer, &packet).is_ok() }
+    let restricted = is_witness() || witness(LIVE.members[peer].id)
+    if code == INTEREST { return !restricted && bus.install(peer, &packet).is_ok() }
+    if code == ROSTER { return !restricted && replace_players(peer, &packet).is_ok() }
     if code != DELIVERY || packet.len() < 8 { return false }
     LINKS[peer].received += 1
     if bytes.get_u64be(&packet, 0) == 0 { return deliver_action(peer, &packet[8..packet.len()]).unwrap_or(false) }
-    bus.incoming(&packet).unwrap_or(false)
+    !restricted && bus.incoming(&packet).unwrap_or(false)
 }
 
 async fn process(peer: usize, gen: u64, s: &mut quic.Stream, data: &mut mem.Buffer<u8>) -> bool {
@@ -64,13 +74,22 @@ async fn process(peer: usize, gen: u64, s: &mut quic.Stream, data: &mut mem.Buff
         Ok(None) => return true,
         Err(_) => return false,
     }
-    if LINKS[peer].generation != gen || !msg.reply { return false }
+    if LINKS[peer].generation != gen || retired(LIVE.members[peer].id) || !msg.reply { return false }
     LINKS[peer].last = clock.monotonic_us()
     let packet = &mem.values(data)[2..msg.end]
+    // A best-effort notice on an existing authenticated route can stop
+    // a removed learner promptly. The durable fence is on every remaining
+    // member, independent of delivery or the removed machine's data.
+    if msg.kind == RETIRE {
+        if voter(LIVE.id) || LIVE.members[peer].id != LEADER || packet.len() != 8 ||
+            bytes.get_u64be(packet, 0) != TERM { return false }
+        if !control.DRAINING { control.stop() }
+        return (await peers.respond(s, peers.OK, "", 1.s())).is_ok()
+    }
     if msg.kind == CONSENSUS {
         return await receive_request(peer, s, packet)
     }
-    var status: [u8; ..GAMES] = []
+    var status: [u8; ..SERVICE_REPLY] = []
     if msg.kind == SERVICES {
         if !receive_services(peer, packet, &mut status) { return false }
     } else {
@@ -81,8 +100,10 @@ async fn process(peer: usize, gen: u64, s: &mut quic.Stream, data: &mut mem.Buff
 
 async fn receive(c: &quic.Connection) {
     let secrets: [peers.Secret; 1] = [peers.Secret { name: "membership", value: &LIVE.identity }]
-    let who = match await peers.welcome_if(c, &identity(&secrets), &Roster {}) { Ok(v) => v, Err(_) => return }
+    let info = metadata(LIVE.id)
+    let who = match await peers.welcome_if(c, &identity(&secrets, &info), &Roster {}) { Ok(v) => v, Err(_) => return }
     let peer = match member(&who.name) { Some(i) => i, None => return }
+    if retired(LIVE.members[peer].id) { return }
     var buf = mem.empty<u8>()
     if mem.try_extend_zeroed(&mut buf, PEER_LIMIT).is_err() { let _ = mem.release(buf); return }
     LINKS[peer].generation += 1
@@ -102,6 +123,7 @@ async fn receive(c: &quic.Connection) {
     let _ = mem.release(buf)
     if LINKS[peer].generation == gen {
         LINKS[peer].inbound = false
+        services_lost(peer)
         bus.forget(peer)
         clear_players(peer)
         players.refresh()
@@ -129,7 +151,7 @@ fn accept(l: &mut quic.Listener) {
 
 async fn send(peer: usize, route: &mut peers.Route, code: u8, buf: &mem.Buffer<u8>) -> bool {
     let kind = peers.Kind { code: code, class: peers.Class.Control }
-    var answer: [u8; GAMES + 1] = [0; GAMES + 1]
+    var answer: [u8; SERVICE_REPLY + 1] = [0; SERVICE_REPLY + 1]
     let sent = if code == SERVICES { clock.monotonic_us() } else { 0 }
     let n = match await peers.call(route, kind, mem.values(buf), &mut answer, RPC_TIMEOUT) {
         Ok(n) => n,
@@ -149,6 +171,15 @@ const NEW: Sent = Sent { initial: true, interests: 0, players: 0 }
 
 async fn cycle(peer: usize, route: &mut peers.Route, buf: &mut mem.Buffer<u8>, sent: &mut Sent) -> bool {
     if !await send_request(peer, route) { return false }
+    if !allocated(LIVE.id) || retired(LIVE.members[peer].id) { return true }
+    // A witness still carries term-bound control actions, including
+    // admission and stream requests during a temporary leadership term.
+    // It has no client interests, player directory or service grants.
+    if is_witness() || witness(LIVE.members[peer].id) {
+        sent.initial = false
+        sent.interests = bus.REVISION
+        sent.players = bus.PLAYERS_REVISION
+    }
     if sent.initial || sent.interests != bus.REVISION {
         let next = bus.REVISION
         mem.clear(buf)
@@ -180,9 +211,10 @@ async fn cycle(peer: usize, route: &mut peers.Route, buf: &mut mem.Buffer<u8>, s
 
 #[pool(dynamic, stack = peer_tx)]
 async fn outgoing(peer: usize) {
-    let target = &LIVE.members[peer]
+    let target = LIVE.members[peer]
     let secrets: [peers.Secret; 1] = [peers.Secret { name: "membership", value: &LIVE.identity }]
-    let id = identity(&secrets)
+    let info = metadata(LIVE.id)
+    let id = identity(&secrets, &info)
     var options = peers.DEFAULT_ROUTE
     options.transport = transport()
     var route = match peers.route(&target.name, peers.Class.Control, &ALPN, options) {
@@ -191,8 +223,9 @@ async fn outgoing(peer: usize) {
     }
     var data = mem.empty<u8>()
     var sent = NEW
-    loop {
-        let result = await peers.maintain(&mut route, &id, &target.address, &credentials())
+    while !retired(target.id) && !retired(LIVE.id) {
+        let result = await peers.maintain_if(&mut route, &id, &target.address, &credentials(), &Roster {})
+        if retired(target.id) || retired(LIVE.id) { break }
         if peers.active(&route).is_none() {
             if LINKS[peer].outbound { bus.offline(peer); services_lost(peer); LINKS[peer].outbound = false }
             await timer.after(100.ms())
@@ -216,6 +249,45 @@ async fn outgoing(peer: usize) {
         }
         await timer.after(5.ms())
     }
+    if retired(target.id) && LEADER == LIVE.id && peers.active(&route).is_some() {
+        let kind = peers.Kind { code: RETIRE, class: peers.Class.Control }
+        var term: [u8; 8] = [0; 8]
+        bytes.set_u64be(&mut term, 0, TERM)
+        var answer: [u8; 2] = [0; 2]
+        let _ = await peers.call(&mut route, kind, &term, &mut answer, 1.s())
+    }
+    peers.close(route)
+    let _ = mem.release(data)
+}
+
+fn refresh_routes() {
+    if retired(LIVE.id) {
+        if !control.DRAINING { control.stop() }
+        return
+    }
+    if REVOKED != RETIRED {
+        for i in 0..LIVE.members.len() {
+            let id = LIVE.members[i].id
+            if !retired(id) || REVOKED & raft.member(id) != 0 { continue }
+            LINKS[i].generation += 1
+            LINKS[i].inbound = false
+            LINKS[i].outbound = false
+            bus.offline(i)
+            bus.forget(i)
+            services_lost(i)
+            forget_services(i)
+            clear_players(i)
+            players.refresh()
+        }
+        REVOKED = RETIRED
+    }
+    while ROUTED < LIVE.members.len() {
+        let i = ROUTED
+        if !omitted(LIVE.members[i].id) && !retired(LIVE.members[i].id) && (spawn outgoing(i)).is_err() {
+            fatal("cannot allocate a peer route")
+        }
+        ROUTED += 1
+    }
 }
 
 fn transport() -> quic.Options {
@@ -229,12 +301,10 @@ fn transport() -> quic.Options {
 }
 
 async fn supervisor(var listener: quic.Listener) {
-    for i in 0..LIVE.members.len() {
-        if (spawn outgoing(i)).is_err() { fmt.eprintln("rift: cluster route allocation failed for {}", &LIVE.members[i].name) }
-    }
     if LIVE.store.len() != 0 {
         await consensus(&mut listener)
     } else {
+        refresh_routes()
         loop {
             accept(&mut listener)
             await timer.after(2.ms())

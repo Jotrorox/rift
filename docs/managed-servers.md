@@ -2,9 +2,9 @@
 
 Rift can run a local game server, wait for its port to open and connect players to it. A named server suits an existing lobby or survival world. A service group gives several instances one routing name and can grow or shrink with demand. Both can run alongside externally managed backends.
 
-For a game on a second machine, configure [a trusted owner](managed-peers.md).
-The game host supervises the process. A player's proxy can ask it to wake a
-named world and keep it available for the duration of the session.
+Use [managed peers](managed-peers.md) to wake a named world on another
+machine or [scale a group across hosts](managed-peers.md#scale-a-group-across-hosts).
+Each game host supervises its own processes and stores its own worlds.
 
 ## Run an existing server
 
@@ -28,7 +28,7 @@ Connect to `127.0.0.1:25565`. The examples use offline identities and a loopback
 
 A `managed_servers` key must match a name in `backends`. Use a numeric loopback address, such as `127.0.0.1:25566` or `[::1]:25566`. A named game explicitly [exported to cluster peers](managed-peers.md) can also bind to a private IPv4 or unique local IPv6 address. Restrict its game port to the trusted proxies.
 
-Each managed backend needs a distinct nonzero port and a separate working directory. Names start with an ASCII letter or digit and permit letters, digits, underscores, dots and hyphens, up to 32 bytes.
+Each managed backend needs a distinct endpoint with a nonzero port and a separate working directory. Names start with an ASCII letter or digit and permit letters, digits, underscores, dots and hyphens, up to 32 bytes.
 
 ```lua
 managed_servers = {
@@ -95,6 +95,8 @@ Linux also requests that the kernel terminate the game on unexpected keeper deat
 
 ## Provision from a local template
 
+For automatic Git checkouts and verified jar downloads, see [Git templates and server software](templates.md).
+
 [The service group example](../examples/services.lua) runs up to four arenas using a local jar and seed folder. Supply `examples/assets/server.jar` and `examples/assets/seed/`. Include your accepted `eula.txt` in the seed or explicitly set `accept_eula = true` after accepting the Minecraft EULA.
 
 ```lua
@@ -130,7 +132,7 @@ Use [backups and restores](backups.md) to protect valuable persistent worlds. Us
 
 ## Route and scale service groups
 
-Groups allocate consecutive loopback ports. Put the group name directly in `routes`. Do not duplicate its members in `backends`. A configuration with only groups still needs `backends = {}`.
+A local group allocates consecutive loopback ports. For a [distributed group](managed-peers.md#scale-a-group-across-hosts), replace `port_range` with `hosts` and give each host its own address and port range. Put the group name directly in `routes`. Do not duplicate its members in `backends`. A configuration with only groups still needs `backends = {}`.
 
 ```lua
 service_groups = {
@@ -165,7 +167,7 @@ The port range is inclusive. The default group directory is `servers/{name}`. A 
 - `capacity_per_instance` is required for scaling. The proxy uses it for admission unless you set an explicit queue capacity. The scaler targets 80 percent occupancy by default, rounded up to whole places. For 20 places at 80 percent, 17 reservations call for two instances.
 - `queue_threshold` defaults to one. Once that many players are waiting, their queue also counts towards demand. The scaler adds `spare_instances` to the required count and clamps the result between the minimum and maximum. It changes one member per cooldown, default 5000 ms, and retires only an idle member. A paused group stops scaling.
 
-Set `managed_state = "state/instances.json"` at the configuration root to persist registrations, manual group pauses, disabled members and pending disposable removals. Rift holds an exclusive lock beside the snapshot and atomically saves each intended change before acting. A restart restores registrations and can finish interrupted removals. Named servers always start from configuration. Without a state file, group membership also resets to configuration.
+Set `managed_state = "state/instances.json"` at the configuration root to persist registrations, manual group pauses, disabled members and pending disposable removals. Rift holds an exclusive lock beside the snapshot and atomically saves each intended change before acting. A restart restores registrations and can finish interrupted removals. Named servers always start from configuration. An [instance database](database.md) can persist the same registrations in place of `managed_state`. Without either store, group membership resets to configuration.
 
 If the snapshot is unreadable, inconsistent or refers to different names or ports, Rift rejects it. Restore a compatible snapshot or, with Rift stopped and after checking any pending removals, move it aside to start from configuration. Directory data has its own lifecycle independent of this snapshot.
 

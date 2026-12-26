@@ -4,6 +4,7 @@ use config
 use fmt
 use lua
 use lua.HostValue
+use os.env
 use os.file
 use os.path
 use presentation
@@ -212,10 +213,15 @@ fn load(m: &mut lua.VM, rt: &mut Runtime, source: &[u8], out: &mut [u8; >..]) ->
     let mark = lua.value_mark(m)
     var hidden = str.fields("load loadfile dofile debug package io os")
     while let Some(name) = hidden.next() { lua.set_global_value(m, name, HostValue.Nil)? }
-    var sections = str.fields("listeners backends routes limits managed_servers service_groups templates")
+    var sections = str.fields("listeners backends routes limits managed_servers service_groups templates template_sources")
     while let Some(name) = sections.next() {
         let empty = lua.new_table(m)?
         lua.set_field(m, rt.root, name, empty)?
+    }
+    var peer: [u8; 65] = [0; 65]
+    if let Some(n) = env.get("RIFT_PEER", &mut peer) {
+        if n == 0 || n > 64 { return Ok(bad("RIFT_PEER must contain 1 to 64 bytes")) }
+        put(m, rt.api, "peer", &peer[0..n])?
     }
     lua.set_field(m, rt.api, "config", rt.root)?
     lua.set_global_value(m, "rift", rt.api)?

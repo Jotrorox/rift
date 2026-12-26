@@ -112,7 +112,9 @@ async fn take_snapshot(i: usize, now: u64) -> Result<(), Errno> {
     if result.is_ok() && (CLOSING || !owned(i) || !port_free(i) || !absent(&destination)) { result = Err(CONFLICT) }
     if result.is_ok() { result = file.rename(&staged, &destination) }
     if result.is_err() { let _ = file.remove(&staged); return result }
-    scan_snapshots(i, true)
+    scan_snapshots(i, true)?
+    if cloud_enabled() { return await mirror(i, id, false) }
+    Ok(())
 }
 
 fn rollback_path(i: usize) -> [u8; ..1024] {
@@ -165,12 +167,15 @@ async fn restore_snapshot(i: usize, id: u64) -> Result<(), Errno> {
     let old = rollback_path(i)
     if !absent(&old) { return Err(CONFLICT) }
     var archive = regular(&archive_path(i, id), sys.O_RDONLY)?
-    let stage = match restore_stage(i) {
-        Ok(p) => p,
-        Err(e) => { let _ = file.close(archive); return Err(e) }
-    }
-    var result = await decode_snapshot(i, id, &stage, &mut archive)
+    let result = await restore_from(i, id, &mut archive)
     let _ = file.close(archive)
+    result
+}
+
+async fn restore_from(i: usize, id: u64, archive: &mut file.File) -> Result<(), Errno> {
+    let old = rollback_path(i)
+    let stage = restore_stage(i)?
+    var result = await decode_snapshot(i, id, &stage, archive)
     if result.is_ok() { result = install_restore(i, &stage, &old) }
     if result.is_err() {
         let _ = await remove_tree(&stage, false)

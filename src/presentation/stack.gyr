@@ -161,7 +161,7 @@ fn skull(m: &mut lua.VM, v: HostValue, protocol: i32, out: &mut [u8; >..]) -> Re
         let name = match lua.value_bytes(m, player) { Ok(s) => s, Err(_) => return Ok(false) }
         if let Some(slot) = players.find(name) {
             let p = &players.SLOTS[slot]
-            return Ok(skull_tag(out, protocol, &p.name, &p.uuid, &SKINS[slot]))
+            return Ok(skull_tag(out, protocol, &p.name, &p.uuid, players.properties(slot)))
         }
         if name.len() == 0 || name.len() > 36 { return Ok(false) }
         return Ok(skull_tag(out, protocol, "", &[0; 16], ""))

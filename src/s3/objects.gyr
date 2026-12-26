@@ -1,0 +1,210 @@
+use config
+use control
+use encoding.url
+use fmt
+use http
+use os.file
+use str
+
+// Listings contain at most 128 keys per page. Complete a bounded scan
+// before deciding whether any old objects may be pruned.
+const MAX_LISTED: usize = 2048
+pub struct Object { pub id: u64, pub bytes: u64 }
+pub struct Catalog { pub objects: [Object; ..64] }
+struct Listing { objects: [Object; ..MAX_LISTED] }
+pub const EMPTY: Catalog = Catalog { objects: [] }
+
+fn element(xml: &[u8], open: &[u8], close: &[u8]) -> Option<&[u8]> {
+    let pos = match str.find_str(xml, open) { Some(n) => n, None => return None }
+    let rest = &xml[pos + open.len()..xml.len()]
+    let end = match str.find_str(rest, close) { Some(n) => n, None => return None }
+    Some(&rest[0..end])
+}
+
+fn decoded_xml(text: &[u8], dest: &mut [u8; ..4096]) -> bool {
+    var start: usize = 0
+    while start < text.len() {
+        let c = text[start]
+        if c < 32 || c >= 127 || c == b'<' { return false }
+        if c != b'&' { dest.push(c); start += 1; continue }
+        let end = str.find_from(text, b';', start).unwrap_or(text.len())
+        if end == text.len() { return false }
+        match &text[start + 1..end] {
+            "amp" => dest.push(b'&'),
+            "lt" => dest.push(b'<'),
+            "gt" => dest.push(b'>'),
+            "quot" => dest.push(b'"'),
+            "apos" => dest.push(39),
+            _ => return false,
+        }
+        start = end + 1
+    }
+    true
+}
+
+fn read_object(prefix: &[u8], contents: &[u8]) -> Result<(), Error> {
+    let key = match element(contents, "<Key>", "</Key>") { Some(v) => v, None => return Err(Error.Response) }
+    var raw: [u8; 1024] = [0; 1024]
+    let n = match url.decode(key, &mut raw) { Ok(size) => size, Err(_) => return Err(Error.Response) }
+    let rest = match str.strip_prefix(&raw[0..n], prefix) { Some(v) => v, None => return Err(Error.Response) }
+    // Never delete unrelated files, lookalikes or nested paths.
+    if rest.len() < 5 || rest.len() > 20 || !str.ends_with(rest, ".rfb") || rest[0] == b'0' { return Ok(()) }
+    let id = str.parse_u64(&rest[0..rest.len() - 4]).unwrap_or(0)
+    if id == 0 || !config.equal(fmt.text(n = 32, "{}.rfb", id).bytes(), rest) { return Ok(()) }
+    let size = match element(contents, "<Size>", "</Size>") {
+        Some(text) => match str.parse_u64(text) { Some(size) => size, None => return Err(Error.Response) },
+        None => return Err(Error.Response),
+    }
+    if SCRATCH.scan.objects.len() == MAX_LISTED { return Err(Error.Limit) }
+    SCRATCH.scan.objects.push(Object { id: id, bytes: size })
+    Ok(())
+}
+
+fn read_page(prefix: &[u8], token: &mut [u8; ..4096]) -> Result<(), Error> {
+    if str.find_str(&SCRATCH.response, "<ListBucketResult").is_none() ||
+        str.find_str(&SCRATCH.response, "</ListBucketResult>").is_none() { return Err(Error.Response) }
+    var listings = str.split_str(&SCRATCH.response, "<Contents>")
+    let _ = listings.next()
+    while let Some(row) = listings.next() {
+        let end = match str.find_str(row, "</Contents>") { Some(n) => n, None => return Err(Error.Response) }
+        read_object(prefix, &row[0..end])?
+    }
+    let more = match element(&SCRATCH.response, "<IsTruncated>", "</IsTruncated>") {
+        Some(v) => v, None => return Err(Error.Response),
+    }
+    token.clear()
+    if config.equal(more, "false") { return Ok(()) }
+    if !config.equal(more, "true") { return Err(Error.Response) }
+    let next = match element(&SCRATCH.response, "<NextContinuationToken>", "</NextContinuationToken>") {
+        Some(v) => v, None => return Err(Error.Response),
+    }
+    if next.len() == 0 || next.len() > 4096 || !decoded_xml(next, token) { return Err(Error.Response) }
+    Ok(())
+}
+
+pub fn key_of(prefix: &[u8], id: u64) -> [u8; ..1024] {
+    var key: [u8; ..1024] = []
+    key.extend(prefix)
+    key.extend(fmt.text(n = 32, "{}.rfb", id).bytes())
+    key
+}
+
+fn sort_objects() -> bool {
+    for i in 1..SCRATCH.scan.objects.len() {
+        let item = SCRATCH.scan.objects[i]
+        var pos = i
+        while pos > 0 && SCRATCH.scan.objects[pos - 1].id < item.id {
+            SCRATCH.scan.objects[pos] = SCRATCH.scan.objects[pos - 1]
+            pos -= 1
+        }
+        if pos > 0 && SCRATCH.scan.objects[pos - 1].id == item.id { return false }
+        SCRATCH.scan.objects[pos] = item
+    }
+    true
+}
+
+// Publish the catalog only after receiving every page. A failed PUT or a
+// failed listing cannot remove the last off-site recovery point.
+pub async fn list(bucket: &Bucket, prefix: &[u8], keep: usize, published: u64, out: &mut Catalog) -> Result<(), Error> {
+    var token: [u8; ..4096] = []
+    SCRATCH.scan.objects.clear()
+    for _ in 0..64 {
+        var query: [u8; ..URI] = []
+        if token.len() > 0 {
+            query.extend("continuation-token=")
+            escaped(&mut query, &token, false)
+            query.push(b'&')
+        }
+        query.extend("encoding-type=url&list-type=2&max-keys=128&prefix=")
+        escaped(&mut query, prefix, false)
+        (await request(bucket, http.Get, "", &query))?
+        read_page(prefix, &mut token)?
+        if token.len() == 0 { break }
+        if control.DRAINING { return Err(Error.Interrupted) }
+    }
+    if token.len() != 0 || !sort_objects() { return Err(Error.Response) }
+    if published != 0 {
+        var seen = false
+        for item in SCRATCH.scan.objects { if item.id == published { seen = true; break } }
+        if !seen { return Err(Error.Response) }
+        while SCRATCH.scan.objects.len() > keep {
+            if control.DRAINING { return Err(Error.Interrupted) }
+            let old = SCRATCH.scan.objects.pop().unwrap()
+            (await request(bucket, http.Delete, &key_of(prefix, old.id), ""))?
+        }
+    }
+    out.objects.clear()
+    for i in 0..SCRATCH.scan.objects.len().min(keep) { out.objects.push(SCRATCH.scan.objects[i]) }
+    Ok(())
+}
+
+// AWS requires all but the last part to contain at least 5 MiB. Increase
+// the part size for very large archives to stay within the 10,000-part cap.
+const PART: u64 = 16777216
+
+// At most 10,000 parts with a 128-byte ETag, even when every
+// character requires six bytes of XML entity quoting.
+const MANIFEST: usize = 8388608
+
+fn append_tag(out: &mut [u8; ..MANIFEST], number: usize) -> bool {
+    if SCRATCH.etag.len() == 0 { return false }
+    out.extend(fmt.text(n = 64, "<Part><PartNumber>{}</PartNumber><ETag>", number).bytes())
+    for c in SCRATCH.etag {
+        if c < 32 || c >= 127 { return false }
+        match c {
+            b'&' => out.extend("&amp;"),
+            b'<' => out.extend("&lt;"),
+            b'>' => out.extend("&gt;"),
+            b'"' => out.extend("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out.extend("</ETag></Part>")
+    true
+}
+
+async fn parts(bucket: &Bucket, key: &[u8], f: &mut file.File, size: u64, upload: &[u8]) -> Result<(), Error> {
+    SCRATCH.xml.clear()
+    SCRATCH.xml.extend("<CompleteMultipartUpload>")
+    let part_size = PART.max((size + 9999) / 10000)
+    var offset: u64 = 0
+    var number: usize = 1
+    while offset < size {
+        let n = (size - offset).min(part_size)
+        var query: [u8; ..URI] = []
+        query.extend(fmt.text(n = 32, "partNumber={}&", number).bytes())
+        query.extend(upload)
+        (await send(bucket, http.Put, key, &query, "", Some(f), offset, n as usize, PAGE as u64))?
+        if !append_tag(&mut SCRATCH.xml, number) { return Err(Error.Response) }
+        number += 1
+        offset += n
+    }
+    SCRATCH.xml.extend("</CompleteMultipartUpload>")
+    (await request(bucket, http.Post, key, upload, &SCRATCH.xml))?
+    // CompleteMultipartUpload may start a 200 response before it fails.
+    if str.find_str(&SCRATCH.response, "<Error").is_some() ||
+        str.find_str(&SCRATCH.response, "<CompleteMultipartUploadResult").is_none() ||
+        str.find_str(&SCRATCH.response, "</CompleteMultipartUploadResult>").is_none() { return Err(Error.Response) }
+    Ok(())
+}
+
+pub async fn upload(bucket: &Bucket, key: &[u8], f: &mut file.File) -> Result<(), Error> {
+    let size = match file.size(f) { Ok(n) => n, Err(_) => return Err(Error.File) }
+    if size <= PART {
+        return await send(bucket, http.Put, key, "", "", Some(f), 0, size as usize, PAGE as u64)
+    }
+    (await request(bucket, http.Post, key, "uploads="))?
+    let id = match element(&SCRATCH.response, "<UploadId>", "</UploadId>") { Some(v) => v, None => return Err(Error.Response) }
+    var raw: [u8; ..4096] = []
+    if id.len() == 0 || id.len() > 4096 || !decoded_xml(id, &mut raw) { return Err(Error.Response) }
+    var query: [u8; ..URI] = []
+    query.extend("uploadId=")
+    escaped(&mut query, &raw, false)
+    let result = await parts(bucket, key, f, size, &query)
+    if result.is_err() {
+        let previous = STATUS
+        let _ = await request(bucket, http.Delete, key, &query)
+        STATUS = previous
+    }
+    result
+}

@@ -1,0 +1,141 @@
+// Offline disaster recovery never lowers a running cluster's quorum. A
+// survivor's locked, committed prefix becomes the application snapshot of
+// an independent one-voter group. The old directory stays untouched.
+use bus
+use bytes
+use fmt
+use os.dir
+use os.file
+use os.path
+use os.sys
+use os.temp
+use permissions
+use raft
+use raft.disk
+
+fn missing(name: &[u8]) -> bool {
+    if let Err(e) = file.lstat(name) { return e.code == sys.ENOENT }
+    false
+}
+
+fn has_store() -> bool {
+    var name: [u8; ..2048 + 11] = []
+    name.extend(&LIVE.store)
+    name.extend("/raft.lock")
+    if !file.is_file(&name) { return false }
+    name.clear()
+    name.extend(&LIVE.store)
+    name.extend("/raft.state")
+    file.is_file(&name)
+}
+
+fn sync_directory(pathname: &[u8]) -> bool {
+    let d = match file.open_with(pathname, sys.O_RDONLY | sys.O_DIRECTORY, 0) { Ok(d) => d, Err(_) => return false }
+    let synced = file.sync(&d)
+    file.close(d).is_ok() && synced.is_ok()
+}
+
+fn read_survivor(store: &mut disk.Store) -> bool {
+    var source = raft.new()
+    if disk.start(store, &mut source, 1, false).is_err() { return bad("cannot restore the source checkpoint") }
+    if raft.committed(&source) == 0 { return bad("the survivor has no committed state") }
+    apply_log(&source)
+    if !allocated(LIVE.id) { return bad("this survivor was not an active cluster member") }
+    fmt.println("Recovery source {} at committed index {} (last log index {}).", &LIVE.name, APPLIED, raft.last_index(&source))
+    true
+}
+
+fn write_survivor(dir_name: &[u8]) -> bool {
+    var image: [u8; >..<] = []
+    // Deployed Lua may name the old group, peers and paths. Keep the
+    // original bytes for inspection, and let a new first leader seed the
+    // replacement configuration after it has passed normal validation.
+    if LIVE.configuration && SOURCES.deployed.len() > 0 {
+        path.join(&mut image, dir_name, "deployed.lua")
+        if file.write_atomic_mode(&image, &SOURCES.deployed, 0x180).is_err() { return false }
+        image.clear()
+        REVISION = 0
+        SOURCES.deployed.clear()
+        SOURCES.previous.clear()
+    }
+    // No Minecraft session or in-flight reservation can survive fencing.
+    if coordinated() {
+        for id in 1..OWNERS { begin_owner(id, 0) }
+        ORDER = 0
+    }
+    reset_leases()
+    bus.restart_stream_epoch()
+    checkpoint(&mut image)
+    var target = match disk.open(dir_name, LIVE.group_id, 1, SLOTS) { Ok(v) => v, Err(_) => return false }
+    var node = raft.new()
+    var seed: [u8; 8] = [0; 8]
+    sys.random(&mut seed)
+    let ready = disk.start_group(&mut target, &mut node, bytes.get_u64be(&seed, 0), 1).is_ok() &&
+        raft.campaign(&mut node).is_ok() && raft.committed(&node) == 1 &&
+        raft.compact(&mut node, 1, &image).is_ok() && disk.flush(&mut target, &mut node).is_ok()
+    if disk.close(target).is_err() || !ready { return false }
+    // Read through the normal checksum, slot and group guards before
+    // publishing the new directory, including a byte-for-byte image check.
+    var check = match disk.open(dir_name, LIVE.group_id, 1, SLOTS) { Ok(v) => v, Err(_) => return false }
+    var restored = raft.new()
+    let ok = disk.start(&mut check, &mut restored, 1, false).is_ok() && raft.committed(&restored) == 1
+    if disk.close(check).is_err() || !ok { return false }
+    let snap = match raft.snapshot(&restored) { Some(s) => s, None => return false }
+    snap.config.voters == 1 && snap.config.outgoing == 0 && equal_bytes(snap.data, &image)
+}
+
+fn publish_survivor(dest: &[u8], group: &[u8]) -> bool {
+    NEXT.group.clear()
+    NEXT.group.extend(group)
+    NEXT.members.clear()
+    NEXT.bound = 1
+    NEXT.founders = 1
+    NEXT.id = 1
+    NEXT.voters = 1
+    NEXT.witnesses = 0
+    NEXT.omitted = 0
+    roster()
+    LIVE = NEXT
+    initial_membership()
+    let folder = path.dirname(dest)
+    let parent: &[u8] = if folder.len() == 0 { "." } else { folder }
+    var stage: [u8; >..<] = []
+    // Resolve links and dot segments before staging anything. The source
+    // directory and all its descendants must remain available for backups.
+    let source_len = path.canonicalize(&mut stage, &LIVE.store).unwrap_or(0)
+    let parent_len = path.canonicalize(&mut stage, parent).unwrap_or(0)
+    if source_len == 0 || parent_len == 0 { return bad("cannot resolve source or destination parent") }
+    if parent_len >= source_len && equal_bytes(&stage[0..source_len], &stage[source_len..2 * source_len]) &&
+        (parent_len == source_len || stage[2 * source_len] == b'/' || source_len == 1) {
+        return bad("choose a recovery destination outside the original storage directory")
+    }
+    stage.clear()
+    if temp.create_dir_in(parent, ".rift-recover-", &mut stage).is_err() { return bad("cannot create recovery staging directory") }
+    if !write_survivor(&stage) || !missing(dest) || file.rename(&stage, dest).is_err() {
+        let _ = dir.remove_all(&stage)
+        return bad("cannot verify or publish recovered storage")
+    }
+    if !sync_directory(parent) { return bad("new directory published but its parent could not be synced") }
+    fmt.println("Recovered group {} into {}. Keep the old peers fenced. Use this peer alone with peers = {{}}, bootstrap = false, and a fresh cluster token.", group, dest)
+    true
+}
+
+// Called by the CLI after check-only configuration validation. Do not
+// bind a listener, run scripts or acquire unrelated runtime storage.
+pub fn recover(dest: &[u8], group: &[u8]) -> bool {
+    if !disk.SUPPORTED || NEXT.store.len() == 0 { return bad("recovery requires a supported Raft storage_path") }
+    if !bus.valid_name(group) || equal_bytes(group, &NEXT.group) { return bad("recovery requires a distinct new group name") }
+    if !missing(dest) { return bad("recovery destination must not exist") }
+    LIVE = NEXT
+    initial_membership()
+    if !has_store() { return bad("the source must contain both raft.lock and raft.state") }
+    var source = match disk.open(&LIVE.store, LIVE.group_id, LIVE.id, SLOTS) {
+        Ok(v) => v,
+        Err(_) => return bad("cannot lock the source, stop the survivor before recovery"),
+    }
+    permissions.commit()
+    bus.commit()
+    let ok = read_survivor(&mut source) && publish_survivor(dest, group)
+    let closed = disk.close(source)
+    ok && closed.is_ok()
+}

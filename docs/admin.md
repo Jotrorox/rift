@@ -67,21 +67,27 @@ An explicit list grants only its entries. Use `{ "read" }` for observation.
 | `execute` | `plugins run COMMAND [arguments]` | Invoke a registered command that accepts operator calls |
 | `http` | `plugins http GET ID /PATH`, `plugins http POST ID /PATH [FILE]` | Call a registered HTTP extension on the authenticated admin listener |
 | `read` or `servers` | `servers`, `groups` | List managed processes and service groups |
+| `read` or `servers` | `templates` | Show [Git commits, software versions and installer jobs](templates.md) |
 | `maintenance` | `maintenance on`, `maintenance off` | Pause or resume new player logins on this proxy |
 | `drain` | `drain SERVER on`, `drain SERVER off` | Stop or resume new attachments to a backend |
 | `transfer` | `transfer PLAYER SERVER` | Queue a move to an available backend |
 | `console` | `message PLAYER TEXT`, `broadcast TEXT`, `kick PLAYER REASON` | Send a message, broadcast locally or disconnect a player |
 | `servers` | `start SERVER`, `stop SERVER`, `restart SERVER` | Control a configured managed process |
-| `servers` | `create GROUP`, `remove INSTANCE`, `group start GROUP`, `group stop GROUP` | Manage instances and pause or resume a service group |
+| `servers` | `sync SOURCE`, `download TEMPLATE [refresh]` | Queue a Git sync, cache check or software refresh on this host |
+| `servers` | `create GROUP [PEER]`, `remove INSTANCE`, `group start GROUP [PEER]`, `group stop GROUP [PEER]` | Manage instances and pause or resume a service group. Use the optional peer to select one [distributed group host](managed-peers.md#control-a-distributed-group). |
 | `backups` | `backup SERVER`, `backups [SERVER]`, `restore SERVER [ID]` | Back up or restore a stopped, persistent managed server and inspect snapshots |
+| `backups` | `backup SERVER refresh`, `backup SERVER upload [ID]`, `restore SERVER s3 [ID]` | Refresh the [S3 catalog](backups.md#mirror-snapshots-to-s3), retry an upload or restore a remote snapshot |
 | `logs` | `logs SERVER` | Read recent process output |
 | `console` | `console SERVER COMMAND` | Send a single line of up to 511 bytes to a managed server |
 | `perms` | `perms`, `perms listgroups`, `perms COMMAND` | Inspect and edit the permission store with console rights |
 | `bus` | `bus`, `bus subscriptions`, `bus streams`, `bus publish SUBJECT PAYLOAD` | Inspect the message bus and publish messages |
-| `cluster` | `cluster`, `cluster players`, `cluster state`, `cluster COMMAND` | Inspect peers and operate on the cluster |
+| `cluster` | `cluster`, `cluster members`, `cluster players`, `cluster state`, `cluster COMMAND` | Inspect peers and [manage membership and shared state](clustering.md#inspect-and-operate) |
 | `reload` | `reload` | Validate and load the configuration and Lua plugins from disk |
 | `config` | `config`, `history`, `config validate`, `config save`, `config rollback` | Read, validate or replace the Lua configuration |
+| `config` | `config adopt REVISION` | Archive conflicting local edits and install the matching [cluster configuration](cluster-configuration.md#resolve-a-conflict) |
 | `audit` | `audit` | Read recent operator events |
+| `audit` | `directory [PLAYER]`, `directory search PREFIX [LIMIT]` | Look up [recent players](database.md#player-directory), including offline accounts and their last IP addresses |
+| `console` | `language PLAYER LOCALE`, `language PLAYER default` | Set a preferred language or restore the client locale |
 | `shutdown` | `shutdown` | Acknowledge the request and begin graceful shutdown |
 
 Player targets accept a name, a dashed UUID or a connection ID prefixed with
@@ -148,6 +154,8 @@ server needs a successful initial start so Rift can record its ownership.
 The dashboard's **Backups** page lists snapshots, shows progress and asks for
 confirmation before a restore. The `backups` grant controls jobs and catalog
 access. Starting and stopping processes also needs `servers`.
+When S3 mirroring is configured, check both the local and remote catalogs.
+A failed upload leaves the local snapshot available to retry.
 
 ## Edit or restore a configuration
 
@@ -174,6 +182,11 @@ process needs write access beside the configuration file. A successful save
 replaces that file with owner-only permissions on Unix. The numeric
 `generation` in `status` counts successful loads during this process. It is
 independent of the file digest.
+
+With [distributed configuration](cluster-configuration.md), a reload, save
+or rollback proposes the source to the cluster. A validation request only
+checks the submitting peer. Compare `config`'s local file revision to
+`cluster.revision` before resolving a conflict.
 
 **Treat the `config` grant as full administrative access.** It allows reading
 and editing Lua, operator grants and managed process declarations. Restrict

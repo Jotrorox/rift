@@ -26,12 +26,21 @@ pub fn snapshot(out: &mut [u8; >..]) {
     var comma = false
     for i in 0..config.NBACKENDS {
         let s = &SERVERS[i]
-        if !s.active { continue }
+        if !s.active && !(distributed(i) && delegated(i) && slot_active(i)) { continue }
         if comma { out.push(b',') }
         comma = true
         let group = group_name(i)
         let d = &LIVE[i]
+        if delegated(i) {
+            let demand_ = total_demand(i)
+            fmt.push(out, "{{\"name\":\"{}\",\"group\":\"{}\",\"state\":\"{}\",\"owner\":\"{}\",\"remote\":true,",
+                &config.BACKENDS[i].name, &group, service_label(i), &LIVE[i].place.owner)
+            fmt.push(out, "\"address\":\"{}\",\"players\":{},\"reservations\":{},\"capacity\":{},\"can_control\":{}}}",
+                &d.address, demand_.players, demand_.reservations, admission_limit(i), can_control(i))
+            continue
+        }
         fmt.push(out, "{{\"name\":\"{}\",\"group\":\"{}\",\"state\":\"{}\",\"pid\":{},\"players\":{},\"reservations\":{},", &d.name, &group, state_name(s.state), s.pid, s.players, s.reservations)
+        if distributed(i) { fmt.push(out, "\"owner\":\"{}\",\"remote\":false,", &LIVE[i].place.owner) }
         fmt.push(out, "\"address\":\"{}\",\"template\":\"{}\",\"storage\":\"{}\",\"capacity\":{},", &d.address, &d.recipe.name, storage_name(d.policy.storage), admission_limit(i))
         fmt.push(out, "\"keep_running\":{},\"reattached\":{},", d.policy.keep_ms != 0, REATTACHED[i])
         fmt.push(out, "\"backup_eligible\":{},\"backup_job\":\"{}\",", backup_eligible(i), job_name(i))
@@ -50,8 +59,19 @@ pub fn snapshot(out: &mut [u8; >..]) {
         for j in i..i + g.slots {
             if SERVERS[j].removing || !SERVERS[j].active && SERVERS[j].stopping { retiring += 1 }
         }
-        fmt.push(out, "{{\"name\":\"{}\",\"instances\":{},\"max_instances\":{},\"enabled\":{},", &LIVE[i].name, members(g), g.slots, !SERVERS[i].paused)
-        fmt.push(out, "\"scaling\":{},\"capacity_per_instance\":{},\"waiting\":{},\"retiring\":{}}}", g.scale, g.capacity, SERVERS[i].waiting, retiring)
+        var enabled = !paused(i)
+        if distributed(i) {
+            enabled = false
+            for j in i..i + g.slots {
+                if (owns(j) || remote_status(j) > UNEXPORTED) && !slot_paused(j) { enabled = true }
+            }
+        }
+        fmt.push(out, "{{\"name\":\"{}\",\"instances\":{},\"max_instances\":{},\"enabled\":{},", &config.BACKENDS[i].name, members(g), g.slots, enabled)
+        if distributed(i) {
+            fmt.push(out, "\"placement\":\"{}\",", if g.pack { "pack" } else { "spread" })
+            group_hosts(g, out)
+        }
+        fmt.push(out, "\"scaling\":{},\"capacity_per_instance\":{},\"waiting\":{},\"retiring\":{}}}", g.scale, g.capacity, waiting_total(i), retiring)
     }
     out.extend("]}")
 }
@@ -66,9 +86,9 @@ fn group_action(g: Group, action: &[u8], out: &mut [u8; >..]) -> bool {
     let stop = str.eq(action, "stop")
     if !stop && !str.eq(action, "start") { return reject(out, "Use group start NAME or group stop NAME.") }
     if !persist(g.first, if stop { Change.Pause } else { Change.Resume }) { return reject(out, "Could not save managed state.") }
-    SERVERS[g.first].paused = stop
+    SERVERS[pause_slot(g)].paused = stop
     for j in g.first..g.first + g.slots {
-        if !SERVERS[j].active { continue }
+        if !owns(j) || !SERVERS[j].active { continue }
         if stop {
             if SERVERS[j].reservations == 0 { request_stop(j, true) }
         } else { request_start(j) }
@@ -102,15 +122,32 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
         return true
     }
     if str.eq(verb, "backups") { return backups(words.rest(), out) }
+    if str.eq(verb, "templates") && words.rest().len() == 0 { templates(out); return true }
+    if str.eq(verb, "sync") || str.eq(verb, "download") {
+        let target = words.next().unwrap_or("")
+        return install_request(verb, target, words.rest(), out)
+    }
     if CLOSING { return reject(out, "Proxy is stopping.") }
     let group = str.eq(verb, "group")
     let action = if group { words.next().unwrap_or("") } else { verb }
     let name = words.next().unwrap_or("")
     if name.len() == 0 { return reject(out, "Missing server name.") }
     let i = config.backend(name).unwrap_or(config.NONE)
+    let rest = words.rest()
+    if distributed(i) {
+        let group_ = LIVE[i].group
+        if group || str.eq(verb, "create") {
+            if group_.first != i { return reject(out, "Unknown service group.") }
+            if group { return group_on(group_, action, rest, out) }
+            return create_on(group_, rest, out)
+        }
+        if delegated(i) {
+            if rest.len() != 0 { return reject(out, "Unexpected argument.") }
+            return remote_action(i, verb, out)
+        }
+    }
     if !owns(i) { return reject(out, "Unknown managed server.") }
     let g = LIVE[i].group
-    let rest = words.rest()
     if str.eq(verb, "backup") || str.eq(verb, "restore") { return backup_request(i, str.eq(verb, "restore"), rest, out) }
     if OWNER == i { return reject(out, "A backup or restore is in progress.") }
     if !str.eq(verb, "console") && rest.len() > 0 { return reject(out, "Unexpected argument.") }
@@ -122,12 +159,15 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
             Some(j) => j,
             None => return reject(out, "No free instance slot."),
         }
-        if !persist(j, Change.Add) { return reject(out, "Could not save managed state.") }
-        activate(j, g.scale)
-        SERVERS[i].scale_at = now_ms() + g.cooldown_ms as u64
+        if !register(j, g.scale) { return reject(out, "Could not save managed state.") }
         fmt.push(out, "Created {} on {}.", &LIVE[j].name, &LIVE[j].address)
         return true
     }
+    member_action(i, verb, rest, out)
+}
+
+fn member_action(i: usize, verb: &[u8], rest: &[u8], out: &mut [u8; >..]) -> bool {
+    let g = LIVE[i].group
     if !SERVERS[i].active { return reject(out, "Instance is not registered.") }
     if str.eq(verb, "logs") {
         if !tail(i, out) { return reject(out, "Server log is not available.") }

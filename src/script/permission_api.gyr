@@ -1,0 +1,118 @@
+// The actor is never an argument supplied by Lua. Delayed callbacks keep
+// the initiating principal and recheck its session or grants on every write.
+use admin
+use auth
+use config
+use lua
+use lua.HostValue
+use permissions
+use players
+use presentation
+use str
+
+const PERM_APPLY: u32 = 53
+const PERM_VERSION: u32 = 54
+const PERM_GROUPS: u32 = 55
+const PERM_TRACK: u32 = 56
+const PERM_COMPILED: u32 = 57
+const PERM_GROUP: u32 = 58
+const PERM_NODES: u32 = 59
+const PERM_PROFILE: u32 = 60
+
+enum Caller { Anonymous, Player(usize, u64), Operator([u8; ..32]), Schedule([u8; ..64]) }
+
+fn bind_permission_edits(m: &mut lua.VM, perms: HostValue) -> Result<(), lua.Error> {
+    native(m, perms, "apply", PERM_APPLY)?
+    native(m, perms, "revision", PERM_VERSION)?
+    native(m, perms, "groups", PERM_GROUPS)?
+    native(m, perms, "track", PERM_TRACK)?
+    native(m, perms, "compiled", PERM_COMPILED)?
+    native(m, perms, "compiled_group", PERM_GROUP)?
+    native(m, perms, "nodes", PERM_NODES)?
+    native(m, perms, "profile", PERM_PROFILE)
+}
+
+fn operator_caller(actor: &[u8]) -> Caller {
+    if actor.len() == 0 || actor.len() > 32 { return Caller.Anonymous }
+    var name: [u8; ..32] = []
+    name.extend(actor)
+    Caller.Operator(name)
+}
+
+fn permission_edit(m: &mut lua.VM, rt: &mut Runtime, list: HostValue, message: &mut [u8; >..]) -> Result<HostValue, lua.Error> {
+    if rt.edits >= 64 { return Err(error("permission mutation limit reached")) }
+    rt.edits += 1
+    var actor: [u8; ..16] = []
+    var server: [u8; ..32] = []
+    var audit: [u8; ..64] = []
+    match rt.current_job.caller {
+        Caller.Anonymous => return Err(error("this callback cannot edit permissions")),
+        Caller.Player(slot, id) => {
+            if slot >= players.limit() { return Err(error("permission actor has left")) }
+            let p = &players.SLOTS[slot]
+            if !p.active || !p.joined || p.id != id || p.backend >= config.NBACKENDS {
+                return Err(error("permission actor has left"))
+            }
+            actor = p.name
+            server = config.BACKENDS[p.backend].name
+            audit.extend("lua:player:")
+            audit.extend(&p.name)
+            audit.push(b':')
+            audit.extend(&auth.dashed(&p.uuid))
+        }
+        Caller.Operator(name) => {
+            if !admin.permits_permission_changes(&name) { return Err(error("operator requires the perms grant")) }
+            audit.extend("lua:operator:")
+            audit.extend(&name)
+        }
+        Caller.Schedule(name) => {
+            if name.len() == 0 {
+                audit.extend("lua:timer")
+            } else {
+                audit.extend("lua:job:")
+                audit.extend(&name[0..name.len().min(56)])
+            }
+        }
+    }
+    let mutation = match permissions.from_lua(m, list, &actor, &server, &audit, message)? {
+        Some(change) => change,
+        None => return Err(error(message)),
+    }
+    let reply = lua.new_table(m)?
+    lua.set_field(m, reply, "revision", HostValue.Integer(mutation.revision as i64))?
+    lua.set_field(m, reply, "changed", HostValue.Bool(mutation.changed))?
+    lua.set_field(m, reply, "queued", HostValue.Bool(mutation.queued))?
+    Ok(reply)
+}
+
+fn permission_report(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, a: HostValue, b: HostValue) -> Result<HostValue, lua.Error> {
+    var data: [u8; >..] = []
+    if req.id == PERM_APPLY {
+        if req.count != 1 { return Err(error("expected a permission argument array")) }
+        return permission_edit(m, rt, a, &mut data)
+    }
+    if req.id == PERM_VERSION {
+        if req.count != 0 { return Err(error("revision expects no arguments")) }
+        return Ok(HostValue.Integer(permissions.revision() as i64))
+    }
+    let kind = match req.id {
+        PERM_GROUPS => permissions.LuaReport.Groups,
+        PERM_TRACK => permissions.LuaReport.Track,
+        PERM_COMPILED => permissions.LuaReport.Compiled,
+        PERM_GROUP => permissions.LuaReport.Group,
+        PERM_PROFILE => permissions.LuaReport.Profile,
+        _ => {
+            let category = lua.value_bytes(m, a)?
+            if str.eq(category, "user") { permissions.LuaReport.UserNodes } else if str.eq(category, "group") { permissions.LuaReport.GroupNodes } else { return Err(error("expected user or group")) }
+        }
+    }
+    let expected: usize = if req.id == PERM_GROUPS { 0 } else if req.id == PERM_NODES { 2 } else { 1 }
+    if req.count != expected && !(req.id == PERM_PROFILE && req.count == 2) { return Err(error("invalid permission query arguments")) }
+    let server = if req.id == PERM_PROFILE && !is_nil(b) { lua.value_bytes(m, b)? } else { &rt.server }
+    let name: &[u8] = if expected == 0 { "" } else { lua.value_bytes(m, if req.id == PERM_NODES { b } else { a })? }
+    let doc = match permissions.lua_report(kind, name, server, &mut data) {
+        Some(v) => v,
+        None => return Ok(HostValue.Nil),
+    }
+    presentation.as_lua(m, doc, 0)
+}

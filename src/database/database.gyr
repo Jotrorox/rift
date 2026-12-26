@@ -1,0 +1,173 @@
+// Only the database thread owns the worker pipes. A mutation waits for
+// the database commit before publishing the corresponding in-memory state.
+use control
+pub use database_io.{Component, Backend, Settings, DEFAULT, identifier, CAPACITY}
+use database_io.{BLOCK, Boot, Job, Op, Reply, valid_payload}
+use fmt
+use os
+use str
+use thread
+
+pub static var CHECK_ONLY: bool = false
+
+struct Health { ok: bool }
+struct Block { bytes: [u8; ..BLOCK] }
+
+static var CURRENT: Settings = DEFAULT
+static var CONFIGURED: bool = false
+static var OWNER: Option<thread.Thread> = None
+static var LOST: bool = false
+
+pub fn enabled() -> bool { CURRENT.backend != Backend.Disabled }
+pub fn permissions() -> bool { enabled() && CURRENT.permissions }
+pub fn track_players() -> bool { CURRENT.players }
+pub fn failed() -> bool { LOST }
+
+fn same(a: &Settings, b: &Settings) -> bool {
+    a.backend == b.backend && a.standby == b.standby && a.timeout_ms == b.timeout_ms &&
+        a.players == b.players && a.permissions == b.permissions && str.eq(&a.path, &b.path) && str.eq(&a.schema, &b.schema) &&
+        str.eq(&a.url_env, &b.url_env) && str.eq(&a.ca, &b.ca)
+}
+
+fn send(data: &[u8]) {
+    var at: usize = 0
+    var b = Block { bytes: [] }
+    while at < data.len() {
+        let end = (at + BLOCK).min(data.len())
+        b.bytes.clear()
+        b.bytes.extend(&data[at..end])
+        thread.qput(b)
+        at = end
+    }
+}
+
+fn receive(size: usize, out: &mut [u8; >..]) {
+    let end = out.len() + size
+    while out.len() < end {
+        let b = thread.qget<Block>()
+        out.extend(&b.bytes)
+    }
+}
+
+// Read and write are synchronous, so at most one exchange has a payload in
+// flight. The timer's independent reply queue cannot consume normal results.
+fn reply(job: Job, ok: bool, data: &[u8]) {
+    if job.op == Op.Ping { thread.qput(Health { ok: ok }); return }
+    let body = ok && (job.op == Op.Get || job.op == Op.Count)
+    thread.qput(Reply { ok: ok, size: if body { data.len() } else { 0 } })
+    if body { send(data) }
+}
+
+fn lost() {
+    if LOST { return }
+    LOST = true
+    fmt.eprintln("rift: database session failed, stopping the controller to prevent conflicting ownership")
+    control.stop()
+    control.FORCED = true
+}
+
+fn exchange(op: Op, item: Component, input: &[u8]) -> Option<usize> {
+    if OWNER.is_none() || LOST { return None }
+    thread.qput(Job { op: op, slot: item, size: input.len() })
+    send(input)
+    let result = thread.qget<Reply>()
+    if result.ok { return Some(result.size) }
+    if !CHECK_ONLY { lost() }
+    None
+}
+
+fn command(op: Op) -> bool { exchange(op, Component.Managed, "").is_some() }
+
+pub fn read(item: Component, out: &mut [u8; >..]) -> bool {
+    let n = match exchange(Op.Get, item, "") { Some(v) => v, None => return false }
+    receive(n, out)
+    true
+}
+
+// Drain the entire response even on overflow so the next request can
+// never consume an earlier snapshot's remaining blocks.
+pub fn read_into(item: Component, out: &mut [u8]) -> Option<usize> {
+    let n = match exchange(Op.Get, item, "") { Some(v) => v, None => return None }
+    var at: usize = 0
+    while at < n {
+        let block = thread.qget<Block>()
+        if n <= out.len() {
+            for j in 0..block.bytes.len() { out[at + j] = block.bytes[j] }
+        }
+        at += block.bytes.len()
+    }
+    if n <= out.len() { Some(n) } else { None }
+}
+
+pub fn write(item: Component, data: &[u8]) -> bool {
+    !CHECK_ONLY && valid_payload(data) && exchange(Op.Put, item, data).is_some()
+}
+
+pub fn open(settings: Settings) -> bool {
+    if CONFIGURED {
+        if same(&settings, &CURRENT) { return true }
+        fmt.eprintln("rift: changing database settings requires a restart")
+        return false
+    }
+    CURRENT = settings
+    CONFIGURED = true
+    if !enabled() { return true }
+    let launch = match plan(settings) {
+        Some(l) => l,
+        None => return false,
+    }
+    let owner = match thread.spawn(worker) {
+        Ok(t) => t,
+        Err(_) => { fmt.eprintln("rift: cannot start database session thread"); return false }
+    }
+    thread.qput(launch)
+    var waiting = false
+    loop {
+        match thread.qget<Boot>() {
+            Boot.Ready => {
+                if waiting { fmt.eprintln("rift: took over instance database") }
+                OWNER = Some(owner)
+                return true
+            }
+            Boot.Busy => {
+                if !settings.standby {
+                    fmt.eprintln("rift: database already owned by another Rift, set database.standby = true to wait")
+                    thread.join(owner)
+                    return false
+                }
+                if control.SIGNALS.load() != 0 { os.exit(0) }
+                if !waiting { fmt.eprintln("rift: standing by until the database owner releases its lock") }
+                waiting = true
+            }
+            Boot.Failed => { thread.join(owner); return false }
+        }
+    }
+}
+
+// The main executor stays responsive while the database thread checks the
+// session. A lost session never reconnects under an old in-memory snapshot.
+static var NEXT_PING: u64 = 0
+static var PENDING: bool = false
+
+pub fn tick(now_ms: u64) {
+    if !enabled() || OWNER.is_none() || LOST { return }
+    if PENDING {
+        var status = Health { ok: false }
+        if !thread.qpoll(&mut status) { return }
+        PENDING = false
+        if !status.ok { lost(); return }
+    }
+    if now_ms >= NEXT_PING {
+        NEXT_PING = now_ms + 1000
+        thread.qput(Job { op: Op.Ping, slot: Component.Managed, size: 0 })
+        PENDING = true
+    }
+}
+
+pub fn shutdown() {
+    if let Some(t) = OWNER {
+        OWNER = None
+        thread.qput(Job { op: Op.Stop, slot: Component.Managed, size: 0 })
+        thread.join(t)
+    }
+}

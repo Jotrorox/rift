@@ -1,0 +1,36 @@
+// A remote caller can only query records owned by this controller.
+use encoding.json
+use history
+use wire
+
+fn player_directory(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
+    if wire.equal(subject, "rift.players.search") {
+        let n = req.get("limit")
+        let limit = if n.exists() { n.as_u64().unwrap_or(0) } else { 20 }
+        let filter = req.get("prefix")
+        if limit == 0 || limit > 100 || filter.exists() && !filter.is_string() { return false }
+        let hits = history.search(filter.as_str().unwrap_or(""), limit as usize)
+        out.push(b'[')
+        for j in 0..hits.len() {
+            if j != 0 { out.push(b',') }
+            history.write_json(hits[j], out)
+            if out.len() > LIVE.payload { return false }
+        }
+        out.push(b']')
+        return true
+    }
+    let target = req.get("target").as_str().unwrap_or("")
+    if target.len() == 0 { return false }
+    if wire.equal(subject, "rift.players.lookup") {
+        if let Some(i) = history.lookup(target) { history.write_json(i, out) } else { out.extend("null") }
+        return true
+    }
+    let value = req.get("language")
+    if !value.exists() || !value.is_null() && !value.is_string() { return false }
+    let lang = value.as_str().unwrap_or("")
+    if !history.valid_language(lang) { return false }
+    let ok = history.set_language(target, lang)
+    audit(p, subject, ok)
+    boolean(out, ok)
+    true
+}

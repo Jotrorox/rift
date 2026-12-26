@@ -1,0 +1,120 @@
+// HTTP endpoints are configuration values. Parsing never contacts a server.
+// Keep the exact authority for the Host header and request signatures. TLS
+// and name resolution need the unbracketed host without its port.
+use config
+use net
+use os.file
+use os.socket
+use proxyproto
+use str
+use tls
+
+pub struct Url {
+    pub secure: bool,
+    pub authority: [u8; ..264],
+    pub host: [u8; ..255],
+    pub port: u16,
+    pub path: [u8; ..2048],
+}
+
+pub const EMPTY_URL: Url = Url { secure: false, authority: [], host: [], port: 0, path: [] }
+
+fn host_port(u: &mut Url, s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 264 { return false }
+    u.authority.extend(s)
+    var end: usize = 0
+    if s[0] == b'[' {
+        let bracket = str.find(s, b']').unwrap_or(s.len())
+        if bracket == s.len() || bracket < 3 { return false }
+        let name = &s[1..bracket]
+        if str.find(name, b':').is_none() || proxyproto.parse_ip(name).is_none() { return false }
+        u.host.extend(name)
+        end = bracket + 1
+    } else {
+        end = str.find(s, b':').unwrap_or(s.len())
+        let name = &s[0..end]
+        if end > 253 || !config.valid_host(name) || name[0] == b'*' { return false }
+        u.host.extend(name)
+    }
+    u.port = if u.secure { 443 } else { 80 }
+    if end == s.len() { return true }
+    if s[end] != b':' || s.len() - end > 6 { return false }
+    let digits = &s[end + 1..s.len()]
+    for c in digits { if !str.is_digit(c) { return false } }
+    let port = str.parse_u32(digits).unwrap_or(0)
+    if port == 0 || port > 65535 { return false }
+    u.port = port as u16
+    true
+}
+
+fn local(host: &[u8]) -> bool {
+    if str.eq_ignore_case(host, "localhost") { return true }
+    if let Some(ip) = proxyproto.parse_ip(host) { return config.loopback(ip) }
+    false
+}
+
+// Cleartext connections are local by default. A caller that accepts a
+// trusted private network can explicitly allow remote HTTP endpoints.
+pub fn parse(s: &[u8], local_only: bool = true) -> Option<Url> {
+    var u = EMPTY_URL
+    u.secure = str.starts_with(s, "https://")
+    if !u.secure && !str.starts_with(s, "http://") { return None }
+    for c in s { if c <= 32 || c >= 127 || c == b'#' || c == b'\\' { return None } }
+    let start: usize = if u.secure { 8 } else { 7 }
+    var end = start
+    while end < s.len() && s[end] != b'/' && s[end] != b'?' { end += 1 }
+    if !host_port(&mut u, &s[start..end]) { return None }
+    if !u.secure && local_only && !local(&u.host) { return None }
+    if end == s.len() || s[end] == b'?' { u.path.push(b'/') }
+    if s.len() - end + u.path.len() > 2048 { return None }
+    u.path.extend(&s[end..s.len()])
+    Some(u)
+}
+
+// Do not delegate localhost to DNS. A plain HTTP loopback endpoint always
+// stays on the loopback interface, even with custom resolver settings.
+pub async fn dial(u: &Url) -> Result<net.TcpStream, net.Error> {
+    if let Some(ip) = proxyproto.parse_ip(&u.host) {
+        return await net.connect_addr(socket.SocketAddr { ip: ip, port: u.port })
+    }
+    if str.eq_ignore_case(&u.host, "localhost") {
+        if let Ok(s) = await net.connect_addr(socket.localhost(u.port)) { return Ok(s) }
+        return await net.connect_addr(socket.localhost6(u.port))
+    }
+    await connect_host(&u.host, u.port)
+}
+
+static var ANCHORS: [u8; 524288] = [0; 524288]
+static var NANCHORS: usize = 0
+
+pub fn roots() -> bool {
+    if NANCHORS == 0 { NANCHORS = tls.system_roots(&mut ANCHORS).unwrap_or(0) }
+    NANCHORS != 0
+}
+
+// Read the trust anchor at configuration time. Keep it with that endpoint
+// so another service cannot inherit its private CA during a reload.
+pub const CA_BYTES: usize = 8192
+
+pub fn load_ca(path: &[u8], out: &mut [u8; ..CA_BYTES]) -> bool {
+    if !file.is_file(path) { return false }
+    var der: [u8; CA_BYTES] = [0; CA_BYTES]
+    let n = tls.load_pem(path, &mut der).unwrap_or(0)
+    if n == 0 { return false }
+    let cert = match tls.x509_parse(&der[0..n]) { Some(c) => c, None => return false }
+    if !cert.ca || !cert.issue { return false }
+    out.clear()
+    out.extend(&der[0..n])
+    true
+}
+
+pub fn trust(u: &Url, ca: &[u8] = "") -> tls.ClientConfig {
+    if ca.len() > 0 { return tls.ClientConfig { host: &u.host, anchors: ca, verify: true } }
+    let n: usize = if u.secure && roots() { NANCHORS } else { 0 }
+    tls.ClientConfig { host: &u.host, anchors: &ANCHORS[0..n], verify: true }
+}
+
+pub async fn encrypt(raw: net.TcpStream, cfg: &tls.ClientConfig) -> Result<tls.Conn<net.TcpStream>, tls.Error> {
+    if !cfg.verify || cfg.host.len() == 0 || cfg.anchors.len() == 0 { raw.close(); return Err(tls.Error.Certificate) }
+    await tls.connect_p256(raw, cfg, "http/1.1")
+}

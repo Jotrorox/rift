@@ -7,7 +7,7 @@ use os.sys
 use quic
 use str
 
-enum ResultCode { More, Done, Denied, Invalid, Full, Empty, Timeout, Slow }
+enum ResultCode { More, Done, Denied, Invalid, Full, Empty, Timeout, Slow, Unavailable }
 
 fn header(buf: &mut [u8], subject: &[u8], reply: &[u8], n: usize) -> usize {
     let len = 9 + subject.len() + reply.len()

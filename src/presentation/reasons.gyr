@@ -1,0 +1,80 @@
+// A service denial is player-visible. Accept only actual text components,
+// and keep plain strings literal even if they start with a formatting tag.
+use encoding.json
+use str
+use str.utf8
+
+#[recursive(max_depth = 40)]
+fn checked_component(v: json.Value, depth: usize) -> bool {
+    if depth >= 32 || !valid_json(v) { return false }
+    if v.is_string() { return true }
+    if v.is_array() {
+        var items = v.iter()
+        while let Some(item) = items.next() {
+            if !checked_component(item, depth + 1) { return false }
+        }
+        return true
+    }
+    let strings: [&[u8]; 7] = ["text", "translate", "keybind", "selector", "nbt", "fallback", "font"]
+    for k in &strings { if v.has(k) && !v.get(k).is_string() { return false } }
+    for k in &DECOR { if v.has(k) && !v.get(k).is_bool() { return false } }
+    if v.has("color") {
+        let c = match v.get("color").text(&mut ESCAPES) { Some(s) => s, None => return false }
+        if color(c).is_none() && !equal(c, "reset") { return false }
+    }
+    if v.has("score") && (!v.get("score").get("name").is_string() || !v.get("score").get("objective").is_string()) {
+        return false
+    }
+    if v.has("extra") && (!v.get("extra").is_array() || !checked_component(v.get("extra"), depth + 1)) { return false }
+    if v.has("with") {
+        if !v.get("with").is_array() { return false }
+        var values = v.get("with").iter()
+        while let Some(item) = values.next() {
+            if !item.is_bool() && !item.is_number() && !checked_component(item, depth + 1) { return false }
+        }
+    }
+    !v.has("separator") || checked_component(v.get("separator"), depth + 1)
+}
+
+fn valid_reason(v: json.Value) -> bool {
+    if v.is_object() && (v.has("mini") || v.has("message") || v.has("legacy") || v.has("plain")) { return true }
+    checked_component(v, 0)
+}
+
+fn renderable(cfg: &Settings, value: &[u8], lang: &[u8]) -> bool {
+    var rendered: [u8; >..] = []
+    render(&mut rendered, cfg, value, 777, lang, false)
+}
+
+pub fn available_reason(value: &[u8], language: &[u8]) -> bool {
+    renderable(&CONFIGS[CURRENT], value, language)
+}
+
+// During validation the candidate catalogue lives in the inactive arena.
+// In particular a login denial must work before the client sends a locale.
+pub fn candidate_reason(value: &[u8]) -> bool {
+    if equal(value, "plain:") || equal(value, "mini:") || equal(value, "legacy:") { return false }
+    if str.starts_with(value, "json:") {
+        let v = match json.parse(&value[5..value.len()], &mut NODES) { Ok(c) => c, Err(_) => return false }
+        if !valid_reason(v) { return false }
+    }
+    renderable(&CONFIGS[1 - CURRENT], value, "")
+}
+
+pub fn service_reason(v: json.Value, language: &[u8], out: &mut [u8; ..1024]) -> bool {
+    if v.is_string() {
+        let s = match v.text(&mut ESCAPES) { Some(value) => value, None => return false }
+        if s.len() == 0 || !utf8.valid(s) { return false }
+        if str.starts_with(s, "mini:") || str.starts_with(s, "message:") || str.starts_with(s, "legacy:") ||
+            str.starts_with(s, "plain:") || str.starts_with(s, "json:") { out.extend("plain:") }
+        if s.len() + out.len() > 1024 { return false }
+        out.extend(s)
+        return true
+    }
+    if !valid_reason(v) { return false }
+    let data = v.raw()
+    if data.len() > 1019 { return false }
+    out.extend("json:")
+    out.extend(data)
+    available_reason(out, language)
+}

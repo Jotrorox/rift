@@ -5,6 +5,7 @@ use cluster
 use config
 use lua
 use lua.HostValue
+use managed
 use permissions
 use players
 use presentation
@@ -42,6 +43,10 @@ const PUBLISH: u32 = 34
 const QUEUE: u32 = 35
 const UNQUEUE: u32 = 36
 const NETWORK_SET: u32 = 37
+const DOWNLOAD: u32 = 45
+const SYNC_TEMPLATE: u32 = 46
+const PEER: u32 = 38
+const LEADER: u32 = 39
 
 fn native(m: &mut lua.VM, api: HostValue, name: &[u8], id: u32) -> Result<(), lua.Error> {
     lua.set_field(m, api, name, HostValue.Native(id))
@@ -53,7 +58,7 @@ fn bind(m: &mut lua.VM, rt: &Runtime, out: &mut [u8; >..]) -> Result<(), lua.Err
     native(m, a, "plugin", PLUGIN)?
     native(m, a, "on", ON)?
     native(m, a, "command", REGISTER)?
-    native(m, a, "http", REGISTER_HTTP)?
+    bind_http(m, rt, out)?
     native(m, a, "every", EVERY)?
     native(m, a, "after", AFTER)?
     native(m, a, "cancel", CANCEL)?
@@ -72,6 +77,9 @@ fn bind(m: &mut lua.VM, rt: &Runtime, out: &mut [u8; >..]) -> Result<(), lua.Err
 
     let p = lua.new_table(m)?
     native(m, p, "get", PLAYER)?
+    native(m, p, "lookup", DIRECTORY_LOOKUP)?
+    native(m, p, "search", DIRECTORY_SEARCH)?
+    native(m, p, "set_language", SET_LANGUAGE)?
     native(m, p, "visible", VISIBLE)?
     native(m, p, "count", COUNT)?
     native(m, p, "names", NAMES)?
@@ -87,11 +95,28 @@ fn bind(m: &mut lua.VM, rt: &Runtime, out: &mut [u8; >..]) -> Result<(), lua.Err
     lua.set_field(m, a, "players", p)?
     lua.set_field(m, rt.loaded, "rift.players", p)?
 
+    bind_store(m, rt)?
+    let network = lua.new_table(m)?
+    native(m, network, "peer", PEER)?
+    native(m, network, "is_leader", LEADER)?
+    native(m, network, "lease", LEASE)?
+    native(m, network, "renew", RENEW)?
+    native(m, network, "release", RELEASE)?
+    lua.set_field(m, a, "cluster", network)?
+    lua.set_field(m, rt.loaded, "rift.cluster", network)?
+
+    let servers = lua.new_table(m)?
+    native(m, servers, "download", DOWNLOAD)?
+    native(m, servers, "sync", SYNC_TEMPLATE)?
+    lua.set_field(m, a, "servers", servers)?
+    lua.set_field(m, rt.loaded, "rift.servers", servers)?
+
     let perms = lua.new_table(m)?
     native(m, perms, "check", CHECK)?
     native(m, perms, "has", HAS)?
     native(m, perms, "in_group", MEMBER)?
     native(m, perms, "meta", META)?
+    bind_permission_edits(m, perms)?
     lua.set_field(m, a, "permissions", perms)?
     lua.set_field(m, rt.loaded, "rift.permissions", perms)
 }
@@ -170,6 +195,11 @@ fn permission(m: &mut lua.VM, rt: &Runtime, id: u32, a: HostValue, b: HostValue,
     }
     let player = lua.value_bytes(m, a)?
     let key = lua.value_bytes(m, b)?
+    if (id == CHECK || id == HAS) && is_table(m, c) {
+        let decision = permissions.check_contexts(m, player, key, c)?
+        if decision.is_none() && id == CHECK { return Ok(HostValue.Nil) }
+        return Ok(HostValue.Bool(decision.unwrap_or(false)))
+    }
     let server: &[u8] = if is_nil(c) { &rt.server } else { lua.value_bytes(m, c)? }
     match id {
         HAS => Ok(HostValue.Bool(permissions.has(player, key, server))),
@@ -225,10 +255,10 @@ fn action(m: &mut lua.VM, id: u32, a: HostValue, b: HostValue, c: HostValue) -> 
 fn host(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, out: &mut [u8; >..]) -> Result<lua.Step, lua.Error> {
     let id = req.id
     if rt.loading && ((id >= SEND && id < 200) || id >= 210) {
-        return lua.raise_values(m, "player actions and publishing require a running hook", out)
+        return lua.raise_values(m, "this host operation requires a running hook", out)
     }
     if id >= 200 && id < 220 { return presentation.host(m, req, out) }
-    if req.count > 3 { return lua.raise_values(m, "too many arguments", out) }
+    if req.count > 3 && !((id == EVERY || id == RENEW) && req.count == 4) { return lua.raise_values(m, "too many arguments", out) }
     let a = if req.count > 0 { lua.arg_value(m, 0)? } else { HostValue.Nil }
     let b = if req.count > 1 { lua.arg_value(m, 1)? } else { HostValue.Nil }
     let c = if req.count > 2 { lua.arg_value(m, 2)? } else { HostValue.Nil }
@@ -243,24 +273,44 @@ fn host(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, out: &mut [u8; >..])
             on(m, rt, event, b, false)?
             HostValue.Nil
         }
+        HTTP_REQUEST => enqueue_http(m, rt, req, a, b, c)?,
         REGISTER_HTTP => {
-            if req.count != 2 { return Err(error("expected an extension name and handler")) }
-            register_http(m, rt, a, b)?
+            if req.count != 3 { return Err(error("expected an extension name and handler")) }
+            register_http(m, rt, b, c)?
             HostValue.Nil
         }
         REGISTER => {
             command(m, rt, a, b)?
             HostValue.Nil
         }
-        EVERY | AFTER | CANCEL => timer_call(m, rt, id, a, b)?,
+        EVERY | AFTER | CANCEL => timer_call(m, rt, req, a, b, c)?,
         PLAYER | NAMES | COUNT | LIST => lookup(m, id, a, b)?,
+        DIRECTORY_LOOKUP | DIRECTORY_SEARCH | SET_LANGUAGE => directory_call(m, req, a, b)?,
         VISIBLE => HostValue.Bool(visible(m, a, b)?),
         HAS_SELF | HAS | CHECK | MEMBER | META => permission(m, rt, id, a, b, c)?,
+        PERM_APPLY | PERM_VERSION | PERM_GROUPS | PERM_TRACK | PERM_COMPILED | PERM_GROUP | PERM_NODES | PERM_PROFILE =>
+            permission_report(m, rt, req, a, b)?,
+        STORE_READ | STORE_PUT | STORE_DELETE | STORE_ADD => store_call(m, req, a, b, c)?,
+        PEER => if cluster.local_name().len() == 0 { HostValue.Nil } else { lua.new_string(m, cluster.local_name())? },
+        LEADER => HostValue.Bool(cluster.job_leader()),
+        LEASE | RENEW | RELEASE => lease_call(m, rt, req, a, b, c)?,
         NETWORK_GET => match cluster.get(lua.value_bytes(m, a)?) {
             Some(data) => lua.new_string(m, data)?,
             None => HostValue.Nil,
         },
         NETWORK_SET => HostValue.Bool(cluster.set(lua.value_bytes(m, a)?, lua.value_bytes(m, b)?)),
+        SYNC_TEMPLATE => {
+            if req.count != 1 { return Err(error("expected a Git source name")) }
+            HostValue.Bool(managed.sync_source(lua.value_bytes(m, a)?))
+        }
+        DOWNLOAD => {
+            let refresh = match req.count {
+                1 => false,
+                2 => match b { HostValue.Bool(flag) => flag, _ => return Err(error("expected a boolean refresh flag")) },
+                _ => return Err(error("expected a template name and optional refresh flag")),
+            }
+            HostValue.Bool(managed.download(lua.value_bytes(m, a)?, refresh))
+        }
         SEND | REMOVE | BROADCAST | MOVE | PUBLISH | QUEUE | UNQUEUE | POSITION | WAITING_COUNT => action(m, id, a, b, c)?,
         _ => return Err(error("unknown host function")),
     }

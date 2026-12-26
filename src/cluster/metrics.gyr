@@ -1,3 +1,4 @@
+use control
 use fmt
 
 fn reserved_total() -> usize {
@@ -14,11 +15,14 @@ fn waiting_total() -> usize {
 
 pub fn metrics(out: &mut [u8; >..]) {
     var connected: usize = 0
+    var peers: usize = 0
     var connections: u64 = 0
     var sent: u64 = 0
     var received: u64 = 0
     var lost: u64 = 0
     for i in 0..LIVE.members.len() {
+        if retired(LIVE.members[i].id) { continue }
+        peers += 1
         let l = &LINKS[i]
         if l.inbound && l.outbound { connected += 1 }
         connections += l.connected
@@ -26,18 +30,34 @@ pub fn metrics(out: &mut [u8; >..]) {
         received += l.received
         lost += l.lost
     }
-    fmt.push(out, "rift_cluster_peers {}\nrift_cluster_peers_connected {}\n", LIVE.members.len(), connected)
+    fmt.push(out, "rift_cluster_peers {}\nrift_cluster_peers_connected {}\n", peers, connected)
+    fmt.push(out, "rift_cluster_raft_voter {}\nrift_cluster_witness {}\n", if voter(LIVE.id) { 1 } else { 0 }, if is_witness() { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_membership_changing {}\n", if changing_membership() { 1 } else { 0 })
+    if LIVE.store.len() != 0 {
+        var votes: usize = 0
+        var learners: usize = 0
+        for id in 1..ALLOCATED + 1 {
+            if retired(id) { continue }
+            if voter(id) { votes += 1 } else { learners += 1 }
+        }
+        fmt.push(out, "rift_cluster_raft_voters {}\nrift_cluster_raft_learners {}\n", votes, learners)
+        fmt.push(out, "rift_cluster_membership_slots_free {}\n", SLOTS - ALLOCATED)
+    }
     fmt.push(out, "rift_cluster_connections_total {}\nrift_cluster_players_remote {}\n", connections, count())
     fmt.push(out, "rift_cluster_sent_total {}\nrift_cluster_received_total {}\n", sent, received)
-    fmt.push(out, "rift_cluster_lost_total {}\nrift_cluster_state_keys {}\n", lost, STATE.len())
+    fmt.push(out, "rift_cluster_lost_total {}\nrift_cluster_state_keys {}\n", lost, IMAGE.entries.len())
     fmt.push(out, "rift_cluster_raft_enabled {}\n", if LIVE.store.len() != 0 { 1 } else { 0 })
     fmt.push(out, "rift_cluster_raft_has_leader {}\n", if LEADER != 0 { 1 } else { 0 })
     fmt.push(out, "rift_cluster_raft_is_leader {}\n", if LEADER != 0 && LEADER == LIVE.id { 1 } else { 0 })
     fmt.push(out, "rift_cluster_raft_term {}\nrift_cluster_raft_applied {}\n", TERM, APPLIED)
     fmt.push(out, "rift_cluster_raft_compacted {}\n", COMPACTED)
-    fmt.push(out, "rift_cluster_raft_ready {}\n", if recent_quorum() { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_raft_ready {}\n", if control.READY && recent_quorum() { 1 } else { 0 })
     fmt.push(out, "rift_cluster_queue_ready {}\n", if LIVE.queues && owner_ready() { 1 } else { 0 })
     fmt.push(out, "rift_cluster_claims_ready {}\n", if LIVE.claims && owner_ready() { 1 } else { 0 })
-    fmt.push(out, "rift_cluster_claims_active {}\n", if LIVE.claims { SEATS.len() } else { 0 })
+    if LIVE.configuration {
+        fmt.push(out, "rift_cluster_configuration_index {}\nrift_cluster_configuration_installed {}\n", REVISION, INSTALLED)
+        fmt.push(out, "rift_cluster_configuration_ready {}\n", if configuration_ready() { 1 } else { 0 })
+    }
+    fmt.push(out, "rift_cluster_claims_active {}\n", if LIVE.claims { IMAGE.seats.len() } else { 0 })
     fmt.push(out, "rift_cluster_queue_waiting {}\nrift_cluster_queue_reserved {}\n", waiting_total(), reserved_total())
 }

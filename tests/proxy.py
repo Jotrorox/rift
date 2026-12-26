@@ -39,8 +39,9 @@ def offline(name):
 class Backend:
     """A server that logs players in and answers in play; one thread per client."""
 
-    def __init__(self, name, threshold=256, forwarding=False, port=0):
+    def __init__(self, name, threshold=256, forwarding=False, port=0, *, session_seconds=60):
         self.name, self.threshold, self.forwarding = name, threshold, forwarding
+        self.session_seconds = session_seconds
         self.players, self.settings, self.forwarded, self.handshakes = [], [], [], []
         self.protocols = []
         self.refuse = None
@@ -77,7 +78,7 @@ class Backend:
         peer = Client.__new__(Client)
         peer.socket, peer.reader, peer.threshold = sock, sock.makefile("rb"), None
         peer.compressed_packets = peer.sent_compressed_packets = 0
-        peer.deadline = time.monotonic() + 60
+        peer.deadline = time.monotonic() + self.session_seconds
         _, body = peer.receive()
         body = io.BytesIO(body)
         protocol = read_varint(body)
@@ -234,7 +235,10 @@ def proxy(binary, config, **env):
         log = open(Path(directory) / "log", "w+")
         process = subprocess.Popen([binary, "--config", str(path)], stdout=log, stderr=log,
                                    env=os.environ | {"RIFT_FORWARDING_SECRET": SECRET.decode()} | env)
-        text = lambda: (Path(directory) / "log").read_text()
+
+        def text():
+            return (Path(directory) / "log").read_text()
+
         try:
             deadline = time.monotonic() + 10
             while not (found := re.search(r"listening on 127\.0\.0\.1:(\d+)", text())):

@@ -1,0 +1,19 @@
+// Both worker protocols are private to the release. Resolve the real proxy
+// executable first so a symlink or a changed working directory cannot
+// silently select a different runner.
+use os.file
+use os.path
+use os.sys
+
+pub fn worker_path(name: &[u8]) -> Option<[u8; ..4096]> {
+    var exe: [u8; >..<] = []
+    var resolved: [u8; >..] = []
+    if path.exe_path(&mut exe).is_err() || path.canonicalize(&mut resolved, &exe).is_err() { return None }
+    exe.clear()
+    path.join(&mut exe, path.dirname(&resolved), name)
+    exe.extend(sys.EXE_SUFFIX)
+    if exe.len() > 4096 || !file.is_file(&exe) { return None }
+    var result: [u8; ..4096] = []
+    result.extend(&exe)
+    Some(result)
+}

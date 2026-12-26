@@ -1,0 +1,34 @@
+#!/bin/sh
+# Apply the pinned TLS fix to a private copy. Never edit the user's Gyr
+# installation or a compiler checkout, including with GYR=/path/to/gyr.
+set -eu
+exe=$(command -v "$1")
+dest=build/.rift-std
+std=${GYR_STD:-}
+if [ -z "$std" ]; then
+    bindir=$(dirname "$(realpath "$exe")")
+    std="$bindir/../std"
+    if [ -f "$bindir/std/tls/tls.gyr" ]; then std="$bindir/std"; fi
+fi
+std=$(cd "$std" && pwd -P)
+lib=$(cd "${GYR_LIB:-$std/../lib}" && pwd -P)
+delta=scripts/gyr-tls-ip.patch
+parser=src/proxyproto/address.gyr
+# A different toolchain location must also refresh the sibling lib path.
+stamp=$(printf '%s\n' "$std" "$lib"; cksum "$delta" "$parser" "$0" "$std/tls/tls.gyr" "$std/tls/x509.gyr")
+if [ -f "$dest/inputs" ] && [ "$(cat "$dest/inputs")" = "$stamp" ]; then exit 0; fi
+mkdir -p build
+work=$(mktemp -d build/.prepare-std.XXXXXXXX)
+trap 'rm -rf "$work"' EXIT
+cp -R "$std" "$work/std"
+ln -s "$lib" "$work/lib"
+cp "$parser" "$work/std/tls/addresses.gyr"
+patch -s -f -F 0 -d "$work/std" -p1 < "$delta"
+printf '%s\n' "$stamp" > "$work/inputs"
+if [ -e "$dest" ]; then
+    test -f "$dest/inputs" && test ! -L "$dest" || { echo "Unexpected directory at $dest" >&2; exit 1; }
+    mv "$dest" "$work/previous"
+fi
+mv "$work" "$dest"
+trap - EXIT
+rm -rf "$dest/previous"

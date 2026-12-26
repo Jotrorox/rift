@@ -74,8 +74,8 @@ fn write_entry(s: &State, e: &Entry, out: &mut [u8; >..]) {
 fn compiled_list(s: &State, kind: u8, out: &mut [u8; >..]) {
     var comma = false
     out.push(b'[')
-    for i in 0..ENTRIES.len() {
-        let e = &ENTRIES[i]
+    for i in 0..SCRATCH.entries.len() {
+        let e = &SCRATCH.entries[i]
         if e.index == NO {
             if kind != PERM { continue }
         } else if s.nodes[e.index].kind != kind { continue }
@@ -97,6 +97,28 @@ pub fn compiled_at(player: &[u8], at: u64, out: &mut [u8; >..]) -> bool {
     str.push_u64(out, s.revision)
     out.extend(",\"uuid\":")
     if owner == NO { quote(out, &uuid(player).unwrap()) } else { quote(out, &s.users[owner - GROUPS].uuid) }
+    compiled_rules(s, out)
+    true
+}
+
+// Group queries use the same context, expiry and inheritance rules as player
+// queries. A missing group must not resolve to the default group.
+pub fn compiled_group(name: &[u8], out: &mut [u8; >..]) -> bool {
+    if !ready() || !valid_name(name) { return false }
+    let s = current()
+    let owner = group(s, name)
+    if owner == NO {
+        out.extend("null")
+        return true
+    }
+    if !compile_subject(s, owner, now()) { return false }
+    out.extend("{\"revision\":")
+    str.push_u64(out, s.revision)
+    compiled_rules(s, out)
+    true
+}
+
+fn compiled_rules(s: &State, out: &mut [u8; >..]) {
     out.extend(",\"primary_group\":")
     quote(out, &s.groups[PRIMARY].name)
     out.extend(",\"entries\":")
@@ -108,7 +130,6 @@ pub fn compiled_at(player: &[u8], at: u64, out: &mut [u8; >..]) -> bool {
     out.extend(",\"meta\":")
     compiled_list(s, META, out)
     out.push(b'}')
-    true
 }
 
 pub fn compiled(player: &[u8], out: &mut [u8; >..]) -> bool { compiled_at(player, now(), out) }
@@ -216,6 +237,16 @@ fn change_json(a: &Change, out: &mut [u8; >..]) {
     out.push(b'}')
 }
 
+fn write_group_header(g: &Group, stripped: bool, out: &mut [u8; >..]) {
+    quote(out, &g.name)
+    out.extend(":{\"weight\":")
+    str.push_i32(out, if stripped { 0 } else { g.weight })
+    out.extend(",\"display_name\":")
+    if stripped { quote(out, "") } else { quote(out, &g.display) }
+    out.extend(",\"source\":")
+    quote(out, source_name(if stripped { STORE } else { g.source }))
+}
+
 fn write_state(s: &State, runtime: bool, replica: bool, out: &mut [u8; >..]) {
     out.extend("{\"version\":1,\"revision\":")
     str.push_u64(out, s.revision)
@@ -227,13 +258,7 @@ fn write_state(s: &State, runtime: bool, replica: bool, out: &mut [u8; >..]) {
         if stripped && i != 0 && !has_runtime(s, i) { continue }
         if comma { out.push(b',') }
         comma = true
-        quote(out, &g.name)
-        out.extend(":{\"weight\":")
-        str.push_i32(out, if stripped { 0 } else { g.weight })
-        out.extend(",\"display_name\":")
-        if stripped { quote(out, "") } else { quote(out, &g.display) }
-        out.extend(",\"source\":")
-        quote(out, source_name(if stripped { STORE } else { g.source }))
+        write_group_header(g, stripped, out)
         write_nodes(s, i, runtime, out)
     }
     out.extend("},\"users\":{")
@@ -288,6 +313,26 @@ fn write_state(s: &State, runtime: bool, replica: bool, out: &mut [u8; >..]) {
 
 pub fn snapshot(out: &mut [u8; >..]) { write_state(current(), false, false, out) }
 
+// Sorting a backend's tab list only needs public group descriptors.
+pub fn group_directory(out: &mut [u8; >..]) -> bool {
+    if !ready() { return false }
+    let s = current()
+    out.push(b'[')
+    for i in 0..s.groups.len() {
+        if i > 0 { out.push(b',') }
+        let g = &s.groups[i]
+        out.extend("{\"name\":")
+        quote(out, &g.name)
+        out.extend(",\"weight\":")
+        str.push_i32(out, g.weight)
+        out.extend(",\"display_name\":")
+        quote(out, &g.display)
+        out.push(b'}')
+    }
+    out.push(b']')
+    true
+}
+
 fn meta_view(s: &State, ctx: &Context, out: &mut [u8; >..]) {
     out.extend("{\"primary_group\":")
     quote(out, &s.groups[PRIMARY].name)
@@ -301,14 +346,14 @@ fn meta_view(s: &State, ctx: &Context, out: &mut [u8; >..]) {
     }
     out.extend(",\"meta\":{")
     var comma = false
-    for i in 0..ENTRIES.len() {
-        let e = &ENTRIES[i]
+    for i in 0..SCRATCH.entries.len() {
+        let e = &SCRATCH.entries[i]
         if e.index == NO || !subset(&e.ctx, ctx) { continue }
         let n = &s.nodes[e.index]
         if n.kind != META || meta_index(s, META, &n.key, ctx) != e.index { continue }
         var seen = false
         for j in 0..i {
-            if ENTRIES[j].index == e.index && subset(&ENTRIES[j].ctx, ctx) { seen = true; break }
+            if SCRATCH.entries[j].index == e.index && subset(&SCRATCH.entries[j].ctx, ctx) { seen = true; break }
         }
         if seen { continue }
         if comma { out.push(b',') }

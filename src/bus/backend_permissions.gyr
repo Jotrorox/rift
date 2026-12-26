@@ -1,0 +1,67 @@
+// Backend clients fetch ranked rules in bounded batches. An oversized
+// answer fails as one request, allowing the client to retry smaller batches.
+use encoding.json
+use fmt
+use permissions
+use players
+use str
+use wire
+
+fn backend_subjects(req: json.Value, out: &mut [u8; >..]) -> bool {
+    let ids = req.get("uuids")
+    if !json.exists(ids) {
+        let id = req.get("uuid").as_str().unwrap_or("")
+        return id.len() > 0 && permissions.compiled(id, out)
+    }
+    if json.exists(req.get("uuid")) || !json.is_array(ids) || json.len(ids) == 0 || json.len(ids) > 16 { return false }
+    var it = json.iter(ids)
+    out.push(b'[')
+    while let Some(item) = json.next(&mut it) {
+        if out.len() > 1 { out.push(b',') }
+        let id = item.as_str().unwrap_or("")
+        if wire.uuid(id).is_none() || !permissions.compiled(id, out) || out.len() >= LIVE.payload { return false }
+    }
+    out.push(b']')
+    true
+}
+
+// The principal can only speak for a player currently attached to that
+// exact backend. The whole lookup, authorization and edit is synchronous.
+fn backend_player(p: &Principal, id: &[u8]) -> Option<usize> {
+    if wire.uuid(id).is_none() || !str.starts_with(&p.name, "server.") { return None }
+    let i = match players.find(id) { Some(i) => i, None => return None }
+    let slot = &players.SLOTS[i]
+    let name = server_name(slot.backend)
+    if !slot.joined || name.len() == 0 || !str.eq(&p.name[7..p.name.len()], name) { return None }
+    Some(i)
+}
+
+fn backend_context(p: &Principal, req: json.Value, out: &mut [u8; >..]) -> bool {
+    let id = req.get("uuid").as_str().unwrap_or("")
+    let slot = match backend_player(p, id) { Some(i) => i, None => return false }
+    let ttl = req.get("ttl_ms")
+    let ms = if json.exists(ttl) { json.as_u64(ttl).unwrap_or(0) } else { 12000 }
+    if !permissions.report_contexts(slot, req.get("contexts"), ms) { return false }
+    out.extend("true")
+    true
+}
+
+fn backend_command(p: &Principal, req: json.Value, out: &mut [u8; >..]) -> bool {
+    var scratch: [u8; 1024] = [0; 1024]
+    let line = match req.get("line").text(&mut scratch) { Some(v) => v, None => return false }
+    if line.len() > 1024 { return false }
+    let field = req.get("actor")
+    var server: [u8; ..NAME] = []
+    let actor = field.as_str().unwrap_or("")
+    if json.exists(field) {
+        let i = match backend_player(p, actor) { Some(i) => i, None => return false }
+        server.extend(server_name(players.SLOTS[i].backend))
+    } else if !p.control { return false }
+    var reply: [u8; >..] = []
+    let ok = permissions.from_backend(&p.name, actor, &server, line, &mut reply)
+    audit(p, "rift.perms.command", ok)
+    fmt.push(out, "{{\"accepted\":{},\"revision\":{},\"text\":", ok, permissions.revision())
+    quote(out, &reply)
+    out.push(b'}')
+    true
+}

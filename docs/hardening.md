@@ -97,6 +97,19 @@ from the dashboard. Use the [Linux process controls](managed-servers.md)
 where available. A shared operator token or writable plugin directory
 can expose more than a single game world.
 
+Keep [database URLs](database.md), [S3 credentials](backups.md#mirror-snapshots-to-s3)
+and [outbound HTTP headers](host-services.md) in the service environment.
+Use credentials scoped to each service. Review who can change endpoint
+addresses, issue remote decisions or deploy Lua. A [cluster deployment](cluster-configuration.md)
+copies the main source into every member's log and local history. Protect
+both, along with player records and any exported database copies.
+
+Before starting a replacement controller, fence the former owner from
+shared game directories. SQL ownership controls database writes. Both
+controllers may still have access to game files. Follow the
+[cluster recovery procedure](clustering.md#restart-and-recovery) when
+replacing a group that has permanently lost its majority.
+
 Keep restart procedures and backups for the proxy configuration, cluster
 log, permission store and game worlds. Practice [restoring a stopped
 server](backups.md) before relying on a schedule. Run the operator service

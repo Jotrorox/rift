@@ -6,7 +6,6 @@ static var PERMISSION_PROPOSAL: [u8; ..PERMISSION_LIMIT] = []
 static var PERMISSION_PENDING: u64 = 0
 static var PERMISSION_BASE: u64 = 0
 static var PERMISSION_TERM: u64 = 0
-static var PERMISSION_IMAGE: [u8; ..PERMISSION_LIMIT] = []
 
 pub fn permissions_enabled() -> bool { LIVE.permissions }
 
@@ -48,7 +47,7 @@ fn submit_access(node: &mut raft.Node) {
 fn restore_permissions(image: &[u8]) -> bool {
     if !LIVE.permissions || image.len() == 0 || image.len() > PERMISSION_LIMIT ||
         !permissions.install_replica(image) { return false }
-    PERMISSION_IMAGE.clear()
-    PERMISSION_IMAGE.extend(image)
+    IMAGE.permissions.clear()
+    IMAGE.permissions.extend(image)
     true
 }

@@ -1,0 +1,80 @@
+// Exports and operator control are host-local policy. A proxy can only
+// name configured cluster peers, and a host must explicitly expose each
+// group that places games on it. Control is opt-in per group and peer.
+use bus
+use config
+use lua
+use lua.HostValue
+use managed
+use raft
+
+fn service_witness(id: usize) -> bool { NEXT.witnesses & raft.member(id) != 0 }
+
+fn service_peer(name: &[u8]) -> Option<usize> {
+    for j in 0..NEXT.members.len() {
+        if equal_bytes(name, &NEXT.members[j].name) && !service_witness(NEXT.members[j].id) { return Some(j) }
+    }
+    None
+}
+
+fn read_controllers(m: &mut lua.VM, t: HostValue, base: usize) -> Result<bool, lua.Error> {
+    let allowed: [&[u8]; 1] = ["controllers"]
+    if !bus.fields(m, t, &allowed, "cluster.services.groups")? { return Ok(false) }
+    let list = lua.get_field(m, t, "controllers")?
+    if let HostValue.Nil = list { return Ok(true) }
+    var at = HostValue.Nil
+    var last: usize = 0
+    var count: usize = 0
+    while let Some((key, value)) = lua.table_next(m, list, at)? {
+        at = key
+        let n = match key { HostValue.Integer(n) => n, _ => 0 }
+        if n < 1 || n as usize > bus.PEERS { return Ok(bad("controllers must be a dense array of peer names")) }
+        count += 1
+        last = last.max(n as usize)
+        let peer = match service_peer(lua.value_bytes(m, value)?) {
+            Some(p) => p,
+            None => return Ok(bad("group controller must be a configured remote peer")),
+        }
+        let bit: u8 = 1 << (peer as u8)
+        if NEXT.services.controllers[base] & bit != 0 { return Ok(bad("duplicate group controller")) }
+        NEXT.services.controllers[base] |= bit
+    }
+    if last != count { return Ok(bad("sparse group controller list")) }
+    Ok(true)
+}
+
+fn read_group_exports(m: &mut lua.VM, services: HostValue) -> Result<bool, lua.Error> {
+    var local: [bool; GAMES] = [false; GAMES]
+    for i in 0..config.NBACKENDS {
+        let owner = managed.candidate_owner(i)
+        if owner.len() == 0 { continue }
+        if managed.candidate_export(i) {
+            local[managed.candidate_group_base(i)] = true
+        } else {
+            let peer = match service_peer(owner) {
+                Some(p) => p,
+                None => return Ok(bad("every service group host must name a configured cluster peer")),
+            }
+            NEXT.services.roles[i] = (peer + 1) as u8
+        }
+    }
+    let groups = lua.get_field(m, services, "groups")?
+    if let HostValue.Nil = groups {} else {
+        var at = HostValue.Nil
+        while let Some((key, item)) = lua.table_next(m, groups, at)? {
+            at = key
+            let i = config.backend(lua.value_bytes(m, key)?).unwrap_or(config.NONE)
+            if i >= GAMES || !local[i] { return Ok(bad("services.groups requires a group hosted on this peer")) }
+            if !read_controllers(m, item, i)? { return Ok(false) }
+            local[i] = false
+        }
+    }
+    for i in 0..config.NBACKENDS {
+        if local[i] { return Ok(bad("explicitly export hosted groups in cluster.services.groups")) }
+    }
+    Ok(true)
+}
+
+fn controlled_by(i: usize, peer: usize) -> bool {
+    managed.distributed(i) && LIVE.services.controllers[managed.group_base(i)] & (1 << peer as u8) != 0
+}

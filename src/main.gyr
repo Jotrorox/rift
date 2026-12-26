@@ -7,6 +7,7 @@ use cli
 use cluster
 use config
 use control
+use database
 use exec.event
 use fmt
 use hal.timer
@@ -63,8 +64,10 @@ async fn supervise() {
         await timer.after(25.ms())
     }
     await cluster.shutdown(until)
-    await plugins.shutdown()
-    await managed.shutdown()
+    if !cluster.is_witness() {
+        await plugins.shutdown()
+        await managed.shutdown()
+    }
     await control.close_listeners()
 }
 
@@ -78,34 +81,64 @@ async fn main() {
             fmt.eprintln("rift: error: cannot open {}. Run 'rift init' to create a configuration.", &args.path)
             os.exit(1)
         }
-        if let cli.Action.Check = args.action { script.CHECK_ONLY = true }
+        if let cli.Action.Check = args.action { script.CHECK_ONLY = true; database.CHECK_ONLY = true }
+        if let cli.Action.Recover(_) = args.action { script.CHECK_ONLY = true; database.CHECK_ONLY = true }
         spawn script.run(args.path)
-        if !await script.configured() { os.exit(1) }
+        if !await script.configured() { database.shutdown(); os.exit(1) }
+        if let cli.Action.Recover(plan) = args.action {
+            database.shutdown()
+            os.exit(if cluster.recover(&plan.destination, &plan.group) { 0 } else { 1 })
+        }
         if let cli.Action.Check = args.action {
-            if config.ONLINE && !auth.configure() { os.exit(1) }
+            if config.ONLINE && !auth.configure() { database.shutdown(); os.exit(1) }
+            if !database.finish_check() { os.exit(1) }
             fmt.println("rift: configuration valid ({} listeners, {} backends)", config.NLISTENERS, config.NBACKENDS)
             os.exit(0)
         }
-        if config.ONLINE {
-            if !auth.prepare() { os.exit(1) }
+        if config.ONLINE && !cluster.is_witness() {
+            if !auth.prepare() { database.shutdown(); os.exit(1) }
             auth.start()
         }
     }
-    if !config.ONLINE { fmt.eprintln("rift: warning: offline identities are not authenticated") }
-    if !await admin.start(&args.path) || !bus.start() || !cluster.start() || !await gateway.bind() {
+    let witness = cluster.is_witness()
+    if !witness && !config.ONLINE { fmt.eprintln("rift: warning: offline identities are not authenticated") }
+    if !await admin.start(&args.path) || !cluster.start() {
         await control.close_listeners()
+        database.shutdown()
         os.exit(1)
     }
-    spawn managed.run()
-    if !await managed.ready() {
-        await control.close_listeners()
-        os.exit(1)
+    // Keep an unconfirmed joining process or an old, removed disk from
+    // opening client ports or starting managed servers on its own.
+    while !witness && cluster.awaiting_quorum() {
+        if control.DRAINING || control.SIGNALS.load() != 0 {
+            await supervise()
+            database.shutdown()
+            os.exit(if database.failed() { 1 } else { 0 })
+        }
+        await timer.after(10.ms())
+    }
+    if !witness {
+        if !bus.start() || !await gateway.bind() {
+            await control.close_listeners()
+            database.shutdown()
+            os.exit(1)
+        }
+        spawn managed.run()
+        if !await managed.ready() {
+            await control.close_listeners()
+            database.shutdown()
+            os.exit(1)
+        }
     }
     control.READY = true
     event.wake()
-    spawn health.run()
-    spawn queue.run()
+    if !witness {
+        spawn health.run()
+        spawn queue.run()
+    }
     if args.watch { spawn watch() }
     await supervise()
+    database.shutdown()
+    if database.failed() { os.exit(1) }
     os.exit(0)
 }

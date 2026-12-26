@@ -1,0 +1,199 @@
+// The Lua configuration chooses policy. The session, not the Lua owner,
+// waits for a decision on the authenticated message bus.
+use bus
+use config
+use encoding.hex
+use encoding.json
+use fmt
+use lua
+use lua.HostValue
+use players
+use presentation
+use str
+use wire
+
+struct RemotePolicy {
+    subject: [u8; ..bus.SUBJECT], responder: [u8; ..bus.NAME],
+    timeout_ms: usize, max_in_flight: usize,
+    allow_absent: bool, allow_timeout: bool, denial: [u8; ..1024],
+}
+const NO_POLICY: RemotePolicy = RemotePolicy {
+    subject: [], responder: [], timeout_ms: 1000, max_in_flight: 256,
+    allow_absent: false, allow_timeout: false, denial: [],
+}
+static var POLICIES: [RemotePolicy; 4] = [NO_POLICY; 4]
+static var NEXT_DECISIONS: [RemotePolicy; 4] = [NO_POLICY; 4]
+
+fn decision_index(kind: usize) -> usize {
+    if kind == LOGIN { return 0 }
+    if kind == INITIAL { return 1 }
+    if kind == TRANSFER { return 2 }
+    if kind == KICK { return 3 }
+    POLICIES.len()
+}
+
+fn remote_enabled(kind: usize) -> bool {
+    let i = decision_index(kind)
+    i < POLICIES.len() && POLICIES[i].subject.len() != 0
+}
+
+fn decision_number(m: &mut lua.VM, t: HostValue, key: &[u8], fallback: usize, max: usize) -> Result<usize, lua.Error> {
+    match lua.get_field(m, t, key)? {
+        HostValue.Nil => return Ok(fallback),
+        HostValue.Integer(n) => if n > 0 && n as usize <= max { return Ok(n as usize) },
+        _ => {}
+    }
+    let msg = fmt.text(n = 160, "plugins.decisions: {} must be an integer from 1 through {}", key, max)
+    Err(error(msg.bytes()))
+}
+
+fn allow_failure(m: &mut lua.VM, t: HostValue, key: &[u8]) -> Result<bool, lua.Error> {
+    let value = lua.get_field(m, t, key)?
+    if is_nil(value) { return Ok(false) }
+    let word = lua.value_bytes(m, value)?
+    if str.eq(word, "deny") { return Ok(false) }
+    if str.eq(word, "allow") { return Ok(true) }
+    let msg = fmt.text(n = 160, "plugins.decisions: {} must be allow or deny", key)
+    Err(error(msg.bytes()))
+}
+
+fn remote_policies(m: &mut lua.VM, table: HostValue) -> Result<bool, lua.Error> {
+    if !is_table(m, table) { return Ok(bad("plugins.decisions must be a table")) }
+    var prev = HostValue.Nil
+    while let Some((key, t)) = lua.table_next(m, table, prev)? {
+        prev = key
+        let name = lua.value_bytes(m, key)?
+        var hook = POLICIES.len()
+        for i, id in &bus.DECISION_HOOKS { if str.eq(name, id) { hook = i; break } }
+        if hook == POLICIES.len() { return Ok(problem("unknown remote decision hook", name)) }
+        if !is_table(m, t) { return Ok(problem("expected a decision settings table for", name)) }
+        if !keys(m, t, "subject responder timeout_ms max_in_flight on_no_responders on_timeout deny_message", "unknown remote decision field")? {
+            return Ok(false)
+        }
+        let item = &mut NEXT_DECISIONS[hook]
+        let subject = lua.get_field(m, t, "subject")?
+        let literal = match lua.value_bytes(m, subject) { Ok(s) => s, Err(_) => return Ok(bad("plugins.decisions requires a subject")) }
+        if !bus.valid_subject(literal, false) || str.eq(literal, "rift") || str.starts_with(literal, "rift.") ||
+            str.eq(literal, "_INBOX") || str.starts_with(literal, "_INBOX.") {
+            return Ok(bad("decision subject must be literal and outside rift and _INBOX"))
+        }
+        item.subject.extend(literal)
+        let responder = lua.get_field(m, t, "responder")?
+        if !is_nil(responder) {
+            let identity = lua.value_bytes(m, responder)?
+            if !bus.valid_name(identity) { return Ok(bad("invalid remote decision responder principal name")) }
+            item.responder.extend(identity)
+        }
+        item.timeout_ms = decision_number(m, t, "timeout_ms", 1000, 10000)?
+        item.max_in_flight = decision_number(m, t, "max_in_flight", 256, 65536)?
+        item.allow_absent = allow_failure(m, t, "on_no_responders")?
+        item.allow_timeout = allow_failure(m, t, "on_timeout")?
+        let message = lua.get_field(m, t, "deny_message")?
+        if !is_nil(message) {
+            if !decision_text(m, message, &mut item.denial)? {
+                return Ok(bad("deny_message must be 1 to 1024 encoded UTF-8 bytes"))
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn decision_field(out: &mut [u8; >..], key: &[u8], value: &[u8]) {
+    out.extend(",\"")
+    out.extend(key)
+    out.extend("\":")
+    if value.len() == 0 { out.extend("null"); return }
+    out.push(b'"')
+    wire.put_escaped(out, value)
+    out.push(b'"')
+}
+
+fn backend_label(index: usize) -> &[u8] {
+    if index < config.NBACKENDS { &config.BACKENDS[index].name } else { "" }
+}
+
+fn describe_decision(hook: usize, p: &players.Player, target: usize, line: &[u8], out: &mut [u8; >..]) {
+    var uuid: [u8; 32] = [0; 32]
+    let _ = hex.encode(&p.uuid, &mut uuid)
+    fmt.push(out, "{{\"hook\":\"{}\",\"uuid\":\"{}\",\"connection_id\":\"{}\",\"protocol\":{}", bus.DECISION_HOOKS[hook], &uuid, p.id, p.protocol)
+    decision_field(out, "name", &p.name)
+    decision_field(out, "peer_ip", &p.peer)
+    decision_field(out, "hostname", config.trim_host(&p.host))
+    decision_field(out, "default_server", if hook < 2 { backend_label(target) } else { "" })
+    decision_field(out, "server", backend_label(p.backend))
+    decision_field(out, "target", if hook == 2 { backend_label(target) } else { "" })
+    decision_field(out, "reason", if hook == 3 { line } else { "" })
+    out.push(b'}')
+}
+
+fn unavailable(p: &RemotePolicy, allow: bool, lang: &[u8]) -> Answer {
+    if allow { return NO_ANSWER }
+    if p.denial.len() > 0 { return Answer { text: p.denial, ..HANDLED } }
+    var a = HANDLED
+    if presentation.available_reason("message:decision.unavailable", lang) {
+        a.text.extend("message:decision.unavailable")
+    } else { a.text.extend("The decision service is unavailable. Please try again.") }
+    a
+}
+
+// The tape is scratch for a synchronous parse on the single executor.
+// A verdict has exactly the documented fields. Even a permissive timeout
+// policy cannot turn a malformed or misrouted response into acceptance.
+static var VERDICT_TAPE: [json.Node; 512] = [json.NODE; 512]
+
+fn parse_verdict(kind: usize, data: &[u8], lang: &[u8]) -> Answer {
+    let v = match json.parse(data, &mut VERDICT_TAPE) { Ok(v) => v, Err(_) => return FAILURE }
+    if !v.is_object() { return FAILURE }
+    let action = v.get("action")
+    if v.len() == 1 && action.eq("continue") { return NO_ANSWER }
+    if v.len() != 2 { return FAILURE }
+    var result = HANDLED
+    if action.eq("deny") {
+        if !presentation.service_reason(v.get("reason"), lang, &mut result.text) { return FAILURE }
+    } else if action.eq("server") && (kind == INITIAL || kind == KICK) {
+        var scratch: [u8; 32] = [0; 32]
+        let name = match v.get("server").text(&mut scratch) { Some(s) => s, None => return FAILURE }
+        result.backend = match config.backend(name) { Some(i) => i, None => return FAILURE }
+    } else { return FAILURE }
+    result
+}
+
+fn begin_decision(rule: &RemotePolicy, hook: usize, player: usize, target: usize,
+    line: &[u8]) -> Result<bus.PendingDecision, bus.DecisionResult> {
+    var payload: [u8; >..] = []
+    describe_decision(hook, &players.SLOTS[player], target, line, &mut payload)
+    let request = bus.DecisionRequest {
+        slot: player, hook: hook, subject: &rule.subject, responder: &rule.responder, timeout_ms: rule.timeout_ms,
+        max_in_flight: rule.max_in_flight, payload: &payload,
+    }
+    bus.begin_decision(&request)
+}
+
+async fn remote_decision(kind: usize, player: usize, target: usize, line: &[u8]) -> Answer {
+    if player >= players.limit() || !players.SLOTS[player].active { return FAILURE }
+    let hook = decision_index(kind)
+    // Keep the entire rule, including its fallback text, stable on reload.
+    let rule = POLICIES[hook]
+    let result = match begin_decision(&rule, hook, player, target, line) {
+        Ok(pending) => {
+            let outcome = await bus.wait_decision(&pending)
+            let lang = players.language(&players.SLOTS[player])
+            let a = match outcome {
+                bus.DecisionResult.Reply => {
+                    var reply: [u8; >..] = []
+                    bus.decision_payload(&pending, &mut reply)
+                    parse_verdict(kind, &reply, lang)
+                }
+                bus.DecisionResult.Timeout => unavailable(&rule, rule.allow_timeout, lang),
+                _ => FAILURE,
+            }
+            pending.close()
+            a
+        }
+        Err(bus.DecisionResult.Absent) => unavailable(&rule, rule.allow_absent, players.language(&players.SLOTS[player])),
+        Err(bus.DecisionResult.Busy) => unavailable(&rule, rule.allow_timeout, players.language(&players.SLOTS[player])),
+        Err(_) => FAILURE,
+    }
+    if result.failed { bus.invalid_decision(hook) }
+    result
+}

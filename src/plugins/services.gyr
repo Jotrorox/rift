@@ -1,11 +1,12 @@
 // Service requests are checked again where they affect the server. Component
 // init and validation may register subscriptions, with player writes and
 // publications disabled until activation.
-use auth
 use bus
 use component_io as ipc
 use config
+use encoding.hex
 use exec.event
+use history
 use lua
 use permissions
 use players
@@ -35,10 +36,10 @@ fn lookup(target: &[u8]) -> Option<usize> {
     None
 }
 
-fn detail(f: &mut ipc.Frame, p: &players.Player) {
-    var uuid: [u8; ..32] = []
-    let dashed = auth.dashed(&p.uuid)
-    for c in dashed { if c != b'-' { uuid.push(c) } }
+fn detail(f: &mut ipc.Frame, j: usize) {
+    let p = &players.SLOTS[j]
+    var uuid: [u8; 32] = [0; 32]
+    let _ = hex.encode(&p.uuid, &mut uuid)
     ipc.wide(f, p.id)
     ipc.number(f, p.protocol as u32)
     ipc.bytes(f, &p.name)
@@ -46,11 +47,43 @@ fn detail(f: &mut ipc.Frame, p: &players.Player) {
     ipc.bytes(f, server(p.backend))
     ipc.bytes(f, &p.peer)
     ipc.bytes(f, &p.locale)
+    ipc.bytes(f, players.language(p))
     let current = server(p.backend)
     if permissions.visible("", "", &p.name, current) { ipc.bytes(f, "") } else {
         let rule = permissions.meta(&p.name, "rift.visible-to", current)
         ipc.bytes(f, &rule)
     }
+    write_properties(f, j)
+}
+
+fn player_record(f: &mut ipc.Frame, index: usize) {
+    let p = &history.RECORDS[index]
+    var uuid: [u8; 32] = [0; 32]
+    let _ = hex.encode(&p.uuid, &mut uuid)
+    ipc.bytes(f, &uuid)
+    ipc.bytes(f, &p.name)
+    ipc.wide(f, p.first_seen)
+    ipc.wide(f, p.last_seen)
+    ipc.bytes(f, &p.last_ip)
+    ipc.bytes(f, &p.last_server)
+    ipc.put(f, if history.online(index) { 1 } else { 0 })
+    ipc.bytes(f, &p.language)
+}
+
+fn player_history(i: usize, op: u8, target: &[u8], r: &mut ipc.Reader) -> bool {
+    let limit = if op == ipc.HISTORY_SEARCH { ipc.read_number(&RX[i], r) as usize } else { 1 }
+    if !ipc.done(&RX[i], r) || !utf8.valid(target) { return false }
+    if limit == 0 || limit > 100 { return reply(i, false, 0, "search limit must be 1 through 100") }
+    if op == ipc.HISTORY_GET {
+        let index = match history.lookup(target) { Some(j) => j, None => return result(i, false) }
+        let _ = result(i, true)
+        player_record(&mut TX[i], index)
+    } else {
+        let matches = history.search(target, limit)
+        let _ = reply(i, true, matches.len(), "")
+        for index in &matches { player_record(&mut TX[i], index) }
+    }
+    !TX[i].bad
 }
 
 static var MATCHES: [usize; players.MAX] = [0; players.MAX]
@@ -75,8 +108,8 @@ fn directory(i: usize, op: u8, target: &[u8]) -> bool {
     if op == ipc.LOOKUP {
         let j = match lookup(target) { Some(j) => j, None => return result(i, false) }
         let _ = result(i, true)
-        detail(&mut TX[i], &players.SLOTS[j])
-        return true
+        detail(&mut TX[i], j)
+        return !TX[i].bad
     }
     var n: usize = 0
     var names_size: usize = 10
@@ -95,7 +128,7 @@ fn directory(i: usize, op: u8, target: &[u8]) -> bool {
     let _ = reply(i, true, n, "")
     for k in 0..n {
         let p = &players.SLOTS[MATCHES[k]]
-        if op == ipc.NAMES { ipc.bytes(&mut TX[i], &p.name) } else { detail(&mut TX[i], p) }
+        if op == ipc.NAMES { ipc.bytes(&mut TX[i], &p.name) } else { detail(&mut TX[i], MATCHES[k]) }
         if TX[i].bad { return reply(i, false, 0, "too many players for one reply") }
     }
     true
@@ -145,6 +178,11 @@ pub fn background(m: &mut lua.VM) {
 async fn service(i: usize, r: &mut ipc.Reader) -> bool {
     let f = &RX[i]
     let op = ipc.byte(f, r)
+    if op == ipc.DEFER { return ipc.done(f, r) && defer_hook(i) }
+    if op == ipc.RESOLVE { return resolve_hook(i, r) }
+    if op == ipc.PERMISSION_CALL { return permission_call(i, r) }
+    if op == ipc.SERVER_CALL { return server_call(i, r) }
+    if op == ipc.BUS_CALL { return await bus_call(i, r) }
     if op == ipc.SUBMIT_JOB {
         let bytes = ipc.read(f, r)
         return ipc.done(f, r) && submit_job(i, bytes)
@@ -154,6 +192,7 @@ async fn service(i: usize, r: &mut ipc.Reader) -> bool {
         return ipc.done(f, r) && result(i, unsubscribe(i, handle))
     }
     let target = ipc.read(f, r)
+    if op == ipc.HISTORY_GET || op == ipc.HISTORY_SEARCH { return player_history(i, op, target, r) }
     let data = match op {
         ipc.NAMES | ipc.LIST | ipc.LOOKUP | ipc.BROADCAST | ipc.CLEAR_DIALOG => "",
         _ => ipc.read(f, r),
@@ -172,9 +211,9 @@ async fn service(i: usize, r: &mut ipc.Reader) -> bool {
     }
     if !ipc.done(f, r) || !utf8.valid(target) || !utf8.valid(extra) || (op != ipc.PUBLISH && !utf8.valid(data)) { return false }
     if op == ipc.SUBSCRIBE { return subscribe(i, target, data) }
-    if op == ipc.TEXT_RENDER || op == ipc.TEXT_PLAIN || op == ipc.TEXT_LEGACY {
+    if op == ipc.TEXT_RENDER || op == ipc.TEXT_PLAIN || op == ipc.TEXT_LEGACY || op == ipc.TEXT_MINI {
         var converted: [u8; >..] = []
-        let kind = 204 + (op - ipc.TEXT_RENDER) as u32
+        let kind = if op == ipc.TEXT_MINI { 207 } else { 204 + (op - ipc.TEXT_RENDER) as u32 }
         if !presentation.convert(target, data, kind, &mut converted) || converted.len() > 32767 {
             return reply(i, false, 0, "invalid text or language")
         }
@@ -189,6 +228,10 @@ async fn service(i: usize, r: &mut ipc.Reader) -> bool {
         return reply(i, true, 0, &value)
     }
     if WORKERS[i].state != State.Running || CLOSING { return reply(i, false, 0, "action requires an active component") }
+    if op == ipc.SET_LANGUAGE {
+        if !history.valid_language(data) { return reply(i, false, 0, "invalid player language") }
+        return result(i, history.set_language(target, data))
+    }
     if op == ipc.PUBLISH {
         if !bus.valid_subject(target, false) || (extra.len() > 0 && !bus.valid_subject(extra, false)) { return reply(i, false, 0, "invalid subject") }
         return reply(i, true, bus.publish(target, data, extra), "")

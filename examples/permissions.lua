@@ -15,6 +15,10 @@ return {
     permissions = {
         -- Uncomment to persist operator changes beside this Lua file.
         -- file = "permissions.json",
+        -- Optional custom calculator values from the player's current server.
+        -- Grant rift.perms.context to server.lobby and configure the same
+        -- keys on that backend. See docs/permissions-backends.md.
+        -- report_contexts = { "region", "tag" },
         groups = {
             default = { permissions = { ["build.*"] = false } },
             builder = {
@@ -22,6 +26,8 @@ return {
                 prefix = "[Builder] ",
                 permissions = {
                     ["workshop.enter"] = true,
+                    -- To require a live spawn report, replace the line above with
+                    -- ["workshop.enter"] = { value = true, contexts = { region = "spawn" } },
                     ["build.*"] = { value = true, contexts = { server = "workshop" } },
                     ["build.delete"] = false,
                 },

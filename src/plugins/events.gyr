@@ -20,11 +20,11 @@ const REJECT: Decision = Decision { action: ipc.FAIL, value: [] }
 static var ANSWERS: [Decision; MAX] = [PASS; MAX]
 
 const CAPACITY: usize = 64
-enum Status { Free, Working, Pending, Active, Done }
+enum Status { Free, Working, Pending, Active, Deferring, Deferred, Resolved, Done }
 struct Request {
-    state: Status, serial: u64, caller: u32, owner: usize, result: Decision, job: u64,
+    state: Status, serial: u64, caller: u32, owner: usize, result: Decision, job: u64, deadline: u32,
 }
-const UNUSED: Request = Request { state: Status.Free, serial: 0, caller: 0, owner: MAX, result: PASS, job: 0 }
+const UNUSED: Request = Request { state: Status.Free, serial: 0, caller: 0, owner: MAX, result: PASS, job: 0, deadline: 0 }
 static var REQUESTS: [Request; CAPACITY] = [UNUSED; CAPACITY]
 static var QUEUE: [ipc.Frame; CAPACITY] = [ipc.EMPTY; CAPACITY]
 static var SERIAL: u64 = 0
@@ -37,12 +37,14 @@ fn available(i: usize) -> bool {
 
 fn acquire(i: usize, who: u32) -> Option<usize> {
     if !available(i) { return None }
-    // Fire-and-forget observers leave room for requests from players.
+    // Let observers use the lower half. Player decisions prefer the upper
+    // half so a deferred decision still has room to enqueue its job.
     let limit = if who == 0 { CAPACITY / 2 } else { CAPACITY }
-    for k in 0..limit {
+    for index in 0..limit {
+        let k = if who == 0 { index } else { CAPACITY - 1 - index }
         if REQUESTS[k].state != Status.Free { continue }
         SERIAL += 1
-        REQUESTS[k] = Request { owner: i, serial: SERIAL, state: Status.Pending, caller: who, result: PASS, job: 0 }
+        REQUESTS[k] = Request { owner: i, serial: SERIAL, state: Status.Pending, caller: who, ..UNUSED }
         event.wake_set(if i == MAX { LUA_OWNER } else { WORKERS[i].task })
         return Some(k)
     }
@@ -53,7 +55,10 @@ fn acquire(i: usize, who: u32) -> Option<usize> {
 // A deadline bounds the wait even if a slow guest keeps accepting new work.
 async fn reserve(i: usize, deadline: u32) -> Option<usize> {
     while available(i) && (deadline -% event.now()) as i32 > 0 {
-        if let Some(k) = acquire(i, event.me()) { return Some(k) }
+        if let Some(k) = acquire(i, event.me()) {
+            REQUESTS[k].deadline = deadline
+            return Some(k)
+        }
         WAITING |= event.me()
         event.schedule(deadline)
         await event.pending()
@@ -63,11 +68,11 @@ async fn reserve(i: usize, deadline: u32) -> Option<usize> {
 
 async fn answered(k: usize, deadline: u32) -> bool {
     while REQUESTS[k].state != Status.Done {
-        if REQUESTS[k].state == Status.Pending {
+        if REQUESTS[k].state == Status.Pending || held(REQUESTS[k].state) {
             if (deadline -% event.now()) as i32 <= 0 { return false }
             event.schedule(deadline)
         }
-        // Once active, the worker enforces its own execution deadline.
+        // Ordinary active calls are bounded by the worker's own deadline.
         await event.pending()
     }
     true
@@ -102,21 +107,25 @@ fn large(action: u8) -> bool {
     action == ipc.OVERRIDE || action == ipc.CHOICES || action == ipc.RESPONSE
 }
 
-fn decision(i: usize, r: &mut ipc.Reader) -> bool {
+fn read_decision(i: usize, r: &mut ipc.Reader) -> Option<Decision> {
     let action = ipc.byte(&RX[i], r)
-    if large(action) {
-        ANSWERS[i] = Decision { action: action, value: [] }
-        return !r.bad
-    }
-    if action > ipc.LEAVE_QUEUE { return false }
+    if r.bad { return None }
+    if large(action) { return Some(Decision { action: action, value: [] }) }
+    if action > ipc.LEAVE_QUEUE { return None }
     var result = Decision { action: action, value: [] }
     if action != ipc.CONTINUE && action != ipc.LEAVE_QUEUE {
         let value = ipc.read(&RX[i], r)
-        if value.len() == 0 || value.len() > 1024 || !utf8.valid(value) { return false }
+        if value.len() == 0 || value.len() > 1024 || !utf8.valid(value) { return None }
         result.value.extend(value)
     }
+    if !ipc.done(&RX[i], r) { return None }
+    Some(result)
+}
+
+fn decision(i: usize, r: &mut ipc.Reader) -> bool {
+    let result = match read_decision(i, r) { Some(d) => d, None => return false }
     ANSWERS[i] = result
-    ipc.done(&RX[i], r)
+    true
 }
 
 fn deliver(k: usize, d: Decision) {
@@ -128,7 +137,14 @@ fn deliver(k: usize, d: Decision) {
 }
 
 fn complete(i: usize, k: usize, serial: u64) {
-    if REQUESTS[k].state != Status.Active || REQUESTS[k].serial != serial { return }
+    if REQUESTS[k].serial != serial { return }
+    if REQUESTS[k].state == Status.Deferring { REQUESTS[k].state = Status.Deferred; return }
+    if REQUESTS[k].state == Status.Resolved {
+        let d = REQUESTS[k].result
+        deliver(k, d)
+        return
+    }
+    if REQUESTS[k].state != Status.Active { return }
     // A status, HTTP response or completion can be larger than an ordinary hook decision.
     // Reuse the now-consumed outbound frame while its reservation is live.
     if large(ANSWERS[i].action) {
@@ -141,7 +157,7 @@ fn complete(i: usize, k: usize, serial: u64) {
 fn abandon(i: usize) {
     for k in 0..CAPACITY {
         let q = &REQUESTS[k]
-        if q.owner == i && (q.state == Status.Working || q.state == Status.Pending || q.state == Status.Active) { deliver(k, REJECT) }
+        if q.owner == i && q.state != Status.Free && q.state != Status.Done { deliver(k, REJECT) }
     }
 }
 
@@ -170,7 +186,7 @@ fn header(f: &mut ipc.Frame, ctx: &Context, canonical: &[u8]) {
     let slot = lookup_slot(ctx)
     if slot == config.NONE { snapshot(f, ctx, canonical, 0, "", ""); return }
     let p = &players.SLOTS[slot]
-    snapshot(f, ctx, canonical, p.id, server(p.backend), &p.locale)
+    snapshot(f, ctx, canonical, p.id, server(p.backend), players.language(p))
 }
 
 fn snapshot(f: &mut ipc.Frame, ctx: &Context, canonical: &[u8], id: u64, current: &[u8], language: &[u8]) {
@@ -264,14 +280,10 @@ pub async fn dispatch(ctx: &Context) -> Answer {
         if backend_command.len() == 0 { return EMPTY }
         current.kind = ipc.CHAT
     }
-    loop {
-        for i in 0..COUNT {
-            if !requested(i, current.kind) { continue }
-            let d = await ask(i, &current, backend_command)
-            if d.action != ipc.CONTINUE { return answer(&current, &d) }
-        }
-        if current.kind != ipc.LOGIN { break }
-        current.kind = ipc.INITIAL
+    for i in 0..COUNT {
+        if !requested(i, current.kind) { continue }
+        let d = await ask(i, &current, backend_command)
+        if d.action != ipc.CONTINUE { return answer(&current, &d) }
     }
     EMPTY
 }

@@ -9,11 +9,21 @@ use os.sys
 use str
 
 const MAGIC: [u8] = "RBS1"
-const MAX_CHECKPOINT: usize = 6 * 1024 * 1024
+const REPLICATED_MAGIC: [u8] = "RBR1"
+// Bound the on-disk input using the larger replicated encoding. The payload
+// ring is shared by all records of one journal. Each pending entry carries
+// its sequence, delivery count and deadline.
+const RECORD_HEADER: usize = 8 + 4 + 2 * (2 + SUBJECT)
+const CONSUMER_SIZE: usize = 2 * (2 + NAME) + 2 + SUBJECT + 8 + 4 + 4 + 8 + 1 + PENDING * (8 + 4 + 8)
+const JOURNAL_SIZE: usize = 2 + NAME + 8 + 8 + PAYLOAD + RECORDS * RECORD_HEADER + 1 + CONSUMERS * CONSUMER_SIZE
+const MAX_CHECKPOINT: usize = 4 + 8 + 1 + STORES * JOURNAL_SIZE + 4
 static var STORAGE_FAILED: bool = false
 
 fn checkpoint(out: &mut [u8; >..]) {
-    out.extend(&MAGIC)
+    if LIVE.replicated {
+        out.extend(&REPLICATED_MAGIC)
+        put_id(out, DELIVERY_TERM)
+    } else { out.extend(&MAGIC) }
     out.push(LIVE.retained.len() as u8)
     for i in 0..LIVE.retained.len() {
         let s = &LOG[i]
@@ -40,6 +50,7 @@ fn checkpoint(out: &mut [u8; >..]) {
             for k in 0..c.pending.len() {
                 put_id(out, c.pending[k].sequence)
                 word(out, c.pending[k].count)
+                if LIVE.replicated { put_id(out, c.pending[k].due) }
             }
         }
     }
@@ -59,7 +70,7 @@ fn persist() -> bool {
     file.close(dir).is_ok() && flushed
 }
 
-fn read_consumer(rule: &Retention, s: &mut Journal, r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+fn read_consumer(rule: &Retention, s: &mut Journal, r: &mut bytes.Reader, replicated: bool) -> Result<(), bytes.Error> {
     let owner = read_string(r)?
     let name = read_string(r)?
     let filter = read_string(r)?
@@ -82,8 +93,10 @@ fn read_consumer(rule: &Retention, s: &mut Journal, r: &mut bytes.Reader) -> Res
         let count = r.read_u32be()?
         if seq <= last || seq < s.first || seq < c.start || seq >= c.cursor || seq >= s.next ||
             count == 0 || !covers(&c.filter, &s.records[seq as usize % RECORDS].subject) { return Err(bytes.Error.Tag) }
-        // A process-local monotonic deadline cannot survive a restart.
-        c.pending.push(Delivery { sequence: seq, due: 0, count: count })
+        // Local monotonic deadlines expire on restart. A Raft snapshot
+        // preserves the leader's deadlines until a new term begins.
+        let due = if replicated { r.read_u64be()? } else { 0 }
+        c.pending.push(Delivery { sequence: seq, due: due, count: count })
         last = seq
     }
     s.consumers.push(c)
@@ -92,7 +105,11 @@ fn read_consumer(rule: &Retention, s: &mut Journal, r: &mut bytes.Reader) -> Res
 
 fn decode(settings: &Settings, data: &[u8]) -> Result<(), bytes.Error> {
     var r = bytes.reader(data)
-    if !str.eq(r.read_bytes(4)?, &MAGIC) || r.read_u8()? as usize != settings.retained.len() { return Err(bytes.Error.Tag) }
+    if settings.replicated {
+        if !str.eq(r.read_bytes(4)?, &REPLICATED_MAGIC) { return Err(bytes.Error.Tag) }
+        DELIVERY_TERM = r.read_u64be()?
+    } else if !str.eq(r.read_bytes(4)?, &MAGIC) { return Err(bytes.Error.Tag) }
+    if r.read_u8()? as usize != settings.retained.len() { return Err(bytes.Error.Tag) }
     var seen: [bool; STORES] = [false; STORES]
     for _ in 0..settings.retained.len() {
         let index = match lookup(settings, read_string(&mut r)?) { Some(j) => j, None => return Err(bytes.Error.Tag) }
@@ -116,7 +133,7 @@ fn decode(settings: &Settings, data: &[u8]) -> Result<(), bytes.Error> {
         }
         let count = r.read_u8()? as usize
         if count > rule.consumers { return Err(bytes.Error.Tag) }
-        for _ in 0..count { read_consumer(rule, s, &mut r)? }
+        for _ in 0..count { read_consumer(rule, s, &mut r, settings.replicated)? }
     }
     if r.is_done() { Ok(()) } else { Err(bytes.Error.Tag) }
 }
@@ -134,7 +151,7 @@ fn regular_file(name: &[u8], flags: i32) -> Option<file.File> {
     None
 }
 
-fn restore(settings: &Settings) -> bool {
+fn clear_journals(settings: &Settings) {
     for i in 0..settings.retained.len() {
         let s = &mut LOG[i]
         s.first = 1
@@ -143,6 +160,29 @@ fn restore(settings: &Settings) -> bool {
         s.written = 0
         s.consumers.clear()
     }
+}
+
+pub fn stream_image(buf: &mut [u8; >..]) {
+    if !LIVE.replicated { return }
+    var image: [u8; >..] = []
+    checkpoint(&mut image)
+    word(buf, image.len() as u32)
+    buf.extend(&image)
+}
+
+pub fn restore_streams(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    if !LIVE.replicated { return Ok(()) }
+    let size = r.read_u32be()? as usize
+    if size < 17 || size > MAX_CHECKPOINT { return Err(bytes.Error.Length) }
+    let image = r.read_bytes(size)?
+    let body = &image[0..size - 4]
+    if bytes.get_u32be(image, size - 4) != crc32c.of(body) { return Err(bytes.Error.Tag) }
+    clear_journals(&LIVE)
+    decode(&LIVE, body)
+}
+
+fn restore(settings: &Settings) -> bool {
+    clear_journals(settings)
     if settings.storage.len() == 0 { return true }
     let name = &settings.storage
     if let Err(e) = file.lstat(name) { return e.code == sys.ENOENT }

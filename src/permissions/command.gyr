@@ -1,4 +1,5 @@
 use config
+use database
 use fmt
 use players
 use str
@@ -72,11 +73,11 @@ fn check_command(s: &State, a: &Args, out: &mut [u8; >..]) -> bool {
     fmt.push(out, "{} {} = ", target, key)
     if best.index == NO { out.extend("undefined") } else { boolean(out, best.allow) }
     if !is(a, 0, "trace") { return true }
-    for i in 0..ENTRIES.len() {
-        let e = &ENTRIES[i]
+    for i in 0..SCRATCH.entries.len() {
+        let e = &SCRATCH.entries[i]
         let spec = score(s, e, key)
         if spec == 0 { continue }
-        let outcome: &[u8] = if !subset(&e.ctx, &ctx) { "inactive contexts" } else if best.index == i { "won" } else if spec < best.spec { "less specific" } else if e.ctx.count < ENTRIES[best.index].ctx.count { "fewer contexts" } else if e.rank > ENTRIES[best.index].rank { "lower priority" } else if !best.allow && (e.index == NO || s.nodes[e.index].allow) { "deny wins" } else { "duplicate" }
+        let outcome: &[u8] = if !subset(&e.ctx, &ctx) { "inactive contexts" } else if best.index == i { "won" } else if spec < best.spec { "less specific" } else if e.ctx.count < SCRATCH.entries[best.index].ctx.count { "fewer contexts" } else if e.rank > SCRATCH.entries[best.index].rank { "lower priority" } else if !best.allow && (e.index == NO || s.nodes[e.index].allow) { "deny wins" } else { "duplicate" }
         fmt.push(out, "\n{}: {} (rank {}) ", outcome, label(s, e.owner), e.rank)
         if e.index == NO { out.extend("membership") } else {
             let n = &s.nodes[e.index]
@@ -265,7 +266,7 @@ fn publish(s: &mut State, actor: &[u8], line: &[u8], out: &mut [u8; >..]) -> boo
         index_nodes(&STATES[LIVE])
         return fail(out, problem)
     }
-    if s.path.len() != 0 { SAVES +%= 1 }
+    if s.path.len() != 0 || database.permissions() { SAVES +%= 1 }
     MUTATIONS +%= 1
     commit()
     players.refresh()
@@ -288,22 +289,63 @@ pub fn operator(name: &[u8], line: &[u8], out: &mut [u8; >..]) -> bool {
     dispatch("", "", &audit, line, out)
 }
 
-fn dispatch(actor: &[u8], server: &[u8], audit: &[u8], line: &[u8], out: &mut [u8; >..]) -> bool {
+// The message bus validates the actor's current backend or requires an
+// explicit console grant. Neither kind of remote caller can access files.
+pub fn from_backend(principal: &[u8], actor: &[u8], server: &[u8], line: &[u8], out: &mut [u8; >..]) -> bool {
     let a = match parse(line) { Some(a) => a, None => return fail(out, reason(Issue.Syntax)) }
-    if !ready() && (actor.len() != 0 || (!is(&a, 0, "doctor") && !is(&a, 0, "log"))) {
+    if is(&a, 0, "import") || is(&a, 0, "export") { return fail(out, "File operations require the local operator API.") }
+    if actor.len() > 0 { return command(actor, server, line, out) }
+    if !valid_name(principal) || principal.len() > MAX_NAME - 4 { return fail(out, "Invalid command principal.") }
+    var audit: Name = []
+    audit.extend("bus:")
+    audit.extend(principal)
+    dispatch("", "", &audit, line, out)
+}
+
+fn permitted(actor: &[u8], server: &[u8], a: &Args, out: &mut [u8; >..]) -> bool {
+    if !ready() && (actor.len() != 0 || (!is(a, 0, "doctor") && !is(a, 0, "log"))) {
         return fail(out, "Replicated permissions are unavailable until this proxy has a current quorum.")
     }
-    if (actor.len() != 0 && !valid_username(actor) && uuid(actor).is_none()) || !authorized(actor, server, &a) {
+    if (actor.len() != 0 && !valid_username(actor) && uuid(actor).is_none()) || !authorized(actor, server, a) {
         return fail(out, "You do not have permission to run this command.")
     }
-    if let Some(ok) = read_command(&a, out) { return ok }
-    if is(&a, 0, "export") { return export_file(&a, out) }
-    if current().replicated && is(&a, 0, "user") && uuid(arg(&a, 1)).is_none() && players.find(arg(&a, 1)).is_none() {
-        return fail(out, "Use a UUID for a player who is offline on this proxy.")
+    true
+}
+
+pub struct Mutation { pub revision: u64, pub changed: bool, pub queued: bool }
+
+// Keep every permission edit on the same authorization, audit and
+// publication path. Scripts only enter here, never the file commands.
+fn mutate(actor: &[u8], server: &[u8], audit: &[u8], line: &[u8], a: &Args, out: &mut [u8; >..]) -> Option<Mutation> {
+    if current().replicated && is(a, 0, "user") && uuid(arg(a, 1)).is_none() && players.find(arg(a, 1)).is_none() {
+        out.extend("Use a UUID for a player who is offline on this proxy.")
+        return None
     }
     let s = &mut STATES[1 - LIVE]
     copy_state(s, current())
+    let trusted = actor.len() == 0 || has(actor, "rift.perms.escalate", server)
+    let result = if trusted { edit(s, "", a) } else { edit(s, actor, a) }
+    match result {
+        Err(e) => { out.extend(reason(e)); None }
+        Ok(false) => {
+            out.extend("No changes.")
+            Some(Mutation { revision: s.revision, changed: false, queued: false })
+        }
+        Ok(true) => {
+            if !publish(s, audit, line, out) { return None }
+            Some(Mutation { revision: s.revision, changed: true, queued: s.replicated })
+        }
+    }
+}
+
+fn dispatch(actor: &[u8], server: &[u8], audit: &[u8], line: &[u8], out: &mut [u8; >..]) -> bool {
+    let a = match parse(line) { Some(a) => a, None => return fail(out, reason(Issue.Syntax)) }
+    if !permitted(actor, server, &a, out) { return false }
+    if let Some(ok) = read_command(&a, out) { return ok }
+    if is(&a, 0, "export") { return export_file(&a, out) }
     if is(&a, 0, "import") {
+        let s = &mut STATES[1 - LIVE]
+        copy_state(s, current())
         var report = Imported { nodes: 0, expired: 0 }
         if !import_file(s, &a, &mut report) {
             IMPORT_FAILURES +%= 1
@@ -314,11 +356,5 @@ fn dispatch(actor: &[u8], server: &[u8], audit: &[u8], line: &[u8], out: &mut [u
         fmt.push(out, " Import contains {} entries, skipped {} expired.", report.nodes, report.expired)
         return true
     }
-    let trusted = actor.len() == 0 || has(actor, "rift.perms.escalate", server)
-    let result = if trusted { edit(s, "", &a) } else { edit(s, actor, &a) }
-    match result {
-        Err(e) => fail(out, reason(e)),
-        Ok(false) => { out.extend("No changes."); true }
-        Ok(true) => publish(s, audit, line, out),
-    }
+    mutate(actor, server, audit, line, &a, out).is_some()
 }

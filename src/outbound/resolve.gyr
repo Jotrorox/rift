@@ -1,0 +1,87 @@
+// Host socket.resolve calls getaddrinfo synchronously. A bounded worker
+// keeps it off the game executor. Multiple concurrent requests for one
+// host share a lookup. An expired caller owns no result slot, so a timeout
+// never leaves a worker waiting for the original client to collect it.
+use config
+use hal.timer
+use net
+use os.clock
+use os.socket
+use thread
+
+struct Query { host: [u8; ..255] }
+struct Answer { query: Query, ips: [socket.IpAddr; 16], count: usize }
+struct Cache { answer: Answer, until: u64, pending: bool }
+const BLANK: Answer = Answer { query: Query { host: [] }, ips: [socket.IpAddr.V4([0; 4]); 16], count: 0 }
+const SLOTS: usize = 32
+static var ENTRIES: [Cache; SLOTS] = [Cache { answer: BLANK, until: 0, pending: false }; SLOTS]
+static var STARTED: bool = false
+
+#[thread]
+fn resolver() {
+    loop {
+        var a = BLANK
+        a.query = thread.qget<Query>()
+        a.count = socket.resolve(&a.query.host, &mut a.ips).unwrap_or(0)
+        thread.qput(a)
+    }
+}
+
+fn collect(now: u64) {
+    var a = BLANK
+    while thread.qpoll(&mut a) {
+        for i in 0..SLOTS {
+            let item = &mut ENTRIES[i]
+            if item.pending && config.equal(&item.answer.query.host, &a.query.host) {
+                item.answer = a
+                item.until = now + (if a.count > 0 { 60000000 } else { 2000000 })
+                item.pending = false
+                break
+            }
+        }
+    }
+}
+
+fn lookup(name: &[u8]) -> Result<Option<Answer>, net.Error> {
+    if !STARTED {
+        if thread.spawn(resolver).is_err() { return Err(net.Error.NoSlots) }
+        STARTED = true
+    }
+    let now = clock.monotonic_us()
+    collect(now)
+    var slot = SLOTS
+    for i in 0..SLOTS {
+        let item = &ENTRIES[i]
+        if config.equal(&item.answer.query.host, name) {
+            if item.pending { return Ok(None) }
+            if now < item.until { return Ok(Some(item.answer)) }
+            slot = i
+            break
+        }
+        if !item.pending && (slot == SLOTS || item.until < ENTRIES[slot].until) { slot = i }
+    }
+    if slot == SLOTS { return Err(net.Error.NoSlots) }
+    var query = Query { host: [] }
+    query.host.extend(name)
+    if !thread.qoffer(query) { return Err(net.Error.NoSlots) }
+    ENTRIES[slot].answer.query = query
+    ENTRIES[slot].pending = true
+    Ok(None)
+}
+
+pub async fn connect_host(name: &[u8], port: u16) -> Result<net.TcpStream, net.Error> {
+    if name.len() == 0 || name.len() > 253 { return Err(net.Error.NoRoute) }
+    loop {
+        if let Some(a) = lookup(name)? {
+            var last = net.Error.NoRoute
+            for i in 0..a.count {
+                match await net.connect_addr(socket.SocketAddr { ip: a.ips[i], port: port }) {
+                    Ok(s) => return Ok(s),
+                    Err(e) => { last = e }
+                }
+            }
+            return Err(last)
+        }
+        await timer.after(5.ms())
+    }
+}

@@ -2,6 +2,10 @@ use config
 use control
 use policy
 
+// Give remote owners a heartbeat to report their initial registrations
+// before replacing apparently missing minimum or spare capacity.
+static var DISCOVERY_UNTIL: u64 = 0
+
 // Use the same overrides as the admission queue so a full instance does
 // not prevent a player from using another member with room.
 pub fn admission_limit(i: usize) -> usize {
@@ -13,28 +17,57 @@ pub fn admission_limit(i: usize) -> usize {
 
 fn room(i: usize) -> bool {
     let limit = admission_limit(i)
-    limit == 0 || SERVERS[i].reservations < limit
+    limit == 0 || total_demand(i).reservations < limit
+}
+
+// Retry a lost seat or a lost owner, but avoid starting a whole pool
+// for one failed game launch, protocol mismatch or connection timeout.
+pub fn missed_admission(i: usize) -> bool {
+    if !distributed(i) { return false }
+    // Another allocation can exhaust this host while the admission
+    // queue commits the seat, before we have sent our first request.
+    if !slot_active(i) && !eligible(i) { return true }
+    if delegated(i) { return remote_status(i) == UNREACHABLE || !REMOTE[i].granted }
+    !room(i)
 }
 
 // A group occupies consecutive slots, named "arena", "arena-2", ... .
 // Addressing the first name balances over all active members. Addressing
 // a numbered member directly bypasses balancing, never admission checks.
-pub fn choose(i: usize) -> Option<usize> {
+pub fn choose(i: usize) -> Option<usize> { choose_except(i, 0) }
+
+// Health and command completion need an answer about the routing name.
+// They must neither register a game nor require its first host to be up.
+pub fn routable(i: usize) -> bool {
+    if !distributed(i) { return eligible(i) }
+    if group_base(i) == i { return choose(i).is_some() }
+    slot_active(i) && eligible(i)
+}
+
+// Owner status is a snapshot. A different proxy can win the last seat
+// between selection and a fresh reservation. Retry only other members
+// of this same group, never the explicitly addressed numbered endpoint.
+pub fn choose_except(i: usize, tried: u64) -> Option<usize> {
     if i >= config.NBACKENDS || CLOSING { return None }
     let g = LIVE[i].group
+    let across = distributed(i)
+    if tried != 0 && (!across || i != g.first) { return None }
     if g.slots == 0 || i != g.first {
+        if across && !slot_active(i) { return None }
         return if eligible(i) { Some(i) } else { None }
     }
-    if paused(i) { return None }
+    if !across && paused(i) || across && control.CORDON[i] { return None }
     var selected = config.NONE
     for j in g.first..g.first + g.slots {
-        if !eligible(j) || control.CORDON[j] { continue }
+        if tried & (1 << j as u64) != 0 || !eligible(j) || control.CORDON[j] { continue }
+        // Use the capacity already available before waking another host.
+        if across && !slot_active(j) && total_demand(j).reservations == 0 { continue }
         if selected == config.NONE {
             selected = j
             continue
         }
-        let busy = SERVERS[j].reservations
-        let best = SERVERS[selected].reservations
+        let busy = total_demand(j).reservations
+        let best = total_demand(selected).reservations
         let free = room(j)
         let old_free = room(selected)
         if free != old_free {
@@ -43,25 +76,53 @@ pub fn choose(i: usize) -> Option<usize> {
             selected = j
         }
     }
-    // A group with zero minimum can still wake its first instance on demand.
-    if g.scale && LIVE[i].policy.wake && (selected == config.NONE || !room(selected)) &&
+    if across {
+        // Registration happens after the admission queue has granted
+        // a seat. Speculative routing never starts an exported process.
+        if g.scale && (selected == config.NONE || !room(selected)) {
+            if let Some(j) = choose_open(g, tried, false) { return Some(j) }
+        }
+    } else if g.scale && LIVE[i].policy.wake && (selected == config.NONE || !room(selected)) &&
         (now_ms() >= SERVERS[i].scale_at || members(g) == 0) {
+        // A group with zero minimum can still wake its first instance on demand.
         if let Some(j) = free_member(g) {
-            if !persist(j, Change.Add) { return None }
-            activate(j, true)
-            SERVERS[i].scale_at = now_ms() + g.cooldown_ms as u64
+            if !register(j, true) { return None }
             return Some(j)
         }
     }
     if selected == config.NONE { None } else { Some(selected) }
 }
 
+fn free_slot(j: usize) -> bool {
+    let s = &SERVERS[j]
+    !s.active && !s.removing && !s.stopping && s.state == State.Stopped && s.pid == 0 && !control.CORDON[j] && fits_host(j)
+}
+
 fn free_member(g: Group) -> Option<usize> {
-    for j in g.first..g.first + g.slots {
-        let s = &SERVERS[j]
-        if !s.active && !s.removing && !s.stopping && s.state == State.Stopped && s.pid == 0 && !control.CORDON[j] { return Some(j) }
-    }
+    for j in g.first..g.first + g.slots { if owns(j) && free_slot(j) { return Some(j) } }
     None
+}
+
+fn register(i: usize, start: bool) -> bool {
+    if !owns(i) || !free_slot(i) || paused(i) || !persist(i, Change.Add) { return false }
+    activate(i, start)
+    let g = LIVE[i].group
+    SERVERS[g.first].scale_at = now_ms() + g.cooldown_ms as u64
+    true
+}
+
+// An owner's final synchronous check closes the race between proxies.
+// Only pending logins may cause registration, never old joined-only rows.
+fn admit_local(i: usize, increase: usize) -> bool {
+    let limit = admission_limit(i)
+    if limit > 0 && SERVERS[i].reservations + increase > limit { return false }
+    if SERVERS[i].active { return true }
+    if vacancy(i) != VACANT { return false }
+    let g = LIVE[i].group
+    // Reserve the place during a cooldown. The scaler gives pending
+    // reservations priority and starts only if demand is still present.
+    if now_ms() < SERVERS[g.first].scale_at && members(g) > 0 { return true }
+    register(i, true)
 }
 
 // Queue lengths include only players still waiting for a transfer.
@@ -72,7 +133,7 @@ pub fn set_waiting(i: usize, n: usize) {
 
 fn members(g: Group) -> usize {
     var count: usize = 0
-    for j in g.first..g.first + g.slots { if SERVERS[j].active { count += 1 } }
+    for j in g.first..g.first + g.slots { if slot_active(j) { count += 1 } }
     count
 }
 
@@ -92,27 +153,48 @@ fn desired(g: Group, load: usize) -> usize {
 // the last idle member first to keep the group's first slot stable.
 fn scale(g: Group, now: u64) {
     if OWNER >= g.first && OWNER < g.first + g.slots { return }
-    let waiting = SERVERS[g.first].waiting
+    let across = distributed(g.first)
+    if across && (!control.READY || control.DRAINING || control.MAINTENANCE || control.CORDON[g.first]) { return }
+    let waiting = SERVERS[g.first].waiting + SERVERS[g.first].remote_waiting
     var load: usize = if waiting >= g.queue_threshold { waiting } else { 0 }
     var live: usize = 0
     var last = config.NONE
     for j in g.first..g.first + g.slots {
         let s = &SERVERS[j]
-        if !s.active { continue }
-        load += s.reservations
-        if s.disabled || exhausted(j) { continue }
+        let reservations = total_demand(j).reservations
+        if !slot_active(j) {
+            if across && reservations > 0 {
+                if owns(j) && vacancy(j) == VACANT {
+                    if !register(j, true) { SERVERS[g.first].scale_at = now + 5000 }
+                    return
+                }
+                load += reservations
+                live += 1
+            }
+            continue
+        }
+        load += reservations
+        if delegated(j) {
+            if remote_status(j) < SLEEPING { continue }
+        } else {
+            if s.disabled || exhausted(j) || across && (s.stopping || control.CORDON[j]) { continue }
+            if s.state == State.Stopped && !s.stopping { SERVERS[j].start = true }
+        }
         live += 1
-        if s.reservations == 0 && !s.stopping { last = j }
-        if s.state == State.Stopped && !s.stopping { SERVERS[j].start = true }
+        if reservations == 0 && !s.stopping { last = j }
     }
+    if across && now < DISCOVERY_UNTIL { return }
     let need = desired(g, load)
     if live < need {
-        let i = match free_member(g) { Some(v) => v, None => return }
-        if !persist(i, Change.Add) { SERVERS[g.first].scale_at = now + 5000; return }
-        activate(i, true)
-    } else if live > need && last != config.NONE {
+        let free = if across { choose_open(g, 0, true) } else { free_member(g) }
+        let i = match free { Some(v) => v, None => return }
+        // All owners apply the same placement rule to their latest
+        // snapshot. An owner may only act on its own selected slot.
+        if !owns(i) { return }
+        if !register(i, true) { SERVERS[g.first].scale_at = now + 5000 }
+    } else if live > need && last != config.NONE && owns(last) {
         if !may_remove(last) || !persist(last, Change.Remove) { SERVERS[g.first].scale_at = now + 5000; return }
         retire(last)
-    } else { return }
-    SERVERS[g.first].scale_at = now + g.cooldown_ms as u64
+        SERVERS[g.first].scale_at = now + g.cooldown_ms as u64
+    }
 }

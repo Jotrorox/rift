@@ -244,7 +244,7 @@ async fn once(i: usize) -> bool {
         return false
     }
     if let Err(e) = prepared {
-        report(i, "preparing server directory", e)
+        if SERVERS[i].error.len() == 0 { report(i, "preparing server directory", e) }
         return false
     }
     if !port_free(i) { record(i, "backend port is occupied"); return false }

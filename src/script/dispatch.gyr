@@ -19,7 +19,7 @@ enum Invocation {
 const HANDLED: Answer = Answer { handled: true, ..NO_ANSWER }
 
 fn evaluate(m: &mut lua.VM, rt: &mut Runtime, call: Invocation, slot: usize, out: &mut [u8; >..]) -> Result<Answer, lua.Error> {
-    let (reply, first, direct, ctx) = match call {
+    let (reply, kind, direct, ctx) = match call {
         Invocation.Pass => return Ok(NO_ANSWER),
         Invocation.Handled => return Ok(HANDLED),
         Invocation.Denied => {
@@ -30,20 +30,12 @@ fn evaluate(m: &mut lua.VM, rt: &mut Runtime, call: Invocation, slot: usize, out
         Invocation.Chain(kind, value) => (Reply.Hook, kind, HostValue.Nil, value),
         Invocation.Single(mode, callback, value) => (mode, EVENTS, callback, value),
     }
-    var kind = first
     var index: usize = 0
     var steps: u64 = 150000
     loop {
         var callback = direct
         if reply == Reply.Hook {
-            if index == rt.counts[kind] {
-                if kind != LOGIN { return Ok(NO_ANSWER) }
-                // A login decision skips the initial-server chain.
-                kind = INITIAL
-                index = 0
-                steps = 150000
-                continue
-            }
+            if index == rt.counts[kind] { return Ok(NO_ANSWER) }
             callback = lua.table_get(m, rt.handlers, key_at(kind, index))?
             index += 1
         }
@@ -79,7 +71,7 @@ fn evaluate(m: &mut lua.VM, rt: &mut Runtime, call: Invocation, slot: usize, out
     }
 }
 
-enum Source { Session, Operator, Timer, Local, Bus, Screen }
+enum Source { Session, Operator, Timer, Http, Lease, Local, Bus, Screen }
 
 fn observer(m: &mut lua.VM, source: Source) -> Result<Invocation, lua.Error> {
     match source {
@@ -113,7 +105,7 @@ fn observer(m: &mut lua.VM, source: Source) -> Result<Invocation, lua.Error> {
 // turn so a busy command, event stream or repeating timer cannot starve
 // another source. No caller waits after its answer has been published.
 fn poll(m: &mut lua.VM, rt: &mut Runtime) -> bool {
-    let sources = [Source.Operator, Source.Timer, Source.Local, Source.Bus, Source.Screen]
+    let sources = [Source.Operator, Source.Timer, Source.Http, Source.Lease, Source.Local, Source.Bus, Source.Screen]
     var sessions = true
     for i in 0..8 + sources.len() {
         let source = if i < 8 { Source.Session } else { sources[i - 8] }
@@ -131,9 +123,12 @@ fn poll(m: &mut lua.VM, rt: &mut Runtime) -> bool {
                     Some(v) => v,
                     None => { let _ = lua.release_values(m, mark); continue }
                 }
+                rt.current_job.caller = operator_caller(op.actor)
                 (op.slot, if op.console { console_callback(m, rt, &op) } else { http_callback(m, rt, &op) })
             }
             Source.Timer => (config.NONE, tick(m, rt)),
+            Source.Http => (config.NONE, http_complete(m, rt)),
+            Source.Lease => (config.NONE, lease_complete(m, rt)),
             _ => (config.NONE, observer(m, source)),
         }
         var out: [u8; >..] = []
@@ -146,6 +141,8 @@ fn poll(m: &mut lua.VM, rt: &mut Runtime) -> bool {
                 FAILURE
             }
         }
+        rt.current_job = NO_JOB
+        rt.edits = 0
         rt.subject.clear()
         rt.server.clear()
         let _ = lua.release_values(m, mark)

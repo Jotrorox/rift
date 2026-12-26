@@ -1,6 +1,5 @@
-// Fixed membership avoids resolving a name to a different consensus slot
-// on restart. The ordered roster is part of the authenticated handshake
-// as well as the durable checkpoint's identity.
+// Seed routes and founding roles are immutable. Later additions and voting
+// rights come from the committed Raft log.
 use bus
 use bytes
 use config
@@ -20,7 +19,8 @@ use str
 
 struct Peer { name: [u8; ..64], address: [u8; ..255], id: usize }
 struct Settings {
-    services: ServicePlan,
+    services: ServicePlan, configuration: bool,
+    founders: usize, bound: usize, voters: u32, witnesses: u32, omitted: u32,
     name: [u8; ..64], group: [u8; ..64], listen: [u8; ..255],
     certificate: [u8; ..2048], key: [u8; ..2048], ca: [u8; ..2048],
     token: [u8; ..1024], identity: [u8; 32], members: [Peer; ..bus.PEERS],
@@ -29,7 +29,8 @@ struct Settings {
     groups: [u8; config.MAX_BACKENDS], limits: [usize; config.MAX_BACKENDS], queue_limit: usize,
 }
 const DEFAULT: Settings = Settings {
-    services: NO_SERVICES,
+    services: NO_SERVICES, configuration: false,
+    founders: 0, bound: 0, voters: 0, witnesses: 0, omitted: 0,
     name: [], group: [], listen: [], certificate: [], key: [], ca: [], token: [], identity: [0; 32], members: [],
     store: [], bootstrap: false, id: 0, group_id: 0, permissions: false, queues: false, claims: false, baseline: [0; 32],
     groups: [0; config.MAX_BACKENDS], limits: [0; config.MAX_BACKENDS], queue_limit: 0,
@@ -45,7 +46,7 @@ fn bad(what: &[u8]) -> bool {
 
 fn member(name: &[u8]) -> Option<usize> {
     for i in 0..LIVE.members.len() {
-        if str.eq(name, &LIVE.members[i].name) { return Some(i) }
+        if equal_bytes(name, &LIVE.members[i].name) { return Some(i) }
     }
     None
 }
@@ -55,15 +56,20 @@ fn read_peers(m: &mut lua.VM, table: HostValue) -> Result<bool, lua.Error> {
     while let Some((key, value)) = lua.table_next(m, table, at)? {
         at = key
         let name = lua.value_bytes(m, key)?
-        let address = lua.value_bytes(m, value)?
-        if !bus.valid_name(name) || str.eq(name, &NEXT.name) || NEXT.members.len() == bus.PEERS ||
+        // A joining member may know a retired slot by name only. The
+        // committed roster has to confirm each omission before startup.
+        let omitted = match value { HostValue.Bool(false) => true, _ => false }
+        let address: &[u8] = if omitted { "" } else { lua.value_bytes(m, value)? }
+        if !bus.valid_name(name) || equal_bytes(name, &NEXT.name) || NEXT.members.len() == bus.PEERS ||
             address.len() > 255 || str.find(address, 0).is_some() {
             return Ok(bad("peers must map at most eight other peer names to addresses"))
         }
-        let addr = match config.address(address) { Some(a) => a, None => return Ok(bad("cannot resolve a peer address")) }
-        if addr.port == 0 || str.eq(address, &NEXT.listen) { return Ok(bad("peer addresses must be distinct and have a nonzero port")) }
-        for i in 0..NEXT.members.len() {
-            if str.eq(address, &NEXT.members[i].address) { return Ok(bad("duplicate peer address")) }
+        if !omitted {
+            let addr = match config.address(address) { Some(a) => a, None => return Ok(bad("cannot resolve a peer address")) }
+            if addr.port == 0 || equal_bytes(address, &NEXT.listen) { return Ok(bad("peer addresses must be distinct and have a nonzero port")) }
+            for i in 0..NEXT.members.len() {
+                if equal_bytes(address, &NEXT.members[i].address) { return Ok(bad("duplicate peer address")) }
+            }
         }
         var p = Peer { name: [], address: [], id: 0 }
         p.name.extend(name)
@@ -76,19 +82,17 @@ fn read_peers(m: &mut lua.VM, table: HostValue) -> Result<bool, lua.Error> {
         }
         NEXT.members[j] = p
     }
-    if NEXT.members.len() == 0 { return Ok(bad("missing peers")) }
     Ok(true)
 }
 
 fn roster() {
-    NEXT.id = 1
-    for i in 0..NEXT.members.len() {
-        let p = &mut NEXT.members[i]
-        if str.less(&p.name, &NEXT.name) { p.id = i + 1; NEXT.id += 1 } else { p.id = i + 2 }
-    }
     var buf: [u8; >..] = []
     bus.put_string(&mut buf, &NEXT.group)
-    for i in 1..NEXT.members.len() + 2 {
+    buf.extend("membership-v1")
+    buf.push(NEXT.founders as u8)
+    put_number(&mut buf, NEXT.voters as u64)
+    put_number(&mut buf, (NEXT.witnesses & prefix(NEXT.founders)) as u64)
+    for i in 1..NEXT.founders + 1 {
         if i == NEXT.id {
             bus.put_string(&mut buf, &NEXT.name)
         } else {
@@ -97,6 +101,8 @@ fn roster() {
         }
     }
     // Bind disk and peer identities to the shared state-machine inputs.
+    bus.stream_settings(&mut buf)
+    if NEXT.configuration { buf.extend("configuration-v1") }
     buf.push(if NEXT.permissions { 1 } else { 0 })
     if NEXT.permissions { buf.extend(&NEXT.baseline) }
     buf.push(if NEXT.claims { 1 } else { 0 })
@@ -116,7 +122,13 @@ fn roster() {
             put_number(&mut buf, cap as u64)
         }
     }
-    NEXT.group_id = bytes.get_u64be(&sha256.digest_of(&buf), 0).max(1)
+    // A joining disk must never reopen under a different local name in
+    // the same numeric slot, even before its first snapshot has arrived.
+    var disk_id: [u8; >..] = []
+    disk_id.extend(&buf)
+    bus.put_string(&mut disk_id, &NEXT.name)
+    put_number(&mut disk_id, NEXT.witnesses as u64)
+    NEXT.group_id = bytes.get_u64be(&sha256.digest_of(&disk_id), 0).max(1)
     buf.push(if NEXT.store.len() != 0 { 1 } else { 0 })
     buf.push(if config.ONLINE { 1 } else { 0 })
     bus.put_string(&mut buf, &config.SECRET)
@@ -124,8 +136,9 @@ fn roster() {
 }
 
 fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
-    let allowed: [&[u8]; 14] = [
-        "peer", "group", "listen", "certificate", "private_key", "ca", "peers", "token_env", "storage_path", "bootstrap", "permissions", "queues", "claims", "services",
+    let allowed: [&[u8]; 18] = [
+        "configuration",
+        "peer", "group", "listen", "certificate", "private_key", "ca", "peers", "token_env", "storage_path", "bootstrap", "permissions", "queues", "claims", "services", "join", "learners", "witnesses",
     ]
     if !bus.fields(m, t, &allowed, "cluster")? { return Ok(false) }
     if !bus.setting(m, t, "peer", &mut NEXT.name, false)? || !bus.valid_name(&NEXT.name) ||
@@ -148,7 +161,6 @@ fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     if n < 16 || n > token.len() { return Ok(bad("the cluster token must contain 16 to 1024 bytes")) }
     NEXT.token.extend(&token[0..n])
     if !read_peers(m, lua.get_field(m, t, "peers")?)? { return Ok(false) }
-    if !read_services(m, t)? { return Ok(false) }
     let storage = lua.get_field(m, t, "storage_path")?
     if let HostValue.Nil = storage {} else {
         if !disk.SUPPORTED { return Ok(bad("Raft storage is unavailable on this platform")) }
@@ -179,20 +191,34 @@ fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     if (NEXT.bootstrap || NEXT.permissions || NEXT.queues || NEXT.claims) && NEXT.store.len() == 0 {
         return Ok(bad("bootstrap, replicated permissions, queues and claims require storage_path"))
     }
+    match lua.get_field(m, t, "configuration")? {
+        HostValue.Nil => {}
+        HostValue.Bool(b) => { NEXT.configuration = b }
+        _ => return Ok(bad("configuration must be a boolean")),
+    }
+    if NEXT.configuration && NEXT.store.len() == 0 { return Ok(bad("distributed configuration requires storage_path")) }
+    var peer: [u8; 65] = [0; 65]
+    if let Some(n) = env.get("RIFT_PEER", &mut peer) {
+        if n > 64 || !equal_bytes(&peer[0..n], &NEXT.name) { return Ok(bad("RIFT_PEER must match cluster.peer")) }
+    }
     if NEXT.permissions && !permissions.replicated_config(&mut NEXT.baseline) {
         return Ok(bad("incompatible replicated permission configuration"))
     }
+    if !founders(m, t)? || !read_services(m, t)? { return Ok(false) }
     roster()
     Ok(true)
 }
 
 fn same(a: &Settings, b: &Settings) -> bool {
-    if !config.equal(&a.services.roles, &b.services.roles) || a.services.wait_ms != b.services.wait_ms { return false }
-    if !str.eq(&a.name, &b.name) || !str.eq(&a.listen, &b.listen) || !str.eq(&a.certificate, &b.certificate) ||
-        !str.eq(&a.key, &b.key) || !str.eq(&a.ca, &b.ca) || !str.eq(&a.store, &b.store) ||
-        !hkdf.ct_eq(&a.identity, &b.identity) || !hkdf.ct_eq(&a.token, &b.token) || a.members.len() != b.members.len() { return false }
-    for i in 0..a.members.len() {
-        if !str.eq(&a.members[i].address, &b.members[i].address) { return false }
+    if !equal_bytes(&a.services.roles, &b.services.roles) || !equal_bytes(&a.services.controllers, &b.services.controllers) ||
+        a.services.wait_ms != b.services.wait_ms { return false }
+    if !equal_bytes(&a.name, &b.name) || !equal_bytes(&a.listen, &b.listen) || !equal_bytes(&a.certificate, &b.certificate) ||
+        !equal_bytes(&a.key, &b.key) || !equal_bytes(&a.ca, &b.ca) || !equal_bytes(&a.store, &b.store) ||
+        !hkdf.ct_eq(&a.identity, &b.identity) || !hkdf.ct_eq(&a.token, &b.token) ||
+        a.bound != b.bound || a.id != b.id || a.witnesses != b.witnesses || a.omitted != b.omitted { return false }
+    for i in 0..b.members.len() {
+        if !equal_bytes(&a.members[i].name, &b.members[i].name) ||
+            (b.members[i].address.len() != 0 && !equal_bytes(&a.members[i].address, &b.members[i].address)) { return false }
     }
     true
 }
@@ -204,6 +230,7 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         HostValue.Bool(false) => {}
         v => if !read(m, v)? { return Ok(false) },
     }
+    if bus.candidate_streams() && NEXT.store.len() == 0 { return Ok(bad("replicated_streams requires cluster.storage_path")) }
     if INITIALIZED && !same(&LIVE, &NEXT) { return Ok(bad("changing cluster settings requires a restart")) }
     Ok(true)
 }
@@ -211,10 +238,11 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
 pub fn commit() {
     if !INITIALIZED {
         LIVE = NEXT
-        start_services()
+        initial_membership()
+        if !is_witness() { start_services() }
         INITIALIZED = true
     }
     // policy.commit() publishes local configuration before this hook. A
     // callback reload must not silently undo committed shared controls.
-    for i in 0..STATE.len() { restore_control(&STATE[i].key, &STATE[i].value) }
+    for i in 0..IMAGE.entries.len() { restore_control(&IMAGE.entries[i].key, &IMAGE.entries[i].value) }
 }

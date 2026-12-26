@@ -168,10 +168,9 @@ pub fn remember(name: &[u8], id: &[u8]) -> bool {
         let candidate = &mut STATES[1 - LIVE]
         copy_state(candidate, live)
         if !bind_identity(candidate, name, normal, owner, by_name) { return false }
-        var line: [u8; >..] = []
-        fmt.push(&mut line, "bind {} {}", name, &normal)
+        let line = fmt.text(n = 64, "bind {} {}", name, &normal)
         var out: [u8; >..] = []
-        return publish(candidate, "system:login", &line, &mut out)
+        return publish(candidate, "system:login", line.bytes(), &mut out)
     }
     CACHED = false
     bind_identity(&mut STATES[LIVE], name, normal, owner, by_name)

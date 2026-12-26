@@ -1,0 +1,52 @@
+use outbound
+use str
+use tls
+
+// Only the subjectAltName field is read by x509_names. Keeping this
+// fixture independent of a key or clock also covers IPv6 on IPv4 hosts.
+fn identity(names: &[u8]) -> tls.Cert {
+    tls.Cert {
+        der: "", tbs: "", sig_alg: 0, sig: "", issuer: "", subject: "",
+        not_before: "", not_after: "", key_alg: 0, key: "", subject_key_id: "",
+        sign: false, issue: false, server: true, client: false, path_limit: 0,
+        ca: false, names: names,
+    }
+}
+
+#[test]
+fn tls_matches_ip_addresses_only_in_address_sans() {
+    let numeric = identity(&[0x87, 4, 127, 0, 0, 1, 0x87, 16, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    assert(tls.x509_names(&numeric, "127.0.0.1"))
+    assert(tls.x509_names(&numeric, "2001:db8::1"))
+    assert(tls.x509_names(&numeric, "2001:0DB8:0:0:0:0:0:1"))
+    assert(!tls.x509_names(&numeric, "127.0.0.2"))
+    assert(!tls.x509_names(&numeric, "2001:db8::2"))
+    assert(!tls.x509_names(&numeric, "localhost"))
+    // dNSName '127.0.0.1' and '*.0.0.1' cannot authenticate an IP.
+    let text = identity(&[0x82, 9, 49, 50, 55, 46, 48, 46, 48, 46, 49, 0x82, 7, 42, 46, 48, 46, 48, 46, 49])
+    assert(!tls.x509_names(&text, "127.0.0.1"))
+    assert(!tls.x509_names(&text, "10.0.0.1"))
+}
+
+#[test]
+fn outbound_url_parts() {
+    let a = outbound.parse("https://cdn.example.net:9443/a%20b?x=3").unwrap()
+    assert(a.secure && a.port == 9443 && str.eq(&a.authority, "cdn.example.net:9443"))
+    assert(str.eq(&a.host, "cdn.example.net") && str.eq(&a.path, "/a%20b?x=3"))
+    let b = outbound.parse("http://[::1]:8008").unwrap()
+    assert(!b.secure && b.port == 8008 && str.eq(&b.host, "::1") && str.eq(&b.path, "/"))
+    let c = outbound.parse("https://example.net?x").unwrap()
+    assert(c.port == 443 && str.eq(&c.path, "/?x"))
+    assert(outbound.parse("http://localhost:80/").is_some())
+    assert(outbound.parse("http://127.0.0.7/").is_some())
+    assert(outbound.parse("http://example.net/", false).is_some())
+}
+
+#[test]
+fn outbound_rejects_bad_authorities_controls_and_remote_plaintext() {
+    var it = str.fields("https:// https:///x http://example.net/ http://localhost.net/ http://[2001:db8::1]/ http://127.0.0.1@outside/ https://u:p@localhost https://[::1]outside/ https://example.net:0 https://example.net:65536 https://example.net: https://:443 https://::1 https://example.net/x#y https://*.net/a http://127.1/a file:///tmp/a")
+    while let Some(item) = it.next() { assert(outbound.parse(item).is_none()) }
+    assert(outbound.parse("https://example.net/x\r\nHost:bad").is_none())
+    assert(outbound.parse("https://example.net/x y").is_none())
+    assert(outbound.parse("https://example.net\\@example.org/x").is_none())
+}

@@ -10,13 +10,13 @@ use hal.timer
 use os
 use os.clock
 use os.file
-use os.path
 use os.process
 use os.sys
 use os.wake
 use presentation
 use str
 
+const RELEASE: [u8] = comptime io.read_bytes("VERSION")
 const CONTRACT: [u8] = comptime io.read_bytes("wit/rift-plugin.wit")
 enum State { Starting, Prepared, Running, Stopped }
 struct Worker {
@@ -43,14 +43,7 @@ pub fn enabled(kind: usize) -> bool {
 }
 
 fn runner() -> bool {
-    var exe: [u8; >..] = []
-    var resolved: [u8; >..] = []
-    var sibling: [u8; >..] = []
-    if path.exe_path(&mut exe).is_err() || path.canonicalize(&mut resolved, &exe).is_err() { return false }
-    path.join(&mut sibling, path.dirname(&resolved), "rift-component")
-    sibling.extend(sys.EXE_SUFFIX)
-    if sibling.len() > 4096 || !file.is_file(&sibling) { return false }
-    RUNNER.extend(&sibling)
+    RUNNER = match config.worker_path("rift-component") { Some(p) => p, None => return false }
     true
 }
 
@@ -209,6 +202,7 @@ fn boot(i: usize, background: bool = false) {
     ipc.start(&mut TX[n], ipc.BOOT)
     ipc.bytes(&mut TX[n], ipc.SIGNATURE)
     ipc.bytes(&mut TX[n], &CONTRACT)
+    ipc.bytes(&mut TX[n], str.trim(&RELEASE))
     ipc.bytes(&mut TX[n], &LIVE[i].name)
     ipc.bytes(&mut TX[n], &LIVE[i].settings)
     ipc.bytes(&mut TX[n], &store)

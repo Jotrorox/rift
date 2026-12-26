@@ -26,7 +26,7 @@ group. Run the following installation commands as a system administrator
 from the extracted Linux distribution.
 
 ```sh
-install -m 0755 rift rift-component /usr/local/bin/
+install -m 0755 rift rift-component rift-database /usr/local/bin/
 install -d -o root -g rift -m 0750 /etc/rift
 install -m 0644 examples/rift.service /etc/systemd/system/rift.service
 ```
@@ -46,7 +46,7 @@ journalctl -u rift -f
 
 The example keeps `/etc/rift` read-only and uses `/var/lib/rift` for
 writable data. Edit the file as an administrator and let `--watch` load
-it. If dashboard editing and history are required, use a dedicated
+it. For dashboard editing, revision history or [shared configuration](cluster-configuration.md), use a dedicated
 writable directory under `/var/lib/rift` for the Lua file and update both
 unit commands. Treat dashboard editors as trusted operators.
 
@@ -59,8 +59,8 @@ in [managed servers](managed-servers.md).
 ## Container
 
 Build the [Dockerfile](../examples/Dockerfile) in an extracted Linux
-archive for the image's CPU. It copies the two programs into a Debian
-runtime with system CA certificates and runs as UID and GID 10001.
+archive for the image's CPU. It copies all three executables into a Debian
+runtime with Git and system CA certificates and runs as UID and GID 10001.
 
 ```sh
 docker build -f examples/Dockerfile -t rift:local .
@@ -93,7 +93,7 @@ to run game servers in the same container.
 2. Run `rift check` with the candidate build and service environment.
    Test backend connectivity, forwarding and operator access in staging.
 3. Drain one instance at a time, keeping a majority when using
-   [Raft](clustering.md). Replace both executables together after shutdown.
+   [Raft](clustering.md). Replace the proxy and its workers together after shutdown.
 4. Confirm readiness, new logins and a transfer before putting the
    instance back into service. A rollback must use the matching
    configuration and data formats.

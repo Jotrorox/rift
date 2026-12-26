@@ -47,7 +47,7 @@ fn snapshot(p: &Player) -> Player {
     }
 }
 
-async fn prepare(p: &mut Player, t: &mut translate.Route, props: &mem.Buffer<u8>,
+async fn prepare(p: &mut Player, t: &mut translate.Route,
     body: &mut mem.Buffer<u8>, to: usize) -> Result<(Link, Reservation), Failure> {
     let slot = p.slot
     // During a mass transfer keep the old worlds usable as the candidate
@@ -60,7 +60,7 @@ async fn prepare(p: &mut Player, t: &mut translate.Route, props: &mem.Buffer<u8>
     let choices = [to]
     let result: Result<(Link, Reservation), Failure> = select {
         _ = cancelled(slot) => Err(Failure.Gone),
-        attempt = change(p, t, props, body, &choices, false) => attempt,
+        attempt = change(p, t, body, &choices, false) => attempt,
     }
     IN_FLIGHT -= 1
     STAGE[slot] = Progress.Ready
@@ -117,14 +117,14 @@ async fn finish_transfer(p: &mut Player, c: &mut Link, fresh: &mut translate.Rou
 }
 
 async fn replacement(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Route,
-    fresh: &mut translate.Route, props: &mem.Buffer<u8>, body: &mut mem.Buffer<u8>, flow: Flow) -> Result<Link, Failure> {
+    fresh: &mut translate.Route, body: &mut mem.Buffer<u8>, flow: Flow) -> Result<Link, Failure> {
     if let Flow.Reconfigure = flow { return Err(Failure.Reconfigure) }
     var end = flow
     if let Flow.Move(to) = flow {
         var staged = mem.empty<u8>()
         var candidate = snapshot(p)
         STAGE[p.slot] = Progress.Pending
-        let (old, prepared) = await join(current(p, c, b, t, body), prepare(&mut candidate, fresh, props, &mut staged, to))
+        let (old, prepared) = await join(current(p, c, b, t, body), prepare(&mut candidate, fresh, &mut staged, to))
         STAGE[p.slot] = Progress.Idle
         let result = await finish_transfer(p, c, fresh, body, &staged, &candidate, old, prepared)
         let _ = mem.release(staged)
@@ -136,5 +136,5 @@ async fn replacement(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut transla
         }
     }
     translate.reset(t)
-    await recover(p, c, fresh, props, body, end)
+    await recover(p, c, fresh, body, end)
 }

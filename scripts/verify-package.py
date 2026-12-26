@@ -26,7 +26,7 @@ def verify(archive):
         raise ValueError("unexpected archive name or version")
     files = {f"{label}/{key}": (path, mode) for key, path, mode in entries("source", None, None)}
     if target != "source":
-        for exe in ("rift", "rift-component"):
+        for exe in ("rift", "rift-component", "rift-database"):
             files[f"{label}/{exe}" + (".exe" if windows else "")] = None, 0o755
     with tempfile.TemporaryDirectory(prefix="rift-dist-") as directory:
         root = Path(directory) / label
@@ -62,7 +62,7 @@ def verify(archive):
             raise ValueError(f"missing archive entries: {', '.join(sorted(files))}")
         suffix = ".exe" if windows else ""
         if target != "source":
-            for program in ("rift", "rift-component"):
+            for program in ("rift", "rift-component", "rift-database"):
                 if executable_target(root / (program + suffix)) != target:
                     raise ValueError(f"wrong executable for {target}")
         if target == native():
@@ -81,9 +81,17 @@ def verify(archive):
                 listeners = {public = "127.0.0.1:0"},
                 backends = {lobby = "127.0.0.1:25566"},
                 routes = {public = "lobby"},
+                database = {backend = "sqlite"},
                 components = {guard = {path = "guard.wasm", config_json = "{}"}},
             }""")
             request("check")
+            if not windows:
+                # The launch path has no adjacent workers. The proxy must
+                # locate both programs through the actual executable.
+                launcher = Path(directory) / "proxy-link"
+                launcher.symlink_to(root / "rift")
+                subprocess.run([launcher, "check"], cwd=directory, check=True,
+                               capture_output=True, timeout=15)
     print(f"Verified {name}")
 
 

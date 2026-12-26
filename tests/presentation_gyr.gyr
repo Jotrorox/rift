@@ -147,6 +147,9 @@ fn presentation_locale_fallback_keeps_arguments_literal() {
     assert(presentation.convert("json:{\"message\":\"hello\",\"args\":{\"who\":\"\\u003cred>Bob\"}}", "de", 205, &mut output))
     assert(presentation_equal(&output, "Hallo, <red>Bob!"))
     output.clear()
+    assert(presentation.convert("message:hello\x00who\x00<dark_green>Bob", "de-DE", 207, &mut output))
+    assert(presentation_equal(&output, "<red><bold>Hallo, \\<dark_green>Bob!</bold></red>"))
+    output.clear()
     assert(presentation.convert("json:{\"mini\":\"<gold>Score <n>\",\"args\":{\"n\":42}}", "", 206, &mut output))
     assert(presentation_equal(&output, "§6Score 42"))
     output.clear()
@@ -165,7 +168,7 @@ fn presentation_bindings_construct_text_and_report_absent_players() {
     let api = lua.new_table(&mut m).unwrap()
     presentation.bind(&mut m, api).unwrap()
     lua.set_global_value(&mut m, "rift", api).unwrap()
-    var step = lua.exec_values(&mut m, "return rift.mini('<gold><name>',{name='<admin>'}),rift.tab_list('absent','header','footer')", &mut out).unwrap()
+    var step = lua.exec_values(&mut m, "local t=rift.text; local x=t.to_mini({text='a',color='red'}); assert(x=='<red>a</red>' and t.plain(t.mini(x))=='a'); return rift.mini('<gold><name>',{name='<admin>'}),rift.tab_list('absent','header','footer')", &mut out).unwrap()
     loop {
         match step {
             lua.Step.Host(req) => { step = presentation.host(&mut m, req, &mut out).unwrap() }

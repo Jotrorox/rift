@@ -13,7 +13,7 @@ pub fn action_bar(slot: usize, text: &[u8]) -> bool {
     let codes = match ids.find(p.protocol) { Some(c) => c, None => return false }
     var data: [u8; >..] = []
     wire.put_varint(&mut data, codes.system_chat)
-    put_text(&mut data, text, p.protocol, p.protocol >= 765, &p.locale)
+    put_text(&mut data, text, p.protocol, p.protocol >= 765, players.language(p))
     data.push(if p.protocol <= 759 { 2 } else { 1 })
     if p.protocol >= 735 && p.protocol < 759 { for _i in 0..16 { data.push(0) } }
     players.packet(slot, false, &data)
@@ -62,7 +62,7 @@ pub fn title(slot: usize, text: &[u8], subtitle: &[u8], fade_in_ms: i32, stay_ms
         data.clear()
         wire.put_varint(&mut data, if p.protocol >= 755 && i == 0 { heading - 2 } else { heading })
         if p.protocol < 755 { data.push(if i == 0 { 1 } else { 0 }) }
-        put_text(&mut data, if i == 0 { subtitle } else { text }, p.protocol, p.protocol >= 765, &p.locale)
+        put_text(&mut data, if i == 0 { subtitle } else { text }, p.protocol, p.protocol >= 765, players.language(p))
         if !players.packet(slot, false, &data) { return false }
     }
     true

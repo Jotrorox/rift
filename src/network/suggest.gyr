@@ -9,6 +9,7 @@ use managed
 use permissions
 use players
 use policy
+use presentation
 use script
 use str
 use str.utf8
@@ -57,7 +58,7 @@ fn places(out: &mut [u8; >..], slot: usize, prefix: &[u8], queue: bool) -> i32 {
     for i in 0..config.NBACKENDS {
         let name = &config.BACKENDS[i].name
         if i == players.SLOTS[slot].backend || (queue && str.eq_ignore_case(name, "leave")) { continue }
-        if !matches(name, prefix) || !allowed(slot, i) || !managed.eligible(i) { continue }
+        if !matches(name, prefix) || !allowed(slot, i) || !managed.routable(i) { continue }
         completion(out, name)
         count += 1
     }
@@ -122,21 +123,37 @@ fn words(out: &mut [u8; >..], values: &[[u8; ..64]], prefix: &[u8]) -> i32 {
     count
 }
 
-fn choices(out: &mut [u8; >..], slot: usize, q: Query, prefix: &[u8], dynamic: &[[u8; ..64]]) -> i32 {
+fn choices(out: &mut [u8; >..], slot: usize, q: Query, prefix: &[u8], dynamic: &config.Suggestions) -> i32 {
     if !permitted(slot, q.cmd) { return 0 }
     let viewer = &players.SLOTS[slot]
     match q.kind {
         config.Suggest.Players => people(out, viewer, &config.BACKENDS[viewer.backend].name, prefix),
         config.Suggest.Servers => places(out, slot, prefix, q.queue),
         config.Suggest.Values => words(out, &config.COMMAND_INFO[q.cmd].values, prefix),
-        config.Suggest.Dynamic => words(out, dynamic, prefix),
+        config.Suggest.Dynamic => {
+            var count: i32 = 0
+            var start: usize = 0
+            for i in 0..dynamic.values.len() {
+                let end = if dynamic.tips.len() == 0 { 0 } else { dynamic.ends[i] as usize }
+                if matches(&dynamic.values[i], prefix) {
+                    if start == end { completion(out, &dynamic.values[i]) } else {
+                        wire.put_string(out, &dynamic.values[i])
+                        out.push(1)
+                        presentation.put_text(out, &dynamic.tips[start..end], viewer.protocol, viewer.protocol >= 765, players.language(viewer))
+                    }
+                    count += 1
+                }
+                start = end
+            }
+            count
+        }
         config.Suggest.None => 0,
     }
 }
 
 // Brigadier specifies start and length in UTF-16 code units, even though
 // the packet's string is UTF-8. Return false to relay backend completions.
-fn response(protocol: i32, slot: usize, request: &Suggestion, q: Query, dynamic: &[[u8; ..64]], out: &mut [u8; >..]) {
+fn response(protocol: i32, slot: usize, request: &Suggestion, q: Query, dynamic: &config.Suggestions, out: &mut [u8; >..]) {
     let input = &request.text
     let prefix = &input[q.word..input.len()]
     var matches: [u8; >..] = []
@@ -151,11 +168,11 @@ fn response(protocol: i32, slot: usize, request: &Suggestion, q: Query, dynamic:
 
 pub fn suggest(protocol: i32, slot: usize, request: &Suggestion, out: &mut [u8; >..]) -> bool {
     let q = match query(protocol, &request.text) { Some(q) => q, None => return false }
-    response(protocol, slot, request, q, &[], out)
+    response(protocol, slot, request, q, &config.NO_SUGGESTIONS, out)
     true
 }
 
-fn send_response(protocol: i32, slot: usize, request: &Suggestion, q: Query, dynamic: &[[u8; ..64]], c: &mut link.Link) -> Result<bool, link.Fault> {
+fn send_response(protocol: i32, slot: usize, request: &Suggestion, q: Query, dynamic: &config.Suggestions, c: &mut link.Link) -> Result<bool, link.Fault> {
     var out: [u8; >..] = []
     response(protocol, slot, request, q, dynamic, &mut out)
     link.queue(c, &out)?
@@ -169,10 +186,10 @@ pub async fn complete(protocol: i32, slot: usize, request: &Suggestion, c: &mut 
     let q = match query(protocol, &request.text) { Some(q) => q, None => return Ok(false) }
     if q.kind == config.Suggest.Dynamic && permitted(slot, q.cmd) {
         let revision = config.REVISION
-        var result = config.Suggestions { values: [] }
+        var result = config.NO_SUGGESTIONS
         if await script.suggest(slot, &request.text, &mut result) && revision == config.REVISION {
-            return send_response(protocol, slot, request, q, &result.values, c)
+            return send_response(protocol, slot, request, q, &result, c)
         }
     }
-    send_response(protocol, slot, request, q, &[], c)
+    send_response(protocol, slot, request, q, &config.NO_SUGGESTIONS, c)
 }

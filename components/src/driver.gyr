@@ -22,6 +22,7 @@ fn finish(first: wasi.Step, p: &mut rift.Plugin, app: &wasi.App, w: &mut wasi.Wr
 }
 
 fn call(p: &mut rift.Plugin, app: &wasi.App, w: &mut wasi.Writer) -> Result<(), wasm.Error> {
+    BUS_DEADLINE = clock.monotonic_ns() + POLICY.timeout_ns
     wasi.set_clock(&mut p.instance.ctx, clock.monotonic_ns() - START)
     let step = rift.call(p, app, w)?
     finish(step, p, app, w)
@@ -184,7 +185,10 @@ fn result(p: &rift.Plugin, app: &wasi.App, kind: usize) -> Result<(), wasm.Error
         ipc.put(&mut OUT, ipc.CONTINUE)
         return Ok(())
     }
-    let decision = wasi.returned(&p.instance, app)?
+    write_decision(wasi.returned(&p.instance, app)?)
+}
+
+fn write_decision(decision: wasi.Value) -> Result<(), wasm.Error> {
     let tag = wasi.case(decision)?
     if str.eq(tag, "default") || str.eq(tag, "continue") { ipc.put(&mut OUT, ipc.CONTINUE) } else if str.eq(tag, "server") || str.eq(tag, "backend") || str.eq(tag, "queue") {
         ipc.put(&mut OUT, if str.eq(tag, "queue") { ipc.QUEUE } else { ipc.SERVER })

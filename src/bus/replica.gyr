@@ -1,0 +1,200 @@
+// Retained stream requests may arrive at any proxy. Only trusted peer
+// actions carry an authenticated caller's rights to the Raft leader. No
+// client token, token digest or listener-local principal index is logged.
+use bus.call
+use bytes
+use cluster
+use collections.vec
+use exec.event
+use hal.timer
+use mem
+use os.sys
+use str
+use time
+
+static var DELIVERY_TERM: u64 = 0
+
+pub fn candidate_streams() -> bool { NEXT.replicated }
+pub fn replicated_streams() -> bool { LIVE.replicated }
+
+// Offline recovery starts an independent group with term numbers from one.
+// Rebase only the delivery clock. The records, counts and ACKs survive.
+pub fn restart_stream_epoch() { DELIVERY_TERM = 0 }
+
+// Lua tables may enumerate the same keys in a different order. Bind all
+// state-machine inputs, including effective per-stream limits, by name.
+pub fn stream_settings(buf: &mut [u8; >..]) {
+    buf.push(if NEXT.replicated { 1 } else { 0 })
+    if !NEXT.replicated { return }
+    var order: [usize; ..STORES] = []
+    for i in 0..NEXT.retained.len() { order.push(i) }
+    vec.sort(&mut order, fn(a: usize, b: usize) -> bool { str.less(&NEXT.retained[a].name, &NEXT.retained[b].name) })
+    buf.push(order.len() as u8)
+    for i in order {
+        let rule = &NEXT.retained[i]
+        put_string(buf, &rule.name)
+        word(buf, rule.records as u32)
+        word(buf, rule.size as u32)
+        word(buf, rule.payload as u32)
+        word(buf, rule.consumers as u32)
+        var patterns: [usize; ..GRANTS] = []
+        for j in 0..rule.subjects.len() { patterns.push(j) }
+        vec.sort(&mut patterns, fn(a: usize, b: usize) -> bool { str.less(&rule.subjects[a], &rule.subjects[b]) })
+        buf.push(patterns.len() as u8)
+        for j in patterns { put_string(buf, &rule.subjects[j]) }
+    }
+}
+
+fn put_patterns(buf: &mut [u8; >..], patterns: &[[u8; ..SUBJECT]]) {
+    buf.push(patterns.len() as u8)
+    for i in 0..patterns.len() { put_string(buf, &patterns[i]) }
+}
+
+fn read_patterns(r: &mut bytes.Reader, patterns: &mut [[u8; ..SUBJECT]; ..GRANTS]) -> Result<(), bytes.Error> {
+    let count = r.read_u8()? as usize
+    if count > GRANTS { return Err(bytes.Error.Length) }
+    for _ in 0..count {
+        let value = read_string(r)?
+        if !valid_subject(value, true) { return Err(bytes.Error.Tag) }
+        var copy: [u8; ..SUBJECT] = []
+        copy.extend(value)
+        patterns.push(copy)
+    }
+    Ok(())
+}
+
+fn propose_stream(leader: usize, key: &[u8], p: &Principal, opcode: u8, args: &[u8]) -> bool {
+    var payload: [u8; >..] = []
+    payload.push(opcode)
+    put_string(&mut payload, &p.name)
+    payload.push(if p.control { 1 } else { 0 })
+    // Built-in services never enter the journal. Ordinary publish needs
+    // both sets of grants when a reply inbox is present.
+    if opcode == 10 { put_patterns(&mut payload, &p.publish) }
+    put_patterns(&mut payload, &p.subscribe)
+    payload.extend(args)
+    cluster.submit_stream(leader, key, &payload)
+}
+
+fn replay_stream(data: &[u8], now: u64, check: bool, out: &mut [u8; >..]) -> Result<ResultCode, bytes.Error> {
+    if !LIVE.replicated || data.len() > FRAME_LIMIT { return Err(bytes.Error.Length) }
+    var r = bytes.reader(data)
+    let opcode = r.read_u8()?
+    let name = read_string(&mut r)?
+    let control = r.read_u8()?
+    if !valid_name(name) || control > 1 { return Err(bytes.Error.Tag) }
+    var p = ANONYMOUS
+    p.name.extend(name)
+    p.control = control == 1
+    if opcode == 10 { read_patterns(&mut r, &mut p.publish)? }
+    read_patterns(&mut r, &mut p.subscribe)?
+    let args = r.rest()
+    Ok(stream_command(&p, opcode, &args[0..args.len().min(1024)], args, now, check, out))
+}
+
+pub fn valid_stream_request(data: &[u8]) -> bool {
+    var out: [u8; >..] = []
+    replay_stream(data, 0, true, &mut out).unwrap_or(ResultCode.Invalid) == ResultCode.Done
+}
+
+pub fn apply_stream(data: &[u8], term: u64, now: u64, reply: &mut [u8; >..]) -> Result<(), bytes.Error> {
+    if term == 0 || term < DELIVERY_TERM || now == 0 || now > MAX_SEQUENCE { return Err(bytes.Error.Tag) }
+    // A leader change makes outstanding records immediately eligible.
+    // The change is part of replay, so an ACK for a former leader's delivery
+    // still finds its sequence until redelivery, eviction or deletion.
+    if term != DELIVERY_TERM {
+        for i in 0..LIVE.retained.len() {
+            for j in 0..LOG[i].consumers.len() {
+                let pending = &mut LOG[i].consumers[j].pending
+                for k in 0..pending.len() { pending[k].due = 0 }
+            }
+        }
+        DELIVERY_TERM = term
+    }
+    reply.push(0)
+    let result = replay_stream(data, now, false, reply)?
+    reply[0] = match result {
+        ResultCode.Done => 0,
+        ResultCode.Denied => 1,
+        ResultCode.Invalid => 2,
+        ResultCode.Full => 3,
+        _ => return Err(bytes.Error.Tag),
+    }
+    Ok(())
+}
+
+// The waiting client owns the response until its operation ends. Never let
+// an old answer satisfy a newly reused slot after a timeout or process exit.
+const WAITERS: usize = 128
+struct Waiter { key: [u8; 16], leader: usize, task: u32, ready: bool, code: u8, message: usize }
+const IDLE: Waiter = Waiter { key: [0; 16], leader: 0, task: 0, ready: false, code: 0, message: 0 }
+static var WAITING: [Waiter; WAITERS] = [IDLE; WAITERS]
+
+pub fn stream_response(leader: usize, key: &[u8], reply: &[u8]) -> bool {
+    if key.len() != 16 || reply.len() == 0 || reply.len() > FRAME_LIMIT || reply[0] > 4 { return false }
+    for i in 0..WAITERS {
+        let w = &mut WAITING[i]
+        if w.task == 0 || w.ready || w.leader != leader || !str.eq(key, &w.key) { continue }
+        w.code = reply[0]
+        if w.code == 0 {
+            w.message = store("", "", "", &reply[1..reply.len()])
+            if w.message == 0 { w.code = 3 }
+        }
+        w.ready = true
+        event.wake_set(w.task)
+        return true
+    }
+    false
+}
+
+async fn wait_stream(index: usize, principal: &Principal, opcode: u8, args: &[u8]) -> ResultCode {
+    // Never retry a proposal that might already have committed.
+    let leader = await cluster.await_stream_leader()
+    if leader == 0 { return ResultCode.Unavailable }
+    WAITING[index].leader = leader
+    if !propose_stream(leader, &WAITING[index].key, principal, opcode, args) {
+        return ResultCode.Full
+    }
+    while !WAITING[index].ready { await event.pending() }
+    ResultCode.Done
+}
+
+async fn replicated_reply(principal: &Principal, opcode: u8, args: &[u8], ms: usize) -> Result<usize, ResultCode> {
+    var slot: usize = 0
+    while slot < WAITERS && WAITING[slot].task != 0 { slot += 1 }
+    if slot == WAITERS { return Err(ResultCode.Full) }
+    let guard = call.Guard { slot: slot, stream: true }
+    sys.random(&mut WAITING[slot].key)
+    WAITING[slot].task = event.me()
+    var result = ResultCode.Timeout
+    select {
+        status = wait_stream(slot, principal, opcode, args) => { result = status }
+        _ = timer.after(time.from_millis(ms as u64).unwrap()) => {}
+    }
+    let w = WAITING[slot]
+    WAITING[slot].message = 0
+    call.close(guard)
+    if !w.ready {
+        // A short component deadline can expire while waiting for quorum,
+        // before any command has been sent to the leader.
+        if w.leader == 0 { return Err(ResultCode.Unavailable) }
+        return Err(result)
+    }
+    match w.code {
+        0 => Ok(w.message),
+        1 => Err(ResultCode.Denied),
+        2 => Err(ResultCode.Invalid),
+        3 => Err(ResultCode.Full),
+        _ => Err(ResultCode.Unavailable),
+    }
+}
+
+async fn replicate(principal: usize, opcode: u8, args: &[u8], dest: &mut mem.Buffer<u8>) -> ResultCode {
+    let id = match await replicated_reply(&LIVE.principals[principal], opcode, args, LIVE.io_ms.min(5000)) {
+        Ok(v) => v,
+        Err(code) => return code,
+    }
+    let ok = copy_to(id, dest)
+    release(id)
+    if ok { ResultCode.Done } else { ResultCode.Full }
+}

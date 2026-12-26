@@ -1,0 +1,78 @@
+// The private database worker serves one proxy over anonymous pipes. It
+// owns no listening socket and releases its lock when the controller exits.
+use bytes
+use database_io as ipc
+use database_io.{Start, Backend, Boot, Job, Op, Component}
+use os
+use os.env
+use os.stdio
+use os.sys
+use str
+use thread
+
+fn exact(data: &mut [u8]) -> bool {
+    var n: usize = 0
+    while n < data.len() {
+        match stdio.read_in(&mut data[n..data.len()]) {
+            Ok(0) => return false,
+            Ok(k) => { n += k }
+            Err(e) => if e.code != sys.EINTR { return false },
+        }
+    }
+    true
+}
+
+fn boot(status: Boot) {
+    let code: u8 = match status { Boot.Failed => 0, Boot.Ready => 1, Boot.Busy => 2 }
+    if stdio.write_out(&[code]).is_err() { os.exit(1) }
+}
+
+fn next_job(readonly: bool) -> Job {
+    var b: [u8; 6] = [0; 6]
+    if !exact(&mut b) { return Job { op: Op.Stop, slot: Component.Managed, size: 0 } }
+    match ipc.decode(&b, readonly) { Some(j) => j, None => os.exit(1) }
+}
+
+fn receive(size: usize, out: &mut [u8; >..]) {
+    var block: [u8; ipc.BLOCK] = [0; ipc.BLOCK]
+    while out.len() < size {
+        let n = (size - out.len()).min(block.len())
+        if !exact(&mut block[0..n]) { os.exit(1) }
+        out.extend(&block[0..n])
+    }
+    if size > 0 && !ipc.valid_payload(out) { os.exit(1) }
+}
+
+fn reply(job: Job, ok: bool, data: &[u8]) {
+    let send = ok && (job.op == Op.Get || job.op == Op.Count)
+    let header = ipc.response(ok, if send { data.len() } else { 0 })
+    if stdio.write_out(&header).is_err() || send && stdio.write_out(data).is_err() { os.exit(1) }
+}
+
+// SQLite operations are fully synchronous. Keep its large parser and
+// execution engine outside the socket executor.
+#[thread]
+fn sqlite_worker() {
+    let start = thread.qget<Start>()
+    run_local(&start)
+}
+
+async fn main() {
+    var flag: [u8; 16] = [0; 16]
+    let n = env.arg(1, &mut flag).unwrap_or(0)
+    if env.count() != 2 || !str.eq(&flag[0..n], "--serve") {
+        stdio.err("rift-database is the private worker started by Rift for a configured instance database.\n")
+        os.exit(2)
+    }
+    var header: [u8; 4] = [0; 4]
+    if !exact(&mut header) { os.exit(1) }
+    let len = bytes.get_u32be(&header, 0) as usize
+    var buf: [u8; ipc.HELLO] = [0; ipc.HELLO]
+    if len == 0 || len > buf.len() || !exact(&mut buf[0..len]) { os.exit(1) }
+    let start = match ipc.unpack(&buf[0..len]) { Ok(s) => s, Err(_) => os.exit(1) }
+    if start.settings.backend == Backend.SQLite {
+        let worker = match thread.spawn(sqlite_worker) { Ok(t) => t, Err(_) => os.exit(1) }
+        thread.qput(start)
+        thread.join(worker)
+    } else { await run_remote(&start) }
+}

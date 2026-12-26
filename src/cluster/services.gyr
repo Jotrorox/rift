@@ -11,22 +11,24 @@ use managed
 use mem
 use os.clock
 use players
-use str
 
 const SERVICES: u8 = 5
 const EXPORT: u8 = 255
 const GAMES: usize = config.MAX_BACKENDS
+const SERVICE_ROW: usize = 15
+const HOST_USAGE: usize = 10
+const SERVICE_REPLY: usize = SERVICE_ROW * GAMES + HOST_USAGE
 
 // A role is zero, EXPORT or a one-based index into the sorted peer table.
 // Different proxies deliberately have different maps. They are static on
 // reload but are not part of replicated admission or the group identity.
-struct ServicePlan { roles: [u8; GAMES], wait_ms: u64 }
-const NO_SERVICES: ServicePlan = ServicePlan { roles: [0; GAMES], wait_ms: 120000 }
+struct ServicePlan { roles: [u8; GAMES], controllers: [u8; GAMES], wait_ms: u64 }
+const NO_SERVICES: ServicePlan = ServicePlan { roles: [0; GAMES], controllers: [0; GAMES], wait_ms: 120000 }
 
 fn read_services(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     let v = lua.get_field(m, t, "services")?
     if let HostValue.Nil = v { return Ok(true) }
-    let allowed: [&[u8]; 3] = ["exports", "owners", "wait_timeout_ms"]
+    let allowed: [&[u8]; 5] = ["exports", "owners", "groups", "wait_timeout_ms", "capacity"]
     if !bus.fields(m, v, &allowed, "cluster.services")? { return Ok(false) }
     match lua.get_field(m, v, "wait_timeout_ms")? {
         HostValue.Nil => {}
@@ -37,8 +39,12 @@ fn read_services(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         _ => return Ok(bad("service wait_timeout_ms must be an integer")),
     }
     for i in 0..config.NBACKENDS {
-        if managed.candidate_export(i) { NEXT.services.roles[i] = EXPORT }
+        if managed.candidate_export(i) {
+            if service_witness(NEXT.id) { return Ok(bad("a witness cannot own a game service")) }
+            NEXT.services.roles[i] = EXPORT
+        }
     }
+    if !read_group_exports(m, v)? { return Ok(false) }
     let owners = lua.get_field(m, v, "owners")?
     if let HostValue.Nil = owners { return Ok(true) }
     var at = HostValue.Nil
@@ -55,10 +61,11 @@ fn read_services(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
                 return Ok(bad("a delegated destination must use private or loopback addresses"))
             }
         }
-        for j in 0..NEXT.members.len() {
-            if str.eq(who, &NEXT.members[j].name) { NEXT.services.roles[i] = (j + 1) as u8 }
+        let owner = match service_peer(who) {
+            Some(p) => p,
+            None => return Ok(bad("service owner must name a configured remote game peer")),
         }
-        if NEXT.services.roles[i] == 0 { return Ok(bad("service owner must name a configured remote peer")) }
+        NEXT.services.roles[i] = (owner + 1) as u8
     }
     Ok(true)
 }
@@ -74,10 +81,11 @@ struct Lease {
     epoch: u64,
     until: u64,
     holds: [managed.Demand; GAMES],
+    waiting: [usize; GAMES],
 }
 
 const NO_SUB: Subscription = Subscription { targets: [], sending: 0, acknowledged: 0, next: 0 }
-const NO_LEASE: Lease = Lease { epoch: 0, until: 0, holds: [managed.NO_DEMAND; GAMES] }
+const NO_LEASE: Lease = Lease { epoch: 0, until: 0, holds: [managed.NO_DEMAND; GAMES], waiting: [0; GAMES] }
 static var REQUESTED: [Subscription; bus.PEERS] = [NO_SUB; bus.PEERS]
 static var LEASES: [Lease; bus.PEERS] = [NO_LEASE; bus.PEERS]
 static var EXPORTED: [usize; ..GAMES] = []
@@ -98,7 +106,7 @@ fn start_services() {
 
 fn services_due(peer: usize) -> bool {
     let s = &REQUESTED[peer]
-    s.targets.len() > 0 && (s.acknowledged != managed.demand_version(peer) || clock.monotonic_us() >= s.next)
+    s.targets.len() > 0 && serving_peer(peer) && (s.acknowledged != managed.demand_version(peer) || clock.monotonic_us() >= s.next)
 }
 
 fn services_lost(peer: usize) {
@@ -106,19 +114,22 @@ fn services_lost(peer: usize) {
     for i in &REQUESTED[peer].targets { managed.service_lost(i) }
 }
 
-// Each row has a length-prefixed backend name, total reservations (joined
-// and pending) and joined players. Names allow different local slot orders.
+// A length-prefixed backend name, pending + joined, joined, queue depth,
+// one optional lifecycle operation, and the placement contract. A mismatch
+// can never redirect a client or trigger a launch on the wrong host.
 fn encode_services(peer: usize, out: &mut mem.Buffer<u8>) -> bool {
     REQUESTED[peer].sending = managed.demand_version(peer)
-    var counts: [u8; 4] = [0; 4]
+    var counts: [u8; 7] = [0; 7]
     for i in &REQUESTED[peer].targets {
         let name = &config.BACKENDS[i].name
         let d = managed.demand(i)
         let size: [u8; 1] = [name.len() as u8]
         bytes.set_u16be(&mut counts, 0, d.reservations as u16)
         bytes.set_u16be(&mut counts, 2, d.players as u16)
+        bytes.set_u16be(&mut counts, 4, managed.service_waiting(i) as u16)
+        counts[6] = managed.send_operation(i)
         if mem.try_extend(out, &size).is_err() || mem.try_extend(out, name).is_err() ||
-            mem.try_extend(out, &counts).is_err() { return false }
+            mem.try_extend(out, &counts).is_err() || mem.try_extend(out, managed.service_contract(i)).is_err() { return false }
     }
     true
 }
@@ -126,55 +137,145 @@ fn encode_services(peer: usize, out: &mut mem.Buffer<u8>) -> bool {
 // One in-flight RPC per route. A response covers exactly the snapshot
 // encoded before that call and can never acknowledge a concurrent login.
 fn confirm_services(peer: usize, sent: u64, status: &[u8]) -> bool {
+    if !serving_peer(peer) { services_lost(peer); return true }
     let s = &mut REQUESTED[peer]
-    if status.len() != s.targets.len() { return false }
-    for code in status { if code < managed.UNEXPORTED || code > managed.SERVING { return false } }
-    for j in 0..s.targets.len() { managed.service_reply(s.targets[j], s.sending, sent / 1000, status[j]) }
+    let end = s.targets.len() * SERVICE_ROW
+    if status.len() != end + HOST_USAGE { return false }
+    let usage = managed.HostUsage {
+        instances: status[end] as usize, instance_limit: status[end + 1] as usize,
+        allocated_mb: bytes.get_u32be(status, end + 2) as usize, memory_limit_mb: bytes.get_u32be(status, end + 6) as usize,
+    }
+    if usage.instances > GAMES || usage.instance_limit > GAMES || usage.allocated_mb > managed.MAX_HOST_MB ||
+        usage.memory_limit_mb > managed.MAX_HOST_MB { return false }
+    for j in 0..s.targets.len() {
+        let pos = j * SERVICE_ROW
+        let total = bytes.get_u32be(status, pos + 3) as usize
+        let joined = bytes.get_u32be(status, pos + 7) as usize
+        if status[pos] < managed.UNEXPORTED || status[pos] > managed.VACANT || status[pos + 1] > 15 ||
+            status[pos + 2] > 2 || total > bus.PEERS * players.MAX || joined > total ||
+            bytes.get_u32be(status, pos + 11) as usize > bus.PEERS * players.MAX { return false }
+    }
+    for j in 0..s.targets.len() {
+        let pos = j * SERVICE_ROW
+        let others = managed.Demand {
+            reservations: bytes.get_u32be(status, pos + 3) as usize,
+            players: bytes.get_u32be(status, pos + 7) as usize,
+        }
+        let waiting = bytes.get_u32be(status, pos + 11) as usize
+        managed.service_usage(s.targets[j], usage)
+        managed.service_reply(s.targets[j], s.sending, sent / 1000, status[pos], status[pos + 1], others, waiting, status[pos + 2])
+    }
     s.acknowledged = s.sending
     s.next = sent + 500000
     true
 }
 
+fn replace_waiting(peer: usize, waiting: &[usize; GAMES]) {
+    let lease = &mut LEASES[peer]
+    for j in 0..config.NBACKENDS {
+        if lease.waiting[j] == waiting[j] { continue }
+        managed.replace_waiting(j, lease.waiting[j], waiting[j])
+        lease.waiting[j] = waiting[j]
+    }
+}
+
 // Validate the complete bounded snapshot before changing any hold.
 // A denied or unknown name has an explicit negative response, preserving
 // the authenticated peer link and unrelated services on that connection.
-fn receive_services(peer: usize, data: &[u8], reply: &mut [u8; ..GAMES]) -> bool {
-    if REMOTE_EPOCH[peer] == 0 || data.len() == 0 || data.len() > 37 * GAMES { return false }
+fn receive_services(peer: usize, data: &[u8], reply: &mut [u8; ..SERVICE_REPLY]) -> bool {
+    if REMOTE_EPOCH[peer] == 0 || data.len() == 0 || data.len() > 72 * GAMES { return false }
     var order: [usize; ..GAMES] = []
     var next: [managed.Demand; GAMES] = [managed.NO_DEMAND; GAMES]
     var seen: [bool; GAMES] = [false; GAMES]
+    var ops: [u8; GAMES] = [0; GAMES]
+    var waiting: [usize; GAMES] = [0; GAMES]
     var at: usize = 0
     var playing: usize = 0
     var pending: usize = 0
+    var queued: usize = 0
     while at < data.len() {
         let size = data[at] as usize
         at += 1
-        if size == 0 || size > 32 || order.len() == GAMES || at + size + 4 > data.len() { return false }
+        if size == 0 || size > 32 || order.len() == GAMES || at + size + 39 > data.len() { return false }
         let name = &data[at..at + size]
         if !bus.valid_name(name) { return false }
         at += size
         let total = bytes.get_u16be(data, at) as usize
         let joined = bytes.get_u16be(data, at + 2) as usize
-        at += 4
-        if joined > total || total > players.MAX { return false }
+        let depth = bytes.get_u16be(data, at + 4) as usize
+        let code = data[at + 6]
+        let contract = &data[at + 7..at + 39]
+        at += 39
+        if joined > total || total > players.MAX || depth > players.MAX || code > managed.OP_RESUME { return false }
         playing += joined
         pending += total - joined
         if playing > players.MAX || pending > players.MAX { return false }
         let i = config.backend(name).unwrap_or(config.NONE)
-        if i >= GAMES || LIVE.services.roles[i] != EXPORT {
+        if !serving_peer(peer) || i >= GAMES || LIVE.services.roles[i] != EXPORT || !equal_bytes(contract, managed.service_contract(i)) {
             order.push(config.NONE)
             continue
         }
         if seen[i] { return false }
         seen[i] = true
+        if depth > 0 {
+            let base = managed.group_base(i)
+            if !managed.distributed(i) || waiting[base] != 0 && waiting[base] != depth { return false }
+            if waiting[base] == 0 { queued += depth }
+            if queued > players.MAX { return false }
+            waiting[base] = depth
+        }
+        ops[i] = code
         next[i] = managed.Demand { reservations: total, players: joined }
         order.push(i)
     }
+    var summary: [u8; HOST_USAGE] = [0; HOST_USAGE]
+    if !serving_peer(peer) {
+        // A brief asymmetric reconnect must not revoke live holds.
+        var denied: [u8; SERVICE_ROW] = [0; SERVICE_ROW]
+        denied[0] = managed.UNEXPORTED
+        for _ in 0..order.len() { reply.extend(&denied) }
+        reply.extend(&summary)
+        return true
+    }
     let lease = &mut LEASES[peer]
     for i in &EXPORTED { lease.holds[i] = managed.renew_service(i, lease.holds[i], next[i]) }
+    replace_waiting(peer, &waiting)
     lease.epoch = REMOTE_EPOCH[peer]
     lease.until = clock.monotonic_us() + managed.SERVICE_LEASE_MS * 1000
-    for i in &order { reply.push(managed.service_status(i)) }
+    // Complete all changes before reporting availability. Registering
+    // one slot may consume headroom needed by another row in this reply.
+    for i in &order {
+        if i != config.NONE && ops[i] != 0 {
+            ops[i] = if controlled_by(i, peer) && managed.apply_operation(i, ops[i]) { 1 } else { 2 }
+        }
+    }
+    var shared_group = false
+    for i in &order {
+        var row: [u8; SERVICE_ROW] = [0; SERVICE_ROW]
+        if i == config.NONE { row[0] = managed.UNEXPORTED; reply.extend(&row); continue }
+        if managed.distributed(i) { shared_group = true }
+        row[2] = ops[i]
+        row[0] = managed.service_status(i)
+        if managed.slot_active(i) { row[1] |= managed.ACTIVE_SLOT }
+        if controlled_by(i, peer) { row[1] |= managed.MAY_CONTROL }
+        if lease.holds[i].reservations >= next[i].reservations { row[1] |= managed.GRANTED }
+        if managed.slot_paused(i) { row[1] |= managed.PAUSED }
+        let d = managed.demand(i)
+        bytes.set_u32be(&mut row, 3, (d.reservations - lease.holds[i].reservations) as u32)
+        bytes.set_u32be(&mut row, 7, (d.players - lease.holds[i].players) as u32)
+        bytes.set_u32be(&mut row, 11, (managed.waiting_total(i) - lease.waiting[managed.group_base(i)]) as u32)
+        reply.extend(&row)
+    }
+    // Send one host-wide load report regardless of the number of slots.
+    // Only peers with a matching group need this scheduling information.
+    if shared_group {
+        let u = managed.host_usage()
+        summary[0] = u.instances as u8
+        summary[1] = u.instance_limit as u8
+        bytes.set_u32be(&mut summary, 2, u.allocated_mb as u32)
+        bytes.set_u32be(&mut summary, 6, u.memory_limit_mb as u32)
+    }
+    reply.extend(&summary)
     true
 }
 
@@ -182,6 +283,7 @@ fn forget_services(peer: usize) {
     let lease = &mut LEASES[peer]
     if lease.until == 0 { return }
     for i in &EXPORTED { lease.holds[i] = managed.renew_service(i, lease.holds[i], managed.NO_DEMAND) }
+    replace_waiting(peer, &[0; GAMES])
     lease.until = 0
     lease.epoch = 0
 }
@@ -204,7 +306,7 @@ fn expire_services() {
 
 fn services_draining() -> bool {
     for peer in 0..LIVE.members.len() {
-        if LINKS[peer].outbound && REQUESTED[peer].acknowledged != managed.demand_version(peer) { return true }
+        if serving_peer(peer) && LINKS[peer].outbound && REQUESTED[peer].acknowledged != managed.demand_version(peer) { return true }
         for i in &EXPORTED { if LEASES[peer].holds[i].reservations != 0 { return true } }
     }
     false
@@ -221,6 +323,13 @@ fn service_json(out: &mut [u8; >..]) {
         let owner = if role == EXPORT { &LIVE.name } else { &LIVE.members[role as usize - 1].name }
         let d = managed.demand(i)
         fmt.push(out, "{{\"name\":\"{}\",\"owner\":\"{}\",\"status\":\"{}\",", &config.BACKENDS[i].name, owner, managed.service_label(i))
+        if managed.distributed(i) {
+            let total = managed.total_demand(i)
+            fmt.push(out, "\"group\":\"{}\",\"active\":{},\"paused\":{},\"can_control\":{},", &managed.group_name(i),
+                managed.slot_active(i), managed.slot_paused(i), managed.can_control(i))
+            fmt.push(out, "\"owner_players\":{},\"owner_reservations\":{},\"operation\":\"{}\",\"result\":\"{}\",",
+                total.players, total.reservations, managed.operation_name(i), managed.operation_status(i))
+        }
         fmt.push(out, "\"players\":{},\"reservations\":{}}}", d.players, d.reservations)
     }
     out.push(b']')

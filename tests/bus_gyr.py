@@ -9,7 +9,7 @@ certificates, keys and tokens belong to this temporary test network.
 """
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import errno
 import http.client
@@ -324,6 +324,9 @@ async def broker(node):
 
     async with node.client("RIFT_TEST_SERVICE") as operator:
         assert await service(operator, "rift.players.list") == []
+        # The wildcard for live players does not expose retained IPs.
+        for subject in ("lookup", "search", "set_language"):
+            failure(await request(operator, "rift.players." + subject, b'{}'), 1)
         assert await service(operator, "rift.network.player", {"player": "absent"}) is None
         assert (await service(operator, "rift.network.servers"))[0]["name"] == "lobby"
         assert isinstance(await service(operator, "rift.perms.revision"), int)
@@ -510,6 +513,30 @@ async def retained(node, contender):
     node.check(source, True)
 
 
+async def directory(node):
+    from proxy import Backend, Player
+
+    with closing(Backend("lobby")) as backend:
+        source = node.source(backend=backend.port).replace(
+            '"rift.perms.>", "rift.players.>"',
+            '"rift.players.lookup", "rift.players.search", "rift.players.set_language"')
+        node.start(source)
+        with closing(Player(node.game, "Alice", 774)) as player:
+            assert player.where() == "lobby"
+            async with node.client("RIFT_TEST_SERVICE") as operator:
+                target = {"target": "Alice"}
+                entry = await service(operator, "rift.players.lookup", target)
+                assert entry["online"] and entry["last_ip"] == HOST
+                assert await service(operator, "rift.players.search", {"prefix": "aL"}) == [entry]
+                await service(operator, "rift.players.search", {"limit": 101}, ok=False)
+                await service(operator, "rift.players.set_language", target, ok=False)
+                assert await service(operator, "rift.players.set_language", dict(target, language="nl_NL"))
+                assert (await service(operator, "rift.players.lookup", target))["language"] == "nl_NL"
+                assert await service(operator, "rift.players.set_language", dict(target, language=None))
+                assert (await service(operator, "rift.players.lookup", target))["language"] is None
+                assert await service(operator, "rift.players.lookup", {"target": "Nobody"}) is None
+
+
 def binary_argument():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("rift"))
@@ -520,6 +547,8 @@ def main():
     binary = binary_argument()
     with network(binary, ["solo"]) as nodes:
         asyncio.run(asyncio.wait_for(broker(nodes[0]), 40))
+    with network(binary, ["solo"]) as nodes:
+        asyncio.run(asyncio.wait_for(directory(nodes[0]), 30))
     with network(binary, ["solo", "second"]) as nodes:
         asyncio.run(asyncio.wait_for(retained(*nodes), 45))
     print("ok broker TLS, ACLs, groups, binary payloads, Lua and QUIC requests, control, reload and retained streams")

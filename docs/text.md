@@ -132,10 +132,39 @@ Built-in names include `heading`, `good`, `bad`, `muted`, `accent`,
 - `rift.text.render(value, language)` resolves the text to a component table.
 - `rift.text.plain(value, language)` extracts the visible literal text.
 - `rift.text.to_legacy(value, language)` produces a string with `§` codes.
+- `rift.text.to_mini(value, language)` returns a Mini markup string, also
+  available to components through `text.to-mini`.
 
 The optional language selects a catalogue. These functions use the current
 active configuration. Vanilla `translate` components require client language
 files, so plain conversion uses their `fallback` or key.
+
+### Exporting Mini markup
+
+The exported string contains balanced tags and has no `mini:` prefix. Pass it
+to `rift.mini` to display it again. Rift escapes literal `<` characters
+and backslashes so player input cannot introduce new tags.
+
+```lua
+local t = rift.text
+local markup = t.to_mini({ text = "<guest>", color = "gold" })
+assert(markup == "<gold>\\<guest></gold>")
+assert(t.plain(rift.mini(markup)) == "<guest>")
+```
+
+Conversion resolves messages and theme styles first. Gradients become
+individual colors. The result preserves inherited colors, enabled and
+disabled decorations, fonts, insertion strings, supported click actions
+and plain text tooltips. Quoted tag arguments escape backslashes and their
+delimiting quote.
+
+Client translation keys use the fallback or key, key bindings and selectors
+use their names, and scores use an explicit value when present. Tooltip
+styles, item and entity hovers, unsupported click actions, shadows and
+client-only objects have no Mini representation. Keep the component table
+when those fields matter. Conversion rejects malformed markup, invalid
+language tags, generated tags longer than 4096 bytes inside the brackets
+and output exceeding 32767 UTF-8 bytes.
 
 ## Titles, action bars and boss bars
 

@@ -10,6 +10,7 @@ use mem
 use network
 use os.clock
 use permissions
+use history
 use players
 use policy
 use presentation
@@ -34,6 +35,7 @@ fn joined(p: &mut Player, lease: Reservation, t: &translate.Route, first: bool) 
         permissions.world(&p.name, "", "")
     }
     players.joined(p.slot, to)
+    history.seen(p.slot)
     cluster.joined(p.slot, to)
     let _ = queue.leave(p.slot)
     bus.player(if first { "join" } else { "switch" }, &p.name, &auth.dashed(&p.uuid), &config.BACKENDS[to].name)
@@ -41,22 +43,26 @@ fn joined(p: &mut Player, lease: Reservation, t: &translate.Route, first: bool) 
 }
 
 async fn initial(p: &mut Player, c: &mut Link, t: &mut translate.Route, body: &mut mem.Buffer<u8>,
-    props: &mem.Buffer<u8>, target: usize, override: bool) -> Result<Link, Failure> {
+    target: usize, override: bool) -> Result<Link, Failure> {
     let options = policy.order(target, true, override)
     reason(p, "There is no available server.")
     for i in 0..options.len() {
         let candidate = options[i]
         if !access(p, candidate) { continue }
-        let to = match managed.choose(candidate) { Some(j) => j, None => continue }
-        match await attach(p, Some(c), t, props, body, to) {
-            Ok((b, lease)) => {
-                joined(p, lease, t, true)
-                if p.protocol < 764 { p.phase = Phase.Play }
-                if config.ON_JOIN { let _ = await script.hook(script.Ask.Join, p.slot, to, "") }
-                return Ok(b)
+        var tried: u64 = 0
+        while let Some(to) = managed.choose_except(candidate, tried) {
+            tried |= 1 << (to as u64)
+            match await attach(p, Some(c), t, body, to) {
+                Ok((b, lease)) => {
+                    joined(p, lease, t, true)
+                    if p.protocol < 764 { p.phase = Phase.Play }
+                    if config.ON_JOIN { let _ = await script.hook(script.Ask.Join, p.slot, to, "") }
+                    return Ok(b)
+                }
+                Err(Failure.NoSeat) => {}
+                Err(Failure.Retry) => break,
+                Err(e) => return Err(e),
             }
-            Err(Failure.Retry) => {}
-            Err(e) => return Err(e),
         }
     }
     Err(Failure.Retry)
@@ -64,7 +70,7 @@ async fn initial(p: &mut Player, c: &mut Link, t: &mut translate.Route, body: &m
 
 // The old backend remains active throughout preflight. A transfer hook is
 // allowed to redirect, but never to bypass access or capacity on the target.
-async fn change(p: &mut Player, t: &mut translate.Route, props: &mem.Buffer<u8>,
+async fn change(p: &mut Player, t: &mut translate.Route,
     body: &mut mem.Buffer<u8>, options: &[usize], recovery: bool) -> Result<(Link, Reservation), Failure> {
     let at = players.SLOTS[p.slot].backend
     reason(p, "You cannot join this server.")
@@ -85,15 +91,19 @@ async fn change(p: &mut Player, t: &mut translate.Route, props: &mem.Buffer<u8>,
             if a.backend != config.NONE { candidate = a.backend }
             if !access(p, candidate) { continue }
         }
-        let to = match managed.choose(candidate) { Some(j) => j, None => continue }
-        if to == at {
-            reason(p, "You are already on this server.")
-            continue
-        }
-        match await attach(p, None, t, props, body, to) {
-            Ok(pair) => return Ok(pair),
-            Err(Failure.Retry) => {}
-            Err(e) => return Err(e),
+        var tried: u64 = 0
+        while let Some(to) = managed.choose_except(candidate, tried) {
+            tried |= 1 << (to as u64)
+            if to == at {
+                reason(p, "You are already on this server.")
+                break
+            }
+            match await attach(p, None, t, body, to) {
+                Ok(pair) => return Ok(pair),
+                Err(Failure.NoSeat) => {}
+                Err(Failure.Retry) => break,
+                Err(e) => return Err(e),
+            }
         }
     }
     Err(Failure.Retry)
@@ -102,7 +112,7 @@ async fn change(p: &mut Player, t: &mut translate.Route, props: &mem.Buffer<u8>,
 // Preserve the original disconnect component until a recovery actually
 // succeeds. A backend policy refusal during preflight never tries the next hub.
 async fn recover(p: &mut Player, c: &mut Link, t: &mut translate.Route,
-    props: &mem.Buffer<u8>, body: &mut mem.Buffer<u8>, flow: Flow) -> Result<Link, Failure> {
+    body: &mut mem.Buffer<u8>, flow: Flow) -> Result<Link, Failure> {
     let at = players.SLOTS[p.slot].backend
     var choices = policy.order(at, false, false)
     var original = mem.empty<u8>()
@@ -132,7 +142,7 @@ async fn recover(p: &mut Player, c: &mut Link, t: &mut translate.Route,
         }
     }
     if !in_play(p) { choices.clear() }
-    let result = await change(p, t, props, body, &choices, true)
+    let result = await change(p, t, body, &choices, true)
     match result {
         Ok((b, lease)) => {
             joined(p, lease, t, false)
@@ -212,19 +222,23 @@ async fn handover(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.
     entered(p, c).is_ok()
 }
 
-async fn admitted(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &mem.Buffer<u8>,
+async fn admitted(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>,
     destination: usize, routed: bool) {
     var target = destination
     var override = routed
     if config.ON_LOGIN {
-        let a = await script.login(question(p, script.Ask.Login), target)
+        // Release policy capacity and the reserved identity immediately
+        // when a client leaves while a remote check is still outstanding.
+        let a = select {
+            answer = script.login(p.slot, target) => answer,
+            _ = login_ended(c) => return,
+        }
         if a.failed { return await kick(p, c, "login.hook", "The proxy could not check your login.") }
         if a.text.len() > 0 { return await kick(p, c, "", &a.text) }
         if a.backend != config.NONE { target = a.backend; override = true }
     }
-    if config.ONLINE { presentation.profile(p.slot, mem.values(props)) }
     var t = translate.route(p.protocol)
-    var b = match await initial(p, c, &mut t, body, props, target, override) {
+    var b = match await initial(p, c, &mut t, body, target, override) {
         Ok(b) => b,
         Err(Failure.Gone) => { t.close(); return }
         Err(_) => { t.close(); return await kick(p, c, "", &p.failure) }
@@ -234,7 +248,7 @@ async fn admitted(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props
         if let Flow.Close = flow { break }
         var fresh = translate.route(p.protocol)
         let old = players.SLOTS[p.slot].backend
-        match await replacement(p, c, &mut b, &mut t, &mut fresh, props, body, flow) {
+        match await replacement(p, c, &mut b, &mut t, &mut fresh, body, flow) {
             Ok(next) => {
                 b.close()
                 b = next

@@ -177,12 +177,31 @@ fn fade_spec(name: &[u8], args: &[u8]) -> Option<Fade> {
     if f.stops.len() < 2 { None } else { Some(f) }
 }
 
+fn finish_run(d: &mut Drawing, style: Style, begin: usize) {
+    if begin == d.words.len() { return }
+    d.runs.push(Run { style: style, words: Part { start: begin, to: d.words.len() } })
+    if style.fade != 0 { d.fades[style.fade - 1].size += utf8.count(&d.words[begin..d.words.len()]).unwrap_or(0) }
+}
+
 fn add_run(d: &mut Drawing, style: Style, value: &[u8]) {
-    if value.len() == 0 { return }
     let begin = d.words.len()
     d.words.extend(value)
-    d.runs.push(Run { style: style, words: Part { start: begin, to: d.words.len() } })
-    if style.fade != 0 { d.fades[style.fade - 1].size += utf8.count(value).unwrap_or(0) }
+    finish_run(d, style, begin)
+}
+
+// Keep a literal containing many escaped brackets in one run. Otherwise
+// each bracket repeats the entire style, including click and hover data,
+// and even a short exported message can overflow the JSON component tape.
+fn escaped_run(d: &mut Drawing, style: Style, text: &[u8], at: usize) -> usize {
+    let begin = d.words.len()
+    var i = at
+    while i < text.len() && text[i] != b'<' {
+        if text[i] == 92 && i + 1 < text.len() && (text[i + 1] == 92 || text[i + 1] == b'<') { i += 1 }
+        d.words.push(text[i])
+        i += 1
+    }
+    finish_run(d, style, begin)
+    i
 }
 
 fn legacy(d: &mut Drawing, text: &[u8]) {
@@ -249,15 +268,49 @@ fn unquoted(s: &[u8]) -> &[u8] {
     s
 }
 
-fn permitted_click(s: &[u8]) -> bool {
-    let i = match str.find(s, b':') { Some(k) => k, None => return false }
-    let action = &s[0..i]
-    let v = unquoted(&s[i + 1..s.len()])
-    if v.len() == 0 || v.len() > 2048 { return false }
-    for c in v { if c < 32 || c == 127 { return false } }
+fn tag_escape(s: &[u8], i: usize, q: u8) -> bool {
+    q != 0 && s[i] == 92 && i + 1 < s.len() && (s[i + 1] == q || s[i + 1] == 92)
+}
+
+// Decode only the quote that delimits the argument and doubled slashes.
+// Leave other backslashes alone, including those in literal paths.
+fn quote_argument(out: &mut [u8; >..], arg: &[u8]) {
+    let s = unquoted(arg)
+    if s.len() == arg.len() { quote(out, s); return }
+    out.push(b'"')
+    var start: usize = 0
+    var i: usize = 0
+    while i < s.len() {
+        if tag_escape(s, i, arg[0]) {
+            wire.put_escaped(out, &s[start..i])
+            i += 1
+            start = i
+        }
+        i += 1
+    }
+    wire.put_escaped(out, &s[start..s.len()])
+    out.push(b'"')
+}
+
+fn click_target(action: &[u8], v: &[u8], q: u8 = 0) -> bool {
+    var n = v.len()
+    var i: usize = 0
+    while i < v.len() {
+        if v[i] < 32 || v[i] == 127 { return false }
+        if tag_escape(v, i, q) { n -= 1; i += 1 }
+        i += 1
+    }
+    if n == 0 || n > 2048 { return false }
     if equal(action, "open_url") { return str.starts_with(v, "https://") || str.starts_with(v, "http://") }
     if equal(action, "run_command") { return v[0] == b'/' }
     equal(action, "suggest_command") || equal(action, "copy_to_clipboard")
+}
+
+fn permitted_click(s: &[u8]) -> bool {
+    let i = match str.find(s, b':') { Some(k) => k, None => return false }
+    let arg = &s[i + 1..s.len()]
+    let v = unquoted(arg)
+    click_target(&s[0..i], v, if v.len() == arg.len() { 0 } else { arg[0] })
 }
 
 fn tag_match(open: &[u8], close: &[u8]) -> bool {
@@ -281,8 +334,8 @@ fn mini(d: &mut Drawing, cfg: &Settings, text: &[u8]) -> bool {
         i += 1
         if c == 92 && i < text.len() && (text[i] == 92 || text[i] == b'<') {
             add_run(d, style, &text[start..at])
+            i = escaped_run(d, style, text, at)
             start = i
-            i += 1
             continue
         }
         if c != b'<' { continue }
@@ -389,7 +442,7 @@ fn json_style(out: &mut [u8; >..], s: &Style, source: &[u8], protocol: i32) {
         let click = &source[s.click.start..s.click.to]
         let split = str.find(click, b':').unwrap_or(0)
         let action = &click[0..split]
-        let value = unquoted(&click[split + 1..click.len()])
+        let value = &click[split + 1..click.len()]
         if protocol >= 573 || !equal(action, "copy_to_clipboard") {
             out.extend(if protocol >= 770 { ",\"click_event\":{\"action\":" } else { ",\"clickEvent\":{\"action\":" })
             quote(out, action)
@@ -400,7 +453,7 @@ fn json_style(out: &mut [u8; >..], s: &Style, source: &[u8], protocol: i32) {
             } else {
                 out.extend(",\"command\":")
             }
-            quote(out, value)
+            quote_argument(out, value)
             out.push(b'}')
         }
     }
@@ -412,16 +465,16 @@ fn json_style(out: &mut [u8; >..], s: &Style, source: &[u8], protocol: i32) {
         } else {
             out.extend(",\"hoverEvent\":{\"action\":\"show_text\",\"value\":")
         }
-        quote(out, unquoted(&source[s.hover.start..s.hover.to]))
+        quote_argument(out, &source[s.hover.start..s.hover.to])
         out.push(b'}')
     }
     if s.insert.to != 0 {
         out.extend(",\"insertion\":")
-        quote(out, unquoted(&source[s.insert.start..s.insert.to]))
+        quote_argument(out, &source[s.insert.start..s.insert.to])
     }
     if s.font.to != 0 && protocol >= 735 {
         out.extend(",\"font\":")
-        quote(out, unquoted(&source[s.font.start..s.font.to]))
+        quote_argument(out, &source[s.font.start..s.font.to])
     }
 }
 

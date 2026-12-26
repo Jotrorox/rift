@@ -12,9 +12,10 @@ use os.file
 use os.path
 use os.sys
 use str
+use s3
 use wire
 
-enum Job { Idle, Backup, Restore }
+enum Job { Idle, Backup, Restore, Download, Upload, Refresh }
 struct BackupPolicy {
     directory: [u8; ..1024],
     keep: usize,
@@ -38,9 +39,11 @@ static var CATALOG: [[Snapshot; ..KEEP_MAX]; MAX] = [[]; MAX]
 fn check_backups(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
     let t = lua.get_field(m, root, "backups")?
     NEXT_BACKUP = NO_BACKUPS
+    NEXT_S3 = s3.NONE
     let d = &mut NEXT_BACKUP
     if !missing(t) {
-        fields(m, t, "directory keep interval_ms max_bytes max_files")?
+        fields(m, t, "directory keep interval_ms max_bytes max_files s3")?
+        s3_settings(m, lua.get_field(m, t, "s3")?)?
         d.directory = resolved(&value(m, t, "directory", "backups")?)?
         if d.directory.len() > 900 { return Err(invalid("backup path exceeds 900 bytes", "")) }
         d.keep = count(m, t, "keep", 7, 1, KEEP_MAX)?
@@ -70,7 +73,7 @@ fn check_backups(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
             }
         }
     }
-    if CONFIGURED && (!str.eq(&d.directory, &BACKUP.directory) || d.keep != BACKUP.keep || d.interval != BACKUP.interval ||
+    if CONFIGURED && (!s3.same(&NEXT_S3, &S3) || !str.eq(&d.directory, &BACKUP.directory) || d.keep != BACKUP.keep || d.interval != BACKUP.interval ||
         d.bytes != BACKUP.bytes || d.files != BACKUP.files) {
         return Err(invalid("changing backups requires a restart", ""))
     }
@@ -83,6 +86,9 @@ fn job_name(i: usize) -> &[u8] {
         Job.Idle => "idle",
         Job.Backup => "backup",
         Job.Restore => "restore",
+        Job.Download => "download",
+        Job.Upload => "upload",
+        Job.Refresh => "refresh",
     }
 }
 
@@ -112,7 +118,9 @@ pub fn backups(name: &[u8], out: &mut [u8; >..]) -> bool {
             if j != 0 { out.push(b',') }
             fmt.push(out, "{{\"id\":\"{}\",\"created\":{},\"bytes\":{},\"files\":{}}}", entry.id, entry.id / 1000, entry.size, entry.files)
         }
-        out.extend("]}")
+        out.push(b']')
+        cloud_json(i, out)
+        out.push(b'}')
     }
     out.extend("]}")
     true
@@ -130,6 +138,10 @@ fn backup_request(i: usize, restore: bool, which: &[u8], out: &mut [u8; >..]) ->
     if JOB != Job.Idle { return reject(out, "A backup or restore is already in progress.") }
     if !backup_eligible(i) { return reject(out, "Stop the persistent server and verify its ownership marker first.") }
     if !port_free(i) { return reject(out, "The server port is occupied.") }
+    let (verb, arg) = str.split_once(which, b' ').unwrap_or((which, ""))
+    if restore && config.equal(verb, "s3") { return remote_request(i, Job.Download, arg, out) }
+    if !restore && config.equal(verb, "upload") { return remote_request(i, Job.Upload, arg, out) }
+    if !restore && config.equal(which, "refresh") { return remote_request(i, Job.Refresh, "", out) }
     if restore {
         if CATALOG[i].len() == 0 { return reject(out, "No backup available for this server.") }
         if which.len() == 0 || str.eq(which, "latest") {
@@ -215,14 +227,21 @@ async fn backup_worker() {
         }
         if JOB == Job.Idle { await timer.after(50.ms()); continue }
         let i = OWNER
-        let result = if JOB == Job.Backup { await take_snapshot(i, now) } else { await restore_snapshot(i, REQUESTED) }
+        let result = match JOB {
+            Job.Backup => await take_snapshot(i, now),
+            Job.Restore => await restore_snapshot(i, REQUESTED),
+            Job.Upload => await mirror(i, REQUESTED, true),
+            Job.Refresh => await refresh_cloud(i, 0),
+            Job.Download => await restore_cloud(i, REQUESTED),
+            Job.Idle => Err(INVALID),
+        }
         if let Err(e) = result {
             let reason = if e.code == sys.E2BIG { "configured size or entry limit exceeded" } else if e.code == sys.EIO { "snapshot verification or file I/O failed" } else if e.code == sys.EINVAL { "unsupported file, unsafe path or wrong snapshot identity" } else { os.strerror(e) }
             let text = fmt.text(n = 192, "{} failed: {}", job_name(i), reason)
-            backup_error(i, text.bytes())
-            DUE[i] = now + 900000
+            if BACKUP_ERRORS[i].len() == 0 { backup_error(i, text.bytes()) }
+            if JOB == Job.Backup { DUE[i] = now + 900000 }
         } else {
-            DUE[i] = clock.realtime_ns() / 1000000 + BACKUP.interval as u64
+            if JOB == Job.Backup { DUE[i] = clock.realtime_ns() / 1000000 + BACKUP.interval as u64 }
             fmt.eprintln("rift: {} complete for {}", job_name(i), &LIVE[i].name)
         }
         OWNER = config.NONE

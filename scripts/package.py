@@ -23,24 +23,46 @@ TARGETS = ("linux-x86_64", "linux-aarch64", "macos-aarch64", "windows-x86_64")
 FILES = (
     "README.md", "LICENSE", "THIRD_PARTY_NOTICES", "CHANGELOG.md", "SECURITY.md", "VERSION",
     "gyr.toml", "gyr.lock", "gyr.version", "Makefile",
-    "scripts/bootstrap-gyr", "scripts/check-docs.py", "scripts/package.py", "scripts/test.py", "scripts/verify-package.py",
+    "scripts/bootstrap-gyr", "scripts/prepare-std", "scripts/gyr-tls-ip.patch",
+    "scripts/check-docs.py", "scripts/package.py", "scripts/test.py", "scripts/verify-package.py",
+    "database/gyr.toml", "database/gyr.lock", "database/protocol/gyr.toml",
     "components/gyr.toml", "components/gyr.lock", "components/protocol/gyr.toml",
     "components/tests/guard.wat", "components/tests/guard.wasm",
     "components/tests/jobs.wat", "components/tests/jobs.wasm", "wit/rift-plugin.wit",
+    "java/gradlew", "java/gradlew.bat", "java/gradle/wrapper/gradle-wrapper.jar",
+    "java/gradle/wrapper/gradle-wrapper.properties", "java/settings.gradle.kts", "java/build.gradle.kts",
+    "adapters/pumpkin/Cargo.toml", "adapters/pumpkin/Cargo.lock",
+    "sdk/c/rift.h", "sdk/c/rift_plugin_defaults.c", "sdk/c/build.sh",
+    "sdk/go/go.mod", "sdk/go/go.sum", "sdk/go/regenerate.sh", "sdk/go/Makefile",
+    "sdk/rust/Cargo.toml", "sdk/rust/Cargo.lock",
+    "examples/plugins/go/go.mod", "examples/plugins/go/go.sum",
+    "examples/plugins/rust/Cargo.toml", "examples/plugins/rust/Cargo.lock",
     "examples/Dockerfile", "examples/rift.service", "examples/rift.lua", "examples/admin.lua",
     "examples/online.lua", "examples/network.lua", "examples/permissions.lua", "examples/services.lua",
     "examples/managed.lua", "examples/messaging.lua", "examples/cluster/alpha.lua",
     "examples/cluster/bravo.lua", "examples/cluster/charlie.lua", "examples/cluster/lua/local_cluster.lua",
+    "examples/cluster/lua/game_hosts.lua",
+    "tests/dashboard/package.json", "tests/dashboard/package-lock.json", "tests/dashboard/check.cjs",
     "tests/minecraft_data.json", "tests/fixtures/protocols.xz",
     "tests/servers.json", "tests/requirements-quic.txt", "tests/fixtures/permissions/README.md",
     "tests/fixtures/README.md", "tests/fixtures/translate_registries.xz",
 )
 PATTERNS = (
     "docs/*.md", "src/**/*.gyr", "components/src/*.gyr", "components/protocol/src/*.gyr",
+    "database/src/**/*.gyr", "database/protocol/src/**/*.gyr",
+    "java/*/build.gradle.kts", "java/*/src/**/*.java", "java/*/src/*/resources/*.yml",
+    "java/*.md", "adapters/pumpkin/*.md", "adapters/pumpkin/src/**/*.rs", "adapters/pumpkin/examples/*.rs",
+    "sdk/*/*.md", "sdk/*/Makefile", "sdk/go/**/*.go", "sdk/go/**/*.s", "sdk/rust/src/**/*.rs", "sdk/rust/tests/*.rs",
+    "examples/plugins/*/Makefile", "examples/plugins/**/*.lua", "examples/plugins/**/*.md",
+    "examples/plugins/c/*.c", "examples/plugins/go/**/*.go", "examples/plugins/rust/src/**/*.rs",
     "src/web/*.js", "src/web/*.html", "src/web/*.css", "src/web/*.svg",
     "data/translation/*.nbt", "data/translation/*.bin", "data/translation/*.md", "tests/*.py", "tests/*.gyr",
-    "tests/fixtures/permissions/*.json", "wit/deps/**/*.wit",
+    "tests/fixtures/permissions/*.json", "tests/fixtures/guests/*.c",
+    "tests/fixtures/paper/*.java", "tests/fixtures/paper/plugin.yml", "wit/deps/**/*.wit",
 )
+
+
+EXECUTABLES = {"scripts/bootstrap-gyr", "scripts/prepare-std", "java/gradlew", "sdk/c/build.sh", "sdk/go/regenerate.sh"}
 
 
 def native():
@@ -66,8 +88,8 @@ def executable_target(path):
 
 
 def locked_inputs(paths):
-    """Keep the source archive rebuildable with the two shipped lock files."""
-    for root in (ROOT, ROOT / "components"):
+    """Keep the source archive rebuildable with all shipped lock files."""
+    for root in (ROOT, ROOT / "components", ROOT / "database"):
         with (root / "gyr.lock").open("rb") as stream:
             lock = tomllib.load(stream)
         if lock.get("version") != 1:
@@ -82,10 +104,10 @@ def locked_inputs(paths):
                 raise ValueError(f"compile-time input changed since the last Gyr build: {path}")
 
 
-def entries(target, binary, component):
+def entries(target, binary, component, database=None):
     if target != "source":
         suffix = ".exe" if target.startswith("windows") else ""
-        for name, path in (("rift", binary), ("rift-component", component)):
+        for name, path in (("rift", binary), ("rift-component", component), ("rift-database", database)):
             if not path or executable_target(path) != target:
                 raise ValueError(f"{name} must be a {target} executable")
             yield name + suffix, path, 0o755
@@ -96,7 +118,8 @@ def entries(target, binary, component):
     for path in sorted(paths):
         if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(ROOT):
             raise ValueError(f"invalid distribution input {path}")
-        yield path.relative_to(ROOT).as_posix(), path, 0o755 if path.name == "bootstrap-gyr" else 0o644
+        key = path.relative_to(ROOT).as_posix()
+        yield key, path, 0o755 if key in EXECUTABLES else 0o644
 
 
 def pack(stream, label, entries, windows):
@@ -123,6 +146,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--component", type=Path)
+    parser.add_argument("--database", type=Path)
     parser.add_argument("--host", choices=("native", "source", *TARGETS), default="native")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
@@ -139,7 +163,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.dist) as folder:
         tmp = Path(folder) / name
         with tmp.open("wb") as stream:
-            pack(stream, label, entries(target, args.binary, args.component), windows)
+            pack(stream, label, entries(target, args.binary, args.component, args.database), windows)
         with tmp.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         manifest = tmp.with_name(name + ".sha256")

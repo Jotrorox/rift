@@ -1,0 +1,2 @@
+// lstat rejects reparse points on Windows.
+pub const NOFOLLOW: i32 = 0

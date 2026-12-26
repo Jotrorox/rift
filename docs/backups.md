@@ -77,3 +77,86 @@ During installation Rift renames the old tree to `.rift-rollback-<name>` beside 
 Each `<repository>/<server>/<id>.rfb` is a self-contained, uncompressed archive. Its header binds it to the server name, template, backend address and resolved working directory. Keep those settings stable to use the snapshot. Its SHA-256 digest detects corruption. Keep the repository trusted and restrict write access to the operating account.
 
 Rift writes a temporary file, syncs and verifies it, then publishes it by rename. Only after publication does Rift prune older recognized snapshots for the same instance beyond `keep`. Removing a group member leaves archived files intact. Re-register it with the same identity and working directory to use its snapshots. If an abrupt shutdown leaves a `.rift-write-*` or `.rift-restore-*` staging path, examine it while Rift is stopped before cleaning it up.
+
+## Mirror snapshots to S3
+
+Add `s3` inside the `backups` table to mirror completed snapshots to an
+existing S3 bucket. Keep the local repository. Rift uses it to verify the
+archive before upload and to stage downloads before restoring them.
+
+```lua
+backups = {
+    directory = "backups",
+    keep = 7,
+    s3 = {
+        bucket = "my-rift-backups",
+        region = "eu-central-1",
+        prefix = "production/bravo/",
+        access_key_env = "RIFT_BACKUP_ACCESS_KEY",
+        secret_key_env = "RIFT_BACKUP_SECRET_KEY",
+        -- session_token_env = "RIFT_BACKUP_SESSION_TOKEN",
+    },
+},
+```
+
+Set those environment variables for the proxy process. Use a distinct
+prefix per owner. The service needs to list the prefix, read, write and
+delete the snapshot objects, and abort multipart uploads. Provision the
+bucket separately. Keep its contents private. Rift sends ordinary
+uncompressed archives, so configure any required encryption at rest on
+the object store. The archive digest detects damage. A writer with access
+to the bucket could also replace the digest.
+
+| Field | Behavior |
+| --- | --- |
+| `bucket` | Required bucket name of 3 to 63 lowercase letters, digits, periods or hyphens |
+| `region` | Signing region, default `us-east-1` |
+| `prefix` | Optional UTF-8 path of up to 511 bytes. Rift appends a slash when needed |
+| `endpoint` | Optional HTTPS origin for an S3-compatible service, for example `https://storage.example.org:9000`. Plain HTTP is restricted to loopback |
+| `ca` | Private CA certificate in PEM format for an HTTPS endpoint, relative to the configuration directory. Omit for system trust roots |
+| `path_style` | Defaults to true for custom endpoints. Otherwise Rift uses a bucket subdomain of `s3.REGION.amazonaws.com` |
+| `access_key_env`, `secret_key_env` | Environment variable names. Defaults are shown above |
+| `session_token_env` | Set for temporary credentials. Restart with fresh credentials before they expire |
+| `timeout_ms` | Per-request timeout, from 250 to 600000 ms. Defaults to 120000 ms |
+
+Rift signs requests with AWS Signature Version 4. Set the correct region
+and keep the host clock synchronized. Rift checks the endpoint's name
+and certificate chain. A private CA applies only to the backup endpoint.
+The configuration check validates the settings and credentials locally.
+It does not issue bucket requests.
+
+Rift writes objects under
+`PREFIX/snapshots/SERVER/IDENTITY/ID.rfb`. The identity is derived from
+the same fields as the local archive header. The object keys never contain
+a user-supplied filename. Uploads above 16 MiB use multipart requests.
+If a part or completion fails, Rift tries to abort the upload. A storage
+lifecycle rule can clean up incomplete uploads left by a crash.
+
+After an upload, Rift lists all pages for this identity and checks that
+the new object appears before deleting excess snapshots. Local and remote
+retention each use `keep`. Versioned buckets can retain older object
+versions according to the provider's rules. Rift accepts up to 64 pages
+of 128 keys and 2,048 matching snapshots in a scan. A failed or incomplete
+listing prevents pruning. An upload failure leaves the local archive in
+place. Inspect `last_error`, correct the cause and retry the upload.
+
+### List, retry and restore
+
+Run these commands on the owner while the server is stopped. Wait for
+`job` to return to `idle` and check `last_error` after each operation.
+
+```sh
+./rift admin backup survival refresh
+./rift admin backups survival
+./rift admin backup survival upload latest
+./rift admin restore survival s3 latest
+```
+
+Use a specific decimal ID in place of `latest` to upload or restore one
+snapshot. The **Backups** page provides the same actions. A refresh reads
+the remote list without pruning it. The API returns `s3.refreshed` and
+`s3.snapshots` alongside the local snapshots. A remote restore can work
+with an empty local catalogue. It still needs the owned server directory,
+matching identity and a free backend port. The download is checked against
+the configured limits and the full archive digest before installation.
+The temporary archive is removed after the restore.

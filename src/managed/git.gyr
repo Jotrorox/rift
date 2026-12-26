@@ -1,0 +1,272 @@
+// A Git checkout lives in a private staging directory until the revision,
+// tree and ownership record have all been verified. Git's control files
+// and command output never enter the exported directory.
+use config
+use crypto.sha256
+use fmt
+use hal.host.Errno
+use hal.timer
+use os.dir
+use os.env
+use os.file
+use os.process
+use os.sys
+use os.temp
+use str
+
+fn read_small(name: &[u8], data: &mut [u8]) -> Result<usize, Errno> {
+    var f = regular(name, sys.O_RDONLY)?
+    let result = file.read_all(&mut f, data)
+    file.close(f)?
+    let n = result?
+    if n == 0 || n == data.len() { return Err(INVALID) }
+    Ok(n)
+}
+
+struct Checkout { commit: [u8; ..64], key: [u8; ..64] }
+
+fn checkout(source: &GitSource, folder: &[u8]) -> Result<Checkout, Errno> {
+    if file.lstat(folder)?.kind != file.Kind.Dir { return Err(INVALID) }
+    var buf: [u8; 256] = [0; 256]
+    let n = read_small(&file_path(folder, ".rift-source")?, &mut buf)?
+    var lines = str.lines(&buf[0..n])
+    if !config.equal(lines.next().unwrap_or(""), "rift-source-v1") ||
+        !config.equal(lines.next().unwrap_or(""), &hex_digest(&sha256.digest_of(&source.folder))) { return Err(INVALID) }
+    let key = lines.next().unwrap_or("")
+    let revision = lines.next().unwrap_or("")
+    if !valid_digest(key, 64) || !valid_digest(revision, 40) && !valid_digest(revision, 64) { return Err(INVALID) }
+    var result = Checkout { commit: [], key: [] }
+    result.commit.extend(revision)
+    result.key.extend(key)
+    Ok(result)
+}
+
+fn installed_revision(k: usize) -> [u8; ..64] {
+    let source = &ASSETS.sources[k]
+    if let Ok(meta) = checkout(source, &source.folder) {
+        if config.equal(&meta.key, &source.key) && (source.pin.len() == 0 || config.equal(&source.pin, &meta.commit)) { return meta.commit }
+    }
+    var empty: [u8; ..64] = []
+    empty
+}
+
+fn git_environment(cmd: &mut process.Command) {
+    process.env_clear(cmd)
+    let keys: [&[u8]; 10] = ["PATH", "HOME", "LANG", "TMPDIR", "SystemRoot", "TEMP", "USERPROFILE", "SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "XDG_CONFIG_HOME"]
+    for key in keys {
+        var b: [u8; 4096] = [0; 4096]
+        if let Some(n) = env.get(key, &mut b) {
+            if n <= b.len() { process.env(cmd, key, &b[0..n]) }
+        }
+    }
+    process.env(cmd, "GIT_TERMINAL_PROMPT", "0")
+    process.env(cmd, "GCM_INTERACTIVE", "never")
+    process.env(cmd, "GIT_ALLOW_PROTOCOL", "file:ssh:https")
+    process.env(cmd, "SSH_ASKPASS_REQUIRE", "never")
+    process.new_group(cmd)
+}
+
+enum GitStep { Init, Fetch, Commit, Export }
+
+fn start_git(source: &GitSource, root: &[u8], step: GitStep, input: &file.File, output: &file.File, log: &file.File) -> Result<process.Child, Errno> {
+    var cmd = process.command("git")
+    git_environment(&mut cmd)
+    process.current_dir(&mut cmd, root)
+    process.stdin(&mut cmd, input)
+    process.stdout(&mut cmd, output)
+    process.stderr(&mut cmd, log)
+    process.arg(&mut cmd, "--git-dir")
+    process.arg(&mut cmd, &file_path(root, "meta")?)
+    process.arg(&mut cmd, "--work-tree")
+    process.arg(&mut cmd, &file_path(root, "tree")?)
+    process.args(&mut cmd, &["-c", "core.symlinks=false", "-c", "core.autocrlf=false", "-c", "gc.auto=0",
+        "-c", "protocol.ext.allow=never", "-c", "submodule.recurse=false", "-c"])
+    let hooks = fmt.text(n = 1088, "core.hooksPath={}/disabled-hooks", root)
+    process.arg(&mut cmd, hooks.bytes())
+    match step {
+        GitStep.Init => {
+            process.args(&mut cmd, &["init", "--quiet", "--template="])
+            if source.pin.len() == 64 { process.arg(&mut cmd, "--object-format=sha256") }
+        }
+        GitStep.Fetch => {
+            process.args(&mut cmd, &["fetch", "--quiet", "--no-recurse-submodules", "--no-tags", "--depth=1", "--"])
+            process.arg(&mut cmd, &source.url)
+            process.arg(&mut cmd, &source.reference)
+        }
+        GitStep.Commit => process.args(&mut cmd, &["rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"]),
+        GitStep.Export => process.args(&mut cmd, &["reset", "--quiet", "--hard", "FETCH_HEAD^{commit}"]),
+    }
+    process.start(&cmd)
+}
+
+fn launch_git(source: &GitSource, root: &[u8], step: GitStep) -> Result<process.Child, Errno> {
+    let name = file_path(root, "output")?
+    let logname = file_path(root, "errors")?
+    let input = regular(&file_path(root, "empty")?, sys.O_CREAT | sys.O_RDONLY)?
+    let output = match regular(&name, sys.O_CREAT | sys.O_WRONLY | sys.O_TRUNC) {
+        Ok(f) => f,
+        Err(e) => { let _ = file.close(input); return Err(e) }
+    }
+    let result = match regular(&logname, sys.O_CREAT | sys.O_WRONLY | sys.O_TRUNC) {
+        Ok(log) => {
+            let child = start_git(source, root, step, &input, &output, &log)
+            let _ = file.close(log)
+            child
+        }
+        Err(e) => Err(e),
+    }
+    let _ = file.close(input)
+    let _ = file.close(output)
+    result
+}
+
+async fn run_git(source: &GitSource, root: &[u8], step: GitStep) -> Result<(), Errno> {
+    if install_stopped() { return Err(STOPPED) }
+    var child = match launch_git(source, root, step) {
+        Ok(c) => c,
+        Err(_) => return Err(install_failed("cannot launch Git, check the service PATH and storage permissions")),
+    }
+    loop {
+        match process.try_wait(&mut child) {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {}
+        }
+        if install_stopped() {
+            terminate(&child)
+            let _ = await process.wait_async(child)
+            return Err(STOPPED)
+        }
+        await timer.after(10.ms())
+    }
+    let status = process.wait(child)?
+    if process.success(&status) { return Ok(()) }
+    let reason = match step {
+        GitStep.Init => "Git could not initialize the private checkout",
+        GitStep.Fetch => "Git fetch failed, check the configured repository, credentials and revision",
+        GitStep.Commit => "Git did not return a commit",
+        GitStep.Export => "Git could not export the template files",
+    }
+    Err(install_failed(reason))
+}
+
+// Reject unsupported trees before publication, including hidden ownership
+// records. Git writes link contents as ordinary files (core.symlinks=false).
+async fn inspect_checkout(root: &[u8]) -> Result<(), Errno> {
+    var walk = dir.walk(root)?
+    var count: usize = 0
+    var result: Result<(), Errno> = Ok(())
+    loop {
+        let item = match dir.walk_next(&mut walk) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        let name = dir.walk_name(&walk)
+        if item.kind != dir.Kind.Dir && item.kind != dir.Kind.File || str.eq_ignore_case(name, ".git") ||
+            str.eq_ignore_case(name, ".rift-instance") || str.eq_ignore_case(name, ".rift-source") || !safe_relative(name) {
+            result = Err(install_failed("unsupported or reserved entry in Git template"))
+            break
+        }
+        count += 1
+        if count % 128 == 0 {
+            await timer.after(1.ms())
+            if install_stopped() { result = Err(STOPPED); break }
+        }
+    }
+    dir.walk_close(walk)?
+    result
+}
+
+fn git_revision(root: &[u8], source: &GitSource) -> Result<[u8; ..64], Errno> {
+    var buf: [u8; 80] = [0; 80]
+    let n = read_small(&file_path(root, "output")?, &mut buf)?
+    let rev = str.trim(&buf[0..n])
+    if !valid_digest(rev, 40) && !valid_digest(rev, 64) || source.pin.len() > 0 && !config.equal(&source.pin, rev) {
+        return Err(install_failed("Git did not return the configured commit"))
+    }
+    var result: [u8; ..64] = []
+    result.extend(rev)
+    Ok(result)
+}
+
+fn mark_checkout(root: &[u8], source: &GitSource, revision: &[u8]) -> Result<(), Errno> {
+    var marker: [u8; >..] = []
+    fmt.push(&mut marker, "rift-source-v1\n{}\n{}\n{}\n", &hex_digest(&sha256.digest_of(&source.folder)), &source.key, revision)
+    file.write_atomic_mode(&file_path(root, ".rift-source")?, &marker, 0x180)
+}
+
+async fn discard_checkout(old: &[u8]) -> Result<(), Errno> {
+    while remove_batch(old, ".rift-source")? { await timer.after(1.ms()) }
+    file.remove(&file_path(old, ".rift-source")?)?
+    dir.remove(old)
+}
+
+// Never remove an arbitrary pre-existing directory. The old tree is bound
+// to this exact destination by an ownership record, independently of any
+// change in URL or branch. Restore it after an interrupted first rename.
+async fn recover_checkout(source: &GitSource, old: &[u8]) -> Result<(), Errno> {
+    if !absent(&source.folder) && checkout(source, &source.folder).is_err() {
+        return Err(install_failed("refusing to replace an unowned template checkout"))
+    }
+    if absent(old) { return Ok(()) }
+    if checkout(source, old).is_err() { return Err(install_failed("unrecognized previous template checkout")) }
+    if absent(&source.folder) { return file.rename(old, &source.folder) }
+    await discard_checkout(old)
+}
+
+async fn update_checkout(k: usize, root: &[u8], old: &[u8]) -> Result<(), Errno> {
+    let s = &ASSETS.sources[k]
+    let tree = file_path(root, "tree")?
+    dir.create(&tree)?
+    await run_git(s, root, GitStep.Init)?
+    await run_git(s, root, GitStep.Fetch)?
+    await run_git(s, root, GitStep.Commit)?
+    let rev = git_revision(root, s)?
+    await run_git(s, root, GitStep.Export)?
+    await inspect_checkout(&tree)?
+    mark_checkout(&tree, s, &rev)?
+    await before_replace(&s.folder)?
+    let replace = !absent(&s.folder)
+    if replace {
+        let _ = checkout(s, &s.folder)?
+        file.rename(&s.folder, old)?
+    }
+    if let Err(e) = file.rename(&tree, &s.folder) {
+        if replace { let _ = file.rename(old, &s.folder) }
+        return Err(e)
+    }
+    REVISIONS[k] = rev
+    if replace { let _ = await discard_checkout(old) }
+    Ok(())
+}
+
+fn private_stage(parent: &[u8], prefix: &[u8]) -> Result<[u8; ..1024], Errno> {
+    var name: [u8; >..] = []
+    temp.create_dir_in(parent, prefix, &mut name)?
+    var folder: [u8; ..1024] = []
+    folder.extend(&name)
+    Ok(folder)
+}
+
+async fn ensure_checkout(k: usize, refresh: bool) -> Result<(), Errno> {
+    let source = &ASSETS.sources[k]
+    let name = fmt.text(n = 64, ".rift-previous-{}", &source.name)
+    let old = file_path(&ASSETS.storage, name.bytes())?
+    if let Err(e) = await recover_checkout(source, &old) {
+        REVISIONS[k] = installed_revision(k)
+        return Err(e)
+    }
+    REVISIONS[k] = installed_revision(k)
+    if !refresh && REVISIONS[k].len() != 0 { return Ok(()) }
+    let root = private_stage(&ASSETS.storage, ".rift-fetch-")?
+    let result = await update_checkout(k, &root, &old)
+    let _ = await remove_tree(&root, false)
+    result
+}
+
+async fn git_sync(k: usize, refresh: bool) -> Result<(), Errno> {
+    let lock = install_lock(&ASSETS.storage, ".rift-sources.lock")?
+    let result = await ensure_checkout(k, refresh)
+    let _ = file.close(lock)
+    result
+}

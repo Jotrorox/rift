@@ -1,0 +1,2 @@
+// Linux fcntl.h. Refuse a symlink swapped in between lstat and open.
+pub const NOFOLLOW: i32 = 0x20000

@@ -1,0 +1,219 @@
+// An S3 destination mirrors complete, verified local archives. Each server
+// has a separate prefix derived from the exact identity in its RFB header.
+// Reusing a name for a new world cannot prune another world's snapshots.
+use config
+use encoding.hex
+use fmt
+use hal.host.Errno
+use lua
+use os.env
+use os.file
+use os.sys
+use outbound
+use s3
+use str
+use str.utf8
+
+static var NEXT_S3: s3.Bucket = s3.NONE
+static var S3: s3.Bucket = s3.NONE
+static var REMOTE_CATALOG: [s3.Catalog; MAX] = [s3.EMPTY; MAX]
+static var REFRESHED: [bool; MAX] = [false; MAX]
+
+fn credential<N: usize>(name: &[u8], dest: &mut [u8; ..N]) -> bool {
+    if name.len() == 0 || name.len() > 255 || str.is_digit(name[0]) { return false }
+    for c in name { if !str.is_alnum(c) && c != b'_' { return false } }
+    var buf: [u8; N + 1] = [0; N + 1]
+    let n = env.get(name, &mut buf).unwrap_or(0)
+    if n == 0 || n > N { return false }
+    for c in buf[0..n] { if c < 33 || c > 126 { return false } }
+    dest.extend(&buf[0..n])
+    true
+}
+
+fn valid_region(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 64 { return false }
+    for c in name { if !str.is_alnum(c) && c != b'-' { return false } }
+    true
+}
+
+fn valid_bucket(name: &[u8]) -> bool {
+    if name.len() < 3 || name.len() > 63 || !str.is_alnum(name[0]) || !str.is_alnum(name[name.len() - 1]) { return false }
+    if str.find_str(name, "..").is_some() { return false }
+    for c in name { if !(c >= b'a' && c <= b'z') && !str.is_digit(c) && c != b'-' && c != b'.' { return false } }
+    true
+}
+
+fn valid_prefix(p: &[u8]) -> bool {
+    if p.len() > 511 || !utf8.valid(p) || str.starts_with(p, "/") || str.find_str(p, "//").is_some() { return false }
+    for c in p { if c < 32 || c == 127 || c == b'\\' { return false } }
+    var parts = str.split(p, b'/')
+    while let Some(part) = parts.next() {
+        if config.equal(part, ".") || config.equal(part, "..") { return false }
+    }
+    true
+}
+
+fn s3_settings(m: &mut lua.VM, t: lua.HostValue) -> Result<(), lua.Error> {
+    if missing(t) { return Ok(()) }
+    fields(m, t, "bucket region endpoint ca prefix path_style access_key_env secret_key_env session_token_env timeout_ms")?
+    let s = &mut NEXT_S3
+    let bucket = value(m, t, "bucket", "")?
+    let region = value(m, t, "region", "us-east-1")?
+    let prefix = value(m, t, "prefix", "")?
+    let endpoint = value(m, t, "endpoint", "")?
+    if !valid_bucket(&bucket) { return Err(invalid("invalid backups.s3.bucket", "")) }
+    if !valid_region(&region) { return Err(invalid("invalid backups.s3.region", "")) }
+    if !valid_prefix(&prefix) { return Err(invalid("invalid backups.s3.prefix", "")) }
+    s.name.extend(&bucket)
+    s.region.extend(&region)
+    s.prefix.extend(&prefix)
+    if prefix.len() != 0 && !str.ends_with(&prefix, "/") { s.prefix.push(b'/') }
+    s.timeout_ms = count(m, t, "timeout_ms", 120000, 250, 600000)?
+    s.path_style = flag(m, t, "path_style", endpoint.len() != 0)?
+    var url: [u8; ..1024] = []
+    if endpoint.len() == 0 {
+        url.extend(fmt.text(n = 128, "https://s3.{}.amazonaws.com", &region).bytes())
+    } else { url.extend(&endpoint) }
+    var target = match outbound.parse(&url) {
+        Some(v) => v,
+        None => return Err(invalid("backups.s3.endpoint requires HTTPS or loopback HTTP", "")),
+    }
+    if !config.equal(&target.path, "/") { return Err(invalid("backups.s3.endpoint must contain only an origin", "")) }
+    if !s.path_style {
+        if !target.secure { return Err(invalid("backups.s3.path_style must be true for loopback HTTP", "")) }
+        let full = fmt.text(n = 384, "https://{}.{}", &bucket, &target.authority)
+        target = match outbound.parse(full.bytes()) {
+            Some(v) => v,
+            None => return Err(invalid("invalid virtual-hosted S3 endpoint", "")),
+        }
+    }
+    if !missing(lua.get_field(m, t, "ca")?) {
+        let ca = resolved(&value(m, t, "ca", "")?)?
+        if !target.secure || !outbound.load_ca(&ca, &mut s.ca) {
+            return Err(invalid("backups.s3.ca requires HTTPS and a readable PEM CA certificate", ""))
+        }
+    } else if target.secure && !outbound.roots() { return Err(invalid("cannot load TLS roots for backups.s3", "")) }
+    s.endpoint = target
+    let a = value(m, t, "access_key_env", "RIFT_BACKUP_ACCESS_KEY")?
+    let k = value(m, t, "secret_key_env", "RIFT_BACKUP_SECRET_KEY")?
+    let token = value(m, t, "session_token_env", "")?
+    if !credential(&a, &mut s.access) || !credential(&k, &mut s.secret) ||
+        (token.len() > 0 && !credential(&token, &mut s.token)) {
+        return Err(invalid("missing or invalid backups.s3 credential environment variable", ""))
+    }
+    for c in s.access {
+        if !str.is_alnum(c) && c != b'-' && c != b'_' && c != b'.' { return Err(invalid("invalid S3 access key ID", "")) }
+    }
+    Ok(())
+}
+
+fn cloud_enabled() -> bool { S3.name.len() != 0 }
+
+fn object_prefix(i: usize) -> [u8; ..768] {
+    let identity = header(i, 0)
+    var digest: [u8; 64] = [0; 64]
+    let _ = hex.encode(&identity[16..48], &mut digest)
+    var key: [u8; ..768] = []
+    key.extend(&S3.prefix)
+    key.extend("snapshots/")
+    key.extend(&LIVE[i].name)
+    key.push(b'/')
+    key.extend(&digest)
+    key.push(b'/')
+    key
+}
+
+fn cloud_json(i: usize, out: &mut [u8; >..]) {
+    if !cloud_enabled() { return }
+    fmt.push(out, ",\"s3\":{{\"refreshed\":{},\"snapshots\":[", REFRESHED[i])
+    for j, entry in REMOTE_CATALOG[i].objects {
+        if j != 0 { out.push(b',') }
+        fmt.push(out, "{{\"id\":\"{}\",\"created\":{},\"archive_bytes\":{}}}", entry.id, entry.id / 1000, entry.bytes)
+    }
+    out.extend("]}")
+}
+
+fn cloud_error(i: usize, op: &[u8], e: s3.Error) -> Errno {
+    let status = s3.STATUS
+    let detail = fmt.text(n = 192, "{}: {} (HTTP {})", op, s3.explain(e), status)
+    backup_error(i, detail.bytes())
+    DAMAGED
+}
+
+async fn refresh_cloud(i: usize, published: u64) -> Result<(), Errno> {
+    REFRESHED[i] = false
+    let prefix = object_prefix(i)
+    if let Err(e) = await s3.list(&S3, &prefix, BACKUP.keep, published, &mut REMOTE_CATALOG[i]) {
+        return Err(cloud_error(i, "S3 listing or retention failed", e))
+    }
+    REFRESHED[i] = true
+    Ok(())
+}
+
+async fn mirror(i: usize, id: u64, recheck: bool) -> Result<(), Errno> {
+    var archive = regular(&archive_path(i, id), sys.O_RDONLY)?
+    if recheck {
+        if let Err(e) = await verify_snapshot(i, id, &archive) {
+            let _ = file.close(archive)
+            return Err(e)
+        }
+    }
+    let key = s3.key_of(&object_prefix(i), id)
+    let result = await s3.upload(&S3, &key, &mut archive)
+    let _ = file.close(archive)
+    if let Err(e) = result { return Err(cloud_error(i, "local backup retained, upload failed", e)) }
+    await refresh_cloud(i, id)
+}
+
+async fn download_archive(i: usize, id: u64, f: &mut file.File) -> Result<(), Errno> {
+    let key = s3.key_of(&object_prefix(i), id)
+    let limit = BACKUP.bytes + BACKUP.files as u64 * 1036 + (HEADER + FOOTER) as u64
+    if let Err(e) = await s3.download(&S3, &key, f, limit) { return Err(cloud_error(i, "download failed", e)) }
+    let _ = file.seek(f, file.Seek.Start(0))?
+    await verify_snapshot(i, id, f)
+}
+
+async fn restore_cloud(i: usize, requested: u64) -> Result<(), Errno> {
+    var id = requested
+    if id == 0 {
+        (await refresh_cloud(i, 0))?
+        if REMOTE_CATALOG[i].objects.len() == 0 {
+            backup_error(i, "no backup found on S3")
+            return Err(INVALID)
+        }
+        id = REMOTE_CATALOG[i].objects[0].id
+    }
+    if !owned(i) || !port_free(i) || !absent(&rollback_path(i)) { return Err(CONFLICT) }
+    let _ = repository(i, true)?
+    var name: [u8; ..1024] = []
+    var f = make_archive(i, &mut name)?
+    var result = await download_archive(i, id, &mut f)
+    if result.is_ok() { result = await restore_from(i, id, &mut f) }
+    let _ = file.close(f)
+    let _ = file.remove(&name)
+    result
+}
+
+fn remote_request(i: usize, op: Job, id: &[u8], out: &mut [u8; >..]) -> bool {
+    if !cloud_enabled() { return reject(out, "S3 backups are disabled.") }
+    REQUESTED = 0
+    if id.len() > 0 && !config.equal(id, "latest") {
+        REQUESTED = str.parse_u64(id).unwrap_or(0)
+        if id.len() > 16 || REQUESTED == 0 || !config.equal(id, fmt.text(n = 24, "{}", REQUESTED).bytes()) {
+            return reject(out, "Invalid backup ID.")
+        }
+    }
+    if op == Job.Upload {
+        if CATALOG[i].len() == 0 { return reject(out, "No local backup available for upload.") }
+        if REQUESTED == 0 { REQUESTED = CATALOG[i][0].id }
+        var found = false
+        for item in CATALOG[i] { if item.id == REQUESTED { found = true; break } }
+        if !found { return reject(out, "Unknown local backup ID.") }
+    }
+    if op == Job.Download && !absent(&rollback_path(i)) { return reject(out, "An earlier restore still has a rollback directory.") }
+    JOB = op
+    OWNER = i
+    BACKUP_ERRORS[i] = []
+    out.extend("S3 operation requested.")
+    true
+}

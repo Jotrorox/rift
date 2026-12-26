@@ -2,6 +2,7 @@
 // Only the supervisor owns the child and its stdin. Other tasks change the
 // requested state, reserve capacity and enqueue complete console lines.
 use config
+use database
 use fmt
 use hal.timer
 use os
@@ -42,9 +43,10 @@ struct Group {
     cooldown_ms: usize,
     queue_threshold: usize,
     fill: bool,
+    pack: bool,
 }
 
-const SOLO: Group = Group { first: 0, slots: 0, initial: 0, scale: false, minimum: 0, spare: 0, capacity: 0, percent: 0, cooldown_ms: 0, queue_threshold: 0, fill: false }
+const SOLO: Group = Group { first: 0, slots: 0, initial: 0, scale: false, minimum: 0, spare: 0, capacity: 0, percent: 0, cooldown_ms: 0, queue_threshold: 0, fill: false, pack: false }
 
 struct Recipe {
     name: [u8; ..32],
@@ -65,12 +67,14 @@ struct Spec {
     stop: [u8; ..MAX_LINE],
     policy: Policy,
     group: Group,
+    place: Placement,
+    reservation_mb: usize,
     recipe: Recipe,
     limits: Limits,
 }
 
 const NONE: Spec = Spec {
-    name: [], address: [], directory: [], argv: [], env_start: 0, stop: [], recipe: NO_RECIPE, group: SOLO, limits: UNLIMITED,
+    name: [], address: [], directory: [], argv: [], env_start: 0, stop: [], recipe: NO_RECIPE, group: SOLO, place: ON_HOST, reservation_mb: 0, limits: UNLIMITED,
     policy: Policy { autostart: false, wake: false, inherit: false, idle_ms: 0, keep_ms: 0, start_ms: 0, stop_ms: 0, retry_ms: 0, retries: 0, storage: Storage.Persistent },
 }
 
@@ -98,16 +102,17 @@ struct Server {
     temporary: bool,
     limited: bool,
     removing: bool,
-    // The following two fields only apply to the first slot of a group.
-    paused: bool,
+    paused: bool,          // stored on the first locally owned group slot
+    // Scaling deadlines and queue depth live at the routing name.
     scale_at: u64,
     waiting: usize,
+    remote_waiting: usize,
 }
 
 const DOWN: Server = Server {
     state: State.Stopped, active: false, disabled: false, stopping: false, start: false, deadline: 0, pid: 0,
     reservations: 0, players: 0, empty_since: 0, attempts: 0, retry_at: 0, error: [], console: [], workdir: [], temporary: false, limited: false, removing: false,
-    paused: false, scale_at: 0, waiting: 0,
+    paused: false, scale_at: 0, waiting: 0, remote_waiting: 0,
 }
 
 static var SERVERS: [Server; MAX] = [DOWN; MAX]
@@ -121,24 +126,34 @@ fn now_ms() -> u64 { clock.monotonic_us() / 1000 }
 pub fn commit() {
     if CONFIGURED { return }
     for i in 0..config.NBACKENDS {
-        if NEXT[i].name.len() == 0 { continue }
+        if NEXT[i].name.len() == 0 && NEXT[i].group.slots == 0 { continue }
         LIVE[i] = NEXT[i]
+        if !owns(i) { continue }
         let g = LIVE[i].group
-        if g.slots == 0 || i < g.first + g.initial { activate(i, g.scale) }
+        if initial_registration(i, &LIVE[i]) { activate(i, g.scale) }
     }
+    HOST = NEXT_HOST
     EXPORTED = NEXT_EXPORT
     STATE = NEXT_STATE
+    ASSETS = NEXT_ASSETS
     BACKUP = NEXT_BACKUP
+    S3 = NEXT_S3
     CONFIGURED = true
 }
 
 pub fn owns(i: usize) -> bool { i < MAX && LIVE[i].name.len() != 0 }
 
-pub fn registered(i: usize) -> bool { i < config.NBACKENDS && (!owns(i) || SERVERS[i].active) }
+pub fn registered(i: usize) -> bool {
+    if i >= config.NBACKENDS { return false }
+    // Keep the pool's routing name visible at zero instances or when
+    // the owner of the first slot has gone away.
+    if distributed(i) { return group_base(i) == i || slot_active(i) }
+    !owns(i) || SERVERS[i].active
+}
 
 fn paused(i: usize) -> bool {
     let g = LIVE[i].group
-    g.slots > 0 && SERVERS[g.first].paused
+    g.slots > 0 && SERVERS[pause_slot(g)].paused
 }
 
 fn exhausted(i: usize) -> bool { SERVERS[i].state == State.Failed && SERVERS[i].retry_at == 0 }
@@ -148,7 +163,8 @@ fn exhausted(i: usize) -> bool { SERVERS[i].state == State.Failed && SERVERS[i].
 pub fn eligible(i: usize) -> bool {
     if CLOSING || i >= config.NBACKENDS || i == OWNER { return false }
     if delegated(i) { return remote_status(i) >= SLEEPING }
-    if !owns(i) { return true }
+    if !owns(i) { return !distributed(i) }
+    if distributed(i) && !SERVERS[i].active { return vacancy(i) == VACANT }
     let s = &SERVERS[i]
     if !s.active || s.disabled || s.stopping || paused(i) || s.state == State.Failed || s.state == State.Stopping { return false }
     s.state == State.Running || s.state == State.Starting || s.start || LIVE[i].policy.wake
@@ -178,6 +194,9 @@ fn close(pending: Reservation) {
 pub async fn reserve(i: usize) -> bool {
     if !eligible(i) { return false }
     if !owns(i) && !delegated(i) { return true }
+    if owns(i) && distributed(i) {
+        if !admit_local(i, 1) { return false }
+    }
     SERVERS[i].reservations += 1
     let pending = Reservation { slot: i }
     if delegated(i) {
@@ -186,6 +205,7 @@ pub async fn reserve(i: usize) -> bool {
         let version = changed(i)
         let deadline = now_ms() + WAIT_MS
         while eligible(i) && now_ms() < deadline {
+            if REMOTE[i].reply >= version && !REMOTE[i].granted { break }
             if REMOTE[i].reply >= version && remote_status(i) == SERVING {
                 let Reservation { slot: _ } = pending
                 return true
@@ -195,8 +215,12 @@ pub async fn reserve(i: usize) -> bool {
         close(pending)
         return false
     }
-    if SERVERS[i].state == State.Stopped { SERVERS[i].start = true }
-    let deadline = now_ms() + LIVE[i].policy.start_ms as u64 + 250
+    if SERVERS[i].active && SERVERS[i].state == State.Stopped { SERVERS[i].start = true }
+    // A cold slot held through its owner's cooldown still gets the full
+    // process startup window once it can be registered.
+    var launch = now_ms()
+    if !SERVERS[i].active { launch = launch.max(SERVERS[group_base(i)].scale_at) }
+    let deadline = launch + LIVE[i].policy.start_ms as u64 + 250
     while eligible(i) && now_ms() < deadline {
         if SERVERS[i].state == State.Running {
             let Reservation { slot: _ } = pending
@@ -263,19 +287,22 @@ async fn start_workers() {
         while WORKERS > 0 { await timer.after(10.ms()) }
         return
     }
+    if ASSETS.packages.len() > 0 || ASSETS.sources.len() > 0 { spawn installer(); WORKERS += 1 }
     if BACKUP.directory.len() != 0 { spawn backup_worker(); WORKERS += 1 }
+    DISCOVERY_UNTIL = now_ms() + 1000
     STARTUP = 1
-    while (scaling || STATE.len() > 0) && !CLOSING {
+    while (scaling || STATE.len() > 0 || database.enabled()) && !CLOSING {
         let now = now_ms()
+        database.tick(now)
         for i in 0..config.NBACKENDS {
             let g = LIVE[i].group
-            if g.scale && g.first == i && !SERVERS[i].paused && now >= SERVERS[i].scale_at {
+            if g.scale && g.first == i && !paused(i) && now >= SERVERS[i].scale_at {
                 scale(g, now)
             }
         }
         await timer.after(100.ms())
     }
-    if STATE.len() > 0 {
+    if STATE.len() > 0 || database.enabled() {
         while WORKERS > 0 { await timer.after(10.ms()) }
     }
 }
@@ -293,15 +320,15 @@ pub fn running(i: usize) -> bool {
 }
 
 pub fn group_name(i: usize) -> [u8; ..32] {
-    if owns(i) && LIVE[i].group.slots > 0 { return LIVE[LIVE[i].group.first].name }
+    if i < MAX && LIVE[i].group.slots > 0 { return config.BACKENDS[LIVE[i].group.first].name }
     var empty: [u8; ..32] = []
     empty
 }
 
-pub fn capacity(i: usize) -> usize { if owns(i) { LIVE[i].group.capacity } else { 0 } }
+pub fn capacity(i: usize) -> usize { if i < MAX { LIVE[i].group.capacity } else { 0 } }
 
 pub fn group_base(i: usize) -> usize {
-    if owns(i) && LIVE[i].group.slots > 0 { LIVE[i].group.first } else { i }
+    if i < MAX && LIVE[i].group.slots > 0 { LIVE[i].group.first } else { i }
 }
 
 // Configuration consumers can calculate a group/queue identity before

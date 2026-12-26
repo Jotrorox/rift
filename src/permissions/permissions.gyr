@@ -13,13 +13,19 @@ fn current() -> &State {
 // Publish a fully validated candidate. Only called after every module
 // accepted the new configuration, or after an operator write was saved.
 pub fn commit() {
+    if NEXT_REPORT != 0 && !same_context_policy(&STATES[LIVE], &STATES[1 - LIVE]) { revoke_reports() }
     LIVE = 1 - LIVE
+    SNAPSHOT_ID +%= 1
     index_nodes(&STATES[LIVE])
     schedule_expiry(now())
 }
 
 static var NEXT_EXPIRY: u64 = 0
 static var WAS_READY: bool = true
+
+// A temporary inheritance denial expiring can reveal rules the old
+// compiled snapshot did not contain, without changing its revision.
+pub fn next_expiry() -> u64 { NEXT_EXPIRY }
 
 fn schedule_expiry(at: u64) {
     NEXT_EXPIRY = 0
@@ -33,6 +39,7 @@ fn schedule_expiry(at: u64) {
 // Checks always evaluate expiry on the wall clock. A client otherwise idle
 // also needs a fresh roster when a temporary prefix or visibility expires.
 pub fn tick() {
+    expire_reports()
     let active = ready()
     if active != WAS_READY {
         WAS_READY = active

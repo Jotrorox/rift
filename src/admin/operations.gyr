@@ -39,7 +39,7 @@ fn actor_json(actor: &Actor, out: &mut [u8; >..]) {
 // A group drain also closes its members. An idle process configured for
 // on-demand startup remains eligible before it has opened its game port.
 fn available(i: usize) -> bool {
-    control.available(i) && control.available(managed.group_base(i)) && managed.eligible(i)
+    control.available(i) && control.available(managed.group_base(i)) && managed.routable(i)
 }
 
 // Keep one admission decision for the public probe, badge and operators.
@@ -98,6 +98,8 @@ fn players_json(out: &mut [u8; >..]) {
         quote(out, &p.name)
         out.extend(",\"locale\":")
         quote(out, &p.locale)
+        out.extend(",\"language\":")
+        quote(out, players.language(p))
         out.extend(",\"server\":")
         if p.backend < config.NBACKENDS { quote(out, &config.BACKENDS[p.backend].name) } else { out.extend("null") }
         out.push(b'}')
@@ -223,18 +225,19 @@ fn grant_for(op: &[u8]) -> u32 {
     match op {
         "status" | "players" | "metrics" | "metrics.json" => READ,
         "plugins" => READ | PLUGINS,
-        "servers" | "groups" => READ | SERVERS,
+        "servers" | "groups" | "templates" => READ | SERVERS,
         "maintenance" => MAINTENANCE,
         "drain" => DRAIN,
         "transfer" => TRANSFER,
         "reload" => RELOAD,
         "shutdown" => SHUTDOWN,
-        "start" | "stop" | "restart" | "create" | "remove" | "group" => SERVERS,
+        "start" | "stop" | "restart" | "create" | "remove" | "group" | "sync" | "download" => SERVERS,
         "backup" | "backups" | "restore" => BACKUPS,
         "logs" => LOGS,
         "console" | "message" | "broadcast" | "kick" => CONSOLE,
         "config" | "history" => CONFIG,
-        "audit" => AUDIT,
+        "audit" | "directory" => AUDIT,
+        "language" => CONSOLE,
         "perms" => PERMS,
         "bus" => BUS,
         "cluster" => CLUSTER,
@@ -256,6 +259,7 @@ fn snapshot(op: &[u8], out: &mut [u8; >..]) -> u16 {
         "metrics" => stats.render(out),
         "metrics.json" => return metrics_json(out),
         "servers" | "groups" => managed.snapshot(out),
+        "templates" => managed.templates(out),
         "backups" => return backup_json("", out),
         "perms" => permissions.snapshot(out),
         "cluster" => cluster.snapshot(out),
@@ -264,6 +268,7 @@ fn snapshot(op: &[u8], out: &mut [u8; >..]) -> u16 {
         "config" => return config_json(out, ""),
         "history" => history_json(out),
         "audit" => return audit_json(out),
+        "directory" => return directory_json("", out),
         _ => return error(out, 404, "Unknown API resource."),
     }
     200
@@ -276,7 +281,17 @@ fn operate(who: &Actor, op: &[u8], args: &[u8], line: &[u8], out: &mut [u8; >..]
             if args.len() != 0 { return error(out, 400, "Use metrics or metrics json.") }
             snapshot(op, out)
         }
+        "config" => {
+            if args.len() == 0 { return snapshot(op, out) }
+            let (action, id) = words(args)
+            if !config.equal(action, "adopt") || !cluster.adopt(id) {
+                return error(out, 409, "Use config adopt REVISION with the committed revision from cluster configuration.")
+            }
+            reply_text(out, true, "Configuration adoption queued.")
+        }
         "backups" => backup_json(args, out),
+        "directory" => directory_json(args, out),
+        "language" => change_language(args, out),
         "maintenance" => {
             let on = match switch_value(args) { Some(b) => b, None => return error(out, 400, "Use maintenance on or maintenance off.") }
             control.MAINTENANCE = on
@@ -303,7 +318,7 @@ fn operate(who: &Actor, op: &[u8], args: &[u8], line: &[u8], out: &mut [u8; >..]
             // The listener requests shutdown after writing the acknowledgement.
             reply_text(out, true, "Shutdown accepted.")
         }
-        "start" | "stop" | "restart" | "create" | "remove" | "group" | "backup" | "restore" |
+        "start" | "stop" | "restart" | "create" | "remove" | "group" | "backup" | "restore" | "sync" | "download" |
             "logs" | "console" | "perms" | "cluster" | "bus" => {
             if args.len() == 0 && (str.eq(op, "perms") || str.eq(op, "cluster") || str.eq(op, "bus")) {
                 return snapshot(op, out)
@@ -335,7 +350,7 @@ fn target_of(op: &[u8], args: &[u8]) -> &[u8] {
             let (_, target) = words(args)
             target
         }
-        "start" | "stop" | "restart" | "create" | "remove" | "backup" | "backups" | "restore" |
+        "start" | "stop" | "restart" | "create" | "remove" | "backup" | "backups" | "restore" | "sync" | "download" |
             "logs" | "console" | "drain" | "transfer" | "message" | "kick" | "maintenance" => {
             let (target, _) = words(args)
             target
@@ -374,6 +389,11 @@ async fn command(who: &Actor, body: &[u8], reply: &mut mem.Buffer<u8>, stop: &mu
     if !valid_line(body) { return fail(reply, 400, "Supply one UTF-8 command line of at most 8192 bytes.") }
     let line = str.trim(body)
     let (op, args) = words(line)
+    if cluster.is_witness() && (wire.equal(op, "plugins") || wire.equal(op, "bus") ||
+        grant_for(op) & (SERVERS | BACKUPS | CONSOLE | TRANSFER | DRAIN) != 0) {
+        audit(who, op, "", 409)
+        return fail(reply, 409, "A witness runs only cluster and operator services.")
+    }
     if wire.equal(op, "plugins") && args.len() > 0 {
         let (verb, name) = words(args)
         if wire.equal(verb, "run") { return await extension_command(who, name, reply) }
@@ -413,6 +433,9 @@ fn get_json(who: &Actor, route: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
         if who.grants & BACKUPS == 0 { return fail(reply, 403, "Permission denied.") }
         if route.len() <= 8 { return fail(reply, 404, "Missing server name.") }
         code = backup_json(&route[8..route.len()], &mut out)
+    } else if str.starts_with(route, "directory/") {
+        if who.grants & AUDIT == 0 { return fail(reply, 403, "Permission denied.") }
+        code = directory_json(&route[10..route.len()], &mut out)
     } else if str.starts_with(route, "history/") {
         if who.grants & CONFIG == 0 { return fail(reply, 403, "Permission denied.") }
         if route.len() != 72 { return fail(reply, 404, "Unknown configuration revision.") }

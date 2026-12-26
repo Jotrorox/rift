@@ -1,0 +1,38 @@
+// Retained addresses are visible only to an authenticated audit reader.
+use history
+use str
+use wire
+
+fn directory_json(args: &[u8], out: &mut [u8; >..]) -> u16 {
+    let (target, options) = words(args)
+    if target.len() != 0 && !wire.equal(target, "search") {
+        if options.len() != 0 { return error(out, 400, "Use directory PLAYER or directory search PREFIX [LIMIT].") }
+        let i = match history.lookup(target) { Some(i) => i, None => return error(out, 404, "Unknown player.") }
+        out.extend("{\"player\":")
+        history.write_json(i, out)
+        out.push(b'}')
+        return 200
+    }
+    let (prefix, size) = words(options)
+    let limit = if size.len() == 0 { 20 } else { str.parse_u32(size).unwrap_or(0) as usize }
+    if limit == 0 || limit > 100 { return error(out, 400, "Choose a directory limit from 1 to 100.") }
+    let hits = history.search(prefix, limit)
+    out.extend("{\"players\":[")
+    for j in 0..hits.len() {
+        if j != 0 { out.push(b',') }
+        history.write_json(hits[j], out)
+    }
+    out.extend("]}")
+    200
+}
+
+fn change_language(args: &[u8], out: &mut [u8; >..]) -> u16 {
+    let (target, language) = words(args)
+    if language.len() == 0 || !history.valid_language(language) {
+        return error(out, 400, "Use language PLAYER LOCALE or language PLAYER default.")
+    }
+    let tag: &[u8] = if wire.equal(language, "default") { "" } else { language }
+    if history.lookup(target).is_none() { return error(out, 404, "Unknown player.") }
+    if !history.set_language(target, tag) { return error(out, 503, "Unable to save player language.") }
+    reply_text(out, true, "Player language updated.")
+}

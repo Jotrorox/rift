@@ -1,0 +1,316 @@
+// One executor owns the whole Lua store. A sorted index points into a packed
+// image. A failed quota check or disk write leaves both the index and active
+// image untouched. The other image is reused by the next mutation.
+use bus
+use bytes
+use config
+use database
+use encoding.base64
+use fmt
+use lua
+use lua.HostValue
+use math.crc32c
+use os.file
+use os.path
+use os.sys
+use str
+use str.utf8
+
+const STORE_READ: u32 = 40
+const STORE_PUT: u32 = 41
+const STORE_DELETE: u32 = 42
+const STORE_ADD: u32 = 43
+const STORE_ENTRIES: usize = 65536
+const STORE_BYTES: usize = 8388608
+const STORE_VALUE: usize = 65536
+const MAX_EXACT: i64 = 9007199254740991
+const STORE_VERSION: [u8] = "RLS1"
+
+struct Storage {
+    path: [u8; ..2048],
+    sql: bool,
+    entries: usize,
+    bytes: usize,
+}
+const VOLATILE: Storage = Storage { path: [], sql: false, entries: 4096, bytes: 1048576 }
+static var STORAGE: Storage = VOLATILE
+static var IMAGES: [[u8; ..STORE_BYTES + 8]; 2] = [[]; 2]
+static var ACTIVE_IMAGE: usize = 0
+static var ROWS: [usize; ..STORE_ENTRIES] = []
+
+fn bind_store(m: &mut lua.VM, rt: &Runtime) -> Result<(), lua.Error> {
+    let store = lua.new_table(m)?
+    native(m, store, "get", STORE_READ)?
+    native(m, store, "set", STORE_PUT)?
+    native(m, store, "delete", STORE_DELETE)?
+    native(m, store, "increment", STORE_ADD)?
+    lua.set_field(m, rt.api, "store", store)?
+    lua.set_field(m, rt.loaded, "rift.store", store)
+}
+
+fn quota(m: &mut lua.VM, t: HostValue, field: &[u8], default: usize, limit: usize) -> Result<usize, lua.Error> {
+    match lua.get_field(m, t, field)? {
+        HostValue.Nil => Ok(default),
+        HostValue.Integer(n) => if n >= 1 && n as usize <= limit { Ok(n as usize) } else { Err(error("storage quota out of range")) },
+        _ => Err(error("storage quotas must be integers")),
+    }
+}
+
+fn configure_storage(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    var next = VOLATILE
+    let s = lua.get_field(m, t, "storage")?
+    if !is_nil(s) {
+        if !is_table(m, s) || !keys(m, s, "path database quota", "unknown storage option")? { return Ok(bad("storage must be a table")) }
+        if !is_nil(lua.get_field(m, s, "path")?) {
+            if !bus.path(m, s, "path", &mut next.path)? || !file.is_dir(path.dirname(&next.path)) {
+                return Ok(bad("storage.path must name a file in an existing directory"))
+            }
+        }
+        next.sql = match lua.get_field(m, s, "database")? {
+            HostValue.Nil => false,
+            HostValue.Bool(b) => b,
+            _ => return Ok(bad("storage.database must be a boolean")),
+        }
+        if next.sql && (next.path.len() != 0 || !database.enabled()) {
+            return Ok(bad("storage.database needs an instance database and cannot be combined with storage.path"))
+        }
+        let q = lua.get_field(m, s, "quota")?
+        if !is_nil(q) {
+            if !is_table(m, q) || !keys(m, q, "entries bytes", "unknown storage quota")? { return Ok(bad("storage.quota must be a table")) }
+            next.entries = quota(m, q, "entries", next.entries, STORE_ENTRIES)?
+            next.bytes = quota(m, q, "bytes", next.bytes, STORE_BYTES)?
+        }
+    }
+    if config.REVISION != 0 {
+        if !str.eq(&next.path, &STORAGE.path) || next.sql != STORAGE.sql || next.entries != STORAGE.entries || next.bytes != STORAGE.bytes {
+            return Ok(bad("changing storage needs a restart"))
+        }
+    } else {
+        STORAGE = next
+        // Validate existing state without creating it. The database session
+        // already owns the instance. Files are read again under a lock.
+        if next.sql {
+            var encoded: [u8; >..] = []
+            if !database.read(database.Component.Lua, &mut encoded) { return Ok(bad("cannot read Lua database storage")) }
+            IMAGES[0].clear()
+            if encoded.len() > 0 {
+                let n = base64.decode(&encoded, &mut RESTORE_BUFFER).unwrap_or(0)
+                if !decode_store(&RESTORE_BUFFER[0..n]) { return Ok(bad("corrupt Lua database storage")) }
+            }
+        }
+        if next.path.len() > 0 && !read_store_file(false) { return Ok(bad("unreadable or corrupt storage.path")) }
+    }
+    Ok(true)
+}
+
+fn valid_key(name: &[u8], key: &[u8]) -> bool {
+    name.len() > 0 && name.len() <= 128 && key.len() > 0 && key.len() <= 128 &&
+        utf8.valid(name) && utf8.valid(key) && !str.starts_with(name, "rift.") && !str.starts_with(name, "plugin.")
+}
+
+fn compare(data: &[u8], start: usize, name: &[u8], key: &[u8]) -> str.Ordering {
+    let ns_end = start + 8 + bytes.get_u16be(data, start) as usize
+    let key_end = ns_end + bytes.get_u16be(data, start + 2) as usize
+    let cmp = str.cmp(&data[start + 8..ns_end], name)
+    if cmp == str.Ordering.Equal { str.cmp(&data[ns_end..key_end], key) } else { cmp }
+}
+
+fn store_lookup(name: &[u8], key: &[u8]) -> (usize, bool) {
+    var left: usize = 0
+    var right = ROWS.len()
+    while left < right {
+        let i = (left + right) / 2
+        match compare(&IMAGES[ACTIVE_IMAGE], ROWS[i], name, key) {
+            str.Ordering.Less => { left = i + 1 }
+            str.Ordering.Greater => { right = i }
+            str.Ordering.Equal => return (i, true),
+        }
+    }
+    (left, false)
+}
+
+// The file header and checksum do not count against the quota. Every
+// record uses two 16-bit lengths and a 32-bit value length in network order.
+fn decode_store(data: &[u8]) -> bool {
+    if data.len() < 8 || data.len() > STORE_BYTES + 8 || !str.eq(&data[0..4], &STORE_VERSION) { return false }
+    let end = data.len() - 4
+    if bytes.get_u32be(data, end) != crc32c.of(&data[0..end]) { return false }
+    ROWS.clear()
+    var at: usize = 4
+    while at < end {
+        if end - at < 8 || ROWS.len() >= STORE_ENTRIES { return false }
+        let ns_end = at + 8 + bytes.get_u16be(data, at) as usize
+        let key_end = ns_end + bytes.get_u16be(data, at + 2) as usize
+        let size = bytes.get_u32be(data, at + 4) as usize
+        if key_end > end || size > STORE_VALUE || size > end - key_end { return false }
+        let name = &data[at + 8..ns_end]
+        let key = &data[ns_end..key_end]
+        if !valid_key(name, key) ||
+            (ROWS.len() > 0 && compare(data, ROWS[ROWS.len() - 1], name, key) != str.Ordering.Less) { return false }
+        ROWS.push(at)
+        at = key_end + size
+    }
+    IMAGES[0].clear()
+    IMAGES[0].extend(data)
+    ACTIVE_IMAGE = 0
+    true
+}
+
+fn end_image(image: &mut [u8; ..STORE_BYTES + 8]) {
+    var check: [u8; 4] = [0; 4]
+    bytes.set_u32be(&mut check, 0, crc32c.of(image))
+    image.extend(&check)
+}
+
+fn save_store(image: &[u8]) -> bool {
+    if STORAGE.sql {
+        // SQL components contain UTF-8. Encode complete triples in bounded
+        // chunks so only the last chunk can add padding.
+        var out: [u8; >..] = []
+        var part: [u8; 4096] = [0; 4096]
+        var at: usize = 0
+        while at < image.len() {
+            let end = (at + 3072).min(image.len())
+            let n = base64.encode(&image[at..end], &mut part).unwrap()
+            out.extend(&part[0..n])
+            at = end
+        }
+        return database.write(database.Component.Lua, &out)
+    }
+    STORAGE.path.len() == 0 || file.write_atomic_mode(&STORAGE.path, image, 0x180).is_ok()
+}
+
+fn empty_store() -> bool {
+    ROWS.clear()
+    ACTIVE_IMAGE = 0
+    IMAGES[0].clear()
+    IMAGES[0].extend(&STORE_VERSION)
+    end_image(&mut IMAGES[0])
+    save_store(&IMAGES[0])
+}
+
+static var RESTORE_BUFFER: [u8; STORE_BYTES + 8] = [0; STORE_BYTES + 8]
+
+fn read_store_file(create: bool) -> bool {
+    let name = &STORAGE.path
+    match file.lstat(name) {
+        Ok(meta) => if meta.kind != file.Kind.File || meta.size > RESTORE_BUFFER.len() as u64 { return false },
+        Err(e) => return e.code == sys.ENOENT && (!create || empty_store()),
+    }
+    let f = match file.open_with(name, sys.O_RDONLY | sys.O_NONBLOCK, 0) { Ok(f) => f, Err(_) => return false }
+    let size = file.size(&f).unwrap_or(0) as usize
+    let ok = size >= 8 && size <= RESTORE_BUFFER.len() && file.read_exact_at(&f, &mut RESTORE_BUFFER[0..size], 0).is_ok()
+    let _ = file.close(f)
+    ok && decode_store(&RESTORE_BUFFER[0..size])
+}
+
+// Hold a lock on a sibling inode across every VM generation. Renaming a
+// new checkpoint over the data path would otherwise drop the exclusion.
+fn open_storage() -> Result<Option<file.File>, lua.Error> {
+    if STORAGE.sql {
+        if IMAGES[0].len() == 0 && !empty_store() { return Err(error("cannot create Lua database storage")) }
+        return Ok(None)
+    }
+    if STORAGE.path.len() == 0 {
+        let _ = empty_store()
+        return Ok(None)
+    }
+    var name: [u8; ..2053] = []
+    name.extend(&STORAGE.path)
+    name.extend(".lock")
+    match file.lstat(&name) {
+        Ok(meta) => if meta.kind != file.Kind.File { return Err(error("invalid Lua storage lock file")) },
+        Err(e) => if e.code != sys.ENOENT { return Err(error("cannot inspect Lua storage lock file")) },
+    }
+    let lock = match file.open_with(&name, sys.O_CREAT | sys.O_RDWR | sys.O_NONBLOCK, 0x180) {
+        Ok(f) => f,
+        Err(_) => return Err(error("cannot open Lua storage lock file")),
+    }
+    if file.try_lock(&lock).unwrap_or(false) && read_store_file(true) { return Ok(Some(lock)) }
+    let _ = file.close(lock)
+    Err(error("cannot exclusively lock or restore Lua storage"))
+}
+
+fn row_at(i: usize) -> usize {
+    if i == ROWS.len() { IMAGES[ACTIVE_IMAGE].len() - 4 } else { ROWS[i] }
+}
+
+fn value_at(i: usize) -> &[u8] {
+    let data = &IMAGES[ACTIVE_IMAGE]
+    let end = row_at(i + 1)
+    let size = bytes.get_u32be(data, ROWS[i] + 4) as usize
+    &data[end - size..end]
+}
+
+fn mutate_store(i: usize, found: bool, name: &[u8], key: &[u8], value: &[u8], erase: bool) -> Result<(), lua.Error> {
+    if value.len() > STORE_VALUE { return Err(error("storage value exceeds 64 KiB")) }
+    if found && !erase && str.eq(value_at(i), value) { return Ok(()) }
+    let start = row_at(i)
+    let stop = if found { row_at(i + 1) } else { start }
+    let size = if erase { 0 } else { name.len() + key.len() + value.len() + 8 }
+    let old = &IMAGES[ACTIVE_IMAGE]
+    let total = old.len() - 8 - (stop - start) + size
+    // A lower quota on restart must not prevent reads, deletes or shrinking.
+    if (!found && ROWS.len() >= STORAGE.entries) || (total > STORAGE.bytes && total > old.len() - 8) {
+        return Err(error("Lua storage quota exceeded"))
+    }
+    let other = 1 - ACTIVE_IMAGE
+    let image = &mut IMAGES[other]
+    image.clear()
+    image.extend(&old[0..start])
+    if !erase {
+        var prefix: [u8; 8] = [0; 8]
+        bytes.set_u16be(&mut prefix, 0, name.len() as u16)
+        bytes.set_u16be(&mut prefix, 2, key.len() as u16)
+        bytes.set_u32be(&mut prefix, 4, value.len() as u32)
+        image.extend(&prefix)
+        image.extend(name)
+        image.extend(key)
+        image.extend(value)
+    }
+    image.extend(&old[stop..old.len() - 4])
+    end_image(image)
+    if !save_store(image) { return Err(error("cannot commit Lua storage mutation")) }
+    ACTIVE_IMAGE = other
+    if erase {
+        for j in i..ROWS.len() - 1 { ROWS[j] = ROWS[j + 1] - (stop - start) }
+        let _ = ROWS.pop()
+    } else if found {
+        for j in i + 1..ROWS.len() { ROWS[j] = ROWS[j] - (stop - start) + size }
+    } else {
+        var j = ROWS.len()
+        ROWS.push(0)
+        while j > i { ROWS[j] = ROWS[j - 1] + size; j -= 1 }
+        ROWS[i] = start
+    }
+    Ok(())
+}
+
+fn store_call(m: &mut lua.VM, req: lua.Request, a: HostValue, b: HostValue, c: HostValue) -> Result<HostValue, lua.Error> {
+    let name = lua.value_bytes(m, a)?
+    let key = lua.value_bytes(m, b)?
+    if !valid_key(name, key) { return Err(error("invalid or reserved storage namespace or key")) }
+    let (i, found) = store_lookup(name, key)
+    if req.id == STORE_READ || req.id == STORE_DELETE {
+        if req.count != 2 { return Err(error("expected a storage namespace and key")) }
+        if req.id == STORE_DELETE {
+            if found { mutate_store(i, true, name, key, "", true)? }
+            return Ok(HostValue.Bool(found))
+        }
+        if !found { return Ok(HostValue.Nil) }
+        return lua.new_string(m, value_at(i))
+    }
+    if req.id == STORE_PUT {
+        mutate_store(i, found, name, key, lua.value_bytes(m, c)?, false)?
+        return Ok(HostValue.Nil)
+    }
+    let delta = match c { HostValue.Integer(n) => n, _ => return Err(error("increment requires an integer delta")) }
+    let current = if found {
+        match str.parse_i64(value_at(i)) { Some(n) => n, None => return Err(error("stored value is not an integer")) }
+    } else { 0 }
+    if current < -MAX_EXACT || current > MAX_EXACT || delta < -MAX_EXACT || delta > MAX_EXACT ||
+        current + delta < -MAX_EXACT || current + delta > MAX_EXACT { return Err(error("storage counter out of range")) }
+    let result = fmt.text(n = 32, "{}", current + delta)
+    mutate_store(i, found, name, key, result.bytes(), false)?
+    Ok(HostValue.Integer(current + delta))
+}

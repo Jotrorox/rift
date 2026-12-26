@@ -267,39 +267,48 @@ fn read_command(m: &mut lua.VM, t: HostValue, d: &mut Spec, i: usize) -> Result<
     Ok(())
 }
 
-fn add_asset(list: &mut [u8; ..MAX_LAYERS], source: &[u8]) -> Result<(), lua.Error> {
-    let full = resolved(source)?
+fn add_asset(list: &mut [u8; ..MAX_LAYERS], root: &[u8], source: &[u8]) -> Result<(), lua.Error> {
+    let full = asset_path(root, source)?
     if full.len() + list.len() + 1 > MAX_LAYERS { return Err(invalid("template paths exceed 4096 bytes", "")) }
     list.extend(&full)
     list.push(0)
     Ok(())
 }
 
-fn read_assets(m: &mut lua.VM, t: HostValue, field: &[u8], list: &mut [u8; ..MAX_LAYERS]) -> Result<(), lua.Error> {
+fn read_assets(m: &mut lua.VM, t: HostValue, root: &[u8], field: &[u8], list: &mut [u8; ..MAX_LAYERS]) -> Result<(), lua.Error> {
     let v = lua.get_field(m, t, field)?
     if missing(v) { return Ok(()) }
-    if let Ok(pathname) = lua.value_bytes(m, v) { return add_asset(list, pathname) }
+    if let Ok(pathname) = lua.value_bytes(m, v) { return add_asset(list, root, pathname) }
     let n = count_array(m, v, 32, field)?
     for j in 0..n {
         let item = lua.table_get(m, v, HostValue.Integer(j as i64 + 1))?
-        add_asset(list, lua.value_bytes(m, item)?)?
+        add_asset(list, root, lua.value_bytes(m, item)?)?
     }
     Ok(())
 }
 
 fn read_recipe(m: &mut lua.VM, t: HostValue, name: [u8; ..32]) -> Result<Recipe, lua.Error> {
-    fields(m, t, "directory server_jar configs plugins map accept_eula")?
+    fields(m, t, "directory source software server_jar configs plugins map accept_eula")?
+    let root = asset_root(m, t)?
     var r = NO_RECIPE
     r.name = name
     let jar = value(m, t, "server_jar", "")?
-    if jar.len() > 0 { r.jar = resolved(&jar)? }
+    if jar.len() > 0 { r.jar = asset_path(&root, &jar)? }
+    for p in &NEXT_ASSETS.packages {
+        if !str.eq(&p.name, &name) { continue }
+        if !missing(lua.get_field(m, t, "server_jar")?) { return Err(invalid("set either server_jar or software", &name)) }
+        r.jar = p.jar
+    }
     let map = value(m, t, "map", "")?
-    if map.len() > 0 { r.map = resolved(&map)? }
+    if map.len() > 0 { r.map = asset_path(&root, &map)? }
     r.eula = flag(m, t, "accept_eula", false)?
     let layer = value(m, t, "directory", "")?
-    if layer.len() > 0 { add_asset(&mut r.layers, &layer)? }
-    read_assets(m, t, "configs", &mut r.layers)?
-    read_assets(m, t, "plugins", &mut r.plugins)?
+    if layer.len() > 0 { add_asset(&mut r.layers, &root, &layer)? }
+    read_assets(m, t, &root, "configs", &mut r.layers)?
+    read_assets(m, t, &root, "plugins", &mut r.plugins)?
+    if root.len() > 0 && r.layers.len() == 0 && map.len() == 0 && r.plugins.len() == 0 && jar.len() == 0 {
+        add_asset(&mut r.layers, &root, ".")?
+    }
     if r.jar.len() == 0 && r.layers.len() == 0 { return Err(invalid("template needs a jar or a folder", &name)) }
     Ok(r)
 }
@@ -310,9 +319,9 @@ fn read_spec(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usize, g: Gr
         return Err(invalid("expected a literal loopback address or an exported private address with a nonzero port", &b.name))
     }
     if g.slots == 0 {
-        fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb storage isolation limits keep_running keep_timeout_ms")?
+        fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb reservation_mb storage isolation limits keep_running keep_timeout_ms")?
     } else {
-        fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb storage isolation limits port_range balance instances scaling version translation")?
+        fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb reservation_mb storage isolation limits port_range hosts placement balance instances scaling version translation")?
     }
     let d = &mut NEXT[i]
     d.name = b.name
@@ -369,21 +378,25 @@ fn read_spec(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usize, g: Gr
         return Err(invalid("keep_timeout_ms requires keep_running", &d.name))
     }
     read_limits(m, t, d)?
+    read_reservation(m, t, d)?
     read_command(m, t, d, i)
 }
 
-fn add_group(m: &mut lua.VM, t: HostValue, templates: HostValue, name: [u8; ..32]) -> Result<(), lua.Error> {
-    let ports = lua.get_field(m, t, "port_range")?
-    if missing(ports) || count_array(m, ports, 2, "port_range")? != 2 { return Err(invalid("expected a two-element port_range", &name)) }
-    let first = number(lua.table_get(m, ports, HostValue.Integer(1))?, 1, 65535, "port_range")?
-    let last = number(lua.table_get(m, ports, HostValue.Integer(2))?, first, 65535, "port_range")?
-    let slots = last - first + 1
+fn add_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostValue, name: [u8; ..32]) -> Result<(), lua.Error> {
+    var hosts: [HostRange; ..9] = []
+    let slots = read_hosts(m, t, &name, &mut hosts)?
     var g = SOLO
     g.first = config.NBACKENDS
     g.slots = slots
     let mode = value(m, t, "balance", "least_players")?
     g.fill = str.eq(&mode, "fill")
     if !g.fill && !str.eq(&mode, "least_players") { return Err(invalid("unknown balance policy", &name)) }
+    if !missing(lua.get_field(m, t, "placement")?) {
+        let placement = value(m, t, "placement", "spread")?
+        if hosts[0].peer.len() == 0 { return Err(invalid("placement requires group hosts", &name)) }
+        g.pack = config.equal(&placement, "pack")
+        if !g.pack && !config.equal(&placement, "spread") { return Err(invalid("expected spread or pack placement", &name)) }
+    }
     let scaling = lua.get_field(m, t, "scaling")?
     if !missing(scaling) {
         if !missing(lua.get_field(m, t, "instances")?) { return Err(invalid("cannot set both scaling and instances", &name)) }
@@ -401,26 +414,7 @@ fn add_group(m: &mut lua.VM, t: HostValue, templates: HostValue, name: [u8; ..32
         g.initial = count(m, t, "instances", 1, 0, slots)?
     }
     if g.slots > MAX - config.NBACKENDS { return Err(invalid("group exceeds available backend slots", &name)) }
-    for j in 0..g.slots {
-        // Validate the full generated name, including any numeric suffix.
-        var label: [u8; ..56] = []
-        label.extend(&name)
-        if j != 0 {
-            let suffix = fmt.text(n = 24, "-{}", j + 1)
-            label.extend(suffix.bytes())
-        }
-        if label.len() > 32 || config.backend(&label).is_some() { return Err(invalid("duplicate or overlong group member name", &label)) }
-        let i = config.NBACKENDS
-        config.BACKENDS[i].name = []
-        config.BACKENDS[i].name.extend(&label)
-        config.BACKENDS[i].addr = socket.localhost((first + j) as u16)
-        config.BACKENDS[i].more.clear()
-        config.BACKEND_HOSTS[i] = []
-        config.BACKEND_HOSTS[i].extend("127.0.0.1")
-        config.NBACKENDS += 1
-        read_spec(m, t, templates, i, g)?
-    }
-    Ok(())
+    place_group(m, t, root, templates, &name, &hosts, g)
 }
 
 fn same_policy(a: Policy, b: Policy) -> bool {
@@ -432,11 +426,12 @@ fn same_policy(a: Policy, b: Policy) -> bool {
 fn same_group(a: Group, b: Group) -> bool {
     a.first == b.first && a.slots == b.slots && a.initial == b.initial && a.scale == b.scale &&
         a.minimum == b.minimum && a.spare == b.spare && a.capacity == b.capacity && a.percent == b.percent &&
-        a.cooldown_ms == b.cooldown_ms && a.queue_threshold == b.queue_threshold && a.fill == b.fill
+        a.cooldown_ms == b.cooldown_ms && a.queue_threshold == b.queue_threshold && a.fill == b.fill && a.pack == b.pack
 }
 
 fn same(a: &Spec, b: &Spec) -> bool {
-    same_limits(&a.limits, &b.limits) && same_policy(a.policy, b.policy) && same_group(a.group, b.group) && a.env_start == b.env_start && a.recipe.eula == b.recipe.eula &&
+    a.reservation_mb == b.reservation_mb && same_place(&a.place, &b.place) && same_limits(&a.limits, &b.limits) &&
+        same_policy(a.policy, b.policy) && same_group(a.group, b.group) && a.env_start == b.env_start && a.recipe.eula == b.recipe.eula &&
         str.eq(&a.name, &b.name) && str.eq(&a.address, &b.address) && str.eq(&a.directory, &b.directory) &&
         str.eq(&a.argv, &b.argv) && str.eq(&a.stop, &b.stop) && str.eq(&a.recipe.name, &b.recipe.name) &&
         str.eq(&a.recipe.jar, &b.recipe.jar) && str.eq(&a.recipe.layers, &b.recipe.layers) &&
@@ -526,10 +521,11 @@ pub fn pending_groups() -> [usize; MAX] {
 // here gives routes and Lua hooks the same lookup as ordinary backends.
 pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     for i in 0..MAX {
-        if NEXT[i].name.len() > 0 { NEXT[i] = NONE }
+        if NEXT[i].name.len() > 0 || NEXT[i].group.slots != 0 { NEXT[i] = NONE }
     }
     read_exports(m, t)?
     let templates = lua.get_field(m, t, "templates")?
+    read_inventory(m, t, templates)?
     if !missing(templates) {
         var at = HostValue.Nil
         while let Some((key, item)) = lua.table_next(m, templates, at)? {
@@ -557,17 +553,21 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         for key in &keys {
             let item = lua.table_get(m, groups, key)?
             let name = checked_name(m, key)?
-            add_group(m, item, templates, name)?
+            add_group(m, item, t, templates, name)?
         }
     }
     check_state(m, t)?
     check_backups(m, t)?
+    check_inventory()?
     for i in 0..MAX {
-        if NEXT_EXPORT[i] && (NEXT[i].name.len() == 0 || NEXT[i].group.slots != 0) {
+        if NEXT_EXPORT[i] && NEXT[i].name.len() == 0 {
             return Err(invalid("export requires a named managed server", &config.BACKENDS[i].name))
         }
         if NEXT[i].name.len() > 0 { distinct(i)? }
         if CONFIGURED && !same(&LIVE[i], &NEXT[i]) { return Err(invalid("managed definitions changed, restart required", "")) }
     }
+    if !CONFIGURED { SAVED = [UNSET; MAX] }
+    open_state()?
+    check_capacity()?
     Ok(true)
 }

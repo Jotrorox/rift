@@ -1,0 +1,52 @@
+// A successful request returns opaque bytes. A stream append returns the
+// complete u64 sequence, which cannot use the ordinary u32 service result.
+use component_io as ipc
+use os.clock
+use wasm
+use wasm.rift
+use wasm.wasi
+
+// The component policy counts time spent inside imports. Reserve 100 ms
+// for the return over the private pipe and the guest's remaining work.
+static var BUS_DEADLINE: u64 = 0
+
+fn bus_call(id: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
+    let subject = wasi.text(wasi.item(args, 0)?)?
+    let payload = wasi.blob_bytes(wasi.item(args, 1)?)?
+    if subject.len() == 0 || subject.len() > 255 { return reject(w, reply, "invalid bus subject") }
+    let reserve = clock.monotonic_ns() + 100000000
+    if BUS_DEADLINE < reserve + 1000000 { return reject(w, reply, "insufficient bus request time remaining") }
+    let budget = ((BUS_DEADLINE - reserve) / 1000000).min(400) as u32
+    ipc.start(&mut OUT, ipc.SERVICE)
+    ipc.put(&mut OUT, ipc.BUS_CALL)
+    match id {
+        rift.BUS_REQUEST => {
+            ipc.put(&mut OUT, 1)
+            let requested = wasi.unsigned(wasi.item(args, 2)?)? as u32
+            ipc.number(&mut OUT, requested.min(budget))
+        }
+        rift.BUS_STREAM_PUBLISH => {
+            ipc.put(&mut OUT, 2)
+            ipc.number(&mut OUT, budget)
+        }
+        _ => return Err(wasm.Error.Signature),
+    }
+    ipc.bytes(&mut OUT, subject)
+    ipc.bytes(&mut OUT, payload)
+    if OUT.bad { return reject(w, reply, "bus payload exceeds the component frame limit") }
+    if !send() || !receive() { return Err(wasm.Error.Host) }
+    var r = ipc.reader()
+    if ipc.byte(&IN, &mut r) != ipc.REPLY { return Err(wasm.Error.Signature) }
+    let ok = ipc.byte(&IN, &mut r)
+    let sequence = ipc.read_wide(&IN, &mut r)
+    let body = ipc.read(&IN, &mut r)
+    if !ipc.done(&IN, &r) || ok > 1 { return Err(wasm.Error.Signature) }
+    if ok == 0 { return reject(w, reply, body) }
+    let result = wasi.set_case(w, reply, "ok")?
+    if id == rift.BUS_REQUEST {
+        if sequence != 0 { return Err(wasm.Error.Signature) }
+        return wasi.set_bytes(w, result, body)
+    }
+    if sequence == 0 || body.len() != 0 { return Err(wasm.Error.Signature) }
+    wasi.set_unsigned(w, result, sequence)
+}

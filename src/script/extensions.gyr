@@ -32,7 +32,8 @@ fn console_callback(m: &mut lua.VM, rt: &Runtime, call: &plugins.Extension) -> R
     put(m, ctx, "command", call.name)?
     put(m, ctx, "args", call.body)?
     put(m, ctx, "kind", "command")?
-    var line: [u8; >..] = []
+    if call.name.len() + 1 + call.body.len() > 1057 { return Err(error("console command too long")) }
+    var line: [u8; ..1057] = []
     line.extend(call.name)
     if call.body.len() > 0 { line.push(b' '); line.extend(call.body) }
     put(m, ctx, "text", &line)?

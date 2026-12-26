@@ -22,4 +22,10 @@ __pycache__/
 *.lua.records/
 /rift-component
 /rift-component.exe
+/rift-database
+/rift-database.exe
+/database/.gyr/
+/components/.gyr/
 /.venv/
+
+/tests/dashboard/node_modules/

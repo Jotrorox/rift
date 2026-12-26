@@ -289,13 +289,16 @@ the retired interpreter are cancelled before the new handlers run.
 ## Runtime API
 
 The global `rift` and `require("rift")` refer to the same API. The modules
-`rift.players`, `rift.permissions` and `rift.config` can also be required
-directly. Calls use dot syntax. A player target can be a name or UUID.
+`rift.players`, `rift.permissions`, `rift.servers`, `rift.config`, `rift.store`, `rift.cluster`
+and `rift.http` can also be required directly. Calls use dot syntax. A player target can be a name or UUID.
 
 | Call | Result |
 | --- | --- |
 | `rift.players()`, `rift.players.count(server)` | Joined player count, optionally limited to a backend |
-| `rift.players.get(target)` | A joined player snapshot, or `nil` |
+| `rift.players.get(target)` | A joined player snapshot, or `nil`. `locale` is the client setting and `language` includes the preferred language override |
+| `rift.players.lookup(target)` | A [directory record](database.md#player-directory) for an online or offline player, or `nil` |
+| `rift.players.search(prefix, limit)` | Recent directory records with a case-insensitive name prefix. Both arguments are optional. The limit defaults to 20 and ranges from 1 to 100 |
+| `rift.players.set_language(target, tag)` | Whether the preference was saved. Use `nil` to follow the client's locale |
 | `rift.players.visible(viewer, target)` | Whether the viewer may see that joined player. Pass `nil` for the public view |
 | `rift.players.names(server, offset)` | Names in directory order, skipping an optional zero-based offset |
 | `rift.players.list(server, offset)` | Up to 256 snapshots, with the same optional filter and offset |
@@ -309,9 +312,28 @@ directly. Calls use dot syntax. A player target can be a name or UUID.
 | `rift.permissions.has(target, node, server)` | A boolean, also available as `rift.has_permission` |
 | `rift.permissions.in_group(target, group, server)` | Membership including inheritance |
 | `rift.permissions.meta(target, key, server)` | A string, empty when absent |
+| `rift.permissions.groups()`, `track(name)`, `nodes(kind, name)` | Group, track and direct node [reports](permissions.md#read-the-live-store) |
+| `rift.permissions.compiled(target)`, `compiled_group(name)`, `profile(target, server)` | Resolved permission and metadata tables |
+| `rift.permissions.apply(arguments)`, `revision()` | [Edit permissions with the caller's authority](permissions.md#edit-permissions-from-lua), or read the current revision |
+| `rift.servers.sync(source)` | Whether a [Git template sync](templates.md) was queued on this host |
+| `rift.servers.download(template, refresh)` | Whether a software check or download was queued. Pass optional `true` for a fresh download |
 | `rift.publish(subject, payload, reply)` | Delivery count, with an optional reply subject |
+| `rift.store.get(namespace, key)` | A stored string, or `nil` |
+| `rift.store.set(namespace, key, value)` | Stores a binary-safe string |
+| `rift.store.delete(namespace, key)` | Whether an entry was removed |
+| `rift.store.increment(namespace, key, delta)` | The new integer after an atomic addition |
+| `rift.http.request(name, options, callback)` | An asynchronous outbound request ID |
+| `rift.cluster.peer()`, `rift.cluster.is_leader()` | The local peer name or `nil`, and whether this proxy may run leader jobs |
+| `rift.cluster.lease(name, ttl_ms, callback)` | Request a [named lease and fencing token](host-services.md#named-leases) |
+| `rift.cluster.renew(name, token, ttl_ms, callback)` | Request a new duration for a live grant |
+| `rift.cluster.release(name, token, callback)` | Request release of a live grant |
 | `rift.cluster_get(key)` | Committed cluster value, or `nil` |
 | `rift.cluster_set(key, value)` | Whether the change was queued for replication |
+
+Read [Lua host services](host-services.md) to configure persistent
+`storage`, named outbound HTTP `integrations` and leader-scoped `jobs`.
+Use `storage = { database = true }` with an [instance database](database.md)
+to retain Lua values through a standby takeover.
 
 Omit the server on directory calls to include every backend. Directory
 results include hidden players. Their snapshot can have a `visible_to`
@@ -352,12 +374,15 @@ end)
 milliseconds up to one day, with a minimum of 1 for a one-shot timer and
 10 for a repeating timer. Missed intervals collapse into one callback.
 A configuration generation can hold 64 active timers.
+These unnamed timers run on each serving proxy. To schedule a task once
+across a cluster, register a [named job](host-services.md#scheduled-jobs)
+with `rift.every("heartbeat", 30000, callback)`.
 
 The sandbox permits text modules and [folder plugins](plugins.md) below
 the configuration directory. It removes the file, process, package, debug
 and arbitrary code-loading interfaces. Setup and registration run before
-activation. Sending player actions and publishing messages during setup
-raise Lua errors. Validation runs setup code, including `print`, without
+activation. Player actions, publishing, store access and outbound HTTP
+requests raise Lua errors during setup. Validation runs setup code, including `print`, without
 starting the listeners or firing timers.
 
 Rift gives setup two million interpreter steps, a callback chain 150,000

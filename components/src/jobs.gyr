@@ -13,6 +13,24 @@ fn submit_job(w: &mut wasi.Writer, reply: wasi.Slot, bytes: &[u8]) -> Result<(),
     ipc.start(&mut OUT, ipc.SERVICE)
     ipc.put(&mut OUT, ipc.SUBMIT_JOB)
     ipc.bytes(&mut OUT, bytes)
+    read_handle(w, reply)
+}
+
+fn deferred_call(id: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
+    ipc.start(&mut OUT, ipc.SERVICE)
+    if id == rift.BACKGROUND_DEFER {
+        ipc.put(&mut OUT, ipc.DEFER)
+        return read_handle(w, reply)
+    }
+    ipc.put(&mut OUT, ipc.RESOLVE)
+    ipc.wide(&mut OUT, wasi.unsigned(wasi.item(args, 0)?)?)
+    write_decision(wasi.item(args, 1)?)?
+    if OUT.bad { return reject(w, reply, "oversized decision") }
+    if !send() || !receive() { return Err(wasm.Error.Host) }
+    response(ipc.RESOLVE, w, reply)
+}
+
+fn read_handle(w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
     if !send() || !receive() { return Err(wasm.Error.Host) }
     var r = ipc.reader()
     if ipc.byte(&IN, &mut r) != ipc.REPLY { return Err(wasm.Error.Signature) }

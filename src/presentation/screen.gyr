@@ -335,7 +335,7 @@ fn named_part(m: &mut lua.VM, s: &mut Screen, v: HostValue) -> Option<Part> {
 fn component(m: &mut lua.VM, v: HostValue, p: &players.Player, out: &mut [u8; >..], legacy_codes: bool) -> Result<bool, lua.Error> {
     var raw: [u8; >..] = []
     if !text_value(m, v, &mut raw)? { return Ok(false) }
-    Ok(render(out, &CONFIGS[CURRENT], &raw, p.protocol, &p.locale, legacy_codes))
+    Ok(render(out, &CONFIGS[CURRENT], &raw, p.protocol, players.language(p), legacy_codes))
 }
 
 // JSON callers share the exact validation and packet encoders used by Lua.

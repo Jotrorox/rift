@@ -1,4 +1,5 @@
 use crypto.sha256
+use database
 use encoding.json
 use os.file
 use os.path
@@ -193,18 +194,23 @@ fn read_state(s: &mut State, doc: json.Value) -> bool {
 }
 
 fn restore(s: &mut State) -> bool {
-    if s.path.len() == 0 { return true }
-    match file.lstat(&s.path) {
-        Err(err) => {
-            let dir = path.dirname(&s.path)
-            return err.code == sys.ENOENT && (dir.len() == 0 || file.is_dir(dir))
-        }
-        Ok(_) => if file.is_link(&s.path) { return false },
-    }
     var raw: [u8; >..] = []
-    if !read_limited(&s.path, &mut raw) { return false }
+    if database.permissions() {
+        if !database.read(database.Component.Permissions, &mut raw) { return false }
+        if raw.len() == 0 { return true }
+    } else {
+        if s.path.len() == 0 { return true }
+        match file.lstat(&s.path) {
+            Err(err) => {
+                let dir = path.dirname(&s.path)
+                return err.code == sys.ENOENT && (dir.len() == 0 || file.is_dir(dir))
+            }
+            Ok(_) => if file.is_link(&s.path) { return false },
+        }
+        if !read_limited(&s.path, &mut raw) { return false }
+        s.backing = sha256.digest_of(&raw)
+    }
     s.loaded = true
-    s.backing = sha256.digest_of(&raw)
     let doc = match json.parse(&raw, &mut TAPE) { Ok(v) => v, Err(_) => return false }
     read_state(s, doc)
 }
@@ -232,13 +238,18 @@ fn replace_file(s: &mut State, data: &[u8]) -> Save {
 }
 
 fn save(s: &mut State) -> Save {
-    if s.path.len() == 0 { return Save.Done }
+    if s.path.len() == 0 && !database.permissions() { return Save.Done }
     var data: [u8; >..] = []
     index_nodes(s)
     write_state(s, true, false, &mut data)
     data.push(b'\n')
     // Never install a file larger than we can load on the next boot.
     if data.len() > MAX_FILE || json.parse(&data, &mut TAPE).is_err() { return Save.Failed }
+    if database.permissions() {
+        if !database.write(database.Component.Permissions, &data) { return Save.Failed }
+        s.loaded = true
+        return Save.Done
+    }
     // An atomic rename changes the inode. Lock a stable sibling while
     // checking the old contents and installing their replacement.
     var lock_path: [u8; ..1029] = []

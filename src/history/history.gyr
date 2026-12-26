@@ -1,0 +1,166 @@
+// One compact record per account. SQL rows have stable indices, so a join,
+// departure or language change only rewrites the affected account. A UUID
+// index keeps the hot login and logout paths independent of directory size.
+use config
+use database
+use os.clock
+use players
+use str
+use wire
+
+pub const CAPACITY: usize = database.CAPACITY
+pub struct Record {
+    pub uuid: [u8; 16],
+    pub name: [u8; ..16],
+    pub first_seen: u64,
+    pub last_seen: u64,
+    pub last_ip: [u8; ..47],
+    pub last_server: [u8; ..63],
+    pub language: [u8; ..32],
+    stamp: u64,
+}
+const EMPTY: Record = Record {
+    uuid: [0; 16], name: [], first_seen: 0, last_seen: 0, last_ip: [],
+    last_server: [], language: [], stamp: 0,
+}
+pub static var RECORDS: [Record; CAPACITY] = [EMPTY; CAPACITY]
+static var COUNT: usize = 0
+static var HEADS: [u16; CAPACITY] = [0; CAPACITY]
+static var NEXT: [u16; CAPACITY] = [0; CAPACITY]
+static var LATEST: u64 = 0
+
+fn bucket(uuid: &[u8; 16]) -> usize { str.hash(uuid) as usize % CAPACITY }
+
+fn by_uuid(uuid: &[u8; 16]) -> Option<usize> {
+    var link = HEADS[bucket(uuid)]
+    while link != 0 {
+        let i = link as usize - 1
+        if wire.equal(&RECORDS[i].uuid, uuid) { return Some(i) }
+        link = NEXT[i]
+    }
+    None
+}
+
+fn insert(i: usize, record: Record) {
+    let b = bucket(&record.uuid)
+    NEXT[i] = HEADS[b]
+    HEADS[b] = (i + 1) as u16
+    RECORDS[i] = record
+    LATEST = LATEST.max(record.stamp)
+    COUNT = COUNT.max(i + 1)
+}
+
+fn remove(i: usize) {
+    let b = bucket(&RECORDS[i].uuid)
+    var prev: u16 = 0
+    var link = HEADS[b]
+    while link != 0 {
+        let j = link as usize - 1
+        if j == i {
+            if prev == 0 { HEADS[b] = NEXT[i] } else { NEXT[prev as usize - 1] = NEXT[i] }
+            return
+        }
+        prev = link
+        link = NEXT[j]
+    }
+}
+
+fn live(i: usize) -> Option<usize> { players.account(&RECORDS[i].uuid) }
+
+pub fn online(i: usize) -> bool {
+    if let Some(slot) = live(i) { return players.SLOTS[slot].joined }
+    false
+}
+
+pub fn lookup(target: &[u8]) -> Option<usize> {
+    if target.len() > 16 {
+        if let Some(id) = wire.uuid(target) { return by_uuid(&id) }
+        return None
+    }
+    var newest: u64 = 0
+    var found: Option<usize> = None
+    for i in 0..COUNT {
+        let r = &RECORDS[i]
+        if r.stamp > newest && str.eq_ignore_case(target, &r.name) {
+            found = Some(i)
+            newest = r.stamp
+        }
+    }
+    found
+}
+
+pub fn search(prefix: &[u8], limit: usize) -> [usize; ..100] {
+    var hits: [usize; ..100] = []
+    if limit == 0 || limit > 100 || prefix.len() > 16 { return hits }
+    for i in 0..COUNT {
+        let r = &RECORDS[i]
+        if prefix.len() > r.name.len() || !str.eq_ignore_case(prefix, &r.name[0..prefix.len()]) { continue }
+        var pos = hits.len()
+        if pos == limit && RECORDS[hits[pos - 1]].stamp > r.stamp { continue }
+        if pos < limit { hits.push(i) } else { pos -= 1 }
+        while pos > 0 && RECORDS[hits[pos - 1]].stamp < r.stamp {
+            hits[pos] = hits[pos - 1]
+            pos -= 1
+        }
+        hits[pos] = i
+    }
+    hits
+}
+
+pub fn valid_language(lang: &[u8]) -> bool {
+    if lang.len() > 32 { return false }
+    for c in lang { if !str.is_alnum(c) && c != b'_' && c != b'-' { return false } }
+    true
+}
+
+pub fn prepare(slot: usize) {
+    if let Some(i) = by_uuid(&players.SLOTS[slot].uuid) { players.SLOTS[slot].preferred = RECORDS[i].language }
+}
+
+pub fn set_language(target: &[u8], language: &[u8]) -> bool {
+    if !valid_language(language) { return false }
+    let i = match lookup(target) { Some(v) => v, None => return false }
+    var r = RECORDS[i]
+    r.language.clear()
+    r.language.extend(language)
+    if !store(i, &r) { return false }
+    RECORDS[i] = r
+    if let Some(slot) = live(i) {
+        players.SLOTS[slot].preferred = r.language
+        players.refresh()
+    }
+    true
+}
+
+fn vacant() -> usize {
+    if COUNT < CAPACITY { return COUNT }
+    // More records than simultaneous player slots guarantee an offline
+    // candidate. Preserve all active players' language settings.
+    var oldest = CAPACITY
+    for i in 0..COUNT {
+        if (oldest == CAPACITY || RECORDS[i].stamp < RECORDS[oldest].stamp) && !online(i) { oldest = i }
+    }
+    oldest
+}
+
+pub fn seen(slot: usize) {
+    if !database.track_players() { return }
+    let p = &players.SLOTS[slot]
+    let existing = by_uuid(&p.uuid)
+    let i = match existing { Some(v) => v, None => vacant() }
+    let now = clock.realtime_ns()
+    var record = if existing.is_some() { RECORDS[i] } else { EMPTY }
+    if existing.is_none() {
+        record.uuid = p.uuid
+        record.first_seen = now / 1000000000
+    }
+    record.name = p.name
+    record.stamp = now.max(LATEST + 1)
+    record.last_seen = record.first_seen.max(now / 1000000000)
+    record.last_ip = p.peer
+    record.last_server.clear()
+    if p.backend < config.NBACKENDS { record.last_server.extend(&config.BACKENDS[p.backend].name) }
+    if !store(i, &record) { return }
+    if i < COUNT { remove(i) }
+    insert(i, record)
+}

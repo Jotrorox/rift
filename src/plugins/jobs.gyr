@@ -15,7 +15,7 @@ enum JobState { Off, Starting, Running, Stopping }
 static var JOB_STATE: [JobState; MAX] = [JobState.Off; MAX]
 static var JOB_TASK: [u32; MAX] = [0; MAX]
 
-fn job_reply(i: usize, handle: u64, reason: &[u8]) -> bool {
+fn handle_reply(i: usize, handle: u64, reason: &[u8]) -> bool {
     ipc.start(&mut TX[i], ipc.REPLY)
     ipc.wide(&mut TX[i], handle)
     ipc.bytes(&mut TX[i], reason)
@@ -23,10 +23,10 @@ fn job_reply(i: usize, handle: u64, reason: &[u8]) -> bool {
 }
 
 fn submit_job(i: usize, bytes: &[u8]) -> bool {
-    if !available(i) || JOB_STATE[i] != JobState.Running { return job_reply(i, 0, "background worker unavailable") }
-    if bytes.len() > ipc.JOB_LIMIT { return job_reply(i, 0, "job input exceeds 16 KiB") }
-    if config.COMPONENTS[i].jobs_pending >= MAX_JOBS { return job_reply(i, 0, "job queue is full") }
-    let k = match acquire(i, 0) { Some(k) => k, None => return job_reply(i, 0, "job queue is full") }
+    if !available(i) || JOB_STATE[i] != JobState.Running { return handle_reply(i, 0, "background worker unavailable") }
+    if bytes.len() > ipc.JOB_LIMIT { return handle_reply(i, 0, "job input exceeds 16 KiB") }
+    if config.COMPONENTS[i].jobs_pending >= MAX_JOBS { return handle_reply(i, 0, "job queue is full") }
+    let k = match acquire(i, 0) { Some(k) => k, None => return handle_reply(i, 0, "job queue is full") }
     let q = &mut REQUESTS[k]
     q.state = Status.Working
     config.COMPONENTS[i].jobs += 1
@@ -35,7 +35,7 @@ fn submit_job(i: usize, bytes: &[u8]) -> bool {
     ipc.start(&mut QUEUE[k], ipc.WORK)
     ipc.bytes(&mut QUEUE[k], bytes)
     event.wake_set(JOB_TASK[i])
-    job_reply(i, q.job, "")
+    handle_reply(i, q.job, "")
 }
 
 fn next_job(i: usize) -> Option<usize> {

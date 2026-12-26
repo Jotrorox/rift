@@ -1,0 +1,123 @@
+// Components use the same local and federated subscriptions and the same
+// journal commands as clients. They have no broker credentials or control
+// rights. Only the proxy's component service can grant these two imports.
+use bus.call
+use bytes
+use exec.event
+use hal.timer
+use os.clock
+use time
+
+pub fn end_call(slot: usize, stream: bool) {
+    if !stream { unsubscribe(slot); return }
+    if WAITING[slot].message != 0 { release(WAITING[slot].message) }
+    WAITING[slot] = IDLE
+}
+
+fn component_publisher(subject: &[u8]) -> Principal {
+    var p = ANONYMOUS
+    var grant: [u8; ..SUBJECT] = []
+    grant.extend(subject)
+    p.publish.push(grant)
+    p
+}
+
+pub async fn component_request(subject: &[u8], data: &[u8], ms: usize, limit: usize, out: &mut [u8; ..65535]) -> Result<(), &[u8]> {
+    if !valid_subject(subject, false) || ms == 0 { return Err("invalid subject or timeout") }
+    if builtin(subject) { return Err("broker services require an authenticated client") }
+    if !can_publish(&component_publisher(subject), subject, "") { return Err("reserved bus subject") }
+    if data.len() > LIVE.payload { return Err("payload exceeds messaging limit") }
+    var filter = NO_FILTER
+    filter.subject = inbox()
+    let i = match subscribe(&filter, false, event.me()) {
+        Some(k) => k,
+        None => return Err("broker subscription capacity reached"),
+    }
+    let guard = call.Guard { slot: i, stream: false }
+    let sent = publish_as(subject, data, &filter.subject, "")
+    match sent {
+        None => { call.close(guard); return Err("broker capacity reached") }
+        Some(0) => { call.close(guard); return Err("no responders available") }
+        Some(_) => {}
+    }
+    select {
+        _ = wait_for(i) => {}
+        _ = timer.after(time.from_millis(ms as u64).unwrap()) => {}
+    }
+    let response = pop(&mut SUBS[i].messages)
+    let slow = SUBS[i].slow
+    call.close(guard)
+    let id = match response {
+        Some(v) => v,
+        None => return Err(if slow { "broker reply queue overflow" } else { "bus request timed out" }),
+    }
+    let fits = M[id].size <= limit.min(65535 - out.len())
+    if fits {
+        var body: [u8; >..] = []
+        append_payload(id, &mut body)
+        out.extend(&body)
+    }
+    release(id)
+    if !fits { return Err("bus reply exceeds the component frame limit") }
+    Ok(())
+}
+
+fn append_error(code: ResultCode) -> &[u8] {
+    match code {
+        ResultCode.Denied => "stream publish denied",
+        ResultCode.Unavailable => "stream leader unavailable",
+        ResultCode.Timeout => "stream publish timed out, outcome unknown",
+        ResultCode.Full => "stream storage or broker capacity unavailable",
+        _ => "invalid stream publication",
+    }
+}
+
+fn stored_sequence(out: &[u8]) -> Result<u64, &[u8]> {
+    if out.len() != 21 || out[4] != 11 { return Err("invalid stream acknowledgement") }
+    Ok(bytes.get_u64be(out, 5))
+}
+
+pub async fn component_append(name: &[u8], subject: &[u8], data: &[u8], ms: usize) -> Result<u64, &[u8]> {
+    if !valid_subject(subject, false) || builtin(subject) { return Err("invalid stream subject") }
+    if STORAGE_FAILED { return Err("stream storage unavailable") }
+    // The WIT supplies only a subject. Picking the first matching stream
+    // would make routing depend on the order of the Lua table.
+    var at = STORES
+    for i in 0..LIVE.retained.len() {
+        if !authorized(&LIVE.retained[i].subjects, subject) { continue }
+        if at != STORES { return Err("subject matches multiple streams") }
+        at = i
+    }
+    if at == STORES { return Err("no stream matches this subject") }
+    if data.len() > LIVE.retained[at].payload { return Err("payload exceeds stream limit") }
+    if !valid_name(name) || name.len() > NAME - 10 { return Err("invalid component name") }
+    var p = component_publisher(subject)
+    p.name.extend("component.")
+    p.name.extend(name)
+    // Keep the command in this worker's fixed frame while awaiting Raft.
+    // The WIT subject and payload arrive in a single 16-bit pipe frame.
+    if data.len() + subject.len() > 65535 { return Err("bus payload exceeds the component frame limit") }
+    var args: [u8; ..65535 + NAME + 6] = []
+    {
+        var encoded: [u8; >..] = []
+        put_string(&mut encoded, &LIVE.retained[at].name)
+        put_string(&mut encoded, subject)
+        put_string(&mut encoded, "")
+        args.extend(&encoded)
+    }
+    args.extend(data)
+    {
+        var local: [u8; >..] = []
+        let code = stream_command(&p, 10, &args, &args, clock.realtime_ns() / 1000, LIVE.replicated, &mut local)
+        if code != ResultCode.Done { return Err(append_error(code)) }
+        if !LIVE.replicated { return stored_sequence(&local) }
+    }
+    let id = match await replicated_reply(&p, 10, &args, LIVE.io_ms.min(ms)) {
+        Ok(v) => v,
+        Err(reason) => return Err(append_error(reason)),
+    }
+    var out: [u8; >..] = []
+    append_payload(id, &mut out)
+    release(id)
+    stored_sequence(&out)
+}

@@ -1,10 +1,19 @@
 use auth
 use bus
 use config
+use control
 use fmt
 use players
 use str
 use wire
+
+// Peer metadata, commands and replicated images use exact byte
+// equality. Keep this helper scoped to the cluster's buffer lifetimes.
+fn equal_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
 
 fn quoted(out: &mut [u8; >..], value: &[u8]) {
     out.push(b'"')
@@ -25,16 +34,22 @@ pub fn snapshot(out: &mut [u8; >..]) {
     out.extend(if LIVE.name.len() > 0 { "true" } else { "false" })
     out.extend(",\"peer\":")
     quoted(out, &LIVE.name)
+    role_json(out, LIVE.id)
     out.extend(",\"players\":")
     str.push_u32(out, (count() + players.count(config.NONE)) as u32)
     out.extend(",\"peers\":[")
+    var comma = false
     for i in 0..LIVE.members.len() {
-        if i > 0 { out.push(b',') }
+        if retired(LIVE.members[i].id) { continue }
+        if comma { out.push(b',') }
+        comma = true
         let link = &LINKS[i]
         out.extend("{\"name\":")
         quoted(out, &LIVE.members[i].name)
+        role_json(out, LIVE.members[i].id)
         out.extend(",\"connected\":")
         out.extend(if link.inbound && link.outbound { "true" } else { "false" })
+        fmt.push(out, ",\"inbound\":{},\"outbound\":{}", link.inbound, link.outbound)
         out.extend(",\"players\":")
         str.push_u32(out, REMOTE_COUNTS[i] as u32)
         out.extend(",\"connections\":")
@@ -55,12 +70,15 @@ pub fn snapshot(out: &mut [u8; >..]) {
     str.push_u64(out, TERM)
     out.extend(",\"applied\":")
     str.push_u64(out, APPLIED)
-    fmt.push(out, ",\"ready\":{},\"permissions\":{}}},", recent_quorum(), LIVE.permissions)
+    fmt.push(out, ",\"changing\":{},\"voter_mask\":{},\"outgoing_mask\":{}", changing_membership(), VOTERS, LEAVING)
+    fmt.push(out, ",\"ready\":{},\"permissions\":{}}},", control.READY && recent_quorum(), LIVE.permissions)
     fmt.push(out, "\"claims\":{{\"enabled\":{},\"ready\":{},\"active\":{}}},",
-        LIVE.claims, LIVE.claims && owner_ready(), if LIVE.claims { SEATS.len() } else { 0 })
+        LIVE.claims, LIVE.claims && owner_ready(), if LIVE.claims { IMAGE.seats.len() } else { 0 })
     fmt.push(out, "\"queues\":{{\"enabled\":{},\"ready\":{},", LIVE.queues, LIVE.queues && owner_ready())
     fmt.push(out, "\"reserved\":{},\"waiting\":{}}}", reserved_total(), waiting_total())
     service_json(out)
+    out.extend(",\"configuration\":")
+    configuration_json(out)
     out.push(b'}')
 }
 
@@ -83,21 +101,25 @@ fn roster_json(out: &mut [u8; >..]) {
 }
 
 pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
-    if str.eq(line, "cluster") || str.eq(line, "cluster status") {
+    if equal_bytes(line, "cluster") || equal_bytes(line, "cluster status") {
         snapshot(out)
         return true
     }
-    if str.eq(line, "cluster players") { roster_json(out); return true }
+    if equal_bytes(line, "cluster members") { roster_json_all(out); return true }
+    if equal_bytes(line, "cluster configuration") { configuration_json(out); return true }
+    if equal_bytes(line, "cluster players") { roster_json(out); return true }
     if !str.starts_with(line, "cluster ") { return false }
     let rest = &line[8..line.len()]
     let (verb, args) = str.split_once(rest, b' ').unwrap_or((rest, ""))
     let (target, value) = str.split_once(args, b' ').unwrap_or((args, ""))
-    if str.eq(verb, "message") || str.eq(verb, "transfer") || str.eq(verb, "kick") {
+    if membership_action(verb) {
+        if !change_membership(rest, LIVE.id) { return false }
+    } else if equal_bytes(verb, "message") || equal_bytes(verb, "transfer") || equal_bytes(verb, "kick") {
         if !action(verb, target, value) { return false }
-    } else if str.eq(verb, "state") && args.len() == 0 {
+    } else if equal_bytes(verb, "state") && args.len() == 0 {
         state_json(out)
         return true
-    } else if str.eq(verb, "get") && bus.valid_name(args) {
+    } else if equal_bytes(verb, "get") && bus.valid_name(args) {
         out.extend("{\"key\":")
         quoted(out, args)
         out.extend(",\"value\":")
@@ -106,17 +128,17 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
         str.push_u64(out, APPLIED)
         out.push(b'}')
         return true
-    } else if str.eq(verb, "set") && value.len() > 0 {
+    } else if equal_bytes(verb, "set") && value.len() > 0 {
         if !set(target, value) { return false }
-    } else if str.eq(verb, "delete") {
+    } else if equal_bytes(verb, "delete") {
         if !set(args, "") { return false }
-    } else if str.eq(verb, "maintenance") && (str.eq(args, "on") || str.eq(args, "off")) {
+    } else if equal_bytes(verb, "maintenance") && (equal_bytes(args, "on") || equal_bytes(args, "off")) {
         if !propose("control.maintenance", args) { return false }
-    } else if (str.eq(verb, "cordon") || str.eq(verb, "uncordon")) && config.backend(args).is_some() && bus.valid_name(args) {
+    } else if (equal_bytes(verb, "cordon") || equal_bytes(verb, "uncordon")) && config.backend(args).is_some() && bus.valid_name(args) {
         var key: [u8; ..64] = []
         key.extend("control.cordon.")
         key.extend(args)
-        if !propose(&key, if str.eq(verb, "cordon") { "on" } else { "off" }) { return false }
+        if !propose(&key, if equal_bytes(verb, "cordon") { "on" } else { "off" }) { return false }
     } else { return false }
     out.extend("{\"queued\":true}")
     true
@@ -125,5 +147,5 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
 pub fn local_name() -> &[u8] { &LIVE.name }
 
 pub fn peer_name(peer: usize) -> &[u8] {
-    if peer < LIVE.members.len() { &LIVE.members[peer].name } else { "" }
+    if peer < LIVE.members.len() && !retired(LIVE.members[peer].id) { &LIVE.members[peer].name } else { "" }
 }

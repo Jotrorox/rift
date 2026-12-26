@@ -125,7 +125,7 @@ fn bar_packet(c: &mut link.Link, p: &players.Player, item: &Bar, action: u8) -> 
     wire.put_varint(&mut data, boss_id(p.protocol))
     data.extend(&item.uuid)
     data.push(action)
-    if action == 0 || action == 3 { put_text(&mut data, &item.text, p.protocol, p.protocol >= 765, &p.locale) }
+    if action == 0 || action == 3 { put_text(&mut data, &item.text, p.protocol, p.protocol >= 765, players.language(p)) }
     if action == 0 || action == 2 { be32(&mut data, item.progress) }
     if action == 0 || action == 4 { data.push(item.color); data.push(item.style) }
     if action == 0 || action == 5 { data.push(item.flags) }

@@ -1,0 +1,164 @@
+// Private controller/worker pipe protocol. Only complete, validated notices
+// and replies are published. The initial frame carries secrets over stdin.
+use bytes
+use encoding.base64
+use str
+use str.utf8
+
+pub const MAX: usize = 16 * 1024 * 1024
+pub const BLOCK: usize = 16 * 1024
+pub const HELLO: usize = 12288
+
+pub const CAPACITY: usize = 16384
+pub enum Component { Managed, Permissions, Lua, History }
+pub enum Backend { Disabled, SQLite, Postgres, MariaDB }
+pub struct Settings {
+    pub backend: Backend,
+    pub path: [u8; ..1024],
+    pub url_env: [u8; ..1024],
+    pub schema: [u8; ..1024],
+    pub ca: [u8; ..1024],
+    pub standby: bool,
+    pub permissions: bool,
+    pub players: bool,
+    pub timeout_ms: usize,
+}
+
+pub const DEFAULT: Settings = Settings {
+    backend: Backend.Disabled, path: [], url_env: [], schema: [], ca: [],
+    standby: false, permissions: true, players: true, timeout_ms: 5000,
+}
+pub struct Start { pub settings: Settings, pub check: bool, pub source: bool, pub url: [u8; ..8192] }
+
+pub enum Boot { Busy, Failed, Ready }
+pub enum Op { Get, Put, Ping, Stop, Count, Begin, Clear, Commit, Rollback, Copy }
+pub struct Job { pub op: Op, pub slot: Component, pub size: usize }
+pub struct Reply { pub ok: bool, pub size: usize }
+
+pub fn slot(item: Component) -> i64 {
+    match item { Component.Managed => 1, Component.Permissions => 2, Component.Lua => 3, Component.History => 4 }
+}
+
+// Player rows are independently committed. Their bounded key is part of
+// the record so a read verifies both its position and its database slot.
+pub fn record_index(data: &[u8]) -> Option<usize> {
+    var raw: [u8; 256] = [0; 256]
+    if data.len() > 344 || base64.decode(data, &mut raw).unwrap_or(0) < 2 { return None }
+    let i = bytes.get_u16be(&raw, 0) as usize
+    if i < CAPACITY { Some(i) } else { None }
+}
+
+pub fn key(item: Component, data: &[u8]) -> Option<i64> {
+    if item != Component.History { return Some(slot(item)) }
+    if let Some(i) = record_index(data) { return Some(slot(item) + i as i64) }
+    None
+}
+
+pub fn append_row(out: &mut [u8; >..], value: &[u8], row: i64, expected: usize) -> bool {
+    if record_index(value) != Some(expected) || row != slot(Component.History) + expected as i64 { return false }
+    if expected != 0 { out.push(10) }
+    out.extend(value)
+    true
+}
+
+pub fn valid_payload(data: &[u8]) -> bool {
+    data.len() > 0 && data.len() <= MAX && str.find(data, 0).is_none() && utf8.valid(data)
+}
+
+// A schema name is the only non-literal SQL identifier. Keep its spelling
+// unambiguous in quoted SQL and the advisory lock identity.
+pub fn identifier(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 63 || str.is_digit(name[0]) { return false }
+    for c in name { if c != b'_' && !str.is_alnum(c) { return false } }
+    true
+}
+
+pub fn pack(start: &Start, buf: &mut [u8]) -> Result<usize, bytes.Error> {
+    let d = &start.settings
+    var w = bytes.writer(buf)
+    w.write_bytes("RDB1")?
+    w.write_u8(match d.backend { Backend.SQLite => 1, Backend.Postgres => 2, Backend.MariaDB => 3, _ => 0 })?
+    w.write_u8(if start.check { 1 } else if start.source { 2 } else if d.standby { 3 } else { 0 })?
+    w.write_u32be(d.timeout_ms as u32)?
+    w.write_bytes(&d.path)?
+    w.write_u8(0)?
+    w.write_bytes(&d.schema)?
+    w.write_u8(0)?
+    w.write_bytes(&d.ca)?
+    w.write_u8(0)?
+    w.write_bytes(&start.url)?
+    w.write_u8(0)?
+    Ok(w.written().len())
+}
+
+fn name(r: &mut bytes.Reader) -> Result<[u8; ..1024], bytes.Error> {
+    let raw = r.read_until(0)?
+    if raw.len() > 1024 || !utf8.valid(raw) { return Err(bytes.Error.Length) }
+    var out: [u8; ..1024] = []
+    out.extend(raw)
+    Ok(out)
+}
+
+pub fn unpack(data: &[u8]) -> Result<Start, bytes.Error> {
+    var r = bytes.reader(data)
+    if !str.eq(r.read_bytes(4)?, "RDB1") { return Err(bytes.Error.Tag) }
+    var d = DEFAULT
+    d.backend = match r.read_u8()? {
+        1 => Backend.SQLite, 2 => Backend.Postgres, 3 => Backend.MariaDB, _ => return Err(bytes.Error.Tag),
+    }
+    let mode = r.read_u8()?
+    if mode > 3 { return Err(bytes.Error.Tag) }
+    d.standby = mode == 3
+    d.timeout_ms = r.read_u32be()? as usize
+    if d.timeout_ms < 100 || d.timeout_ms > 30000 { return Err(bytes.Error.Length) }
+    d.path = name(&mut r)?
+    d.schema = name(&mut r)?
+    d.ca = name(&mut r)?
+    if (d.schema.len() > 0 || d.backend == Backend.Postgres) && !identifier(&d.schema) { return Err(bytes.Error.Tag) }
+    let raw = r.read_until(0)?
+    if raw.len() > 8192 || r.remaining() != 0 { return Err(bytes.Error.Length) }
+    if d.backend == Backend.SQLite {
+        if raw.len() > 0 || d.path.len() == 0 { return Err(bytes.Error.Tag) }
+    } else if raw.len() == 0 || d.path.len() > 0 { return Err(bytes.Error.Tag) }
+    var start = Start { settings: d, check: mode == 1, source: mode == 2, url: [] }
+    start.url.extend(raw)
+    Ok(start)
+}
+
+pub fn request(job: Job) -> [u8; 6] {
+    var b: [u8; 6] = [0; 6]
+    b[0] = match job.op {
+        Op.Get => 1, Op.Put => 2, Op.Ping => 3, Op.Stop => 4, Op.Count => 5,
+        Op.Begin => 6, Op.Clear => 7, Op.Commit => 8, Op.Rollback => 9, Op.Copy => 0,
+    }
+    b[1] = slot(job.slot) as u8
+    bytes.set_u32be(&mut b, 2, job.size as u32)
+    b
+}
+
+pub fn decode(b: &[u8; 6], readonly: bool) -> Option<Job> {
+    let op = match b[0] {
+        1 => Op.Get, 2 => Op.Put, 3 => Op.Ping, 4 => Op.Stop, 5 => Op.Count,
+        6 => Op.Begin, 7 => Op.Clear, 8 => Op.Commit, 9 => Op.Rollback, _ => return None,
+    }
+    if readonly && op != Op.Get && op != Op.Ping && op != Op.Stop && op != Op.Count { return None }
+    let item = match b[1] {
+        1 => Component.Managed, 2 => Component.Permissions, 3 => Component.Lua, 4 => Component.History, _ => return None,
+    }
+    let size = bytes.get_u32be(b, 2) as usize
+    if size > MAX || (size != 0) != (op == Op.Put) { return None }
+    Some(Job { op: op, slot: item, size: size })
+}
+
+pub fn response(ok: bool, size: usize) -> [u8; 5] {
+    var b: [u8; 5] = [0; 5]
+    b[0] = if ok { 1 } else { 0 }
+    bytes.set_u32be(&mut b, 1, size as u32)
+    b
+}
+
+pub fn result(b: &[u8; 5], op: Op) -> Option<Reply> {
+    let size = bytes.get_u32be(b, 1) as usize
+    if b[0] > 1 || size > MAX || (size != 0 && (b[0] == 0 || op != Op.Get && op != Op.Count)) { return None }
+    Some(Reply { ok: b[0] == 1, size: size })
+}

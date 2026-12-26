@@ -1,10 +1,12 @@
 // The CLI and dashboard share an HTTP protocol. A token belongs to one
 // listener only. The public status listener never enters the operator API.
+use cluster
 use control
 use crypto.hkdf
 use crypto.sha256
 use exec.full.with_timeout
 use fmt
+use gateway
 use hal.host.Errno
 use hal.timer
 use http
@@ -87,16 +89,10 @@ pub fn metrics_listener(l: socket.TcpListener) {
 }
 
 fn launch(l: socket.TcpListener, service: usize) -> bool {
-    if let Err(busy) = spawn serve(l, service) {
-        socket.close(busy.listener)
-        return invalid("no listener slot for HTTP service")
-    }
-    control.listening()
-    true
+    gateway.serve_http(l, service) || invalid("no listener slot for HTTP service")
 }
 
-#[pool(4)]
-async fn serve(var listener: socket.TcpListener, service: usize) {
+pub async fn serve(var listener: socket.TcpListener, service: usize) {
     while !control.CLOSING {
         let next: Option<Result<tcp.TcpStream, Errno>> = select {
             stream = socket.accept(&mut listener) => Some(stream),
@@ -263,6 +259,7 @@ async fn route(req: &http.MessageHead, service: usize, body: &mut mem.Buffer<u8>
         None => return fail(reply, 401, "A valid bearer token is required."),
     }
     if str.starts_with(req.path, PLUGIN_HTTP) {
+        if cluster.is_witness() { return fail(reply, 409, "A witness does not run plugins.") }
         return await extension_http(&who, req, mem.values(body), reply, plain)
     }
     let name = &req.path[5..req.path.len()]

@@ -4,6 +4,7 @@ use config
 use control
 use lua
 use managed
+use os.clock
 use os.process
 use os.socket
 use str
@@ -192,4 +193,105 @@ fn managed_checks_backup_limits_and_ownership_before_requests() {
     assert(!managed.command("restore lobby latest", &mut answer))
     assert(!managed.backups("unknown", &mut answer))
     assert(!managed_config("return {backups={keep=3},managed_servers={lobby={directory='unprepared',command={'x'}}}}"))
+}
+
+#[test]
+fn managed_group_layout_and_fresh_owner_load() {
+    let source = "return {cluster={peer='front',services={}},service_groups={games={hosts={{peer='west',address='10.1.1.1',port_range={25500,25500}},{peer='east',address='10.2.2.2',port_range={25500,25501}}},scaling={min_instances=0,capacity_per_instance=2}}}}"
+    assert(managed_config(source))
+    assert(config.NBACKENDS == 4 && config.BACKENDS[3].addr.port == 25501)
+    assert(config.equal(managed.candidate_owner(1), "west") && config.equal(managed.candidate_owner(3), "east"))
+    assert(!managed.candidate_plain(2) && !managed.candidate_export(2))
+    managed.commit()
+    assert(!managed.owns(1) && managed.group_base(3) == 1 && managed.capacity(3) == 2)
+    assert(config.equal(&managed.group_name(2), "games"))
+    managed.delegate(1, 0, 1000)
+    managed.delegate(2, 1, 1000)
+    managed.delegate(3, 1, 1000)
+    assert(managed.registered(1) && !managed.routable(1) && managed.choose(1).is_none())
+    let now = clock.monotonic_us() / 1000
+    managed.service_reply(1, 0, now, managed.SERVING, managed.ACTIVE_SLOT, managed.Demand { players: 1, reservations: 2 }, 3, 0)
+    managed.set_waiting(1, 2)
+    assert(managed.waiting_total(1) == 5)
+    managed.service_reply(2, 0, now, managed.VACANT, 0, managed.NO_DEMAND, 0, 0)
+    managed.service_reply(3, 0, now, managed.SERVING, managed.ACTIVE_SLOT, managed.NO_DEMAND, 0, 0)
+    assert(managed.choose(1) == Some(3) && managed.choose_except(1, 8) == Some(2))
+    assert(!managed.registered(2) && !managed.routable(2) && managed.choose(2).is_none())
+    managed.service_lost(3)
+    managed.service_lost(1)
+    assert(managed.routable(1) && managed.choose(1) == Some(2))
+    managed.service_lost(2)
+    assert(!managed.routable(1) && managed.choose(1).is_none())
+    assert(managed_config(source))
+}
+
+#[test]
+fn managed_owner_never_registers_for_old_players_or_grants_twice() {
+    assert(managed_config("return {cluster={peer='owner',services={groups={games={}}}},service_groups={games={hosts={{peer='owner',address='127.0.0.1',port_range={29000,29001}}},command={'unused'},scaling={min_instances=0,capacity_per_instance=1}}}}"))
+    managed.commit()
+    control.READY = true
+    let stale = managed.Demand { players: 1, reservations: 1 }
+    let pending = managed.Demand { players: 0, reservations: 1 }
+    assert(managed.renew_service(1, managed.NO_DEMAND, stale).reservations == 0)
+    assert(!managed.slot_active(1))
+    let first = managed.renew_service(1, managed.NO_DEMAND, pending)
+    assert(first.reservations == 1 && managed.slot_active(1))
+    assert(managed.renew_service(1, managed.NO_DEMAND, pending).reservations == 0)
+    assert(managed.renew_service(1, first, pending).reservations == 1)
+    var out: [u8; >..] = []
+    assert(!managed.command("stop games", &mut out))
+    assert(managed.renew_service(1, first, managed.NO_DEMAND).reservations == 0)
+    assert(managed.command("stop games", &mut out))
+    assert(managed.renew_service(1, managed.NO_DEMAND, pending).reservations == 0)
+}
+
+#[test]
+fn managed_remote_controls_do_not_replay_across_disconnects() {
+    assert(managed_config("return {cluster={peer='front',services={}},service_groups={games={hosts={{peer='host',address='127.0.0.1',port_range={29000,29001}}},instances=1}}}"))
+    managed.commit()
+    control.READY = true
+    var out: [u8; >..] = []
+    managed.delegate(1, 0, 5000)
+    let now = clock.monotonic_us() / 1000
+    managed.service_reply(1, 0, now, managed.SERVING, managed.ACTIVE_SLOT, managed.NO_DEMAND, 0, 0)
+    assert(!managed.command("restart games", &mut out))
+    let flags = managed.ACTIVE_SLOT | managed.MAY_CONTROL
+    managed.service_reply(1, 0, now, managed.SERVING, flags, managed.NO_DEMAND, 0, 0)
+    assert(managed.command("restart games", &mut out))
+    assert(!managed.command("restart games", &mut out))
+    assert(managed.send_operation(1) != 0 && managed.send_operation(1) == 0)
+    managed.service_lost(1)
+    assert(config.equal(managed.operation_status(1), "unknown"))
+    managed.service_reply(1, 1, now, managed.SERVING, flags, managed.NO_DEMAND, 0, 0)
+    assert(managed.send_operation(1) == 0)
+    assert(managed.command("restart games", &mut out))
+    managed.service_lost(1)
+    assert(config.equal(managed.operation_status(1), "cancelled") && managed.send_operation(1) == 0)
+}
+
+#[test]
+fn managed_budget_is_shared_by_named_and_distributed_games() {
+    let source = "return {cluster={peer='host',services={capacity={max_instances=3,memory_mb=1536},groups={games={}}}},managed_servers={lobby={directory='lobby',command={'unused'}}},service_groups={games={hosts={{peer='host',address='127.0.0.1',port_range={29000,29001}}},command={'unused'},reservation_mb=512,instances=0}}}"
+    assert(managed_config(source))
+    managed.commit()
+    control.READY = true
+    let cold = managed.host_usage()
+    assert(cold.instance_limit == 3 && cold.memory_limit_mb == 1536)
+    assert(cold.instances == 1 && cold.allocated_mb == 1024)
+    var out: [u8; >..] = []
+    assert(managed.command("create games", &mut out))
+    assert(managed.command("stop games", &mut out))
+    let full = managed.host_usage()
+    assert(full.instances == 2 && full.allocated_mb == 1536)
+    assert(!managed.command("create games", &mut out))
+    assert(managed_config(source))
+    assert(!managed_config("return {cluster={peer='host',services={capacity={memory_mb=1024}}}}"))
+}
+
+#[test]
+fn managed_initial_registrations_and_heap_must_fit_the_budget() {
+    assert(!managed_config("return {cluster={peer='host',services={capacity={max_instances=1}}},service_groups={games={port_range={29000,29001},instances=2,command={'unused'}}}}"))
+    assert(!managed_config("return {cluster={peer='host',services={capacity={memory_mb=256}}},managed_servers={lobby={directory='lobby',command={'unused'}}}}"))
+    assert(!managed_config("return {templates={game={server_jar='server.jar'}},managed_servers={lobby={directory='lobby',template='game',memory_mb=1024,reservation_mb=512}}}"))
+    assert(!managed_config("return {service_groups={games={placement='pack',port_range={29000,29001},command={'unused'}}}}"))
 }

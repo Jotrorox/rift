@@ -1,0 +1,98 @@
+// Copies run before any listeners or server tasks start. The primary worker
+// always owns the source, so configuration checks validate the incoming
+// registrations and permissions before we even open the destination.
+use database_io.{Op, Job, Start}
+use fmt
+use str
+
+struct Transfer { file: [u8; ..1024], to_file: bool, replace: bool }
+static var COPY: Transfer = Transfer { file: [], to_file: false, replace: false }
+
+pub fn prepare_copy(file: [u8; ..1024], to_file: bool, replace: bool) {
+    COPY = Transfer { file: file, to_file: to_file, replace: replace }
+}
+
+pub fn finish_check() -> bool {
+    var ok = true
+    if COPY.file.len() != 0 {
+        if !enabled() {
+            fmt.eprintln("rift: database copy requires a configured database")
+            ok = false
+        } else {
+            ok = command(Op.Copy)
+            if ok { fmt.println("rift: copied instance database") } else { fmt.eprintln("rift: instance database copy failed") }
+        }
+    }
+    shutdown()
+    ok
+}
+
+fn copy_plan(l: &mut Launch) {
+    if COPY.file.len() == 0 { return }
+    l.start.check = false
+    l.start.settings.standby = false
+    var d = DEFAULT
+    d.backend = Backend.SQLite
+    d.path = COPY.file
+    let disk = Start { settings: d, check: false, source: false, url: [] }
+    if COPY.to_file {
+        l.destination = Some(disk)
+    } else {
+        l.destination = Some(l.start)
+        l.start = disk
+    }
+    l.start.source = true
+    l.replace = COPY.replace
+}
+
+// Copying is a single relay command. Reuse the relay's ordinary request
+// and response buffers for every component and for the transaction itself.
+fn op(s: &Session, what: Op, out: &mut [u8; >..<], item: Component = Component.Managed, data: &[u8] = "") -> bool {
+    out.clear()
+    call(s, Job { op: what, slot: item, size: data.len() }, data, out)
+}
+
+fn count(s: &Session, out: &mut [u8; >..<]) -> Option<u32> {
+    if !op(s, Op.Count, out) { return None }
+    str.parse_u32(out)
+}
+
+fn copy_components(src: &Session, dst: &Session, replace: bool, expected: u32,
+    data: &mut [u8; >..<], out: &mut [u8; >..<]) -> bool {
+    let n = match count(dst, out) { Some(n) => n, None => return false }
+    if n > 0 && !replace {
+        fmt.eprintln("rift: destination database is not empty, use --replace to overwrite it")
+        return false
+    }
+    if n > 0 && !op(dst, Op.Clear, out) { return false }
+    var copied: u32 = 0
+    for item in [Component.Managed, Component.Permissions, Component.Lua, Component.History] {
+        if !op(src, Op.Get, data, item) { return false }
+        var at: usize = 0
+        while at < data.len() {
+            let rest = &data[at..data.len()]
+            let size = if item == Component.History { str.find(rest, 10).unwrap_or(rest.len()) } else { rest.len() }
+            if !op(dst, Op.Put, out, item, &rest[0..size]) { return false }
+            copied += 1
+            at += size + 1
+        }
+    }
+    copied == expected && count(dst, out) == Some(expected)
+}
+
+fn transfer(src: &Session, l: &Launch, data: &mut [u8; >..<], out: &mut [u8; >..<]) -> bool {
+    let start = match l.destination { Some(v) => v, None => return false }
+    let n = count(src, out).unwrap_or(0)
+    if n == 0 {
+        fmt.eprintln("rift: source database has no instance data")
+        return false
+    }
+    let dst = match spawn_child(&l.runner, start.settings.timeout_ms) { Ok(c) => c, Err(_) => return false }
+    var ok = begin(&dst, &start) && op(&dst, Op.Begin, out)
+    if ok {
+        ok = copy_components(src, &dst, l.replace, n, data, out)
+        if ok { ok = op(&dst, Op.Commit, out) } else { let _ = op(&dst, Op.Rollback, out) }
+    }
+    close(dst)
+    ok
+}

@@ -12,13 +12,30 @@ and a separate data directory. Keep a copy of existing worlds and state.
 - Lua configuration supports routing, hooks, command completion, timers,
   player interfaces and live reload. WebAssembly components run in a
   separate Gyr executable built from the same checkout.
+- Components can defer player decisions, read authenticated profile
+  properties and return command tooltips. Permission edits, managed
+  server controls, broker requests and durable stream writes need
+  [explicit import grants](docs/plugins.md#install-a-wasm-component).
 - The proxy includes local server supervision, templates, service groups,
   scaling, stopped-server backups, permission storage, queues, QUIC messaging
   and optional Raft coordination. A proxy can [wake games on a trusted
   peer](docs/managed-peers.md). Named persistent servers on Linux and macOS
   can stay up through a proxy restart. The dashboard and CLI share operator APIs.
-- The Make build pins its Gyr toolchain. Each release includes the matching
-  sources, examples, tests, component host and licenses.
+- Clusters can add learners, promote voters and witnesses, transfer leadership
+  and recover when a majority returns. Raft can also coordinate
+  [shared configuration](docs/cluster-configuration.md), durable streams
+  and named leases.
+- [Managed hosts](docs/managed-peers.md) can place service groups across
+  peers with instance and memory budgets. They can sync Git templates,
+  download game software and [mirror backups to S3](docs/backups.md#mirror-snapshots-to-s3).
+- The optional [database worker](docs/database.md) supports SQLite,
+  PostgreSQL and MariaDB, with standby takeover and transactional copies.
+- [Lua services](docs/host-services.md) include persistent storage, outbound
+  HTTP and leader jobs. [Remote decisions](docs/remote-decisions.md) cover
+  login, initial routing, transfers and kicks.
+- Releases include sources, tests, licenses, the Gyr workers, the
+  [guest SDKs](docs/plugins.md#guest-sdks), the [Java network client](docs/network-java.md)
+  and [backend permission adapters](docs/permissions-backends.md).
 
 ### Deployment changes
 
@@ -28,11 +45,9 @@ path. Use the supported [LuckPerms import](docs/permissions.md) where
 appropriate. Start new cluster storage with a consistent membership list.
 
 Each game host runs its own Rift process. To share a managed server, name
-its owner and explicitly export it on that peer. The separate remote-node
-controller, external database adapters, cloud backup uploader, old
-language-specific SDK distributions and Java companion build have been
-retired. A remote game server can still be an ordinary TCP backend.
-Use the [WIT contract](wit/rift-plugin.wit) for component development.
+its owner and explicitly export it on that peer. This replaces the old
+standalone remote controller. A remote game server can still be an ordinary
+TCP backend. Keep the proxy, workers and cluster peers on the same release.
 
 The translator connects the 42 protocols from 1.12 through 26.3 in both
 directions. The eight older protocols still work with matching backends.

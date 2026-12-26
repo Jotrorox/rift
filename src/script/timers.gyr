@@ -1,13 +1,28 @@
-// Timers are owned by one configuration generation. A repeating timer
-// skips missed ticks and cannot build up an unbounded queue of callbacks.
+// Named jobs use the same rooted callback table as timers. Only the active
+// interpreter can tick, and a delayed leader tick is never replayed later.
+use bus
+use cluster
 use config
+use control
 use lua
 use lua.HostValue
 use os.clock
+use str
 
 const MAX_TIMERS: usize = 64
-struct Timer { id: i64, due: u64, interval: u64 }
-const EMPTY_TIMER: Timer = Timer { id: 0, due: 0, interval: 0 }
+struct JobRun { name: [u8; ..64], leader: bool, epoch: u64, until: u64, caller: Caller }
+const NO_JOB: JobRun = JobRun { name: [], leader: false, epoch: 0, until: 0, caller: Caller.Anonymous }
+
+struct Timer {
+    id: i64,
+    due: u64,
+    interval: u64,
+    job: [u8; ..64],
+    leader: bool,
+    term: Option<u64>,
+    caller: Caller,
+}
+const EMPTY_TIMER: Timer = Timer { id: 0, due: 0, interval: 0, job: [], leader: false, term: None, caller: Caller.Anonymous }
 
 fn drop_timer(m: &mut lua.VM, rt: &mut Runtime, i: usize) -> Result<(), lua.Error> {
     lua.table_set(m, rt.functions, HostValue.Integer(i as i64 + 1), HostValue.Nil)?
@@ -17,9 +32,79 @@ fn drop_timer(m: &mut lua.VM, rt: &mut Runtime, i: usize) -> Result<(), lua.Erro
     Ok(())
 }
 
-fn timer_call(m: &mut lua.VM, rt: &mut Runtime, id: u32, a: HostValue, b: HostValue) -> Result<HostValue, lua.Error> {
+fn add_timer(m: &mut lua.VM, rt: &mut Runtime, every: bool, ms: i64, run: HostValue,
+    job: &[u8], leader: bool) -> Result<HostValue, lua.Error> {
+    if ms < 1 || ms > 86400000 || (every && ms < 10) { return Err(error("timer out of range (1 ms to one day, 10 ms minimum for repeats)")) }
+    if !is_function(m, run) { return Err(error("expected a timer callback")) }
+    for i in 0..MAX_TIMERS {
+        if rt.timers[i].id != 0 { continue }
+        lua.table_set(m, rt.functions, HostValue.Integer(i as i64 + 1), run)?
+        rt.serial += 1
+        let delay = ms as u64 * 1000
+        rt.timers[i] = Timer {
+            id: rt.serial, due: clock.monotonic_us() + delay, interval: if every { delay } else { 0 },
+            job: [], leader: leader, caller: rt.current_job.caller,
+            term: if rt.current_job.leader { Some(rt.current_job.epoch) } else { None },
+        }
+        rt.timers[i].job.extend(job)
+        if rt.loading { rt.timers[i].caller = Caller.Schedule(rt.timers[i].job) }
+        rt.ntimers += 1
+        if !rt.loading { config.TIMERS = rt.ntimers }
+        return Ok(HostValue.Integer(rt.serial))
+    }
+    Err(error("too many active timers"))
+}
+
+fn add_job(m: &mut lua.VM, rt: &mut Runtime, name: HostValue, ms: HostValue, scope: HostValue,
+    run: HostValue) -> Result<HostValue, lua.Error> {
+    let raw = lua.value_bytes(m, name)?
+    if !bus.valid_name(raw) { return Err(error("invalid job name")) }
+    var job: [u8; ..64] = []
+    job.extend(raw)
+    for i in 0..MAX_TIMERS {
+        if str.eq(&rt.timers[i].job, &job) { return Err(error("duplicate job name")) }
+    }
+    let n = match ms { HostValue.Integer(n) => n, _ => return Err(error("job every_ms must be an integer")) }
+    if n < 100 || n > 86400000 { return Err(error("job every_ms must be 100 to 86400000")) }
+    let mode: &[u8] = if is_nil(scope) { "cluster" } else { lua.value_bytes(m, scope)? }
+    let leader = str.eq(mode, "cluster")
+    if !leader && !str.eq(mode, "peer") { return Err(error("job scope must be cluster or peer")) }
+    add_timer(m, rt, true, n, run, &job, leader)
+}
+
+fn configure_jobs(m: &mut lua.VM, rt: &mut Runtime) -> Result<bool, lua.Error> {
+    let jobs = lua.get_field(m, rt.root, "jobs")?
+    if !is_nil(jobs) {
+        if !is_table(m, jobs) { return Ok(bad("jobs must map names to schedules")) }
+        var at = HostValue.Nil
+        while let Some((name, job)) = lua.table_next(m, jobs, at)? {
+            at = name
+            if !is_table(m, job) || !keys(m, job, "every_ms scope run", "unknown job option")? { return Ok(bad("invalid job schedule")) }
+            let ms = lua.get_field(m, job, "every_ms")?
+            let scope = lua.get_field(m, job, "scope")?
+            let run = lua.get_field(m, job, "run")?
+            let _ = add_job(m, rt, name, ms, scope, run)?
+        }
+    }
+    if !cluster.candidate_has_leader() {
+        for i in 0..MAX_TIMERS {
+            if rt.timers[i].leader { return Ok(bad("cluster jobs require cluster.storage_path or scope = 'peer'")) }
+        }
+    }
+    Ok(true)
+}
+
+fn timer_call(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, a: HostValue, b: HostValue, c: HostValue) -> Result<HostValue, lua.Error> {
+    if req.id == EVERY && req.count >= 3 {
+        if !rt.loading { return Err(error("register named jobs during configuration")) }
+        if req.count == 3 { return add_job(m, rt, a, b, HostValue.Nil, c) }
+        if !is_table(m, c) || !keys(m, c, "scope", "unknown job option")? { return Err(error("expected job options")) }
+        let scope = lua.get_field(m, c, "scope")?
+        let run = lua.arg_value(m, 3)?
+        return add_job(m, rt, a, b, scope, run)
+    }
     let n = match a { HostValue.Integer(n) => n, _ => return Err(error("timer requires an integer")) }
-    if id == CANCEL {
+    if req.id == CANCEL {
         for i in 0..MAX_TIMERS {
             if n > 0 && rt.timers[i].id == n {
                 drop_timer(m, rt, i)?
@@ -28,33 +113,28 @@ fn timer_call(m: &mut lua.VM, rt: &mut Runtime, id: u32, a: HostValue, b: HostVa
         }
         return Ok(HostValue.Bool(false))
     }
-    if n < 1 || n > 86400000 || (id == EVERY && n < 10) { return Err(error("timer out of range (1 ms to one day, 10 ms minimum for repeats)")) }
-    if !is_function(m, b) { return Err(error("expected a timer callback")) }
-    for i in 0..MAX_TIMERS {
-        if rt.timers[i].id != 0 { continue }
-        lua.table_set(m, rt.functions, HostValue.Integer(i as i64 + 1), b)?
-        rt.serial += 1
-        let delay = n as u64 * 1000
-        rt.timers[i] = Timer { id: rt.serial, due: clock.monotonic_us() + delay, interval: if id == EVERY { delay } else { 0 } }
-        rt.ntimers += 1
-        if !rt.loading { config.TIMERS = rt.ntimers }
-        return Ok(HostValue.Integer(rt.serial))
-    }
-    Err(error("too many active timers"))
+    add_timer(m, rt, req.id == EVERY, n, b, "", false)
+}
+
+fn job_valid(job: &JobRun) -> bool {
+    if control.DRAINING || cluster.is_witness() { return false }
+    !job.leader || (cluster.job_leader() && job.epoch == cluster.job_epoch())
 }
 
 fn next_deadline(rt: &Runtime) -> Option<u64> {
-    if rt.ntimers == 0 { return None }
+    var due = next_http()
+    if let Some(at) = next_lease() { due = Some(at.min(due.unwrap_or(at))) }
+    if rt.ntimers == 0 || !control.READY || control.DRAINING || cluster.is_witness() { return due }
     var next: u64 = 0
     for i in 0..MAX_TIMERS {
         let t = &rt.timers[i]
         if t.id != 0 && (next == 0 || t.due < next) { next = t.due }
     }
-    Some(next)
+    Some(next.min(due.unwrap_or(next)))
 }
 
 fn tick(m: &mut lua.VM, rt: &mut Runtime) -> Result<Invocation, lua.Error> {
-    if rt.ntimers == 0 { return Ok(Invocation.Pass) }
+    if rt.ntimers == 0 || !control.READY || control.DRAINING || cluster.is_witness() { return Ok(Invocation.Pass) }
     let now = clock.monotonic_us()
     var next = MAX_TIMERS
     for i in 0..MAX_TIMERS {
@@ -63,7 +143,32 @@ fn tick(m: &mut lua.VM, rt: &mut Runtime) -> Result<Invocation, lua.Error> {
     }
     if next == MAX_TIMERS { return Ok(Invocation.Pass) }
     let timer = rt.timers[next]
+    // A timer scheduled inside a leader callback remains tied to that
+    // invocation's term. A newly elected leader starts its own schedule.
+    if let Some(term) = timer.term {
+        if !cluster.job_leader() || term != cluster.job_epoch() {
+            drop_timer(m, rt, next)?
+            return Ok(Invocation.Pass)
+        }
+        rt.current_job.leader = true
+        rt.current_job.epoch = term
+    }
+    if timer.interval != 0 { rt.timers[next].due = now + timer.interval }
+    if timer.leader && !cluster.job_leader() { return Ok(Invocation.Pass) }
     let callback = lua.table_get(m, rt.functions, HostValue.Integer(next as i64 + 1))?
-    if timer.interval == 0 { drop_timer(m, rt, next)? } else { rt.timers[next].due = now + timer.interval }
-    Ok(Invocation.Single(Reply.Timer, callback, HostValue.Integer(timer.id)))
+    if timer.interval == 0 { drop_timer(m, rt, next)? }
+    if timer.job.len() == 0 {
+        rt.current_job.caller = timer.caller
+        return Ok(Invocation.Single(Reply.Timer, callback, HostValue.Integer(timer.id)))
+    }
+    if http_busy(&timer.job) || lease_busy(&timer.job) { return Ok(Invocation.Pass) }
+    rt.current_job = JobRun { name: timer.job, leader: timer.leader, epoch: cluster.job_epoch(), until: now + 5000000, caller: timer.caller }
+    let ctx = lua.new_table(m)?
+    put(m, ctx, "job", &timer.job)?
+    put(m, ctx, "scope", if timer.leader { "cluster" } else { "peer" })?
+    lua.set_field(m, ctx, "id", HostValue.Integer(timer.id))?
+    lua.set_field(m, ctx, "term", HostValue.Integer(rt.current_job.epoch as i64))?
+    lua.set_field(m, ctx, "leader", HostValue.Bool(cluster.job_leader()))?
+    if cluster.local_name().len() > 0 { put(m, ctx, "peer", cluster.local_name())? }
+    Ok(Invocation.Single(Reply.Timer, callback, ctx))
 }

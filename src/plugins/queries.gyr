@@ -77,6 +77,10 @@ fn read_choices(f: &ipc.Frame, result: &mut config.Suggestions) -> bool {
             if c <= 32 || c == 127 { return false }
             word.push(c)
         }
+        let tip = ipc.read(f, &mut r)
+        if tip.len() > 1024 || !utf8.valid(tip) { return false }
+        if result.tips.len() + tip.len() <= 2048 { result.tips.extend(tip) }
+        result.ends[result.values.len()] = result.tips.len() as u16
         result.values.push(word)
     }
     ipc.done(f, &r)
@@ -93,6 +97,6 @@ pub async fn suggest(ctx: &Context, result: &mut config.Suggestions) {
     let guard = Reservation { slot: k }
     header(&mut QUEUE[k], ctx, &cmd.canonical)
     if !await answered(k, deadline) { close(guard); return }
-    if REQUESTS[k].result.action == ipc.CHOICES && !read_choices(&QUEUE[k], result) { result.values.clear() }
+    if REQUESTS[k].result.action == ipc.CHOICES && !read_choices(&QUEUE[k], result) { result.values.clear(); result.tips.clear() }
     close(guard)
 }

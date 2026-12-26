@@ -1,0 +1,49 @@
+// Live players and the durable directory use the same UUID spelling.
+use auth
+use history
+use lua
+use lua.HostValue
+
+const DIRECTORY_LOOKUP: u32 = 50
+const DIRECTORY_SEARCH: u32 = 51
+const SET_LANGUAGE: u32 = 52
+
+fn directory_entry(m: &mut lua.VM, i: usize) -> Result<HostValue, lua.Error> {
+    let r = &history.RECORDS[i]
+    let t = lua.new_table(m)?
+    put(m, t, "name", &r.name)?
+    put(m, t, "uuid", &auth.dashed(&r.uuid))?
+    put(m, t, "last_ip", &r.last_ip)?
+    put(m, t, "last_server", &r.last_server)?
+    if r.language.len() != 0 { put(m, t, "language", &r.language)? }
+    lua.set_field(m, t, "first_seen", HostValue.Integer(r.first_seen as i64))?
+    lua.set_field(m, t, "last_seen", HostValue.Integer(r.last_seen as i64))?
+    lua.set_field(m, t, "online", HostValue.Bool(history.online(i)))?
+    Ok(t)
+}
+
+fn directory_call(m: &mut lua.VM, req: lua.Request, a: HostValue, b: HostValue) -> Result<HostValue, lua.Error> {
+    if req.count > 2 { return Err(error("too many player directory arguments")) }
+    if req.id == DIRECTORY_LOOKUP {
+        if req.count != 1 { return Err(error("expected a player name or UUID")) }
+        if let Some(i) = history.lookup(lua.value_bytes(m, a)?) { return directory_entry(m, i) }
+        return Ok(HostValue.Nil)
+    }
+    if req.id == SET_LANGUAGE {
+        let target = lua.value_bytes(m, a)?
+        let lang: &[u8] = if is_nil(b) { "" } else { lua.value_bytes(m, b)? }
+        if !history.valid_language(lang) { return Err(error("invalid language tag")) }
+        return Ok(HostValue.Bool(history.set_language(target, lang)))
+    }
+    let limit = if is_nil(b) { 20 } else { integer(b, 1, 100)? as usize }
+    let prefix: &[u8] = if is_nil(a) { "" } else { lua.value_bytes(m, a)? }
+    let hits = history.search(prefix, limit)
+    let t = lua.new_table(m)?
+    for i in 0..hits.len() {
+        let mark = lua.value_mark(m)
+        let entry = directory_entry(m, hits[i])?
+        lua.table_set(m, t, HostValue.Integer((i + 1) as i64), entry)?
+        lua.release_values(m, mark)?
+    }
+    Ok(t)
+}

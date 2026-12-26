@@ -1,0 +1,302 @@
+// Both SQL clients run over a persistent, authenticated stream. Advisory
+// ownership and every state write use this very same connection. No pooled
+// connection or transparent reconnect can accidentally bypass the lock.
+use database_io.{Settings, Backend, MAX}
+use exec.full.with_timeout
+use database_io.{Start, Boot, Job, Op, Component, slot, valid_payload, key, append_row}
+use fmt
+use hal.timer
+use mysql
+use os.socket.tcp
+use postgres
+use stream.Stream
+use str
+use tls
+
+static var ROOTS: [u8; 524288] = [0; 524288]
+
+struct Drivers { pg: postgres.Client, maria: mysql.Client, scratch: [u8; >..] }
+enum Statement { Namespace, Own, Present, Create, Validate, Get, Put, Ping, Count, Begin, Clear, Commit, Rollback }
+
+fn sql(settings: &Settings, op: Statement, item: Component, row: i64, out: &mut [u8; >..]) {
+    let pg = settings.backend == Backend.Postgres
+    let table = fmt.text(n = 96, "\"{}\".rift_state", &settings.schema)
+    let name = if pg { table.bytes() } else { "rift_state" }
+    match op {
+        Statement.Namespace => fmt.push(out, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='{}'", &settings.schema),
+        Statement.Own => {
+            if pg {
+                fmt.push(out, "SELECT pg_catalog.pg_try_advisory_lock(1380533844,pg_catalog.hashtext('{}'))", &settings.schema)
+            } else {
+                out.extend("SELECT GET_LOCK(CONCAT('rift:', SHA2(LOWER(DATABASE()),256)), 0)")
+            }
+        }
+        Statement.Present => {
+            if pg {
+                fmt.push(out, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='{}' AND table_name='rift_state'", &settings.schema)
+            } else {
+                out.extend("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='rift_state'")
+            }
+        }
+        Statement.Create => {
+            fmt.push(out, "CREATE TABLE {}(slot INTEGER PRIMARY KEY, format INTEGER NOT NULL, payload ", name)
+            if pg { out.extend("TEXT NOT NULL)") } else { out.extend("LONGTEXT CHARACTER SET utf8mb4 NOT NULL) ENGINE=InnoDB") }
+        }
+        Statement.Validate => {
+            fmt.push(out, "SELECT COUNT(*) FROM {} WHERE slot IS NULL OR slot < 1 OR slot > 16387 OR format IS NULL OR format <> 1 OR payload IS NULL OR LENGTH(payload) = 0", name)
+        }
+        Statement.Get => {
+            if item == Component.History {
+                fmt.push(out, "SELECT payload,slot FROM {} WHERE slot>=4 AND format=1 ORDER BY slot", name)
+            } else { fmt.push(out, "SELECT payload FROM {} WHERE slot={} AND format=1", name, slot(item)) }
+        }
+        Statement.Put => {
+            fmt.push(out, "INSERT INTO {}(slot,format,payload) VALUES({},1,", name, row)
+            if pg { out.extend("$1) ON CONFLICT(slot) DO UPDATE SET payload=EXCLUDED.payload") } else { out.extend("?) ON DUPLICATE KEY UPDATE payload=VALUES(payload)") }
+        }
+        Statement.Ping => {
+            if pg { out.extend("SELECT 1") } else { out.extend("SELECT IS_USED_LOCK(CONCAT('rift:', SHA2(LOWER(DATABASE()),256))) = CONNECTION_ID()") }
+        }
+        Statement.Count => fmt.push(out, "SELECT COUNT(*) FROM {}", name),
+        Statement.Begin => out.extend("START TRANSACTION"),
+        Statement.Clear => fmt.push(out, "DELETE FROM {}", name),
+        Statement.Commit => out.extend("COMMIT"),
+        Statement.Rollback => out.extend("ROLLBACK"),
+    }
+}
+
+async fn pg_statement<T: Stream>(c: &mut postgres.Client, s: &mut T, buf: &mut [u8], text: &[u8], data: &[u8], out: &mut [u8; >..], many: bool) -> Result<(), postgres.Error> {
+    var count: usize = 0
+    if data.len() > 0 {
+        let args: [Option<&[u8]>; 1] = [Some(data)]
+        await postgres.query(c, s, buf, text, &args)?
+    } else { await postgres.query(c, s, buf, text)? }
+    loop {
+        match await postgres.next(c, s, buf)? {
+            postgres.Event.Row(row) => {
+                let col = match postgres.get(&row, 0)? { Some(v) => v, None => return Err(postgres.Error.Protocol) }
+                if many {
+                    let id = match postgres.get(&row, 1)? { Some(v) => v, None => return Err(postgres.Error.Protocol) }
+                    let n = str.parse_u32(id).unwrap_or(0) as i64
+                    if !append_row(out, col, n, count) { return Err(postgres.Error.Protocol) }
+                    count += 1
+                } else {
+                    if out.len() != 0 || !valid_payload(col) { return Err(postgres.Error.Protocol) }
+                    out.extend(col)
+                }
+            }
+            postgres.Event.Ready => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+async fn my_statement<T: Stream>(c: &mut mysql.Client, s: &mut T, buf: &mut [u8], text: &[u8], data: &[u8], out: &mut [u8; >..], many: bool) -> Result<(), mysql.Error> {
+    var count: usize = 0
+    if data.len() > 0 {
+        let stmt = await mysql.prepare_cached(c, s, buf, text)?
+        let args = [mysql.Param.Text(data)]
+        await mysql.execute(c, s, buf, &args, Some(stmt))?
+    } else { await mysql.query(c, s, buf, text)? }
+    loop {
+        match await mysql.next(c, s, buf)? {
+            mysql.Event.Row(row) => {
+                let col = match mysql.get(&row, 0)? { Some(v) => v, None => return Err(mysql.Error.Protocol) }
+                if many {
+                    let id = match mysql.get(&row, 1)? { Some(v) => v, None => return Err(mysql.Error.Protocol) }
+                    let n = str.parse_u32(id).unwrap_or(0) as i64
+                    if !append_row(out, col, n, count) { return Err(mysql.Error.Protocol) }
+                    count += 1
+                } else {
+                    if out.len() != 0 || !valid_payload(col) { return Err(mysql.Error.Protocol) }
+                    out.extend(col)
+                }
+            }
+            mysql.Event.Done(summary) => {
+                if summary.more || summary.warnings != 0 { return Err(mysql.Error.Protocol) }
+                return Ok(())
+            }
+            _ => {}
+        }
+    }
+}
+
+// Report codes only. Diagnostic strings from the remote server can contain
+// the account name, query arguments and parts of the stored data.
+async fn statement<T: Stream>(cfg: &Settings, c: &mut Drivers, s: &mut T, op: Statement, item: Component, data: &[u8], out: &mut [u8; >..]) -> bool {
+    var text: [u8; >..] = []
+    let many = op == Statement.Get && item == Component.History
+    let row = if op == Statement.Put { key(item, data).unwrap_or(0) } else { slot(item) }
+    if row == 0 { return false }
+    sql(cfg, op, item, row, &mut text)
+    let wait = (cfg.timeout_ms as u64).ms()
+    if cfg.backend == Backend.Postgres {
+        match await with_timeout(wait, pg_statement(&mut c.pg, s, &mut c.scratch, &text, data, out, many)) {
+            Ok(Ok(_)) => return true,
+            Ok(Err(postgres.Error.Server(e))) => fmt.eprintln("rift: PostgreSQL statement failed (SQLSTATE {})", &e.code),
+            Ok(Err(_)) => fmt.eprintln("rift: PostgreSQL session error"),
+            Err(_) => fmt.eprintln("rift: PostgreSQL statement timed out"),
+        }
+    } else {
+        match await with_timeout(wait, my_statement(&mut c.maria, s, &mut c.scratch, &text, data, out, many)) {
+            Ok(Ok(_)) => return true,
+            Ok(Err(mysql.Error.Server(e))) => fmt.eprintln("rift: MariaDB statement failed (error {})", e.code),
+            Ok(Err(_)) => fmt.eprintln("rift: MariaDB session error"),
+            Err(_) => fmt.eprintln("rift: MariaDB statement timed out"),
+        }
+    }
+    false
+}
+
+fn scalar(bytes: &[u8], value: u8) -> bool { bytes.len() == 1 && bytes[0] == value }
+
+async fn setup<T: Stream>(start: &Start, c: &mut Drivers, s: &mut T) -> Option<bool> {
+    let cfg = &start.settings
+    if cfg.backend == Backend.Postgres {
+        var available: [u8; >..] = []
+        if !await statement(cfg, c, s, Statement.Namespace, Component.Managed, "", &mut available) { return None }
+        if !scalar(&available, b'1') {
+            fmt.eprintln("rift: PostgreSQL schema is missing or inaccessible")
+            return None
+        }
+    }
+    if !start.check {
+        loop {
+            var owner: [u8; >..] = []
+            if !await statement(cfg, c, s, Statement.Own, Component.Managed, "", &mut owner) { return None }
+            if scalar(&owner, b't') || scalar(&owner, b'1') { break }
+            if !scalar(&owner, b'f') && !scalar(&owner, b'0') { return None }
+            if !cfg.standby {
+                fmt.eprintln("rift: database already owned by another Rift, set database.standby = true to wait")
+                return None
+            }
+            boot(Boot.Busy)
+            await timer.after(1.s())
+        }
+    }
+    var present: [u8; >..] = []
+    if !await statement(cfg, c, s, Statement.Present, Component.Managed, "", &mut present) { return None }
+    if scalar(&present, b'0') {
+        if start.check { return Some(false) }
+        if start.source { fmt.eprintln("rift: missing source database table"); return None }
+        var result: [u8; >..] = []
+        if !await statement(cfg, c, s, Statement.Create, Component.Managed, "", &mut result) { return None }
+    } else if !scalar(&present, b'1') { return None }
+    var invalid: [u8; >..] = []
+    if !await statement(cfg, c, s, Statement.Validate, Component.Managed, "", &mut invalid) { return None }
+    if !scalar(&invalid, b'0') {
+        fmt.eprintln("rift: unsupported database schema version or malformed row")
+        return None
+    }
+    Some(true)
+}
+
+fn query_op(op: Op) -> Statement {
+    match op {
+        Op.Put => Statement.Put, Op.Get => Statement.Get, Op.Count => Statement.Count,
+        Op.Begin => Statement.Begin, Op.Clear => Statement.Clear, Op.Commit => Statement.Commit,
+        Op.Rollback => Statement.Rollback, _ => Statement.Ping,
+    }
+}
+
+async fn session<T: Stream>(start: &Start, c: &mut Drivers, s: &mut T) {
+    let exists = match await setup(start, c, s) {
+        Some(found) => found,
+        None => { boot(Boot.Failed); return }
+    }
+    boot(Boot.Ready)
+    var healthy = true
+    loop {
+        let job = next_job(start.check || start.source)
+        if job.op == Op.Stop {
+            if healthy {
+                if start.settings.backend == Backend.Postgres {
+                    let _ = await with_timeout(500.ms(), postgres.terminate(&mut c.pg, s))
+                } else {
+                    let _ = await with_timeout(500.ms(), mysql.terminate(&mut c.maria, s))
+                }
+            }
+            return
+        }
+        var input: [u8; >..] = []
+        var out: [u8; >..] = []
+        receive(job.size, &mut input)
+        if healthy && (job.op != Op.Get || exists) {
+            healthy = await statement(&start.settings, c, s, query_op(job.op), job.slot, &input, &mut out)
+            if job.op == Op.Ping && !scalar(&out, b'1') { healthy = false }
+        }
+        // After timeout or protocol failure the connection must never be
+        // used again. Answer any queued requests until the controller exits.
+        reply(job, healthy, &out)
+    }
+}
+
+async fn login_plain<T: Stream>(pg: bool, a: &Login, c: &mut Drivers, s: &mut T) -> bool {
+    if pg { return (await postgres.connect(&mut c.pg, s, &mut c.scratch, &a.user, &a.db, &a.password)).is_ok() }
+    (await mysql.connect(&mut c.maria, s, &mut c.scratch, &a.user, &a.db, &a.password)).is_ok()
+}
+
+async fn login_secure(pg: bool, a: &Login, c: &mut Drivers, raw: tcp.TcpStream, cfg: &tls.ClientConfig, hello: &mut [u8]) -> Result<tls.Conn<tcp.TcpStream>, bool> {
+    if !pg {
+        return match await mysql.connect_tls(&mut c.maria, raw, hello, cfg, &a.user, &a.db, &a.password) {
+            Ok(conn) => Ok(conn), Err(_) => Err(false),
+        }
+    }
+    var sock = raw
+    if (await postgres.request_tls(&mut sock)).is_err() { tcp.close(sock); return Err(false) }
+    var conn = match await tls.connect_p256(sock, cfg, "", None, true) {
+        Ok(stream) => stream,
+        Err(_) => return Err(false),
+    }
+    if (await postgres.connect(&mut c.pg, &mut conn, hello, &a.user, &a.db, &a.password)).is_err() { conn.close(); return Err(false) }
+    Ok(conn)
+}
+
+async fn run_remote(start: &Start) {
+    let cfg = &start.settings
+    let a = match endpoint(start) {
+        Some(a) => a,
+        None => { fmt.eprintln("rift: invalid database connection URL"); boot(Boot.Failed); return }
+    }
+    var roots: usize = 0
+    if a.secure {
+        roots = if cfg.ca.len() > 0 { tls.load_pem(&cfg.ca, &mut ROOTS).unwrap_or(0) } else { tls.system_roots(&mut ROOTS).unwrap_or(0) }
+        if roots == 0 {
+            fmt.eprintln("rift: cannot load database certificate authorities")
+            boot(Boot.Failed)
+            return
+        }
+    }
+    let wait = (cfg.timeout_ms as u64).ms()
+    var c = Drivers { pg: postgres.new(), maria: mysql.new(), scratch: [] }
+    let page: [u8; 4096] = [0; 4096]
+    for _i in 0..MAX / 4096 + 1 { c.scratch.extend(&page) }
+    let pg = cfg.backend == Backend.Postgres
+    var raw = match await with_timeout(wait, tcp.connect_host(&a.host, a.port)) {
+        Ok(Ok(sock)) => sock,
+        Ok(Err(_)) => { fmt.eprintln("rift: cannot connect to instance database"); boot(Boot.Failed); return }
+        Err(_) => { fmt.eprintln("rift: instance database connection timed out"); boot(Boot.Failed); return }
+    }
+    let _ = tcp.set_nodelay(&raw, true)
+    if a.secure {
+        let trust = tls.ClientConfig { host: &a.host, anchors: &ROOTS[0..roots], verify: true }
+        var hello: [u8; 16384] = [0; 16384]
+        match await with_timeout(wait, login_secure(pg, &a, &mut c, raw, &trust, &mut hello)) {
+            Ok(Ok(t)) => {
+                var socket = t
+                await session(start, &mut c, &mut socket)
+                socket.close()
+                return
+            }
+            Ok(Err(_)) => {}
+            Err(_) => {}
+        }
+    } else {
+        let authenticated = (await with_timeout(wait, login_plain(pg, &a, &mut c, &mut raw))).unwrap_or(false)
+        if authenticated { await session(start, &mut c, &mut raw) }
+        tcp.close(raw)
+        if authenticated { return }
+    }
+    fmt.eprintln("rift: instance database authentication or TLS handshake failed")
+    boot(Boot.Failed)
+}

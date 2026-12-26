@@ -1,0 +1,233 @@
+// Feed durable operations to the replica without a live TCP/QUIC listener.
+// The independent client suite covers forwarding, elections and disk restart.
+use bus
+use bytes
+use lua
+use str
+
+fn journal_config(source: &[u8]) -> bool {
+    var m = lua.create()
+    var output: [u8; >..] = []
+    lua.init(&mut m, &lua.DEFAULT_LIMITS).unwrap()
+    let _ = lua.exec_values(&mut m, source, &mut output).unwrap()
+    let t = lua.result_value(&mut m, 0).unwrap()
+    let valid = bus.configure(&mut m, t).unwrap_or(false)
+    lua.close(&mut m, &mut output).unwrap()
+    valid
+}
+
+const JOBS: [u8] = "return {messaging={replicated_streams=true,streams={jobs={subjects={'game.>'},max_messages=2}}}}"
+
+#[test]
+fn journal_configuration_fingerprint() {
+    assert(!journal_config("return {messaging={replicated_streams=true}}"))
+    assert(!journal_config("return {messaging={replicated_streams={},streams={jobs={subjects={'game.>'}}}}}"))
+    assert(!journal_config("return {messaging={replicated_streams=true,streams={}}}"))
+    assert(!journal_config("return {messaging={replicated_streams=true,storage_path='bus.bin',streams={jobs={subjects={'game.>'}}}}}"))
+    assert(journal_config("return {messaging={replicated_streams=true,streams={b={subjects={'x','a'}},a={subjects={'game.>'}}}}}"))
+    var first: [u8; >..] = []
+    bus.stream_settings(&mut first)
+    assert(journal_config("return {messaging={replicated_streams=true,streams={a={subjects={'game.>'}},b={subjects={'a','x'}}}}}"))
+    var second: [u8; >..<] = []
+    bus.stream_settings(&mut second)
+    assert(str.eq(&first, &second))
+    assert(journal_config("return {messaging={replicated_streams=true,streams={a={subjects={'game.>'}},b={subjects={'a','x'},max_messages=5}}}}"))
+    second.clear()
+    bus.stream_settings(&mut second)
+    assert(!str.eq(&first, &second))
+}
+
+fn journal_op(op: u8, grant: &[u8], out: &mut [u8; >..]) {
+    out.push(op)
+    bus.put_string(out, "worker")
+    out.push(0)
+    if op == 10 {
+        out.push(1)
+        bus.put_string(out, grant)
+    }
+    out.push(1)
+    bus.put_string(out, grant)
+    bus.put_string(out, "jobs")
+    if op == 10 {
+        bus.put_string(out, "game.job")
+        bus.put_string(out, "")
+        out.extend("payload")
+    } else {
+        bus.put_string(out, "durable")
+        if op == 12 {
+            bus.put_string(out, "game.job")
+            var settings: [u8; 16] = [0; 16]
+            bytes.set_u32be(&mut settings, 8, 100)
+            bytes.set_u32be(&mut settings, 12, 1)
+            out.extend(&settings)
+        }
+        if op == 13 { out.extend("\x00\x00\x00\x01") }
+        if op == 15 { out.extend("\x00\x00\x00\x00\x00\x00\x00\x01") }
+    }
+}
+
+fn journal_apply(code: u8, term: u64, now: u64, out: &mut [u8; >..<]) {
+    var payload: [u8; >..] = []
+    journal_op(code, "game.>", &mut payload)
+    assert(bus.valid_stream_request(&payload))
+    out.clear()
+    bus.apply_stream(&payload, term, now, out).unwrap()
+}
+
+#[test]
+fn journal_deadlines_replay_unchanged_until_election() {
+    assert(journal_config(&JOBS))
+    bus.commit()
+    assert(bus.replicated_streams())
+    var out: [u8; >..<] = []
+    journal_apply(10, 1, 2000000, &mut out)
+    assert(out.len() == 22 && out[0] == 0 && out[5] == 11)
+    assert(bytes.get_u64be(&out, 6) == 1 && bytes.get_u64be(&out, 14) == 2000)
+    journal_apply(12, 1, 2000000, &mut out)
+    journal_apply(13, 1, 2000000, &mut out)
+    assert(out[5] == 14 && bytes.get_u32be(&out, 22) == 1)
+    var image: [u8; >..] = []
+    bus.stream_image(&mut image)
+    journal_apply(15, 1, 2000010, &mut out)
+    assert(out[0] == 0)
+    var reader = bytes.reader(&image)
+    bus.restore_streams(&mut reader).unwrap()
+    assert(reader.is_done())
+    journal_apply(13, 1, 2099999, &mut out)
+    assert(out.len() == 6 && out[5] == 2)
+    journal_apply(13, 1, 2100000, &mut out)
+    assert(out[5] == 14 && bytes.get_u32be(&out, 22) == 2)
+    journal_apply(13, 2, 2100001, &mut out)
+    assert(out[5] == 14 && bytes.get_u32be(&out, 22) == 3)
+    journal_apply(15, 2, 2100002, &mut out)
+    assert(out[0] == 0)
+    journal_apply(15, 2, 2100003, &mut out)
+    assert(out.len() == 1 && out[0] == 2)
+    journal_apply(13, 3, 2100004, &mut out)
+    assert(out.len() == 6 && out[5] == 2)
+}
+
+#[test]
+fn journal_malformed_requests_and_checkpoint_corruption() {
+    assert(journal_config(&JOBS))
+    bus.commit()
+    var denied: [u8; >..] = []
+    journal_op(10, "other.>", &mut denied)
+    assert(!bus.valid_stream_request(&denied))
+    var request: [u8; >..] = []
+    journal_op(12, "game.>", &mut request)
+    assert(bus.valid_stream_request(&request))
+    for end in 0..request.len() { assert(!bus.valid_stream_request(&request[0..end])) }
+    request.push(0)
+    assert(!bus.valid_stream_request(&request))
+    var out: [u8; >..<] = []
+    journal_apply(10, 1, 2000000, &mut out)
+    journal_apply(12, 1, 2000001, &mut out)
+    var image: [u8; >..] = []
+    bus.stream_image(&mut image)
+    for end in 0..image.len() {
+        var reader = bytes.reader(&image[0..end])
+        assert(bus.restore_streams(&mut reader).is_err())
+    }
+    image[12] ^= 1
+    var broken = bytes.reader(&image)
+    assert(bus.restore_streams(&mut broken).is_err())
+    journal_apply(13, 1, 2000002, &mut out)
+    assert(out[5] == 14 && bytes.get_u64be(&out, 6) == 1)
+}
+
+#[test]
+fn journal_disaster_recovery_rebases_the_term_only() {
+    assert(journal_config(&JOBS))
+    bus.commit()
+    var out: [u8; >..<] = []
+    journal_apply(10, 78, 1000000, &mut out)
+    journal_apply(12, 78, 1000001, &mut out)
+    journal_apply(13, 78, 1000002, &mut out)
+    journal_apply(15, 78, 1000003, &mut out)
+    journal_apply(10, 78, 1000004, &mut out)
+    journal_apply(13, 78, 1000005, &mut out)
+    assert(out[5] == 14 && bytes.get_u64be(&out, 6) == 2 && bytes.get_u32be(&out, 22) == 1)
+    bus.restart_stream_epoch()
+    var image: [u8; >..] = []
+    bus.stream_image(&mut image)
+    var reader = bytes.reader(&image)
+    bus.restore_streams(&mut reader).unwrap()
+    journal_apply(13, 2, 1000006, &mut out)
+    assert(out[5] == 14 && bytes.get_u64be(&out, 6) == 2 && bytes.get_u32be(&out, 22) == 2)
+    journal_apply(10, 2, 1000007, &mut out)
+    assert(out[5] == 11 && bytes.get_u64be(&out, 6) == 3)
+}
+
+fn journal_full_request(code: u8, stream: &[u8], owner: &[u8], subject: &[u8], args: &mut [u8; >..<]) {
+    args.clear()
+    args.push(code)
+    bus.put_string(args, owner)
+    args.push(1)
+    if code == 10 {
+        args.push(1)
+        bus.put_string(args, ">")
+    }
+    args.push(1)
+    bus.put_string(args, ">")
+    bus.put_string(args, stream)
+    if code == 10 {
+        bus.put_string(args, subject)
+        var reply: [u8; ..255] = []
+        reply.extend("_INBOX.")
+        reply.extend(&subject[7..subject.len()])
+        bus.put_string(args, &reply)
+        let body: [u8; 4096] = [b'x'; 4096]
+        args.extend(&body)
+    } else {
+        bus.put_string(args, owner)
+        if code == 12 {
+            bus.put_string(args, subject)
+            var settings: [u8; 16] = [0; 16]
+            bytes.set_u32be(&mut settings, 8, 60000)
+            bytes.set_u32be(&mut settings, 12, 64)
+            args.extend(&settings)
+        } else { args.extend("\x00\x00\x00\x40") }
+    }
+}
+
+#[test]
+fn journal_full_checkpoint_fits_cluster_budget() {
+    assert(journal_config("local s={} for i=1,4 do s[string.rep('s',63)..i]={subjects={'>'}} end return {messaging={replicated_streams=true,streams=s}}"))
+    bus.commit()
+    var stream: [u8; 64] = [b's'; 64]
+    var owner: [u8; 64] = [b'o'; 64]
+    let subject: [u8; 255] = [b'x'; 255]
+    var args: [u8; >..<] = []
+    var reply: [u8; >..<] = []
+    for i in 0..4 {
+        stream[63] = b'1' + i as u8
+        journal_full_request(10, &stream, &owner, &subject, &mut args)
+        for _ in 0..256 {
+            reply.clear()
+            bus.apply_stream(&args, 1, 2000000, &mut reply).unwrap()
+            assert(reply[0] == 0)
+        }
+        for n in 0..32 {
+            owner[63] = b'A' + (n % 16) as u8
+            owner[62] = b'A' + (n / 16) as u8
+            for code in 12..14 {
+                journal_full_request(code as u8, &stream, &owner, &subject, &mut args)
+                reply.clear()
+                bus.apply_stream(&args, 1, 2000000, &mut reply).unwrap()
+                assert(reply[0] == 0)
+            }
+        }
+    }
+    var image: [u8; >..] = []
+    bus.stream_image(&mut image)
+    // All four MiB payloads, 1,024 maximum-length subject/reply pairs,
+    // 128 consumers and 8,192 pending acknowledgements with deadlines.
+    assert(image.len() == 4950109 + 4 && image.len() <= 6 * 1024 * 1024)
+    var r = bytes.reader(&image)
+    bus.restore_streams(&mut r).unwrap()
+    assert(r.is_done())
+    var restored: [u8; >..] = []
+    bus.stream_image(&mut restored)
+    assert(str.eq(&image, &restored))
+}

@@ -1,6 +1,7 @@
 // Configuration is an immutable layer over changes made by operators.
 // Parse it into the inactive store so a failed reload changes no grants.
 use config
+use database
 use fmt
 use lua
 use lua.HostValue
@@ -309,9 +310,12 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     let section = lua.get_field(m, t, "permissions")?
     var filename: [u8; ..1024] = []
     if !nil(section) {
-        if !fields(m, section, "file groups users tracks access")? { return Ok(bad("expected file, groups, users, tracks or access")) }
+        if !fields(m, section, "file groups users tracks access report_contexts")? {
+            return Ok(bad("expected file, groups, users, tracks, access or report_contexts"))
+        }
         let f = lua.get_field(m, section, "file")?
         if !nil(f) {
+            if database.permissions() { return Ok(bad("permissions.file conflicts with database.permissions")) }
             let name = match lua.value_bytes(m, f) { Ok(t) => t, Err(_) => return Ok(bad("file must be a path")) }
             if name.len() == 0 || str.find(name, 0).is_some() { return Ok(bad("invalid permission store path")) }
             if !path.is_abs(name) { filename.extend(&config.BASE_DIR) }
@@ -334,7 +338,17 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
             s.revision = s.revision.max(active.revision)
         }
     }
+    s.report_contexts = []
     if !nil(section) {
+        let report = lua.get_field(m, section, "report_contexts")?
+        if !strings(m, report, &mut s.report_contexts, false)? { return Ok(bad("invalid report_contexts allowlist")) }
+        for i in 0..s.report_contexts.len() {
+            let key = &s.report_contexts[i]
+            if reserved(key) { return Ok(bad("report_contexts cannot override built-in contexts")) }
+            for j in 0..i {
+                if equal(key, &s.report_contexts[j]) { return Ok(bad("duplicate report_contexts key")) }
+            }
+        }
         let groups = lua.get_field(m, section, "groups")?
         if !subjects(s, m, groups, true)? { return Ok(bad("invalid group definition")) }
         let users = lua.get_field(m, section, "users")?

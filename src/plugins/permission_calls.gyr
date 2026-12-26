@@ -1,0 +1,81 @@
+// Service subtypes mirror components/src/permission_calls.gyr. The runner
+// never supplies the name used in the audit trail or a command to execute.
+use component_io as ipc
+use control
+use permissions
+use permissions.ComponentEdit
+use players
+use str.utf8
+
+const PERM_SET: u8 = 1
+const PERM_ADD_GROUP: u8 = 2
+const PERM_REMOVE_GROUP: u8 = 3
+const PERM_GROUPS: u8 = 4
+const PERM_LIST_GROUPS: u8 = 5
+const PERM_SET_META: u8 = 6
+
+static var GROUP_CURSORS: [permissions.GroupCursor; MAX] = [permissions.GROUP_START; MAX]
+
+fn permission_call(i: usize, r: &mut ipc.Reader) -> bool {
+    if i >= MAX { return false }
+    let f = &RX[i]
+    let op = ipc.byte(f, r)
+    var out: [u8; >..] = []
+    if op == PERM_LIST_GROUPS {
+        let resume = ipc.byte(f, r)
+        if resume > 1 || !ipc.done(f, r) { return false }
+        let status: usize = match permissions.component_group_directory(&mut GROUP_CURSORS[i], resume != 0, &mut out) {
+            permissions.GroupPart.Done => 0,
+            permissions.GroupPart.More => 1,
+            permissions.GroupPart.Restart => 2,
+        }
+        return reply(i, true, status, &out)
+    }
+    let target = ipc.read(f, r)
+    if op == PERM_GROUPS {
+        if !ipc.done(f, r) || !utf8.valid(target) { return false }
+        let backend = match lookup(target) { Some(j) => server(players.SLOTS[j].backend), None => "" }
+        var groups: [[u8; ..64]; ..512] = []
+        permissions.component_memberships(target, backend, &mut groups)
+        if !reply(i, true, groups.len(), "") { return false }
+        for j in 0..groups.len() { ipc.bytes(&mut TX[i], &groups[j]) }
+        return !TX[i].bad
+    }
+    let method = match op {
+        PERM_SET => "permissions.set",
+        PERM_ADD_GROUP => "permissions.add-group",
+        PERM_REMOVE_GROUP => "permissions.remove-group",
+        PERM_SET_META => "permissions.set-meta",
+        _ => return false,
+    }
+    let key = ipc.read(f, r)
+    let flag = if op == PERM_SET || op == PERM_SET_META { ipc.byte(f, r) } else { 0 }
+    let action = match op {
+        PERM_SET => match flag {
+            0 => ComponentEdit.Unset,
+            1 => ComponentEdit.Deny,
+            2 => ComponentEdit.Grant,
+            _ => return false,
+        },
+        PERM_ADD_GROUP => ComponentEdit.AddGroup,
+        PERM_REMOVE_GROUP => ComponentEdit.RemoveGroup,
+        PERM_SET_META => match flag {
+            0 => ComponentEdit.RemoveMeta,
+            1 => ComponentEdit.SetMeta,
+            _ => return false,
+        },
+        _ => return false,
+    }
+    let value = if action == ComponentEdit.SetMeta { ipc.read(f, r) } else { "" }
+    let contexts = if op == PERM_SET_META { ipc.read(f, r) } else { "" }
+    let expiry = if op == PERM_ADD_GROUP || op == PERM_SET_META { ipc.read_wide(f, r) } else { 0 }
+    if !ipc.done(f, r) || !utf8.valid(target) || !utf8.valid(key) || !utf8.valid(value) || !utf8.valid(contexts) { return false }
+    if i >= COUNT || !available(i) || !control.READY || control.DRAINING {
+        return reply(i, false, 0, "permission edits require an active component")
+    }
+    if !explicitly_granted(i, method) { return reply(i, false, 0, "permission import not granted") }
+    match permissions.from_component(&LIVE[i].name, action, target, key, value, contexts, expiry, &mut out) {
+        Some(change) => result(i, change.changed),
+        None => reply(i, false, 0, &out),
+    }
+}

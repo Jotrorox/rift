@@ -71,6 +71,9 @@ fn main() -> u8 {
     var r = ipc.reader()
     if ipc.byte(&IN, &mut r) != ipc.BOOT || !str.eq(ipc.read(&IN, &mut r), ipc.SIGNATURE) { return fail("component protocol mismatch") }
     let contract = ipc.read(&IN, &mut r)
+    let release = ipc.read(&IN, &mut r)
+    if release.len() == 0 || release.len() > 128 { return fail("invalid release version") }
+    RELEASE.extend(release)
     let name = ipc.read(&IN, &mut r)
     let config = ipc.read(&IN, &mut r)
     let store_path = ipc.read(&IN, &mut r)

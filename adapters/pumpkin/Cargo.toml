@@ -1,0 +1,53 @@
+[package]
+name = "rift-permissions-pumpkin"
+description = "Local Pumpkin permission checks backed by the Rift QUIC broker"
+version = "1.0.0-gyr"
+edition = "2024"
+license = "BSD-2-Clause"
+publish = false
+
+# The native plugin and its server must use matching Rust types. This is
+# deliberately separate from the Gyr proxy and its build.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[example]]
+name = "regions"
+crate-type = ["cdylib"]
+required-features = ["pumpkin-api"]
+
+[features]
+default = ["plugin"]
+# Other Pumpkin plugins select just "pumpkin-api" to look up the service.
+# The client and its interop probe build without either feature.
+plugin = ["pumpkin-api"]
+pumpkin-api = [
+    "dep:pumpkin", "dep:pumpkin-util", "dep:hashbrown", "dep:hyper",
+    "dep:indexmap", "dep:smallvec", "dep:tokio-rustls", "dep:tokio-util",
+    "dep:tracing", "tokio/io-std", "tokio/signal"
+]
+
+[dependencies]
+log = { version = "0.4", features = ["std"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
+toml = "1.1"
+uuid = { version = "1.29", default-features = false, features = ["serde"] }
+
+pumpkin = { optional = true, package = "pumpkin-core", git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "ae36c3a56059a82147cf52ffd55bf6e256f81107" }
+pumpkin-util = { optional = true, git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "ae36c3a56059a82147cf52ffd55bf6e256f81107" }
+tracing = { version = "0.1.44", optional = true }
+
+# Match the pinned server binary's cargo features on every crate whose
+# types cross the plugin boundary. Recheck cargo tree when updating Pumpkin.
+hashbrown = { optional = true, version = "0.17", default-features = false, features = ["default-hasher", "serde"] }
+hyper = { optional = true, version = "1.12", features = ["full"] }
+indexmap = { optional = true, version = "2.14", features = ["serde"] }
+smallvec = { optional = true, version = "1.16", features = ["serde", "union"] }
+tokio-rustls = { optional = true, version = "0.26", default-features = false, features = ["logging", "ring"] }
+tokio-util = { optional = true, version = "0.7.20", features = ["codec", "io"] }

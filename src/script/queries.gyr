@@ -18,7 +18,7 @@ use wire
 const QUERIES: usize = 32
 static var PINGS: [plugins.Ping; QUERIES] = [plugins.Ping { online: 0, maximum: 0, maintenance: false }; QUERIES]
 static var PATCH: [presentation.Override; QUERIES] = [presentation.NO_OVERRIDE; QUERIES]
-static var WORDS: [config.Suggestions; QUERIES] = [config.Suggestions { values: [] }; QUERIES]
+static var WORDS: [config.Suggestions; QUERIES] = [config.NO_SUGGESTIONS; QUERIES]
 
 // Briefly queue bursts without holding a slot or displacing logins.
 async fn query_slot(revision: u64) -> usize {
@@ -167,6 +167,7 @@ fn suggestion_result(m: &mut lua.VM, value: HostValue, i: usize) -> Result<(), l
 
 pub async fn suggest(slot: usize, input: &[u8], result: &mut config.Suggestions) -> bool {
     result.values.clear()
+    result.tips.clear()
     if OWNER == 0 || slot >= players.limit() || !players.SLOTS[slot].joined || input.len() > 2048 { return false }
     let line = str.strip_prefix(input, "/").unwrap_or(input)
     let k = match config.command_index(command_name(line)) { Some(k) => k, None => return false }

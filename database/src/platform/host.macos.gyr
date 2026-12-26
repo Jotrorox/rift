@@ -1,0 +1,2 @@
+// Darwin fcntl.h.
+pub const NOFOLLOW: i32 = 0x0100

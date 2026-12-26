@@ -89,13 +89,14 @@ struct State {
     nodes: [Node; ..NODES],
     tracks: [Track; ..TRACKS],
     access: [Access; ..ACCESS],
+    report_contexts: [Name; ..32],
     log: [Change; ..128],
     revision: u64,
 }
 
 const EMPTY: State = State { path: [], loaded: false, backing: [0; 32], replicated: false, baseline: [0; 32],
     groups: [], users: [], names: BLANK_INDEX, ids: BLANK_INDEX,
-    nodes: [], tracks: [], access: [], log: [], revision: 0 }
+    nodes: [], tracks: [], access: [], report_contexts: [], log: [], revision: 0 }
 static var STATES: [State; 2] = [EMPTY; 2]
 static var LIVE: usize = 0
 
@@ -116,6 +117,7 @@ fn fresh(s: &mut State) {
     s.nodes.clear()
     s.tracks.clear()
     s.access.clear()
+    s.report_contexts = []
     s.log.clear()
     s.revision = 0
     var g = Group { name: [], weight: 0, display: [], source: STORE }
@@ -136,6 +138,7 @@ fn copy_state(dst: &mut State, src: &State) {
     dst.nodes.clear()
     dst.tracks.clear()
     dst.access.clear()
+    dst.report_contexts = src.report_contexts
     dst.log.clear()
     for i in 0..src.groups.len() { dst.groups.push(src.groups[i]) }
     for i in 0..src.users.len() { dst.users.push(src.users[i]) }

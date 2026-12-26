@@ -1,0 +1,171 @@
+// A host owns fixed, private endpoints. Registration and process lifetime
+// are dynamic. Every proxy derives the same routing names without trusting
+// peer-supplied paths, addresses, startup commands or template contents.
+use config
+use crypto.sha256
+use fmt
+use lua
+use lua.HostValue
+use os.socket
+use proxyproto
+
+struct Placement {
+    owner: [u8; ..64],
+    contract: [u8; 32],
+}
+const ON_HOST: Placement = Placement { owner: [], contract: [0; 32] }
+
+struct HostRange {
+    peer: [u8; ..64],
+    ip: socket.IpAddr,
+    first: usize,
+    count: usize,
+}
+const EMPTY_HOST: HostRange = HostRange { peer: [], ip: socket.IpAddr.V4([0; 4]), first: 0, count: 0 }
+
+fn range_of(m: &mut lua.VM, t: HostValue, name: &[u8]) -> Result<(usize, usize), lua.Error> {
+    let ports = lua.get_field(m, t, "port_range")?
+    if missing(ports) || count_array(m, ports, 2, "port_range")? != 2 { return Err(invalid("expected a two-element port_range", name)) }
+    let first = number(lua.table_get(m, ports, HostValue.Integer(1))?, 1, 65535, "port_range")?
+    let last = number(lua.table_get(m, ports, HostValue.Integer(2))?, first, 65535, "port_range")?
+    Ok((first, last - first + 1))
+}
+
+fn read_hosts(m: &mut lua.VM, t: HostValue, name: &[u8], hosts: &mut [HostRange; ..9]) -> Result<usize, lua.Error> {
+    let entries = lua.get_field(m, t, "hosts")?
+    if missing(entries) {
+        let (first, slots) = range_of(m, t, name)?
+        hosts.push(HostRange { peer: [], ip: socket.localhost(1).ip, first: first, count: slots })
+        return Ok(slots)
+    }
+    if !missing(lua.get_field(m, t, "port_range")?) { return Err(invalid("put port_range inside each host", name)) }
+    let n = count_array(m, entries, 9, "hosts")?
+    if n == 0 { return Err(invalid("empty hosts list", name)) }
+    var total: usize = 0
+    for j in 0..n {
+        let host = lua.table_get(m, entries, HostValue.Integer(j as i64 + 1))?
+        fields(m, host, "peer address port_range")?
+        let peer = value(m, host, "peer", "")?
+        if peer.len() == 0 || peer.len() > 64 { return Err(invalid("expected a cluster peer name", name)) }
+        for k in 0..hosts.len() {
+            if config.equal(&hosts[k].peer, &peer) { return Err(invalid("duplicate group host", &peer)) }
+        }
+        let raw = value(m, host, "address", "")?
+        let ip = match proxyproto.parse_ip(&raw) {
+            Some(ip) => ip,
+            None => return Err(invalid("expected a literal group host IP", &raw)),
+        }
+        let (first, count_) = range_of(m, host, name)?
+        let addr = socket.SocketAddr { ip: ip, port: first as u16 }
+        if !local_address(addr) && !private_game(addr) { return Err(invalid("group host address must be loopback or private", &raw)) }
+        var range = HostRange { peer: [], ip: ip, first: first, count: count_ }
+        range.peer.extend(&peer)
+        hosts.push(range)
+        total += count_
+    }
+    Ok(total)
+}
+
+fn host_settings(m: &mut lua.VM, root: HostValue, group: &[u8]) -> Result<[u8; ..64], lua.Error> {
+    let cluster = lua.get_field(m, root, "cluster")?
+    if missing(cluster) || missing(lua.get_field(m, cluster, "services")?) {
+        return Err(invalid("group hosts require cluster.services", group))
+    }
+    let peer = value(m, cluster, "peer", "")?
+    if peer.len() == 0 || peer.len() > 64 { return Err(invalid("expected a local peer name", group)) }
+    var out: [u8; ..64] = []
+    out.extend(&peer)
+    Ok(out)
+}
+
+// Round-robin allocation keeps the first slots on different hosts. A
+// shorter range drops out after its last port. The same port can be used
+// on different hosts, but never twice at the same endpoint.
+fn place_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostValue, name: &[u8], hosts: &[HostRange], g: Group) -> Result<(), lua.Error> {
+    let distributed = hosts[0].peer.len() > 0
+    var here: [u8; ..64] = []
+    if distributed {
+        here = host_settings(m, root, name)?
+        if hosts.len() > g.slots { return Err(invalid("max_instances must allow at least one slot per host", name)) }
+        var local = false
+        for k in 0..hosts.len() { if config.equal(&here, &hosts[k].peer) { local = true } }
+        if !local { fields(m, t, "hosts placement balance instances scaling version translation")? }
+    }
+    var contract: [u8; >..] = []
+    if distributed {
+        fmt.push(&mut contract, "rift/hosts/1 {} {} {} {} {} {} {} {} {} {} {} {}\n", name, g.slots, g.initial,
+            g.scale, g.minimum, g.spare, g.capacity, g.percent, g.cooldown_ms, g.queue_threshold, g.fill, g.pack)
+    }
+    var offset: usize = 0
+    while config.NBACKENDS < g.first + g.slots {
+        for h in 0..hosts.len() {
+            let host = &hosts[h]
+            if offset >= host.count || config.NBACKENDS == g.first + g.slots { continue }
+            let i = config.NBACKENDS
+            var label: [u8; ..56] = []
+            label.extend(name)
+            if i != g.first {
+                let suffix = fmt.text(n = 24, "-{}", i - g.first + 1)
+                label.extend(suffix.bytes())
+            }
+            if label.len() > 32 || config.backend(&label).is_some() { return Err(invalid("duplicate or overlong group member name", &label)) }
+            let addr = socket.SocketAddr { ip: host.ip, port: (host.first + offset) as u16 }
+            for j in 0..i {
+                let b = &config.BACKENDS[j]
+                for k in 0..b.more.len() + 1 {
+                    if config.same(config.endpoint(b, k), addr) { return Err(invalid("duplicate group endpoint", &label)) }
+                }
+            }
+            config.BACKENDS[i].name = []
+            config.BACKENDS[i].name.extend(&label)
+            config.BACKENDS[i].addr = addr
+            config.BACKENDS[i].more = []
+            config.BACKEND_HOSTS[i] = []
+            config.BACKEND_HOSTS[i].extend(&proxyproto.display(host.ip))
+            config.NBACKENDS += 1
+            if distributed {
+                NEXT[i].place.owner = host.peer
+                let socket_name = socket.display_socket_addr(&addr)
+                fmt.push(&mut contract, "{} {} {}\n", &label, &host.peer, socket_name.bytes())
+            }
+            if !distributed || config.equal(&here, &host.peer) {
+                NEXT_EXPORT[i] = distributed
+                read_spec(m, t, templates, i, g)?
+            } else {
+                // Keep routing and queue metadata on every proxy. No
+                // launch spec, state record or worker exists off-owner.
+                NEXT[i].group = g
+                let text = socket.display_socket_addr(&addr)
+                NEXT[i].address.extend(text.bytes())
+            }
+        }
+        offset += 1
+    }
+    if distributed {
+        let digest = sha256.digest_of(&contract)
+        for i in g.first..g.first + g.slots { NEXT[i].place.contract = digest }
+    }
+    Ok(())
+}
+
+pub fn candidate_owner(i: usize) -> &[u8] { &NEXT[i].place.owner }
+pub fn service_contract(i: usize) -> &[u8] { &LIVE[i].place.contract }
+pub fn distributed(i: usize) -> bool { i < MAX && LIVE[i].place.owner.len() > 0 }
+
+fn same_place(a: &Placement, b: &Placement) -> bool {
+    config.equal(&a.owner, &b.owner) && config.equal(&a.contract, &b.contract)
+}
+
+// A host stores its group pause alongside its first *owned* slot, even
+// when the routing name at g.first refers to a different machine.
+fn pause_slot(g: Group) -> usize {
+    if distributed(g.first) {
+        for j in g.first..g.first + g.slots { if owns(j) { return j } }
+    }
+    g.first
+}
+
+fn valid_pause_slot(i: usize, g: Group) -> bool {
+    for j in g.first..i { if NEXT[j].name.len() != 0 { return false } }
+    true
+}

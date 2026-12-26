@@ -10,7 +10,6 @@ use os.clock
 use os.sys
 use players
 use raft
-use str
 
 const TIMEOUT_US: u64 = 3000000
 struct Intent {
@@ -63,7 +62,7 @@ fn prepare(slot: usize) {
 
 fn assigned(slot: usize) -> Option<usize> {
     let i = INDEX[LIVE.id][slot] as usize
-    if i == 0 || SEATS[i - 1].id != players.SLOTS[slot].id { None } else { Some(i - 1) }
+    if i == 0 || IMAGE.seats[i - 1].id != players.SLOTS[slot].id { None } else { Some(i - 1) }
 }
 
 pub fn queue_enter(slot: usize, group: usize, priority: i32, limit: usize) -> bool {
@@ -95,7 +94,7 @@ pub fn queue_pending(slot: usize) -> bool {
 pub fn queue_accepted(slot: usize) -> bool {
     if slot >= players.MAX || DESIRED[slot].ticket == 0 || queue_pending(slot) { return false }
     let i = match assigned(slot) { Some(j) => j, None => return false }
-    SEATS[i].ticket == DESIRED[slot].ticket
+    IMAGE.seats[i].ticket == DESIRED[slot].ticket
 }
 
 pub fn queue_position(slot: usize) -> usize {
@@ -103,10 +102,10 @@ pub fn queue_position(slot: usize) -> usize {
     let target = DESIRED[slot].ticket
     if queue_pending(slot) { return WAITING[target as usize] + 1 }
     let i = match assigned(slot) { Some(j) => j, None => return 0 }
-    if SEATS[i].ticket != target { return 0 }
+    if IMAGE.seats[i].ticket != target { return 0 }
     var position: usize = 1
-    for j in 0..SEATS.len() {
-        if SEATS[j].ticket == target && ahead(&SEATS[j], &SEATS[i]) { position += 1 }
+    for j in 0..IMAGE.seats.len() {
+        if IMAGE.seats[j].ticket == target && ahead(&IMAGE.seats[j], &IMAGE.seats[i]) { position += 1 }
     }
     position
 }
@@ -150,7 +149,7 @@ pub async fn reserve(slot: usize, to: usize, group: usize, capacity: usize, bypa
     DESIRED[slot].reserve_until = 0
     if owner_ready() && DESIRED[slot].ack >= request && players.SLOTS[slot].active && players.SLOTS[slot].id == id {
         if let Some(i) = assigned(slot) {
-            if SEATS[i].pending as usize == to + 1 { return true }
+            if IMAGE.seats[i].pending as usize == to + 1 { return true }
         }
     }
     release(slot, to)
@@ -236,7 +235,12 @@ fn batch() {
     }
 }
 
-fn acknowledge() {
+// Publish the local acknowledgement with the committed seat image. If we
+// wait until the next owner tick, /queue counts the same ticket twice for
+// one turn, once in WAITING and once as an uncommitted request.
+fn acknowledge_admission() {
+    if !REGISTERED || EPOCHS[LIVE.id] != BOOT || FLIGHT.len() == 0 ||
+        bytes.get_u64be(&FLIGHT, 10) > BATCHES[LIVE.id] { return }
     for k in 0..TRANSMITTED.len() {
         let sent = TRANSMITTED[k]
         let d = &mut DESIRED[sent.slot]
@@ -244,7 +248,7 @@ fn acknowledge() {
         if d.request == 0 || d.request > sent.version { continue }
         d.queue_until = 0
         if let Some(i) = assigned(sent.slot) {
-            if SEATS[i].ticket == d.ticket { continue }
+            if IMAGE.seats[i].ticket == d.ticket { continue }
         }
         d.ticket = 0
         d.request = 0
@@ -254,12 +258,13 @@ fn acknowledge() {
 }
 
 fn stage_batch(owner: usize, data: &[u8]) -> bool {
-    if !coordinated() || LEADER != LIVE.id || !recent_quorum() || !valid_batch(owner, data) { return false }
+    if !coordinated() || !active_leader() || !allocated(owner) || owner == EDIT.retiring ||
+        witness(owner) || !valid_batch(owner, data) { return false }
     if bytes.get_u64be(data, 2) != EPOCHS[owner] { return true }
     if data[0] == CHANGES && bytes.get_u64be(data, 10) != BATCHES[owner] + 1 { return true }
     let s = &mut STAGED[owner]
     if s.packet.len() > 0 && s.term == TERM && (s.index == 0 || s.index > APPLIED) {
-        return str.eq(&s.packet, data)
+        return equal_bytes(&s.packet, data)
     }
     s.packet.clear()
     s.packet.extend(data)
@@ -287,7 +292,6 @@ fn owner_tick() {
             REGISTERED = true
             FLIGHT.clear()
         }
-        if FLIGHT.len() > 0 && bytes.get_u64be(&FLIGHT, 10) <= BATCHES[LIVE.id] { acknowledge() }
         if FLIGHT.len() == 0 && CHANGED != 0 { batch() }
     }
     if FLIGHT.len() == 0 || now < RETRY_AT { return }
@@ -300,16 +304,17 @@ fn owner_tick() {
 }
 
 fn submit_admission(node: &mut raft.Node) {
-    owner_tick()
-    for i in 1..LIVE.members.len() + 2 {
+    if !is_witness() { owner_tick() }
+    for i in 1..OWNERS {
         let s = &mut STAGED[i]
         if s.packet.len() == 0 { continue }
-        if s.term != raft.term(node) || LIVE.id != raft.leader(node) || (s.index != 0 && s.index <= APPLIED) {
+        if !allocated(i) || i == EDIT.retiring || s.term != raft.term(node) ||
+            LIVE.id != raft.leader(node) || (s.index != 0 && s.index <= APPLIED) {
             s.packet.clear()
             continue
         }
         if s.index != 0 || !recent_quorum() { continue }
-        var entry: [u8; >..] = []
+        var entry: [u8; ..BATCH_MAX + 1] = []
         entry.push(ADMISSION)
         entry.extend(&s.packet)
         s.index = raft.propose(node, &entry).unwrap_or(0)

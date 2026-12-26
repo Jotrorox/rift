@@ -1,0 +1,198 @@
+// Configuration changes share one mailbox with the consensus owner. The
+// operator response acknowledges only admission to this queue. The final
+// voter list and catch-up index can be observed through "cluster members".
+use bus
+use bytes
+use config
+use fmt
+use os.clock
+use players
+use raft
+use str
+
+struct Edit { term: u64, index: u64, voters: u32, retiring: usize, data: [u8; ..384] }
+const IDLE: Edit = Edit { term: 0, index: 0, voters: 0, retiring: 0, data: [] }
+static var EDIT: Edit = IDLE
+static var CAMPAIGN_TERM: u64 = 0
+static var HANDOFF_AFTER: u64 = 0
+
+fn slot_id(name: &[u8]) -> usize {
+    if equal_bytes(name, &LIVE.name) { return LIVE.id }
+    if let Some(i) = member(name) { return LIVE.members[i].id }
+    0
+}
+
+fn fresh(id: usize) -> bool {
+    if id == LIVE.id { return true }
+    let i = route_index(id)
+    LINKS[i].inbound && LINKS[i].outbound && HEARD[i] != 0 && clock.monotonic_us() - HEARD[i] < LEASE_US
+}
+
+fn caught_up(id: usize) -> bool { fresh(id) && MATCHED[id] == LAST_LOG }
+
+fn pass_leadership(id: usize) -> bool {
+    if id == LIVE.id || !allocated(id) || !voter(id) || witness(id) || !caught_up(id) { return false }
+    var data: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut data, 0, TERM)
+    bus.send_action(route_index(id), "campaign", "", &data)
+}
+
+fn choose_successor() -> bool {
+    for id in 1..ALLOCATED + 1 { if pass_leadership(id) { return true } }
+    false
+}
+
+fn receive_handoff(peer: usize, data: &[u8]) -> bool {
+    if data.len() != 8 || LIVE.members[peer].id != LEADER || !allocated(LIVE.id) ||
+        bytes.get_u64be(data, 0) != TERM || !voter(LIVE.id) || is_witness() || JOINT { return false }
+    CAMPAIGN_TERM = TERM
+    true
+}
+
+fn writable_roster() -> bool {
+    recent_quorum() && !changing_membership() && LEAVING == 0
+}
+
+fn changing_membership() -> bool { JOINT || EDIT.term != 0 }
+
+fn membership_action(op: &[u8]) -> bool {
+    equal_bytes(op, "add") || equal_bytes(op, "remove") || equal_bytes(op, "promote") ||
+        equal_bytes(op, "demote") || equal_bytes(op, "transfer-leader") ||
+        equal_bytes(op, "replace") || equal_bytes(op, "leave")
+}
+
+// Do not release a live owner's claims when removing a learner. Once
+// accepted, EDIT.retiring also blocks its next admission batch until the
+// removal has been committed, or the leader loses the term.
+fn drained(id: usize, force: bool) -> bool {
+    if id == LIVE.id { return false }
+    let peer = route_index(id)
+    if force { return !LINKS[peer].outbound && !LINKS[peer].inbound }
+    if REMOTE_COUNTS[peer] != 0 { return false }
+    let pending = &STAGED[id]
+    if pending.packet.len() > 0 && pending.term == TERM && (pending.index == 0 || pending.index > APPLIED) {
+        return false
+    }
+    for i in 0..IMAGE.seats.len() { if IMAGE.seats[i].owner as usize == id { return false } }
+    true
+}
+
+fn forward_membership(line: &[u8]) -> bool {
+    var term: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut term, 0, TERM)
+    bus.send_action(route_index(LEADER), "membership", &term, line)
+}
+
+fn change_membership(line: &[u8], actor: usize) -> bool {
+    if line.len() > 354 || !writable_roster() { return false }
+    if equal_bytes(line, "transfer-leader") {
+        return if LIVE.id == LEADER { choose_successor() } else { forward_membership(line) }
+    }
+    let (op, args) = str.split_once(line, b' ').unwrap_or((line, ""))
+    let leave = equal_bytes(op, "leave")
+    if leave && (args.len() != 0 || actor == LEADER || (actor == LIVE.id && players.RESERVED != 0)) { return false }
+    let (target, value) = str.split_once(args, b' ').unwrap_or((args, ""))
+    let name = if leave { label(actor) } else { target }
+    if !membership_action(op) || !bus.valid_name(name) { return false }
+    let id = slot_id(name)
+    var entry: [u8; ..CHANGE] = []
+    if equal_bytes(op, "add") {
+        let (address, flag) = str.split_once(value, b' ').unwrap_or((value, ""))
+        let observer = equal_bytes(flag, "--witness")
+        if id != 0 || ALLOCATED == SLOTS || address.len() == 0 || address.len() > 255 ||
+            str.find(address, 0).is_some() || (flag.len() != 0 && !observer) { return false }
+        let addr = match config.address(address) { Some(a) => a, None => return false }
+        if addr.port == 0 { return false }
+        for i in 1..ALLOCATED + 1 {
+            if equal_bytes(address_for(i), address) { return false }
+        }
+        entry.push(MEMBERSHIP)
+        entry.push(ALLOCATE)
+        entry.push((ALLOCATED + 1) as u8)
+        write_peer(&mut entry, name, address, observer)
+    } else if leave || equal_bytes(op, "remove") || equal_bytes(op, "replace") {
+        let replace = equal_bytes(op, "replace")
+        let force = equal_bytes(value, "--force")
+        if !allocated(id) || (voter(id) && !leave) || (!replace && !force && value.len() > 0) { return false }
+        if LEADER == LIVE.id && !drained(id, force || replace) { return false }
+        entry.push(MEMBERSHIP)
+        entry.push(if replace { REPLACE } else { REMOVE })
+        entry.push(id as u8)
+        if replace {
+            let (new_name, flag) = match str.split_once(value, b' ') { Some(pair) => pair, None => return false }
+            if !equal_bytes(flag, "--fenced") || ALLOCATED == SLOTS ||
+                !bus.valid_name(new_name) || slot_id(new_name) != 0 { return false }
+            write_peer(&mut entry, new_name, address_for(id), witness(id))
+        }
+    } else {
+        if !allocated(id) || value.len() > 0 { return false }
+        if equal_bytes(op, "transfer-leader") {
+            if id == LEADER || !voter(id) || witness(id) { return false }
+            if LEADER == LIVE.id { return pass_leadership(id) }
+        } else if equal_bytes(op, "promote") == voter(id) { return false }
+    }
+    var next: u32 = 0
+    if equal_bytes(op, "promote") || equal_bytes(op, "demote") || (leave && voter(id)) {
+        next = VOTERS ^ raft.member(id)
+        // Always retain a voter capable of serving clients, and only
+        // begin if both the old and new majorities are available.
+        if next & WITNESSES == next { return false }
+        if LEADER == LIVE.id && (!has_majority(next) || (!voter(id) && !caught_up(id))) { return false }
+    }
+    if LEADER != LIVE.id { return forward_membership(line) }
+    EDIT.term = TERM
+    EDIT.voters = next
+    if leave || equal_bytes(op, "remove") || equal_bytes(op, "replace") { EDIT.retiring = id }
+    EDIT.data.extend(&entry)
+    true
+}
+
+fn receive_membership(peer: usize, key: &[u8], line: &[u8]) -> bool {
+    allocated(LIVE.members[peer].id) && active_leader() && key.len() == 8 &&
+        bytes.get_u64be(key, 0) == TERM && change_membership(line, LIVE.members[peer].id)
+}
+
+fn submit_membership(node: &mut raft.Node) {
+    if CAMPAIGN_TERM != 0 {
+        if CAMPAIGN_TERM == raft.term(node) && LEADER == raft.leader(node) && LEADER != 0 &&
+            !raft.changing(node) && raft.is_voter(node, LIVE.id) && !is_witness() {
+            if raft.campaign(node).is_err() { fatal("leadership handoff failed") }
+        }
+        CAMPAIGN_TERM = 0
+    }
+    if EDIT.term == 0 || EDIT.index != 0 { return }
+    if EDIT.term != raft.term(node) || LIVE.id != raft.leader(node) || !recent_quorum() ||
+        raft.changing(node) || (EDIT.voters != 0 && !has_majority(EDIT.voters)) {
+        EDIT = IDLE
+        return
+    }
+    let proposed = if EDIT.voters == 0 { raft.propose(node, &EDIT.data) } else { raft.reconfigure(node, EDIT.voters) }
+    match proposed {
+        Ok(index) => { EDIT.index = index }
+        Err(_) => {
+            fmt.eprintln("rift: membership change could not be proposed, verify roles and replication lag")
+            EDIT = IDLE
+        }
+    }
+}
+
+fn membership_progress(node: &raft.Node) {
+    JOINT = raft.changing(node)
+    LAST_LOG = raft.last_index(node)
+    if EDIT.term != TERM || LEADER != LIVE.id { EDIT = IDLE }
+    if EDIT.index > 0 && EDIT.index <= APPLIED && !JOINT {
+        // A graceful leave first commits the joint voter change and only
+        // then retires the learner. Loss of leadership cancels phase two.
+        if EDIT.voters != 0 && EDIT.retiring != 0 && !voter(EDIT.retiring) && drained(EDIT.retiring, false) {
+            EDIT.voters = 0
+            EDIT.index = 0
+        } else { EDIT = IDLE }
+    }
+    if LEADER != LIVE.id { return }
+    for id in 1..ALLOCATED + 1 { MATCHED[id] = raft.matched(node, id) }
+    // A witness may contain the only up-to-date log. Let it win when
+    // necessary, then hand the term off after a full voter catches up.
+    if !is_witness() || !writable_roster() || clock.monotonic_us() < HANDOFF_AFTER { return }
+    HANDOFF_AFTER = clock.monotonic_us() + 500000
+    let _ = choose_successor()
+}

@@ -1,0 +1,101 @@
+// Service subtypes mirror src/plugins/permission_calls.gyr.
+use component_io as ipc
+use wasm
+use wasm.rift
+use wasm.wasi
+
+const PERM_SET: u8 = 1
+const PERM_ADD_GROUP: u8 = 2
+const PERM_REMOVE_GROUP: u8 = 3
+const PERM_GROUPS: u8 = 4
+const PERM_LIST_GROUPS: u8 = 5
+const PERM_SET_META: u8 = 6
+
+fn permission_request(op: u8) {
+    ipc.start(&mut OUT, ipc.SERVICE)
+    ipc.put(&mut OUT, ipc.PERMISSION_CALL)
+    ipc.put(&mut OUT, op)
+}
+
+// A large directory is returned in pages. If the permission image was
+// replaced mid-read discard the partial result before requesting it again.
+fn list_groups(w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
+    var data: [u8; >..<] = []
+    var retries: usize = 0
+    loop {
+        permission_request(PERM_LIST_GROUPS)
+        ipc.put(&mut OUT, if data.len() == 0 { 0 } else { 1 })
+        if !send() || !receive() { return Err(wasm.Error.Host) }
+        var r = ipc.reader()
+        if ipc.byte(&IN, &mut r) != ipc.REPLY || ipc.byte(&IN, &mut r) != 1 { return Err(wasm.Error.Signature) }
+        let status = ipc.read_number(&IN, &mut r)
+        let part = ipc.read(&IN, &mut r)
+        if !ipc.done(&IN, &r) || status > 2 { return Err(wasm.Error.Signature) }
+        if status == 2 {
+            if retries == 3 { return wasi.set_text(w, reply, "{}") }
+            retries += 1
+            data.clear()
+            continue
+        }
+        if part.len() == 0 || data.len() + part.len() > wasi.MAX_IO { return Err(wasm.Error.Limit) }
+        data.extend(part)
+        if status == 0 { return wasi.set_text(w, reply, &data) }
+    }
+}
+
+fn permission_call(id: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
+    let op = match id {
+        rift.PERMISSIONS_SET => PERM_SET,
+        rift.PERMISSIONS_ADD_GROUP => PERM_ADD_GROUP,
+        rift.PERMISSIONS_REMOVE_GROUP => PERM_REMOVE_GROUP,
+        rift.PERMISSIONS_GROUPS => PERM_GROUPS,
+        rift.PERMISSIONS_LIST_GROUPS => return list_groups(w, reply),
+        rift.PERMISSIONS_SET_META => PERM_SET_META,
+        _ => return Err(wasm.Error.MissingImport),
+    }
+    let uuid = wasi.text(wasi.item(args, 0)?)?
+    if op == PERM_GROUPS && uuid.len() > 36 { return wasi.set_list(w, reply, 0) }
+    permission_request(op)
+    ipc.bytes(&mut OUT, uuid)
+    if op != PERM_GROUPS { ipc.bytes(&mut OUT, wasi.text(wasi.item(args, 1)?)?) }
+    if op == PERM_SET {
+        match wasi.payload(wasi.item(args, 2)?)? {
+            None => ipc.put(&mut OUT, 0),
+            Some(b) => ipc.put(&mut OUT, if wasi.boolean(b)? { 2 } else { 1 }),
+        }
+    }
+    if op == PERM_SET_META {
+        // Preserve the distinction between clearing a key and setting it
+        // to an empty string. A missing context map means global scope.
+        match wasi.payload(wasi.item(args, 2)?)? {
+            None => ipc.put(&mut OUT, 0),
+            Some(s) => { ipc.put(&mut OUT, 1); ipc.bytes(&mut OUT, wasi.text(s)?) }
+        }
+        match wasi.payload(wasi.item(args, 3)?)? {
+            None => ipc.bytes(&mut OUT, "{}"),
+            Some(s) => ipc.bytes(&mut OUT, wasi.text(s)?),
+        }
+    }
+    if op == PERM_ADD_GROUP || op == PERM_SET_META {
+        let index: usize = if op == PERM_ADD_GROUP { 2 } else { 4 }
+        var expiry: u64 = 0
+        if let Some(n) = wasi.payload(wasi.item(args, index)?)? {
+            expiry = wasi.unsigned(n)?
+            if expiry == 0 { return reject(w, reply, "expected a future Unix timestamp") }
+        }
+        ipc.wide(&mut OUT, expiry)
+    }
+    if OUT.bad { return reject(w, reply, "permission arguments exceed the component frame limit") }
+    if !send() || !receive() { return Err(wasm.Error.Host) }
+    if op == PERM_GROUPS { return response(ipc.NAMES, w, reply) }
+    var r = ipc.reader()
+    if ipc.byte(&IN, &mut r) != ipc.REPLY { return Err(wasm.Error.Signature) }
+    let ok = ipc.byte(&IN, &mut r)
+    let changed = ipc.read_number(&IN, &mut r)
+    let message = ipc.read(&IN, &mut r)
+    if !ipc.done(&IN, &r) || ok > 1 || changed > 1 { return Err(wasm.Error.Signature) }
+    if ok == 0 { return reject(w, reply, message) }
+    let result = wasi.set_case(w, reply, "ok")?
+    if op != PERM_SET { wasi.set_bool(w, result, changed != 0)? }
+    Ok(())
+}

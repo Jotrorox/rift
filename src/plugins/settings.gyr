@@ -56,6 +56,16 @@ fn resolve(raw: &[u8], spec: &mut Spec) -> bool {
     true
 }
 
+// Mutating permissions, managing servers and calling bus services require
+// their exact grant even when the ordinary import set is enabled by default.
+fn explicitly_granted(i: usize, permission: &[u8]) -> bool {
+    var grants = str.fields(&LIVE[i].allow)
+    while let Some(grant) = grants.next() {
+        if config.equal(grant, permission) { return true }
+    }
+    false
+}
+
 // "allow" names exact imports in interface.function notation. An empty
 // list denies all host functions. The worker verifies names against the WIT.
 fn imports(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {

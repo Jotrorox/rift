@@ -10,7 +10,13 @@ pub const MAX_COMMANDS: usize = 64
 pub const NONE: usize = 65535
 
 pub enum Suggest { None, Players, Servers, Values, Dynamic }
-pub struct Suggestions { pub values: [[u8; ..64]; ..32] }
+// Pack optional tooltips together to bound per-session memory. End offsets
+// preserve the association when the client filters out earlier suggestions.
+pub struct Suggestions {
+    pub values: [[u8; ..64]; ..32],
+    pub tips: [u8; ..2048], pub ends: [u16; 32],
+}
+pub const NO_SUGGESTIONS: Suggestions = Suggestions { values: [], tips: [], ends: [0; 32] }
 
 // Keep the unfinished argument, including a final empty argument after a
 // space. Repeated spaces between arguments do not change their position.

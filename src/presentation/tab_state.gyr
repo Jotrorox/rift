@@ -57,17 +57,10 @@ static var INDEX: [u32; BUCKETS] = [0; BUCKETS]
 static var HIGH_WATER: u32 = 0
 static var FREE: u32 = 0
 static var CYCLE: u32 = 0
-static var SKINS: [[u8; ..3072]; players.MAX] = [[]; players.MAX]
 
 struct View { head: u32, count: usize, header: u64, owns: bool, custom: usize }
 const EMPTY_VIEW: View = View { head: 0, count: 0, header: 0, owns: false, custom: 0 }
 static var VIEWS: [View; players.MAX] = [EMPTY_VIEW; players.MAX]
-
-pub fn profile(slot: usize, props: &[u8]) {
-    if slot >= players.MAX { return }
-    SKINS[slot].clear()
-    if props.len() <= 3072 { SKINS[slot].extend(props) }
-}
 
 fn bucket(slot: usize, uuid: &[u8]) -> usize {
     ((str.hash(uuid) as usize) ^ (slot *% 2654435761)) & (BUCKETS - 1)

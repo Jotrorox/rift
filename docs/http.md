@@ -109,18 +109,20 @@ seconds unless the field is a duration.
 | --- | --- | --- |
 | `/api/access` | Any authenticated account | Name and effective permission list |
 | `/api/status` | `read` | Traffic, generation, listeners, routes, backends, queue sizes and online players |
-| `/api/players` | `read` | Players with connection IDs, UUIDs, names, protocol versions and current servers |
+| `/api/players` | `read` | Players with connection IDs, UUIDs, names, protocol versions, languages and current servers |
+| `/api/directory`, `/api/directory/PLAYER` | `audit` | The 20 most recent [player records](database.md#player-directory) or one account by name or UUID, including its last IP address |
 | `/api/plugins` | `read` or `plugins` | Plugin names, Wasm worker state, commands, console commands, HTTP route IDs, timers and callback counts |
 | `/api/plugins/ID/PATH` | `http` | An explicitly registered extension's response to GET or POST |
 | `/api/metrics` | `read` | Prometheus text |
 | `/api/metrics.json` | `read` | Timestamped JSON samples with metric names, labels and values |
 | `/api/servers`, `/api/groups` | `read` or `servers` | Managed processes and service groups |
+| `/api/templates` | `read` or `servers` | [Template sources, cached software and installer jobs](templates.md#sync-or-download-ahead-of-time) |
 | `/api/backups`, `/api/backups/SERVER` | `backups` | Backup eligibility, active job, last error and saved snapshots |
 | `/api/perms` | `perms` | Store readiness, replication mode, groups, users, tracks, nodes, destination rules and changes |
 | `/api/bus` | `bus` | Connections, subscriptions and delivery counters |
 | `/api/cluster` | `cluster` | Peer status and replicated state summary |
 | `/api/audit` | `audit` | Recent operator events |
-| `/api/config` | `config` | Current file as `source` and its SHA-256 `revision` |
+| `/api/config` | `config` | Current file as `source`, its SHA-256 `revision` and optional `cluster` deployment state |
 | `/api/history` | `config` | Archived revisions with timestamps and byte sizes |
 | `/api/history/REVISION` | `config` | Verified archived source and revision |
 
@@ -152,7 +154,10 @@ and cluster operations return their own structured results.
 For a [managed server backup or restore](admin.md#back-up-a-managed-server),
 poll `/api/backups/SERVER` after the request is accepted. Its `servers`
 array carries `job`, `last_error` and the latest complete snapshot list.
-Snapshot IDs are strings.
+Snapshot IDs are strings. When [S3 mirroring](backups.md#mirror-snapshots-to-s3)
+is enabled, each eligible server has a separate `s3.snapshots` catalog.
+Check `s3.refreshed` to distinguish an empty catalog from one that has
+yet to be loaded. Use `backup SERVER refresh` to request a listing.
 
 ### Plugin extensions
 
@@ -229,6 +234,12 @@ These operations require the `config` grant and accept at most 256 KiB.
 Success returns `revision`, `generation` and `applied`. See
 [editing and restoration](admin.md#edit-or-restore-a-configuration) for the
 concurrency and retention rules.
+
+With [distributed configuration](cluster-configuration.md), the top-level
+`revision` still identifies the file on this host. Compare `cluster.index`
+and `cluster.installed` to check deployment progress. If `cluster.conflict`
+is true, review the file and the committed `cluster.revision` before sending
+`config adopt REVISION` to `/api/command`. Adoption is asynchronous.
 
 ### Limits and errors
 

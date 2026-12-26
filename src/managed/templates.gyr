@@ -1,0 +1,308 @@
+// Configuration for files fetched by the installer. Only the live table
+// is visible to background work. Validation and reload never contact a
+// repository or create a cache. Keys include the origin and the digest.
+use config
+use crypto.sha256
+use lua
+use lua.HostValue
+use os.path
+use outbound
+use str
+
+struct GitSource {
+    name: [u8; ..32],
+    url: [u8; ..1024],
+    reference: [u8; ..255],
+    pin: [u8; ..64],
+    folder: [u8; ..1024],
+    key: [u8; ..64],
+}
+
+struct Package {
+    name: [u8; ..32],
+    kind: [u8; ..16],
+    version: [u8; ..64],
+    origin: [u8; ..1024],
+    pin: [u8; ..64],
+    folder: [u8; ..1024],
+    jar: [u8; ..1024],
+}
+
+struct Inventory {
+    storage: [u8; ..1024],
+    cache: [u8; ..1024],
+    sources: [GitSource; ..MAX],
+    packages: [Package; ..MAX],
+}
+
+const EMPTY_INVENTORY: Inventory = Inventory { storage: [], cache: [], sources: [], packages: [] }
+static var ASSETS: Inventory = EMPTY_INVENTORY
+static var NEXT_ASSETS: Inventory = EMPTY_INVENTORY
+
+fn hex_digest(bytes: &[u8]) -> [u8; ..64] {
+    var out: [u8; ..64] = []
+    let digits = "0123456789abcdef"
+    for b in bytes { out.push(digits[(b >> 4) as usize]); out.push(digits[(b & 15) as usize]) }
+    out
+}
+
+fn valid_digest(text: &[u8], length: usize) -> bool {
+    if text.len() != length { return false }
+    for c in text { if !str.is_hex(c) { return false } }
+    true
+}
+
+fn fingerprint(a: &[u8], b: &[u8], c: &[u8], d: &[u8]) -> [u8; ..64] {
+    var h = sha256.new()
+    sha256.update(&mut h, a)
+    sha256.update(&mut h, "\0")
+    sha256.update(&mut h, b)
+    sha256.update(&mut h, "\0")
+    sha256.update(&mut h, c)
+    sha256.update(&mut h, "\0")
+    sha256.update(&mut h, d)
+    hex_digest(&sha256.finish(&mut h))
+}
+
+// Accept branch and tag names only. A fetch target cannot be an option,
+// arbitrary refspec, colon, wildcard, or revision expression.
+fn git_ref(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 255 || s[0] == b'-' || s[0] == b'+' || str.contains(s, "..") ||
+        str.ends_with(s, ".") || str.ends_with(s, "/") { return false }
+    var parts = str.split(s, b'/')
+    while let Some(p) = parts.next() {
+        if p.len() == 0 || p[0] == b'.' || str.ends_with(p, ".lock") { return false }
+        for c in p { if !str.is_alnum(c) && c != b'.' && c != b'_' && c != b'-' && c != b'+' { return false } }
+    }
+    true
+}
+
+fn ssh_user(s: &[u8]) -> bool {
+    if s.len() == 0 || s[0] == b'-' { return false }
+    for c in s { if !str.is_alnum(c) && c != b'.' && c != b'_' && c != b'-' { return false } }
+    true
+}
+
+fn git_url(s: &[u8]) -> bool {
+    for c in s { if c <= 32 || c >= 127 || c == b'?' || c == b'#' || c == b'\\' { return false } }
+    if str.starts_with(s, "https://") { return outbound.parse(s).is_some() }
+    if str.starts_with(s, "file:///") { return s.len() > 8 }
+    if str.starts_with(s, "ssh://") {
+        let rest = &s[6..s.len()]
+        let end = str.find(rest, b'/').unwrap_or(rest.len())
+        if end == rest.len() || end + 1 == rest.len() { return false }
+        var host = &rest[0..end]
+        if let Some((user, domain)) = str.split_once(host, b'@') {
+            if !ssh_user(user) { return false }
+            host = domain
+        }
+        if host.len() == 0 || host[0] == b'-' { return false }
+        var u: [u8; >..] = []
+        u.extend("https://")
+        u.extend(host)
+        return outbound.parse(&u).is_some()
+    }
+    if let Some((user, tail)) = str.split_once(s, b'@') {
+        if let Some((host, repo)) = str.split_once(tail, b':') {
+            return ssh_user(user) && config.valid_host(host) && host[0] != b'-' && host[0] != b'*' &&
+                repo.len() > 0 && !str.starts_with(repo, "//")
+        }
+    }
+    false
+}
+
+fn read_source(m: &mut lua.VM, t: HostValue, name: [u8; ..32]) -> Result<(), lua.Error> {
+    fields(m, t, "git ref rev")?
+    let url = value(m, t, "git", "")?
+    if !git_url(&url) { return Err(invalid("expected a Git HTTPS, SSH or file:/// URL without embedded credentials", &name)) }
+    let reference = value(m, t, "ref", "HEAD")?
+    let rev = value(m, t, "rev", "")?
+    if !git_ref(&reference) { return Err(invalid("invalid Git branch or tag", &name)) }
+    if !missing(lua.get_field(m, t, "rev")?) {
+        if !missing(lua.get_field(m, t, "ref")?) { return Err(invalid("set either ref or rev", &name)) }
+        if !valid_digest(&rev, 40) && !valid_digest(&rev, 64) { return Err(invalid("expected a full Git commit ID", &name)) }
+    }
+    for existing in &NEXT_ASSETS.sources {
+        if str.eq_ignore_case(&existing.name, &name) { return Err(invalid("Git source names must differ ignoring case", &name)) }
+    }
+    let folder = match file_path(&NEXT_ASSETS.storage, &name) { Ok(p) => p, Err(_) => return Err(invalid("source path too long", &name)) }
+    var source = GitSource { name: name, url: url, reference: [], pin: [], folder: folder, key: [] }
+    for c in &rev { source.pin.push(str.lower(c)) }
+    if rev.len() == 0 { source.reference.extend(&reference) } else { source.reference.extend(&source.pin) }
+    source.key = fingerprint(&name, &url, &source.reference, &source.pin)
+    NEXT_ASSETS.sources.push(source)
+    Ok(())
+}
+
+fn software_origin(kind: &[u8]) -> &[u8] {
+    match kind {
+        "paper" | "folia" => "https://fill.papermc.io",
+        "purpur" => "https://api.purpurmc.org",
+        "fabric" => "https://meta.fabricmc.net",
+        "vanilla" => "https://piston-meta.mojang.com",
+        _ => "",
+    }
+}
+
+fn release_name(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 64 || !str.is_alnum(s[0]) { return false }
+    for c in s { if !str.is_alnum(c) && c != b'.' && c != b'-' && c != b'+' && c != b'_' { return false } }
+    true
+}
+
+fn read_package(m: &mut lua.VM, t: HostValue, name: [u8; ..32]) -> Result<(), lua.Error> {
+    fields(m, t, "type version url origin sha256")?
+    let kind = value(m, t, "type", "")?
+    let fixed = config.equal(&kind, "url")
+    let default_origin = software_origin(&kind)
+    if !fixed && default_origin.len() == 0 { return Err(invalid("unknown server software type", &name)) }
+    let pin = value(m, t, "sha256", "")?
+    if (fixed || !missing(lua.get_field(m, t, "sha256")?)) && !valid_digest(&pin, 64) {
+        return Err(invalid("expected a SHA-256 pin of 64 hex digits", &name))
+    }
+    let version = value(m, t, "version", if fixed { "" } else { "latest" })?
+    let origin = value(m, t, if fixed { "url" } else { "origin" }, default_origin)?
+    if outbound.parse(&origin).is_none() {
+        return Err(invalid("expected a software HTTPS URL or a loopback HTTP address", &name))
+    }
+    if fixed {
+        if !missing(lua.get_field(m, t, "version")?) || !missing(lua.get_field(m, t, "origin")?) {
+            return Err(invalid("type url accepts only url and sha256", &name))
+        }
+    } else {
+        if !missing(lua.get_field(m, t, "url")?) { return Err(invalid("url requires type url", &name)) }
+        if !release_name(&version) || pin.len() > 0 && config.equal(&version, "latest") {
+            return Err(invalid("expected a release name, latest cannot be pinned", &name))
+        }
+        if str.ends_with(&origin, "/") || str.find(&origin, b'?').is_some() {
+            return Err(invalid("software origin must omit query and trailing slash", &name))
+        }
+    }
+    var spec = Package { name: name, kind: [], version: [], origin: origin, pin: [], folder: [], jar: [] }
+    spec.kind.extend(&kind)
+    spec.version.extend(&version)
+    for c in &pin { spec.pin.push(str.lower(c)) }
+    var key: [u8; ..81] = []
+    key.extend(&kind)
+    key.push(b'-')
+    key.extend(&fingerprint(&kind, &version, &origin, &spec.pin))
+    spec.folder = file_path(&NEXT_ASSETS.cache, &key).unwrap()
+    spec.jar = file_path(&spec.folder, "server.jar").unwrap()
+    NEXT_ASSETS.packages.push(spec)
+    Ok(())
+}
+
+fn read_inventory(m: &mut lua.VM, root: HostValue, templates: HostValue) -> Result<(), lua.Error> {
+    let a = &mut NEXT_ASSETS
+    a.sources.clear()
+    a.packages.clear()
+    a.storage = []
+    a.cache = []
+    if !missing(lua.get_field(m, root, "template_storage")?) {
+        a.storage = storage_path(&value(m, root, "template_storage", "")?)?
+    }
+    if !missing(lua.get_field(m, root, "software_cache")?) {
+        a.cache = storage_path(&value(m, root, "software_cache", "")?)?
+    }
+    let sources = lua.get_field(m, root, "template_sources")?
+    if !missing(sources) {
+        let keys = sorted_keys(m, sources, MAX, "template_sources")?
+        if keys.len() > 0 && a.storage.len() == 0 { a.storage = storage_path("local/templates")? }
+        for key in &keys {
+            let item = lua.table_get(m, sources, key)?
+            read_source(m, item, checked_name(m, key)?)?
+        }
+    }
+    if !missing(templates) {
+        let keys = sorted_keys(m, templates, MAX, "templates")?
+        for key in &keys {
+            let item = lua.table_get(m, templates, key)?
+            let software = lua.get_field(m, item, "software")?
+            if missing(software) { continue }
+            if a.cache.len() == 0 { a.cache = storage_path("local/versioncache")? }
+            read_package(m, software, checked_name(m, key)?)?
+        }
+    }
+    if CONFIGURED && !same_inventory() { return Err(invalid("changing Git or download definitions requires a restart", "")) }
+    Ok(())
+}
+
+fn storage_path(s: &[u8]) -> Result<[u8; ..1024], lua.Error> {
+    let p = resolved(s)?
+    if p.len() > 850 { return Err(invalid("template storage or software cache exceeds 850 bytes", "")) }
+    Ok(p)
+}
+
+fn same_inventory() -> bool {
+    let a = &NEXT_ASSETS
+    if a.packages.len() != ASSETS.packages.len() || a.sources.len() != ASSETS.sources.len() { return false }
+    for i in 0..a.sources.len() {
+        if !config.equal(&a.sources[i].key, &ASSETS.sources[i].key) || !config.equal(&a.sources[i].folder, &ASSETS.sources[i].folder) { return false }
+    }
+    for i in 0..a.packages.len() {
+        if !config.equal(&a.packages[i].name, &ASSETS.packages[i].name) || !config.equal(&a.packages[i].folder, &ASSETS.packages[i].folder) { return false }
+    }
+    true
+}
+
+fn asset_root(m: &mut lua.VM, item: HostValue) -> Result<[u8; ..1024], lua.Error> {
+    let name = value(m, item, "source", "")?
+    var empty: [u8; ..1024] = []
+    if name.len() == 0 { return Ok(empty) }
+    for source in &NEXT_ASSETS.sources {
+        if config.equal(&source.name, &name) { return Ok(source.folder) }
+    }
+    Err(invalid("unknown Git template source", &name))
+}
+
+fn asset_path(root: &[u8], entry: &[u8]) -> Result<[u8; ..1024], lua.Error> {
+    if str.eq_ignore_case(path.basename(entry), ".rift-source") {
+        return Err(invalid("template ownership records are reserved", ""))
+    }
+    if root.len() == 0 {
+        let full = resolved(entry)?
+        let a = &NEXT_ASSETS
+        if a.packages.len() > 0 && overlaps(&full, &a.cache) {
+            return Err(invalid("use software to reference a downloaded jar", ""))
+        }
+        if a.sources.len() > 0 {
+            if contains(&full, &a.storage) { return Err(invalid("select an individual template checkout", "")) }
+            if contains(&a.storage, &full) && str.starts_with(&full[a.storage.len() + 1..full.len()], ".rift-") {
+                return Err(invalid("installer working directories are reserved", ""))
+            }
+        }
+        return Ok(full)
+    }
+    if config.equal(entry, ".") {
+        var result: [u8; ..1024] = []
+        result.extend(root)
+        return Ok(result)
+    }
+    if !safe_relative(entry) { return Err(invalid("expected a path relative to the Git checkout", "")) }
+    match file_path(root, entry) { Ok(p) => Ok(p), Err(_) => Err(invalid("invalid path in Git template", "")) }
+}
+
+fn separate_assets(folder: &[u8]) -> Result<(), lua.Error> {
+    if contains(folder, &NEXT_STATE) || overlaps(folder, &NEXT_BACKUP.directory) ||
+        config.PATH.len() > 0 && contains(folder, &resolved(path.basename(&config.PATH))?) {
+        return Err(invalid("keep configuration, state and backups outside managed asset storage", ""))
+    }
+    for i in 0..config.NBACKENDS {
+        let d = &NEXT[i]
+        if d.name.len() == 0 { continue }
+        if overlaps(folder, &d.directory) || d.policy.keep_ms > 0 && overlaps(folder, &sidecar(&d.directory, "")) {
+            return Err(invalid("keep asset storage separate from game and keeper directories", &d.name))
+        }
+    }
+    Ok(())
+}
+
+fn check_inventory() -> Result<(), lua.Error> {
+    let a = &NEXT_ASSETS
+    if a.sources.len() > 0 { separate_assets(&a.storage)? }
+    if a.packages.len() > 0 {
+        separate_assets(&a.cache)?
+        if a.sources.len() > 0 && overlaps(&a.cache, &a.storage) { return Err(invalid("template storage and software cache overlap", "")) }
+    }
+    Ok(())
+}

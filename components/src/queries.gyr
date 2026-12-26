@@ -45,8 +45,12 @@ fn choices(list: wasi.Value) -> Result<(), wasm.Error> {
     ipc.put(&mut OUT, ipc.CHOICES)
     ipc.put(&mut OUT, n as u8)
     for i in 0..n {
-        let word = wasi.text(wasi.field(wasi.item(list, i)?, "text")?)?
+        let item = wasi.item(list, i)?
+        let word = wasi.text(wasi.field(item, "text")?)?
         ipc.bytes(&mut OUT, word)
+        var tip: [u8; >..] = []
+        if let Some(value) = wasi.payload(wasi.field(item, "tooltip")?)? { encode_text(value, &mut tip)? }
+        if tip.len() <= 1024 { ipc.bytes(&mut OUT, &tip) } else { ipc.bytes(&mut OUT, "") }
     }
     Ok(())
 }

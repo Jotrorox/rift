@@ -12,8 +12,18 @@ use policy
 use session
 use stats
 
+// All listening sockets share one task pool. HTTP listeners stay up
+// through the game drain, so each protocol owns its own accept loop.
+pub fn serve_http(l: socket.TcpListener, service: usize) -> bool {
+    match spawn accept(l, service, true) {
+        Ok(_) => { control.listening(); true }
+        Err(busy) => { busy.l.close(); false }
+    }
+}
+
 #[pool(dynamic, stack = listeners)]
-async fn accept(var l: socket.TcpListener, which: usize) {
+async fn accept(var l: socket.TcpListener, which: usize, http: bool) {
+    if http { await admin.serve(l, which); return }
     while !control.READY && !control.DRAINING { await event.pending() }
     while !control.DRAINING {
         let incoming: Option<Result<tcp.TcpStream, Errno>> = select {
@@ -75,7 +85,7 @@ pub async fn bind() -> bool {
         } else {
             fmt.eprintln("rift: listening on {} -> {}", on, config.BACKENDS[r].addr)
         }
-        match spawn accept(l, i) {
+        match spawn accept(l, i, false) {
             Ok(_) => control.listening(),
             Err(busy) => {
                 busy.l.close()

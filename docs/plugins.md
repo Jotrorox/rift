@@ -4,7 +4,19 @@ Use a Lua folder plugin to share code with the configuration and other Lua
 modules. Use a WebAssembly component for an independent instance with a
 typed host interface, an optional import allowlist and a private persistent
 store. The proxy, Lua interpreter and component runner all run Gyr code.
-A deployment without Wasm components needs only the `rift` executable.
+Install `rift-component` next to `rift` for WebAssembly. A Lua-only
+deployment can omit the component runner.
+
+## Guest SDKs
+
+Each example builds against the [same WIT interface](../wit/rift-plugin.wit)
+and runs in the Gyr component runner. These toolchains are optional.
+
+| Language | Example | End-to-end test |
+| --- | --- | --- |
+| [C](plugins-c.md) | [Transform player text in a worker](../examples/plugins/c/upper.c) | `make sdk-c` |
+| [Go](plugins-go.md) | [Commands and storage](../examples/plugins/go/main.go) and [login policy](../examples/plugins/go/policy/main.go) | `make sdk-go` |
+| [Rust](plugins-rust.md) | [Admission, chat and a menu](../examples/plugins/rust/src/lib.rs) | `make sdk-rust` |
 
 ## Lua folder plugins
 
@@ -161,7 +173,7 @@ A table accepts the following keys.
 | `config_json` | A UTF-8 JSON string passed to `init`, up to 16 KiB, default `"{}"` |
 | `http` | Expose the guest’s explicitly registered HTTP hook to authorized operators. Defaults to `false` |
 | `background` | Start a separate process to run this component’s background jobs. Defaults to `false` |
-| `allow` | Optional list of exact `interface.function` import names. Omit it to permit all implemented imports. An empty table permits none |
+| `allow` | Optional list of exact `interface.function` import names. Omitting it enables the default set. An empty table permits none |
 
 A component name uses 1 to 32 lowercase ASCII letters, digits, underscores
 or hyphens and starts with a letter or digit. Install up to three components
@@ -169,6 +181,14 @@ and up to 32 total Lua and Wasm plugins. Lua and Wasm command names and
 aliases must be unique. Unsupported imports, missing exports and unknown
 or duplicate allowlist entries fail validation. Prefer an explicit allowlist
 when installing third-party code.
+
+The default set excludes permission edits (`permissions.set`,
+`permissions.add-group`, `permissions.remove-group`, `permissions.set-meta`),
+all `servers` calls, `bus.request` and `bus.stream-publish`. To enable any of
+them, list every import the component uses, including its ordinary imports.
+Grant these capabilities only to trusted components. The reserved path
+imports `meta.data-dir` and `meta.config-dir` are unavailable. Use the private
+store for persistence and `config_json` for component settings.
 
 ## Component lifecycle and services
 
@@ -207,8 +227,10 @@ receive the canonical command name even for an alias.
 Use `fixed`, `players` or `servers` for standard completion. A `dynamic`
 registration requires the `suggest` hook. It receives the argument text,
 the current word and the one-based argument position. Return up to 32
-words of 1 to 64 UTF-8 bytes. Rift filters by prefix and sends the matching
-text to the client. Tooltip fields are currently ignored. A component that
+words of 1 to 64 UTF-8 bytes. Rift filters by prefix and renders optional
+tooltips in the player's language. A tooltip may contain up to 1024 encoded
+bytes. Rift omits tooltips beyond the 2048-byte budget for the full list
+and still sends the matching words. A component that
 registers `chat` receives messages and unhandled commands on their way to
 the backend. Built-ins and registered commands bypass this hook.
 
@@ -236,15 +258,36 @@ UI responses return to the component that opened the screen.
 
 | Import interface | Available functions |
 | --- | --- |
-| `players` | `get`, `list`, `names`, `message`, `kick`, `transfer`, `broadcast`, `action-bar`, `title`, `tab-list`, `boss-bar`, `menu`, `update-menu`, `close-menu`, `dialog`, `clear-dialog` |
-| `permissions` | `has`, `meta` |
+| `players` | `get`, `list`, `names`, `lookup`, `search`, `set-language`, `message`, `kick`, `transfer`, `broadcast`, `action-bar`, `title`, `tab-list`, `boss-bar`, `menu`, `update-menu`, `close-menu`, `dialog`, `clear-dialog` |
+| `permissions` | `has`, `meta`, `groups`, `list-groups`, `set`, `add-group`, `remove-group`, `set-meta` |
 | `store` | `get`, `set`, `delete`, `increment`, `list` |
-| `bus` | `publish`, `subscribe`, `unsubscribe` |
+| `bus` | `publish`, `subscribe`, `unsubscribe`, `request`, `stream-publish` |
+| `servers` | `create`, `remove`, `start`, `stop`, `download`, `control` |
 | `timers` | `after`, `every`, `cancel` |
-| `text` | `render`, `plain`, `to-legacy` |
-| `meta` | `name`, `api`, `clock`, `time` |
+| `text` | `render`, `plain`, `to-legacy`, `to-mini` |
+| `meta` | `name`, `version`, `api`, `clock`, `time` |
 | `log` | `log` |
-| `background` | `run`, `is-worker` |
+| `background` | `run`, `is-worker`, `defer`, `resolve` |
+
+`meta.version()` returns the Rift release. `meta.api()` identifies the WIT
+contract. See [text conversion](text.md) for MiniMessage output.
+
+Only an active primary can edit permissions or manage servers. Permission
+changes use the [configured permission store](permissions.md) and identify
+the component in the audit log. Send edits to the leader when permissions
+are replicated. In that mode, a successful write means the leader queued
+the edit. Wait for the new revision before relying on its effects.
+The JSON `servers.control` interface accepts specific
+[operations and arguments](plugins-c.md#managed-servers). A write through
+`control` also requires the corresponding direct action grant.
+
+`bus.request` waits for the first binary reply from a separate responder.
+Give it a positive timeout in milliseconds. Rift caps the wait at 400 ms
+and reserves time for the rest of the callback. Requests to the component's
+own subscriptions and built-in services are rejected. `bus.stream-publish`
+requires exactly one matching [stream](messaging.md#retained-streams).
+It returns the committed sequence. Check the stream before retrying a
+timeout as a write may already have committed.
 
 Call `bus.subscribe` from `init`. Components share 32 subscription slots.
 Each component can register 64 timers with a minimum repeating interval
@@ -252,7 +295,22 @@ of 10 ms. The private pipe limits each encoded request or response to
 65,535 bytes. Filter large player lists by server. The directory supplies
 joined identities and connection details, including the `visible-to` node
 for hidden players. Check that node before sharing a name with another
-player. Profile properties are omitted from component player records.
+player. `players.get` and `players.list` include authenticated profile
+properties with their optional signatures. Offline profiles have none.
+
+Use `players.lookup` with a name or UUID for a remembered player, including
+one who has left. `players.search` takes a case-insensitive name prefix
+and a limit of 1 through 100. Results put the most recent records first.
+Grant these imports only to components you trust with player history,
+including last IP addresses. With tracking disabled, lookup returns
+`none`, search returns no records and language changes return `false`.
+
+`players.set-language` saves a preference by name or UUID. Tags support
+up to 32 ASCII letters, digits, hyphens and underscores. Pass `none` to
+use the client locale again. `player-info.locale` keeps the reported
+client locale, while `player-info.language` and `context.language` carry
+the effective choice. The [Rust example](plugins-rust.md) demonstrates
+both settings. Only an active primary instance may change preferences.
 
 The primary stores each component's data in `.rift-NAME.store` beside the
 configuration. Protect that directory and include the store files in
@@ -315,8 +373,7 @@ outstanding work. The primary continues serving callbacks. Use
 
 A Lua reload preserves the worker and its pending jobs. Restarting a
 component or stopping Rift cancels work for the retiring instance. No
-completion is delivered to its replacement. Deferred hook decisions
-through `background.defer` and `background.resolve` are unavailable.
+completion is delivered to its replacement.
 
 The [job fixture](../components/tests/jobs.wasm) illustrates the callback
 sequence. For a test deployment, give it `http = true`, `background = true`
@@ -325,6 +382,23 @@ and an allowlist containing `background.run`, `background.is-worker` and
 player messages. POST a short text body to `/api/plugins/jobs/work`.
 The response carries the handle. Read `/api/plugins/jobs/id` and
 `/api/plugins/jobs/result` for the latest completion.
+
+## Deferred decisions
+
+The primary can call `background.defer()` once during `login`,
+`initial-server`, `before-transfer`, `chat`, a player's `command`, or
+`kick`. Keep the ticket and return a valid decision such as `continue`.
+Rift ignores that return value while the ticket is outstanding. Each
+component may hold eight tickets. Timers work with or without a job worker.
+
+Call `background.resolve(ticket, decision)` on the same primary, for
+example from `timer` or `job-done`. If submitting a job fails, resolve
+immediately from the original hook. The decision must be valid for the
+original event. A successful answer consumes the ticket. Duplicate, stale
+or expired tickets return `false`. A guest trap, restart or missed
+deadline fails the request closed. The one-second deadline includes time
+spent in the request queue. The [Go example](plugins-go.md) demonstrates
+how to pair job handles with decision tickets.
 
 ## Operations and recovery
 

@@ -1,0 +1,224 @@
+// Named Lua leases use the same ordered log as cluster settings. Only the
+// leader consults an expiry clock when it prepares a change. Replicas apply
+// that decision against the observed revision, including for renewals, so
+// two contenders in the same log batch cannot both acquire the same name.
+use bus
+use bytes
+use exec.event
+use os.clock
+
+const LUA_LEASE: u8 = 7
+const MAX_LEASES: usize = 128
+pub const LEASE_CALLS: usize = 16
+const MAX_FENCE: u64 = 9007199254740991
+const DENIED: u64 = MAX_FENCE + 1
+struct Grant {
+    name: [u8; ..64], owner: usize, epoch: u64, token: u64, ttl: u32,
+    revision: u64, until: u64,
+}
+const UNHELD: Grant = Grant { name: [], owner: 0, epoch: 0, token: 0, ttl: 0, revision: 0, until: 0 }
+static var GRANTS: [Grant; MAX_LEASES] = [UNHELD; MAX_LEASES]
+static var FENCE: u64 = 0
+
+// Each in-flight request has one local waiter. Epoch and ticket reject
+// replies addressed to a previous process or a retired Lua interpreter.
+struct Waiter { ticket: u64, who: u32, result: Option<u64> }
+static var LEASE_WAIT: [Waiter; LEASE_CALLS] = [Waiter { ticket: 0, who: 0, result: None }; LEASE_CALLS]
+
+fn find_grant(name: &[u8]) -> usize {
+    for i in 0..MAX_LEASES {
+        if GRANTS[i].revision != 0 && equal_bytes(&GRANTS[i].name, name) { return i }
+    }
+    MAX_LEASES
+}
+
+fn valid_ttl(ttl: u32) -> bool { ttl >= 100 && ttl <= 3600000 }
+
+pub fn can_lease() -> bool {
+    LIVE.name.len() == 0 || (LIVE.store.len() != 0 && recent_quorum() && !is_witness() && configuration_ready())
+}
+
+pub fn holds_lease(name: &[u8], token: u64) -> bool {
+    let i = find_grant(name)
+    if i == MAX_LEASES || !can_lease() { return false }
+    let g = &GRANTS[i]
+    g.owner == LIVE.id && g.epoch == PLAYER_EPOCH && g.token == token && g.until > clock.monotonic_us()
+}
+
+// A zero token asks for a new grant. The leader changes it to a renewal
+// when this process already holds the lease. A zero TTL means release.
+fn decide_lease(want: &mut Grant) -> u64 {
+    let now = clock.monotonic_us()
+    let i = find_grant(&want.name)
+    if i == MAX_LEASES {
+        if want.token != 0 { return DENIED }
+        var expired = DENIED
+        for g in &GRANTS {
+            if g.revision == 0 { return 0 }
+            if now >= g.until { expired = g.revision }
+        }
+        return expired
+    }
+    let g = &GRANTS[i]
+    if now >= g.until {
+        return if want.token == 0 { g.revision } else { DENIED }
+    }
+    if g.owner != want.owner || g.epoch != want.epoch || (want.token != 0 && want.token != g.token) {
+        return DENIED
+    }
+    want.token = g.token
+    g.revision
+}
+
+fn commit_lease(want: &Grant, expected: u64) -> u64 {
+    if expected == DENIED || FENCE >= MAX_FENCE { return 0 }
+    if LIVE.name.len() != 0 && (!allocated(want.owner) || witness(want.owner)) { return 0 }
+    var slot = MAX_LEASES
+    for i in 0..MAX_LEASES {
+        if GRANTS[i].revision == expected { slot = i; break }
+    }
+    if slot == MAX_LEASES { return 0 }
+    let current = find_grant(&want.name)
+    if current != MAX_LEASES && current != slot { return 0 }
+    if want.token != 0 {
+        if current == MAX_LEASES { return 0 }
+        let old = &GRANTS[slot]
+        if old.token != want.token || old.owner != want.owner || old.epoch != want.epoch { return 0 }
+    }
+    FENCE += 1
+    if want.ttl == 0 { GRANTS[slot] = UNHELD; return want.token }
+    var next = Grant {
+        name: want.name, owner: want.owner, epoch: want.epoch, ttl: want.ttl,
+        token: if want.token == 0 { FENCE } else { want.token }, revision: FENCE, until: 0,
+    }
+    // A holder starts its usable interval before submitting the request.
+    // Every future leader starts its own exclusion interval no earlier
+    // than applying the committed record. No synchronized clock is needed.
+    next.until = clock.monotonic_us() + next.ttl as u64 * 1000
+    GRANTS[slot] = next
+    next.token
+}
+
+fn settle_lease(want: &Grant, ticket: u64, expected: u64) {
+    let token = commit_lease(want, expected)
+    if want.owner != LIVE.id || want.epoch != PLAYER_EPOCH { return }
+    for i in 0..LEASE_CALLS {
+        if LEASE_WAIT[i].ticket == ticket {
+            LEASE_WAIT[i].result = Some(token)
+            event.wake_set(LEASE_WAIT[i].who)
+            return
+        }
+    }
+}
+
+fn encode_lease(g: &Grant, ticket: u64) -> [u8; 28] {
+    var data: [u8; 28] = [0; 28]
+    bytes.set_u64be(&mut data, 0, g.epoch)
+    bytes.set_u64be(&mut data, 8, ticket)
+    bytes.set_u64be(&mut data, 16, g.token)
+    bytes.set_u32be(&mut data, 24, g.ttl)
+    data
+}
+
+fn decode_lease(owner: usize, name: &[u8], data: &[u8]) -> Option<Grant> {
+    if owner == 0 || owner > SLOTS || !bus.valid_name(name) || data.len() != 28 { return None }
+    var g = UNHELD
+    g.name.extend(name)
+    g.owner = owner
+    g.epoch = bytes.get_u64be(data, 0)
+    g.token = bytes.get_u64be(data, 16)
+    g.ttl = bytes.get_u32be(data, 24)
+    if g.epoch == 0 || bytes.get_u64be(data, 8) == 0 || g.token > MAX_FENCE ||
+        (!valid_ttl(g.ttl) && (g.ttl != 0 || g.token == 0)) { return None }
+    Some(g)
+}
+
+fn stage_lease(owner: usize, name: &[u8], data: &[u8]) -> bool {
+    if !active_leader() || REQUESTS.len() == 64 || !allocated(owner) || witness(owner) { return false }
+    var g = match decode_lease(owner, name, data) { Some(g) => g, None => return false }
+    let expected = decide_lease(&mut g)
+    var header: [u8; 10] = [0; 10]
+    header[0] = LUA_LEASE
+    header[1] = owner as u8
+    bytes.set_u64be(&mut header, 2, expected)
+    var entry: [u8; ..CHANGE] = []
+    entry.extend(&header)
+    command_string(&mut entry, name)
+    entry.extend(&encode_lease(&g, bytes.get_u64be(data, 8)))
+    REQUESTS.push(entry)
+    true
+}
+
+fn apply_lua_lease(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let owner = r.read_u8()? as usize
+    let expected = r.read_u64be()?
+    let name = bus.read_string(r)?
+    let data = r.rest()
+    let g = match decode_lease(owner, name, data) { Some(g) => g, None => return Err(bytes.Error.Tag) }
+    if expected > DENIED { return Err(bytes.Error.Tag) }
+    settle_lease(&g, bytes.get_u64be(data, 8), expected)
+    Ok(())
+}
+
+pub fn request_lease(slot: usize, ticket: u64, name: &[u8], token: u64, ttl: u32) -> bool {
+    if !can_lease() || !bus.valid_name(name) || (!valid_ttl(ttl) && (ttl != 0 || token == 0)) { return false }
+    var g = UNHELD
+    g.owner = LIVE.id
+    g.epoch = PLAYER_EPOCH
+    g.name.extend(name)
+    g.token = token
+    g.ttl = ttl
+    LEASE_WAIT[slot] = Waiter { ticket: ticket, who: event.me(), result: None }
+    if LIVE.name.len() == 0 {
+        let expected = decide_lease(&mut g)
+        settle_lease(&g, ticket, expected)
+        return true
+    }
+    let data = encode_lease(&g, ticket)
+    if LEADER == LIVE.id { return stage_lease(LIVE.id, name, &data) }
+    bus.send_action(route_index(LEADER), "lua.lease", name, &data)
+}
+
+pub fn lease_result(slot: usize) -> Option<u64> { LEASE_WAIT[slot].result }
+
+// Disaster recovery clears occupants but carries the high-water mark to
+// the new group, even when the new Raft log starts again at index one.
+fn reset_leases() { GRANTS = [UNHELD; MAX_LEASES] }
+
+fn lease_image(buf: &mut [u8; >..]) {
+    put_number(buf, FENCE)
+    var count: u8 = 0
+    for g in &GRANTS { if g.revision != 0 { count += 1 } }
+    buf.push(count)
+    for g in &GRANTS {
+        if g.revision == 0 { continue }
+        buf.push(g.owner as u8)
+        bus.put_string(buf, &g.name)
+        buf.extend(&encode_lease(g, g.revision))
+    }
+}
+
+fn restore_leases(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    reset_leases()
+    FENCE = r.read_u64be()?
+    let n = r.read_u8()? as usize
+    if n > MAX_LEASES || FENCE > MAX_FENCE { return Err(bytes.Error.Tag) }
+    let now = clock.monotonic_us()
+    for i in 0..n {
+        let owner = r.read_u8()? as usize
+        let name = bus.read_string(r)?
+        let data = r.read_bytes(28)?
+        var g = match decode_lease(owner, name, data) { Some(g) => g, None => return Err(bytes.Error.Tag) }
+        g.revision = bytes.get_u64be(data, 8)
+        if g.ttl == 0 || g.token == 0 || g.token > g.revision || g.revision > FENCE ||
+            find_grant(name) != MAX_LEASES { return Err(bytes.Error.Tag) }
+        for j in 0..i {
+            if GRANTS[j].revision == g.revision || GRANTS[j].token == g.token { return Err(bytes.Error.Tag) }
+        }
+        // A reboot cannot translate another machine's monotonic clock.
+        // Conservatively exclude competitors for the original duration.
+        g.until = now + g.ttl as u64 * 1000
+        GRANTS[i] = g
+    }
+    Ok(())
+}

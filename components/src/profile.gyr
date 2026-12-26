@@ -1,0 +1,25 @@
+// Match the signed property fields exactly, including the distinction
+// between an absent signature and a present, empty signature.
+use component_io as ipc
+use wasm
+use wasm.wasi
+
+fn read_properties(w: &mut wasi.Writer, item: wasi.Slot, r: &mut ipc.Reader) -> Result<(), wasm.Error> {
+    let count = ipc.byte(&IN, r) as usize
+    if r.bad || count > 16 { return Err(wasm.Error.Signature) }
+    let entries = wasi.at_field(w, item, "properties")?
+    wasi.set_list(w, entries, count)?
+    for i in 0..count {
+        let prop = wasi.at_item(w, entries, i)?
+        wasi.set_text(w, wasi.at_field(w, prop, "name")?, ipc.read(&IN, r))?
+        wasi.set_text(w, wasi.at_field(w, prop, "value")?, ipc.read(&IN, r))?
+        let signed = ipc.byte(&IN, r)
+        if signed > 1 { return Err(wasm.Error.Signature) }
+        if signed == 1 {
+            let sig = wasi.at_field(w, prop, "signature")?
+            wasi.set_text(w, wasi.set_case(w, sig, "some")?, ipc.read(&IN, r))?
+        }
+        if r.bad { return Err(wasm.Error.Signature) }
+    }
+    Ok(())
+}

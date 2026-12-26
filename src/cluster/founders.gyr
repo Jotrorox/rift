@@ -1,0 +1,120 @@
+// Initial voters are a property of the cluster's birth, independent of
+// the current roles. Every voter, learner and witness opens the same pool
+// of one-based Raft slots. A committed removal never frees a slot.
+use bus
+use lua
+use lua.HostValue
+use raft
+use str
+
+const SLOTS: usize = bus.PEERS + 1
+struct Names { items: [[u8; ..64]; ..SLOTS] }
+
+fn read_names(m: &mut lua.VM, t: HostValue, key: &[u8], list: &mut Names) -> Result<bool, lua.Error> {
+    let v = lua.get_field(m, t, key)?
+    if let HostValue.Nil = v { return Ok(true) }
+    var n: usize = 0
+    var prev = HostValue.Nil
+    while let Some((i, _)) = lua.table_next(m, v, prev)? {
+        prev = i
+        n += 1
+        if n > SLOTS { return Ok(bad("too many names in membership list")) }
+    }
+    for i in 0..n {
+        let item = lua.table_get(m, v, HostValue.Integer(i as i64 + 1))?
+        let name = match lua.value_bytes(m, item) {
+            Ok(name) => name,
+            Err(_) => return Ok(bad("join, learners and witnesses must be dense lists of names")),
+        }
+        if !bus.valid_name(name) || listed(list, name) { return Ok(bad("duplicate or invalid membership name")) }
+        var copy: [u8; ..64] = []
+        copy.extend(name)
+        list.items.push(copy)
+    }
+    Ok(true)
+}
+
+fn listed(list: &Names, name: &[u8]) -> bool {
+    for i in 0..list.items.len() { if equal_bytes(name, &list.items[i]) { return true } }
+    false
+}
+
+fn assigned_name(name: &[u8]) -> usize {
+    if equal_bytes(name, &NEXT.name) { return NEXT.id }
+    for i in 0..NEXT.members.len() {
+        if equal_bytes(name, &NEXT.members[i].name) { return NEXT.members[i].id }
+    }
+    0
+}
+
+fn prefix(count: usize) -> u32 { ((1 as u32) << count) - 1 }
+
+// A late entrant lists earlier additions followed by its own name.
+// This gives it a route to the current leader even if all the founding
+// members have since left. These hints never grant a seat in the group.
+fn founders(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    var join = Names { items: [] }
+    var learners = Names { items: [] }
+    var witnesses = Names { items: [] }
+    if !read_names(m, t, "join", &mut join)? || !read_names(m, t, "learners", &mut learners)? ||
+        !read_names(m, t, "witnesses", &mut witnesses)? { return Ok(false) }
+    let bound = NEXT.members.len() + 1
+    NEXT.bound = bound
+    let n = join.items.len()
+    if NEXT.store.len() == 0 && (bound == 1 || n > 0 || learners.items.len() > 0 || witnesses.items.len() > 0) {
+        return Ok(bad("single-peer groups and membership roles require storage_path"))
+    }
+    if n >= bound || (n > 0 && !equal_bytes(&join.items[n - 1], &NEXT.name)) {
+        return Ok(bad("join must list later additions in allocation order and end with the local peer"))
+    }
+    NEXT.founders = bound - n
+    // Sort only the founding names, preserving allocation order thereafter.
+    NEXT.id = if n > 0 { bound } else { 1 }
+    var count: usize = 0
+    for i in 0..NEXT.members.len() {
+        let p = &mut NEXT.members[i]
+        if listed(&join, &p.name) { continue }
+        count += 1
+        if n > 0 || str.less(&p.name, &NEXT.name) {
+            p.id = count
+            if n == 0 { NEXT.id += 1 }
+        } else { p.id = count + 1 }
+    }
+    if n > 0 {
+        for j in 0..n - 1 {
+            for i in 0..NEXT.members.len() {
+                if equal_bytes(&join.items[j], &NEXT.members[i].name) { NEXT.members[i].id = NEXT.founders + j + 1 }
+            }
+        }
+        if count != NEXT.founders { return Ok(bad("join names must be listed in peers")) }
+        for i in 1..NEXT.members.len() {
+            let item = NEXT.members[i]
+            var j = i
+            while j > 0 && item.id < NEXT.members[j - 1].id {
+                NEXT.members[j] = NEXT.members[j - 1]
+                j -= 1
+            }
+            NEXT.members[j] = item
+        }
+    }
+    NEXT.voters = prefix(NEXT.founders)
+    for i in 0..NEXT.members.len() {
+        let p = &NEXT.members[i]
+        if p.address.len() != 0 { continue }
+        if n == 0 { return Ok(bad("only a joining member can omit retired peer routes")) }
+        NEXT.omitted |= raft.member(p.id)
+    }
+    if NEXT.omitted == prefix(bound - 1) && n > 0 { return Ok(bad("joining requires at least one reachable seed route")) }
+    for i in 0..learners.items.len() {
+        let id = assigned_name(&learners.items[i])
+        if id == 0 || id > NEXT.founders { return Ok(bad("learners must name founding peers")) }
+        NEXT.voters ^= raft.member(id)
+    }
+    for i in 0..witnesses.items.len() {
+        let id = assigned_name(&witnesses.items[i])
+        if id == 0 { return Ok(bad("witnesses must name configured peers")) }
+        NEXT.witnesses |= raft.member(id)
+    }
+    if NEXT.voters & NEXT.witnesses == NEXT.voters { return Ok(bad("at least one voter must serve players")) }
+    Ok(true)
+}

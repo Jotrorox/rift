@@ -1,0 +1,61 @@
+// The session server's response is bounded at 16 KiB. Moving its verified
+// forwarding buffer into the slot directory keeps one owner and avoids a
+// separate allocation per player for tab lists or component queries.
+use mem
+
+const PROFILE_LIMIT: usize = 16384
+static var PROFILES: Option<mem.Rows<u8>> = None
+static var VIEW: [u8; ..PROFILE_LIMIT] = []
+static var VIEW_SLOT: usize = MAX
+
+// All three operations below run synchronously on the directory executor.
+// No reference into an affine row outlives the operation holding its owner.
+fn take_profiles() -> mem.Rows<u8> {
+    let owned = PROFILES
+    PROFILES = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
+
+pub fn attach_profile(slot: usize, profile: &mut mem.Buffer<u8>) -> bool {
+    if slot >= MAX || !SLOTS[slot].active || !SLOTS[slot].online || mem.len(profile) > PROFILE_LIMIT { return false }
+    var rows = take_profiles()
+    while mem.count(&rows) <= slot {
+        if mem.add_row(&mut rows).is_err() { PROFILES = Some(rows); return false }
+    }
+    mem.swap_row(&mut rows, slot, profile)
+    if VIEW_SLOT == slot { clear_view() }
+    PROFILES = Some(rows)
+    true
+}
+
+fn clear_view() {
+    for i in 0..VIEW.len() { VIEW[i] = 0 }
+    VIEW.clear()
+    VIEW_SLOT = MAX
+}
+
+// Valid until the next properties call. Packet writers consume this view
+// before yielding, including the login path during backend changes.
+pub fn properties(slot: usize) -> &[u8] {
+    if slot >= MAX || !SLOTS[slot].active || !SLOTS[slot].online { return "" }
+    if VIEW_SLOT != slot {
+        let rows = take_profiles()
+        clear_view()
+        if slot < mem.count(&rows) { VIEW.extend(mem.row(&rows, slot)) }
+        VIEW_SLOT = slot
+        PROFILES = Some(rows)
+    }
+    &VIEW
+}
+
+fn forget_profile(slot: usize) {
+    if !SLOTS[slot].online { return }
+    if VIEW_SLOT == slot { clear_view() }
+    var rows = take_profiles()
+    if slot < mem.count(&rows) {
+        var old = mem.empty<u8>()
+        mem.swap_row(&mut rows, slot, &mut old)
+        let _ = mem.release(old)
+    }
+    PROFILES = Some(rows)
+}

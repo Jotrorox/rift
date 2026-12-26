@@ -21,7 +21,7 @@ use str.utf8
 use translate
 use wire
 
-enum Failure { Retry, Denied, Gone, Lost, Kicked, Reconfigure }
+enum Failure { NoSeat, Retry, Denied, Gone, Lost, Kicked, Reconfigure }
 
 fn reason(p: &mut Player, s: &[u8]) {
     p.failure.clear()
@@ -236,12 +236,12 @@ fn reply(step: Step, l: &Login, packet: &[u8]) -> bool {
 }
 
 async fn login(p: &mut Player, client: Option<&mut Link>, b: &mut Link, t: &mut translate.Route,
-    props: &mem.Buffer<u8>, body: &mut mem.Buffer<u8>) -> Result<(), Failure> {
-    if begin_login(p, b, t, mem.values(props)).is_err() || (await link.flush(b)).is_err() { return Err(Failure.Retry) }
+    body: &mut mem.Buffer<u8>) -> Result<(), Failure> {
+    if begin_login(p, b, t, players.properties(p.slot)).is_err() || (await link.flush(b)).is_err() { return Err(Failure.Retry) }
     var l = Login { ids: [], forwarded: false, compressed: false, cookie: [] }
     loop {
         if (await link.next(b, body)).is_err() { return Err(Failure.Retry) }
-        let step = match login_step(p, client, b, t, &mut l, mem.values(body), mem.values(props)) {
+        let step = match login_step(p, client, b, t, &mut l, mem.values(body), players.properties(p.slot)) {
             Ok(s) => s,
             Err(_) => {
                 reason(p, "The server sent an invalid login packet.")
@@ -268,7 +268,7 @@ async fn login(p: &mut Player, client: Option<&mut Link>, b: &mut Link, t: &mut 
     }
 }
 
-async fn connect(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Route, props: &mem.Buffer<u8>,
+async fn connect(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Route,
     body: &mut mem.Buffer<u8>, to: usize) -> Result<Link, Failure> {
     let dest = config.BACKENDS[to]
     var version = policy.CURRENT.versions[to]
@@ -298,7 +298,7 @@ async fn connect(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Ro
     }
     var b = link.of(sock)
     reason(p, "The server closed the connection during login.")
-    match await with_timeout(ms.ms(), login(p, client, &mut b, t, props, body)) {
+    match await with_timeout(ms.ms(), login(p, client, &mut b, t, body)) {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => { b.close(); return Err(e) }
         Err(_) => {
@@ -376,28 +376,31 @@ async fn wake_server(client: Option<&mut Link>, to: usize) -> Option<bool> {
     Some(await managed.reserve(to))
 }
 
-async fn attach(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Route, props: &mem.Buffer<u8>,
+async fn attach(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Route,
     body: &mut mem.Buffer<u8>, to: usize) -> Result<(Link, Reservation), Failure> {
     reason(p, "The server cannot be reached.")
     if !access(p, to) || !managed.eligible(to) {
         reason(p, "You cannot join this server.")
-        return Err(Failure.Retry)
+        return Err(Failure.NoSeat)
     }
     if !await queue.reserve(p.slot, to) {
         reason(p, "This server is full. Use /queue to wait for a place.")
-        return Err(Failure.Retry)
+        return Err(Failure.NoSeat)
     }
     var lease = Reservation { slot: p.slot, to: to, managed_ready: false }
     match await wake_server(client, to) {
         Some(true) => { lease.managed_ready = true }
-        Some(false) => { close(lease); return Err(Failure.Retry) }
+        Some(false) => {
+            close(lease)
+            return Err(if managed.missed_admission(to) { Failure.NoSeat } else { Failure.Retry })
+        }
         None => { close(lease); return Err(Failure.Gone) }
     }
     if !access(p, to) || control.DRAINING || (client.is_some() && control.MAINTENANCE) {
         close(lease)
         return Err(Failure.Retry)
     }
-    match await connect(p, client, t, props, body, to) {
+    match await connect(p, client, t, body, to) {
         Ok(b) => Ok((b, lease)),
         Err(e) => {
             close(lease)

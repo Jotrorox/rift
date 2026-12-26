@@ -1,9 +1,10 @@
 # Installation
 
-Rift builds two programs. `rift` runs the proxy and its operator CLI.
-`rift-component` hosts Wasm plugins and is required only when you configure
-components. Put both programs in the same directory. The web interface, Lua
-interpreter, starter configuration and translation data are embedded.
+`rift` runs the proxy and its operator CLI. Keep the optional workers in the
+same directory as the proxy. Use `rift-component` for [Wasm plugins](plugins.md)
+and `rift-database` for [SQL storage](database.md). A deployment without
+those features needs only `rift`. The web interface, Lua interpreter, starter
+configuration and translation data are embedded.
 
 ## Use a distribution
 
@@ -11,14 +12,14 @@ Select the archive for your operating system and CPU.
 
 | Host | Archive suffix | Programs |
 | --- | --- | --- |
-| Linux x86-64 | `linux-x86_64.tar.gz` | `rift`, `rift-component` |
-| Linux ARM64 | `linux-aarch64.tar.gz` | `rift`, `rift-component` |
-| macOS Apple silicon | `macos-aarch64.tar.gz` | `rift`, `rift-component` |
-| Windows x86-64 | `windows-x86_64.zip` | `rift.exe`, `rift-component.exe` |
+| Linux x86-64 | `linux-x86_64.tar.gz` | `rift`, `rift-component`, `rift-database` |
+| Linux ARM64 | `linux-aarch64.tar.gz` | `rift`, `rift-component`, `rift-database` |
+| macOS Apple silicon | `macos-aarch64.tar.gz` | `rift`, `rift-component`, `rift-database` |
+| Windows x86-64 | `windows-x86_64.zip` | `rift.exe`, `rift-component.exe`, `rift-database.exe` |
 
 The Linux proxy uses the glibc dynamic loader and `epoll`. It can run in
 containers that disable `io_uring`. Install the system CA certificates if
-you use online authentication. The macOS executable is ad hoc signed.
+you use online authentication, HTTPS or TLS database connections. The macOS executable is ad hoc signed.
 No installer or system-wide service is required.
 
 ### Verify a download
@@ -34,15 +35,15 @@ shasum -a 256 rift-1.0.0-gyr-macos-aarch64.tar.gz
 ```
 
 On Windows use `Get-FileHash -Algorithm SHA256` in PowerShell. Extract into a
-new directory, keeping the proxy and component host from the same build.
+new directory, keeping the proxy and workers from the same build.
 You can run them in place or copy them onto your path.
 
 ## Build from source
 
 On a Linux or Apple silicon macOS development machine, install Git, Make,
-a C11 compiler, Meson, Ninja, tar and a POSIX shell. For example, on a
+a C11 compiler, Meson, Ninja, tar, patch and a POSIX shell. For example, on a
 Debian-family machine with a current Meson package, install `build-essential`,
-`git`, `meson`, `ninja-build` and `ca-certificates`. On macOS, use the
+`git`, `meson`, `ninja-build`, `patch` and `ca-certificates`. On macOS, use the
 command-line developer tools and install Meson and Ninja.
 
 Budget about 10 GiB of available RAM and swap combined for the compiler.
@@ -62,6 +63,13 @@ directory and installs the compiler and libraries together under
 `build/.gyr-<commit>/`. It reads only committed content from a local checkout.
 Repeated builds use that private cache. You can also run
 `make GYR=/absolute/path/to/gyr build` with an existing matching toolchain.
+
+Make prepares a project-local copy of the standard library under
+`build/.rift-std/` for both compiler choices. The [TLS fix](../scripts/gyr-tls-ip.patch)
+checks literal addresses against IP certificate entries and omits DNS
+server names on those connections. It uses the proxy's [address parser](../src/proxyproto/address.gyr).
+The original compiler and standard library stay unchanged. Use the Make
+targets so all programs and tests pick up the same library.
 
 Build a different target into its own directory to preserve the native
 executables.

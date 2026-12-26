@@ -24,12 +24,12 @@ struct Settings {
     principals: [Principal; ..IDENTITIES], subscriptions: [Filter; ..SCRIPTS],
     capacity: usize, payload: usize, clients: usize, per_user: usize, per_addr: usize,
     streams: usize, handshake_ms: usize, io_ms: usize,
-    storage: [u8; ..MAX_PATH], retained: [Retention; ..STORES],
+    storage: [u8; ..MAX_PATH], retained: [Retention; ..STORES], replicated: bool,
 }
 const DEFAULT: Settings = Settings {
     listen: [], certificate: [], key: [], principals: [], subscriptions: [],
     capacity: 0, payload: 0, clients: 0, per_user: 0, per_addr: 0, streams: 0,
-    handshake_ms: 0, io_ms: 0, storage: [], retained: [],
+    handshake_ms: 0, io_ms: 0, storage: [], retained: [], replicated: false,
 }
 static var LIVE: Settings = DEFAULT
 static var NEXT: Settings = DEFAULT
@@ -196,10 +196,10 @@ fn same_settings(a: &Settings, b: &Settings) -> bool {
 }
 
 fn read_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
-    let known: [&[u8]; 15] = [
+    let known: [&[u8]; 16] = [
         "listen", "certificate", "private_key", "principals", "subscriptions", "subscription_capacity",
         "max_payload_bytes", "max_connections", "max_connections_per_principal", "max_connections_per_address",
-        "max_streams_per_connection", "handshake_timeout_ms", "io_timeout_ms", "storage_path", "streams",
+        "max_streams_per_connection", "handshake_timeout_ms", "io_timeout_ms", "storage_path", "streams", "replicated_streams",
     ]
     if !fields(m, t, &known, "messaging")? || !filters(m, lua.get_field(m, t, "subscriptions")?)? { return Ok(false) }
     if !number(m, t, "subscription_capacity", &mut NEXT.capacity, CAPACITY)? ||
@@ -210,11 +210,18 @@ fn read_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         !number(m, t, "max_streams_per_connection", &mut NEXT.streams, STREAMS)? ||
         !number(m, t, "handshake_timeout_ms", &mut NEXT.handshake_ms, 120000)? ||
         !number(m, t, "io_timeout_ms", &mut NEXT.io_ms, 120000)? { return Ok(false) }
+    match lua.get_field(m, t, "replicated_streams")? {
+        HostValue.Nil => {}
+        HostValue.Bool(b) => { NEXT.replicated = b }
+        _ => return Ok(bad("replicated_streams must be a boolean")),
+    }
     if nil(lua.get_field(m, t, "listen")?) {
-        if !nil(lua.get_field(m, t, "streams")?) || !nil(lua.get_field(m, t, "storage_path")?) ||
+        if (!NEXT.replicated && !nil(lua.get_field(m, t, "streams")?)) || !nil(lua.get_field(m, t, "storage_path")?) ||
             !nil(lua.get_field(m, t, "principals")?) || !nil(lua.get_field(m, t, "certificate")?) || !nil(lua.get_field(m, t, "private_key")?) {
             return Ok(bad("listen is required for a network broker"))
         }
+        // A peer can replicate the journal without accepting outside clients.
+        if NEXT.replicated { return retention(m, t) }
         return Ok(true)
     }
     if !setting(m, t, "listen", &mut NEXT.listen, false)? || config.address(&NEXT.listen).is_none() {

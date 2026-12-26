@@ -18,6 +18,7 @@ pub struct Player {
     pub listener: usize,
     pub host: [u8; ..255],
     pub locale: [u8; ..32],
+    pub preferred: [u8; ..32],
     pub online: bool,
     pub since: u64,
     pub id: u64,
@@ -30,7 +31,7 @@ pub struct Player {
 }
 const EMPTY: Player = Player {
     active: false, joined: false, name: [], uuid: [0; 16], peer: [], port: 0,
-    protocol: 0, backend: 0, listener: 0, host: [], locale: [], online: false,
+    protocol: 0, backend: 0, listener: 0, host: [], locale: [], preferred: [], online: false,
     since: 0, id: 0, task: 0, refresh: false, closing: false,
     first: 0, last: 0, blocks: 0,
 }
@@ -44,6 +45,12 @@ static var COUNTS: [usize; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
 
 pub fn count(backend: usize) -> usize {
     if backend == config.NONE { JOINED } else if backend < config.MAX_BACKENDS { COUNTS[backend] } else { 0 }
+}
+
+// A stored preference survives client settings packets. Clearing it takes
+// effect immediately using the most recently reported client locale.
+pub fn language(p: &Player) -> &[u8] {
+    if p.preferred.len() > 0 { &p.preferred } else { &p.locale }
 }
 
 pub fn limit() -> usize { LIMIT }
@@ -91,6 +98,7 @@ pub fn release(slot: usize) {
         COUNTS[p.backend] -= 1
         JOINED -= 1
     }
+    forget_profile(slot)
     unlink(&mut NAMES, name_bucket(&p.name), slot)
     unlink(&mut UUIDS, uuid_bucket(&p.uuid), slot)
     discard(slot)

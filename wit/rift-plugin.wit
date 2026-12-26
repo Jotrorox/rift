@@ -52,7 +52,7 @@ interface types {
         protocol: s32,
         /// The address the player connected from, without the port.
         ip: string,
-        /// The Gyr directory currently leaves this list empty.
+        /// Profile properties supplied by the session service, if authenticated.
         properties: list<profile-property>,
         /// The permission a viewer needs to see this player, if restricted.
         /// Directory queries include hidden players. Use the players
@@ -64,7 +64,7 @@ interface types {
         language: option<string>,
     }
 
-    /// Reserved for offline directory queries.
+    /// A remembered player, including players who have disconnected.
     record player-record {
         uuid: string,
         /// The name the player last joined with.
@@ -143,7 +143,7 @@ interface types {
     }
 
     /// At most 32 single-word suggestions, each 1 to 64 UTF-8 bytes.
-    /// The Gyr host currently sends the text only.
+    /// Tooltips are limited to 1024 encoded bytes each, 2048 per response.
     record suggestion {
         text: string,
         tooltip: option<text>,
@@ -384,9 +384,11 @@ interface players {
     transfer: func(target: string, server: string) -> result<bool, string>;
     /// Report the number of players queued for delivery.
     broadcast: func(text: text) -> result<u32, string>;
-    /// Reserved offline player queries and language settings follow.
+    /// Look up a remembered player by UUID or last known name.
     lookup: func(target: string) -> result<option<player-record>, string>;
+    /// Search names by case-insensitive prefix. Limit must be 1 through 100.
     search: func(prefix: string, limit: u32) -> result<list<player-record>, string>;
+    /// Remember a player's preferred language. None returns to the client locale.
     set-language: func(target: string, language: option<string>) -> result<bool, string>;
 }
 
@@ -402,7 +404,7 @@ interface store {
     %list: func(namespace: string, prefix: string) -> result<list<tuple<string, list<u8>>>, string>;
 }
 
-/// The Gyr host provides has and meta. Other operations are reserved.
+/// Permission edits require explicit grants in the component allowlist.
 interface permissions {
     /// Whether the node is true in the player's current contexts.
     has: func(uuid: string, node: string) -> bool;
@@ -422,21 +424,23 @@ interface permissions {
     set-meta: func(uuid: string, key: string, value: option<string>, contexts-json: option<string>, expires-at: option<u64>) -> result<bool, string>;
 }
 
-/// The Gyr host provides publish, subscribe and unsubscribe.
+/// Request and stream-publish require explicit grants.
 interface bus {
     /// Returns how many subscribers received the message.
     publish: func(subject: string, payload: list<u8>, reply: option<string>) -> result<u32, string>;
-    /// Send a request and wait for the first reply.
+    /// Wait for the first binary reply in the primary instance. A positive
+    /// timeout is capped at 400 ms and the remaining callback budget.
     request: func(subject: string, payload: list<u8>, timeout-ms: u32) -> result<list<u8>, string>;
     /// Messages arrive through the `message` export with this handle.
     /// `queue-group` load-balances between subscribers of the same group.
     subscribe: func(subject: string, queue-group: option<string>) -> result<u64, string>;
     unsubscribe: func(handle: u64) -> bool;
-    /// Append to a durable stream and return its sequence number.
+    /// Append to the one stream matching this subject and return its sequence.
+    /// A timeout can leave the outcome unknown.
     stream-publish: func(subject: string, payload: list<u8>) -> result<u64, string>;
 }
 
-/// Reserved managed-server operations.
+/// Managed-server operations require explicit grants.
 interface servers {
     create: func(group: string) -> result<string, string>;
     remove: func(name: string) -> result<string, string>;
@@ -457,14 +461,15 @@ interface timers {
     cancel: func(handle: u64) -> bool;
 }
 
-/// Jobs execute in a separate guest instance. The host can restrict
-/// access to background imports. Deferred decisions remain reserved.
+/// Jobs execute in a separate guest instance. Only the primary instance
+/// can defer and resolve a hook.
 interface background {
     use types.{decision};
 
-    /// Reserved. Defer a decision and obtain a ticket.
+    /// Defer login, initial-server, before-transfer, chat, command or kick.
+    /// Resolve within one second of admission. The hook return is ignored.
     defer: func() -> result<u64, string>;
-    /// Reserved. Submit the answer to a deferred hook.
+    /// Resolve once. Returns false for an unknown, expired or answered ticket.
     resolve: func(ticket: u64, decision: decision) -> result<bool, string>;
     /// Queue work for this component and obtain a job handle.
     run: func(payload: list<u8>) -> result<u64, string>;
@@ -480,6 +485,7 @@ interface log {
 
 interface meta {
     name: func() -> string;
+    /// The running Rift release.
     version: func() -> string;
     /// Reserved guest data path.
     data-dir: func() -> string;
@@ -493,7 +499,7 @@ interface meta {
     api: func() -> string;
 }
 
-/// The Gyr host implements render, plain and to-legacy.
+/// Convert a text value using an optional language.
 interface text {
     use types.{text};
 
@@ -503,7 +509,7 @@ interface text {
     plain: func(text: text, language: option<string>) -> result<string, string>;
     /// The text with `§` codes.
     to-legacy: func(text: text, language: option<string>) -> result<string, string>;
-    /// Markup that writes the text.
+    /// MiniMessage markup without a mini: prefix.
     to-mini: func(text: text, language: option<string>) -> result<string, string>;
 }
 

@@ -1,5 +1,6 @@
 // Configuration files and the two-address form share one runtime.
 use config
+use database
 use fmt
 use os
 use os.env
@@ -14,7 +15,8 @@ const TEMPLATE: [u8] = comptime io.read_bytes("examples/rift.lua")
 const LICENSE: [u8] = comptime io.read_bytes("LICENSE")
 const NOTICES: [u8] = comptime io.read_bytes("THIRD_PARTY_NOTICES")
 const VERSION: [u8] = comptime io.read_bytes("VERSION")
-pub enum Action { Start, Check, Admin }
+pub struct Recovery { pub destination: [u8; ..1024], pub group: [u8; ..1024] }
+pub enum Action { Start, Check, Admin, Recover(Recovery) }
 pub struct Arguments { pub action: Action, pub path: [u8; ..1024], pub watch: bool }
 
 fn help() {
@@ -23,6 +25,8 @@ fn help() {
     stdio.out("  rift init [FILE]                       Create a starter configuration\n")
     stdio.out("  rift check [FILE]                      Validate the configuration and exit\n")
     stdio.out("  rift LISTEN BACKEND [HOST=BACKEND...]  Route directly without a file\n")
+    stdio.out("  rift database copy (--from FILE | --to FILE) [--replace] [CONFIG]\n")
+    stdio.out("  rift cluster recover FILE DEST NEW_GROUP --i-understand-data-loss\n")
     stdio.out("  rift admin --help                      Manage a running proxy\n")
     stdio.out("  rift --version | --license | --help\n\n")
     stdio.out("Use HOST:PORT addresses. Quote wildcard routes such as '*.example.org=localhost:25567'.\n")
@@ -138,6 +142,29 @@ fn direct(addr: &[u8]) {
     }
 }
 
+fn database_copy(a: &mut Arguments) {
+    if env.count() < 5 || !str.eq(&argument(2), "copy") { fail("expected database copy --from FILE or --to FILE") }
+    var copy_path: [u8; ..1024] = []
+    var to = false
+    var config_set = false
+    var replace = false
+    var i: usize = 3
+    while i < env.count() {
+        let arg = argument(i)
+        if str.eq(&arg, "--from") || str.eq(&arg, "--to") {
+            if copy_path.len() > 0 { fail("choose exactly one of --from FILE and --to FILE") }
+            i += 1
+            copy_path = argument(i)
+            if str.starts_with(&copy_path, "-") { fail("expected a SQLite file path after --from or --to") }
+            to = str.eq(&arg, "--to")
+        } else if str.eq(&arg, "--replace") && !replace { replace = true } else if !config_set && !str.starts_with(&arg, "-") { a.path = arg; config_set = true } else { fail("invalid database copy option") }
+        i += 1
+    }
+    if copy_path.len() == 0 { fail("database copy requires --from FILE or --to FILE") }
+    database.prepare_copy(copy_path, to, replace)
+    a.action = Action.Check
+}
+
 pub fn parse() -> Arguments {
     var a = Arguments { action: Action.Start, path: [], watch: false }
     a.path.extend("rift.lua")
@@ -147,6 +174,15 @@ pub fn parse() -> Arguments {
     if wire.equal(&first, "--version") || wire.equal(&first, "-V") { stdio.out("rift "); stdio.out(&VERSION); os.exit(0) }
     if wire.equal(&first, "--license") { stdio.out(&LICENSE); stdio.out("\n"); stdio.out(&NOTICES); os.exit(0) }
     if wire.equal(&first, "admin") { a.action = Action.Admin; return a }
+    if wire.equal(&first, "cluster") {
+        if env.count() != 7 || !wire.equal(&argument(2), "recover") || !wire.equal(&argument(6), "--i-understand-data-loss") {
+            fail("use rift cluster recover FILE DEST NEW_GROUP --i-understand-data-loss after fencing the old cluster")
+        }
+        a.path = argument(3)
+        a.action = Action.Recover(Recovery { destination: argument(4), group: argument(5) })
+        return a
+    }
+    if str.eq(&first, "database") { database_copy(&mut a); return a }
     let init = wire.equal(&first, "init")
     if init || wire.equal(&first, "check") || wire.equal(&first, "--check") {
         if env.count() > 3 { fail("expected at most one configuration file") }

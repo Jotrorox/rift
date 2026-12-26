@@ -1,0 +1,38 @@
+# Set these fields or provide RIFT_SERVER_NAME and optionally RIFT_SERVER_GROUP.
+server: ''
+group: ''
+bus:
+  # host:port of the Rift messaging listener, or RIFT_BUS_ADDRESS.
+  address: ''
+  # TLS name on the certificate, or RIFT_BUS_SERVER_NAME. Defaults to the host.
+  server_name: ''
+  # CA file relative to plugins/RiftPerms, or RIFT_BUS_CERT.
+  certificate: ''
+  # The environment variable name, never the token itself.
+  token_env: RIFT_BUS_TOKEN
+
+join_timeout_ms: 2000
+request_timeout_ms: 5000
+# deny or last_snapshot. The latter keeps in-memory rules during an outage.
+offline_policy: deny
+
+# Optional calculator keys, e.g. [region, tag]. Requires matching permissions.report_contexts
+# on the proxy and a literal rift.perms.context grant for this server.NAME principal.
+report_contexts: []
+
+# Activated only if the corresponding plugin is installed.
+vault:
+  enabled: true
+  # Writes require control=true and the literal rift.perms.command grant.
+  writes: false
+  decoration_priority: 100
+placeholders: true
+
+chat:
+  enabled: false
+  format: '{prefix}{name}{suffix}&7: &r{message}'
+tab:
+  enabled: false
+  format: '{prefix}{name}{suffix}'
+  # Enable the rift.perms.groups.get grant when using tab sorting.
+  sort: true

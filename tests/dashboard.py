@@ -1,0 +1,145 @@
+"""Run embedded assets against real proxy, cluster, game and backup APIs."""
+
+import argparse
+import asyncio
+from contextlib import closing
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+
+from admin_gyr import OBSERVER, WEB, configuration, run
+from bus_gyr import network
+from cluster_configuration import applied, source
+from managed_groups import configs, wait_count, wait_for_slots
+from managed_gyr import Proxy, command, free_range, wait_job
+from managed_peers import until
+from proxy import Backend, Player
+import s3_gyr as s3
+from templates_gyr import JAR, mirror, pinned, repository
+
+
+def exercise(suite, web, **settings):
+    subprocess.run(
+        ["node", Path(__file__).with_name("dashboard") / "check.cjs"],
+        input=json.dumps(dict(suite=suite, web=web, operator=WEB, **settings)),
+        text=True,
+        check=True,
+        timeout=60,
+    )
+
+
+def basic(binary):
+    with (
+        tempfile.TemporaryDirectory() as directory,
+        closing(Backend("lobby")) as lobby,
+        run(binary, Path(directory), configuration(lobby=lobby.port)) as proxy,
+    ):
+        with closing(Player(proxy.ports["listening"], "Alicia", 774)) as player:
+            assert player.where() == "lobby"
+        exercise("basic", proxy.ports["web"], status=proxy.ports["status"], viewer=OBSERVER)
+        assert proxy.cli("directory", "Alicia")["player"]["language"] == "fr_CA"
+        assert proxy.path.read_text() == proxy.source
+        assert proxy.cli("status")["generation"] == 3
+        assert proxy.cli("config")["source"] == proxy.source
+        print("PASS restored configuration on disk and in the running proxy")
+
+
+def cluster(binary):
+    with network(binary, ["alpha", "bravo", "charlie"]) as nodes:
+        alpha = nodes[0]
+        port = free_range(1)
+        alpha.env["RIFT_WEB_TOKEN"] = WEB
+        shared = source(nodes, 123).replace("  admin =", f"""
+  web = rift.peer == "alpha" and {{listen = "127.0.0.1:{port}"}} or false,
+  admin =""")
+        modules = alpha.root / "lua"
+        modules.mkdir()
+        for peer in nodes:
+            peer.env["RIFT_PEER"] = peer.name
+            (peer.root / ("state-" + peer.name)).mkdir()
+            initial = modules / f"initial_{peer.name}.lua"
+            initial.write_text("return true")
+            peer.start(shared)
+            initial.write_text("return false")
+        asyncio.run(applied(nodes, shared, 123))
+        alpha.config.write_text(shared + "-- uncommitted local edit\n")
+        exercise("cluster", port)
+        asyncio.run(applied(nodes, shared + "-- published in dashboard\n", 123))
+
+
+def services(binary):
+    with (
+        network(binary, ["alpha", "bravo", "charlie"]) as nodes,
+        closing(Backend("lobby")) as lobby,
+        mirror() as artifacts,
+    ):
+        alpha = nodes[0]
+        base = free_range(5)
+        port = base + 4
+        alpha.env["RIFT_WEB_TOKEN"] = WEB
+        caps = {"bravo": "memory_mb=1024", "charlie": "max_instances=1,memory_mb=4096"}
+        cfg = configs(nodes, base, lobby.port, budgets=caps)
+        repo, first = repository(alpha.root)
+        artifacts.catalog["/file"] = JAR
+        cfg[alpha] = cfg[alpha].replace("return {", f"""
+return {{
+  web={{listen='127.0.0.1:{port}'}},
+  template_sources={{world={{git='{repo.as_uri()}',ref='main'}}}},
+  templates={{seed={{source='world',directory='base',{pinned(artifacts.url + '/file')}}}}},""")
+        for peer in nodes:
+            peer.start(cfg[peer])
+        wait_for_slots(alpha, "inactive")
+        exercise("services", port)
+        wait_count(alpha, 1)
+        until(lambda: alpha.command("templates"),
+              lambda value: value["sources"][0]["commit"] == first and value["software"][0]["cached"])
+        assert artifacts.calls["/file"] == 1
+
+
+def backups(binary):
+    with tempfile.TemporaryDirectory() as directory, s3.Bucket() as bucket:
+        root = Path(directory)
+        (root / "game").mkdir()
+        progress = root / "game" / "progress"
+        progress.write_text("saved")
+        base = free_range(4)
+        port = base + 3
+        settings = f"""web={{listen='127.0.0.1:{port}'}},
+          managed_servers={{lobby={{directory='game', {command()}}}}},
+          backups={{directory='snapshots',keep=2,
+                   s3={{bucket='{s3.BUCKET}',region='{s3.REGION}',prefix='{s3.PREFIX}',
+                        session_token_env='TEST_SESSION',endpoint='http://127.0.0.1:{bucket.server_port}'}}}}"""
+        proxy = Proxy(binary, root, base, f"lobby='127.0.0.1:{base+2}'", "lobby", settings)
+        proxy.env.update(RIFT_WEB_TOKEN=WEB, RIFT_BACKUP_ACCESS_KEY=s3.ACCESS,
+                         RIFT_BACKUP_SECRET_KEY=s3.SECRET, TEST_SESSION=s3.TOKEN)
+        thread = threading.Thread(target=bucket.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with proxy.running():
+                proxy.request("start lobby")
+                proxy.wait("lobby", "running")
+                proxy.request("stop lobby")
+                proxy.wait("lobby", "stopped")
+                proxy.request("backup lobby")
+                wait_job(proxy, "lobby")
+                progress.write_text("unsaved")
+                exercise("backups", port)
+                wait_job(proxy, "lobby")
+                assert not bucket.errors, bucket.errors
+                assert progress.read_text() == "saved"
+        finally:
+            bucket.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    suites = (basic, cluster, services, backups)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=Path("rift"))
+    parser.add_argument("--only", choices=[f.__name__ for f in suites])
+    args = parser.parse_args()
+    for suite in suites:
+        if not args.only or args.only == suite.__name__:
+            suite(args.binary.resolve(strict=True))

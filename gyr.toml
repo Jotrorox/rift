@@ -4,6 +4,10 @@ name = "rift"
 [target]
 host = "native"
 
+[threads]
+max = 4
+queue = 8
+
 [memory]
 tls = { connections = 32 }
 # Every player's task lives here. The space is reserved, and used as it fills.
@@ -14,6 +18,7 @@ lua = { lib = "lua" }
 quic = { lib = "quic" }
 raft = { lib = "raft" }
 component_io = { path = "components/protocol" }
+database_io = { path = "database/protocol" }
 
 [std]
 features = { net = ["tls"] }

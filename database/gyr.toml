@@ -1,0 +1,21 @@
+[project]
+name = "rift-database"
+
+[target]
+host = "native"
+
+[threads]
+max = 2
+queue = 4
+
+[memory]
+tls = { connections = 1 }
+
+[deps]
+sqlite = { lib = "sqlite" }
+postgres = { lib = "postgres" }
+mysql = { lib = "mysql" }
+database_io = { path = "protocol" }
+
+[std]
+features = { net = ["tls"] }

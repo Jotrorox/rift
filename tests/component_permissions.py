@@ -1,0 +1,188 @@
+"""Exercise the component permission imports against a live, audited store."""
+
+import argparse
+import asyncio
+import json
+import os
+import secrets
+import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from permissions_gyr import lua, proxy
+from proxy import Backend
+from script_gyr import check
+
+UUID = "4fb287f30cff4fcba247b788d3486f1c"
+EXPIRY = 4294967400
+VALUE = 'a "quoted" \\ value'
+READS = ["permissions.has", "permissions.meta", "permissions.groups", "permissions.list-groups"]
+WRITES = ["permissions.set", "permissions.add-group", "permissions.remove-group", "permissions.set-meta"]
+
+
+def source(allow=None, large=False):
+    component = {"path": "permissions.wasm"}
+    if allow is not None:
+        component["allow"] = allow
+    groups = {
+        "member": {"permissions": {"probe.use": True}},
+        "builder": {"inherits": ["member"], "weight": 20, "display_name": "Builder"},
+    }
+    if large:
+        groups["member"]["permissions"].update({f"large.node.{i}": True for i in range(1000)})
+    return "return " + lua({
+        "listeners": {"main": "127.0.0.1:0"},
+        "backends": {"test": "127.0.0.1:29666"},
+        "routes": {"main": "test"},
+        "web": {"listen": "127.0.0.1:0", "token_env": "RIFT_WEB_TOKEN"},
+        "components": {"ranker": component},
+        "permissions": {
+            "file": "permissions.json",
+            "groups": groups,
+            "users": {UUID: {"permissions": {"probe.locked": False}}},
+        },
+    })
+
+
+def run(console, arg):
+    return console.request("plugins run permprobe " + arg)["message"]
+
+
+def nodes(console, key):
+    return [n for n in console.request()["users"][UUID]["nodes"] if n.get("key", n.get("group")) == key]
+
+
+def membership(console, *expected):
+    groups = run(console, "groups").split(",")
+    assert len(set(groups)) == len(groups) and set(groups) == {"default", *expected}, groups
+
+
+def exercise(binary, guest, root):
+    os.environ["RIFT_WEB_TOKEN"] = secrets.token_urlsafe(32)
+    path = root / "rift.lua"
+    shutil.copyfile(guest, root / "permissions.wasm")
+    check(binary, path, source(), "linking failed")
+    for grant in WRITES:
+        check(binary, path, source(READS + [g for g in WRITES if g != grant]), "linking failed")
+    check(binary, path, source(READS + WRITES))
+    assert not (root / "permissions.json").exists()
+
+    with proxy(binary, path) as admin:
+        state = admin.request()
+        assert not state["changes"] and not nodes(admin, "probe.init"), state
+        assert json.loads(run(admin, "directory")) == state["groups"]
+        membership(admin)
+        for arg in ("locked", "invalid", "badnode", "badctx", "expired", "unknown"):
+            result = run(admin, arg)
+            assert result.startswith("error ") and len(result) > 6, (arg, result)
+        assert not admin.request()["changes"]
+        assert run(admin, "grant") == "changed"
+        assert run(admin, "has") == "yes"
+        assert run(admin, "deny") == "changed"
+        assert run(admin, "has") == "no"
+        assert nodes(admin, "probe.use")[0]["value"] is False
+        assert run(admin, "unset") == "changed"
+        assert not nodes(admin, "probe.use")
+        assert run(admin, "join") == "changed"
+        assert run(admin, "join") == "unchanged"
+        assert nodes(admin, "builder")[0]["expires_at"] == EXPIRY
+        assert run(admin, "extend") == "changed"
+        assert nodes(admin, "builder")[0]["expires_at"] == EXPIRY + 99
+        membership(admin, "builder", "member")
+        assert run(admin, "has") == "yes"
+        assert run(admin, "empty") == "changed"
+        assert nodes(admin, "badge")[0]["value"] == ""
+        assert run(admin, "meta") == "changed"
+        assert run(admin, "meta") == "unchanged"
+        assert run(admin, "scoped") == "changed"
+        scoped = next(n for n in nodes(admin, "badge") if "contexts" in n)
+        assert scoped["contexts"] == {"server": "lobby", "region": ["eu", "west"]}, scoped
+        assert scoped["expires_at"] == EXPIRY and scoped["value"] == VALUE, scoped
+        assert run(admin, "read") == VALUE
+        changes = admin.request()["changes"]
+        assert len(changes) == 8 and {row["actor"] for row in changes} == {"component:ranker"}, changes
+        assert all(row["command"].startswith("user " + UUID + " ") for row in changes), changes
+
+    with proxy(binary, path) as admin:
+        assert admin.request()["changes"] == changes
+        membership(admin, "builder", "member")
+        assert run(admin, "permanent") == "changed"
+        assert "expires_at" not in nodes(admin, "builder")[0]
+        assert run(admin, "read") == VALUE
+        assert run(admin, "remove-scoped") == "changed"
+        assert len(nodes(admin, "badge")) == 1
+        assert run(admin, "clear") == "changed"
+        assert run(admin, "clear") == "unchanged"
+        assert run(admin, "read") == "absent"
+        assert run(admin, "leave") == "changed"
+        assert run(admin, "leave") == "unchanged"
+        assert run(admin, "has") == "no"
+        membership(admin)
+
+    # A single group spans multiple protocol frames. Compare both byte
+    # count and a position-weighted sum to the operator snapshot.
+    path.write_text(source(READS + WRITES, large=True))
+    with proxy(binary, path) as admin:
+        image = json.dumps(admin.request()["groups"], separators=(",", ":")).encode()
+        assert len(image) > 65535
+        total = sum(i * b for i, b in enumerate(image, 1)) & 0xFFFFFFFF
+        assert run(admin, "directory") == f"bytes {len(image)} sum {total}"
+    print("ok: WIT permission grants, audit, inheritance, expiry, context edits, restart and large directory")
+
+
+async def clustered(nodes, guest, backend):
+    from permissions_gyr_bus import RULES, committed, config, console, elect, ready
+
+    shutil.copyfile(guest, nodes[0].root / "permissions.wasm")
+    extra = f'components = {{ ranker={{ path="permissions.wasm", allow={lua(READS + WRITES)} }} }},'
+    for node in nodes:
+        node.start(config(node, nodes, backend, True, RULES + extra))
+    for node in nodes:
+        await ready(node)
+    leader = await elect(nodes)
+    await committed(nodes, 1)
+    others = [n for n in nodes if n is not leader]
+    error = run(console(others[0]), "grant")
+    assert error.startswith("error ") and "leader" in error, error
+    for revision, op in enumerate(("grant", "join", "meta", "scoped"), 2):
+        assert run(console(leader), op) == "changed", op
+        await committed(nodes, revision)
+    for node in nodes:
+        admin = console(node)
+        assert run(admin, "has") == "yes"
+        assert run(admin, "read") == VALUE
+        membership(admin, "builder")
+        state = admin.request()
+        assert {log["actor"] for log in state["changes"]} == {"component:ranker"}
+        assert len(state["users"][UUID]["nodes"]) == 4
+    leader.stop()
+    successor = await elect(others, leader.name)
+    assert run(console(successor), "leave") == "changed"
+    await committed(others, 6)
+    for node in others:
+        membership(console(node))
+    print("ok: WIT permission replication, follower rejection, promotion and actor audit")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--guest", required=True, type=Path)
+    parser.add_argument("--cluster", action="store_true", help="also exercise three QUIC peers with aioquic")
+    args = parser.parse_args()
+    binary, guest = args.binary.resolve(), args.guest.resolve()
+    with TemporaryDirectory() as directory:
+        exercise(binary, guest, Path(directory))
+    if args.cluster:
+        from bus_gyr import network
+
+        backend = Backend("lobby")
+        try:
+            with network(binary, ["alpha", "bravo", "charlie"]) as nodes:
+                asyncio.run(asyncio.wait_for(clustered(nodes, guest, backend), 70))
+        finally:
+            backend.close()
+
+
+if __name__ == "__main__":
+    main()

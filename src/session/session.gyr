@@ -8,6 +8,7 @@ use cluster
 use config
 use control
 use exec.full.with_timeout
+use history
 use ids
 use link
 use link.Link
@@ -73,7 +74,7 @@ pub async fn run(sock: tcp.TcpStream, listener: usize) {
     }
     if let Some(ticket) = await admit_address(&mut p, &mut c) {
         if let Some((target, routed)) = await route(&mut p, &mut c, &mut body, &mut props, ticket) {
-            await admitted(&mut p, &mut c, &mut body, &mut props, target, routed)
+            await admitted(&mut p, &mut c, &mut body, target, routed)
             await depart(&p)
         }
         admission.end(ticket)
@@ -125,11 +126,10 @@ fn handshake(p: &mut Player, packet: &[u8]) -> Option<i32> {
     if r.bad || wire.left(packet, &r) != 0 { None } else { Some(next) }
 }
 
-fn question(p: &Player, kind: script.Ask) -> script.Question {
-    var q = script.Question { ask: kind, listener: p.listener, protocol: p.protocol,
-        host: [], ip: p.peer, name: p.name, uuid: [] }
+fn route_question(p: &Player) -> script.Question {
+    var q = script.Question { ask: script.Ask.Route, listener: p.listener, protocol: p.protocol,
+        host: [], ip: p.peer, name: [], uuid: [] }
     q.host.extend(config.trim_host(&p.host))
-    if p.name.len() > 0 { q.uuid = auth.dashed(&p.uuid) }
     q
 }
 
@@ -162,7 +162,7 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
     var target = config.route(p.listener, &p.host).unwrap_or(config.NONE)
     var override = false
     if config.ON_ROUTE {
-        let a = await script.ask(question(p, script.Ask.Route))
+        let a = await script.ask(route_question(p))
         if a.failed || a.text.len() > 0 {
             if login {
                 if a.failed { await kick(p, c, "login.route", "The proxy could not choose a server.") } else { await kick(p, c, "", &a.text) }
@@ -212,6 +212,11 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
         s.protocol = p.protocol
         s.online = config.ONLINE
     }
+    if config.ONLINE && !players.attach_profile(p.slot, props) {
+        players.release(p.slot)
+        return await deny(p, c, "login.unavailable", "The proxy could not keep your authenticated profile.")
+    }
+    history.prepare(p.slot)
     let claim = await cluster.claim(p.slot)
     if !claim.unwrap_or(false) {
         cluster.depart(p.slot)
@@ -234,6 +239,7 @@ async fn depart(p: &Player) {
     let at = players.SLOTS[p.slot].backend
     if players.SLOTS[p.slot].joined {
         if config.ON_LEAVE { let _ = await script.hook(script.Ask.Leave, p.slot, at, "") }
+        history.seen(p.slot)
         managed.release(at, true)
     }
     let _ = queue.leave(p.slot)

@@ -72,14 +72,18 @@ fn commit(rt: &Runtime) {
     config.NPLUGINS = rt.nplugins
     config.PLUGINS = rt.plugins
     config.TIMERS = rt.ntimers
+    commit_integrations()
+    LEASE_OPS = [NO_LEASE_CALL; cluster.LEASE_CALLS]
     config.ON_STATUS = rt.counts[STATUS] > 0
     config.ON_ROUTE = rt.counts[ROUTE] > 0
-    config.ON_LOGIN = rt.counts[LOGIN] > 0 || rt.counts[INITIAL] > 0
-    config.ON_TRANSFER = rt.counts[TRANSFER] > 0
+    LIVE_HOOKS = rt.counts
+    POLICIES = NEXT_DECISIONS
+    config.ON_LOGIN = rt.counts[LOGIN] > 0 || rt.counts[INITIAL] > 0 || remote_enabled(LOGIN) || remote_enabled(INITIAL)
+    config.ON_TRANSFER = rt.counts[TRANSFER] > 0 || remote_enabled(TRANSFER)
     config.ON_SWITCH = rt.counts[SWITCH] > 0
     config.ON_JOIN = rt.counts[JOIN] > 0
     config.ON_LEAVE = rt.counts[LEAVE] > 0
-    config.ON_KICK = rt.counts[KICK] > 0
+    config.ON_KICK = rt.counts[KICK] > 0 || remote_enabled(KICK)
     config.ON_CHAT = rt.counts[CHAT] > 0
     config.ON_COMMAND = rt.counts[COMMAND] > 0 || rt.ncommands > 0
     policy.commit()
@@ -296,7 +300,7 @@ fn metrics(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
 
 fn read_config(m: &mut lua.VM, rt: &mut Runtime) -> Result<bool, lua.Error> {
     let t = rt.root
-    let allowed = "listeners backends routes metrics authentication forwarding fallback fallbacks translation health health_check proxy_protocol limits rate_limit login_rate_limit maintenance shutdown shutdown_timeout_ms status_cache_ms status_cache draining network queue backups managed_state managed_servers service_groups templates permissions admin web status messaging cluster server_list tab_list text on_status on_route on_login on_initial_server on_join on_leave on_disconnect on_transfer on_before_transfer on_switch on_after_transfer on_kick on_chat on_command on_message on_menu on_dialog on_event commands plugins components"
+    let allowed = "jobs storage integrations listeners backends routes metrics authentication forwarding fallback fallbacks translation health health_check proxy_protocol limits rate_limit login_rate_limit maintenance shutdown shutdown_timeout_ms status_cache_ms status_cache draining network queue backups database managed_state managed_servers service_groups templates template_sources template_storage software_cache permissions admin web status messaging cluster server_list tab_list text on_status on_route on_login on_initial_server on_join on_leave on_disconnect on_transfer on_before_transfer on_switch on_after_transfer on_kick on_chat on_command on_message on_menu on_dialog on_event commands plugins components"
     if !keys(m, t, allowed, "unknown setting")? { return Ok(false) }
     if !register_hooks(m, rt)? || !listeners(m, t)? || !backends(m, t)? { return Ok(false) }
     rt.declared = config.NBACKENDS
@@ -307,7 +311,13 @@ fn read_config(m: &mut lua.VM, rt: &mut Runtime) -> Result<bool, lua.Error> {
     if !permissions.configure(m, t)? { return Ok(bad("invalid permissions configuration")) }
     if !bus.configure(m, t)? { return Ok(bad("invalid messaging configuration")) }
     if !cluster.configure(m, t)? { return Ok(bad("invalid cluster configuration")) }
+    if !configure_integrations(m, t)? || !configure_storage(m, t)? || !configure_jobs(m, rt)? { return Ok(false) }
     if !presentation.configure(m, t)? { return Ok(bad("invalid display settings")) }
+    for rule in &NEXT_DECISIONS {
+        if rule.denial.len() > 0 && !presentation.candidate_reason(&rule.denial) {
+            return Ok(bad("plugins.decisions deny_message must be valid player text in the default language"))
+        }
+    }
     if !plugins.configure(m, t)? || !plugins.compatible(&rt.names[0..rt.ncommands], &rt.plugins[0..rt.nplugins]) { return Ok(false) }
     if !plugins.check_http(&rt.http_ids) { return Ok(false) }
     if !admin.configure(m, t)? { return Ok(bad("invalid administration settings")) }

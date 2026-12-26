@@ -208,13 +208,15 @@ pub fn put_message(out: &mut [u8; >..], key: &[u8], fallback: &[u8], protocol: i
 fn equal(a: &[u8], b: &[u8]) -> bool { str.cmp(a, b) == str.Ordering.Equal }
 
 // Same conversions for Lua and components. The caller collects JSON for
-// 204, unstyled text for 205, or section-sign formatting for 206.
+// 204, unstyled text for 205, section-sign formatting for 206, or
+// escaped Mini markup for 207.
 pub fn convert(value: &[u8], language: &[u8], kind: u32, out: &mut [u8; >..]) -> bool {
-    if kind < 204 || kind > 206 || language.len() > 0 && locale(language).len() == 0 { return false }
-    if kind != 205 { return render(out, &CONFIGS[CURRENT], value, 777, language, kind == 206) }
+    if kind < 204 || kind > 207 || language.len() > 0 && locale(language).len() == 0 { return false }
+    if kind == 204 || kind == 206 { return render(out, &CONFIGS[CURRENT], value, 777, language, kind == 206) }
     var rendered: [u8; >..] = []
     if !render(&mut rendered, &CONFIGS[CURRENT], value, 777, language, false) { return false }
     let root = match json.parse(&rendered, &mut NODES) { Ok(c) => c, Err(_) => return false }
+    if kind == 207 { return to_mini(out, root) }
     var prev = UNSET
     flatten_json(out, root, UNSET, &mut prev, false, 0)
 }

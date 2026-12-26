@@ -1,0 +1,38 @@
+// The component can select only WIT operations. Keep import identity,
+// target and control payload separate all the way to the trusted proxy.
+use component_io as ipc
+use wasm
+use wasm.rift
+use wasm.wasi
+
+fn server_call(id: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
+    if WORKER { return reject(w, reply, "server operations require the primary component") }
+    let method = match id {
+        rift.SERVERS_CREATE => "servers.create",
+        rift.SERVERS_REMOVE => "servers.remove",
+        rift.SERVERS_START => "servers.start",
+        rift.SERVERS_STOP => "servers.stop",
+        rift.SERVERS_DOWNLOAD => "servers.download",
+        rift.SERVERS_CONTROL => "servers.control",
+        _ => return Err(wasm.Error.MissingImport),
+    }
+    let target = wasi.text(wasi.item(args, 0)?)?
+    let data = if id == rift.SERVERS_CONTROL { wasi.text(wasi.item(args, 1)?)? } else { "" }
+    if target.len() == 0 || target.len() > 32 || data.len() > 2048 {
+        return reject(w, reply, "expected a name of 1 through 32 bytes and at most 2048 bytes of control JSON")
+    }
+    ipc.start(&mut OUT, ipc.SERVICE)
+    ipc.put(&mut OUT, ipc.SERVER_CALL)
+    ipc.bytes(&mut OUT, method)
+    ipc.bytes(&mut OUT, target)
+    ipc.bytes(&mut OUT, data)
+    if !send() || !receive() { return Err(wasm.Error.Host) }
+    var r = ipc.reader()
+    if ipc.byte(&IN, &mut r) != ipc.REPLY { return Err(wasm.Error.Signature) }
+    let ok = ipc.byte(&IN, &mut r)
+    if ok > 1 || ipc.read_number(&IN, &mut r) != 0 { return Err(wasm.Error.Signature) }
+    let text = ipc.read(&IN, &mut r)
+    if !ipc.done(&IN, &r) { return Err(wasm.Error.Signature) }
+    if ok == 0 { return reject(w, reply, text) }
+    wasi.set_text(w, wasi.set_case(w, reply, "ok")?, text)
+}

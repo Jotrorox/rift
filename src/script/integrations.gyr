@@ -1,0 +1,257 @@
+// Named integrations are the sandbox's outbound HTTP allowlist. The Lua
+// owner validates requests synchronously and never gives a worker a VM
+// reference. Both requests and results have independent size limits.
+use bus
+use http
+use lua
+use lua.HostValue
+use os.env
+use outbound
+use str
+
+const HTTP_REQUEST: u32 = 44
+const MAX_FIELDS: usize = 32
+const FIELD_BYTES: usize = 8192
+const HTTP_BODY: usize = 65536
+const HTTP_QUEUE: usize = 16
+const HTTP_SERVICES: usize = 16
+
+// Header names and values are stored once. An environment-backed header
+// stores only the variable name between requests.
+struct Field { start: usize, value: usize, end: usize, variable: bool }
+struct Fields { data: [u8; ..FIELD_BYTES], entries: [Field; ..MAX_FIELDS] }
+const EMPTY_FIELDS: Fields = Fields { data: [], entries: [] }
+struct Integration { name: [u8; ..64], url: outbound.Url, ca: [u8; ..outbound.CA_BYTES], fields: Fields, timeout: u64 }
+static var INTEGRATIONS: [Integration; ..HTTP_SERVICES] = []
+static var NEXT_INTEGRATIONS: [Integration; ..HTTP_SERVICES] = []
+
+fn bind_http(m: &mut lua.VM, rt: &Runtime, out: &mut [u8; >..]) -> Result<(), lua.Error> {
+    let api = lua.new_table(m)?
+    native(m, api, "request", HTTP_REQUEST)?
+    let mt = lua.new_table(m)?
+    native(m, mt, "__call", REGISTER_HTTP)?
+    let setter = lua.global_value(m, "setmetatable")?
+    let _ = lua.call_value(m, setter, &[api, mt], out)?
+    lua.set_field(m, rt.api, "http", api)?
+    lua.set_field(m, rt.loaded, "rift.http", api)
+}
+
+fn field_exists(fields: &Fields, name: &[u8]) -> bool {
+    for f in &fields.entries {
+        if str.eq_ignore_case(name, &fields.data[f.start..f.value]) { return true }
+    }
+    false
+}
+
+fn valid_header(name: &[u8]) -> bool {
+    if !http.is_token(name) { return false }
+    var blocked = str.fields("host content-length transfer-encoding te connection keep-alive upgrade trailer expect proxy-authorization proxy-connection")
+    while let Some(key) = blocked.next() { if str.eq_ignore_case(name, key) { return false } }
+    true
+}
+
+fn header_value(value: &[u8]) -> bool {
+    for c in value { if c < 32 || c == 127 { return false } }
+    true
+}
+
+fn read_fields(m: &mut lua.VM, fields: &mut Fields, values: HostValue, variable: bool) -> Result<(), lua.Error> {
+    if is_nil(values) { return Ok(()) }
+    if !is_table(m, values) { return Err(error("HTTP headers must be a table")) }
+    var prev = HostValue.Nil
+    while let Some((key, item)) = lua.table_next(m, values, prev)? {
+        prev = key
+        let name = lua.value_bytes(m, key)?
+        let value = lua.value_bytes(m, item)?
+        if fields.entries.len() >= MAX_FIELDS || fields.data.len() + name.len() + value.len() > FIELD_BYTES {
+            return Err(error("too many HTTP headers or headers too large"))
+        }
+        if !valid_header(name) || field_exists(fields, name) || !header_value(value) {
+            return Err(error("invalid, duplicate or restricted HTTP header"))
+        }
+        if variable {
+            if value.len() == 0 || value.len() > 255 || str.is_digit(value[0]) { return Err(error("invalid HTTP header environment variable")) }
+            for c in value { if !str.is_alnum(c) && c != b'_' { return Err(error("invalid HTTP header environment variable")) } }
+        }
+        let start = fields.data.len()
+        fields.data.extend(name)
+        fields.data.extend(value)
+        fields.entries.push(Field { start: start, value: start + name.len(), end: fields.data.len(), variable: variable })
+    }
+    Ok(())
+}
+
+type HeaderLines = [u8; ..FIELD_BYTES + 19]
+
+fn add_header(lines: &mut HeaderLines, name: &[u8], value: &[u8]) -> Result<(), lua.Error> {
+    if lines.len() + name.len() + value.len() + 4 > FIELD_BYTES { return Err(error("HTTP headers exceed 8192 bytes")) }
+    lines.extend(name)
+    lines.extend(": ")
+    lines.extend(value)
+    lines.extend("\r\n")
+    Ok(())
+}
+
+fn render_headers(lines: &mut HeaderLines, defaults: &Fields, overrides: &Fields) -> Result<(), lua.Error> {
+    var count: usize = 0
+    var buffer: [u8; FIELD_BYTES] = [0; FIELD_BYTES]
+    lines.clear()
+    for part in 0..2 {
+        let fields = if part == 0 { defaults } else { overrides }
+        for f in &fields.entries {
+            let name = &fields.data[f.start..f.value]
+            if part == 0 && field_exists(overrides, name) { continue }
+            count += 1
+            if count > MAX_FIELDS { return Err(error("too many HTTP headers")) }
+            let value = &fields.data[f.value..f.end]
+            if f.variable {
+                let n = env.get(value, &mut buffer).unwrap_or(0)
+                if n == 0 || n > buffer.len() || !header_value(&buffer[0..n]) {
+                    return Err(error("missing or invalid HTTP header environment variable"))
+                }
+                add_header(lines, name, &buffer[0..n])?
+            } else {
+                add_header(lines, name, value)?
+            }
+        }
+    }
+    lines.extend("Connection: close\r\n")
+    Ok(())
+}
+
+fn hex_value(c: u8) -> u8 { if str.is_digit(c) { c - b'0' } else { str.lower(c) - b'a' + 10 } }
+
+// Keep a request under the configured directory even through percent
+// decoding and path normalization. Query bytes cannot change the path.
+fn relative_target(path: &[u8]) -> bool {
+    if path.len() > 2048 || (path.len() != 0 && path[0] == b'/') { return false }
+    var query = false
+    var start: usize = 0
+    var i: usize = 0
+    while i <= path.len() {
+        let end = i == path.len()
+        let c = if end { b'/' } else { path[i] }
+        if c < 33 || c > 126 || c == b'#' || c == b'\\' { return false }
+        if !query && (c == b'/' || c == b'?') {
+            let part = &path[start..i]
+            if str.eq(part, ".") || str.eq(part, "..") || (part.len() == 0 && !end && c == b'/') { return false }
+            start = i + 1
+            query = c == b'?'
+        }
+        if !query && (c == b':' || c == b';') { return false }
+        if c == b'%' {
+            if i + 2 >= path.len() || !str.is_hex(path[i + 1]) || !str.is_hex(path[i + 2]) { return false }
+            let v = hex_value(path[i + 1]) * 16 + hex_value(path[i + 2])
+            if v < 32 || v == 127 || (!query && str.find("./\\%?#:;", v).is_some()) { return false }
+            i += 2
+        }
+        i += 1
+    }
+    true
+}
+
+// A private CA is fixed for this generation and copied into the worker's
+// request. Reloading a path cannot change a TLS policy already in flight.
+fn configure_ca(m: &mut lua.VM, item: HostValue, entry: &mut Integration) -> Result<bool, lua.Error> {
+    if is_nil(lua.get_field(m, item, "ca")?) {
+        if entry.url.secure && !outbound.roots() { return Ok(bad("cannot read certificate authorities for HTTPS")) }
+        return Ok(true)
+    }
+    var name: [u8; ..2048] = []
+    if !entry.url.secure || !bus.path(m, item, "ca", &mut name)? {
+        return Ok(bad("integration ca must name a PEM certificate for an HTTPS service"))
+    }
+    if outbound.load_ca(&name, &mut entry.ca) { return Ok(true) }
+    Ok(bad("invalid HTTP integration CA certificate"))
+}
+
+fn configure_integrations(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    NEXT_INTEGRATIONS.clear()
+    let list = lua.get_field(m, t, "integrations")?
+    if is_nil(list) { return Ok(true) }
+    if !is_table(m, list) { return Ok(bad("integrations must map names to HTTP settings")) }
+    var prev = HostValue.Nil
+    while let Some((key, item)) = lua.table_next(m, list, prev)? {
+        prev = key
+        if NEXT_INTEGRATIONS.len() >= HTTP_SERVICES { return Ok(bad("at most 16 HTTP integrations are allowed")) }
+        if !is_table(m, item) || !keys(m, item, "url ca headers headers_env timeout_ms", "unknown HTTP integration option")? {
+            return Ok(bad("invalid HTTP integration settings"))
+        }
+        let name = lua.value_bytes(m, key)?
+        if !bus.valid_name(name) { return Ok(bad("invalid HTTP integration name")) }
+        let endpoint = lua.get_field(m, item, "url")?
+        var url = match outbound.parse(lua.value_bytes(m, endpoint)?, false) {
+            Some(u) => u,
+            None => return Ok(bad("invalid HTTP integration URL")),
+        }
+        if url.path.len() == 0 || str.find(&url.path, b'?').is_some() || !relative_target(&url.path[1..url.path.len()]) {
+            return Ok(bad("invalid HTTP integration base path"))
+        }
+        if url.path[url.path.len() - 1] != b'/' {
+            if url.path.len() == 2048 { return Ok(bad("HTTP integration base path too long")) }
+            url.path.push(b'/')
+        }
+        var entry = Integration { name: [], url: url, ca: [], fields: EMPTY_FIELDS, timeout: 1000000 }
+        if !configure_ca(m, item, &mut entry)? { return Ok(false) }
+        entry.name.extend(name)
+        let ms = lua.get_field(m, item, "timeout_ms")?
+        if !is_nil(ms) {
+            match ms {
+                HostValue.Integer(n) => {
+                    if n < 1 || n > 5000 { return Ok(bad("HTTP timeout_ms must be 1 to 5000")) }
+                    entry.timeout = n as u64 * 1000
+                }
+                _ => return Ok(bad("HTTP timeout_ms must be an integer")),
+            }
+        }
+        let headers = lua.get_field(m, item, "headers")?
+        let vars = lua.get_field(m, item, "headers_env")?
+        read_fields(m, &mut entry.fields, headers, false)?
+        read_fields(m, &mut entry.fields, vars, true)?
+        var check: HeaderLines = []
+        render_headers(&mut check, &entry.fields, &EMPTY_FIELDS)?
+        NEXT_INTEGRATIONS.push(entry)
+    }
+    Ok(true)
+}
+
+fn request_method(value: &[u8]) -> Result<http.Method, lua.Error> {
+    if str.eq(value, "GET") { return Ok(http.Get) }
+    if str.eq(value, "POST") { return Ok(http.Post) }
+    if str.eq(value, "PUT") { return Ok(http.Put) }
+    if str.eq(value, "DELETE") { return Ok(http.Delete) }
+    if str.eq(value, "PATCH") { return Ok(http.Patch) }
+    if str.eq(value, "HEAD") { return Ok(http.Head) }
+    if str.eq(value, "OPTIONS") { return Ok(http.Options) }
+    Err(error("unsupported HTTP method"))
+}
+
+fn configure_request(m: &mut lua.VM, options: HostValue, cfg: &Integration, q: &mut Exchange) -> Result<(), lua.Error> {
+    q.url = cfg.url
+    q.ca = cfg.ca
+    q.method = http.Get
+    q.body.clear()
+    var fields = EMPTY_FIELDS
+    if !is_nil(options) {
+        if !is_table(m, options) { return Err(error("expected HTTP request options")) }
+        var prev = HostValue.Nil
+        while let Some((key, item)) = lua.table_next(m, options, prev)? {
+            prev = key
+            let name = lua.value_bytes(m, key)?
+            if str.eq(name, "path") {
+                let path = lua.value_bytes(m, item)?
+                if !relative_target(path) || q.url.path.len() + path.len() > 2048 { return Err(error("invalid relative HTTP path")) }
+                q.url.path.extend(path)
+            } else if str.eq(name, "method") {
+                q.method = request_method(lua.value_bytes(m, item)?)?
+            } else if str.eq(name, "body") {
+                let body = lua.value_bytes(m, item)?
+                if body.len() > HTTP_BODY { return Err(error("HTTP body exceeds 64 KiB")) }
+                q.body.extend(body)
+            } else if str.eq(name, "headers") {
+                read_fields(m, &mut fields, item, false)?
+            } else { return Err(error("unknown HTTP request option")) }
+        }
+    }
+    render_headers(&mut q.headers, &cfg.fields, &fields)
+}

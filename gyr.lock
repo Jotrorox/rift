@@ -6,6 +6,10 @@ name = "component_io"
 path = "components/protocol"
 
 [[dep]]
+name = "database_io"
+path = "database/protocol"
+
+[[dep]]
 name = "lua"
 lib = "lua"
 
@@ -24,8 +28,8 @@ sha256 = "fb7d0eb89bec925831660b442801be7a767ff98de8edbe6529e59f998ec3e8ea"
 
 [[read]]
 path = "THIRD_PARTY_NOTICES"
-size = 2832
-sha256 = "352206e4e3dc1a9f54fe2fbf69cecde40e35f5fd491a6bc0682a1adfddc4a578"
+size = 3043
+sha256 = "79797eb7398c7786ac8236e5b1afa007f6b5e7d1fa53718c3a30d696955e107c"
 
 [[read]]
 path = "VERSION"
@@ -114,8 +118,8 @@ sha256 = "73c0e6772adc4d6657f381a10920c4cf7e0e005cc8cc492b8ac14b6c6fbcf2bd"
 
 [[read]]
 path = "src/web/app.js"
-size = 42271
-sha256 = "dbed3e46e6457b69a5a957ed09cc81b519781b2b915d1d0da39ebfbc29376c69"
+size = 54938
+sha256 = "14a15e50e932e515c21f08f727a13dcdb7267ce591e115098a25a48b4ff351f6"
 
 [[read]]
 path = "src/web/index.html"
@@ -144,5 +148,5 @@ sha256 = "e755af673e200148bffa4f7617ef4911c539d0699d5d15d5ca15effcd1e9a1ca"
 
 [[read]]
 path = "wit/rift-plugin.wit"
-size = 22341
-sha256 = "92ce51a96aa9dcf51dd7090badc2996518a3317c0821cd3cbd9b945f7e4fbefb"
+size = 22860
+sha256 = "fc8f7c4c12a77aaaffdc41352bdbf59e66e221f0f14093453b7040963eb6e600"

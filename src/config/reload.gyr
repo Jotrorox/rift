@@ -4,7 +4,7 @@ use exec.event
 use os.file
 
 pub const MAX_SOURCE: usize = 262144
-pub enum Request { Read, Validate, Write }
+pub enum Request { Read, Validate, Write, Probe, Install }
 pub static var PUBLISHED_STAMP: file.Stamp = file.Stamp { mtime: 0, size: 0 }
 pub static var RELOADS: u64 = 0
 pub static var RELOAD_FAILURES: u64 = 0
@@ -21,7 +21,7 @@ static var COMPLETED: [u64; 32] = [0; 32]
 
 fn submit(kind: Request, source: &[u8], who: u32) -> bool {
     if PENDING || RESTARTING_COMPONENT || REVISION == 0 || WORKERS == 0 || PATH.len() == 0 || source.len() > MAX_SOURCE { return false }
-    if kind == Request.Write {
+    if kind == Request.Write || kind == Request.Install {
         let st = match file.stat(&PATH) { Ok(st) => st, Err(_) => return false }
         if st.kind != file.Kind.File { return false }
         MODIFIED = st.mtime
@@ -44,10 +44,18 @@ pub fn unchanged() -> bool {
     }
 }
 
+pub fn probe(source: &[u8]) -> bool { submit(Request.Probe, source, 0) }
+pub fn install(source: &[u8]) -> bool { submit(Request.Install, source, 0) }
+
+pub fn pending_file(stamp: file.Stamp) {
+    MODIFIED = stamp.mtime
+    SIZE = stamp.size
+}
+
 pub fn request_reload() -> bool { submit(Request.Read, "", 0) }
 
 pub fn complete(ok: bool) {
-    if REQUEST != Request.Validate {
+    if REQUEST != Request.Validate && REQUEST != Request.Probe {
         if ok { RELOADS += 1 } else { RELOAD_FAILURES += 1 }
     }
     PENDING = false

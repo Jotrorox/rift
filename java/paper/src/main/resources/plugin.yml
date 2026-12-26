@@ -1,0 +1,17 @@
+name: RiftPerms
+main: io.github.jotrorox.rift.permissions.paper.RiftPermsPlugin
+version: '${version}'
+api-version: '1.21'
+description: Rift permissions for Paper, Folia and Purpur, answered from the proxy's replica
+website: https://github.com/Jotrorox/rift
+folia-supported: true
+softdepend: [Vault, PlaceholderAPI]
+commands:
+  perms:
+    description: Manage permissions through the Rift proxy
+    usage: /perms <user|group|track|check|trace|...>
+    aliases: [rp]
+permissions:
+  rift.chat.color:
+    description: Use legacy colour codes (&c, &l, &#ff8800) in chat when RiftPerms formats it
+    default: false

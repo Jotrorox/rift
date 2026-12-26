@@ -27,6 +27,9 @@ const DEFAULT_RETENTION: Retention = Retention {
 fn retention(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     let list = lua.get_field(m, t, "streams")?
     let storage = lua.get_field(m, t, "storage_path")?
+    if NEXT.replicated && (nil(list) || !nil(storage)) {
+        return Ok(bad("replicated_streams requires streams and uses cluster.storage_path in place of messaging.storage_path"))
+    }
     if nil(list) && nil(storage) { return Ok(true) }
     if nil(list) { return Ok(bad("storage_path requires streams")) }
     if !nil(storage) && !path(m, t, "storage_path", &mut NEXT.storage)? { return Ok(bad("invalid storage_path")) }
@@ -60,7 +63,7 @@ fn lookup(settings: &Settings, name: &[u8]) -> Option<usize> {
 }
 
 fn same_retention(a: &Settings, b: &Settings) -> bool {
-    if !str.eq(&a.storage, &b.storage) || a.retained.len() != b.retained.len() { return false }
+    if a.replicated != b.replicated || !str.eq(&a.storage, &b.storage) || a.retained.len() != b.retained.len() { return false }
     for i in 0..a.retained.len() {
         let x = &a.retained[i]
         let index = match lookup(b, &x.name) { Some(j) => j, None => return false }
@@ -144,7 +147,7 @@ fn word(out: &mut [u8; >..], value: u32) {
     out.extend(&buf)
 }
 
-fn write_record(index: usize, p: &Principal, r: &mut bytes.Reader, args: &[u8], out: &mut [u8; >..]) -> ResultCode {
+fn write_record(index: usize, p: &Principal, r: &mut bytes.Reader, args: &[u8], now: u64, check: bool, out: &mut [u8; >..]) -> ResultCode {
     let subject = match read_string(r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
     let reply = match read_string(r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
     let data = &args[r.position()..args.len()]
@@ -153,10 +156,11 @@ fn write_record(index: usize, p: &Principal, r: &mut bytes.Reader, args: &[u8], 
         return ResultCode.Invalid
     }
     if !can_publish(p, subject, reply) { return ResultCode.Denied }
+    if check { return ResultCode.Done }
     let s = &mut LOG[index]
     if s.next >= MAX_SEQUENCE { return ResultCode.Full }
     while s.next - s.first >= rule.records as u64 || s.size + data.len() > rule.size { evict(s) }
-    let timestamp = clock.realtime_ns() / 1000000
+    let timestamp = now / 1000
     word(out, 17)
     out.push(11)
     put_id(out, s.next)
@@ -179,7 +183,7 @@ fn valid_consumer(c: &Consumer, rule: &Retention) -> bool {
         c.wait > 0 && c.wait <= MAX_WAIT && c.limit > 0 && c.limit <= PENDING as u32
 }
 
-fn open_consumer(index: usize, p: &Principal, name: &[u8], r: &mut bytes.Reader) -> ResultCode {
+fn open_consumer(index: usize, p: &Principal, name: &[u8], r: &mut bytes.Reader, check: bool) -> ResultCode {
     let filter = match read_string(r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
     if !valid_subject(filter, true) { return ResultCode.Invalid }
     var c = NO_CONSUMER
@@ -192,6 +196,7 @@ fn open_consumer(index: usize, p: &Principal, name: &[u8], r: &mut bytes.Reader)
     let rule = &LIVE.retained[index]
     if !r.is_done() || !valid_consumer(&c, rule) { return ResultCode.Invalid }
     if !can_subscribe(p, filter) { return ResultCode.Denied }
+    if check { return ResultCode.Done }
     let s = &mut LOG[index]
     if let Some(i) = consumer(s, &p.name, name) {
         let prev = &s.consumers[i]
@@ -222,8 +227,7 @@ fn delivery(index: usize, pending: &mut Delivery, wait: u32, now: u64, out: &mut
     record_body(index, record, out)
 }
 
-fn fetch(index: usize, c: &mut Consumer, limit: usize, out: &mut [u8; >..]) -> ResultCode {
-    let now = clock.monotonic_us()
+fn fetch(index: usize, c: &mut Consumer, limit: usize, now: u64, out: &mut [u8; >..]) -> ResultCode {
     var sent: usize = 0
     for i in 0..c.pending.len() {
         if sent == limit { break }
@@ -244,29 +248,30 @@ fn fetch(index: usize, c: &mut Consumer, limit: usize, out: &mut [u8; >..]) -> R
     if sent == 0 && previous == c.cursor { ResultCode.More } else { ResultCode.Done }
 }
 
-fn pull(index: usize, p: &Principal, opcode: u8, r: &mut bytes.Reader, out: &mut [u8; >..]) -> ResultCode {
+fn pull(index: usize, p: &Principal, opcode: u8, r: &mut bytes.Reader, now: u64, check: bool, out: &mut [u8; >..]) -> ResultCode {
     let name = match read_string(r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
     if !valid_name(name) { return ResultCode.Invalid }
-    if opcode == 12 { return open_consumer(index, p, name, r) }
+    if opcode == 12 { return open_consumer(index, p, name, r, check) }
+    let value = match opcode {
+        13 => r.read_u32be().unwrap_or(0) as u64,
+        15 => r.read_u64be().unwrap_or(0),
+        16 => 1,
+        _ => return ResultCode.Invalid,
+    }
+    if !r.is_done() || value == 0 || (opcode == 13 && value > PENDING as u64) { return ResultCode.Invalid }
+    if check { return ResultCode.Done }
     let s = &mut LOG[index]
     let i = match consumer(s, &p.name, name) { Some(j) => j, None => return ResultCode.Invalid }
     let c = &mut s.consumers[i]
+    if !can_subscribe(p, &c.filter) { return ResultCode.Denied }
     if opcode == 16 {
-        if !r.is_done() { return ResultCode.Invalid }
         let last = s.consumers.pop().unwrap()
         if i < s.consumers.len() { s.consumers[i] = last }
         return ResultCode.Done
     }
-    if !can_subscribe(p, &c.filter) { return ResultCode.Denied }
-    if opcode == 13 {
-        let limit = r.read_u32be().unwrap_or(0) as usize
-        if !r.is_done() || limit == 0 || limit > PENDING { return ResultCode.Invalid }
-        return fetch(index, c, limit, out)
-    }
-    let sequence = r.read_u64be().unwrap_or(0)
-    if !r.is_done() || sequence == 0 { return ResultCode.Invalid }
+    if opcode == 13 { return fetch(index, c, value as usize, now, out) }
     for j in 0..c.pending.len() {
-        if c.pending[j].sequence == sequence {
+        if c.pending[j].sequence == value {
             remove_pending(c, j)
             return ResultCode.Done
         }
@@ -274,24 +279,22 @@ fn pull(index: usize, p: &Principal, opcode: u8, r: &mut bytes.Reader, out: &mut
     ResultCode.Invalid
 }
 
-fn stream_command(p: &Principal, opcode: u8, prefix: &[u8], args: &[u8], dest: &mut mem.Buffer<u8>) -> ResultCode {
-    if STORAGE_FAILED { return ResultCode.Full }
+// A replicated operation first checks its wire fields and explicit subject
+// grants at the receiving proxy. Cursor-dependent checks and mutation run in
+// commit order using only the supplied time and the authenticated grants.
+fn stream_command(p: &Principal, opcode: u8, prefix: &[u8], args: &[u8], now: u64, check: bool, out: &mut [u8; >..]) -> ResultCode {
     var r = bytes.reader(prefix)
     let name = match read_string(&mut r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
     let index = match lookup(&LIVE, name) { Some(j) => j, None => return ResultCode.Invalid }
-    // Refuse capacity pressure before changing any cursor or record. A
-    // fetch returns each retained sequence at most once in this batch.
-    let budget = if opcode == 13 { LOG[index].size + PENDING * (29 + 2 * SUBJECT) + 5 } else { 21 }
-    if budget > RX_LIMIT - RESERVED || mem.try_reserve(dest, budget).is_err() { return ResultCode.Full }
-    var out: [u8; >..] = []
     let result = if opcode == 10 {
-        write_record(index, p, &mut r, args, &mut out)
+        write_record(index, p, &mut r, args, now, check, out)
     } else {
         if prefix.len() != args.len() { return ResultCode.Invalid }
-        pull(index, p, opcode, &mut r, &mut out)
+        pull(index, p, opcode, &mut r, now, check, out)
     }
+    if check { return result }
     match result {
-        ResultCode.Done => if !persist() {
+        ResultCode.Done => if !LIVE.replicated && !persist() {
             STORAGE_FAILED = true
             fmt.eprintln("rift: retained streams disabled after snapshot write failure")
             return ResultCode.Full
@@ -300,13 +303,39 @@ fn stream_command(p: &Principal, opcode: u8, prefix: &[u8], args: &[u8], dest: &
         _ => return result,
     }
     if opcode != 10 { out.extend(&OK) }
-    if out.len() > RX_LIMIT - RESERVED || mem.try_extend(dest, &out).is_err() { return ResultCode.Full }
+    ResultCode.Done
+}
+
+fn begin_stream(p: &Principal, opcode: u8, prefix: &[u8], args: &[u8], dest: &mut mem.Buffer<u8>) -> ResultCode {
+    let now = if opcode == 10 { clock.realtime_ns() / 1000 } else { clock.monotonic_us() }
+    var out: [u8; >..] = []
+    let result = stream_command(p, opcode, prefix, args, now, LIVE.replicated, &mut out)
+    if result != ResultCode.Done || LIVE.replicated { return result }
+    if mem.try_extend(dest, &out).is_err() { return ResultCode.Full }
     ResultCode.Done
 }
 
 async fn stream_operation(s: &mut quic.Stream, principal: usize, opcode: u8, prefix: &[u8], args: &[u8]) -> ResultCode {
+    if STORAGE_FAILED { return ResultCode.Full }
+    // Reserve room before allowing any mutation. A fetch can return each
+    // retained record once, and the journal may fill while awaiting Raft.
+    var budget: usize = 21
+    if opcode == 13 {
+        var r = bytes.reader(prefix)
+        let name = match read_string(&mut r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
+        let index = match lookup(&LIVE, name) { Some(j) => j, None => return ResultCode.Invalid }
+        let retained = if LIVE.replicated { LIVE.retained[index].size } else { LOG[index].size }
+        budget = retained + PENDING * (29 + 2 * SUBJECT) + 5
+    }
+    if budget > RX_LIMIT - RESERVED { return ResultCode.Full }
     var buf = mem.empty<u8>()
-    let result = stream_command(&LIVE.principals[principal], opcode, prefix, args, &mut buf)
+    if mem.try_reserve(&mut buf, budget).is_err() { let _ = mem.release(buf); return ResultCode.Full }
+    RESERVED += budget
+    var result = begin_stream(&LIVE.principals[principal], opcode, prefix, args, &mut buf)
+    if result == ResultCode.Done && LIVE.replicated {
+        result = await replicate(principal, opcode, args, &mut buf)
+    }
+    RESERVED -= budget
     if result == ResultCode.Done {
         let size = mem.values(&buf).len()
         RESERVED += size

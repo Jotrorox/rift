@@ -4,3 +4,4 @@
 *.wasm binary
 *.xz binary
 *.bin binary
+*.jar binary

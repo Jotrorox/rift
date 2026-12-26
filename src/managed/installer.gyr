@@ -1,0 +1,219 @@
+// One worker owns all Git subprocesses, HTTP downloads and cache swaps.
+// An administrative refresh and any number of concurrent first starts
+// share the same operation. Supervisors copy complete generations only.
+use config
+use fmt
+use hal.host.Errno
+use hal.timer
+use os
+use os.dir
+use os.file
+use os.sys
+use wire
+
+const TASKS: usize = 2 * MAX
+enum Fetch { Idle, Check, Refresh, Running }
+struct Task {
+    state: Fetch,
+    operator: bool,
+    waiting: usize,
+    error: [u8; ..192],
+}
+const NO_TASK: Task = Task { state: Fetch.Idle, operator: false, waiting: 0, error: [] }
+static var FETCH: [Task; TASKS] = [NO_TASK; TASKS]
+static var COPYING: [bool; MAX] = [false; MAX]
+static var CURRENT_FETCH: usize = 0
+static var FETCH_DEADLINE: u64 = 0
+static var REVISIONS: [[u8; ..64]; MAX] = [[]; MAX]
+struct Artifact {
+    version: [u8; ..64],
+    build: [u8; ..144],
+    digest: [u8; ..64],
+    size: usize,
+    time: u64,
+}
+const NO_ARTIFACT: Artifact = Artifact { version: [], build: [], digest: [], size: 0, time: 0 }
+static var ARTIFACTS: [Artifact; MAX] = [NO_ARTIFACT; MAX]
+
+fn package_index(name: &[u8]) -> usize {
+    for k in 0..ASSETS.packages.len() { if config.equal(name, &ASSETS.packages[k].name) { return k } }
+    config.NONE
+}
+
+fn source_index(name: &[u8]) -> usize {
+    for k in 0..ASSETS.sources.len() { if config.equal(name, &ASSETS.sources[k].name) { return k } }
+    config.NONE
+}
+
+// Multiple template names can deliberately select the same artifact.
+fn package_task(k: usize) -> usize {
+    for i in 0..k { if config.equal(&ASSETS.packages[i].folder, &ASSETS.packages[k].folder) { return MAX + i } }
+    MAX + k
+}
+
+fn show_task(out: &mut [u8; >..], id: usize) {
+    let task = &FETCH[id]
+    let state = match task.state {
+        Fetch.Idle => "idle",
+        Fetch.Check | Fetch.Refresh => "queued",
+        Fetch.Running => if id < MAX { "sync" } else { "download" },
+    }
+    fmt.push(out, "\"job\":\"{}\",\"last_error\":\"", state)
+    wire.put_escaped(out, &task.error)
+    out.extend("\"}")
+}
+
+// Keep repository URLs, mirror query strings and local paths out of read-only
+// operator responses. Report only completed cache records and bounded errors.
+pub fn templates(out: &mut [u8; >..]) {
+    out.extend("{\"sources\":[")
+    for k in 0..ASSETS.sources.len() {
+        if k != 0 { out.push(b',') }
+        let rev = &REVISIONS[k]
+        fmt.push(out, "{{\"name\":\"{}\",\"synced\":{},\"commit\":\"{}\",", &ASSETS.sources[k].name, rev.len() != 0, rev)
+        show_task(out, k)
+    }
+    out.extend("],\"software\":[")
+    for k in 0..ASSETS.packages.len() {
+        if k != 0 { out.push(b',') }
+        let p = &ASSETS.packages[k]
+        let id = package_task(k)
+        let info = &ARTIFACTS[id - MAX]
+        fmt.push(out, "{{\"name\":\"{}\",\"type\":\"{}\",\"version\":\"{}\",\"cached\":{},", &p.name, &p.kind, &p.version, info.digest.len() != 0)
+        fmt.push(out, "\"resolved_version\":\"{}\",\"build\":\"{}\",\"size\":{},", &info.version, &info.build, info.size)
+        fmt.push(out, "\"sha256\":\"{}\",\"downloaded_at\":{},", &info.digest, info.time)
+        show_task(out, id)
+    }
+    out.extend("]}")
+}
+
+fn install_request(op: &[u8], name: &[u8], rest: &[u8], out: &mut [u8; >..]) -> bool {
+    if CLOSING || STARTUP != 1 { return reject(out, "The installer is unavailable.") }
+    let sync = config.equal(op, "sync")
+    if rest.len() != 0 && (sync || !config.equal(rest, "refresh")) { return reject(out, "Use sync SOURCE or download TEMPLATE [refresh].") }
+    let i = if sync { source_index(name) } else { package_index(name) }
+    if i == config.NONE { return reject(out, if sync { "Unknown Git source." } else { "Unknown software template." }) }
+    let job = &mut FETCH[if sync { i } else { package_task(i) }]
+    if job.state != Fetch.Idle { return reject(out, "An install is already in progress.") }
+    job.state = if sync || rest.len() != 0 { Fetch.Refresh } else { Fetch.Check }
+    job.error = []
+    job.operator = true
+    out.extend(if sync { "Template sync queued." } else { "Software download queued." })
+    true
+}
+
+pub fn sync_source(name: &[u8]) -> bool {
+    var reply: [u8; >..] = []
+    install_request("sync", name, "", &mut reply)
+}
+
+pub fn download(name: &[u8], refresh: bool) -> bool {
+    var reply: [u8; >..] = []
+    install_request("download", name, if refresh { "refresh" } else { "" }, &mut reply)
+}
+
+async fn require_asset(i: usize, id: usize) -> Result<(), Errno> {
+    let task = &mut FETCH[id]
+    if task.state == Fetch.Idle {
+        task.error = []
+        task.state = Fetch.Check
+    }
+    task.waiting += 1
+    while task.state != Fetch.Idle && !abort_seed(i) { await timer.after(10.ms()) }
+    task.waiting -= 1
+    if abort_seed(i) { return Err(STOPPED) }
+    if task.error.len() > 0 { record(i, &task.error); return Err(DAMAGED) }
+    Ok(())
+}
+
+async fn prepare_assets(i: usize) -> Result<(), Errno> {
+    let r = &LIVE[i].recipe
+    for k in 0..ASSETS.sources.len() {
+        if uses_assets(&ASSETS.sources[k].folder, r) { await require_asset(i, k)? }
+    }
+    let k = package_index(&r.name)
+    if k != config.NONE { await require_asset(i, package_task(k))? }
+    Ok(())
+}
+
+fn install_stopped() -> bool {
+    let t = &FETCH[CURRENT_FETCH]
+    CLOSING || !t.operator && t.waiting == 0 || now_ms() >= FETCH_DEADLINE
+}
+
+// Wait only for active copies of this specific directory. Never wait for
+// a start that is itself queued for the installer.
+async fn before_replace(folder: &[u8]) -> Result<(), Errno> {
+    loop {
+        if install_stopped() { return Err(STOPPED) }
+        var busy = false
+        for i in 0..config.NBACKENDS {
+            if COPYING[i] && uses_assets(folder, &LIVE[i].recipe) { busy = true; break }
+        }
+        if !busy { return Ok(()) }
+        await timer.after(10.ms())
+    }
+}
+
+fn install_failed(message: &[u8]) -> Errno {
+    let job = &mut FETCH[CURRENT_FETCH]
+    job.error = []
+    job.error.extend(&message[0..message.len().min(192)])
+    DAMAGED
+}
+
+fn install_dir(p: &[u8]) -> Result<(), Errno> {
+    if absent(p) { dir.create_all(p)? }
+    if file.lstat(p)?.kind != file.Kind.Dir { return Err(INVALID) }
+    Ok(())
+}
+
+fn install_lock(root: &[u8], name: &[u8]) -> Result<file.File, Errno> {
+    install_dir(root)?
+    let guard = regular(&file_path(root, name)?, sys.O_CREAT | sys.O_RDWR)?
+    if file.try_lock(&guard).unwrap_or(false) { return Ok(guard) }
+    let _ = file.close(guard)
+    Err(install_failed("another installer holds the asset lock"))
+}
+
+async fn perform_install(id: usize) {
+    let task = &mut FETCH[id]
+    let refresh = task.state == Fetch.Refresh
+    CURRENT_FETCH = id
+    FETCH_DEADLINE = now_ms() + 600000
+    task.state = Fetch.Running
+    let result: Result<(), Errno> = if install_stopped() { Err(STOPPED) } else if id < MAX {
+        await git_sync(id, refresh)
+    } else {
+        await software(id - MAX, refresh)
+    }
+    if let Err(e) = result {
+        if task.error.len() == 0 {
+            let msg = fmt.text(n = 192, "asset installation failed: {}", os.strerror(e))
+            let _ = install_failed(msg.bytes())
+        }
+        let name = if id < MAX { &ASSETS.sources[id].name } else { &ASSETS.packages[id - MAX].name }
+        fmt.eprintln("rift: template {}: {}", name, &task.error)
+    }
+    task.operator = false
+    task.state = Fetch.Idle
+}
+
+async fn installer() {
+    for i in 0..ASSETS.sources.len() { REVISIONS[i] = installed_revision(i) }
+    for i in 0..ASSETS.packages.len() { ARTIFACTS[i] = cache_info(i).unwrap_or(NO_ARTIFACT) }
+    var cursor: usize = 0
+    while !CLOSING {
+        var found = false
+        for _ in 0..TASKS {
+            let i = cursor
+            cursor = (cursor + 1) % TASKS
+            if FETCH[i].state == Fetch.Idle { continue }
+            found = true
+            await perform_install(i)
+            break
+        }
+        if !found { await timer.after(25.ms()) }
+    }
+    WORKERS -= 1
+}

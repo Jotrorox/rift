@@ -318,3 +318,12 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
 }
 
 pub fn commit() { LIVE = NEXT }
+
+// The operator identity on a Lua extension was authenticated by the
+// service that queued it. Recheck its current permission before editing.
+pub fn permits_permission_changes(name: &[u8]) -> bool {
+    for account in &LIVE.accounts {
+        if str.eq(&account.actor.name, name) { return account.actor.grants & PERMS != 0 }
+    }
+    false
+}

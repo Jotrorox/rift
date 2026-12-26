@@ -1,0 +1,188 @@
+// Committed roster and voting configuration. Newly added identities are
+// learners until the final entry of a separate joint-consensus transition.
+use bus
+use bytes
+use fmt
+use raft
+use str
+
+const MEMBERSHIP: u8 = 4
+const ALLOCATE: u8 = 1
+const REMOVE: u8 = 2
+const REPLACE: u8 = 3
+static var ALLOCATED: usize = 0
+static var RETIRED: u32 = 0
+static var WITNESSES: u32 = 0
+static var VOTERS: u32 = 0
+static var LEAVING: u32 = 0
+static var MATCHED: [u64; SLOTS + 1] = [0; SLOTS + 1]
+static var LAST_LOG: u64 = 0
+static var JOINT: bool = false
+
+fn initial_membership() {
+    ALLOCATED = LIVE.founders
+    VOTERS = if LIVE.store.len() == 0 { 0 } else { LIVE.voters }
+    WITNESSES = LIVE.witnesses
+    RETIRED = 0
+    LEAVING = 0
+    IMAGE.advertised.clear()
+}
+
+fn allocated(id: usize) -> bool {
+    id != 0 && id <= ALLOCATED && RETIRED & raft.member(id) == 0
+}
+
+fn retired(id: usize) -> bool { RETIRED & raft.member(id) != 0 }
+fn omitted(id: usize) -> bool { LIVE.omitted & raft.member(id) != 0 }
+fn witness(id: usize) -> bool { WITNESSES & raft.member(id) != 0 }
+fn voter(id: usize) -> bool { VOTERS & raft.member(id) != 0 }
+fn route_index(id: usize) -> usize { if id < LIVE.id { id - 1 } else { id - 2 } }
+
+pub fn is_witness() -> bool { witness(LIVE.id) }
+pub fn candidate_has_leader() -> bool { NEXT.name.len() == 0 || NEXT.store.len() != 0 }
+pub fn active_leader() -> bool { LEADER == LIVE.id && recent_quorum() }
+pub fn job_leader() -> bool { LIVE.name.len() == 0 || (active_leader() && !is_witness() && configuration_ready()) }
+pub fn awaiting_quorum() -> bool { LIVE.store.len() != 0 && !recent_quorum() }
+
+pub fn serving_peer(peer: usize) -> bool {
+    if peer >= LIVE.members.len() || !LINKS[peer].outbound || !LINKS[peer].inbound { return false }
+    let id = LIVE.members[peer].id
+    allocated(id) && !witness(id) && allocated(LIVE.id) && !is_witness()
+}
+
+fn role(id: usize) -> &[u8] {
+    if LIVE.name.len() == 0 { return "standalone" }
+    if LIVE.store.len() == 0 { return "peer" }
+    if retired(id) { return "removed" }
+    if !allocated(id) { return "joining" }
+    if !voter(id) { return "learner" }
+    if witness(id) { "witness" } else { "voter" }
+}
+
+fn address_for(id: usize) -> &[u8] {
+    if id != LIVE.id { return &LIVE.members[route_index(id)].address }
+    if IMAGE.advertised.len() == 0 { &LIVE.listen } else { &IMAGE.advertised }
+}
+
+fn role_json(out: &mut [u8; >..], id: usize) {
+    fmt.push(out, ",\"id\":{},\"role\":\"{}\",\"voter\":{},\"witness\":{}", id, role(id), voter(id), witness(id))
+    if active_leader() && allocated(id) {
+        fmt.push(out, ",\"matched\":{},\"lag\":{}", MATCHED[id], LAST_LOG - MATCHED[id].min(LAST_LOG))
+    }
+}
+
+fn roster_json_all(out: &mut [u8; >..]) {
+    fmt.push(out, "{{\"founders\":{},\"slots\":{},\"members\":[", LIVE.founders, SLOTS)
+    for id in 1..ALLOCATED + 1 {
+        if id > 1 { out.push(b',') }
+        out.extend("{\"name\":")
+        quoted(out, label(id))
+        out.extend(",\"address\":")
+        quoted(out, address_for(id))
+        fmt.push(out, ",\"initial_voter\":{}", LIVE.store.len() != 0 && LIVE.voters & raft.member(id) != 0)
+        role_json(out, id)
+        out.push(b'}')
+    }
+    out.extend("]}")
+}
+
+// Names, roles and slot numbers are authenticated in both directions.
+// A stale or misconfigured disk must never be treated as another slot.
+fn metadata(id: usize) -> [u8; ..48] {
+    var result: [u8; ..48] = []
+    let value = fmt.text(n = 48, "{{\"slot\":{},\"witness\":{}}}", id, witness(id))
+    result.extend(value.bytes())
+    result
+}
+
+fn install_peer(id: usize, name: &[u8], address: &[u8], observer: bool) -> bool {
+    if id <= LIVE.founders || id > SLOTS || name.len() == 0 || !bus.valid_name(name) ||
+        address.len() == 0 || address.len() > 255 || str.find(address, 0).is_some() { return false }
+    if id <= LIVE.members.len() + 1 {
+        // A joining member may have seed routes for pre-existing additions.
+        // Confirm their identities against the committed log before use.
+        if !equal_bytes(name, label(id)) || observer != witness(id) { return false }
+        if id == LIVE.id && IMAGE.advertised.len() == 0 { IMAGE.advertised.extend(address) }
+        if omitted(id) && address_for(id).len() == 0 { LIVE.members[route_index(id)].address.extend(address) }
+        return equal_bytes(address_for(id), address)
+    }
+    if id != LIVE.members.len() + 2 || equal_bytes(name, &LIVE.name) || member(name).is_some() { return false }
+    var p = Peer { name: [], address: [], id: id }
+    p.name.extend(name)
+    p.address.extend(address)
+    if observer { WITNESSES |= raft.member(id) }
+    LIVE.members.push(p)
+    true
+}
+
+fn read_peer(r: &mut bytes.Reader, id: usize) -> Result<(), bytes.Error> {
+    let kind = r.read_u8()?
+    let name = bus.read_string(r)?
+    let address = bus.read_string(r)?
+    if kind > 1 || !install_peer(id, name, address, kind == 1) { return Err(bytes.Error.Tag) }
+    Ok(())
+}
+
+fn write_peer(out: &mut [u8; ..CHANGE], name: &[u8], address: &[u8], observer: bool) {
+    out.push(if observer { 1 } else { 0 })
+    command_string(out, name)
+    command_string(out, address)
+}
+
+fn apply_membership(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let operation = r.read_u8()?
+    let id = r.read_u8()? as usize
+    if operation == ALLOCATE && id == ALLOCATED + 1 {
+        read_peer(r, id)?
+        ALLOCATED = id
+    } else if (operation == REMOVE || operation == REPLACE) && allocated(id) && (VOTERS | LEAVING) & raft.member(id) == 0 {
+        RETIRED |= raft.member(id)
+        if coordinated() { begin_owner(id, 0) }
+        // A fenced replacement has a new name and a fresh Raft identity.
+        // Retiring the old route and allocating its successor are atomic.
+        if operation == REPLACE {
+            read_peer(r, ALLOCATED + 1)?
+            ALLOCATED += 1
+            if witness(ALLOCATED) != witness(id) { return Err(bytes.Error.Tag) }
+        }
+    } else { return Err(bytes.Error.Tag) }
+    if !r.is_done() || (allocated(LIVE.id) && LIVE.omitted & RETIRED != LIVE.omitted) { return Err(bytes.Error.Tag) }
+    COMPACT_NOW = true
+    Ok(())
+}
+
+fn membership_image(out: &mut [u8; >..]) {
+    out.push(ALLOCATED as u8)
+    var mask: [u8; 4] = [0; 4]
+    bytes.set_u32be(&mut mask, 0, RETIRED)
+    out.extend(&mask)
+    for id in LIVE.founders + 1..ALLOCATED + 1 {
+        var entry: [u8; ..CHANGE] = []
+        write_peer(&mut entry, label(id), address_for(id), witness(id))
+        out.extend(&entry)
+    }
+}
+
+fn restore_membership(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let high = r.read_u8()? as usize
+    let mask = r.read_u32be()?
+    if high < ALLOCATED || high > SLOTS || mask & RETIRED != RETIRED || mask & prefix(high) != mask {
+        return Err(bytes.Error.Tag)
+    }
+    for id in LIVE.founders + 1..high + 1 { read_peer(r, id)? }
+    ALLOCATED = high
+    RETIRED = mask
+    if allocated(LIVE.id) && LIVE.omitted & RETIRED != LIVE.omitted { return Err(bytes.Error.Tag) }
+    Ok(())
+}
+
+fn committed_roles(c: raft.Config) {
+    let both = c.voters | c.outgoing
+    if both & (prefix(ALLOCATED) ^ RETIRED) != both {
+        fatal("consensus configuration contains an unallocated voter")
+    }
+    VOTERS = c.voters
+    LEAVING = c.outgoing
+}
+
+pub fn job_epoch() -> u64 { TERM }

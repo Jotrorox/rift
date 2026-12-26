@@ -1,0 +1,114 @@
+// The leader batches bounded requests between Raft ticks. A follower
+// forwards once and never guesses the result from a possibly stale cursor.
+// A client reply is emitted only after the operation is committed on disk.
+use bus
+use bytes
+use hal.timer
+use os.clock
+use raft
+
+const STREAM: u8 = 5
+const STAGED_BYTES: usize = 4 * 1024 * 1024
+const STREAM_HEADER: usize = 1 + 8 + 1 + 16
+const STREAM_BATCH: usize = 64
+// Offset zero stays at zero. Resetting the count reuses the whole arena
+// without moving entries or zeroing four MiB between consecutive batches.
+static var STREAM_DATA: [u8; STAGED_BYTES] = [0; STAGED_BYTES]
+static var STREAM_OFFSETS: [usize; STREAM_BATCH + 1] = [0; STREAM_BATCH + 1]
+static var STREAM_COUNT: usize = 0
+static var STREAM_TERM: u64 = 0
+static var STREAM_LAST: u64 = 0
+static var STREAM_LOG_BYTES: usize = 0
+
+pub fn stream_leader() -> usize {
+    if bus.replicated_streams() && recent_quorum() { LEADER } else { 0 }
+}
+
+// A leader's reply may reach a follower just before that follower installs
+// the corresponding checkpoint. Give it one lease interval to catch up.
+pub async fn await_stream_leader() -> usize {
+    let until = clock.monotonic_us() + LEASE_US
+    var leader = stream_leader()
+    while leader == 0 && clock.monotonic_us() < until {
+        await timer.after(10.ms())
+        leader = stream_leader()
+    }
+    leader
+}
+
+fn stage_stream(origin: usize, key: &[u8], data: &[u8]) -> bool {
+    if !bus.replicated_streams() || !recent_quorum() || LEADER != LIVE.id || key.len() != 16 { return false }
+    if STREAM_TERM != TERM {
+        STREAM_LAST = 0
+        STREAM_COUNT = 0
+        STREAM_TERM = TERM
+    }
+    let start = STREAM_OFFSETS[STREAM_COUNT]
+    let end = start + STREAM_HEADER + data.len()
+    if STREAM_COUNT == STREAM_BATCH || end > STAGED_BYTES || !bus.valid_stream_request(data) { return false }
+    var w = bytes.writer(&mut STREAM_DATA[start..end])
+    bytes.write_u8(&mut w, STREAM).unwrap()
+    bytes.write_u64be(&mut w, 0).unwrap()
+    bytes.write_u8(&mut w, origin as u8).unwrap()
+    bytes.write_bytes(&mut w, key).unwrap()
+    bytes.write_bytes(&mut w, data).unwrap()
+    STREAM_COUNT += 1
+    STREAM_OFFSETS[STREAM_COUNT] = end
+    true
+}
+
+pub fn submit_stream(leader: usize, key: &[u8], data: &[u8]) -> bool {
+    if leader == 0 || leader != stream_leader() { return false }
+    if leader == LIVE.id { return stage_stream(LIVE.id, key, data) }
+    let peer = match member(label(leader)) { Some(i) => i, None => return false }
+    bus.send_action(peer, "stream", key, data)
+}
+
+fn stream_reply(origin: usize, key: &[u8], reply: &[u8]) -> bool {
+    if origin == LIVE.id { return bus.stream_response(LIVE.id, key, reply) }
+    let peer = match member(label(origin)) { Some(i) => i, None => return false }
+    bus.send_action(peer, "stream.reply", key, reply)
+}
+
+fn forwarded_stream(origin: usize, key: &[u8], data: &[u8]) -> bool {
+    if stage_stream(origin, key, data) { return true }
+    let reason: u8 = if stream_leader() == LIVE.id { 3 } else { 4 }
+    stream_reply(origin, key, &[reason])
+}
+
+fn submit_streams(node: &mut raft.Node) {
+    if STREAM_COUNT == 0 { return }
+    let current = STREAM_TERM == raft.term(node) && LIVE.id == raft.leader(node) && recent_quorum()
+    // Limit memory held by uncommitted stream data during an outage.
+    if current && STREAM_LAST > APPLIED { return }
+    for i in 0..STREAM_COUNT {
+        let item = &mut STREAM_DATA[STREAM_OFFSETS[i]..STREAM_OFFSETS[i + 1]]
+        if current && raft.last_index(node) - raft.committed(node) < 128 {
+            bytes.set_u64be(item, 1, clock.realtime_ns() / 1000)
+            if let Ok(index) = raft.propose(node, item) {
+                STREAM_LAST = index
+                continue
+            }
+        }
+        let _ = stream_reply(item[9] as usize, &item[10..STREAM_HEADER], &[4])
+    }
+    STREAM_COUNT = 0
+}
+
+fn apply_stream_request(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let now = r.read_u64be()?
+    let origin = r.read_u8()? as usize
+    let key = r.read_bytes(16)?
+    if origin == 0 || origin > bus.PEERS + 1 { return Err(bytes.Error.Tag) }
+    let data = r.rest()
+    var reply: [u8; >..] = []
+    bus.apply_stream(data, COMMITTED_TERM, now, &mut reply)?
+    // A follower may first see this entry as part of a compacted snapshot.
+    // Send the result directly from the committing leader in either case.
+    if LIVE.id == LEADER && COMMITTED_TERM == TERM {
+        let _ = stream_reply(origin, key, &reply)
+    }
+    STREAM_LOG_BYTES += data.len()
+    if STREAM_LOG_BYTES >= 2 * 1024 * 1024 { COMPACT_NOW = true }
+    Ok(())
+}

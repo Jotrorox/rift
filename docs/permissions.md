@@ -27,8 +27,8 @@ A second promotion makes her a helper. She retains builder permissions through
 inheritance and can use `/perms check` in game.
 
 The example binds to loopback and keeps edits in memory. For a persistent
-installation, set `permissions.file` and use authenticated player UUIDs for
-privileged grants. An offline-mode UUID is derived from the supplied name.
+installation, configure an [instance database](database.md) or set
+`permissions.file`. Use authenticated player UUIDs for privileged grants. An offline-mode UUID is derived from the supplied name.
 
 ## Configure the store
 
@@ -122,7 +122,9 @@ service group, and `dimension` and `gamemode` when reported by the backend.
 A switch or disconnect clears world information. Explicit command contexts
 replace live contexts. Use `global` alone to request an empty set. Custom
 contexts and `world` can be supplied explicitly or evaluated by a consumer of
-the compiled subject. A custom context array means **all** listed values.
+the compiled subject. To accept live custom values from selected backends,
+configure [`permissions.report_contexts`](permissions-backends.md#report-custom-contexts).
+A custom context array means **all** listed values.
 `server`, `group`, `world`, `dimension` and `gamemode` each take a single value.
 
 An access rule is keyed by the destination and checks the **current** server's
@@ -282,11 +284,30 @@ p.in_group(player, "builder", server)
 p.meta(player, "prefix", server)      -- empty string when absent
 ```
 
+For `check` and `has`, a table in place of the server supplies the exact
+contexts to evaluate. For example, `p.check(player, "build.place", {
+server = "workshop", region = { "east", "south" } })` checks both regions.
+The extra inspection methods return ordinary Lua tables.
+
+| Method | Result |
+| --- | --- |
+| `p.groups()` | An array of group names, weights and display names |
+| `p.track(name)` | An ordered array of group names |
+| `p.compiled(player)`, `p.compiled_group(name)` | The resolved subject, including inherited rules, contexts, ranks and expirations |
+| `p.nodes("user", player)`, `p.nodes("group", name)` | Direct nodes with their source, settings and optional expiration |
+| `p.profile(player, server)` | Primary group, prefix, suffix and a `meta` map |
+| `p.revision()` | Current local permission revision |
+
+An unavailable subject or report returns `nil`. Inspection calls that return
+full reports require a running callback.
+
 The [HTTP API](http.md) exposes the full JSON snapshot at `GET /api/perms`
 and accepts commands at `POST /api/command`. With explicit publish grants,
 [messaging](messaging.md) clients can request `rift.perms.revision` with
 `{}` or `rift.perms.subject.get` with `{"uuid":"name-or-uuid"}`. Compiled
-subjects retain ranks, contexts and expiry times.
+subjects retain ranks, contexts and expiry times. For local checks, live
+refreshes, command grants and offline behavior, see [Paper and Pumpkin
+adapters](permissions-backends.md) and [the Java API](network-java.md).
 
 Prometheus metrics under `rift_permissions_` report readiness, replication,
 revision, aggregate store sizes, temporary and expired nodes, mutations,
@@ -301,3 +322,51 @@ Commands fit 1,024 bytes and 64 arguments. Compilation allows 1,024 paths
 and 4,096 entries per subject. Oversized subjects fail closed. Store and
 import files are limited to 16 MiB and the JSON parser's 327,680-node budget.
 A single imported node can expand to at most 256 combinations.
+
+## Edit permissions from Lua
+
+`p.apply(arguments)` runs one [permission mutation](#commands) during a
+callback. Supply an array of individual arguments, beginning with `user`,
+`group`, `track` or `sweep`. Strings, booleans and integers are accepted.
+Omit the `perms` prefix. Spaces, quotes and backslashes inside a string stay
+part of that argument. Lua cannot run the import or export file commands.
+
+```lua
+local p = require("rift.permissions")
+
+rift.command("daypass", function(player)
+    local ok, result = pcall(p.apply, {
+        "user", player.args, "permission", "set", "build.place", true,
+        "--duration", "1d", "server=workshop",
+    })
+    if not ok then return { deny = tostring(result) } end
+    if result.queued then return "Submitted revision " .. result.revision end
+    return result.changed and "Day pass granted" or "Pass already active"
+end)
+```
+
+Rift assigns an actor from the callback that initiated the operation.
+
+* A joined player must have the same `rift.perms.*` grants required for the
+  corresponding player command. The usual restrictions on granting a
+  permission or group the actor lacks still apply.
+* An operator running a Lua console command or HTTP route also needs the
+  operator `perms` grant.
+* Timers and [jobs](host-services.md#scheduled-jobs) declared in the
+  configuration run with the configuration author's permission to edit.
+  Treat their inputs as untrusted data.
+* A timer registered during a callback inherits that caller. Outbound HTTP
+  and lease completions do too. Each edit rechecks the operator's grants
+  or the original player session and current server. Disconnecting and
+  reconnecting cannot authorize a pending operation. Anonymous callbacks
+  and configuration loading cannot edit permissions.
+
+Each event allows 64 attempts. Errors raise a Lua error that `pcall` can
+catch. A successful call returns `revision`, `changed` and `queued`.
+Unchanged rules keep their revision. A local change commits before the
+call returns. For [replicated permissions](#replicate-permissions-with-raft),
+`queued = true` means the leader accepted a proposal. Wait for its
+revision to commit before issuing another change. The permission log
+records the submitted arguments with an actor such as `lua:player:…`,
+`lua:operator:…`, `lua:job:…` or `lua:timer`. Job labels retain the first
+56 bytes of the name.

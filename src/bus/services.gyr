@@ -58,14 +58,27 @@ fn server_list(req: json.Value, out: &mut [u8; >..]) -> bool {
 }
 
 fn player_json(out: &mut [u8; >..], name: &[u8], id: &[u8; 16], backend: &[u8], protocol: i32, peer: &[u8]) {
+    let uuid = auth.dashed(id)
     out.extend("{\"name\":")
     quote(out, name)
     out.extend(",\"uuid\":")
-    quote(out, &auth.dashed(id))
+    quote(out, &uuid)
     out.extend(",\"server\":")
     quote(out, backend)
     out.extend(",\"peer\":")
     if peer.len() > 0 { quote(out, peer) } else { out.extend("null") }
+    // A remote UUID may not have a name binding on this peer. The directory
+    // is privileged, but its callers still need the viewer's restriction.
+    let by_name = permissions.visible("", "", name, backend)
+    let listed = by_name && permissions.visible("", "", &uuid, backend)
+    out.extend(",\"listed\":")
+    boolean(out, listed)
+    if !listed {
+        let rule = if by_name { permissions.meta(&uuid, "rift.visible-to", backend) } else {
+            permissions.meta(name, "rift.visible-to", backend)
+        }
+        if rule.len() > 0 { out.extend(",\"visible_to\":"); quote(out, &rule) }
+    }
     fmt.push(out, ",\"protocol\":{}}}", protocol)
 }
 
@@ -171,6 +184,18 @@ fn operate(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) 
         "rift.control.cluster" => cluster.snapshot(out),
         "rift.control.plugins" => config.plugins(out),
         "rift.control.servers" | "rift.control.groups" => managed.snapshot(out),
+        "rift.control.templates" => managed.templates(out),
+        "rift.control.sync" | "rift.control.download" => {
+            let sync = config.equal(subject, "rift.control.sync")
+            let field = if sync { "source" } else { "template" }
+            let name = req.get(field).as_str().unwrap_or("")
+            if name.len() > 32 || !valid_name(name) { return false }
+            let flag = req.get("refresh")
+            if json.exists(flag) && (sync || !json.is_bool(flag)) { return false }
+            let ok = if sync { managed.sync_source(name) } else { managed.download(name, flag.as_bool().unwrap_or(false)) }
+            audit(p, subject, ok)
+            boolean(out, ok)
+        }
         "rift.control.status" => {
             fmt.push(out, "{{\"players\":{},\"backends\":{},\"maintenance\":{},\"draining\":{},\"generation\":{}}}",
                 players.count(config.NONE) + cluster.count(), config.NBACKENDS, control.MAINTENANCE, control.DRAINING, config.REVISION)
@@ -194,7 +219,7 @@ fn operate(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) 
             let field = if str.eq(subject, "rift.control.create") { "group" } else { "name" }
             let name = req.get(field).as_str().unwrap_or("")
             if name.len() > 32 || !valid_name(name) { return false }
-            var line: [u8; >..] = []
+            var line: [u8; ..40] = []
             line.extend(&subject[13..subject.len()])
             line.push(b' ')
             line.extend(name)
@@ -204,14 +229,22 @@ fn operate(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) 
             if !ok { return false }
             quote(out, &reply)
         }
-        "rift.perms.revision" => str.push_u64(out, permissions.revision()),
-        "rift.perms.subject.get" => {
-            let id = req.get("uuid").as_str().unwrap_or("")
-            if id.len() == 0 || !permissions.compiled(id, out) { return false }
+        "rift.perms.revision" => {
+            if !cluster.access_ready() { return false }
+            if req.get("watch").as_bool().unwrap_or(false) {
+                fmt.push(out, "{{\"revision\":{},\"expires\":{},\"started\":{}}}",
+                    permissions.revision(), permissions.next_expiry(), control.STARTED)
+            } else { str.push_u64(out, permissions.revision()) }
         }
+        "rift.perms.subject.get" => return backend_subjects(req, out),
+        "rift.perms.groups.get" => return permissions.group_directory(out),
+        "rift.perms.group.get" => return permissions.compiled_group(req.get("name").as_str().unwrap_or(""), out),
+        "rift.perms.command" => return backend_command(p, req, out),
+        "rift.perms.context" => return backend_context(p, req, out),
         "rift.network.servers" => return server_list(req, out),
         "rift.network.connect" | "rift.players.transfer" | "rift.control.transfer" => return transfer(p, subject, req, out),
         "rift.network.players" | "rift.network.player" | "rift.players.get" | "rift.players.names" | "rift.players.list" => return player_list(subject, req, out),
+        "rift.players.lookup" | "rift.players.search" | "rift.players.set_language" => return player_directory(p, subject, req, out),
         "rift.players.message" | "rift.players.kick" | "rift.players.broadcast" => return message(p, subject, req, out),
         _ => return false,
     }
@@ -220,9 +253,9 @@ fn operate(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) 
 
 fn service(p: &Principal, subject: &[u8], payload: &[u8], out: &mut [u8; >..]) {
     var tape: [json.Node; 128] = [json.NODE; 128]
-    var document: [u8; >..] = []
     var data: [u8; >..] = []
     if payload.len() <= 16384 {
+        var document: [u8; ..16384] = []
         document.extend(payload)
         if let Ok(req) = json.parse(&document, &mut tape) {
             if req.is_object() && operate(p, subject, req, &mut data) && data.len() + 19 <= LIVE.payload {

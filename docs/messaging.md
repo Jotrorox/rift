@@ -2,7 +2,8 @@
 
 Rift routes binary messages between Lua callbacks, registered components and
 authenticated QUIC clients. [Cluster peers](clustering.md) exchange live
-subscriptions. Retained streams belong to the proxy that stores them.
+subscriptions. Retained streams can live on one proxy or
+[replicate across a cluster](#replicated-streams).
 
 ## Run a local handler
 
@@ -165,16 +166,26 @@ node or server namespaces. External publication to `rift.events`,
 | Subject | Request fields and result |
 | --- | --- |
 | `rift.network.servers` | Optional `server` filter. Returns backends with group, state, players and capacity |
-| `rift.network.players`, `rift.players.list` | Optional `server` and `prefix`. Returns names, UUIDs, servers, peers and protocols |
+| `rift.network.players`, `rift.players.list` | Optional `server` and `prefix`. Returns names, UUIDs, servers, peers, protocols, public visibility (`listed`) and optional viewer permission (`visible_to`) |
 | `rift.network.player`, `rift.players.get` | `player` or `target` respectively. Returns one player or `null` |
 | `rift.players.names` | Optional `server` and `prefix`. Returns an array of names |
+| `rift.players.lookup` | `target`. Returns one [local directory record](database.md#player-directory), including the last IP address, or `null`. Requires the exact publish grant |
+| `rift.players.search` | Optional `prefix` and `limit` from 1 to 100. Returns recent local directory records. Requires the exact publish grant |
+| `rift.players.set_language` | `target` and `language`, a tag or `null` to follow the client. Returns whether the change was saved. Requires the exact publish grant |
 | `rift.players.message`, `rift.players.kick` | `target` and `text` or `reason`. Returns whether the action was accepted |
 | `rift.players.broadcast` | `text`. Returns local recipient count and also forwards to connected peers |
 | `rift.players.transfer` | `target` and `server`. Returns whether the move was queued |
 | `rift.network.connect` | `player` and `server`. Without `players`, only `server.NAME` may move its own local players |
-| `rift.perms.revision`, `rift.perms.subject.get` | `{}` for local committed revision, or `uuid` for a compiled permission subject |
+| `rift.perms.revision` | `{}` returns the committed revision. `{"watch":true}` returns `revision`, next expiry `expires` (zero if none) and proxy start time `started` |
+| `rift.perms.subject.get` | `uuid` returns compiled player rules. `uuids` accepts 1–16 UUIDs and returns the rules in request order |
+| `rift.perms.groups.get`, `rift.perms.group.get` | `{}` lists group names, display names and weights. Pass `name` to the singular request for a group's compiled rules or `null` |
+| `rift.perms.command` | `line` without `/perms` and local player UUID `actor`. Requires a literal grant and a matching `server.NAME`. Omitting `actor` requires `control`. Returns `accepted`, `revision` and `text` |
+| `rift.perms.context` | `uuid`, `contexts` and optional `ttl_ms` replace [allowlisted player contexts](permissions-backends.md#report-custom-contexts). Requires a literal grant for the current `server.NAME`. Returns `true` |
 | `rift.control.status`, `rift.control.cluster`, `rift.control.plugins` | `{}` for proxy, peer or plugin state |
 | `rift.control.servers`, `rift.control.groups` | `{}` for managed server and group state |
+| `rift.control.templates` | `{}` for local [Git and software installation status](templates.md) |
+| `rift.control.sync` | `source` names a Git checkout. Returns whether the sync was queued |
+| `rift.control.download` | `template` and optional boolean `refresh`. Returns whether the download was queued |
 | `rift.control.maintenance`, `rift.control.drain` | Boolean `enabled`. Drain also requires `backend`. Changes the local proxy |
 | `rift.control.transfer` | `backend` and a `target` or local `connection_id` |
 | `rift.control.start`, `stop`, `restart`, `remove` | Use the `rift.control.` prefix and pass `name` |
@@ -183,13 +194,14 @@ node or server namespaces. External publication to `rift.events`,
 Targets accept names and dashed UUIDs. Text and reasons fit in 2,048 UTF-8
 bytes. Treat network directory access and compiled permissions as privileged
 data. Managed commands and player moves report acceptance, so check the
-resulting state separately.
+resulting state separately. See [backend permission grants](permissions-backends.md#restrict-the-grants)
+and [the Java client guide](network-java.md).
 
 ## Retained streams
 
-Add the following inside a broker with a listener and principals. The parent
-directory must exist. Without `storage_path`, records and cursors live only
-until the process exits.
+For a local queue, add the following inside a broker with a listener and
+principals. The parent directory must exist. Omit `storage_path` for a
+memory-only queue that resets when the process exits.
 
 ```lua
 storage_path = "bus.bin",
@@ -207,8 +219,8 @@ streams = {
 Use STREAM_PUBLISH explicitly. It stores a record without also publishing it
 live. Each stream has its own sequence starting at 1. Its subject list must
 cover the subject, and the same principal grants as live messaging apply.
-Built-in services cannot be stored. Records are local to one broker. Connect
-publishers and consumers of a durable queue to the same proxy.
+Built-in services cannot be stored. Connect publishers and consumers to
+the same proxy for local streams.
 
 Open a consumer with a name, filter, start sequence, acknowledgement wait and
 pending limit. Use start 0 for the oldest available record. The filter must
@@ -216,11 +228,12 @@ fit both the caller's subscription rights and the stream's patterns. Reopen
 with the same settings to resume. Consumers are scoped to the principal name.
 Renaming or reassigning a principal affects ownership of the stored cursors.
 
-FETCH returns immediately. It redelivers expired pending records first and
-then reads newer matching records up to the batch and pending limits.
+FETCH returns the available records without waiting for new ones. It
+redelivers expired pending records first and then reads newer matching
+records up to the batch and pending limits.
 Acknowledge each sequence only after processing it. Out-of-order ACKs are
-allowed. A non-pending sequence produces an error. On restart unacknowledged
-records are immediately eligible for redelivery. Consumers should tolerate
+allowed. A non-pending sequence produces an error. Restarting a local broker
+makes unacknowledged records eligible for redelivery. Consumers should tolerate
 duplicate work. Retention wins over pending acknowledgements. When a byte or
 count limit is reached, the oldest records and their pending entries expire.
 Delete a consumer to reset its cursor and pending deliveries.
@@ -231,7 +244,7 @@ the smaller of the stream and broker byte limits. Each principal can own
 one quarter of a stream's configured consumers, rounded down with a minimum
 of one. Choose a wait of 1–3,600,000 ms and a pending limit of 1–64.
 
-Persistent mode synchronously writes and flushes a checksummed checkpoint
+Local file storage writes and flushes a checksummed checkpoint
 before acknowledging changes. It atomically replaces the file and syncs its
 directory. This favors small queues with modest write rates. A slow disk can
 delay other proxy traffic. The adjacent `.lock` file prevents concurrent use.
@@ -240,6 +253,68 @@ names and compatible limits when restoring. Rift rejects unreadable or corrupt
 checkpoints and disables retained operations after a write failure. Fix the
 storage problem and restart the proxy. `./rift admin bus streams` reports each
 stream's retained bytes, sequence range, consumer count and pending deliveries.
+
+### Replicated streams
+
+To let clients connect through any proxy, configure
+[durable cluster state](clustering.md) and add these fields inside
+`messaging` on **every** member, including witnesses and learners.
+Enable this before bootstrapping the cluster. Omit `messaging.storage_path`.
+Raft stores the records, consumer positions, pending deliveries and
+acknowledgements in each member's `cluster.storage_path`.
+
+```lua
+replicated_streams = true,
+streams = {
+  jobs = {
+    subjects = { "game.tasks.>" },
+    max_messages = 256,
+    max_bytes = 1048576,
+    max_payload_bytes = 65536,
+    max_consumers = 32,
+  },
+},
+```
+
+Use the same stream names, patterns and effective limits on every peer.
+They form part of the cluster identity. An incompatible peer cannot join
+or open an existing store. A peer can replicate these queues without
+configuring a broker listener, certificates or principals under `messaging`.
+The cluster connection still uses mutual TLS. Existing local files are
+independent of the replicated journals.
+
+The receiving proxy authenticates the client. The leader orders each
+operation through Raft and replies after the majority commits it. This
+includes FETCH, so concurrent workers on different peers can share one
+consumer. Every replica checks the grants supplied by the receiving proxy.
+Assign each principal name to the same owner across all brokers. A change
+to a broker's subscription grants can block that caller from fetching,
+acknowledging or deleting an existing consumer.
+
+After an election, pending records are eligible for immediate redelivery.
+A late ACK can still succeed if its sequence remains pending. Earlier ACKs
+survive the election, including ones received out of order. Restarting one
+follower in the same term preserves delivery deadlines. If a reply is lost
+or times out, the operation may already have committed. Include a stable
+job identifier and make handlers safe to run more than once.
+
+At startup the broker listener waits for the cluster's first quorum.
+If the proxy later loses quorum, replicated operations return ERROR and
+local stream statistics may be stale. Use `./rift admin bus streams` to check the
+`replicated` and `unavailable` fields, or monitor
+`rift_bus_streams_replicated` and `rift_bus_streams_unavailable`.
+Each broker allows up to 128 waiting requests within its memory budget.
+The leader stages up to 64 operations and 4 MiB at a time. A client
+operation waits up to the smaller of five seconds and `io_timeout_ms`.
+This includes up to 500 ms for a follower to catch up before submission.
+Live publications continue to use normal subscription delivery.
+
+The [three-proxy test](../tests/cluster_streams.py) exercises concurrent
+consumers, leader failure, a replica catching up from a snapshot, quorum
+loss and a full restart. To measure disk and resident memory on your
+machine, run `build/venv/bin/python tests/cluster_capacity.py --binary ./rift`.
+This [four-proxy test](../tests/cluster_capacity.py) fills all four journals
+and restarts a learner while players hold seats and wait in a queue.
 
 ## Wire protocol
 

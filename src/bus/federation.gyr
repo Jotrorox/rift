@@ -121,6 +121,11 @@ pub fn incoming(packet: &[u8]) -> Result<bool, bytes.Error> {
     }
     let payload = r.rest()
     if payload.len() > LIVE.payload { return Ok(false) }
+    if str.starts_with(subject, DECISION_PREFIX) {
+        let delivered = recipient == DECISION_RECEIVER && reply.len() == 0 && decision_response(subject, payload, principal, false)
+        if delivered { DELIVERED += 1 }
+        return Ok(delivered)
+    }
     for i in 0..USED {
         let interest = &SUBS[i].interest
         if interest.id != recipient || interest.filter.local || !covers(&interest.filter.subject, subject) { continue }
@@ -137,7 +142,9 @@ pub fn incoming(packet: &[u8]) -> Result<bool, bytes.Error> {
 // Reserved target zero carries a trusted peer operation. It is never a
 // subscription and is unreachable via external PUBLISH or REQUEST.
 pub fn send_action(peer: usize, verb: &[u8], target: &[u8], payload: &[u8]) -> bool {
-    if peer >= PEERS || !REMOTE[peer].online || verb.len() > SUBJECT || target.len() > SUBJECT || payload.len() > PAYLOAD { return false }
+    // Internal stream commands and fetch replies include framing and grants
+    // in addition to the user payload. External publish limits are unchanged.
+    if peer >= PEERS || !REMOTE[peer].online || verb.len() > SUBJECT || target.len() > SUBJECT || payload.len() > FRAME_LIMIT { return false }
     let id = store(verb, target, "", payload)
     if id == 0 { return false }
     let sent = forward(peer, 0, id)

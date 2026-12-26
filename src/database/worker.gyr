@@ -1,0 +1,197 @@
+use bytes
+use config
+use database_io as ipc
+use database_io.{Boot, Job, Op, Start}
+use fmt
+use hal.host.Errno
+use os.clock
+use os.env
+use os.file
+use os.process
+use os.sys
+use thread
+
+struct Launch { runner: [u8; ..4096], start: Start, destination: Option<Start>, replace: bool }
+
+fn plan(settings: Settings) -> Option<Launch> {
+    let sibling = match config.worker_path("rift-database") {
+        Some(p) => p,
+        None => {
+            fmt.eprintln("rift: database requires the matching rift-database worker beside the proxy")
+            return None
+        }
+    }
+    var start = Start { settings: settings, check: CHECK_ONLY, source: false, url: [] }
+    if settings.backend != Backend.SQLite {
+        var buf: [u8; 8193] = [0; 8193]
+        let n = env.get(&settings.url_env, &mut buf).unwrap_or(0)
+        if n == 0 || n >= buf.len() {
+            fmt.eprintln("rift: missing or overlong database connection URL in {}", &settings.url_env)
+            return None
+        }
+        start.url.extend(&buf[0..n])
+    }
+    var l = Launch { runner: sibling, start: start, destination: None, replace: false }
+    copy_plan(&mut l)
+    Some(l)
+}
+
+affine struct Session { child: process.Child, feed: file.File, capture: file.File, timeout: u64 }
+
+fn spawn_child(exe: &[u8], timeout_ms: usize) -> Result<Session, Errno> {
+    let process.Pipe { read: input, write: feed } = process.pipe()?
+    let pipes = match process.pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = file.close(input)
+            let _ = file.close(feed)
+            return Err(e)
+        }
+    }
+    let process.Pipe { read: capture, write: output } = pipes
+    var cmd = process.command(exe)
+    process.arg(&mut cmd, "--serve")
+    process.env_clear(&mut cmd)
+    // Terminal interrupts belong to the controller. It stops managed
+    // processes before releasing database ownership.
+    process.new_group(&mut cmd)
+    process.stdin(&mut cmd, &input)
+    process.stdout(&mut cmd, &output)
+    let child: Result<process.Child, Errno> = if sys.set_nonblocking(file.fd(&feed)).is_err() || sys.set_nonblocking(file.fd(&capture)).is_err() {
+        Err(Errno { code: sys.EIO })
+    } else { process.start(&cmd) }
+    let _ = file.close(input)
+    let _ = file.close(output)
+    match child {
+        Ok(c) => Ok(Session { child: c, feed: feed, capture: capture, timeout: timeout_ms as u64 * 1000 }),
+        Err(e) => {
+            let _ = file.close(feed)
+            let _ = file.close(capture)
+            Err(e)
+        }
+    }
+}
+
+// Use pipe I/O directly on Windows too. No shared temporary file,
+// listening socket, command line or child environment carries the URL.
+fn write_all(f: &file.File, data: &[u8], until: u64) -> bool {
+    var n: usize = 0
+    while n < data.len() {
+        match sys_write(file.fd(f), &data[n..data.len()]) {
+            // A nonblocking Windows pipe can accept zero bytes when full.
+            Ok(0) => {
+                if clock.monotonic_us() >= until { return false }
+                clock.sleep(1.ms())
+            }
+            Ok(k) => { n += k }
+            Err(e) => {
+                if e.code != sys.EINTR && e.code != sys.EAGAIN || clock.monotonic_us() >= until { return false }
+                if e.code == sys.EAGAIN { clock.sleep(1.ms()) }
+            }
+        }
+    }
+    true
+}
+
+fn read_all(f: &file.File, buf: &mut [u8], until: u64) -> bool {
+    var n: usize = 0
+    while n < buf.len() {
+        match sys_read(file.fd(f), &mut buf[n..buf.len()]) {
+            Ok(0) => return false,
+            Ok(k) => { n += k }
+            Err(e) => {
+                if e.code != sys.EINTR && e.code != sys.EAGAIN || clock.monotonic_us() >= until { return false }
+                if e.code == sys.EAGAIN { clock.sleep(1.ms()) }
+            }
+        }
+    }
+    true
+}
+
+fn close(s: Session) {
+    let Session { child, feed, capture, timeout: _ } = s
+    // EOF also releases ownership if the controller is killed.
+    let _ = file.close(feed)
+    let _ = file.close(capture)
+    var c = child
+    let until = clock.monotonic_us() + 2000000
+    loop {
+        match process.try_wait(&mut c) {
+            Ok(None) => {}
+            _ => break,
+        }
+        if clock.monotonic_us() >= until { let _ = process.kill(&c, 9); break }
+        clock.sleep(5.ms())
+    }
+    let _ = process.wait(c)
+}
+
+fn begin(s: &Session, start: &Start) -> bool {
+    var buf: [u8; ipc.HELLO] = [0; ipc.HELLO]
+    let n = ipc.pack(start, &mut buf).unwrap_or(0)
+    var header: [u8; 4] = [0; 4]
+    bytes.set_u32be(&mut header, 0, n as u32)
+    // A login may include DNS, connect, TLS, ownership and schema setup.
+    // The worker bounds each database step. This additional deadline also
+    // covers a stalled or mismatched worker that no longer reads its pipe.
+    var until = clock.monotonic_us() + s.timeout * 8 + 3000000
+    if n == 0 || !write_all(&s.feed, &header, until) || !write_all(&s.feed, &buf[0..n], until) { return false }
+    loop {
+        var status: [u8; 1] = [0]
+        if !read_all(&s.capture, &mut status, until) { return false }
+        if status[0] == 1 { return true }
+        if status[0] != 2 { return false }
+        if !start.settings.standby {
+            fmt.eprintln("rift: database already owned by another Rift, set database.standby = true to wait")
+            return false
+        }
+        thread.qput(Boot.Busy)
+        until = clock.monotonic_us() + s.timeout * 5 + 3000000
+    }
+}
+
+fn call(s: &Session, j: Job, input: &[u8], out: &mut [u8; >..<]) -> bool {
+    let until = clock.monotonic_us() + s.timeout + 3000000
+    if !write_all(&s.feed, &ipc.request(j), until) || !write_all(&s.feed, input, until) { return false }
+    var header: [u8; 5] = [0; 5]
+    if !read_all(&s.capture, &mut header, until) { return false }
+    let result = match ipc.result(&header, j.op) { Some(r) => r, None => return false }
+    if !result.ok { return false }
+    var block: [u8; ipc.BLOCK] = [0; ipc.BLOCK]
+    while out.len() < result.size {
+        let n = (result.size - out.len()).min(block.len())
+        if !read_all(&s.capture, &mut block[0..n], until) { return false }
+        out.extend(&block[0..n])
+    }
+    true
+}
+
+#[thread]
+fn worker() {
+    let launch = thread.qget<Launch>()
+    let s = match spawn_child(&launch.runner, launch.start.settings.timeout_ms) {
+        Ok(c) => c,
+        Err(_) => {
+            fmt.eprintln("rift: cannot launch rift-database")
+            thread.qput(Boot.Failed)
+            return
+        }
+    }
+    if !begin(&s, &launch.start) {
+        close(s)
+        thread.qput(Boot.Failed)
+        return
+    }
+    thread.qput(Boot.Ready)
+    var live = true
+    loop {
+        let job = thread.qget<Job>()
+        if job.op == Op.Stop { break }
+        var input: [u8; >..<] = []
+        var out: [u8; >..<] = []
+        receive(job.size, &mut input)
+        if job.op == Op.Copy { live = live && transfer(&s, &launch, &mut input, &mut out) } else { live = live && call(&s, job, &input, &mut out) }
+        reply(job, live, &out)
+    }
+    close(s)
+}

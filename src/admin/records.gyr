@@ -1,5 +1,6 @@
 // Each source revision is named by its contents. A rollback is an ordinary
 // validated replacement, with the same version check as an editor save.
+use cluster
 use config
 use crypto.sha256
 use crypto.hkdf
@@ -138,6 +139,10 @@ fn config_json(out: &mut [u8; >..], id: &[u8]) -> u16 {
     quote(out, &hash(&source))
     out.extend(",\"source\":")
     quote(out, &source)
+    if id.len() == 0 && cluster.distributed() {
+        out.extend(",\"cluster\":")
+        cluster.configuration_json(out)
+    }
     out.push(b'}')
     200
 }
@@ -216,6 +221,17 @@ fn audit_json(out: &mut [u8; >..]) -> u16 {
     }
     out.extend("]}")
     200
+}
+
+// A peer installing a replicated revision also gets a local rollback
+// point. The initiating web editor has already staged its own archive.
+pub fn archive_source(source: &[u8]) -> bool {
+    if SAVING { return true }
+    if STORE.len() == 0 && !init_records(&config.PATH) { return false }
+    let id = hash(source)
+    if file.write_atomic_mode(&source_path(&id), source, 0x180).is_err() { return false }
+    retain(Revision { id: id, time: clock.realtime_ns(), bytes: source.len() as u64 }, true)
+    true
 }
 
 fn matches_revision(header: &[u8], id: &[u8]) -> bool {

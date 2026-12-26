@@ -132,7 +132,7 @@ or certificate file.
 | Routes, unmanaged backend addresses, access settings, limits, Lua hooks and plugins | Reload. Existing sockets stay connected. A route change alone does not move players. |
 | Web grants, operator token variable names and renewed TLS files | Reload. The running process must already have the new variables. |
 | Gameplay, admin, web, status or metrics listening addresses, or switching web TLS on or off | Restart. |
-| Online authentication mode, removing a backend, managed server definitions, managed state or backup policy | Restart. |
+| Online authentication mode, removing a backend, managed server definitions, managed state, database, template sources, software or backup policy | Restart. |
 | Wasm component declarations, messaging or cluster settings, replicated permission or capacity rules shared by peers | Plan a coordinated restart of affected processes. |
 
 ## Recover from a backend failure
@@ -172,8 +172,10 @@ update to finish first. See [plugins](plugins.md) for the worker lifecycle.
 
 ## Operate several proxies
 
-`status`, `players`, `maintenance`, `drain`, `reload` and `shutdown` operate
-on the local proxy. Publish configuration changes to each intended host.
+`status`, `players`, `maintenance`, `drain` and `shutdown` operate
+on the local proxy. A reload is local by default. When
+[shared configuration](cluster-configuration.md) is enabled, reloading
+an edited main file proposes its contents to every member.
 For [cluster](clustering.md) operations, use `rift admin cluster` for peers
 and quorum, `rift admin cluster players` for remote players and
 `rift admin cluster transfer Alice lobby` for a network transfer.

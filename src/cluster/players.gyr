@@ -39,13 +39,13 @@ pub fn remote(index: usize) -> Option<Remote> {
 pub fn remote_count(backend: &[u8]) -> usize {
     if backend.len() == 0 { return count() }
     var n: usize = 0
-    for i in 0..REMOTE.len() { if str.eq(&REMOTE[i].backend, backend) { n += 1 } }
+    for i in 0..REMOTE.len() { if equal_bytes(&REMOTE[i].backend, backend) { n += 1 } }
     n
 }
 
 pub fn names(backend: &[u8], out: &mut [u8; >..]) {
     for i in 0..REMOTE.len() {
-        if backend.len() != 0 && !str.eq(&REMOTE[i].backend, backend) { continue }
+        if backend.len() != 0 && !equal_bytes(&REMOTE[i].backend, backend) { continue }
         if out.len() > 0 { out.extend(", ") }
         out.extend(&REMOTE[i].name)
     }
@@ -128,18 +128,18 @@ fn replace_players(peer: usize, body: &[u8]) -> Result<(), bytes.Error> {
 }
 
 pub fn action(verb: &[u8], target: &[u8], argument: &[u8]) -> bool {
-    if str.eq(verb, "message") && str.eq(target, "ALL") && argument.len() <= 2048 {
+    if equal_bytes(verb, "message") && equal_bytes(target, "ALL") && argument.len() <= 2048 {
         var sent = false
         for i in 0..LIVE.members.len() {
             if bus.send_action(i, "broadcast", "", argument) { sent = true }
         }
         return sent
     }
-    if str.eq(verb, "packet") || str.eq(verb, "backend") || str.eq(verb, "disconnect") {
+    if equal_bytes(verb, "packet") || equal_bytes(verb, "backend") || equal_bytes(verb, "disconnect") {
         if argument.len() == 0 || argument.len() > 32800 { return false }
-    } else if str.eq(verb, "message") || str.eq(verb, "kick") {
+    } else if equal_bytes(verb, "message") || equal_bytes(verb, "kick") {
         if argument.len() > 2048 { return false }
-    } else if !str.eq(verb, "transfer") || argument.len() > 32 || argument.len() == 0 { return false }
+    } else if !equal_bytes(verb, "transfer") || argument.len() > 32 || argument.len() == 0 { return false }
     let i = match lookup(target) { Some(x) => x, None => return false }
     // Connection IDs restart at one after a process restart. Matching
     // both the process epoch and session prevents late actions on a relog.
@@ -156,9 +156,15 @@ fn deliver_action(peer: usize, body: &[u8]) -> Result<bool, bytes.Error> {
     let key = bus.read_string(&mut r)?
     if bus.read_string(&mut r)?.len() != 0 { return Err(bytes.Error.Tag) }
     let data = r.rest()
-    if str.eq(verb, "admission") { return Ok(stage_batch(LIVE.members[peer].id, data)) }
-    if str.eq(verb, "propose") { return Ok(enqueue(key, data)) }
-    if str.eq(verb, "broadcast") && key.len() == 0 && data.len() <= 2048 {
+    if equal_bytes(verb, "membership") { return Ok(receive_membership(peer, key, data)) }
+    if equal_bytes(verb, "campaign") { return Ok(receive_handoff(peer, data)) }
+    if equal_bytes(verb, "admission") { return Ok(stage_batch(LIVE.members[peer].id, data)) }
+    if str.starts_with(verb, "config.") { return Ok(deployment_action(peer, verb, key, data)) }
+    if equal_bytes(verb, "propose") { return Ok(enqueue(key, data)) }
+    if equal_bytes(verb, "lua.lease") { return Ok(stage_lease(LIVE.members[peer].id, key, data)) }
+    if equal_bytes(verb, "stream") { return Ok(forwarded_stream(LIVE.members[peer].id, key, data)) }
+    if equal_bytes(verb, "stream.reply") { return Ok(bus.stream_response(LIVE.members[peer].id, key, data)) }
+    if equal_bytes(verb, "broadcast") && key.len() == 0 && data.len() <= 2048 {
         let _ = players.broadcast(data)
         return Ok(true)
     }
@@ -168,12 +174,12 @@ fn deliver_action(peer: usize, body: &[u8]) -> Result<bool, bytes.Error> {
     for i in 0..16 { uuid[i] = key[16 + i] }
     let slot = match players.find(&auth.dashed(&uuid)) { Some(x) => x, None => return Ok(false) }
     if !players.SLOTS[slot].joined || players.SLOTS[slot].id != bytes.get_u64be(key, 8) { return Ok(false) }
-    if str.eq(verb, "message") { return Ok(players.send(slot, data)) }
-    if str.eq(verb, "kick") { return Ok(players.kick(slot, data)) }
-    if str.eq(verb, "disconnect") { return Ok(players.kick_packet(slot, data)) }
-    if str.eq(verb, "packet") { return Ok(players.packet(slot, false, data)) }
-    if str.eq(verb, "backend") { return Ok(players.packet(slot, true, data)) }
-    if str.eq(verb, "transfer") {
+    if equal_bytes(verb, "message") { return Ok(players.send(slot, data)) }
+    if equal_bytes(verb, "kick") { return Ok(players.kick(slot, data)) }
+    if equal_bytes(verb, "disconnect") { return Ok(players.kick_packet(slot, data)) }
+    if equal_bytes(verb, "packet") { return Ok(players.packet(slot, false, data)) }
+    if equal_bytes(verb, "backend") { return Ok(players.packet(slot, true, data)) }
+    if equal_bytes(verb, "transfer") {
         let back = match config.backend(data) { Some(x) => x, None => return Ok(false) }
         return Ok(control.available(back) && players.move_to(slot, back))
     }

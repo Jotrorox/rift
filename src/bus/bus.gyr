@@ -41,6 +41,14 @@ fn publish_as(subject: &[u8], payload: &[u8], reply: &[u8], principal: &[u8]) ->
     if !valid_subject(subject, false) || payload.len() > LIVE.payload || principal.len() > NAME ||
         (reply.len() > 0 && !valid_subject(reply, false)) { return None }
     PUBLISHED += 1
+    // Decision replies have a single private destination. In particular a
+    // broad inbox subscription must never see another service's verdict.
+    if str.starts_with(subject, DECISION_PREFIX) {
+        if reply.len() != 0 { return None }
+        let accepted = decision_response(subject, payload, principal, true)
+        if accepted { DELIVERED += 1 }
+        return Some(if accepted { 1 } else { 0 })
+    }
     if USED == 0 && CONNECTED == 0 { return Some(0) }
     var choices: [Choice; ..CHOICES] = []
     for i in 0..USED {
@@ -72,6 +80,8 @@ fn publish_as(subject: &[u8], payload: &[u8], reply: &[u8], principal: &[u8]) ->
     }
     release(id)
     DELIVERED += count as u64
+    // A matched but saturated queue is overload, not a missing responder.
+    if count == 0 && str.starts_with(reply, DECISION_PREFIX) { return None }
     Some(count)
 }
 

@@ -1,0 +1,203 @@
+// Optional remote lifecycle controls. The peer protocol accepts a fixed
+// operation code for a matching contract, never arbitrary command text.
+// Exactly one request may be outstanding per slot. If a reply is lost,
+// report uncertainty and require a new operator decision before retrying.
+use config
+use control
+use fmt
+
+const OP_CREATE: u8 = 1
+const OP_REMOVE: u8 = 2
+const OP_START: u8 = 3
+const OP_STOP: u8 = 4
+const OP_RESTART: u8 = 5
+const OP_PAUSE: u8 = 6
+pub const OP_RESUME: u8 = 7
+
+enum OperationOutcome { Idle, Queued, Sent, Accepted, Refused, Cancelled, Unknown }
+struct Operation { code: u8, outcome: OperationOutcome, sequence: u64 }
+const IDLE_OP: Operation = Operation { code: 0, outcome: OperationOutcome.Idle, sequence: 0 }
+static var OP_SEQUENCE: u64 = 0
+
+pub fn can_control(i: usize) -> bool {
+    if !distributed(i) { return false }
+    if owns(i) { return true }
+    remote_status(i) > UNEXPORTED && REMOTE[i].control
+}
+
+fn possible(i: usize) -> bool {
+    if CLOSING || !control.READY || control.DRAINING || !can_control(i) { return false }
+    REMOTE[i].op.outcome != OperationOutcome.Queued && REMOTE[i].op.outcome != OperationOutcome.Sent
+}
+
+fn queue_operation(i: usize, code: u8) {
+    OP_SEQUENCE += 1
+    REMOTE[i].op = Operation { code: code, outcome: OperationOutcome.Queued, sequence: OP_SEQUENCE }
+    let _ = changed(i)
+}
+
+pub fn send_operation(i: usize) -> u8 {
+    if REMOTE[i].op.outcome != OperationOutcome.Queued { return 0 }
+    if !can_control(i) || CLOSING || control.DRAINING { REMOTE[i].op.outcome = OperationOutcome.Cancelled; return 0 }
+    REMOTE[i].op.outcome = OperationOutcome.Sent
+    REMOTE[i].op.code
+}
+
+fn complete_operation(i: usize, result: u8) {
+    if REMOTE[i].op.outcome != OperationOutcome.Sent { return }
+    REMOTE[i].op.outcome = if result == 1 { OperationOutcome.Accepted } else { OperationOutcome.Refused }
+}
+
+fn abandon_operation(i: usize) {
+    if REMOTE[i].op.outcome == OperationOutcome.Queued { REMOTE[i].op.outcome = OperationOutcome.Cancelled }
+    if REMOTE[i].op.outcome == OperationOutcome.Sent { REMOTE[i].op.outcome = OperationOutcome.Unknown }
+}
+
+pub fn operation_name(i: usize) -> &[u8] {
+    match REMOTE[i].op.code {
+        OP_CREATE => "create",
+        OP_REMOVE => "remove",
+        OP_START => "start",
+        OP_STOP => "stop",
+        OP_RESTART => "restart",
+        OP_PAUSE => "group stop",
+        OP_RESUME => "group start",
+        _ => "",
+    }
+}
+
+pub fn operation_status(i: usize) -> &[u8] {
+    match REMOTE[i].op.outcome {
+        OperationOutcome.Idle => "idle",
+        OperationOutcome.Queued => "queued",
+        OperationOutcome.Sent => "sent",
+        OperationOutcome.Accepted => "accepted",
+        OperationOutcome.Refused => "refused",
+        OperationOutcome.Cancelled => "cancelled",
+        OperationOutcome.Unknown => "unknown",
+    }
+}
+
+// Apply owner-side rules again when the request actually arrives. A
+// stale snapshot cannot remove an occupied game or disturb a backup.
+pub fn apply_operation(i: usize, code: u8) -> bool {
+    if !distributed(i) || !owns(i) || !EXPORTED[i] || CLOSING || control.DRAINING || !control.READY || OWNER == i { return false }
+    var out: [u8; >..] = []
+    let g = LIVE[i].group
+    if code == OP_PAUSE || code == OP_RESUME {
+        return group_action(g, if code == OP_PAUSE { "stop" } else { "start" }, &mut out)
+    }
+    if code == OP_CREATE {
+        let status = service_status(i)
+        return (status == UNUSED || status == VACANT) && register(i, g.scale)
+    }
+    let verb = match code {
+        OP_REMOVE => "remove",
+        OP_START => "start",
+        OP_STOP => "stop",
+        OP_RESTART => "restart",
+        _ => return false,
+    }
+    member_action(i, verb, "", &mut out)
+}
+
+fn remote_action(i: usize, verb: &[u8], out: &mut [u8; >..]) -> bool {
+    let code = match verb {
+        "start" => OP_START,
+        "stop" => OP_STOP,
+        "restart" => OP_RESTART,
+        "remove" => OP_REMOVE,
+        _ => return reject(out, "Use the game owner for this operation."),
+    }
+    if !possible(i) { return reject(out, "Owner unavailable, control not granted or another operation is pending.") }
+    if !slot_active(i) { return reject(out, "Instance is not registered.") }
+    if (code == OP_START || code == OP_RESTART) && slot_paused(i) { return reject(out, "Group is stopped.") }
+    if code != OP_START && total_demand(i).reservations > 0 { return reject(out, "Server has players or pending connections.") }
+    queue_operation(i, code)
+    fmt.push(out, "Requested {} {} on {}.", verb, &config.BACKENDS[i].name, &LIVE[i].place.owner)
+    true
+}
+
+fn create_on(g: Group, host: &[u8], out: &mut [u8; >..]) -> bool {
+    var excluded: u64 = 0
+    for j in g.first..g.first + g.slots {
+        if !possible(j) || host.len() > 0 && !config.equal(host, &LIVE[j].place.owner) { excluded |= 1 << (j as u64) }
+    }
+    let i = match choose_open(g, excluded, true) {
+        Some(i) => i,
+        None => return reject(out, "No free instance on a reachable host with control granted."),
+    }
+    if owns(i) {
+        if !register(i, g.scale) { return reject(out, "Could not register the instance.") }
+        fmt.push(out, "Created {} on {}.", &LIVE[i].name, &LIVE[i].address)
+    } else {
+        queue_operation(i, OP_CREATE)
+        fmt.push(out, "Requested creation of {} on {}.", &config.BACKENDS[i].name, &LIVE[i].place.owner)
+    }
+    true
+}
+
+// Preflight the complete fan-out before changing any host. Each response
+// describes one owner independently. A later disconnect can still leave
+// a partial drain, so accepting this request never implies completion.
+fn group_on(g: Group, action: &[u8], host: &[u8], out: &mut [u8; >..]) -> bool {
+    let code = match action {
+        "start" => OP_RESUME,
+        "stop" => OP_PAUSE,
+        _ => return reject(out, "Use group start|stop NAME [PEER]."),
+    }
+    var targets: [usize; 9] = [config.NONE; 9]
+    var count: usize = 0
+    for j in g.first..g.first + g.slots {
+        if host.len() > 0 && !config.equal(host, &LIVE[j].place.owner) { continue }
+        if !possible(j) { return reject(out, "Owner unavailable, control not granted or another operation is pending. Select a single host with group start|stop NAME PEER.") }
+        let route = REMOTE[j].route
+        if targets[route] == config.NONE { targets[route] = j; count += 1 }
+    }
+    if count == 0 { return reject(out, "No such group host.") }
+    if targets[0] != config.NONE && !group_action(g, action, out) { return false }
+    for k in 1..targets.len() {
+        if targets[k] != config.NONE { queue_operation(targets[k], code) }
+    }
+    if targets[0] != config.NONE { out.push(b' ') }
+    fmt.push(out, "Requested group {} on {} host(s).", action, count)
+    true
+}
+
+// Keep host state visible even for a sleeping pool with zero registered
+// instances. An operator with server privileges can check a request's
+// receipt here without needing permission to inspect the whole cluster.
+fn group_hosts(g: Group, out: &mut [u8; >..]) {
+    out.extend("\"hosts\":[")
+    var seen: [bool; 9] = [false; 9]
+    var comma = false
+    for i in g.first..g.first + g.slots {
+        let peer = REMOTE[i].route
+        if seen[peer] { continue }
+        seen[peer] = true
+        if comma { out.push(b',') }
+        comma = true
+        var latest = i
+        var count: usize = 0
+        var active: usize = 0
+        var controllable = true
+        var create = false
+        for j in i..g.first + g.slots {
+            if REMOTE[j].route != peer { continue }
+            count += 1
+            if slot_active(j) { active += 1 }
+            if REMOTE[j].op.sequence > REMOTE[latest].op.sequence { latest = j }
+            if !possible(j) { controllable = false; continue }
+            let status = service_status(j)
+            if status == UNUSED || status == VACANT { create = true }
+        }
+        let reachable = owns(i) || remote_status(i) > UNEXPORTED
+        let usage = owner_usage(i)
+        fmt.push(out, "{{\"peer\":\"{}\",\"active\":{},\"slots\":{},\"reachable\":{},", &LIVE[i].place.owner, active, count, reachable)
+        fmt.push(out, "\"allocated_instances\":{},\"allocated_mb\":{},\"instance_limit\":{},\"memory_limit_mb\":{},",
+            usage.instances, usage.allocated_mb, usage.instance_limit, usage.memory_limit_mb)
+        fmt.push(out, "\"paused\":{},\"can_control\":{},\"can_create\":{},", slot_paused(i), controllable, create)
+        fmt.push(out, "\"operation\":\"{}\",\"result\":\"{}\"}}", operation_name(latest), operation_status(latest))
+    }
+    out.extend("],")
+}

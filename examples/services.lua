@@ -6,9 +6,14 @@ return {
     routes = { games = "arena" },
     managed_state = "state/instances.json",
 
+    -- For a shared Git repository, configure template_sources and set
+    -- source = "network" below. See docs/templates.md for path rules.
+    -- template_sources = { network = { git = "ssh://git@git.example.org/team/servers.git", ref = "main" } },
     templates = {
         match = {
             server_jar = "assets/server.jar",
+            -- To download a jar, replace server_jar with the following.
+            -- software = { type = "paper", version = "1.21.8" },
             directory = "assets/seed",
             -- plugins = { "assets/plugins" },
             -- map = "assets/world",

@@ -1,0 +1,282 @@
+# Permissions on Paper and Pumpkin
+
+The Gyr proxy owns the [permission store](permissions.md). RiftPerms on
+Paper and the native Pumpkin plugin fetch ranked rules over
+[QUIC messaging](messaging.md#connect-a-client) and evaluate them locally.
+Both include the backend name, its optional service group, world, dimension
+and game mode in each check. By default, custom context calculators only
+affect the local backend. You can share selected keys with the proxy.
+
+## Connect a backend
+
+1. Configure [profile forwarding](authentication.md) so the proxy and game
+   server use the same UUID. Pumpkin's offline UUIDs differ from Rift's.
+   Restrict the backend port to the proxy.
+2. Enable the messaging listener with a certificate whose SAN matches the
+   name the backend will verify. Give each backend a separate token and
+   principal. For example, add this entry to `messaging.principals` for a
+   backend named `lobby`.
+
+   ```lua
+   {
+     name = "server.lobby",
+     token_env = "RIFT_LOBBY_TOKEN",
+     publish = {
+       "rift.perms.revision", "rift.perms.subject.get",
+       "rift.perms.groups.get", "rift.perms.group.get",
+       "rift.perms.command",
+     },
+   },
+   ```
+
+3. Set `RIFT_LOBBY_TOKEN` in the proxy environment and supply the same secret
+   as `RIFT_BUS_TOKEN` to this backend. Use a high-entropy secret, for example
+   the output of `openssl rand -hex 32`. Install the issuing CA's public PEM
+   file on the backend. Keep the private key on the proxy.
+4. Configure the plugin or set the corresponding backend environment variables.
+   Explicit settings take precedence. Relative CA paths resolve from the
+   plugin's data directory. An absolute path works for either plugin.
+
+| Backend variable | Paper setting | Pumpkin setting | Example |
+| --- | --- | --- | --- |
+| `RIFT_SERVER_NAME` | `server` | `server` | `lobby` |
+| `RIFT_SERVER_GROUP` | `group` | `group` | `lobbies` (optional) |
+| `RIFT_BUS_ADDRESS` | `bus.address` | `address` | `127.0.0.1:7443` |
+| `RIFT_BUS_SERVER_NAME` | `bus.server_name` | `server_name` | `rift.internal` (defaults to the host) |
+| `RIFT_BUS_CERT` | `bus.certificate` | `ca` | `/srv/lobby/ca.pem` |
+| `RIFT_BUS_TOKEN` | `bus.token_env` | `token_env` | The setting names the variable containing the secret |
+
+[Managed servers](managed-servers.md) receive their name and group from
+Rift. Supply the connection settings and secret separately in the backend's
+launch environment. The supervisor clears the proxy environment.
+
+### Restrict the grants
+
+- The first two grants enable player checks. They expose compiled rules for
+  any UUID. Only give them to trusted backends.
+- `rift.perms.groups.get` provides group weights for the Paper tab list and
+  the Vault group directory. `rift.perms.group.get` lets Vault read group
+  rules and metadata.
+- Omit `rift.perms.command` on read-only deployments. This subject requires
+  a literal grant. A wildcard grant never enables it. A `server.NAME`
+  principal may only act for a player currently on that backend at the
+  receiving proxy. The proxy checks the player's verb and escalation grants.
+  The proxy handles `/perms` itself. The backend alias `/rp` goes through
+  the command service.
+- Commands without a player require **both** `control = true` and the literal
+  command grant. This gives console-level permission management to the token
+  holder. Reserve it for trusted automation, or a backend that must support
+  Vault writes or backend-console commands. The proxy records `bus:NAME` as
+  the actor. Remote commands cannot import or export files.
+- For player transfers, directories and messaging from Java plugins, see
+  [the Java client guide](network-java.md).
+
+## Report custom contexts
+
+For example, a backend can tell the proxy that a player is inside the spawn
+region. A rule can then grant access to another server from that region.
+Only trust a backend to report values it is allowed to decide.
+
+1. List up to 32 distinct calculator keys in the proxy's `permissions`
+   table. Grant `rift.perms.context` literally to the matching `server.NAME`
+   principal. A wildcard or `control = true` alone cannot grant this action.
+
+   ```lua
+   permissions = {
+       report_contexts = { "region", "tag" },
+       groups = {
+           default = { permissions = {
+               ["workshop.enter"] = { value = true, contexts = { region = "spawn" } },
+           } },
+       },
+       access = { workshop = { permission = "workshop.enter" } },
+   },
+   ```
+
+2. Set `report_contexts: [region, tag]` in RiftPerms' YAML, or
+   `report_contexts = ["region", "tag"]` in Pumpkin's TOML. Both lists
+   default to empty. Register a [Java calculator](network-java.md#local-permissions-and-contexts)
+   or a [Pumpkin calculator](../adapters/pumpkin/examples/regions.rs).
+   The adapters recalculate and send a replacement approximately every four
+   seconds while the player is online. Each report expires after 12 seconds.
+
+The proxy accepts reports only for a currently attached local player's UUID.
+A switch, disconnect or allowlist change invalidates the report. Values
+stay in memory on the receiving node. Expired values stop matching even
+when the backend is offline. Use a positive rule to grant access so losing
+the report also removes access. The keys `server`, `group`, `world`,
+`dimension` and `gamemode` are reserved.
+
+Other clients can request `rift.perms.context` with a body such as
+`{"uuid":"…","contexts":{"region":"spawn","tag":["event","red"]},"ttl_ms":12000}`.
+The optional TTL accepts 500–15,000 ms. A report contains at most 16 pairs
+and 192 UTF-8 bytes in the sorted, space-separated `key=value` form. An
+empty object clears it immediately. Invalid reports leave the previous
+values and their original deadline unchanged.
+
+## Paper
+
+Build from the source distribution with JDK 21.
+
+```sh
+(cd java && ./gradlew build)
+```
+
+Copy `java/paper/build/libs/RiftPerms-<version>.jar` into `plugins/`. Use the
+shaded jar with that exact filename. Start or restart Paper. The plugin
+writes [config.yml](../java/paper/src/main/resources/config.yml) to
+`plugins/RiftPerms/`. It targets the Paper 1.21 API and uses entity
+schedulers for player updates. Avoid installing multiple plugins that
+replace a player's permissible.
+
+RiftPerms loads the snapshot during pre-login and installs a Bukkit
+permissible at the earliest join priority. Paper's reconfiguration APIs
+remain available. Bukkit attachments and
+their child grants take precedence. Otherwise a matching Rift rule decides
+the check. An undefined node falls back to the Bukkit default. If Paper
+changes its internal permissible field and injection fails, the plugin logs
+the error and Bukkit retains its own behavior for that player.
+
+### Optional Paper features
+
+- Enable `chat.enabled` to format chat. The format accepts `{name}`,
+  `{display_name}`, `{group}`, `{prefix}`, `{suffix}` and `{message}`. Grant
+  `rift.chat.color` to let a player use legacy color codes in their message.
+  Enable `tab.enabled` for player list names and `tab.sort` for ordering by
+  primary group weight on Paper 1.21.2 or newer.
+- With PlaceholderAPI installed, `placeholders` enables `%rift_prefix%`,
+  `%rift_suffix%`, `%rift_primary_group%`, `%rift_meta_title%`,
+  `%rift_has_permission_build.place%` and `%rift_in_group_builder%`. Replace
+  the key, node or group in the last three examples. Expansion reads are local.
+- With Vault installed, `vault.enabled` registers its Permission and Chat
+  providers. Vault's API is synchronous. Group lookups, uncached offline
+  players and writes can wait up to the configured request timeout. Writes
+  default to off. To enable them, configure the console grant above and
+  `vault.writes: true`. A world-specific write has both server and world
+  contexts. A write without a world is global. Prefix and suffix changes
+  use `vault.decoration_priority` (default 100). Clearing the value removes
+  only that priority. Check the proxy's committed revision before retrying
+  a timed-out write.
+
+## Pumpkin
+
+Native Rust plugins share the server's types. Build both on the same host
+with the same Rust compiler, target, matching features and source revision.
+The [adapter manifest](../adapters/pumpkin/Cargo.toml) pins Pumpkin
+`ae36c3a56059a82147cf52ffd55bf6e256f81107`. The independent binary used
+by the proxy's protocol tests comes from another revision. Use a separate
+matching build for the plugin. These commands assume that the pinned
+Pumpkin source is available at `../Pumpkin`. The integration test uses
+Rust 1.100.0.
+
+```sh
+cargo build --locked --release --manifest-path ../Pumpkin/Cargo.toml -p pumpkin
+cargo build --locked --release --manifest-path adapters/pumpkin/Cargo.toml
+```
+
+Install `adapters/pumpkin/target/release/librift_permissions_pumpkin.so`
+in the matching server's `plugins/` directory. macOS uses the `.dylib`
+extension. Windows uses `rift_permissions_pumpkin.dll`. Restart the server
+with plugins enabled. The adapter reads
+`plugins/data/rift-permissions-pumpkin/config.toml` or the environment
+above. With no address configured, the first run creates a template.
+
+Configure matching Velocity forwarding in `pumpkin.toml`. Use the value of
+Rift's forwarding secret in the protected backend configuration.
+
+```toml
+[plugins]
+enabled = true
+
+[networking.proxy]
+enabled = true
+
+[networking.proxy.velocity]
+enabled = true
+secret = "<shared forwarding secret>"
+```
+
+The adapter overrides Pumpkin's player permission event for defined
+answers. Otherwise Pumpkin keeps its default. The local permission
+`rift:perms` controls access to the backend command and defaults to operator
+level three. Players still need the corresponding `rift.perms.*` grants
+on the proxy.
+
+### Use the service from another Pumpkin plugin
+
+Depend on the adapter with `default-features = false` and
+`features = ["pumpkin-api"]`. This omits the plugin entry point. Look up
+the service after the provider has loaded.
+
+```rust
+use rift_permissions_pumpkin::service;
+
+if let Some(perms) = service(context).await {
+    let allowed = perms.check_player(player, "build.place").unwrap_or(false);
+    let groups = perms.groups_player(player);
+    let meta = perms.meta_player(player);
+}
+```
+
+The service also exposes `revision`, `is_available`, `subject`, `contexts`,
+`add_context_calculator` and `command`. Keep the calculator handle alive
+while registered. Callbacks run during checks and must be fast and thread-safe.
+Building without either feature gives a standalone asynchronous QUIC client.
+
+## Refresh and outages
+
+Both plugins prefetch a snapshot at login, wait up to `join_timeout_ms`
+(default 2,000), and track the player until departure. Unfinished logins
+expire after a minute. A background worker checks for revision, expiry and
+proxy restart changes every second. It fetches up to 16 subjects per
+request and splits oversized batches. A subject that cannot fit on its own
+is denied. Set `messaging.max_payload_bytes` large enough for the largest
+compiled subject. The default request timeout is 5,000 ms.
+
+The default `offline_policy = "deny"` denies checks with no usable snapshot.
+`last_snapshot` keeps previously loaded rules in memory while offline. It
+still honors absolute expiry times, but it can miss revocations until the
+connection recovers. Neither plugin persists snapshots to disk. A successful
+write response indicates acceptance. In a replicated store a change can
+still be pending. Review the committed revision and audit log.
+
+## Verify the integrations
+
+Build the proxy and Java jars first. Install the [QUIC test dependencies](development.md).
+The following commands exercise both Java jars and the standalone Pumpkin
+client. They use ephemeral certificates, loopback backends and a temporary proxy.
+
+```sh
+cargo test --locked --manifest-path adapters/pumpkin/Cargo.toml
+cargo build --locked --manifest-path adapters/pumpkin/Cargo.toml --no-default-features --example probe
+python3 tests/permissions_backends.py --binary ./rift --java \
+  --pumpkin adapters/pumpkin/target/debug/examples/probe
+```
+
+To test the shaded plugin against Paper 26.3, use a JDK 25 or newer and
+an existing Paper runtime containing `server.jar`, `libraries/`, `versions/`,
+`cache/` and an accepted `eula.txt`. The test copies those files to a
+temporary directory, starts a loopback world and uses a separate Bukkit
+plugin to check forwarded identities, contexts and live permission edits.
+It leaves the source server and its worlds unchanged.
+
+```sh
+python3 tests/permissions_paper.py --binary ./rift \
+  --server-dir /path/to/configured-paper \
+  --plugin "java/paper/build/libs/RiftPerms-$(cat VERSION).jar"
+```
+
+For the native Pumpkin test pass the matching server executable and plugin library.
+The optional `regions` example is a second native plugin. It uses the service
+to report `region=spawn` within 128 blocks of the world spawn. The test starts
+a temporary world and verifies a forwarded login, a custom calculator,
+proxy reports, command access, revocation and restoration on the same connection.
+
+```sh
+cargo build --locked --release --manifest-path adapters/pumpkin/Cargo.toml \
+  --no-default-features --features pumpkin-api --example regions
+python3 tests/permissions_pumpkin.py --binary ./rift \
+  --server ../Pumpkin/target/release/pumpkin \
+  --plugin adapters/pumpkin/target/release/librift_permissions_pumpkin.so \
+  --regions adapters/pumpkin/target/release/examples/libregions.so
+```
