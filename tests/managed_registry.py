@@ -182,6 +182,18 @@ def slot_limit(binary, root):
     print("ok 512 groups validate and a full 512-slot pool recovers a replacement on restart", flush=True)
 
 
+def backend_metrics(proxy):
+    out = {}
+    for sample in proxy.request(endpoint="/api/metrics.json")["samples"]:
+        metric = sample["metric"]
+        if metric.startswith("rift_backend_") and "backend" in sample["labels"]:
+            series = out.setdefault(metric.removeprefix("rift_backend_"), {})
+            name = sample["labels"]["backend"]
+            assert name not in series, sample
+            series[name] = sample["value"]
+    return out
+
+
 def exact_transfer(binary, root):
     base = free_range(5)
     spec = f"""authentication={{allow_offline_hooks=true}},
@@ -234,6 +246,11 @@ end})
                 player.command("server arena-3" if player is one else "visit arena-3")
                 player.moved()
                 assert player.where() == "arena-3"
+            metrics = backend_metrics(proxy)
+            assert metrics["players"] == {"lobby": 1, "arena-3": 2, "arena-4": 0}
+            for metric in ("capacity", "healthy", "draining"):
+                assert metrics[metric].keys() == metrics["players"].keys()
+            assert metrics["waiting"] == {"lobby": 0, "arena": 0}
             expected = ("before:One:lobby:arena-3|after:One:lobby:arena-3:true|"
                         "before:Two:lobby:arena-3|after:Two:lobby:arena-3:true|")
             one.command("server arena-3")
@@ -281,6 +298,9 @@ end})
             assert two.where() == "arena-3"
         with proxy.running():
             proxy.request("remove arena-3")
+            metrics = backend_metrics(proxy)
+            assert metrics["players"] == {"lobby": 0, "arena-4": 0}
+            assert metrics["waiting"] == {"lobby": 0, "arena": 0}
             with closing(proxy.player("Four")) as four:
                 proxy.request("transfer Four arena-3", success=False)
                 proxy.request("transfer Four arena")

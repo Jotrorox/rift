@@ -9,7 +9,11 @@ use policy
 use str
 use str.utf8
 
-const KEYS: usize = 128
+// Custom values must never consume the space for maintenance or drains.
+// Each slot can have both a stable group alias and a numbered occupant.
+const SHARED_KEYS: usize = 128
+const CONTROL_KEYS: usize = 1 + 2 * config.MAX_BACKENDS
+const KEYS: usize = SHARED_KEYS + CONTROL_KEYS
 const VALUE: usize = 1024
 const CHANGE: usize = VALUE + 69
 const ASSIGN: u8 = 1
@@ -61,7 +65,9 @@ fn valid_change(key: &[u8], value: &[u8]) -> bool {
     if !bus.valid_name(key) || !utf8.valid(value) || value.len() > VALUE { return false }
     if str.starts_with(key, "control.") {
         if equal_bytes(key, "control.maintenance") { return equal_bytes(value, "on") || equal_bytes(value, "off") }
-        return str.starts_with(key, "control.cordon.") && key.len() > 15 && cordon_generation(value).is_some()
+        if key.len() <= 15 { return false }
+        let id = match cordon_generation(value) { Some(v) => v, None => return false }
+        return str.starts_with(key, "control.cordon.") || id != 0 && str.starts_with(key, "control.member.")
     }
     true
 }
@@ -87,10 +93,21 @@ fn command_string(out: &mut [u8; ..CHANGE], value: &[u8]) {
     out.extend(value)
 }
 
+fn key_room(key: &[u8], pending: usize) -> bool {
+    let operator = str.starts_with(key, "control.")
+    let limit = if operator { CONTROL_KEYS } else { SHARED_KEYS }
+    if IMAGE.entries.len() + pending < limit { return true }
+    var used: usize = 0
+    for row in &IMAGE.entries {
+        if str.starts_with(&row.key, "control.") == operator { used += 1 }
+    }
+    used + pending < limit
+}
+
 fn enqueue(key: &[u8], value: &[u8]) -> bool {
     if LIVE.store.len() == 0 || LEADER != LIVE.id || !recent_quorum() || REQUESTS.len() == 64 || !valid_change(key, value) { return false }
     // Reserve room conservatively for other queued insertions.
-    if value.len() != 0 && IMAGE.entries.len() + REQUESTS.len() >= KEYS && get(key).is_none() { return false }
+    if value.len() != 0 && !key_room(key, REQUESTS.len()) && get(key).is_none() { return false }
     var entry: [u8; ..CHANGE] = []
     entry.push(ASSIGN)
     command_string(&mut entry, key)
@@ -102,10 +119,12 @@ fn enqueue(key: &[u8], value: &[u8]) -> bool {
 fn restore_control(key: &[u8], value: &[u8]) {
     let enabled = equal_bytes(value, "on") || str.starts_with(value, "on:")
     if equal_bytes(key, "control.maintenance") { control.MAINTENANCE = enabled }
-    if str.starts_with(key, "control.cordon.") {
+    if str.starts_with(key, "control.cordon.") || str.starts_with(key, "control.member.") {
         if let Some(i) = config.backend_slot(&key[15..key.len()]) {
             let id = cordon_generation(value).unwrap_or(0)
-            if id == 0 || id == managed.instance_id(i) { control.cordon(i, enabled, false) }
+            if id == 0 { control.cordon(i, enabled, false) } else if id == managed.instance_id(i) && managed.slot_active(i) {
+                control.cordon(i, enabled, false, managed.group_base(i) == i)
+            }
         }
     }
 }
@@ -113,13 +132,17 @@ fn restore_control(key: &[u8], value: &[u8]) {
 // Snapshot replay precedes recovery of the owners' instance numbers.
 // Reconcile only the affected slot as each newer identity becomes known.
 pub fn rebind_cordon(i: usize) {
+    // The group route and the numbered occupant of its first slot are
+    // independent controls. Keep one bounded generation record per slot.
     var key: [u8; ..64] = []
     key.extend("control.cordon.")
     key.extend(&config.BACKENDS[i].name)
-    if let Some(value) = get(&key) {
-        control.restore_drain(i, policy.CURRENT.draining[i])
-        restore_control(&key, value)
-    }
+    control.restore_drain(i, policy.CURRENT.draining[i])
+    if let Some(value) = get(&key) { restore_control(&key, value) }
+    key.clear()
+    key.extend("control.member.")
+    key.extend(&config.BACKENDS[i].name)
+    if let Some(value) = get(&key) { restore_control(&key, value) }
 }
 
 fn update(key: &[u8], value: &[u8]) {
@@ -134,7 +157,7 @@ fn update(key: &[u8], value: &[u8]) {
         }
         return
     }
-    if at < IMAGE.entries.len() && str.starts_with(key, "control.cordon.") {
+    if at < IMAGE.entries.len() && (str.starts_with(key, "control.cordon.") || str.starts_with(key, "control.member.")) {
         // Compare only replicated numbers. Peers can learn about a new
         // occupant at different times while the log must stay identical.
         let id = cordon_generation(value).unwrap_or(0)
@@ -143,7 +166,7 @@ fn update(key: &[u8], value: &[u8]) {
     if at == IMAGE.entries.len() {
         // Simultaneous proposals can fill the last free slot. All replicas
         // reject the same overflow entry after nonblocking admission.
-        if IMAGE.entries.len() == KEYS { return }
+        if !key_room(key, 0) { return }
         IMAGE.entries.push(Entry { key: [], value: [] })
         IMAGE.entries[at].key.extend(key)
     }
@@ -191,7 +214,11 @@ fn restore_checkpoint(data: &[u8]) -> Result<(), bytes.Error> {
 }
 
 fn read_payload(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
-    let keys = r.read_u8()? as usize
+    var keys = r.read_u8()? as usize
+    if keys == 255 {
+        keys = r.read_u16be()? as usize
+        if keys < 255 { return Err(bytes.Error.Tag) }
+    }
     if keys > KEYS { return Err(bytes.Error.Tag) }
     IMAGE.entries.clear()
     for _ in 0..keys {
@@ -200,6 +227,7 @@ fn read_payload(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error>
         if !valid_change(key, value) || value.len() == 0 || get(key).is_some() { return Err(bytes.Error.Tag) }
         update(key, value)
     }
+    if IMAGE.entries.len() != keys { return Err(bytes.Error.Tag) }
     let size = r.read_u32be()? as usize
     let image = r.read_bytes(size)?
     if !portable && LIVE.permissions { read_permission_prefix(r)? }
@@ -226,6 +254,11 @@ fn checkpoint(buf: &mut [u8; >..]) {
 }
 
 fn write_payload(buf: &mut [u8; >..], portable: bool) {
+    // Keep small checkpoints compact. The escape byte introduces a u16 count.
+    if IMAGE.entries.len() >= 255 {
+        buf.push(255)
+        buf.push((IMAGE.entries.len() >> 8) as u8)
+    }
     buf.push(IMAGE.entries.len() as u8)
     for i in 0..IMAGE.entries.len() {
         bus.put_string(buf, &IMAGE.entries[i].key)

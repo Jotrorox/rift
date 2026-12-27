@@ -135,6 +135,134 @@ def wait_count(node, count):
     until(lambda: group(node), lambda g: g["instances"] == count)
 
 
+def backend_rows(node):
+    return {row["name"]: row for row in node.command("status")["backends"] if row["name"].startswith("arena")}
+
+
+def drain_generations(nodes, first, lobby):
+    node, = nodes
+    (node.root / "state").mkdir()
+    storage = "storage_path='state',bootstrap=true,"
+    # Put the two members in the last two backend slots. A replacement
+    # must work even when no other slot can accept a new registration.
+    cfg = f"""
+local backends={{lobby='{HOST}:{lobby}'}}
+for i=1,509 do backends['other'..i]=backends.lobby end
+return {{
+  listeners={{play='{HOST}:{node.game}'}}, admin={{listen='{HOST}:{node.admin}'}},
+  backends=backends, routes={{play={{lobby='lobby',['*']='arena'}}}},
+  service_groups={{arena={{instances=2,port_range={{{first},{first + 1}}},{command()}}}}},
+  {membership(node, nodes, "", storage)}
+}}
+"""
+
+    def start():
+        node.start(cfg)
+        until(lambda: node.command("cluster"), lambda row: row["state"]["ready"])
+        until(lambda: node.command("status"), lambda row: row["admission"] != "startup")
+
+    start()
+    node.command("drain arena-2 on")
+    node.command("reload")
+    assert server(node, "arena-2")["operator_draining"]
+    node.command("remove arena-2")
+    node.command("reload")
+    node.command("create arena")
+    assert not server(node, "arena-4")["operator_draining"]
+
+    # A committed drain can be replayed while its old slot is empty.
+    node.command("cluster cordon arena-4")
+    until(lambda: server(node, "arena-4"), lambda row: row["operator_draining"])
+    node.command("remove arena-4")
+    node.stop()
+    cfg = cfg.replace("bootstrap=true", "bootstrap=false")
+    start()
+    node.command("create arena")
+    assert not server(node, "arena-6")["operator_draining"]
+
+    # The alias survives retirement. A drain of the first slot's *next*
+    # occupant must leave its sibling eligible for a group login.
+    node.command("drain arena on")
+    node.command("remove arena")
+    node.command("create arena", ok=False)
+    node.command("drain arena off")
+    node.command("create arena")
+    node.command("drain arena-3 on")
+    node.command("reload")
+    rows = backend_rows(node)
+    assert rows["arena-3"]["operator_draining"] and not rows["arena-3"]["available"], rows
+    assert rows["arena-6"]["available"] and not rows["arena-6"]["group_draining"], rows
+    with closing(login(node, "Sibling", "arena")) as player:
+        assert player.where() == "arena-6"
+    node.command("remove arena-3")
+    node.command("create arena")
+    assert not server(node, "arena-5")["operator_draining"]
+
+    # The off override belongs to the old occupant too. Once it leaves,
+    # the configured slot must stay unavailable until the next deployment.
+    node.config.write_text(cfg.replace("backends=backends", "draining={'arena-2'},backends=backends"))
+    node.command("reload")
+    assert server(node, "arena-6")["operator_draining"]
+    node.command("drain arena-6 off")
+    assert not server(node, "arena-6")["operator_draining"]
+    node.command("stop arena-6")
+    state(node, "stopped", "arena-6")
+    node.command("remove arena-6")
+    node.command("create arena", ok=False)
+    node.config.write_text(cfg)
+    node.command("reload")
+    node.command("create arena")
+    assert not server(node, "arena-8")["operator_draining"]
+    print("ok local and replicated drains retire with the game in slot 512", flush=True)
+
+
+def drain_observers(nodes, first, lobby):
+    alpha, bravo, charlie = nodes
+    cfg = configs(nodes, first, lobby, shared=True, policy="instances=4")
+    for node in nodes:
+        node.start(cfg[node])
+    wait_for_slots(alpha, "sleeping")
+    for node in nodes:
+        until(lambda: node.command("cluster"), lambda row: row["state"]["ready"])
+        wait_count(node, 4)
+
+    # An observer may see a retirement or skip directly to the new serial.
+    alpha.command("drain arena-2 on")
+    charlie.command("remove arena-2")
+    wait_count(alpha, 3)
+    charlie.command("create arena")
+    wait_count(alpha, 4)
+    assert not server(alpha, "arena-6")["operator_draining"]
+    until(lambda: backend_rows(bravo), lambda rows: "arena-6" in rows)
+    bravo.command("cluster cordon arena-6")
+    for node in nodes:
+        until(lambda: server(node, "arena-6"), lambda row: row["operator_draining"])
+    charlie.command("remove arena-6")
+    charlie.command("create arena")
+    for node in nodes:
+        until(lambda: backend_rows(node), lambda rows: "arena-10" in rows and not rows["arena-10"]["operator_draining"])
+
+    bravo.command("remove arena")
+    bravo.command("create arena")
+    for node in nodes:
+        until(lambda: backend_rows(node), lambda rows: "arena-5" in rows)
+    alpha.command("cluster cordon arena-5")
+    for node in nodes:
+        rows = until(lambda: backend_rows(node), lambda rows: rows["arena-5"]["operator_draining"])
+        assert not rows["arena-10"]["group_draining"], rows
+    alpha.command("cluster cordon arena")
+    until(lambda: backend_rows(charlie), lambda rows: rows["arena-10"]["group_draining"])
+    alpha.command("cluster uncordon arena")
+    for node in nodes:
+        rows = until(lambda: backend_rows(node), lambda rows: not rows["arena-10"]["group_draining"])
+        assert rows["arena-5"]["operator_draining"], rows
+    bravo.command("remove arena-5")
+    bravo.command("create arena")
+    for node in nodes:
+        until(lambda: backend_rows(node), lambda rows: "arena-9" in rows and not rows["arena-9"]["operator_draining"])
+    print("ok three peers distinguish a group cordon from its first member's drain", flush=True)
+
+
 def manual(nodes, first, lobby):
     alpha, bravo, charlie = nodes
     cfg = configs(nodes, first, lobby)
@@ -524,6 +652,8 @@ def run(binary, case, names=("alpha", "bravo", "charlie")):
 
 def main():
     binary = binary_argument()
+    run(binary, drain_generations, ("single",))
+    run(binary, drain_observers)
     run(binary, manual)
     run(binary, automatic)
     run(binary, cooldown)

@@ -167,7 +167,7 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
         // The slot exists before the registry is recovered. Fence a
         // concrete target so a delayed commit cannot drain its successor.
         var key: [u8; ..64] = []
-        key.extend("control.cordon.")
+        key.extend(if id == 0 { "control.cordon." } else { "control.member." })
         key.extend(&config.BACKENDS[i].name)
         var setting: [u8; ..24] = []
         setting.extend(if on { "on" } else { "off" })

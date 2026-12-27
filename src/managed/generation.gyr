@@ -4,11 +4,13 @@
 use bus
 use cluster
 use config
+use control
 use crypto.sha256
 use encoding.hex
 use fmt
 use os.file
 use os.path
+use policy
 use str
 
 static var SERIALS: [u64; MAX] = [0; MAX]
@@ -88,6 +90,24 @@ pub fn group_alias(i: usize, name: &[u8]) -> bool {
 pub fn requested_id(i: usize, name: &[u8]) -> u64 {
     if name.len() == 0 || group_base(i) == i && str.eq_ignore_case(name, &config.BACKENDS[i].name) { return 0 }
     instance_id(i)
+}
+
+// An empty group still has a routing alias. Its owner must be able to
+// undo a group drain before allocating the first slot again.
+pub fn drain(i: usize, name: &[u8], on: bool) -> bool {
+    let alias = group_alias(i, name)
+    if !alias && (!registered(i) || LIVE[i].group.slots != 0 && !slot_active(i)) { return false }
+    control.cordon(i, on, true, !alias && LIVE[i].group.slots != 0 && group_base(i) == i)
+    true
+}
+
+// Keep a drain through stops, reloads and temporary loss of an owner.
+// Only an observed retirement or a different serial ends its lifetime.
+fn registration_drain(i: usize, active: bool) {
+    if LIVE[i].group.slots == 0 { return }
+    if active { cluster.rebind_cordon(i) } else {
+        control.retire_drain(i, group_base(i) == i, policy.CURRENT.draining[i])
+    }
 }
 
 fn next_serial(i: usize) -> Option<u64> {
@@ -185,7 +205,10 @@ fn bind_instance(i: usize, id: u64, registering: bool) -> bool {
         REMOTE_CATALOG[i].objects.clear()
         REATTACHED[i] = false
     }
-    if old_serial != id { cluster.rebind_cordon(i) }
+    if old_serial != id {
+        registration_drain(i, false)
+        if slot_active(i) { registration_drain(i, true) }
+    }
     true
 }
 

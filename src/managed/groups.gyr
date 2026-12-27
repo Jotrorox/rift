@@ -172,6 +172,7 @@ fn members(g: Group) -> usize {
 fn retire(i: usize) {
     withdraw_identity(i)
     SERVERS[i].active = false
+    registration_drain(i, false)
     SERVERS[i].removing = LIVE[i].policy.storage == Storage.Disposable
     request_stop(i, true)
     instance_event(i, "removed")

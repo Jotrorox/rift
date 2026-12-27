@@ -23,10 +23,16 @@ pub static var MAINTENANCE: bool = false
 pub static var CORDON: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
 static var MAINTENANCE_OVERRIDE: Option<bool> = None
 static var DRAIN_OVERRIDES: [Option<bool>; config.MAX_BACKENDS] = [None; config.MAX_BACKENDS]
+// A pool's first slot also names the group route. A numbered game in that
+// slot can be drained independently while its siblings remain available.
+static var FIRST_MEMBER: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+static var FIRST_OVERRIDE: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
 pub static var HEALTHY: [bool; config.MAX_BACKENDS] = [true; config.MAX_BACKENDS]
 
+// Route admission precedes member selection. The supervisor checks the
+// chosen member's own drain separately, including for an exact transfer.
 pub fn available(backend: usize) -> bool {
-    backend < config.NBACKENDS && !drained(backend) && HEALTHY[backend]
+    backend < config.NBACKENDS && !CORDON[backend] && !REPORTS[backend].draining && HEALTHY[backend]
 }
 
 pub fn maintenance(on: bool) {
@@ -41,7 +47,20 @@ pub fn configure(maintenance_mode: bool, drains: &[bool]) {
     for i in 0..config.NBACKENDS { restore_drain(i, drains[i]) }
 }
 
-pub fn restore_drain(i: usize, configured: bool) { CORDON[i] = DRAIN_OVERRIDES[i].unwrap_or(configured) }
+pub fn restore_drain(i: usize, configured: bool) {
+    CORDON[i] = DRAIN_OVERRIDES[i].unwrap_or(configured)
+    FIRST_MEMBER[i] = FIRST_OVERRIDE[i]
+}
+
+pub fn retire_drain(i: usize, first: bool, configured: bool) {
+    if first {
+        FIRST_MEMBER[i] = false
+        FIRST_OVERRIDE[i] = false
+    } else {
+        DRAIN_OVERRIDES[i] = None
+        CORDON[i] = configured
+    }
+}
 
 pub fn stop() {
     if DRAINING { FORCED = true } else { FIRST_SIGNAL = SIGNALS.load().min(1) }

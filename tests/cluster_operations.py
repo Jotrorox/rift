@@ -82,6 +82,49 @@ async def capacity(nodes, backend):
     print("ok: concurrent global admission limit, permission bypass and duplicate protection")
 
 
+async def control_capacity(nodes, backend):
+    seed, fresh = nodes
+    names = ["lobby", *(f"b{i}" for i in range(1, 512))]
+    routes = ", ".join(f'{name} = "{HOST}:{backend.port}"' for name in names[1:])
+
+    def source(node, **kwargs):
+        return config(node, [node], backend, **kwargs).replace("backends = {", f"backends = {{ {routes},", 1)
+
+    async def commit(commands):
+        for i in range(0, len(commands), 32):
+            batch = commands[i:i + 32]
+            for command, _ in batch:
+                assert seed.command("cluster " + command)["queued"]
+            await eventually(lambda: seed.command("cluster get " + batch[-1][1]), lambda r: r["value"] == "on")
+
+    seed.start(source(seed))
+    await converge([seed], {seed.name: "voter"})
+    await commit([(f"set key{i} on", f"key{i}") for i in range(128)])
+    seed.command("cluster set overflow on", ok=False)
+    await commit([(f"cordon {name}", f"control.cordon.{name}") for name in names])
+    await commit([("maintenance on", "control.maintenance")])
+    state = seed.command("cluster state")
+    assert len(state) == 128 + 512 + 1 and set(state.values()) == {"on"}
+    archive = seed.root / "controls.rift"
+    seed.command(f"cluster backup {archive}")
+    seed.stop()
+
+    # Exercise both portable decoding and the new cluster's first checkpoint.
+    restored = source(fresh, group="rebuilt", bootstrap=False, storage="temporary").replace(
+        'storage_path = "temporary"', 'storage_path = "restored"')
+    fresh.config.write_text(restored)
+    restore(fresh, archive, fresh.root / "restored", "rebuilt", True)
+    fresh.start(restored)
+    await converge([fresh], {fresh.name: "voter"})
+    assert fresh.command("cluster state") == state
+    status = fresh.command("status")
+    assert status["maintenance"] and len(status["backends"]) == 512
+    assert all(row["operator_draining"] for row in status["backends"])
+    fresh.command("cluster uncordon b511")
+    await eventually(lambda: fresh.command("cluster get control.cordon.b511"), lambda r: r["value"] == "off")
+    print("ok: 128 shared values, 512 drains and maintenance survive portable recovery")
+
+
 async def highest_target(nodes, lobby):
     # Backend numbers in a replicated admission are one-based. Keep the
     # highest backend distinct from "no target" even on the last proxy.
@@ -703,6 +746,7 @@ def main():
     backend = Backend("lobby", session_seconds=150)
     try:
         for run, names in ((capacity, ("alpha", "bravo", "charlie")),
+                           (control_capacity, ("seed", "fresh")),
                            (highest_target, ("peer001", "peer128", "peer255")),
                            (expiry, ("alpha", "bravo", "charlie")),
                            (rolling, ("alpha", "bravo", "charlie")),

@@ -47,8 +47,12 @@ fn actor_json(actor: &Actor, out: &mut [u8; >..]) {
 
 // A group drain also closes its members. An idle process configured for
 // on-demand startup remains eligible before it has opened its game port.
-fn available(i: usize, generation: u64 = 0) -> bool {
+fn destination_available(i: usize, generation: u64) -> bool {
     control.available(i) && control.available(managed.group_base(i)) && managed.routable(i, generation)
+}
+
+fn available(i: usize) -> bool {
+    destination_available(i, managed.requested_id(i, config.instance(i)))
 }
 
 // Keep one admission decision for the public probe, badge and operators.
@@ -183,7 +187,7 @@ fn post_player(op: &[u8], name: &[u8], value: &[u8], http: bool, out: &mut [u8; 
             Some(i) => i,
             None => return error(out, 404, "Unknown destination server."),
         }
-        if !available(to, managed.requested_id(to, value)) { return error(out, 409, "The destination is unavailable.") }
+        if !destination_available(to, managed.requested_id(to, value)) { return error(out, 409, "The destination is unavailable.") }
         // Only the session owner has the live world and backend contexts.
         // For a remote player, move_local checks these before acknowledging.
         if !cluster.access_ready() || row.peer == bus.LOCAL && !permissions.allowed(&row.name, config.instance(to), &row.backend) {
@@ -319,8 +323,7 @@ fn operate(who: &Actor, op: &[u8], args: &[u8], line: &[u8], out: &mut [u8; >..]
             let (name, value) = words(args)
             let on = match switch_value(value) { Some(b) => b, None => return error(out, 400, "Use drain SERVER on or drain SERVER off.") }
             let i = match managed.destination(name) { Some(i) => i, None => return error(out, 404, "Unknown server.") }
-            if !managed.registered(i) { return error(out, 404, "Unregistered server.") }
-            control.cordon(i, on)
+            if !managed.drain(i, name, on) { return error(out, 404, "Unregistered server.") }
             reply_text(out, true, if on { "Server is draining." } else { "Drain ended." })
         }
         "broadcast" => {

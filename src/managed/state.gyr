@@ -278,6 +278,7 @@ fn recover() -> bool {
         s.dev = r.dev
         s.removing = r.removing
         s.start = r.active && !r.disabled && (LIVE[i].group.scale || LIVE[i].policy.autostart)
+        registration_drain(i, r.active)
     }
     if STATE.len() == 0 && !database.enabled() && STATE_REVISION == 0 && SCHEDULE == AVAILABLE {
         var relevant = false

@@ -277,8 +277,9 @@ partition or capacity limit can interrupt a pending change. Check the
 committed value or permission revision before relying on it. Lua uses
 `rift.cluster_get(key)` and `rift.cluster_set(key, value)`. A missing value
 returns `nil`. Setting an empty value deletes the key. Keys use the same
-character set as peer names. The map holds 128 entries including shared
-controls, each with a UTF-8 value of up to 1,024 bytes. `control.` is reserved.
+character set as peer names. The map holds 128 custom entries, each with
+a UTF-8 value of up to 1,024 bytes. Rift reserves the `control.` prefix
+and separate space for maintenance and drains across all 512 backend slots.
 Reloading Lua reapplies committed shared controls. Reads reflect the
 serving proxy's applied index and can lag another member. Keep secrets out of the map.
 

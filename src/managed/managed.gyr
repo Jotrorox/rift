@@ -2,6 +2,7 @@
 // Only the supervisor owns the child and its stdin. Other tasks change the
 // requested state, reserve capacity and enqueue complete console lines.
 use config
+use control
 use database
 use fmt
 use hal.timer
@@ -206,7 +207,7 @@ fn exhausted(i: usize) -> bool { SERVERS[i].state == State.Failed && SERVERS[i].
 // health check could not possibly connect to it yet.
 pub fn eligible(i: usize) -> bool {
     if moving(i) { return false }
-    if CLOSING || i >= config.NBACKENDS || backup_blocks(i) || owns(i) && evacuating(i) { return false }
+    if CLOSING || i >= config.NBACKENDS || control.drained(i) || backup_blocks(i) || owns(i) && evacuating(i) { return false }
     if delegated(i) { return remote_status(i) >= SLEEPING }
     if !owns(i) { return !distributed(i) }
     if distributed(i) && !SERVERS[i].active { return vacancy(i) == VACANT }
@@ -217,6 +218,7 @@ pub fn eligible(i: usize) -> bool {
 
 fn activate(i: usize, start: bool) {
     SERVERS[i].active = true
+    registration_drain(i, true)
     SERVERS[i].disabled = false
     SERVERS[i].start = start || LIVE[i].policy.autostart
     SERVERS[i].attempts = 0

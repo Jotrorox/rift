@@ -1,4 +1,4 @@
-// Prometheus text format. Labels are configuration names, never IPs or
+// Prometheus text format. Labels are backend and group names, never IPs or
 // player names. The same renderer serves the authenticated control API.
 use bus
 use cluster
@@ -44,10 +44,10 @@ fn metric(out: &mut [u8; >..], name: &[u8], value: u64) {
     out.push(10)
 }
 
-fn backend(out: &mut [u8; >..], metric_name: &[u8], i: usize, value: u64) {
+fn backend(out: &mut [u8; >..], metric_name: &[u8], name: &[u8], value: u64) {
     out.extend(metric_name)
     out.extend("{backend=\"")
-    for c in &config.BACKENDS[i].name {
+    for c in name {
         if c == 10 { out.extend("\\n"); continue }
         if c == b'"' || c == b'\\' { out.push(b'\\') }
         out.push(c)
@@ -106,11 +106,14 @@ pub fn render_for(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) {
     cluster.metrics(out)
     for i in 0..config.NBACKENDS {
         if !visible[i] { continue }
-        backend(out, "rift_backend_players", i, players.count(i) as u64)
-        backend(out, "rift_backend_capacity", i, managed.admission_limit(i) as u64)
-        if managed.group_base(i) == i { backend(out, "rift_backend_waiting", i, queue.waiting(i) as u64) }
-        backend(out, "rift_backend_healthy", i, if control.HEALTHY[i] { 1 } else { 0 })
-        backend(out, "rift_backend_draining", i, if control.drained(i) { 1 } else { 0 })
+        // A shared queue keeps its group name even when its first slot is empty.
+        if managed.group_base(i) == i { backend(out, "rift_backend_waiting", &config.BACKENDS[i].name, queue.waiting(i) as u64) }
+        if !managed.registered(i) { continue }
+        let name = config.instance(i)
+        backend(out, "rift_backend_players", name, players.count(i) as u64)
+        backend(out, "rift_backend_capacity", name, managed.admission_limit(i) as u64)
+        backend(out, "rift_backend_healthy", name, if control.HEALTHY[i] { 1 } else { 0 })
+        backend(out, "rift_backend_draining", name, if control.drained(i) { 1 } else { 0 })
     }
 }
 

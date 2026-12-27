@@ -122,7 +122,7 @@ capacity: build
 # proxy and sandbox as the hand-written fixtures in the standard suite.
 sdk: sdk-c sdk-go sdk-rust
 
-sdk-c: proxy component luajit session-test
+sdk-c: build session-test
 	$(MAKE) -C examples/plugins/c OUT="$(SDK_OUT)/c/upper.wasm"
 	"$(PYTHON)" tests/sdk_c.py --binary "$(RIFT)" --guest "$(SDK_OUT)/c/upper.wasm"
 	@set -e; for fixture in permissions servers bus profile deferred files; do \

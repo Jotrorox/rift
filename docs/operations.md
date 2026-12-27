@@ -44,6 +44,14 @@ attachments through that group. Wait for players to leave or transfer them
 to another available server. A player target can be a name, dashed UUID or
 quoted local connection ID such as `'#42'`.
 
+Use `drain arena on` for the whole group or `drain arena-3 on` for that
+numbered game. A game keeps its drain across configuration reloads and
+game server restarts. Removing the registration ends that game's override. Its
+replacement follows the configured slot policy. A group drain stays in
+effect across replacements, and `drain arena off` works even when the
+group is empty. The same names work with `cluster cordon` and
+`cluster uncordon` for a replicated change.
+
 An accepted transfer queues the request. The session checks access, hooks
 and capacity before attaching the new backend. If the destination refuses
 the move during preflight, the old connection can continue. A failure during

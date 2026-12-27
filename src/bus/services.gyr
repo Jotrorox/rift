@@ -92,8 +92,7 @@ fn operate(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..], 
             if str.eq(subject, "rift.control.drain") {
                 let name = req.get("backend").as_str().unwrap_or("")
                 let i = match managed.destination(name) { Some(i) => i, None => return false }
-                if !managed.registered(i) { return false }
-                control.cordon(i, enabled)
+                if !managed.drain(i, name, enabled) { return false }
             } else { control.maintenance(enabled) }
             boolean(out, true)
         }

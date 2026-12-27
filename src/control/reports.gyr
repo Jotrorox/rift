@@ -11,7 +11,7 @@ const EMPTY_REPORT: Report = Report { label: [], properties: [], draining: false
 static var REPORTS: [Report; config.MAX_BACKENDS] = [EMPTY_REPORT; config.MAX_BACKENDS]
 pub static var REPORT_VERSIONS: [u64; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
 
-pub fn drained(i: usize) -> bool { CORDON[i] || REPORTS[i].draining }
+pub fn drained(i: usize) -> bool { CORDON[i] || FIRST_MEMBER[i] || REPORTS[i].draining }
 
 pub fn label(i: usize) -> &[u8] {
     if drained(i) { return "draining" }
@@ -44,7 +44,7 @@ pub fn report_json(i: usize, out: &mut [u8; >..]) {
     out.extend(",\"self_draining\":")
     out.extend(if REPORTS[i].draining { "true" } else { "false" })
     out.extend(",\"operator_draining\":")
-    out.extend(if CORDON[i] { "true" } else { "false" })
+    out.extend(if CORDON[i] || FIRST_MEMBER[i] { "true" } else { "false" })
 }
 
 pub fn report_body(i: usize, event: bool, effective: bool, out: &mut [u8; >..]) {
@@ -70,9 +70,14 @@ fn changed(i: usize) {
     config.emit_event("servers", &notice)
 }
 
-pub fn cordon(i: usize, on: bool, local: bool = true) {
-    if local { DRAIN_OVERRIDES[i] = Some(on) }
-    CORDON[i] = on
+pub fn cordon(i: usize, on: bool, local: bool = true, first_member: bool = false) {
+    if first_member {
+        if local { FIRST_OVERRIDE[i] = on }
+        FIRST_MEMBER[i] = on
+    } else {
+        if local { DRAIN_OVERRIDES[i] = Some(on) }
+        CORDON[i] = on
+    }
     if REPORTS[i].draining {
         REPORTS[i].draining = false
         changed(i)

@@ -135,7 +135,10 @@ health = {
   effective availability, including service group and supervisor policy.
 - Compare `rift_backend_players` with `rift_backend_capacity`. Zero capacity
   means there is no configured admission cap for that destination.
-  `rift_backend_waiting` counts waiting players once per queue or group.
+  The `backend` label for players, capacity, health and drain state follows
+  the current instance name when a service group reuses a slot.
+  `rift_backend_waiting` counts waiting players once per queue or group
+  and keeps the group name when its members change.
 - `rift_managed_running` and `rift_managed_reservations` describe each
   registered process. `rift_managed_starting` and `rift_managed_failed`
   count processes in those states. An idle server that starts on demand
