@@ -130,7 +130,7 @@ additional rules, enforced on both HTTP resources and command entry.
   require `config`. That grant also allows permission inspection.
 - `deploy` allows viewing revision metadata. Viewing archived Lua requires
   `config`, and web rollback requires both `config` and `deploy`.
-- `extensions` allows authenticated [Lua web routes](http.md#lua-web-extensions)
+- `extensions` allows authenticated [web extensions](http.md#web-extensions)
   under `/ext`. Registered plugin HTTP routes under `/api/plugins` use `http`.
 
 | Permission | Commands | Effect |

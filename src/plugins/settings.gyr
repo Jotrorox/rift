@@ -185,7 +185,7 @@ fn fingerprint(spec: &Spec) -> Option<[u8; 32]> {
             dir.walk_skip(&mut walker)
             continue
         }
-        if e.kind == dir.Kind.Dir || config.equal(full, &spec.file) { continue }
+        if e.kind == dir.Kind.Dir || config.same_path(full, &spec.file, false) { continue }
         count += 1
         if count > 1024 { break false }
         let bytes = match digest_file(full, &mut budget) { Some(d) => d, None => break false }
@@ -249,7 +249,7 @@ fn background_config(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Resul
 // only in the worker's WASI descriptor table. Writable external mounts may
 // not cover Rift's configuration or plugin installation, even indirectly.
 fn contains_dir(parent: &[u8], child: &[u8]) -> bool {
-    if parent.len() == 0 || parent.len() > child.len() || !str.eq_ignore_case(parent, &child[0..parent.len()]) { return false }
+    if parent.len() == 0 || parent.len() > child.len() || !config.same_path(parent, &child[0..parent.len()], true) { return false }
     parent.len() == child.len() || parent[parent.len() - 1] == b'/' || parent[parent.len() - 1] == b'\\' ||
         child[parent.len()] == b'/' || child[parent.len()] == b'\\'
 }
@@ -320,9 +320,13 @@ fn finish_spec(spec: &mut Spec) -> bool {
         if path.canonicalize(&mut base, &config.BASE_DIR).is_err() { return problem("invalid plugin base") }
         var parent: [u8; >..] = []
         path.join(&mut parent, &base, "plugins")
+        var directory: [u8; >..] = []
+        path.join(&mut directory, &parent, &spec.name)
+        // Check the installed paths before resolving links. Compare and
+        // pass native canonical paths to the worker on every platform.
         var root: [u8; >..] = []
-        path.join(&mut root, &parent, &spec.name)
-        if file.is_link(&parent) || file.is_link(&root) || !file.is_dir(&root) || root.len() > 960 {
+        if file.is_link(&parent) || file.is_link(&directory) || !file.is_dir(&directory) ||
+            path.canonicalize(&mut root, &directory).is_err() || root.len() > 960 || !config.inside(&base, &root) {
             return problem("persistent files require a regular plugins/<name> directory")
         }
         if spec.luajit && !config.inside(&root, &spec.file) { return problem("trusted plugin entry must be installed locally") }

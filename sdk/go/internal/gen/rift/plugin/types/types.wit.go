@@ -499,8 +499,10 @@ type StatusOverride struct {
 
 // HTTPRequest represents the record "rift:plugin/types@0.3.0#http-request".
 //
-// An authenticated GET or POST to an explicitly enabled extension.
-// The path begins after the component ID and headers are empty.
+// An authenticated call to an explicitly enabled HTTP hook.
+// At /ext the full path, original method and filtered lowercase
+// headers are supplied. Named API calls carry GET or POST, a path
+// relative to the component ID and no headers.
 //
 //	record http-request {
 //		method: string,
@@ -518,14 +520,16 @@ type HTTPRequest struct {
 	Body    string             `json:"body"`
 	Headers cm.List[[2]string] `json:"headers"`
 
-	// A JSON object with the authenticated actor and plugin ID.
+	// Both routes include actor and plugin. The /ext route also
+	// includes the operator grants and a network status snapshot.
 	ContextJSON string `json:"context-json"`
 }
 
 // HTTPResponse represents the record "rift:plugin/types@0.3.0#http-response".
 //
-// A final 2xx, 4xx or 5xx reply with a UTF-8 body up to 32 KiB.
-// Supported content types are text/plain and application/json.
+// At /ext return a UTF-8 body up to 256 KiB and status 200 to 599.
+// Named API calls accept 2xx, 4xx or 5xx, up to 32 KiB of plain
+// text or JSON. Use an empty body for 204, 205 and 304.
 //
 //	record http-response {
 //		status: u16,

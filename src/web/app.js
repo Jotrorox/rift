@@ -878,7 +878,7 @@
         el("span", "mono", response.headers.get("Content-Type") || "No content type")), code(reply || "No response body."));
     }, "primary");
     return [apiDisabled && el("p", "muted", "The operator API is off. Rift will check your token when you send a request."),
-      block("Lua HTTP extension", el("div", "stack extension-console",
+      block("Web extension", el("div", "stack extension-console",
         el("div", "request-line", el("label", "editor-label", "Method", method),
           el("label", "editor-label", "Path and query", path)),
         el("label", "editor-label", "Request body · 256 KiB maximum", body), group(run))), output].filter(Boolean);

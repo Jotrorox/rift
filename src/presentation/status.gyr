@@ -20,6 +20,18 @@ const MAX_ICON: usize = 16384
 const PROFILE_COUNT: usize = 8
 const PROFILES: [i32; PROFILE_COUNT] = [47, 335, 573, 735, 769, 770, 771, 773]
 
+pub enum StatusKind { Routed, UnknownHost, Unavailable }
+const UNKNOWN_HOST: &[u8] = "No server is configured for this hostname."
+const UNAVAILABLE: &[u8] = "The server is currently unavailable. Please try again later."
+struct StatusNotices {
+    passthrough: bool,
+    unknown: [Part; PROFILE_COUNT],
+    unavailable: [Part; PROFILE_COUNT],
+}
+const NO_NOTICES: StatusNotices = StatusNotices {
+    passthrough: false, unknown: [BLANK; PROFILE_COUNT], unavailable: [BLANK; PROFILE_COUNT],
+}
+
 struct Entry {
     host: Part,
     motd: [Part; PROFILE_COUNT],
@@ -195,11 +207,25 @@ fn read_entry(m: &mut lua.VM, t: HostValue, cfg: &mut Settings, e: &mut Entry) -
 }
 
 fn read_status(m: &mut lua.VM, setting: HostValue, cfg: &mut Settings) -> Result<bool, lua.Error> {
-    if let HostValue.Bool(enabled) = setting {
-        if !enabled { return Ok(true) }
-        return Ok(bad("server_list must be a table or false"))
+    // An unmatched hostname has no routed entry. A failed passthrough also
+    // gets its own document so it cannot inherit live counts or branding.
+    var notices = NO_NOTICES
+    if !desc(m, HostValue.Nil, cfg, "status.unknown_host", UNKNOWN_HOST, &mut notices.unknown)? ||
+        !desc(m, HostValue.Nil, cfg, "status.unavailable", UNAVAILABLE, &mut notices.unavailable)? {
+        return Ok(bad("invalid server list notice"))
     }
-    let t = if absent(setting) { lua.new_table(m)? } else { setting }
+    for i in 0..PROFILES.len() {
+        if view(cfg, notices.unknown[i]).len().max(view(cfg, notices.unavailable[i]).len()) + 192 > 32767 {
+            return Ok(bad("server list notice exceeds 32767 bytes"))
+        }
+    }
+    if let HostValue.Bool(enabled) = setting {
+        if enabled { return Ok(bad("server_list must be a table or false")) }
+        notices.passthrough = true
+    }
+    cfg.notices = notices
+    // Even in passthrough mode maintenance and hook overrides are local.
+    let t = if absent(setting) || notices.passthrough { lua.new_table(m)? } else { setting }
     var base = NO_ENTRY
     if !read_entry(m, t, cfg, &mut base)? { return Ok(false) }
     cfg.status.push(base)
@@ -229,7 +255,15 @@ fn read_status(m: &mut lua.VM, setting: HostValue, cfg: &mut Settings) -> Result
     Ok(true)
 }
 
-pub fn has_status() -> bool { CONFIGS[CURRENT].status.len() > 0 }
+pub fn has_status() -> bool { CONFIGS[CURRENT].status.len() > 0 && !CONFIGS[CURRENT].notices.passthrough }
+
+pub fn status_maximum(host: &[u8], maximum: usize) -> usize {
+    let cfg = &CONFIGS[CURRENT]
+    if cfg.status.len() > 0 {
+        if let Some(n) = cfg.status[matching(cfg, host)].maximum { return n as usize }
+    }
+    maximum
+}
 
 fn matching(cfg: &Settings, hostname: &[u8]) -> usize {
     let host = config.trim_host(hostname)
@@ -292,9 +326,9 @@ pub const NO_OVERRIDE: Override = Override {
     sample: [], has_sample: false, favicon: [],
 }
 
-fn response(out: &mut [u8; >..], protocol: i32, host: &[u8], maintenance: bool, online: usize, maximum: usize, patch: &Override) -> bool {
+fn response(out: &mut [u8; >..], protocol: i32, host: &[u8], maintenance: bool, online: usize, maximum: usize, patch: &Override, kind: StatusKind) -> bool {
     let cfg = &CONFIGS[CURRENT]
-    let e = if cfg.status.len() == 0 { NO_ENTRY } else { cfg.status[matching(cfg, host)] }
+    let e = if kind != StatusKind.Routed || cfg.status.len() == 0 { NO_ENTRY } else { cfg.status[matching(cfg, host)] }
     var profile: usize = 0
     for i in 1..PROFILES.len() { if protocol >= PROFILES[i] { profile = i } }
     out.extend("{\"version\":{\"name\":")
@@ -304,7 +338,9 @@ fn response(out: &mut [u8; >..], protocol: i32, host: &[u8], maintenance: bool, 
     out.extend(",\"protocol\":")
     str.push_i32(out, patch.protocol.unwrap_or(e.protocol.unwrap_or(protocol)))
     out.extend("},\"players\":{\"online\":")
-    if let Some(n) = patch.online { str.push_u32(out, n) } else { str.push_u64(out, visible_count(online) as u64) }
+    if let Some(n) = patch.online { str.push_u32(out, n) } else if kind == StatusKind.Routed {
+        str.push_u64(out, visible_count(online) as u64)
+    } else { out.push(b'0') }
     out.extend(",\"max\":")
     if let Some(n) = patch.maximum { str.push_u32(out, n) } else if let Some(n) = e.maximum { str.push_u32(out, n) } else { str.push_u64(out, maximum as u64) }
     if patch.has_sample {
@@ -321,13 +357,21 @@ fn response(out: &mut [u8; >..], protocol: i32, host: &[u8], maintenance: bool, 
         out.extend(view(cfg, e.sample))
     }
     out.extend("},\"description\":")
-    let description = if maintenance { e.maintenance[profile] } else { e.motd[profile] }
+    let description = match kind {
+        StatusKind.UnknownHost => cfg.notices.unknown[profile],
+        StatusKind.Unavailable => cfg.notices.unavailable[profile],
+        StatusKind.Routed => if maintenance { e.maintenance[profile] } else { e.motd[profile] },
+    }
     if patch.motd.len() != 0 {
         if !render(out, cfg, &patch.motd, protocol, "", false) { return false }
     } else if description.to > 0 {
         out.extend(view(cfg, description))
     } else {
-        plain_json(out, if maintenance { "The network is under maintenance." } else { "Rift" })
+        plain_json(out, match kind {
+            StatusKind.UnknownHost => UNKNOWN_HOST,
+            StatusKind.Unavailable => UNAVAILABLE,
+            StatusKind.Routed => if maintenance { "The network is under maintenance." } else { "Rift" },
+        })
     }
     if patch.favicon.len() != 0 {
         var url: [u8; >..] = []
@@ -342,16 +386,16 @@ fn response(out: &mut [u8; >..], protocol: i32, host: &[u8], maintenance: bool, 
     true
 }
 
-pub fn status(out: &mut [u8; >..], protocol: i32, host: &[u8], maintenance: bool, online: usize, maximum: usize) {
-    let _ = response(out, protocol, host, maintenance, online, maximum, &NO_OVERRIDE)
+pub fn status(out: &mut [u8; >..], protocol: i32, host: &[u8], maintenance: bool, online: usize, maximum: usize, kind: StatusKind = StatusKind.Routed) {
+    let _ = response(out, protocol, host, maintenance, online, maximum, &NO_OVERRIDE, kind)
 }
 
 // Build separately so that the caller can fall back to an ordinary response
 // if a hook returns invalid formatting, a broken PNG or too much data.
-pub fn status_override(out: &mut [u8; >..], protocol: i32, host: &[u8], maintenance: bool, online: usize, maximum: usize, patch: &Override) -> bool {
+pub fn status_override(out: &mut [u8; >..], protocol: i32, host: &[u8], maintenance: bool, online: usize, maximum: usize, patch: &Override, kind: StatusKind = StatusKind.Routed) -> bool {
     if patch.protocol.unwrap_or(0) < -1 || patch.online.unwrap_or(0) > 2147483647 || patch.maximum.unwrap_or(0) > 2147483647 { return false }
     var data: [u8; >..] = []
-    if !response(&mut data, protocol, host, maintenance, online, maximum, patch) || data.len() > 32767 { return false }
+    if !response(&mut data, protocol, host, maintenance, online, maximum, patch, kind) || data.len() > 32767 { return false }
     out.extend(&data)
     true
 }

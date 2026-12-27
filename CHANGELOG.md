@@ -8,17 +8,20 @@
   and `rift dev` for a disposable local network.
 - The default menu reply is local. Rift probes undeclared backend versions
   before login. Use `server_list = false` for backend replies and
-  `translation = { detect = false }` to disable discovery.
+  `translation = { detect = false }` to disable discovery. An unmatched
+  hostname or unavailable backend still receives a menu reply and a pong.
 - Route hooks run on raw connections. Use `on_handshake` for hostname and
-  protocol. Transfers report the previous server, destination, trigger and
-  outcome. Player hooks require verified identities unless local development
-  is explicitly enabled on loopback. Test session URLs require a test build.
+  protocol. Login hooks can resolve an unmatched hostname. Transfers report
+  the original game names, trigger and outcome even if a slot is reused.
+  Player hooks require verified identities unless local development is
+  explicitly enabled on loopback. Test session URLs require a test build.
 - Player lookup, actions and interfaces work across proxies. Remote tab
   entries retain signed profile properties. Replicated permission edits can
   enter through a follower, and reloads reconcile Lua grants.
 - Deployments compare shared configuration after evaluation on every peer.
   Changes that need a rolling restart can be staged. New members can fetch
-  configuration, and a standalone installation can seed a group.
+  configuration, and a standalone installation can seed a group. A broker
+  can advertise its own endpoints and delegate logins to an alternate.
 - Managed registries and generation counters survive portable recovery.
   Controllers can view remote logs and send console commands. Host placement
   supports labels, measured resources and disk thresholds. Keepers can
@@ -26,10 +29,15 @@
 - Public status supports branding and backend panels, and omits hidden
   players from totals. The dashboard adds permission inspection, inheritance,
   track editing and change history. Web permission writes require a separate
-  grant. HTTP handlers can inspect filtered headers and serve HTML.
+  grant. Under `/ext`, the configuration's HTTP handler runs first, followed
+  by registered persistent plugins. Handlers can inspect filtered headers,
+  serve HTML and exchange up to 256 KiB in each direction.
 - The release includes LuaJIT. Plugin worker pools support up to 16 workers,
   1,024 jobs and 4 MiB payloads. Metrics include plugin latency, worker
   restarts, Raft proposal times and individual peer lag.
+- SQLite startup validates the player directory in pages. The startup
+  watchdog accepts progress while checking a full directory. Upgrade
+  `rift-component` and `rift-database` together with the proxy.
 - A proxy can be configured for 32,768 simultaneous connections, 128 game
   listeners and 512 backend slots. The broker supports 1,024 clients,
   128 streams per connection, 65,536 subscriptions and 1,024-byte subjects.

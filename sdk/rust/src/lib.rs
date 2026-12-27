@@ -141,7 +141,9 @@ pub trait Plugin: Default + 'static {
         None
     }
 
-    /// An authorized operator request to `/api/plugins/NAME`. The path is the suffix.
+    /// Named requests under `/api/plugins/NAME` carry the suffix and no headers.
+    /// Web extensions receive the full `/ext` path and filtered headers. Return
+    /// `None` to pass a web request on or give a 404 for a named request.
     fn http(&mut self, request: HttpRequest) -> Option<HttpResponse> {
         None
     }

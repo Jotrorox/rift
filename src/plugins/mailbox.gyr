@@ -171,6 +171,7 @@ fn release(k: usize) {
     let q = &mut REQUESTS[k]
     if q.state == Status.Pending { unlink(k) }
     if held(q.state) { BOXES[q.owner].deferred -= 1 }
+    if q.kind == ipc.HTTP as u8 { release_web(k) }
     discard_packet(k)
     q.state = Status.Free
     let m = &mut BOXES[q.owner]

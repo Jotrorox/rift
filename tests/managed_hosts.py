@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Exercise controller access, host discovery and placement over real peer links."""
+import asyncio
 import json
 import shutil
 import sys
 import time
 
-from bus_gyr import HOST, binary_argument
+import instance_logins
+from bus_gyr import HOST, binary_argument, service
 from cluster_configuration import edit, fingerprint
 from managed_groups import EXPORT, HOSTS, configs, group, operation, run, wait_for_slots
 from managed_gyr import command
@@ -31,8 +33,8 @@ def machines(node):
     return {h["name"]: h for h in node.command("nodes")["nodes"]}
 
 
-def shared_source(nodes, first, lobby):
-    rows = ", ".join(f"{n.name}={{game={n.game},admin={n.admin},peer={n.peer}}}" for n in nodes)
+def shared_source(nodes, first, lobby, *, broker="", arena=None):
+    rows = ", ".join(f"{n.name}={{game={n.game},admin={n.admin},peer={n.peer},bus={n.bus}}}" for n in nodes)
     return f"""local nodes = {{ {rows} }}
 local me, peers = nodes[rift.peer], {{}}
 for name, node in pairs(nodes) do
@@ -48,6 +50,7 @@ elseif rift.peer == 'charlie' then
 end
 return {{
     listeners={{game='{HOST}:' .. me.game}}, admin={{listen='{HOST}:' .. me.admin}},
+    {broker}
     routes={{game='lobby'}}, backends={{lobby='{HOST}:{lobby}',fixed='{HOST}:{first}',mobile='{HOST}:{first + 1}'}},
     cluster={{
         peer=rift.peer, listen='{HOST}:' .. me.peer, peers=peers,
@@ -61,15 +64,13 @@ return {{
     }},
     service_groups={{arena={{
         hosts={{{{peer='bravo',address='{HOST}',port_range={{{first + 2},{first + 2}}}}}}},
-        instances=1, directory='games/{{name}}', reservation_mb=256, {command()},
+        instances=1, directory='games/{{name}}', reservation_mb=256, {arena or command()},
     }}}},
 }}
 """
 
 
-def deployment(nodes, first, lobby):
-    alpha, bravo, charlie = nodes
-    text = shared_source(nodes, first, lobby)
+def prepare_deployment(nodes):
     for n in nodes:
         # Identical relative paths must refer to independent host storage.
         original = n.root
@@ -80,6 +81,14 @@ def deployment(nodes, first, lobby):
         for name in ("ca.pem", n.name + ".pem", n.name + ".key"):
             shutil.copy(original / name, n.root / name)
         n.env["RIFT_PEER"] = n.name
+    for folder in ("fixed", "mobile", "games/arena"):
+        (nodes[1].root / folder).mkdir(parents=True)
+
+
+def deployment(nodes, first, lobby):
+    alpha, bravo, charlie = nodes
+    prepare_deployment(nodes)
+    text = shared_source(nodes, first, lobby)
     for invalid in ("unknown=true", "reservation_mb=0", "messaging={preset='unknown'}"):
         alpha.check(text.replace("reservation_mb=256", invalid), False)
     alpha.check(text.replace("mobile={directory=", "mobile={storage='disposable',directory="), False)
@@ -91,8 +100,6 @@ def deployment(nodes, first, lobby):
     messaging = text.replace("reservation_mb=256", "reservation_mb=256,messaging={preset='backend'}")
     alpha.check(messaging, True)
     bravo.check(messaging, False)
-    for folder in ("fixed", "mobile", "games/arena"):
-        (bravo.root / folder).mkdir(parents=True)
     for n in nodes:
         n.check(text, True)
         n.start(text)
@@ -121,6 +128,63 @@ def deployment(nodes, first, lobby):
         until(lambda: n.command("cluster configuration"),
               lambda r: r["ready"] and r["revision"] == fingerprint(changed), timeout=20)
     print("ok shared deployments validate group, mobile and delegated launches without granting ingress ownership", flush=True)
+
+
+def broker_deployment(nodes, first, lobby):
+    alpha, bravo, charlie = nodes
+    prepare_deployment(nodes)
+    # The host publishes the alternate endpoints. Only an ingress broker
+    # can declare delegated grants. Charlie deliberately requests too much.
+    broker = f"""messaging={{
+        listen='{HOST}:' .. me.bus, advertise='{HOST}:' .. me.bus, advertise_server_name='localhost',
+        certificate=rift.peer .. '.pem', private_key=rift.peer .. '.key', ca='ca.pem',
+        storage_path=rift.peer .. '.bus', changes_path=rift.peer .. '.changes',
+        streams={{events={{subjects={{'game.event'}}, max_messages=10}}}},
+        principals={{{{name='plugin', token_env='RIFT_TEST_BUS', publish={{'game.event'}}}}}},
+        failover=rift.peer=='bravo' and {{'{HOST}:' .. nodes.alpha.bus, '{HOST}:' .. nodes.charlie.bus}} or nil,
+        delegated=rift.peer~='bravo' and {{arena={{preset='backend',
+            publish={{rift.peer=='charlie' and 'game.>' or 'game.login'}}, subscribe={{'game.login'}}}}}} or nil,
+    }},"""
+    text = shared_source(nodes, first, lobby, broker=broker, arena=instance_logins.launch(bravo))
+    bravo.check(text.replace("rift.peer~='bravo'", "true"), False)
+    alpha.check(text.replace("'.changes'", "'.bus'"), False)
+    bravo.check(text.replace(".. nodes.alpha.bus", ".. 0"), False)
+    alpha.check(text.replace("private_key=rift.peer .. '.key'", "private_key='missing.key'", 1), False)
+    for n in nodes:
+        n.check(text, True)
+        n.start(text)
+    for n in nodes:
+        until(lambda: n.command("cluster configuration"),
+              lambda r: r["ready"] and r["revision"] == fingerprint(text), timeout=20)
+    for field, altered in (
+        ("max_messages=10", "max_messages=rift.peer=='bravo' and 11 or 10"),
+        ("name='plugin'", "name=rift.peer=='bravo' and 'billing' or 'plugin'"),
+        ("advertise_server_name='localhost'", "advertise_server_name=rift.peer=='bravo' and 'other' or 'localhost'"),
+        ("publish={'game.login'}", "publish={rift.peer=='bravo' and 'game.>' or 'game.login'}"),
+    ):
+        reply = edit(alpha, text.replace(field, altered), 400)
+        assert ("service_groups" if field.startswith("publish") else "messaging") in str(reply), reply
+
+    async def check_login():
+        login = await instance_logins.identity(bravo, "arena", "arena", alternates=(alpha, charlie))
+        for alternate in (alpha, charlie):
+            online(alternate, "running", "arena")
+        alpha.env["INSTANCE"] = login["RIFT_BUS_TOKEN"]
+        async with alpha.client("INSTANCE") as client:
+            assert isinstance(await service(client, "rift.perms.revision"), int)
+        await instance_logins.refused(charlie, login)
+        # Correct just the alternate's grants and redeploy. The running
+        # game's existing login should now work at the other endpoint.
+        corrected = text.replace("rift.peer=='charlie' and 'game.>' or 'game.login'", "'game.login'")
+        assert edit(alpha, corrected)["applied"]
+        until(lambda: charlie.command("cluster configuration"),
+              lambda r: r["ready"] and r["revision"] == fingerprint(corrected), timeout=20)
+        charlie.env["INSTANCE"] = login["RIFT_BUS_TOKEN"]
+        async with charlie.client("INSTANCE") as client:
+            assert isinstance(await service(client, "rift.perms.revision"), int)
+
+    asyncio.run(check_login())
+    print("ok one deployment supports local broker endpoints and stores while enforcing shared login policy", flush=True)
 
 
 def advertised(node):
@@ -408,6 +472,7 @@ def initial(nodes, first, lobby):
 def main():
     binary = binary_argument()
     run(binary, deployment)
+    run(binary, broker_deployment)
     run(binary, console)
     run(binary, named, ("alpha", "bravo"))
     run(binary, placement)

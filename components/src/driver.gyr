@@ -2,6 +2,7 @@
 // pointers or lengths are interpreted by the proxy.
 use component_io as ipc
 use os.clock
+use os.stdio
 use str
 use wasm
 use wasm.rift
@@ -246,6 +247,7 @@ fn run(code: &wasi.Linked, name: &[u8], config: &[u8]) -> Result<(), wasm.Error>
     registration(&p, &app)?
     if !send() || rift.phase(&p) != rift.Phase.Ready { return Ok(()) }
     while receive() {
+        WEB_REPLY = 0
         var r = ipc.reader()
         let op = ipc.byte(&IN, &mut r)
         var kind = ipc.TIMER
@@ -286,6 +288,7 @@ fn run(code: &wasi.Linked, name: &[u8], config: &[u8]) -> Result<(), wasm.Error>
         result(&p, &app, kind)?
         if op != ipc.ACTIVATE { save_files(&p.instance.ctx)? }
         if !send() { return Err(wasm.Error.Limit) }
+        if WEB_REPLY != 0 && stdio.write_out(&JOB_BYTES[0..WEB_REPLY]).is_err() { return Err(wasm.Error.Host) }
     }
     Ok(())
 }

@@ -107,7 +107,8 @@ fn send_status(i: usize, body: &mut mem.Buffer<u8>) -> bool {
     let q = &ASKS[i].q
     let ping = &PINGS[i]
     var json: [u8; >..] = []
-    if !presentation.status_override(&mut json, q.protocol, config.trim_host(&q.host), ping.maintenance, ping.online, ping.maximum, &PATCH[i]) {
+    let kind = if ASKS[i].target < config.NBACKENDS { presentation.StatusKind.Routed } else { presentation.StatusKind.UnknownHost }
+    if !presentation.status_override(&mut json, q.protocol, config.trim_host(&q.host), ping.maintenance, ping.online, ping.maximum, &PATCH[i], kind) {
         failed(&error("invalid status override"))
         return false
     }

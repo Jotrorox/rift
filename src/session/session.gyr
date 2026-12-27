@@ -33,7 +33,9 @@ use wire
 
 enum Phase { Status, Login, Config, Finishing, Play }
 
-struct Attempt { source: usize, target: usize, cause: players.Cause }
+// A slot may be recycled while the client is still acknowledging a world.
+// The two names belong to this particular attempted transfer.
+struct Attempt { source: [u8; ..32], target: [u8; ..32], cause: players.Cause }
 
 struct Player {
     trace: logger.Trace,
@@ -241,7 +243,10 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
         }
     }
     var override = target != config.NONE
-    if !override { target = config.route(p.listener, &p.host).unwrap_or(config.NONE) }
+    if !override {
+        target = config.route(p.listener, &p.host).unwrap_or(config.NONE)
+        override = config.LISTENERS[p.listener].by_host
+    }
     if config.ON_HANDSHAKE {
         let a = await script.ask(connection(p, c, script.Ask.Handshake))
         if a.failed || a.text.len() > 0 {
@@ -261,7 +266,9 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
         }
         return None
     }
-    if target == config.NONE { return await deny(p, c, "login.missing", "There is no server at this address.") }
+    // Login and initial-server hooks can resolve an unmatched hostname
+    // once the caller's identity is known. Never invent a default for it.
+    if target == config.NONE && !config.ON_LOGIN { return await deny(p, c, "login.missing", "There is no server at this address.") }
     p.ids = match ids.find(p.protocol) {
         Some(x) => x,
         None => return await deny(p, c, "login.version", "This proxy does not know your version of Minecraft."),

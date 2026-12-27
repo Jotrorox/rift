@@ -135,11 +135,26 @@ fn begin(s: &Session, start: &Start) -> bool {
     // covers a stalled or mismatched worker that no longer reads its pipe.
     var until = clock.monotonic_us() + s.timeout * 8 + 3000000
     if n == 0 || !write_all(&s.feed, &header, until) || !write_all(&s.feed, &buf[0..n], until) { return false }
+    var pages: usize = 0
+    var deadline: u64 = 0
     loop {
         var status: [u8; 1] = [0]
-        if !read_all(&s.capture, &mut status, until) { return false }
+        if !read_all(&s.capture, &mut status, until) {
+            if clock.monotonic_us() >= until { fmt.eprintln("rift: database worker startup timed out") }
+            return false
+        }
         if status[0] == 1 { return true }
-        if status[0] != 2 { return false }
+        if status[0] == 3 && start.settings.backend == Backend.SQLite {
+            // SQLite validates the directory before announcing readiness.
+            // Bound the number of pages, total time and wait for each one.
+            let now = clock.monotonic_us()
+            if pages == 0 { deadline = now + 300000000 }
+            pages += 1
+            if pages >= CAPACITY / HISTORY_PAGE || now >= deadline { return false }
+            until = (now + s.timeout + 3000000).min(deadline)
+            continue
+        }
+        if status[0] != 2 || pages > 0 { return false }
         if !start.settings.standby {
             fmt.eprintln("rift: database already owned by another Rift, set database.standby = true to wait")
             return false

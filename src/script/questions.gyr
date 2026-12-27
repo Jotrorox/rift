@@ -131,11 +131,15 @@ async fn enqueue(q: Question, player: usize, target: usize, line: &[u8]) -> Answ
         if a.failed || a.handled { return a }
     }
     let to = if a.backend != config.NONE { a.backend } else { target }
+    // A redirect changes the proposed game for the remaining callbacks.
+    // A slot being reused during a deferred decision does not.
+    var details = q.details
+    if kind == TRANSFER && a.backend != config.NONE { details.destination = config.instance_label(to) }
     if plugins.enabled(kind) || (kind == COMMAND && plugins.enabled(CHAT)) {
         let ctx = plugins.Context {
             kind: kind, slot: player, listener: q.listener, protocol: q.protocol,
             name: &q.name, uuid: &q.uuid, host: &q.host, ip: &q.ip,
-            target: to, line: line, details: q.details,
+            target: to, line: line, details: details,
         }
         let result = await plugins.dispatch(&ctx, q.ask == Ask.BackendCommand)
         if result.failed || result.handled {
@@ -144,7 +148,7 @@ async fn enqueue(q: Question, player: usize, target: usize, line: &[u8]) -> Answ
     }
     // No interpreter reservation or component request spans a network wait.
     if remote_enabled(kind) {
-        let result = await remote_decision(kind, player, to, line)
+        let result = await remote_decision(kind, player, to, line, &details)
         if result.failed || result.handled { return result }
     }
     a
@@ -164,10 +168,9 @@ pub async fn disconnected(q: Question) {
 }
 
 pub async fn hook(ask: Ask, player: usize, backend: usize, line: &[u8],
-    source: usize = config.NONE, success: bool = false) -> Answer {
+    details: plugins.Details = plugins.NO_DETAILS) -> Answer {
     if player >= players.limit() || !players.SLOTS[player].active { return FAILURE }
     let p = &players.SLOTS[player]
-    let details = plugins.Details { source: source, success: success, ..plugins.NO_DETAILS }
     let q = Question { ask: ask, details: details, listener: p.listener, protocol: p.protocol, host: p.host, ip: p.peer, name: p.name, uuid: auth.dashed(&p.uuid) }
     await enqueue(q, player, backend, line)
 }

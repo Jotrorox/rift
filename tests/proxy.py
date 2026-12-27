@@ -402,6 +402,58 @@ def check_hooks(binary):
     print("ok: on_handshake, on_login, status by hostname, 100 players at once")
 
 
+def check_initial_routes(binary):
+    with contextlib.closing(Backend("lobby")) as lobby, contextlib.closing(Backend("games")) as games:
+        hooks = """
+        network = { initial = {"games"}, access = {lobby = {deny = {"Blocked"}}} },
+        fallback = true,
+        fallbacks = { games = {"lobby"} },
+        on_login = function(p)
+            if p.hostname == "denied.example" then
+                assert(p.default_server == nil)
+                return "Invalid invitation"
+            end
+        end,
+        on_initial_server = function(p)
+            if p.hostname == "localhost" or p.hostname == "wild.example" then
+                assert(p.default_server == "lobby")
+            else
+                assert(p.default_server == nil)
+                if p.hostname == "dynamic.example" then return "games" end
+            end
+        end,
+        """
+        config = configuration(lobby, games, extra=hooks)
+        with proxy(binary, config) as (port, _):
+            for name, host, backend in (("Matched", "localhost", "lobby"),
+                                        ("Dynamic", "dynamic.example", "games")):
+                with contextlib.closing(Player(port, name, 774, host)) as player:
+                    assert not player.kicked and player.where() == backend, (host, player.kicked)
+            for name, host, reason in (("Unknown", "unknown.example", b"no server"),
+                                       ("Denied", "denied.example", b"Invalid invitation"),
+                                       ("Blocked", "localhost", b"cannot join")):
+                with contextlib.closing(Player(port, name, 774, host)) as player:
+                    assert player.kicked and reason in player.kicked, (host, player.kicked)
+            assert status(port)["description"] == "lobby"
+        # A table containing only '*' is still a hostname policy.
+        with proxy(binary, config.replace('["localhost"]', '["*"]')) as (port, _):
+            with contextlib.closing(Player(port, "Wildcard", 774, "wild.example")) as player:
+                assert not player.kicked and player.where() == "lobby"
+        direct = config.replace('{ ["localhost"] = "lobby" }', '"lobby"')
+        with proxy(binary, direct) as (port, _):
+            with contextlib.closing(Player(port, "Direct", 774)) as player:
+                assert not player.kicked and player.where() == "games"
+        # An explicit hook choice and an initial list are both complete
+        # decisions. Neither can silently send a player to an unrelated server.
+        games.stop_accepting()
+        for source, host in ((config, "dynamic.example"), (direct, "localhost")):
+            with proxy(binary, source) as (port, _):
+                with contextlib.closing(Player(port, "Unavailable", 774, host)) as player:
+                    assert player.kicked, host
+        assert not lobby.errors and not games.errors, (lobby.errors, games.errors)
+    print("ok: unmatched login hooks, hostname routes, access, explicit destinations and fallbacks")
+
+
 def check_forwarding(binary):
     lobby, games = Backend("lobby", forwarding=True), Backend("games", forwarding=True)
     extra = 'forwarding = { mode = "velocity" },'
@@ -629,6 +681,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     binary = str(parser.parse_args().binary.resolve())
-    for check in (check_switch, check_fallback, check_hooks, check_forwarding, check_online):
+    for check in (check_switch, check_fallback, check_hooks, check_initial_routes, check_forwarding, check_online):
         check(binary)
     print("PASS")

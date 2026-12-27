@@ -63,7 +63,7 @@ variable names. Keep the token values out of the source and command line.
 - The dashboard keeps the token in page memory. Signing out or reloading
   clears it. Configure `web.ui = false` to disable the dashboard. With
   `web.api = false`, the web listener returns 404 for every `/api/` route.
-  [Lua web extensions](#lua-web-extensions) and their dashboard console
+  [Web extensions](#web-extensions) and their dashboard console
   still work. These settings leave the local admin listener unchanged.
 
 The dashboard offers views for live traffic and routes, player transfers,
@@ -304,14 +304,32 @@ response headers. Unregistered extensions return 404, invalid responses
 return 502, and temporarily unavailable handlers return 503. Audit records
 contain the route ID and result, omitting paths, queries and bodies.
 
-### Lua web extensions
+### Web extensions
 
-An `on_http` function on the configuration table handles `/ext` and
-`/ext/...` on the **web** listener. It requires the `extensions` grant and
-a valid bearer token. A group-scoped account cannot hold this grant.
+The **web** listener accepts `/ext` and `/ext/...` with a valid bearer token
+and the `extensions` grant. A group-scoped account cannot hold this grant.
 The routes continue working with `web.api = false`. Use **Extensions** in
 the dashboard to send a request and inspect the response as text. With
 the API disabled, Rift checks the supplied token on the first request.
+
+Rift calls the configuration's `on_http` function first when present.
+If it is absent or returns `nil`, Rift calls eligible LuaJIT and Wasm
+plugins in plugin list order. A plugin must register its HTTP hook and
+have `components.NAME.http = true`. The first response ends dispatch,
+including an explicit 404. A callback error also stops dispatch. If all
+handlers decline, Rift returns 404.
+
+The [same plugin hook](plugins.md#operator-commands-and-http) can receive
+named requests on `/api/plugins/NAME/...`. Those require the separate
+`http` grant. A named suffix can itself start with `/ext`, so check for
+`operator` in the request context before serving a web-only resource.
+Routes registered with `rift.http("name", fn)` in the configuration
+serve only the named API.
+
+#### Lua web extensions
+
+Add these fields to the table returned by `rift.lua`. This handler
+owns `/ext/count` and passes all other paths to plugins.
 
 ```lua
 web = {
@@ -329,7 +347,7 @@ on_http = function(req)
 end,
 ```
 
-The function receives the HTTP `method`, `path`, raw `query` without `?`,
+The function receives the HTTP `method`, full `path`, raw `query` without `?`,
 UTF-8 `body`, lowercase `headers` and `context`. Rift removes authorization,
 proxy authorization, cookie and set-cookie fields before dispatch. All HTTP
 methods reach the callback. A HEAD response carries the headers only.
@@ -343,15 +361,16 @@ account. `context.operator.permissions` is a sorted array of its grants, or
 callers. Check authorization inside the handler before exposing privileged
 data or changing state.
 
-Return `nil` for 404 or a table with a required UTF-8 `body`. The optional
+Return `nil` to decline or a table with a required UTF-8 `body`. The optional
 `status` defaults to 200 and accepts integers from 200 to 599. Use an empty
 body for 204, 205 and 304. `content_type` defaults to
 `text/plain; charset=utf-8` and accepts a MIME type with optional parameters
 up to 256 bytes. For HTML, use `text/html; charset=utf-8`, escape untrusted
 text and respect the service's Content Security Policy. The response cannot
 set custom headers. Request and response bodies each have a 256 KiB limit.
-Four requests can reserve buffers at once. A failed callback returns a
-generic error without exposing Lua diagnostics to the client.
+Four requests can reserve buffers at once. The same body, MIME and status
+limits apply to plugin responses under `/ext`. A failed callback returns a
+generic error without exposing handler diagnostics to the client.
 
 ### Configuration writes
 
@@ -444,7 +463,7 @@ Each backend includes its name, display label, configured protocol’s release
 label (or `null`), health, availability and player count. Configure a display
 label of 1–64 characters or `false` per backend or service group. Group
 labels also apply to runtime instances.
-Hidden backends stay available to administrators and Lua web hooks.
+Hidden backends stay available to administrators and web extension hooks.
 
 **Keep `exposure = "operator"` on a trusted network.** It adds listener,
 service and backend addresses, version, revision and traffic counters to

@@ -3,6 +3,7 @@
 use cluster
 use config
 use control
+use encoding.json
 use exec.full.with_timeout
 use link
 use link.Link
@@ -12,6 +13,7 @@ use os.clock
 use players
 use policy
 use presentation
+use presentation.StatusKind
 use stats
 use script
 use translate
@@ -33,6 +35,9 @@ struct Entry { key: Query, revision: u64, expiry: u64, start: usize, end: usize 
 static var CACHE: [Entry; MAX] = [Entry { key: EMPTY, revision: 0, expiry: 0, start: 0, end: 0 }; MAX]
 static var STORE: [[u8; PAGE]; PAGES] = [[0; PAGE]; PAGES]
 static var POS: usize = 0
+// Parsing is synchronous. A single shared tape can hold even a status
+// packet filled with one-digit JSON values and separators.
+static var DOCUMENT: [json.Node; 65536] = [json.NODE; 65536]
 
 fn same(a: &Query, b: &Query) -> bool {
     a.listener == b.listener && a.backend == b.backend && a.protocol == b.protocol && a.port == b.port && wire.equal(&a.host, &b.host)
@@ -79,13 +84,13 @@ fn remember(q: &Query, data: &[u8]) {
     POS = end
 }
 
-fn local_status(q: &Query, c: &mut Link) -> bool {
-    var json: [u8; >..] = []
-    presentation.status(&mut json, q.protocol, config.trim_host(&q.host), control.MAINTENANCE,
-        players.count(config.NONE) + cluster.count(), policy.maximum())
+fn local_status(q: &Query, c: &mut Link, kind: StatusKind) -> bool {
+    var document: [u8; >..] = []
+    presentation.status(&mut document, q.protocol, config.trim_host(&q.host), control.MAINTENANCE,
+        players.count(config.NONE) + cluster.count(), policy.maximum(), kind)
     var packet: [u8; >..] = []
     packet.push(0)
-    wire.put_string(&mut packet, &json)
+    wire.put_string(&mut packet, &document)
     link.queue(c, &packet).is_ok()
 }
 
@@ -103,7 +108,7 @@ fn request(q: &Query, b: &mut Link) -> bool {
 fn answer(q: &Query, c: &mut Link, packet: &[u8], revision: u64) -> bool {
     var r = wire.reader()
     if wire.varint(packet, &mut r) != 0 { return false }
-    let _ = wire.string(packet, &mut r, 131068)
+    let (a, b) = wire.string(packet, &mut r, 131068)
     if r.bad || r.at != packet.len() { return false }
     let clients = policy.clients(q.backend)
     if clients != 0 {
@@ -113,6 +118,12 @@ fn answer(q: &Query, c: &mut Link, packet: &[u8], revision: u64) -> bool {
             return link.queue(c, &converted).is_ok()
         }
     }
+    // A translated reply already passed the JSON parser. Check unmodified
+    // replies too, before adding them to the shared cache.
+    var text: [u8; >..] = []
+    text.extend(&packet[a..b])
+    let document = match json.parse(&text, &mut DOCUMENT) { Ok(d) => d, Err(_) => return false }
+    if !document.is_object() { return false }
     if config.REVISION == revision { remember(q, packet) }
     link.queue(c, packet).is_ok()
 }
@@ -134,14 +145,18 @@ async fn fetch(q: &Query, c: &mut Link, body: &mut mem.Buffer<u8>) -> bool {
 // A missing hostname route still has no default, even with fallback enabled.
 async fn upstream(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed: bool, trace: &mut logger.Trace) -> bool {
     if q.backend >= config.NBACKENDS { return false }
-    let options = policy.order(q.backend, true, routed)
+    let options = policy.order(q.backend, policy.first_choice(routed))
     let revision = config.REVISION
     let ms = policy.CURRENT.connect_ms as u64
+    // Reserve time for the response and pong within the 15 s exchange
+    // deadline, even when several destinations accept and then go silent.
+    let deadline = clock.monotonic_us() / 1000 + 10000
     for i in 0..options.len() {
-        if revision != config.REVISION { return false }
+        let now = clock.monotonic_us() / 1000
+        if revision != config.REVISION || now >= deadline { return false }
         q.backend = options[i]
         trace.backend = q.backend
-        match await with_timeout(ms.ms(), fetch(q, c, body)) {
+        match await with_timeout(ms.min(deadline - now).ms(), fetch(q, c, body)) {
             Ok(true) => return true,
             Ok(false) => logger.attempt(trace, "status", "status_error", "Unavailable", "The backend did not return a valid status."),
             Err(_) => logger.attempt(trace, "status", "status_timeout", "TimedOut", "The backend status request timed out."),
@@ -156,14 +171,22 @@ pub async fn serve(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, route
         return
     }
     stats.PINGS += 1
-    if config.ON_STATUS && await script.status(q.listener, q.protocol, &q.host, &q.ip, q.backend, control.MAINTENANCE,
-        players.count(config.NONE) + cluster.count(), policy.maximum(), body, trace) {
+    let routed_host = q.backend < config.NBACKENDS
+    var overridden = false
+    if config.ON_STATUS {
+        let online = if routed_host { players.count(config.NONE) + cluster.count() } else { 0 }
+        let maximum = if routed_host { presentation.status_maximum(&q.host, policy.maximum()) } else { policy.maximum() }
+        overridden = await script.status(q.listener, q.protocol, &q.host, &q.ip, q.backend, control.MAINTENANCE,
+            online, maximum, body, trace)
+    }
+    if overridden {
         if link.queue(c, mem.values(body)).is_err() { return }
-    } else if presentation.has_status() || (config.PATH.len() == 0 && !config.DIRECT_BACKEND_STATUS) {
-        if !local_status(q, c) { return }
+    } else if !routed_host {
+        if !local_status(q, c, StatusKind.UnknownHost) { return }
+    } else if control.MAINTENANCE || presentation.has_status() || (config.PATH.len() == 0 && !config.DIRECT_BACKEND_STATUS) {
+        if !local_status(q, c, StatusKind.Routed) { return }
     } else if !await upstream(q, c, body, routed, trace) {
-        logger.failed(trace, "status", "no_eligible_backend", "Unavailable", "No server could answer the status request.")
-        return
+        if !local_status(q, c, StatusKind.Unavailable) { return }
     }
     if (await link.flush(c)).is_err() || (await link.next(c, body, 9)).is_err() { return }
     if mem.len(body) == 9 && mem.values(body)[0] == 1 { let _ = await link.send(c, mem.values(body)) }

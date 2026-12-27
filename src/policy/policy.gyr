@@ -129,14 +129,24 @@ fn add(out: &mut [usize; ..config.MAX_BACKENDS], target: usize) {
     out.push(target)
 }
 
-// An ordered, duplicate-free list. Rejections are terminal. Only unavailable
-// or inaccessible backends may be skipped by the caller.
-pub fn order(at: usize, first: bool, override: bool) -> [usize; ..config.MAX_BACKENDS] {
+pub enum Selection { Initial, Route, Hook, Recovery }
+
+pub fn first_choice(routed: bool) -> Selection {
+    if !routed && CURRENT.initial.len() > 0 { Selection.Initial } else { Selection.Route }
+}
+
+// An explicit list or a login hook owns the whole choice. Ordinary routes
+// and recovery can append their fallback destinations without duplicates.
+pub fn order(at: usize, choice: Selection) -> [usize; ..config.MAX_BACKENDS] {
     var out: [usize; ..config.MAX_BACKENDS] = []
-    if first {
-        if CURRENT.initial.len() == 0 || override { add(&mut out, at) } else { for i in 0..CURRENT.initial.len() { add(&mut out, CURRENT.initial[i]) } }
-    } else {
-        for i in 0..CURRENT.hubs.len() { add(&mut out, CURRENT.hubs[i]) }
+    match choice {
+        Selection.Initial => {
+            for i in 0..CURRENT.initial.len() { add(&mut out, CURRENT.initial[i]) }
+            return out
+        }
+        Selection.Hook => { add(&mut out, at); return out }
+        Selection.Route => { add(&mut out, at) }
+        Selection.Recovery => { for i in 0..CURRENT.hubs.len() { add(&mut out, CURRENT.hubs[i]) } }
     }
     if at < config.NBACKENDS {
         for i in 0..CURRENT.fallbacks[at].len() { add(&mut out, CURRENT.fallbacks[at][i]) }

@@ -203,6 +203,57 @@ async def clustered(nodes, guest, backend):
     print("ok: WIT permission replication, follower writes, promotion and actor audit")
 
 
+async def stale_peer(peers, guest):
+    from cluster_configuration import applied, edit, source as deployment
+    from cluster_gyr import eventually
+    from permissions_gyr_bus import committed, console, elect, ready
+
+    root = peers[0].root
+    shutil.copyfile(guest, root / "permissions.wasm")
+    modules = root / "lua"
+    modules.mkdir()
+    for peer in peers:
+        peer.env["RIFT_PEER"] = peer.name
+        (root / ("state-" + peer.name)).mkdir()
+        (modules / f"initial_{peer.name}.lua").write_text("return true")
+    setup = f"""
+  database = {{backend="sqlite", permissions=false, file="db-" .. rift.peer .. ".sqlite3"}},
+  components = {{ranker={{path="permissions.wasm", allow={lua(READS + WRITES)}}}}},
+"""
+    original = deployment(peers, 123).replace("return {", "return {" + setup, 1).replace(
+        "configuration = true", "configuration = true, permissions = true")
+    await asyncio.gather(*(asyncio.to_thread(peer.start, original) for peer in peers))
+    for peer in peers:
+        (modules / f"initial_{peer.name}.lua").write_text("return false")
+        await ready(peer)
+    await applied(peers, original, 123)
+    leader = await elect(peers)
+    others = [peer for peer in peers if peer is not leader]
+    leader.stop()
+    for peer in others:
+        await eventually(lambda: peer.command("cluster"),
+                         lambda s: s["state"]["ready"] and s["state"]["leader"] != leader.name and
+                         not next(p for p in s["peers"] if p["name"] == leader.name)["connected"])
+    assert run(console(others[0]), "grant") == "changed"
+    await committed(others, 2)
+    updated = original.replace("max_players = 123", "max_players = 72")
+    assert edit(others[1], updated)["applied"]
+    await applied(others, updated, 72)
+    # The guest calls permissions.set in init and requires an error.
+    # Waiting for the new deployment here would deadlock startup, since
+    # the interpreter must finish initialization before it can install it.
+    leader.start(original)
+    await ready(leader)
+    await applied(peers, updated, 72)
+    await committed(peers, 2)
+    admin = console(leader)
+    assert not nodes(admin, "probe.init")
+    assert run(admin, "has") == "yes"
+    assert run(admin, "unset") == "changed"
+    await committed(peers, 3)
+    print("ok: rejected init write, stale deployment catch-up and active WIT permission callbacks")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
@@ -221,6 +272,8 @@ def main():
                 asyncio.run(asyncio.wait_for(clustered(nodes, guest, backend), 70))
         finally:
             backend.close()
+        with network(binary, ["alpha", "bravo", "charlie"]) as peers:
+            asyncio.run(asyncio.wait_for(stale_peer(peers, guest), 60))
 
 
 if __name__ == "__main__":

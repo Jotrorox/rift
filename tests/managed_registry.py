@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -288,6 +289,96 @@ end})
     print("ok explicit transfer selects the current game while the group alias balances across slots", flush=True)
 
 
+def transfer_snapshot(binary, root):
+    """Replace a managed game during a handover and a deferred decision."""
+    base = free_range(3)
+    has_luajit = (binary.with_name("rift-luajit" + binary.suffix).is_file()
+                  or os.getenv("RIFT_LUAJIT") or shutil.which("luajit"))
+    workers = ("first", "second") if has_luajit else ()
+    spec = f"""authentication={{allow_offline_hooks=true}},translation={{detect=false}},
+        service_groups={{arena={{instances=1,port_range={{{base + 2},{base + 2}}},{command()} }}}}"""
+    observers = """
+local events = ""
+rift.on("after_transfer", function(p)
+    assert(p.server == p.previous_server)
+    events = events .. p.server .. ">" .. p.target .. ":" .. tostring(p.success) .. "|"
+end)
+"""
+    plugins = []
+    for name in workers:
+        folder = root / "plugins" / name
+        folder.mkdir(parents=True)
+        (folder / "init.lua").write_text(observers + """
+local ticket, target
+rift.on("before_transfer", function(p)
+    if p.target ~= "lobby" then ticket, target = rift.defer(), p.target end
+end)
+rift.on("http", function(p)
+    if p.path == "/release" then
+        assert(rift.resolve(ticket, true))
+        ticket = nil
+    end
+    return {json={events=events, pending=ticket and target or false}}
+end)
+""")
+        plugins.append(f'{name}={{path="plugins/{name}/init.lua", trusted=true, '
+                       'http=true, deadlines={before_transfer=10000}}')
+    spec += ", components={" + ",".join(plugins) + "}"
+    with closing(Backend("lobby")) as lobby:
+        proxy = Proxy(binary, root, base, f"lobby='127.0.0.1:{lobby.port}'", "arena", spec)
+        proxy.path.write_text(observers + """
+rift.command("events", {console=true,run=function() return events end})
+""" + proxy.source)
+
+        def observer(name, path="state"):
+            return proxy.request(endpoint=f"/api/plugins/{name}/{path}")
+
+        def pending():
+            return next((name for name in workers if observer(name)["pending"]), None)
+
+        def check(expected):
+            actual = proxy.request("plugins run events")["message"]
+            assert actual == expected, (actual, expected)
+            for name in workers:
+                await_condition(lambda: observer(name)["events"] == expected)
+
+        def replace_source(player, old):
+            assert player.where() == old
+            # Start Configuration releases the old game before the handover finishes.
+            player.command("server lobby")
+            assert player.client.receive()[0] == player.ids["start_configuration"]
+            proxy.request("stop " + old)
+            proxy.wait(old, "stopped")
+            proxy.request("remove " + old)
+            proxy.request("create arena")
+
+        with proxy.running(), closing(proxy.player("Complete")) as player:
+            replace_source(player, "arena")
+            player.client.send(player.ids["configuration_ack"])
+            player.configure()
+            assert player.where() == "lobby"
+            expected = "arena>lobby:true|"
+            check(expected)
+            with closing(proxy.player("Aborted")) as aborted:
+                replace_source(aborted, "arena-2")
+            expected += "arena-2>lobby:false|"
+            check(expected)
+            if workers:
+                # A deferred decision must never approve or name a new occupant.
+                player.command("server arena-3")
+                first = await_condition(pending)
+                assert observer(first)["pending"] == "arena-3"
+                proxy.request("remove arena-3")
+                proxy.request("create arena")
+                observer(first, "release")
+                second = await_condition(pending)
+                assert second != first and observer(second)["pending"] == "arena-3"
+                observer(second, "release")
+                assert player.message() and player.where() == "lobby"
+                check(expected + "lobby>arena-3:false|")
+    print("ok transfer observers retain the original game names across managed slot reuse", flush=True)
+
+
 def ready(node, peers=True):
     return until(lambda: node.command("cluster"),
                  lambda s: s["state"]["ready"] and (not peers or all(p["connected"] for p in s["peers"])),
@@ -562,7 +653,7 @@ def replacement_move(binary):
 
 def main():
     binary = binary_argument()
-    for case in (identities, keeper, interrupted_removal, long_name, slot_limit, exact_transfer):
+    for case in (identities, keeper, interrupted_removal, long_name, slot_limit, exact_transfer, transfer_snapshot):
         with tempfile.TemporaryDirectory(prefix="rift-managed-registry-") as work:
             case(binary, Path(work))
     reserved_names(binary)

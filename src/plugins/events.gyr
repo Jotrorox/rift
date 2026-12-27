@@ -155,10 +155,10 @@ fn close(guard: Reservation) {
 
 pub struct Details {
     pub id: u64, pub peer_port: u16, pub local_ip: [u8; ..47], pub local_port: u16,
-    pub source: usize, pub success: bool,
+    pub source: [u8; ..32], pub destination: [u8; ..32], pub success: bool,
 }
 pub const NO_DETAILS: Details = Details {
-    id: 0, peer_port: 0, local_ip: [], local_port: 0, source: config.NONE, success: false,
+    id: 0, peer_port: 0, local_ip: [], local_port: 0, source: [], destination: [], success: false,
 }
 
 pub fn endpoint(ip: &[u8], port: u16) -> [u8; ..64] {
@@ -202,9 +202,14 @@ fn snapshot(f: &mut ipc.Frame, ctx: &Context, canonical: &[u8], id: u64, current
     ipc.bytes(f, &uuid)
     ipc.bytes(f, config.trim_host(ctx.host))
     ipc.bytes(f, ctx.ip)
-    ipc.bytes(f, if ctx.kind == ipc.SWITCH { server(ctx.details.source) } else { current })
-    let backend = if ctx.kind == ipc.ROUTE { config.route(ctx.listener, ctx.host).unwrap_or(config.NONE) } else { ctx.target }
-    ipc.bytes(f, server(backend))
+    if ctx.kind == ipc.TRANSFER || ctx.kind == ipc.SWITCH {
+        ipc.bytes(f, &ctx.details.source)
+        ipc.bytes(f, &ctx.details.destination)
+    } else {
+        ipc.bytes(f, current)
+        let backend = if ctx.kind == ipc.ROUTE { config.route(ctx.listener, ctx.host).unwrap_or(config.NONE) } else { ctx.target }
+        ipc.bytes(f, server(backend))
+    }
     ipc.bytes(f, language)
     ipc.bytes(f, canonical)
     if ctx.kind == ipc.COMMAND {

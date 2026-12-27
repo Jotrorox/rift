@@ -16,9 +16,10 @@ struct Settings {
     messages: [Message; ..MAX_MESSAGES],
     default_lang: Part,
     status: [Entry; ..MAX_ENTRIES],
+    notices: StatusNotices,
     tabs: Tabs,
 }
-const EMPTY_SETTINGS: Settings = Settings { bytes: [], themes: [], messages: [], default_lang: BLANK, status: [], tabs: NO_TABS }
+const EMPTY_SETTINGS: Settings = Settings { bytes: [], themes: [], messages: [], default_lang: BLANK, status: [], notices: NO_NOTICES, tabs: NO_TABS }
 static var CONFIGS: [Settings; 2] = [EMPTY_SETTINGS; 2]
 static var CURRENT: usize = 0
 
@@ -114,6 +115,7 @@ pub fn reset() {
     candidate.messages.clear()
     candidate.default_lang = BLANK
     candidate.status.clear()
+    candidate.notices = NO_NOTICES
     candidate.tabs = NO_TABS
 }
 

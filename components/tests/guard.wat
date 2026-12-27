@@ -18,11 +18,11 @@
   (import "rift:plugin/text@0.3.0" "plain" (func $plain (param i32 i32 i32 i32 i32 i32 i32)))
   (import "rift:plugin/players@0.3.0" "menu" (func $show-menu (param i32 i32 i32 i32 i32)))
   (import "rift:plugin/players@0.3.0" "dialog" (func $show-dialog (param i32 i32 i32 i32 i32)))
-  (memory (export "memory") 2)
+  (memory (export "memory") 10)
   (global $next (mut i32) (i32.const 4096))
   ;; No retained input. Wrap the scratch space after completed hook calls.
   (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (local $p i32)
-    global.get $next i32.const 65536 i32.gt_u
+    global.get $next i32.const 524288 i32.gt_u
     if i32.const 4096 global.set $next end
     global.get $next local.tee $p local.get 3 i32.add i32.const 7 i32.add i32.const -8 i32.and global.set $next
     local.get $p)
@@ -177,8 +177,7 @@
     i32.const 1764 i32.const 1740 i32.store
     i32.const 1768 i32.const 12 i32.store
     i32.const 1536)
-  ;; Exercise the opt-in HTTP hook. GET selects a fixture response by path
-  ;; length. POST echoes the UTF-8 body verbatim. No headers may cross.
+  ;; Exercise both HTTP surfaces. Only /ext receives request headers.
   (data (i32.const 2656) "text/plain")
   (data (i32.const 2672) "application/json")
   (data (i32.const 2704) "text/html")
@@ -192,8 +191,59 @@
     i32.const 2616 local.get $body i32.store
     i32.const 2620 local.get $size i32.store
     i32.const 2600)
+  ;; Copy the lowered list of header pairs to the last page as name:value lines.
+  (func $headers (param $ptr i32) (param $count i32) (result i32) (local $out i32)
+    i32.const 589824 local.set $out
+    loop $next
+      local.get $out local.get $ptr i32.load local.get $ptr i32.load offset=4 memory.copy
+      local.get $out local.get $ptr i32.load offset=4 i32.add local.tee $out i32.const 58 i32.store8
+      local.get $out i32.const 1 i32.add local.tee $out
+      local.get $ptr i32.load offset=8 local.get $ptr i32.load offset=12 memory.copy
+      local.get $out local.get $ptr i32.load offset=12 i32.add local.tee $out i32.const 10 i32.store8
+      local.get $out i32.const 1 i32.add local.set $out
+      local.get $ptr i32.const 16 i32.add local.set $ptr
+      local.get $count i32.const 1 i32.sub local.tee $count br_if $next
+    end
+    i32.const 200 i32.const 2656 i32.const 10
+    i32.const 589824 local.get $out i32.const 589824 i32.sub call $reply)
   (func (export "rift:plugin/handler@0.3.0#http") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
-    local.get 9 if unreachable end
+    (local $action i32)
+    i32.const 4096 global.set $next
+    local.get 9 if
+      ;; Trap if a named route unexpectedly carries headers. Decline all
+      ;; web requests outside /ext/wasm/ so later plugins may handle them.
+      local.get 3 i32.const 4 i32.lt_u if unreachable end
+      local.get 2 i32.load i32.const 0x7478652f i32.ne if unreachable end
+      local.get 3 i32.const 11 i32.lt_u if i32.const 0 return end
+      local.get 2 i32.load offset=5 i32.const 0x6d736177 i32.ne if i32.const 0 return end
+      local.get 2 i32.load8_u offset=10 local.set $action
+      ;; context, method, path, query, headers, echo, oversize and bad-response.
+      local.get $action i32.const 99 i32.eq if
+        i32.const 200 i32.const 2672 i32.const 16 local.get 10 local.get 11 call $reply return
+      end
+      local.get $action i32.const 109 i32.eq if
+        i32.const 200 i32.const 2656 i32.const 10 local.get 0 local.get 1 call $reply return
+      end
+      local.get $action i32.const 112 i32.eq if
+        i32.const 200 i32.const 2656 i32.const 10 local.get 2 local.get 3 call $reply return
+      end
+      local.get $action i32.const 113 i32.eq if
+        i32.const 200 i32.const 2656 i32.const 10 local.get 4 local.get 5 call $reply return
+      end
+      local.get $action i32.const 104 i32.eq if local.get 8 local.get 9 call $headers return end
+      local.get $action i32.const 101 i32.eq if
+        i32.const 202 i32.const 2704 i32.const 9 local.get 6 local.get 7 call $reply return
+      end
+      local.get $action i32.const 111 i32.eq if
+        i32.const 65536 i32.const 120 i32.const 262145 memory.fill
+        i32.const 200 i32.const 2656 i32.const 10 i32.const 65536 i32.const 262145 call $reply return
+      end
+      local.get $action i32.const 98 i32.eq if
+        i32.const 204 i32.const 2656 i32.const 10 local.get 2 local.get 3 call $reply return
+      end
+      i32.const 0 return
+    end
+    ;; Named API GET selects a response by path length, POST echoes the body.
     local.get 1 i32.const 4 i32.eq if
       i32.const 201 i32.const 2656 i32.const 10 local.get 6 local.get 7 call $reply return
     end

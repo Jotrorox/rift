@@ -130,7 +130,24 @@ fn status_services(out: &mut [u8; >..]) {
     out.extend(",\"metrics\":")
     if let Some(addr) = ACTIVE[METRICS_SERVICE].bound { quote(out, socket.display_socket_addr(&addr).bytes()) } else { out.extend("null") }
     out.extend("},\"http_hook\":")
-    out.extend(if LIVE.on_http { "true" } else { "false" })
+    out.extend(if web_enabled() { "true" } else { "false" })
+}
+
+fn status_backend(out: &mut [u8; >..], i: usize, operator: bool, online: usize) {
+    out.extend("{\"name\":")
+    quote(out, config.instance(i))
+    out.extend(",\"display\":")
+    quote(out, &display_name(i))
+    if operator {
+        out.extend(",\"address\":")
+        quote(out, socket.display_socket_addr(&config.BACKENDS[i].addr).bytes())
+    }
+    out.extend(",\"version\":")
+    let label = translate.release_label(policy.CURRENT.versions[i])
+    if label.len() == 0 { out.extend("null") } else { quote(out, &label) }
+    let row = fmt.text(n = 144, ",\"healthy\":{},\"available\":{},\"players\":{}}}",
+        control.HEALTHY[i], available(i), online)
+    out.extend(row.bytes())
 }
 
 fn status_document(out: &mut [u8; >..]) {
@@ -146,20 +163,7 @@ fn status_document(out: &mut [u8; >..]) {
         if !public_rows(i) { continue }
         if !first { out.push(b',') }
         first = false
-        out.extend("{\"name\":")
-        quote(out, config.instance(i))
-        out.extend(",\"display\":")
-        quote(out, &display_name(i))
-        if PAGE.operator {
-            out.extend(",\"address\":")
-            quote(out, socket.display_socket_addr(&config.BACKENDS[i].addr).bytes())
-        }
-        out.extend(",\"version\":")
-        let label = translate.release_label(policy.CURRENT.versions[i])
-        if label.len() == 0 { out.extend("null") } else { quote(out, &label) }
-        let row = fmt.text(n = 144, ",\"healthy\":{},\"available\":{},\"players\":{}}}",
-            control.HEALTHY[i], available(i), count.local[i] + cluster.public_count(config.instance(i)))
-        out.extend(row.bytes())
+        status_backend(out, i, PAGE.operator, count.local[i] + cluster.public_count(config.instance(i)))
     }
     out.push(b']')
     if PAGE.operator { operator_status(out) }

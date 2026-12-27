@@ -36,6 +36,15 @@ fn local_key(section: &[u8], key: &[u8]) -> bool {
             _ => {}
         }
     }
+    // An owner advertises its endpoints. An alternate opts in with a
+    // delegated login instead, checked against the owner's exact grants.
+    // The launch policy, principals and stream definitions stay shared.
+    if equal_bytes(section, "messaging") {
+        match key {
+            "advertise" | "failover" | "delegated" | "storage_path" | "changes_path" => return true,
+            _ => {}
+        }
+    }
     // Membership and the host's export contract are validated independently
     // of the startup peer map, which can gain entries through the Raft log.
     if equal_bytes(section, "cluster") {

@@ -234,11 +234,70 @@ def check_watch(binary):
         assert old.where() == "lobby"
         r.change(config(ports, cache + "maintenance=true,"))
         r.player("Closed", b"maintenance")
-        assert status(r.port)["description"] == "lobby"
+        attempts = len(peers[0].handshakes)
+        assert status(r.port)["description"] == {"text": "The network is under maintenance."}
+        assert len(peers[0].handshakes) == attempts
         r.change(config(ports, cache))
         r.sample("maintenance", 0)
         assert r.player("Open").where() == "lobby"
     print("ok: status keys and pongs, reload, rejected edit, live players and maintenance")
+
+
+def check_listing(binary):
+    with servers("lobby") as ((lobby,), ports):
+        source = """
+            return {
+                listeners={public="127.0.0.1:0"}, metrics="127.0.0.1:0",
+                backends={lobby="127.0.0.1:%d"}, routes={public={localhost="lobby"}},
+                limits={max_players=50}, translation={detect=false}, fallback=true,
+                server_list={motd="Welcome",version="Game",protocol=-1,max_players=42,sample={"Story"}},
+                on_status=function(p)
+                    if p.hostname == "localhost" then
+                        assert(p.backend == "lobby" and p.max_players == 42)
+                        return {version="Matched"}
+                    end
+                    if p.hostname == "override.test" then
+                        assert(p.backend == nil and p.online == 0 and p.max_players == 50)
+                        return {version="Other"}
+                    end
+                end,
+            }
+        """ % lobby.port
+        with running(binary, source) as r:
+            player = r.player("Listing")
+            joined = status(r.port)
+            assert joined["version"] == {"name": "Matched", "protocol": -1}, joined
+            assert joined["players"]["online"] == 1 and joined["players"]["max"] == 42
+            attempts = len(lobby.handshakes)
+            for host, version in (("elsewhere.test", "Rift"), ("override.test", "Other")):
+                reply = status(r.port, 771, host, ping=-123)
+                assert reply["description"] == {"text": "No server is configured for this hostname."}, reply
+                assert reply["players"] == {"online": 0, "max": 50}, reply
+                assert reply["version"] == {"name": version, "protocol": 771}, reply
+            assert len(lobby.handshakes) == attempts
+            player.echo(b"still online")
+
+        with running(binary, config(ports, "status_cache={ttl_ms=60000},")) as r:
+            # The fixture interpolates its name into raw JSON. A malformed
+            # backend response must never be published or cached.
+            lobby.name = 'broken"json'
+            failed = status(r.port)
+            assert failed["description"] == {"text": "The server is currently unavailable. Please try again later."}
+            assert failed["players"]["online"] == 0
+            lobby.name = "lobby"
+            assert status(r.port)["description"] == "lobby"
+            player = r.player("Held")
+            lobby.stop_accepting()
+            failed = status(r.port, 764, ping=77)
+            assert failed["players"]["online"] == 0 and failed["version"]["protocol"] == 764
+            player.echo(b"still connected")
+
+    # A connection whose status read times out must also complete ping/pong.
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        settings = 'limits={connect_timeout_ms=100},text={messages={["status.unavailable"]="Please retry"}},'
+        with running(binary, config({"lobby": silent.getsockname()[1]}, settings)) as r:
+            assert "Please retry" in json.dumps(status(r.port)["description"])
+    print("ok: unmatched server list, overrides, backend outages, malformed status and timeout pongs")
 
 
 def check_health(binary):
@@ -633,7 +692,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("rift"))
     exe = parser.parse_args().binary.resolve(strict=True)
-    for check in (check_cli, check_examples, check_watch, check_health, check_queue, check_timing,
+    for check in (check_cli, check_examples, check_watch, check_listing, check_health, check_queue, check_timing,
                   check_world_deadlines, check_limits, check_topology,
                   check_forwarding, check_packets, check_buffers, check_drain):
         check(exe)

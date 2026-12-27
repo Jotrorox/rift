@@ -121,7 +121,8 @@ message without a matching translation uses Rift's original wording.
 Common keys include `login.full`, `login.duplicate`, `login.maintenance`,
 `login.version`, `server.denied`, `server.switching`, `queue.help`,
 `queue.left`, `queue.absent`, `command.failed`, `status.motd`,
-`status.maintenance` and `status.version`.
+`status.maintenance`, `status.version`, `status.unknown_host` and
+`status.unavailable`.
 
 There are up to 1024 message entries and 128 named styles. A message can
 contain up to 8192 UTF-8 bytes. Named styles contain colors and decorations.

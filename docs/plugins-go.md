@@ -125,6 +125,10 @@ generic events. The SDK supplies defaults for all required exports.
 | Answer a player decision later | `Defer`, `Resolve` |
 | Serve an operator endpoint | `OnHTTP` with `components.NAME.http = true` |
 
+`OnHTTP` receives both [named API and web extension requests](plugins.md#operator-commands-and-http).
+Only web extension calls include an `operator` field in `ContextJSON`.
+Return `nil` for unrecognized paths so another plugin can handle `/ext`.
+
 For dynamic completion, set `CommandSpec.Suggest` to `rift.SuggestDynamic()`
 and return up to 32 entries from `OnSuggest`. Each suggestion is a single
 word of 1 to 64 UTF-8 bytes. Add an optional tooltip with

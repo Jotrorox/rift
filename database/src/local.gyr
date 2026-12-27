@@ -53,6 +53,38 @@ fn integrity(db: &mut sqlite.Database) -> Result<(), sqlite.Error> {
     Ok(())
 }
 
+// A replicated directory can be a sparse projection during catch-up.
+// Validate every stored key, even when tracking is disabled. Read one key
+// ahead so a duplicate at a page boundary cannot disappear behind a seek.
+fn validate_page(q: &mut sqlite.Statement, first: i64) -> Result<Option<i64>, sqlite.Error> {
+    var lower = first
+    var rows: usize = 0
+    while sqlite.step(q)? {
+        let row = sqlite.integer(q, 0)?
+        if row < lower || row > (CAPACITY + 3) as i64 || sqlite.integer(q, 1)? != 2 { return Ok(None) }
+        let data = sqlite.text(q, 2)?
+        if data.len() > 344 || !valid_payload(data) { return Ok(None) }
+        if rows == HISTORY_PAGE { return Ok(Some(row)) }
+        lower = row + 1
+        rows += 1
+    }
+    Ok(Some(0))
+}
+
+fn validate_history(db: &mut sqlite.Database) -> Result<bool, sqlite.Error> {
+    var first = slot(Component.History)
+    while first > 0 {
+        let args = [sqlite.Value.Integer(first), sqlite.Value.Integer((HISTORY_PAGE + 1) as i64)]
+        var q = sqlite.query(db, "SELECT slot,format,payload FROM rift_state WHERE slot>=? ORDER BY slot LIMIT ?", &args)?
+        let result = validate_page(&mut q, first)
+        sqlite.finalize(q)?
+        first = match result? { Some(v) => v, None => return Ok(false) }
+        // Only a completed page earns more time from the controller.
+        if first > 0 { boot_status(3) }
+    }
+    Ok(true)
+}
+
 fn setup_local(db: &mut sqlite.Database, check: bool, strict: bool) -> Result<bool, sqlite.Error> {
     // A concurrent read (including 'rift check') can briefly overlap the
     // commit's exclusive lock. Keep waits below the peer lease interval.
@@ -68,13 +100,12 @@ fn setup_local(db: &mut sqlite.Database, check: bool, strict: bool) -> Result<bo
         if check { return Ok(false) }
         sqlite.execute(db, CREATE_LOCAL)?
     }
-    // Keep the primary-key ranges separate. Evaluating a disjunction
-    // over the entire table for every row can outlast the startup budget.
+    // Keep constant-size component checks separate from the directory.
     let high = fmt.text(n = 128, "SELECT COUNT(*) FROM rift_state WHERE slot > {}", CAPACITY + 3)
     if count_local(db, high.bytes())? != 0 ||
         count_local(db, "SELECT COUNT(*) FROM rift_state WHERE slot IS NULL")? != 0 ||
         count_local(db, "SELECT COUNT(*) FROM rift_state WHERE slot < 4 AND (slot < 1 OR format IS NOT 1 OR payload IS NULL OR length(payload) = 0)")? != 0 ||
-        count_local(db, "SELECT COUNT(*) FROM rift_state WHERE slot >= 4 AND (format IS NOT 2 OR payload IS NULL OR length(payload) = 0)")? != 0 {
+        !validate_history(db)? {
         fmt.eprintln("rift: unsupported SQLite schema version or malformed row")
         return Err(sqlite.Error.State)
     }

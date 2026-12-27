@@ -23,9 +23,12 @@ fn exact(data: &mut [u8]) -> bool {
     true
 }
 
-fn boot(status: Boot) {
-    let code: u8 = match status { Boot.Failed => 0, Boot.Ready => 1, Boot.Busy => 2 }
+fn boot_status(code: u8) {
     if stdio.write_out(&[code]).is_err() { os.exit(1) }
+}
+
+fn boot(status: Boot) {
+    boot_status(match status { Boot.Failed => 0, Boot.Ready => 1, Boot.Busy => 2 })
 }
 
 fn next_job(readonly: bool) -> Job {

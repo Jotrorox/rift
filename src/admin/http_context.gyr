@@ -1,12 +1,15 @@
 // Build an isolated Lua snapshot on the interpreter task. The web
 // listener never holds Lua values across a request or a reload.
 use cluster
+use collections.vec
 use config
 use control
 use crypto.hkdf
+use fmt
 use lua
 use lua.HostValue
 use managed
+use mem
 use os.socket
 use players
 use policy
@@ -23,19 +26,24 @@ fn http_number(m: &mut lua.VM, t: HostValue, name: &[u8], n: u64) -> Result<(), 
     lua.set_field(m, t, name, HostValue.Integer(n as i64))
 }
 
+fn http_grants(who: &Actor) -> [usize; ..32] {
+    var indices: [usize; ..32] = []
+    for i in 0..GRANTS.len() {
+        if who.grants & (1 << (i as u32)) != 0 { indices.push(i) }
+    }
+    vec.sort(&mut indices[0..indices.len()], fn(a: usize, b: usize) -> bool { str.less(GRANTS[a], GRANTS[b]) })
+    indices
+}
+
 fn http_operator(m: &mut lua.VM, t: HostValue, who: &Actor) -> Result<(), lua.Error> {
     let operator = lua.new_table(m)?
     http_string(m, operator, "name", &who.name)?
     if who.grants != ALL {
         let grants = lua.new_table(m)?
-        for i in 0..GRANTS.len() {
-            if who.grants & (1 << (i as u32)) == 0 { continue }
-            var pos: i64 = 1
-            for j in 0..GRANTS.len() {
-                if who.grants & (1 << (j as u32)) != 0 && str.cmp(GRANTS[j], GRANTS[i]) == str.Ordering.Less { pos += 1 }
-            }
+        let indices = http_grants(who)
+        for pos, i in &indices {
             let name = lua.new_string(m, GRANTS[i])?
-            lua.table_set(m, grants, HostValue.Integer(pos), name)?
+            lua.table_set(m, grants, HostValue.Integer(pos as i64 + 1), name)?
         }
         lua.set_field(m, operator, "permissions", grants)?
     }
@@ -139,4 +147,64 @@ pub fn http_context(m: &mut lua.VM, actor: &[u8], digest: &[u8; 32]) -> Result<O
     http_backends(m, t)?
     http_services(m, t)?
     Ok(Some(t))
+}
+
+// Persistent plugins get a copy of the same operator snapshot as the Lua
+// hook. Neither the bearer token nor its digest leaves the proxy.
+fn plugin_http_context(who: &Actor, context: &mut mem.Buffer<u8>) -> bool {
+    var data: [u8; >..] = []
+    let out = &mut data
+    out.extend("{\"actor\":")
+    quote(out, &who.name)
+    out.extend(",\"operator\":{\"name\":")
+    quote(out, &who.name)
+    if who.grants != ALL {
+        out.extend(",\"permissions\":[")
+        let indices = http_grants(who)
+        for pos, i in &indices {
+            if pos > 0 { out.push(b',') }
+            quote(out, GRANTS[i])
+        }
+        out.push(b']')
+    }
+    out.extend("},\"exposure\":\"operator\",\"http_hook\":true")
+    let now = timestamp()
+    let (_, accepting) = counts()
+    let head = fmt.text(n = 320, ",\"ready\":{},\"players\":{},\"max_players\":{},\"maintenance\":{},\"draining\":{},\"uptime_seconds\":{},\"health_checks_enabled\":{}",
+        ready(accepting), players.count(config.NONE) + cluster.count(), policy.maximum(), control.MAINTENANCE,
+        control.DRAINING, now - now.min(control.STARTED), policy.CURRENT.health_ms > 0)
+    out.extend(head.bytes())
+    operator_status(out)
+    out.extend(",\"backends\":[")
+    var first = true
+    for i in 0..config.NBACKENDS {
+        if !managed.registered(i) { continue }
+        if !first { out.push(b',') }
+        first = false
+        status_backend(out, i, true, players.count(i) + cluster.remote_count(config.instance(i)))
+    }
+    out.extend("],\"services\":{")
+    for i in 0..SERVICES.len() {
+        if i > 0 { out.push(b',') }
+        quote(out, SERVICES[i])
+        let s = &LIVE.services[i]
+        let entry = fmt.text(n = 72, ":{{\"enabled\":{},\"ui\":{},\"metrics\":{}", s.addr.is_some(), s.ui, s.metrics)
+        out.extend(entry.bytes())
+        if i == WEB { out.extend(if s.api { ",\"api\":true" } else { ",\"api\":false" }) }
+        if i == STATUS {
+            out.extend(",\"exposure\":")
+            quote(out, if PAGE.operator { "operator" } else { "public" })
+        }
+        if let Some(addr) = ACTIVE[i].bound {
+            out.extend(",\"listen\":")
+            quote(out, socket.display_socket_addr(&addr).bytes())
+        }
+        out.push(b'}')
+    }
+    if let Some(addr) = ACTIVE[METRICS_SERVICE].bound {
+        out.extend(",\"metrics\":")
+        quote(out, socket.display_socket_addr(&addr).bytes())
+    }
+    out.extend("}}")
+    mem.try_extend(context, out).is_ok()
 }

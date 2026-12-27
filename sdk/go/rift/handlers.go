@@ -103,7 +103,8 @@ func OnStatus(f func(Ping) *StatusOverride) {
 	handled[HookStatus] = true
 }
 
-// OnHTTP handles authorized /api/plugins/NAME requests. Return nil for a 404.
+// OnHTTP handles authorized /api/plugins/NAME and /ext requests. Returning nil
+// gives a 404 for a named request or lets the next plugin handle /ext.
 func OnHTTP(f func(HTTPRequest) *HTTPResponse) {
 	onHTTP = f
 	handled[HookHTTP] = true

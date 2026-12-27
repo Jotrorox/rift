@@ -63,6 +63,18 @@ a matching route rejects the connection unless a callback picks a backend.
 A decision in `on_route` overrides the configured match. A later
 `on_handshake` decision takes precedence over either source.
 
+On login, `default_server` is the proposed backend or `nil` for an
+unmatched hostname. A login or initial-server hook can select a destination
+even without a match. If neither does, Rift rejects an unmatched login.
+An explicit hook destination must pass the usual access, availability and
+capacity checks. Rift never substitutes another destination for it.
+
+On a listener with a direct route such as `public = "lobby"`, use
+`network = { initial = { "lobby", "overflow" } }` to try an ordered list
+of initial servers. The list is complete. A hostname table, including
+one with only a `*` entry, or a routing hook that selects a backend takes
+precedence over that list. Ordinary routes can use [fallbacks](operations.md#recover-from-a-backend-failure).
+
 Rift validates references, duplicate addresses, host patterns, handler types
 and unknown configuration keys before activating a configuration. The limits
 are 128 listeners, 512 backend slots including managed targets and 1,024 explicit
@@ -275,8 +287,12 @@ callbacks receive `console = false`. A console callback may return text,
 403 error. Player transfer and queue decisions are invalid for this caller.
 The command line can contain up to 1024 UTF-8 bytes.
 
-Use `rift.http(id, callback)` during configuration to register an HTTP
-extension. The authenticated operator needs the separate `http` grant.
+For web requests under `/ext`, use the [web extension chain](http.md#web-extensions).
+The configuration's `on_http` hook runs first. If it returns `nil`, Rift asks
+the enabled persistent HTTP plugins in order.
+
+Use `rift.http(id, callback)` during configuration to register a named
+extension under `/api/plugins`. The authenticated operator needs the separate `http` grant.
 Choose a unique ID of 1 to 32 lowercase ASCII letters, digits, underscores
 or hyphens, beginning with a letter or digit. Component names are reserved.
 Lua and Wasm share a limit of 32 HTTP extensions.

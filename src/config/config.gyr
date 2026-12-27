@@ -47,7 +47,7 @@ pub struct CommandInfo {
 pub const OPEN_COMMAND: CommandInfo = CommandInfo { console: false, permission: [], suggest: Suggest.None, values: [] }
 pub static var COMMAND_INFO: [CommandInfo; MAX_COMMANDS] = [OPEN_COMMAND; MAX_COMMANDS]
 
-pub struct Listener { pub name: [u8; ..32], pub addr: socket.SocketAddr, pub route: usize }
+pub struct Listener { pub name: [u8; ..32], pub addr: socket.SocketAddr, pub route: usize, pub by_host: bool }
 pub struct Backend {
     pub name: [u8; ..32],
     pub addr: socket.SocketAddr,
@@ -57,7 +57,7 @@ pub struct Host { pub listener: usize, pub name: [u8; ..255], pub backend: usize
 
 const NOWHERE: socket.SocketAddr = socket.SocketAddr { ip: socket.IpAddr.V4([0; 4]), port: 0 }
 
-pub static var LISTENERS: [Listener; MAX_LISTENERS] = [Listener { name: [], addr: NOWHERE, route: NONE }; MAX_LISTENERS]
+pub static var LISTENERS: [Listener; MAX_LISTENERS] = [Listener { name: [], addr: NOWHERE, route: NONE, by_host: false }; MAX_LISTENERS]
 pub static var NLISTENERS: usize = 0
 pub static var BACKENDS: [Backend; MAX_BACKENDS] = [Backend { name: [], addr: NOWHERE, more: [] }; MAX_BACKENDS]
 pub static var BACKEND_HOSTS: [[u8; ..255]; MAX_BACKENDS] = [[]; MAX_BACKENDS]
@@ -103,6 +103,20 @@ pub fn inside(base: &[u8], file: &[u8]) -> bool {
     if base.len() == 0 || file.len() <= base.len() || !str.starts_with(file, base) { return false }
     let separator = if base[0] == b'/' { b'/' } else { b'\\' }
     base[base.len() - 1] == separator || file[base.len()] == separator
+}
+
+// os.dir.walk and os.path.join insert '/' even below a canonical Windows
+// root. On POSIX a backslash is an ordinary byte in a filename.
+pub fn same_path(a: &[u8], b: &[u8], ignore_case: bool) -> bool {
+    if a.len() == 0 || a.len() != b.len() { return false }
+    let windows = a[0] != b'/' && b[0] != b'/'
+    for i, c in a {
+        let d = b[i]
+        if c == d || (ignore_case && str.lower(c) == str.lower(d)) { continue }
+        if windows && ((c == b'/' && d == b'\\') || (c == b'\\' && d == b'/')) { continue }
+        return false
+    }
+    true
 }
 
 // The name before :port. IPv6 literals must be in brackets.

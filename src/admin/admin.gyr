@@ -217,10 +217,18 @@ async fn write<T: Stream>(s: &mut T, code: u16, mime: &[u8], bytes: &[u8], head_
         let accepted = fmt.text(n = 1024, "HTTP/1.1 202 Accepted\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}\r\n", mime, bytes.len(), common, extra)
         if (await s.write(accepted.bytes())).is_err() { return }
     } else {
-        var lines: [u8; ..1024] = []
+        // The small fixed head in std.http holds just the status and
+        // framing. Stream the full validated 256-byte media type with
+        // the other fields so an extension cannot lose its response.
+        var lines: [u8; ..1280] = []
+        if mime.len() != 0 {
+            lines.extend("Content-Type: ")
+            lines.extend(mime)
+            lines.extend("\r\n")
+        }
         lines.extend(common)
         lines.extend(extra)
-        if (await http.response_head(s, code, mime, &lines, Some(bytes.len()))).is_err() { return }
+        if (await http.response_head(s, code, "", &lines, Some(bytes.len()))).is_err() { return }
     }
     if !head_only { let _ = await s.write(bytes) }
 }
@@ -297,12 +305,15 @@ async fn route(req: &http.MessageHead, service: usize, body: &mut mem.Buffer<u8>
 }
 
 // Closing a socket while a transmitted body is still unread can turn a
-// useful HTTP error into a reset. Bound both the bytes and the wait.
-async fn discard<T: Stream>(s: &mut T, reader: &mut http.Reader, limit: usize = MAX_SOURCE) {
-    var buf: [u8; 16384] = [0; 16384]
+// useful HTTP error into a reset. Leave room for one block beyond the
+// accepted body size so an exact multiple of the block size cannot leave
+// the first rejected byte unread. The caller also bounds the wait.
+const DISCARD_BLOCK: usize = 16384
+async fn discard<T: Stream>(s: &mut T, reader: &mut http.Reader, limit: usize = MAX_SOURCE + DISCARD_BLOCK) {
+    var buf: [u8; DISCARD_BLOCK] = [0; DISCARD_BLOCK]
     var count: usize = 0
     while count < limit {
-        match await http.read_body(s, reader, &mut buf) {
+        match await http.read_body(s, reader, &mut buf[0..(limit - count).min(DISCARD_BLOCK)]) {
             Ok(0) => return,
             Ok(n) => { count += n }
             Err(_) => return,

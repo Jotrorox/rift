@@ -202,7 +202,7 @@ A table accepts the following keys.
 | `path` | Relative path to a regular `.wasm` file under the configuration directory, or `plugins/NAME/init.lua` with `trusted = true`. Entry files can be up to 16 MiB |
 | `version` | Optional label of up to 64 ASCII letters, digits or `-._+` used in inventory and events |
 | `config_json` | A UTF-8 JSON string passed to `init`, up to 16 KiB, default `"{}"` |
-| `http` | Expose the guest’s explicitly registered HTTP hook to authorized operators. Defaults to `false` |
+| `http` | Expose the guest's registered HTTP hook on `/ext` and `/api/plugins/NAME` to authorized operators. Defaults to `false` |
 | `background` | `false` by default. Set `true` for one worker or choose [worker count and queue capacity](#background-jobs) in a table |
 | `cluster` | Set `true` or `"aware"` when the plugin supports a separate instance on each peer. The default is `false` |
 | `allow` | Optional list of exact `interface.function` import names. Omitting it enables the default set. An empty table permits none |
@@ -488,18 +488,30 @@ and arguments are populated. Player permission nodes apply to in-game
 invocations. Return `continue`, `message` or `deny` for a console call.
 
 For HTTP, list the `http` hook in the guest registration and set
-`components.NAME.http = true` in the configuration. The operator needs
-the separate `http` grant. Use `GET` or `POST` on
-`/api/plugins/NAME/path`. The guest receives the raw suffix `/path`, query
-without the question mark, body, an empty header list and a `context-json`
-object with `actor` and `plugin`. Returning `none` gives 404. The
-[operator callback limits](lua.md#operator-callbacks) apply to Wasm.
-The operator service only forwards plain text and JSON responses.
+`components.NAME.http = true` in the configuration. Two routes can call
+that hook. Both pass the method, path, raw query without `?`, UTF-8 body
+and a `context-json` object with the operator's `actor` name and the
+installed `plugin` ID.
+
+| Route | Grant | Path and headers | Request and response limits |
+| --- | --- | --- | --- |
+| `/api/plugins/NAME/path` on admin or web | `http` | Suffix `/path`, empty header list | GET or POST, 32 KiB each, plain text or JSON response |
+| `/ext` and `/ext/...` on web | `extensions` | Full path, filtered lowercase header pairs | Any method, 256 KiB each, UTF-8 response with a valid MIME type |
+
+Only [web extensions](http.md#web-extensions) receive an `operator` object
+and network status in `context-json`. Check for that object when deciding
+which routes to serve. A named request can have a suffix starting with
+`/ext`. Return `none` for unrecognized paths. This gives a 404 for a named
+request and passes a web extension request to the next registered plugin.
+Rift tries the configuration's `on_http` first, then enabled plugins in list
+order. Returning a response, even a 404, stops the chain.
 
 For the test guest, `rift admin plugins run wave hello` returns `hello`.
 Use `rift admin plugins http GET guard /ctx` to see the caller context
 and `rift admin plugins http GET guard /events` to see the latest local
 player event. Restarting the instance resets its in-memory event record.
+With a web listener, `GET /ext/wasm/context` shows the additional web
+context when earlier handlers decline.
 
 ## Background jobs
 

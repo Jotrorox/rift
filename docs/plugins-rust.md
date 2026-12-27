@@ -144,6 +144,12 @@ directly to their owner.
 | Forward Rust log macros to the host | Call `rift_plugin::log::install()` in `init` and grant `log.log` |
 | Run a background job | `background::run`, `work_init`, `work`, `job_done` |
 | Defer a player decision | `background::defer`, `background::resolve` |
+| Serve an operator endpoint | Register `Hook::Http`, implement `http` and set `components.NAME.http = true` |
+
+The [named API and web extensions](plugins.md#operator-commands-and-http)
+call the same `http` method. Only web extension calls include an `operator`
+field in `context_json`. Return `None` for unrecognized paths so another
+plugin can handle `/ext`.
 
 For dynamic completion, use `SuggestKind::Dynamic`, register `Hook::Suggest`
 and return up to 32 entries from `suggest`. Each suggestion is a single

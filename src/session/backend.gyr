@@ -400,7 +400,7 @@ async fn wake_server(client: Option<&mut Link>, to: usize) -> Option<bool> {
 }
 
 async fn attach(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Route,
-    body: &mut mem.Buffer<u8>, to: usize, generation: u64 = 0) -> Result<(Link, Reservation), Failure> {
+    body: &mut mem.Buffer<u8>, to: usize, generation: u64, attempt: Option<Attempt> = None) -> Result<(Link, Reservation), Failure> {
     reason(p, "The server cannot be reached.")
     if !access(p, to) || !managed.eligible(to) {
         reason(p, "You cannot join this server.")
@@ -410,9 +410,7 @@ async fn attach(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Rou
         reason(p, "This server is full. Use /queue to wait for a place.")
         return Err(Failure.NoSeat)
     }
-    if client.is_none() {
-        p.attempt = Some(Attempt { source: players.SLOTS[p.slot].backend, target: to, cause: p.cause })
-    }
+    p.attempt = attempt
     var lease = Reservation { slot: p.slot, to: to, managed_ready: false }
     if generation != 0 && (generation != managed.instance_id(to) || !managed.slot_active(to)) {
         close(lease)
@@ -425,6 +423,11 @@ async fn attach(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Rou
             return Err(if managed.missed_admission(to) { Failure.NoSeat } else { Failure.Retry })
         }
         None => { close(lease); return Err(Failure.Gone) }
+    }
+    // A cold distributed destination can acquire its first identity only
+    // after the owner has granted a seat. Keep pinned generations intact.
+    if generation == 0 {
+        if let Some(selected) = attempt { p.attempt = Some(Attempt { target: config.instance_label(to), ..selected }) }
     }
     if generation != 0 && generation != managed.instance_id(to) || !access(p, to) || control.DRAINING || (client.is_some() && maintenance_blocks(p)) {
         close(lease)

@@ -116,10 +116,28 @@ return `{deny = "Server full"}`. Return `nil` to let a decision continue.
 
 An `event` callback receives local notifications with `subject`,
 `payload_json` and decoded `payload`. Filter on the subject first.
-An `http` callback receives `actor`, `plugin`, `method`, `path`, `query`
-and `body`. Return a string, `{status = 200, body = "ok"}` or
-`{json = {ready = true}}`. The [operator HTTP grant](plugins.md#operator-commands-and-http)
-and `http = true` are required for an operator to call this endpoint.
+
+Register `rift.on("http", fn)` and enable `components.NAME.http = true` to
+serve [operator requests](plugins.md#operator-commands-and-http). The
+callback receives `actor`, `plugin`, `method`, `path`, `query` and `body`.
+Named requests require the `http` grant. Web requests under `/ext` require
+`extensions`, carry the full path and include filtered lowercase `headers`
+and a `context` with the operator and network status. Check the context to
+distinguish a web request from a similarly named API suffix.
+
+```lua
+rift.on("http", function(req)
+    if not (req.context and req.context.operator) or req.path ~= "/ext/welcome" then
+        return nil
+    end
+    if req.method ~= "GET" then return {status = 405, body = "Use GET."} end
+    return {json = {operator = req.actor, players = req.context.players}}
+end)
+```
+
+Return a string, a response table or a table containing `json`. Returning
+`nil` passes a web request to the next plugin and gives a 404 for a named
+request. Return an explicit response to stop dispatch.
 
 ## Host API
 

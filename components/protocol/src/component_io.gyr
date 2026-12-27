@@ -15,7 +15,14 @@ pub const ACTIVATE: u8 = 10
 pub const WORK: u8 = 11
 pub const OUTCOME: u8 = 12
 pub const JOB_LIMIT: usize = 4 * 1024 * 1024
-pub const SIGNATURE: &[u8] = "rift:component/5"
+// HTTP calls start with actor, plugin, method, path and query. Named API
+// calls have two more strings. Web calls have a header list and two u32
+// lengths followed by raw context JSON and body bytes on the same pipe.
+pub const HTTP_NAMED: u8 = 0
+pub const HTTP_WEB: u8 = 1
+pub const WEB_LIMIT: usize = 256 * 1024
+pub const WEB_CONTEXT_LIMIT: usize = 1024 * 1024
+pub const SIGNATURE: &[u8] = "rift:component/6"
 
 pub const CONTINUE: u8 = 0
 pub const DENY: u8 = 1

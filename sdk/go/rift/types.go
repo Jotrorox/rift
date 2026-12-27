@@ -281,14 +281,15 @@ func (s StatusOverride) lower() types.StatusOverride {
 	return out
 }
 
-// HTTPRequest is an authorized request to /api/plugins/NAME. Path is the suffix.
+// HTTPRequest carries the suffix and no headers for /api/plugins/NAME.
+// A web extension receives the full /ext path and filtered lowercase headers.
 type HTTPRequest struct {
 	Method      string
 	Path        string
 	Query       string
 	Body        string
 	Headers     [][2]string
-	ContextJSON string // JSON object with actor and plugin
+	ContextJSON string // actor and plugin, plus operator and network status for /ext
 }
 
 // HTTPResponse answers an HTTPRequest.

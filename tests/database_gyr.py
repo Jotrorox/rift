@@ -226,6 +226,10 @@ def paged_directory(proxy, root, backend, count, make):
         sql.execute("CREATE TABLE rift_state(slot INTEGER PRIMARY KEY, format INTEGER NOT NULL, payload TEXT NOT NULL)")
         sql.executemany("INSERT INTO rift_state VALUES(?,?,?)", player_rows(count))
         sql.commit()
+    verify_directory_copy(proxy, source, backend, count, make)
+
+
+def verify_directory_copy(proxy, source, backend, count, make):
     timeout = max(60, count // 1000)
     startup = max(10, count // 5000)
     copy(proxy, "--from", source, replace=True, timeout=timeout)
@@ -237,7 +241,7 @@ def paged_directory(proxy, root, backend, count, make):
         assert proxy.request("directory rider00000000")["player"]["last_server"] == "lobby"
         assert proxy.request("directory search ri 1")["players"][0]["name"] == newest
         proxy.request("language " + newest + " pl_PL")
-    output = root / "directory-copy.sqlite3"
+    output = source.parent / "directory-copy.sqlite3"
     copy(proxy, "--to", output, timeout=timeout)
     clone = make("clone", proxy.front, f"backend='sqlite',file={json.dumps(str(output))}")
     with clone.running(startup_timeout=startup):
@@ -253,7 +257,8 @@ def paged_directory(proxy, root, backend, count, make):
         sql.execute("""CREATE TRIGGER reject_later_page BEFORE INSERT ON rift_state WHEN NEW.slot=4100
                      BEGIN SELECT RAISE(FAIL,'directory rollback'); END""")
         sql.commit()
-        copy(clone, "--from", source, replace=True, success=False, timeout=timeout)
+        refused = copy(clone, "--from", source, replace=True, success=False, timeout=timeout)
+        assert "instance database copy failed" in refused, refused
         assert sql.execute("SELECT COUNT(*) FROM rift_state WHERE slot>=4").fetchone() == (count,)
         assert sql.execute("SELECT payload FROM rift_state WHERE slot IN (1,?) ORDER BY slot",
                            (count + 3,)).fetchall() == original
@@ -262,8 +267,44 @@ def paged_directory(proxy, root, backend, count, make):
         # caught even though the next query still returns a well-formed row.
         sql.execute("DELETE FROM rift_state WHERE slot=4099")
         sql.commit()
-    clone.check(valid=False, timeout=startup)
+    rejected = run(clone, "check", timeout=startup)
+    assert "unreadable or corrupt player directory" in rejected, rejected
     print(f"ok: {backend} paged import, lookup, recency, edit, copy, rollback and gap rejection ({count} rows)")
+
+
+def check_sqlite_pages(binary, root):
+    # Disabling the in-memory directory isolates the worker's own checks.
+    # Even a sparse mirror must not hide a malformed row on a later page.
+    base = free_range(4)
+    proxy = controller(binary, root, base, base + 2, "backend='sqlite',players=false")
+    db = root / "rift.sqlite3"
+    with closing(sqlite3.connect(db)) as sql:
+        sql.execute("CREATE TABLE rift_state(slot INTEGER PRIMARY KEY, format INTEGER NOT NULL, payload TEXT NOT NULL)")
+        sql.executemany("INSERT INTO rift_state VALUES(?,?,?)", player_rows(8193))
+        sql.commit()
+        proxy.check()
+        sql.execute("DELETE FROM rift_state WHERE slot=4099")
+        sql.execute("UPDATE rift_state SET slot=4194307,format=1 WHERE slot=8196")
+        sql.commit()
+        assert "unsupported SQLite" in run(proxy, "check")
+        sql.execute("UPDATE rift_state SET format=2,payload='' WHERE slot=4194307")
+        sql.commit()
+        assert "unsupported SQLite" in run(proxy, "check")
+        sql.execute("UPDATE rift_state SET payload=? WHERE slot=4194307", ("A" * 345,))
+        sql.commit()
+        assert "unsupported SQLite" in run(proxy, "check")
+        sql.execute("UPDATE rift_state SET slot=4194308,payload='AAE=' WHERE slot=4194307")
+        sql.commit()
+        assert "unsupported SQLite" in run(proxy, "check")
+        # A damaged schema can lack the primary key. Put equal keys on
+        # opposite sides of the first page boundary.
+        sql.execute("DROP TABLE rift_state")
+        sql.execute("CREATE TABLE rift_state(slot INTEGER, format INTEGER, payload TEXT)")
+        sql.executemany("INSERT INTO rift_state VALUES(?,?,?)", player_rows(4096))
+        sql.execute("INSERT INTO rift_state SELECT * FROM rift_state WHERE slot=4099")
+        sql.commit()
+        assert "unsupported SQLite" in run(proxy, "check")
+    print("ok: SQLite validation checks later pages, sparse keys and the directory ceiling")
 
 
 def exercise(binary, root, backend, count):
@@ -523,6 +564,8 @@ def main():
         check_starter(binary, Path(work))
     with TemporaryDirectory(prefix="rift-db-optional-") as work:
         check_optional_stores(binary, Path(work))
+    with TemporaryDirectory(prefix="rift-db-pages-") as work:
+        check_sqlite_pages(binary, Path(work))
     for backend in ("sqlite", "postgres", "mariadb"):
         if backend == "sqlite" or getattr(args, backend):
             with TemporaryDirectory(prefix="rift-db-") as work:

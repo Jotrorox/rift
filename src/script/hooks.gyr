@@ -348,7 +348,10 @@ fn context(m: &mut lua.VM, rt: &mut Runtime, s: &Slot) -> Result<HostValue, lua.
         }
         lua.set_field(m, t, "has_permission", HostValue.Native(HAS_SELF))?
     }
-    if s.target < config.NBACKENDS {
+    if q.ask == Ask.Transfer || q.ask == Ask.Switch {
+        put(m, t, "server", &q.details.source)?
+        put(m, t, "target", &q.details.destination)?
+    } else if s.target < config.NBACKENDS {
         put(m, t, if q.ask == Ask.Login || q.ask == Ask.Initial { "default_server" } else { "target" }, config.instance(s.target))?
     }
     match q.ask {
@@ -368,11 +371,7 @@ fn context(m: &mut lua.VM, rt: &mut Runtime, s: &Slot) -> Result<HostValue, lua.
             }
         }
         Ask.Switch => {
-            if q.details.source < config.NBACKENDS {
-                let previous = config.instance(q.details.source)
-                put(m, t, "server", previous)?
-                put(m, t, "previous_server", previous)?
-            }
+            put(m, t, "previous_server", &q.details.source)?
             put(m, t, "reason", &s.line)?
             lua.set_field(m, t, "success", HostValue.Bool(q.details.success))?
         }

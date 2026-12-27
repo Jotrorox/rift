@@ -144,6 +144,14 @@ checks founding membership, replicated state settings and peer identities.
 `rift check --strict` compares the evaluated local settings and main file
 with the last validated deployment.
 
+For [broker failover](bus-logins.md#failover-brokers), set
+`messaging.advertise` and `messaging.failover` for each game host. An
+ingress peer can set `messaging.delegated` for the games it serves as an
+alternate. The owner's login works there only with matching grants.
+`messaging.storage_path` and `messaging.changes_path` also belong to the
+local broker. Keep the advertised TLS name, manual principals, stream
+definitions and each game's launch policy identical across peers.
+
 ## Edit, verify and roll back
 
 Use the [dashboard or configuration API](http.md) on any serving peer.

@@ -33,7 +33,7 @@ fn actor_json(actor: &Actor, out: &mut [u8; >..]) {
         quote(out, name)
     }
     out.push(b']')
-    if actor.web && actor.grants & EXTENSIONS != 0 && LIVE.on_http { out.extend(",\"on_http\":true") }
+    if actor.web && actor.grants & EXTENSIONS != 0 && web_enabled() { out.extend(",\"on_http\":true") }
     if scoped(actor) {
         out.extend(",\"groups\":[")
         for i in 0..actor.groups.len() {

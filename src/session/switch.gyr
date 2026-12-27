@@ -13,6 +13,7 @@ use os.clock
 use permissions
 use history
 use players
+use plugins
 use policy
 use presentation
 use queue
@@ -46,9 +47,15 @@ async fn joined(p: &mut Player, lease: Reservation, t: &translate.Route, first: 
 }
 
 async fn initial(p: &mut Player, c: &mut Link, t: &mut translate.Route, body: &mut mem.Buffer<u8>,
-    target: usize, override: bool, generation: u64) -> Result<Link, Failure> {
-    let options = policy.order(target, true, override)
+    target: usize, choice: policy.Selection, generation: u64) -> Result<Link, Failure> {
+    let options = policy.order(target, choice)
     reason(p, "There is no available server.")
+    // A matched route's access rule applies before availability fallback.
+    // A configured initial list evaluates each alternative independently.
+    if choice != policy.Selection.Initial && !permissions.allowed(&p.name, config.instance(target), "") {
+        reason(p, "You cannot join this server.")
+        return Err(Failure.Denied)
+    }
     for i in 0..options.len() {
         let candidate = options[i]
         if !access(p, candidate) { continue }
@@ -81,14 +88,18 @@ async fn report_world(p: &mut Player) {
     if p.attempt.is_some() { await report_transfer(p, true) }
 }
 
+fn transfer_details(attempt: &Attempt, success: bool) -> plugins.Details {
+    plugins.Details { source: attempt.source, destination: attempt.target, success: success, ..plugins.NO_DETAILS }
+}
+
 // A seat reservation starts an attempt. Consuming it before invoking any
 // observer prevents duplicate outcomes on fallback, cancellation or close.
 async fn report_transfer(p: &mut Player, success: bool) {
     if let Some(attempt) = p.attempt {
         p.attempt = None
         if config.ON_SWITCH {
-            let _ = await script.hook(script.Ask.Switch, p.slot, attempt.target,
-                players.trigger(attempt.cause), attempt.source, success)
+            let _ = await script.hook(script.Ask.Switch, p.slot, config.NONE,
+                players.trigger(attempt.cause), transfer_details(&attempt, success))
         }
     }
 }
@@ -112,12 +123,14 @@ async fn change(p: &mut Player, t: &mut translate.Route,
                 break
             }
             if !access(p, to) { continue }
+            let attempt = Attempt { source: config.instance_label(at), target: config.instance_label(to), cause: p.cause }
             // Ask about the actual member. Pin active games across a yielding
             // hook so a new occupant cannot inherit a previous approval.
             var occupant = requested
             if !redirected && config.ON_TRANSFER {
                 if managed.slot_active(to) { occupant = managed.instance_id(to) }
-                let a = await script.hook(script.Ask.Transfer, p.slot, to, players.trigger(p.cause))
+                let a = await script.hook(script.Ask.Transfer, p.slot, to,
+                    players.trigger(p.cause), transfer_details(&attempt, false))
                 if a.failed || a.text.len() > 0 {
                     if a.failed { reason(p, "The proxy could not check this transfer.") } else { reason(p, &a.text) }
                     if recovery { continue }
@@ -134,7 +147,7 @@ async fn change(p: &mut Player, t: &mut translate.Route,
                     continue
                 }
             }
-            match await attach(p, None, t, body, to, occupant) {
+            match await attach(p, None, t, body, to, occupant, Some(attempt)) {
                 Ok(pair) => return Ok(pair),
                 Err(e) => {
                     await report_transfer(p, false)
@@ -153,7 +166,7 @@ async fn change(p: &mut Player, t: &mut translate.Route,
 async fn recover(p: &mut Player, c: &mut Link, t: &mut translate.Route,
     body: &mut mem.Buffer<u8>, flow: Flow) -> Result<Link, Failure> {
     let at = players.SLOTS[p.slot].backend
-    var choices = policy.order(at, false, false)
+    var choices = policy.order(at, policy.Selection.Recovery)
     var generation: u64 = 0
     var original = mem.empty<u8>()
     p.cause = players.Cause.Recovery
@@ -292,7 +305,7 @@ async fn admitted(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>,
     destination: usize, routed: bool, selected: u64) {
     var target = destination
     var generation = selected
-    var override = routed
+    var choice = policy.first_choice(routed)
     if config.ON_LOGIN {
         // Release policy capacity and the reserved identity immediately
         // when a client leaves while a remote check is still outstanding.
@@ -308,10 +321,14 @@ async fn admitted(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>,
             logger.rejected(&p.trace, "login", "login_denied", &a.text)
             return await kick(p, c, "", &a.text)
         }
-        if a.backend != config.NONE { target = a.backend; generation = a.generation; override = true }
+        if a.backend != config.NONE { target = a.backend; generation = a.generation; choice = policy.Selection.Hook }
+    }
+    if target == config.NONE {
+        let _ = await deny(p, c, "login.missing", "There is no server at this address.")
+        return
     }
     var t = translate.route(p.protocol)
-    var b = match await initial(p, c, &mut t, body, target, override, generation) {
+    var b = match await initial(p, c, &mut t, body, target, choice, generation) {
         Ok(b) => b,
         Err(Failure.Gone) => {
             logger.failed(&p.trace, "login", "login_error", "ConnectionAborted", &p.failure)

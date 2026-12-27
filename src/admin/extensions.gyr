@@ -86,7 +86,7 @@ async fn extension_http(who: &Actor, req: &http.MessageHead, body: &[u8], reply:
     code
 }
 
-// Copy only non-credential fields into the in-process Lua mailbox. NUL
+// Copy only non-credential fields into the web request. NUL
 // cannot occur inside a validated HTTP/1.1 header name or field value.
 fn web_headers(req: &http.MessageHead) -> [u8; ..8192] {
     var data: [u8; ..8192] = []
@@ -106,13 +106,15 @@ fn web_headers(req: &http.MessageHead) -> [u8; ..8192] {
 
 fn web_route(path: &[u8]) -> bool { str.eq(path, "/ext") || str.starts_with(path, "/ext/") }
 
+fn web_enabled() -> bool { LIVE.on_http || plugins.has_web_plugins() }
+
 async fn site_http(req: &http.MessageHead, head: &[u8], body: &[u8], reply: &mut mem.Buffer<u8>, mime: &mut [u8; ..256]) -> u16 {
     let who = match authenticate(req, WEB) {
         Some(actor) => actor,
         None => return fail(reply, 401, "A valid bearer token is required."),
     }
     if who.grants & EXTENSIONS == 0 || scoped(&who) { return fail(reply, 403, "Permission denied.") }
-    if !LIVE.on_http { return fail(reply, 404, "Not found.") }
+    if !web_enabled() { return fail(reply, 404, "Not found.") }
     if extension_busy() { return fail(reply, 503, "HTTP callbacks are temporarily unavailable.") }
     if !utf8.valid(body) || !utf8.valid(req.path) || !utf8.valid(req.query) { return fail(reply, 400, "Expected a UTF-8 request.") }
     // Preserve the actual method, including verbs outside std.http's enum.
@@ -120,7 +122,22 @@ async fn site_http(req: &http.MessageHead, head: &[u8], body: &[u8], reply: &mut
     if method.len() == 0 { return fail(reply, 400, "Invalid HTTP method.") }
     let headers = web_headers(req)
     mime.extend("text/plain; charset=utf-8")
-    let code = await plugins.web_request(&who.name, who.digest, method, req.path, req.query, &headers, body, mime, reply)
+    let revision = config.REVISION
+    var code: u16 = 0
+    if LIVE.on_http {
+        code = await plugins.web_request(&who.name, who.digest, method, req.path, req.query, &headers, body, mime, reply)
+    }
+    if code == 0 && (config.REVISION != revision || extension_busy()) {
+        code = fail(reply, 503, "HTTP callbacks are temporarily unavailable.")
+    }
+    if code == 0 && plugins.has_web_plugins() {
+        var context = mem.empty<u8>()
+        code = if plugin_http_context(&who, &mut context) {
+            await plugins.web_plugins(&who.name, method, req.path, req.query, &headers, mem.values(&context), body, mime, reply)
+        } else { fail(reply, 503, "HTTP context unavailable.") }
+        let _ = mem.release(context)
+    }
+    if code == 0 { code = fail(reply, 404, "Not found.") }
     audit(&who, "on_http", "", code)
     code
 }

@@ -55,14 +55,38 @@ fn choices(list: wasi.Value) -> Result<(), wasm.Error> {
     Ok(())
 }
 
-// The parent prepares a small JSON object containing the authenticated
-// actor and extension ID. There are deliberately no client headers.
+// Only one call runs at a time. Use the same scratch area as job messages
+// for the two web request fields and the eventual response body.
+static var WEB_HTTP: bool = false
+static var WEB_REPLY: usize = 0
+
 fn http_request(w: &mut wasi.Writer, input: wasi.Slot, r: &mut ipc.Reader) -> Result<(), wasm.Error> {
     let _ = ipc.read(&IN, r)
     let _ = ipc.read(&IN, r)
-    let fields: [&[u8]; 5] = ["method", "path", "query", "body", "context-json"]
+    let fields: [&[u8]; 3] = ["method", "path", "query"]
     for field in &fields { wasi.set_text(w, wasi.at_field(w, input, field)?, ipc.read(&IN, r))? }
-    Ok(())
+    let mode = ipc.byte(&IN, r)
+    WEB_HTTP = mode == ipc.HTTP_WEB
+    if mode == ipc.HTTP_NAMED {
+        wasi.set_text(w, wasi.at_field(w, input, "body")?, ipc.read(&IN, r))?
+        return wasi.set_text(w, wasi.at_field(w, input, "context-json")?, ipc.read(&IN, r))
+    }
+    let count = ipc.read_number(&IN, r) as usize
+    if !WEB_HTTP || r.bad || count > 4096 { return Err(wasm.Error.Signature) }
+    let headers = wasi.at_field(w, input, "headers")?
+    wasi.set_list(w, headers, count)?
+    for i in 0..count {
+        let pair = wasi.at_item(w, headers, i)?
+        wasi.set_text(w, wasi.at_item(w, pair, 0)?, ipc.read(&IN, r))?
+        wasi.set_text(w, wasi.at_item(w, pair, 1)?, ipc.read(&IN, r))?
+    }
+    let context = ipc.read_number(&IN, r) as usize
+    let body = ipc.read_number(&IN, r) as usize
+    if !ipc.done(&IN, r) || context > ipc.WEB_CONTEXT_LIMIT || body > ipc.WEB_LIMIT { return Err(wasm.Error.Limit) }
+    if !exact(&mut JOB_BYTES[0..context]) { return Err(wasm.Error.Host) }
+    wasi.set_text(w, wasi.at_field(w, input, "context-json")?, &JOB_BYTES[0..context])?
+    if !exact(&mut JOB_BYTES[0..body]) { return Err(wasm.Error.Host) }
+    wasi.set_text(w, wasi.at_field(w, input, "body")?, &JOB_BYTES[0..body])
 }
 
 fn http_response(value: wasi.Value) -> Result<(), wasm.Error> {
@@ -74,6 +98,20 @@ fn http_response(value: wasi.Value) -> Result<(), wasm.Error> {
     let mime = wasi.text(wasi.field(response, "content-type")?)?
     let body = wasi.text(wasi.field(response, "body")?)?
     ipc.put(&mut OUT, ipc.RESPONSE)
+    if WEB_HTTP {
+        if body.len() > ipc.WEB_LIMIT || mime.len() > 256 {
+            ipc.number(&mut OUT, 0)
+            ipc.bytes(&mut OUT, "")
+            ipc.number(&mut OUT, 0)
+            return Ok(())
+        }
+        ipc.number(&mut OUT, status as u32)
+        ipc.bytes(&mut OUT, mime)
+        ipc.number(&mut OUT, body.len() as u32)
+        for i, c in body { JOB_BYTES[i] = c }
+        WEB_REPLY = body.len()
+        return Ok(())
+    }
     if body.len() > 32768 || mime.len() > 64 {
         // Report the bad response without losing the guest instance.
         ipc.number(&mut OUT, 0)

@@ -29,6 +29,10 @@ static var GROUP_CURSORS: [permissions.GroupCursor; CHANNELS] = [permissions.GRO
 type MembershipTail = [[u8; ..64]; ..1024 - ipc.MEMBERSHIP_PAGE]
 static var MEMBERSHIP_TAIL: [MembershipTail; CHANNELS] = [[]; CHANNELS]
 
+fn may_edit_permissions(i: usize) -> bool {
+    available(i) && control.READY && !control.DRAINING
+}
+
 // This worker owns RX and TX until service returns. Re-read the same
 // request after a lost revision race and check the active grant each time.
 async fn permission_call(i: usize, r: &mut ipc.Reader, f: &ipc.Frame, actor: &[u8]) -> bool {
@@ -44,7 +48,10 @@ async fn permission_call(i: usize, r: &mut ipc.Reader, f: &ipc.Frame, actor: &[u
     if actor.len() > 0 && !admin.permits_permission_changes(actor) {
         return reply(i, false, 0, "permission edits require config on web or perms on admin")
     }
-    if !cluster.permissions_enabled() { return permission_now(i, r, f) }
+    // A joining peer cannot install a pending policy until initialization
+    // returns. Reject edits from inactive workers before waiting for that
+    // policy, and recheck after any wait in permission_now.
+    if !may_edit_permissions(i) || !cluster.permissions_enabled() { return permission_now(i, r, f) }
     for _ in 0..32 {
         if !await cluster.permission_begin() { return reply(i, false, 0, "permission quorum unavailable") }
         if actor.len() > 0 && !admin.permits_permission_changes(actor) {
@@ -148,7 +155,7 @@ fn permission_now(i: usize, r: &mut ipc.Reader, f: &ipc.Frame) -> bool {
     let contexts = if op == PERM_SET_META || code == PERM_CONTEXT_SET { ipc.read(f, r) } else { "" }
     let expiry = if op == PERM_ADD_GROUP || op == PERM_SET_META || code == PERM_CONTEXT_SET { ipc.read_wide(f, r) } else { 0 }
     if !ipc.done(f, r) || !utf8.valid(target) || !utf8.valid(key) || !utf8.valid(value) || !utf8.valid(contexts) { return false }
-    if !available(i) || !control.READY || control.DRAINING {
+    if !may_edit_permissions(i) {
         return reply(i, false, 0, "permission edits require an active component")
     }
     if !explicitly_granted(i, method) { return reply(i, false, 0, "permission import not granted") }

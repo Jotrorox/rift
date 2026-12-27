@@ -222,7 +222,7 @@ fn exchange_actor(i: usize) -> Option<[u8; ..128]> {
     Some(actor)
 }
 
-async fn exchange(i: usize, feed: &file.File, capture: &mut file.File, boot: bool, payload: &[u8], incoming: &mut mem.Buffer<u8>) -> bool {
+async fn exchange(i: usize, feed: &file.File, capture: &mut file.File, boot: bool, payload: &[u8], incoming: &mut mem.Buffer<u8>, web_serial: u64) -> bool {
     let actor = match exchange_actor(i) { Some(name) => name, None => return fail(i, "invalid operator identity") }
     var first = true
     loop {
@@ -251,6 +251,9 @@ async fn exchange(i: usize, feed: &file.File, capture: &mut file.File, boot: boo
         } else {
             if op != ipc.RESULT { return fail(i, "expected a hook result") }
             due(i, ipc.read_number(&RX[i], &mut r))
+            if web_serial != 0 && r.at < RX[i].end && RX[i].data[r.at] == ipc.RESPONSE {
+                return await web_reply(i, capture, &mut r, incoming, web_serial)
+            }
             if !decision(i, &mut r) { return fail(i, "invalid hook decision") }
         }
         return true
@@ -261,10 +264,10 @@ fn worker_limit(i: usize) -> u32 {
     if cluster.persistent() || cluster.distributed() { LIVE[i].timeout.max(5500) } else { LIVE[i].timeout }
 }
 
-async fn call(i: usize, feed: &file.File, capture: &mut file.File, boot: bool, payload: &[u8] = "") -> bool {
+async fn call(i: usize, feed: &file.File, capture: &mut file.File, boot: bool, payload: &[u8] = "", web_serial: u64 = 0) -> bool {
     let limit = (exchange_limit(i, boot) as u64).ms()
     var incoming = mem.empty<u8>()
-    let answer = await with_timeout(limit, exchange(i, feed, capture, boot, payload, &mut incoming))
+    let answer = await with_timeout(limit, exchange(i, feed, capture, boot, payload, &mut incoming, web_serial))
     let _ = mem.release(incoming)
     match answer {
         Ok(ok) => ok,
@@ -392,7 +395,10 @@ async fn supervise(i: usize, child: &mut process.Child, feed: &file.File, captur
         if let Some(slot) = pending {
             let serial = REQUESTS[slot].serial
             copy(i, slot)
-            let ok = await call(i, feed, capture, false)
+            let ok = match web_slot(slot) {
+                Some(j) => await web_call(i, j, serial, feed, capture),
+                None => await call(i, feed, capture, false),
+            }
             config.CALLBACKS += 1
             config.COMPONENTS[i].callbacks += 1
             if !ok { return false }

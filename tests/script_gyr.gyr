@@ -109,6 +109,16 @@ fn canonical_module_paths_stay_under_the_configuration_directory() {
 }
 
 #[test]
+fn joined_paths_and_walked_plugin_entries_match_native_paths() {
+    assert(config.same_path("C:\\cfg\\plugins\\p/init.lua", "C:\\cfg\\plugins\\p\\init.lua", false))
+    assert(config.same_path("C:\\cfg/plugins", "c:\\CFG\\plugins", true))
+    assert(!config.same_path("C:\\cfg/plugins", "c:\\CFG\\plugins", false))
+    assert(!config.same_path("C:\\cfg\\p/init.lua", "C:\\cfg\\q\\init.lua", false))
+    assert(config.same_path("/cfg/plugins/p/init.lua", "/cfg/plugins/p/init.lua", false))
+    assert(!config.same_path("/cfg/plugins\\p/init.lua", "/cfg/plugins/p/init.lua", true))
+}
+
+#[test]
 fn local_event_queue_is_bounded_and_never_replays_to_replacements() {
     config.observe(0, true)
     config.observe(1, true)

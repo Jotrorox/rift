@@ -1,7 +1,7 @@
 // Operator calls use the same bounded mailbox, cancellation guard and time
 // limits as player callbacks. MAX is the Lua owner, not a component index.
-// Named plugin calls carry no client headers. Only the in-process web hook
-// can access the filtered headers held in its separate request buffer.
+// Named plugin calls carry no client headers. The web extension chain
+// has a separate grant, request format and size limit.
 use component_io as ipc
 use config
 use encoding.json
@@ -134,6 +134,7 @@ pub async fn request(actor: &[u8], plugin: &[u8], method: &[u8], path: &[u8], bo
     ipc.bytes(f, method)
     ipc.bytes(f, &path[0..cut])
     ipc.bytes(f, &path[(cut + 1).min(path.len())..path.len()])
+    if owner != MAX { ipc.put(f, ipc.HTTP_NAMED) }
     ipc.bytes(f, body)
     if owner != MAX {
         var ctx: [u8; >..] = []

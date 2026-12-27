@@ -9,6 +9,7 @@ use fmt
 use lua
 use lua.HostValue
 use players
+use plugins
 use presentation
 use str
 use wire
@@ -113,7 +114,7 @@ fn backend_label(index: usize) -> &[u8] {
     if index < config.NBACKENDS { config.instance(index) } else { "" }
 }
 
-fn describe_decision(hook: usize, p: &players.Player, target: usize, line: &[u8], out: &mut [u8; >..]) {
+fn describe_decision(hook: usize, p: &players.Player, target: usize, line: &[u8], details: &plugins.Details, out: &mut [u8; >..]) {
     var uuid: [u8; 32] = [0; 32]
     let _ = hex.encode(&p.uuid, &mut uuid)
     fmt.push(out, "{{\"hook\":\"{}\",\"uuid\":\"{}\",\"connection_id\":\"{}\",\"protocol\":{}", bus.DECISION_HOOKS[hook], &uuid, p.id, p.protocol)
@@ -121,8 +122,8 @@ fn describe_decision(hook: usize, p: &players.Player, target: usize, line: &[u8]
     decision_field(out, "peer_ip", &p.peer)
     decision_field(out, "hostname", config.trim_host(&p.host))
     decision_field(out, "default_server", if hook < 2 { backend_label(target) } else { "" })
-    decision_field(out, "server", backend_label(p.backend))
-    decision_field(out, "target", if hook == 2 { backend_label(target) } else { "" })
+    decision_field(out, "server", if hook == 2 { &details.source } else { backend_label(p.backend) })
+    decision_field(out, "target", if hook == 2 { &details.destination } else { "" })
     decision_field(out, "reason", if hook == 2 || hook == 3 { line } else { "" })
     out.push(b'}')
 }
@@ -161,9 +162,9 @@ fn parse_verdict(kind: usize, data: &[u8], lang: &[u8]) -> Answer {
 }
 
 fn begin_decision(rule: &RemotePolicy, hook: usize, player: usize, target: usize,
-    line: &[u8]) -> Result<bus.PendingDecision, bus.DecisionResult> {
+    line: &[u8], details: &plugins.Details) -> Result<bus.PendingDecision, bus.DecisionResult> {
     var payload: [u8; >..] = []
-    describe_decision(hook, &players.SLOTS[player], target, line, &mut payload)
+    describe_decision(hook, &players.SLOTS[player], target, line, details, &mut payload)
     let request = bus.DecisionRequest {
         slot: player, hook: hook, subject: &rule.subject, responder: &rule.responder, timeout_ms: rule.timeout_ms,
         max_in_flight: rule.max_in_flight, payload: &payload,
@@ -171,12 +172,12 @@ fn begin_decision(rule: &RemotePolicy, hook: usize, player: usize, target: usize
     bus.begin_decision(&request)
 }
 
-async fn remote_decision(kind: usize, player: usize, target: usize, line: &[u8]) -> Answer {
+async fn remote_decision(kind: usize, player: usize, target: usize, line: &[u8], details: &plugins.Details) -> Answer {
     if player >= players.limit() || !players.SLOTS[player].active { return FAILURE }
     let hook = decision_index(kind)
     // Keep the entire rule, including its fallback text, stable on reload.
     let rule = POLICIES[hook]
-    let result = match begin_decision(&rule, hook, player, target, line) {
+    let result = match begin_decision(&rule, hook, player, target, line, details) {
         Ok(pending) => {
             let outcome = await bus.wait_decision(&pending)
             let lang = players.language(&players.SLOTS[player])

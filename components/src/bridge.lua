@@ -207,21 +207,25 @@ local function now()
     return invoke(37, "").wide()
 end
 
--- Only job messages have a binary tail. Their control frame carries a
+-- Job and web messages can have a binary tail. Their control frame carries a
 -- 32-bit size, avoiding the ordinary 16-bit field and frame limits.
 local job_limit = 4 * 1024 * 1024
+local web_limit = 256 * 1024
+local function read_bytes(n)
+    local data = n == 0 and "" or assert(input:read(n), "proxy closed pipe")
+    assert(#data == n, "truncated payload")
+    return data
+end
 local function read_job(r)
     local n = r.number()
     r.done()
     assert(n <= job_limit, "job exceeds 4 MiB")
-    local data = n == 0 and "" or assert(input:read(n), "proxy closed pipe")
-    assert(#data == n, "truncated job")
-    return data
+    return read_bytes(n)
 end
 
 local function boot()
     local r = receive()
-    assert(r.byte() == 1 and r.text() == "rift:component/5", "component protocol mismatch")
+    assert(r.byte() == 1 and r.text() == "rift:component/6", "component protocol mismatch")
     assert(r.text() == "", "unexpected contract")
     local cfg = {
         release = r.text(), name = r.text(), settings = json.decode(r.text()), root = r.text(),
@@ -650,14 +654,21 @@ local function status(value)
     data[#data + 1] = bytes(value.favicon)
     return table.concat(data)
 end
-local function response(value)
+local function response(value, web)
     if value == nil then return char(0) end
     if type(value) == "string" then value = {body = value} end
+    assert(type(value) == "table", "invalid HTTP extension response")
     local mime, body = value.content_type or value.mime, value.body
     if value.json ~= nil then body, mime = json.encode(value.json), "application/json" end
     if type(body) == "table" then body, mime = json.encode(body), "application/json" end
-    assert(type(value) == "table" and #body <= 32768, "invalid HTTP extension response")
-    return char(9) .. u32(value.status or 200) .. bytes(mime or "text/plain") .. bytes(body)
+    local status = value.status or 200
+    mime = mime or (web and "text/plain; charset=utf-8" or "text/plain")
+    assert(type(status) == "number" and status == floor(status) and status >= 200 and status <= 599
+        and type(mime) == "string" and #mime <= 256
+        and type(body) == "string" and #body <= (web and web_limit or 32768), "invalid HTTP extension response")
+    local head = char(9) .. u32(status) .. bytes(mime)
+    if web then return head .. u32(#body), body end
+    return head .. bytes(body)
 end
 local hooks = {
     [0] = "route", "login", "initial_server", "join", "disconnect", "before_transfer",
@@ -676,8 +687,26 @@ local function context(kind, r)
         return {subject = subject, payload_json = payload, payload = decoded(payload)}
     end
     if kind == 16 then
-        return {actor = r.text(), plugin = r.text(), method = r.text(), path = r.text(),
-            query = r.text(), body = r.text(), context = decoded(r.text())}
+        local ctx = {actor = r.text(), plugin = r.text(), method = r.text(), path = r.text(), query = r.text()}
+        local mode = r.byte()
+        if mode == 0 then
+            ctx.body, ctx.context = r.text(), decoded(r.text())
+            return ctx
+        end
+        local count = r.number()
+        assert(mode == 1 and count <= 4096, "invalid web request")
+        ctx.headers = {}
+        for i = 1, count do
+            local key = r.text()
+            ctx.headers[key] = r.text()
+        end
+        local size, length = r.number(), r.number()
+        r.done()
+        assert(size <= 1024 * 1024 and length <= web_limit, "web request too large")
+        local data = read_bytes(size)
+        ctx.body = read_bytes(length)
+        ctx.context = json.decode(data)
+        return ctx, true
     end
     if kind == 14 then
         return {listener = r.text(), protocol = r.number(), hostname = r.text(), peer_ip = r.text(),
@@ -900,7 +929,7 @@ local function main()
             if done then done(value, reason) else dispatch("job_done", id, value, reason) end
             return char(0)
         end
-        local ctx = context(kind, r)
+        local ctx, web = context(kind, r)
         r.done()
         ctx.api_version = 3
         if ctx.name and not ctx.console then
@@ -925,7 +954,7 @@ local function main()
         local event = hooks[kind]
         local value = dispatch(event, ctx)
         if event == "status" then return status(value) end
-        if event == "http" then return response(value) end
+        if event == "http" then return response(value, web) end
         if kind == 3 or kind == 4 or kind == 6 or kind >= 10 then return char(0) end
         return decision(value, event)
     end
@@ -957,14 +986,14 @@ local function main()
                 elseif op ~= 10 then error("unknown component request") end
                 return char(0)
             end
-            local ok, data = pcall(execute)
+            local ok, data, payload = pcall(execute)
             check_memory()
             if not ok then
                 local message = tostring(data):sub(1, 960)
                 if message:find("memory limit exceeded", 1, true) then error(message) end
                 data = char(op == 13 and 1 or 8) .. bytes(message)
             end
-            send(char(4) .. delay() .. data)
+            send(char(4) .. delay() .. data, payload)
         end
     end
 end

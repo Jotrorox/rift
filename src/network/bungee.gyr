@@ -320,7 +320,9 @@ fn message(target: &[u8], text: &[u8], kick: bool, raw: bool) {
 
 fn transfer(slot: usize, target: &[u8]) {
     if let Some(i) = server(target) {
-        if i != players.SLOTS[slot].backend && control.available(i) { let _ = players.transfer_from(slot, i, "bungeecord", &managed.route_name(i, target)) }
+        if (i != players.SLOTS[slot].backend || managed.group_alias(i, target)) && control.available(i) {
+            let _ = players.transfer_from(slot, i, "bungeecord", &managed.route_name(i, target))
+        }
     }
 }
 

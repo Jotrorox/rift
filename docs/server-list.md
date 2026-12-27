@@ -12,6 +12,16 @@ routed backend instead. In that mode `status_cache = { ttl_ms = 1000 }`
 reuses backend replies. In the two-address command, use `--backend-status`
 for passthrough.
 
+Maintenance always uses a local reply. If no backend can provide a valid
+passthrough response, Rift replies with an unavailable message and zero
+players. It still answers that client's latency ping. Neither the message
+nor malformed backend replies enter the cache.
+
+An unmatched hostname gets a separate reply with zero players, the
+network's configured player limit and a message that no server matches
+the address. It inherits no sample, icon or branding from a routed host.
+The [status callback](#per-ping-overrides) can customize this reply.
+
 ```lua
 rift.config.server_list = {
     motd = { mini = "<gold>Orchard<newline><gray>Survival and creative" },
@@ -47,8 +57,10 @@ own `hosts` table. These settings affect the displayed information and
 leave backend selection to the routing rules.
 
 Rift renders the MOTD for the pinging client's protocol. Version and sample
-labels use legacy colors. The message keys `status.motd`, `status.maintenance`
-and `status.version` can supply defaults in the [message catalogue](text.md#messages).
+labels use legacy colors. The [message catalogue](text.md#messages) accepts
+`status.motd`, `status.maintenance` and `status.version` for the default
+entry, plus `status.unknown_host` and `status.unavailable` for the two
+fallback messages.
 Rift loads the image and checks the 32767-byte response budget when the
 configuration is loaded. A refused reload leaves the current responses intact.
 
@@ -60,7 +72,8 @@ peers. A public ping excludes players hidden through `rift.visible-to`.
 Register a status callback when the reply depends on the individual ping.
 Returning `nil` or an empty table leaves normal status handling in place.
 Returning a nonempty table builds a local reply using the matching
-`server_list` entry or the defaults above. The changes apply only to this ping.
+`server_list` entry, the defaults above or the unmatched-host reply.
+The changes apply only to this ping.
 
 ```lua
 rift.on("status", function(p)
@@ -75,8 +88,10 @@ end)
 ```
 
 The callback receives `listener`, `host`, `hostname`, `protocol`, `peer_ip`,
-`backend`, `maintenance`, `online` and `max_players`. You can also register
-it as `on_status` in the configuration table.
+`backend`, `maintenance`, `online` and `max_players`. The two counts reflect
+the public reply, including the displayed capacity of a matching entry.
+For an unmatched host, `backend` is `nil` and `online` is zero. You can
+also register the callback as `on_status` in the configuration table.
 
 A reply may set `motd` (4096 bytes), `version` (512 bytes), `protocol`,
 `online`, `max_players`, `sample` (32 lines of up to 512 bytes each) and

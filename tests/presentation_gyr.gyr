@@ -91,6 +91,29 @@ fn presentation_status_inherits_hosts_and_rejects_bad_reload() {
 }
 
 #[test]
+fn presentation_status_notices_use_independent_defaults() {
+    assert(presentation_config("return {server_list=false, text={messages={['status.unknown_host']='Wrong address', ['status.unavailable']='Try again', ['status.maintenance']='Restarting'}}}"))
+    assert(!presentation.has_status())
+    assert(!presentation_config("return {text={messages={['status.unknown_host']='<not-a-style>'}}}"))
+    var answer: [u8; >..<] = []
+    var nodes: [json.Node; 128] = [json.NODE; 128]
+    presentation.status(&mut answer, 765, "unknown.test", true, 17, 40, presentation.StatusKind.UnknownHost)
+    let unknown = json.parse(&answer, &mut nodes).unwrap()
+    assert(unknown.path("players.online").as_u32().unwrap() == 0)
+    assert(unknown.path("description.extra").at(0).get("text").eq("Wrong address"))
+    answer.clear()
+    presentation.status(&mut answer, 765, "offline.test", false, 17, 40, presentation.StatusKind.Unavailable)
+    let offline = json.parse(&answer, &mut nodes).unwrap()
+    assert(offline.path("players.online").as_u32().unwrap() == 0)
+    assert(offline.path("description.extra").at(0).get("text").eq("Try again"))
+    answer.clear()
+    presentation.status(&mut answer, 765, "play.test", true, 17, 40)
+    let maintenance = json.parse(&answer, &mut nodes).unwrap()
+    assert(maintenance.path("players.online").as_u32().unwrap() == 17)
+    assert(maintenance.path("description.extra").at(0).get("text").eq("Restarting"))
+}
+
+#[test]
 fn presentation_per_ping_overrides_are_atomic() {
     assert(presentation_config("return {server_list={motd='Main', version='Rift', sample={'Default'}, hosts={['a.test']={max_players=99}}}}"))
     var patch = presentation.NO_OVERRIDE

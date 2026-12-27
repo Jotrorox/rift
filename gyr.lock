@@ -42,8 +42,8 @@ sha256 = "0653d78fc91bad233cd3a1c68b155d4698acae9d9b7640786e647b2cb426f35d"
 
 [[read]]
 path = "components/src/bridge.lua"
-size = 43222
-sha256 = "478e0aad587ce319efc542b49f34c0ca37c728de7a9a6442b5cda5305e3edfe6"
+size = 44391
+sha256 = "cbb178d260bae2e209738f7a14edea1eb0a4695daf8228485406237b53f8fc12"
 
 [[read]]
 path = "data/translation/clocks.nbt"
@@ -132,8 +132,8 @@ sha256 = "41cd04fa8f728d523adc62667e754caeabc74a2b7daee3219d90c048ded4a1f5"
 
 [[read]]
 path = "src/web/app.js"
-size = 78965
-sha256 = "d84264d11cf6c4dfd8a70422b456d66da23cac3ba962ded4e49ce36f3c124263"
+size = 78960
+sha256 = "ad47f8d2ffdf60d7c0bc52646d8d7812a208631ea2865179ba48782fc85fa286"
 
 [[read]]
 path = "src/web/editors.js"
@@ -167,5 +167,5 @@ sha256 = "3eb8778428a5e050bbe5867f6711b88c0b5836e86e113dfcfacc98b66acea7e9"
 
 [[read]]
 path = "wit/rift-plugin.wit"
-size = 22829
-sha256 = "937c0bd80cd7ae8b275d79f0197534fb77c5276c7127397123cf30b01e4e0f90"
+size = 23085
+sha256 = "73c150c23117fa20b34ea66c8f50ef6999819ee9121da6ebea635a039f7f9e2f"
