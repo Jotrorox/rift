@@ -9,7 +9,7 @@ certificates, keys and tokens belong to this temporary test network.
 """
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, closing, contextmanager
+from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import errno
 import http.client
@@ -230,7 +230,9 @@ return {{
         if self.process.poll() is None:
             self.process.terminate()
             try:
-                self.process.wait(timeout=5)
+                # A pending directory write alone can take five seconds.
+                # Allow time for the final admission release and worker exit.
+                self.process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
@@ -296,18 +298,17 @@ return {{
 
 @contextmanager
 def network(binary, names):
-    with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
         root = Path(directory)
         identities(root, names)
         tcp, udp = addresses(2 * len(names)), addresses(2 * len(names), socket.SOCK_DGRAM)
         token = secrets.token_hex(24)
         nodes = [Proxy(binary, root, name, tcp[2*i:2*i+2], udp[2*i:2*i+2], token)
                  for i, name in enumerate(names)]
-        try:
-            yield nodes
-        finally:
-            for node in nodes:
-                node.stop()
+        # Preserve shutdown order and reap every peer if an earlier stop fails.
+        for node in reversed(nodes):
+            cleanup.callback(node.stop)
+        yield nodes
 
 
 def echo_config(node, prefix, **options):

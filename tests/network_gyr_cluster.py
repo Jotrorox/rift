@@ -108,7 +108,17 @@ def check(binary):
         for node in nodes:
             node.start(settings(node, nodes, lobby, games))
         asyncio.run(federation(nodes))
+        exercise(nodes, lobby, games)
+        # Closing the sockets starts a final replicated directory write.
+        # Keep the voters online until each proxy has finished departing.
+        for node in nodes:
+            eventually(lambda: node.command("status")["active"] == 0, f"{node.name} departures")
+            assert "no quorum to update the player directory" not in node.log.read_text()
+    print("PASS: cross-peer Bungee queries, transfers, forwards, messages, kicks and player suggestions")
 
+
+def exercise(nodes, lobby, games):
+    with ExitStack() as stack:
         clients = []
         for node, name in zip(nodes, ("Alice", "Bob", "Carol")):
             client = stack.enter_context(PluginClient(node.game, name=name, chat=False))
@@ -138,7 +148,6 @@ def check(binary):
         query(record, fields("GetPlayerServer", "Carol"), fields("GetPlayerServer", "Carol", "games"))
         forward(record, destination, connection(lobby, "Bob"))
         messages(record, clients)
-    print("PASS: cross-peer Bungee queries, transfers, forwards, messages, kicks and player suggestions")
 
 
 if __name__ == "__main__":
