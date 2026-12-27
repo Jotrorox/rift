@@ -38,6 +38,44 @@ class JavaMavenTests(unittest.TestCase):
         self.output = self.archives / "site" / "maven"
         self.module = self.output / maven.PREFIX / "rift-api"
 
+    def test_release_is_reproducible_after_rebuilding_identical_artifacts(self):
+        version = (maven.ROOT / "VERSION").read_text().strip()
+        build = self.archives / "build"
+        repository = build / "maven" / maven.PREFIX
+        data = io.BytesIO()
+        with ZipFile(data, "w") as jar:
+            jar.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
+        for module in maven.MODULES:
+            directory = repository / module / version
+            directory.mkdir(parents=True)
+            for suffix in (".pom", ".jar", "-sources.jar", "-javadoc.jar", "-all.jar"):
+                artifact = directory / f"{module}-{version}{suffix}"
+                artifact.write_bytes(b"<project/>" if suffix == ".pom" else data.getvalue())
+                artifact.with_suffix(artifact.suffix + ".sha256").write_text(maven.digest(artifact))
+        for name, file in (("paper", f"RiftPerms-{version}.jar"),
+                           ("client", f"rift-client-{version}-all.jar")):
+            libs = build / name / "libs"
+            libs.mkdir(parents=True)
+            (libs / file).write_bytes(data.getvalue())
+
+        archive = self.archives / f"rift-maven-{version}.zip"
+        with patch.dict(os.environ, RIFT_JAVA_BUILD_DIR=str(build)):
+            maven.package(self.archives)
+            first = archive.read_bytes()
+            for path in repository.rglob("*"):
+                if path.is_file():
+                    os.utime(path, (946684800, 946684800))
+                    path.chmod(0o600)
+            maven.package(self.archives)
+        self.assertEqual(first, archive.read_bytes())
+        with ZipFile(archive) as release_files:
+            self.assertIsNone(release_files.testzip())
+            xml = release_files.read((maven.PREFIX / "rift-api/maven-metadata.xml").as_posix())
+            self.assertIsNone(ET.fromstring(xml).find("versioning/lastUpdated"))
+        maven.pages(self.output, self.archives)
+        live = ET.parse(self.module / "maven-metadata.xml")
+        self.assertRegex(live.findtext("versioning/lastUpdated"), r"^[0-9]{14}$")
+
     def test_merge_old_and_current_modules_without_losing_versions(self):
         versions = ["0.9.9", "0.10.0-rc2", "0.10.0-rc10", "0.10.0", "0.11.0-SNAPSHOT"]
         for version in versions:

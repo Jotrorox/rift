@@ -13,7 +13,7 @@ import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 GROUP = "io.github.jotrorox.rift"
@@ -40,7 +40,7 @@ def version_key(version):
             tuple((1, int(s)) if s.isdigit() else (0, s) for s in parts), version)
 
 
-def metadata(directory, versions):
+def metadata(directory, versions, *, updated=None):
     versions = sorted(versions, key=version_key)
     releases = [v for v in versions if not v.endswith("-SNAPSHOT")]
     root = ET.Element("metadata")
@@ -52,7 +52,9 @@ def metadata(directory, versions):
     rows = ET.SubElement(info, "versions")
     for version in versions:
         ET.SubElement(rows, "version").text = version
-    ET.SubElement(info, "lastUpdated").text = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    # Only the published, mutable index has a publication time.
+    if updated is not None:
+        ET.SubElement(info, "lastUpdated").text = updated.strftime("%Y%m%d%H%M%S")
     ET.indent(root)
     data = ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
     path = directory / "maven-metadata.xml"
@@ -60,6 +62,16 @@ def metadata(directory, versions):
     for algorithm in HASHES:
         checksum = hashlib.new(algorithm, data, usedforsecurity=False).hexdigest()
         path.with_suffix(f".xml.{algorithm}").write_text(checksum, encoding="ascii")
+
+
+def add_file(archive, file, name):
+    """Keep local timestamps and permissions out of the release checksum."""
+    entry = ZipInfo(name.as_posix())
+    entry.create_system = 3
+    entry.external_attr = (stat.S_IFREG | 0o644) << 16
+    entry.compress_type = ZIP_DEFLATED
+    with file.open("rb") as source, archive.open(entry, "w") as target:
+        shutil.copyfileobj(source, target)
 
 
 def package(output):
@@ -88,7 +100,7 @@ def package(output):
         assets.append(target)
 
     archive = output / f"rift-maven-{version}.zip"
-    with ZipFile(archive, "w", compression=ZIP_DEFLATED) as result:
+    with ZipFile(archive, "w") as result:
         for module in MODULES:
             artifact = repository / PREFIX / module
             directory = artifact / version
@@ -101,13 +113,13 @@ def package(output):
                     raise ValueError(f"Bad Gradle checksum for {file}")
             # Only the current release belongs in its archive, even on a reused build tree.
             for path in sorted(directory.iterdir()):
-                result.write(path, path.relative_to(repository))
+                add_file(result, path, path.relative_to(repository))
             with TemporaryDirectory() as temporary:
                 index = Path(temporary) / module
                 index.mkdir()
                 metadata(index, [version])
                 for path in sorted(index.iterdir()):
-                    result.write(path, PREFIX / module / path.name)
+                    add_file(result, path, PREFIX / module / path.name)
     assets.append(archive)
     checksums = "".join(f"{digest(path)}  {path.name}\n" for path in assets)
     (output / "java.sha256").write_text(checksums, encoding="ascii")
@@ -188,8 +200,9 @@ def pages(output, archives):
                 versions.setdefault(module, set()).add(version)
         if archives and not versions:
             raise ValueError(f"No Maven archives found in {archives}")
+        published = datetime.now(timezone.utc)
         for module, available in sorted(versions.items()):
-            metadata(staging / PREFIX / module, available)
+            metadata(staging / PREFIX / module, available, updated=published)
             print(f"{GROUP}:{module} has {len(available)} versions")
         # The Pages build owns an empty directory inside a fresh site.
         if output.exists():
