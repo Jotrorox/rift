@@ -25,8 +25,9 @@ import tempfile
 import time
 from types import SimpleNamespace
 
-from aioquic.asyncio.client import connect
+from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.connection import QuicConnection
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -288,12 +289,23 @@ return {{
 
     @asynccontextmanager
     async def client(self, variable="RIFT_TEST_BUS"):
-        cfg = QuicConfiguration(is_client=True, alpn_protocols=[ALPN], cafile=str(self.root / "ca.pem"),
-                                idle_timeout=6)
-        async with connect(HOST, self.bus, configuration=cfg) as client:
-            if variable:
-                assert await send_one(client, frame(1, string(self.env[variable]))) == OK
-            yield client
+        # aioquic.connect binds a dual-stack wildcard. macOS can assign it
+        # a port owned by an IPv4 wildcard socket, which then gets our replies.
+        cfg = QuicConfiguration(is_client=True, alpn_protocols=[ALPN], server_name=HOST,
+                                cafile=str(self.root / "ca.pem"), idle_timeout=6)
+        transport, client = await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: QuicConnectionProtocol(QuicConnection(configuration=cfg)),
+            local_addr=(HOST, 0), family=socket.AF_INET)
+        with closing(transport):
+            client.connect((HOST, self.bus))
+            try:
+                await client.wait_connected()
+                if variable:
+                    assert await send_one(client, frame(1, string(self.env[variable]))) == OK
+                yield client
+            finally:
+                client.close()
+                await client.wait_closed()
 
 
 @contextmanager
