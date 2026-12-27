@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Exercise concurrent follower writes, conditional edits and multi-entry permission images."""
+
+import asyncio
+import gzip
+import json
+import random
+import secrets
+import sqlite3
+from contextlib import closing
+
+from bus_gyr import addresses, binary_argument, network, service
+from cluster_bootstrap import invoke, launch
+from cluster_configuration import applied, edit, fingerprint, source as deployment_source, start
+from cluster_gyr import eventually, ready
+from permissions_gyr_bus import ID, RULES, config, console, elect
+from permissions_parity import api, node_change
+from proxy import Backend, Player
+
+
+def source(node, nodes, backend, bootstrap):
+    node.env.setdefault("RIFT_PERMISSION_BACKEND", secrets.token_hex(24))
+    node.env.setdefault("RIFT_PERMISSION_BOT", secrets.token_hex(24))
+    principal = """
+      {name="server.lobby", token_env="RIFT_PERMISSION_BACKEND",
+       publish={"rift.perms.command", "rift.perms.apply"}},
+      {name="automation", token_env="RIFT_PERMISSION_BOT", control=true,
+       publish={"rift.perms.command", "rift.perms.apply"}},
+    """
+    senior = 'senior = {permissions={["rift.perms.user.permission.set"]=true, ["rift.perms.escalate"]=true}}, '
+    rules = RULES.replace("builder = {", senior + "builder = {").replace(
+        '"default", "builder"', '"default", "builder", "senior"')
+    return config(node, nodes, backend, bootstrap, rules).replace("principals = {", "principals = {" + principal)
+
+
+async def at_revision(nodes, revision):
+    for node in nodes:
+        # A peer installing an image must fail permission reads closed
+        # until it has applied the full commit and renewed its lease.
+        await eventually(console(node).metrics, lambda m: m["rift_permissions_ready"] == 1
+                         and m["rift_permissions_revision"] == revision, timeout=20)
+
+
+async def edits(nodes, leader):
+    one, two = [node for node in nodes if node is not leader]
+    action = f"perms user {ID} promote ranks"
+    replies = await asyncio.gather(*(asyncio.to_thread(node.command, action) for node in (one, two)))
+    assert set(replies) == {f"Updated permissions at revision {n}." for n in (2, 3)}, replies
+    await at_revision(nodes, 3)
+    for node in nodes:
+        assert node.command(f"perms compiled {ID}")["primary_group"] == "senior"
+
+    first = api(one, "apply", {"change": node_change("built.http"), "if_revision": 3})
+    assert first["revision"] == 4 and first["changed"] and not first["queued"], first
+    await at_revision(nodes, 4)
+    api(two, "apply", {"change": node_change("stale.http"), "if_revision": 3}, status=409)
+    denied = {"change": node_change("denied.bus")}
+    async with two.client("RIFT_PERMISSION_BACKEND") as server:
+        await service(server, "rift.perms.apply", denied, ok=False)
+        await service(server, "rift.perms.apply", {**denied, "actor_uuid": ID}, ok=False)
+    async with two.client("RIFT_PERMISSION_BOT") as bot:
+        reply = await service(bot, "rift.perms.command", {"args": ["user", ID, "permission", "set", "built.bot"]})
+        assert reply["accepted"] and reply["revision"] == 5, reply
+        answer = await service(bot, "rift.perms.apply", {"change": node_change("built.bus"), "if_revision": 5})
+        assert answer["revision"] == 6 and not answer["queued"], answer
+        await service(bot, "rift.perms.apply", {"change": node_change("stale.bus"), "if_revision": 5}, ok=False)
+    await at_revision(nodes, 6)
+    for node in nodes:
+        assert all(node.command(f"perms check {ID} {key}").endswith(" = true")
+                   for key in ("built.http", "built.bot", "built.bus"))
+        assert all(node.command(f"perms check {ID} {key}").endswith(" = undefined")
+                   for key in ("stale.http", "denied.bus", "stale.bus"))
+    # A reload cannot hide an existing runtime grant.
+    original = one.config.read_text()
+    conflict = 'users = { ["%s"] = { permissions = { ["built.http"] = false } } },' % ID
+    one.config.write_text(original.replace("permissions = {\n    groups", "permissions = {\n    " + conflict + "\n    groups"))
+    one.command("reload", ok=False)
+    one.config.write_text(original)
+    assert api(one, "revision")["revision"] == 6
+    player = Player(two.game, "Builder", 774)
+    try:
+        assert not player.kicked and player.where() == "lobby"
+        player.command("perms user Builder permission set built.player")
+        result = player.message()
+        assert b"Updated permissions at revision 7." in result, result
+        await at_revision(nodes, 7)
+        assert leader.command(f"perms check {ID} built.player").endswith(" = true")
+        # Neither the player nor the leader is on the proxy receiving
+        # the request. The backend must prove the live player session.
+        await eventually(lambda: one.command("cluster players"),
+                         lambda rows: any(row["name"] == "Builder" for row in rows))
+        async with one.client("RIFT_PERMISSION_BACKEND") as server:
+            answer = await service(server, "rift.perms.apply",
+                                   {"actor_uuid": ID, "change": node_change("built.backend")})
+            assert answer["revision"] == 8 and not answer["queued"], answer
+        await at_revision(nodes, 8)
+        assert leader.command(f"perms check {ID} built.backend").endswith(" = true")
+    finally:
+        player.close()
+    await eventually(lambda: one.command("cluster players"), lambda rows: not rows)
+    async with one.client("RIFT_PERMISSION_BACKEND") as server:
+        await service(server, "rift.perms.apply", {"actor_uuid": ID, **denied}, ok=False)
+    assert api(one, "revision")["revision"] == 8
+
+
+async def large_image(nodes, leader, backend):
+    # The UUID and key entropy force multiple 512 KiB forwarding frames
+    # and multiple 1 MiB Raft log entries even with image compression.
+    rng = random.Random(1902)
+    grants = {rng.randbytes(16).hex(): "build." + rng.randbytes(64).hex() for _ in range(17000)}
+    imported = {"groups": {f"g{n}": {} for n in range(1021)},
+                "users": {uid: {"nodes": [{"key": key}]} for uid, key in grants.items()}}
+    document = json.dumps(imported, separators=(",", ":")).encode()
+    assert len(gzip.compress(document, compresslevel=1)) > 1024 * 1024
+    writer = next(n for n in nodes if n is not leader)
+    revision = api(writer, "revision")["revision"] + 1
+    result = api(writer, "import", document)
+    assert result["revision"] == revision and not result["queued"], result
+    assert result["users"] == len(grants) + 1 and result["nodes"] == len(grants), result
+    assert result["groups"] == 1024, result
+    await at_revision(nodes, revision)
+    writer.command("perms group overflow create", ok=False)
+    assert api(writer, "revision")["revision"] == revision
+    # Recover the multi-entry image from a durable checkpoint and confirm
+    # that the first and last imported subjects still resolve.
+    writer.stop()
+    writer.start(source(writer, nodes, backend, False))
+    await ready(writer)
+    await at_revision(nodes, revision)
+    for node in nodes:
+        for uid in (next(iter(grants)), next(reversed(grants))):
+            assert node.command(f"perms check {uid} {grants[uid]}").endswith(" = true")
+        assert node.command(f"perms check {ID} built.bot").endswith(" = true")
+    # Reconciliation must also fit multiple chunks and leave the large
+    # runtime layer intact, even if encoding takes longer than one lease.
+    writer.config.write_text(writer.config.read_text().replace("chat.read", "chat.rebased"))
+    writer.command("reload")
+    await at_revision(nodes, revision + 1)
+    sample = next(iter(grants))
+    for node in nodes:
+        assert node.command(f"perms check {ID} chat.rebased").endswith(" = true")
+        assert node.command(f"perms check {sample} {grants[sample]}").endswith(" = true")
+
+
+async def run(nodes, backend):
+    for node in nodes:
+        node.start(source(node, nodes, backend, True))
+    for node in nodes:
+        await ready(node)
+    leader = await elect(nodes)
+    await edits(nodes, leader)
+    print("Passed identical concurrent promotions, conditional HTTP and authenticated bus writes.")
+    await large_image(nodes, leader, backend)
+    print("Passed 1024 groups, 17000 imported users and segmented permission snapshot recovery.")
+
+
+def shared_rules(nodes):
+    return deployment_source(nodes, 97).replace("configuration = true", "configuration = true, permissions = true").replace(
+        "return {", "return {" + RULES, 1)
+
+
+async def policy_order(nodes):
+    # Build identical maps in opposite insertion orders. Fresh founders
+    # must agree on both the evaluated configuration and the grant image.
+    program = """
+local groups, grants = {}, {}
+local names = {"red", "blue", "green", "black", "yellow", "builder"}
+for i = 1, #names do
+    local name = names[rift.peer == "alpha" and i or #names + 1 - i]
+    groups[name] = {permissions = {["test." .. name] = true}}
+    grants["default." .. name] = true
+end
+groups.default = {permissions = grants}
+return {
+  permissions = {groups = groups, tracks = {ranks = {"default", "green", "builder"}}},
+"""
+    original = deployment_source(nodes, 97).replace("configuration = true", "configuration = true, permissions = true")
+    original = original.replace("return {", program, 1)
+    start(nodes, original)
+    for node in nodes:
+        await ready(node)
+    await applied(nodes, original, 97)
+    await at_revision(nodes, 1)
+    leader = await elect(nodes)
+    writer = next(n for n in nodes if n is not leader)
+    different = original.replace('["test." .. name] = true', '["test." .. name] = rift.peer == "alpha"')
+    assert "permissions" in str(edit(writer, different, 400))
+    swapped = original.replace('"green", "builder"', 'rift.peer == "alpha" and "green" or "builder", '
+                               'rift.peer == "alpha" and "builder" or "green"')
+    assert "permissions" in str(edit(writer, swapped, 400))
+    await applied(nodes, original, 97)
+    await at_revision(nodes, 1)
+    writer.command(f"perms user {ID} promote ranks")
+    await at_revision(nodes, 2)
+    for node in nodes:
+        assert node.command(f"perms compiled {ID}")["primary_group"] == "green"
+    print("Passed equal Lua maps, mismatched grant rejection and ordered tracks.")
+
+
+async def deployment(nodes):
+    initial = shared_rules(nodes)
+    start(nodes, initial)
+    for node in nodes:
+        await ready(node)
+    await applied(nodes, initial, 97)
+    leader = await elect(nodes)
+    editor = next(n for n in nodes if n is not leader)
+    editor.command(f"perms user {ID} permission set durable.runtime")
+    await at_revision(nodes, 2)
+    updated = initial.replace("chat.read", "chat.changed").replace(
+        "permissions = {\n    groups", 'permissions = {\n    report_contexts = { "region" }, limits = { user_nodes = 1 },\n    groups')
+    assert edit(editor, updated)["applied"]
+    await applied(nodes, updated, 97)
+    await at_revision(nodes, 3)
+    for node in nodes:
+        assert node.command(f"perms check {ID} durable.runtime").endswith(" = true")
+        assert node.command(f"perms check {ID} chat.changed").endswith(" = true")
+        node.command(f"perms user {ID} permission set exceeds.limit", ok=False)
+    # Leave a follower on the previous deployment and checkpoint. Its
+    # local grants must not supersede the newer committed policy at boot.
+    node = next(n for n in nodes if n is not editor and n is not leader)
+    node.stop()
+    for survivor in (leader, editor):
+        await eventually(lambda: survivor.command("cluster"),
+                         lambda c: c["state"]["ready"] and not next(
+                             p for p in c["peers"] if p["name"] == node.name)["connected"])
+    assert edit(editor, initial)["applied"]
+    await applied([leader, editor], initial, 97)
+    await at_revision([leader, editor], 4)
+    assert node.config.read_text() == updated
+    launch(node)
+    await ready(node)
+    await applied(nodes, initial, 97)
+    await at_revision(nodes, 4)
+    assert node.command(f"perms check {ID} chat.read").endswith(" = true")
+    assert node.command(f"perms check {ID} durable.runtime").endswith(" = true")
+    print("Passed replicated Lua grant replacement, lowered limits and rollback.")
+    rolling = updated.replace("chat.changed", "chat.rolled").replace(
+        f"game = {node.game},", f"game = {addresses(1)[0]},")
+    assert edit(editor, rolling, 202)["pending_restart"]
+    for member in nodes:
+        report = await eventually(lambda: member.command("cluster configuration"), lambda c: c["pending_restart"])
+        assert report["pending_permissions"] and not report["failed"], report
+        assert member.command(f"perms check {ID} chat.read").endswith(" = true")
+        assert member.command(f"perms check {ID} chat.rolled").endswith(" = undefined")
+    # A rejected deployment must not release the reserved policy. This
+    # edit parses on each host, then fails the shared-content comparison.
+    relaxed = rolling.replace("user_nodes = 1", "user_nodes = 2")
+    different = relaxed.replace('["chat.rolled"] = true', '["chat.rolled"] = rift.peer == "alpha"')
+    editor.config.write_text(different)
+    assert "permissions" in str(editor.command("reload", ok=False))
+    editor.config.write_text(rolling)
+    for member in nodes:
+        member.command(f"perms user {ID} permission set second.runtime", ok=False)
+    await at_revision(nodes, 4)
+    # A superseding deployment replaces the reservation. Compatible
+    # runtime writes must remain available before the first restart.
+    editor.config.write_text(relaxed)
+    result = editor.command("reload", ok=False)  # HTTP 202
+    assert result["ok"] and result["pending_restart"], result
+    for member in nodes:
+        await eventually(lambda: member.command("cluster configuration"),
+                         lambda c: c["pending_restart"] and c["revision"] == fingerprint(relaxed))
+    editor.command(f"perms user {ID} permission set second.runtime")
+    await at_revision(nodes, 5)
+    leader = await elect(nodes)
+    survivors = [member for member in nodes if member is not leader]
+    leader.stop()
+    successor = await elect(survivors, leader.name)
+    await at_revision(survivors, 5)
+    for member in survivors:
+        member.command(f"perms user {ID} permission set exceeds.limit", ok=False)
+    launch(leader)
+    await ready(leader)
+    waiting = await eventually(lambda: leader.command("cluster configuration"),
+                               lambda c: c["installed"] == c["index"] and c["pending_permissions"])
+    assert not waiting["ready"] and not waiting["failed"] and not waiting["pending_restart"], waiting
+    leader.command(f"perms user {ID} permission set exceeds.limit", ok=False)
+    for member in [n for n in survivors if n is not successor] + [successor]:
+        member.stop()
+        launch(member)
+        await ready(member)
+    await at_revision(nodes, 6)
+    await applied(nodes, relaxed, 97)
+    for member in nodes:
+        assert not member.command("cluster configuration")["pending_permissions"]
+        assert member.command(f"perms check {ID} chat.rolled").endswith(" = true")
+        assert member.command(f"perms check {ID} chat.read").endswith(" = undefined")
+        assert member.command(f"perms check {ID} durable.runtime").endswith(" = true")
+        assert member.command(f"perms check {ID} second.runtime").endswith(" = true")
+        assert member.command(f"perms check {ID} exceeds.limit").endswith(" = undefined")
+    print("Passed staged grant reservations, superseding deployments, leader change and rolling restart.")
+
+
+async def seed(nodes, sql):
+    node, = nodes
+    node.env["RIFT_PEER"] = node.name
+    target = shared_rules(nodes).replace('require("initial_" .. rift.peer)', "false")
+    before = target.split("  cluster = {")[0] + "}\n"
+    if sql:
+        db = 'database = {backend="sqlite", file="standalone.db", permissions='
+        target = target.replace("return {", "return {\n  " + db + "false},", 1)
+        before = before.replace("return {", "return {\n  " + db + "true},", 1)
+    else:
+        before = before.replace("permissions = {\n    groups",
+                                'permissions = {file="standalone.json",\n    groups')
+    node.start(before)
+    node.command(f"perms user {ID} permission set seed.runtime")
+    node.command("perms group spare create")
+    expected = node.command("perms")
+    node.stop()
+    node.config.write_text(target)
+    args = ["cluster", "init", node.config]
+    destination = node.root / ("state-" + node.name)
+    if sql:
+        old = node.root / "standalone.db"
+        with closing(sqlite3.connect(old)) as db:
+            data, = db.execute("SELECT payload FROM rift_state WHERE slot=2").fetchone()
+            db.execute("UPDATE rift_state SET payload=? WHERE slot=2", (b"{}",))
+            db.commit()
+            invoke(node, *args, success=False)
+            assert not destination.exists()
+            db.execute("UPDATE rift_state SET payload=? WHERE slot=2", (data,))
+            db.commit()
+    else:
+        old = node.root / "standalone.json"
+        data = old.read_bytes()
+        args.append("--permission-store")
+        invoke(node, *args, "missing.json", success=False)
+        bad = node.root / "invalid.json"
+        bad.write_text("{}")
+        invoke(node, *args, bad, success=False)
+        assert not destination.exists()
+        args.append(old)
+    invoke(node, *args)
+    assert (destination / "raft.state").stat().st_size
+    if sql:
+        with closing(sqlite3.connect(old)) as db:
+            assert db.execute("SELECT payload FROM rift_state WHERE slot=2").fetchone() == (data,)
+    else:
+        assert old.read_bytes() == data
+        old.unlink()
+    launch(node)
+    await ready(node)
+    await applied(nodes, target, 97)
+    actual = node.command("perms")
+    for field in ("revision", "changes", "groups", "tracks", "access", "users"):
+        assert actual[field] == expected[field], (field, actual[field], expected[field])
+    assert node.command(f"perms check {ID} seed.runtime").endswith(" = true")
+    assert node.command(f"perms check {ID} chat.read").endswith(" = true")
+    node.command(f"perms user {ID} permission set after.seed")
+    node.stop()
+    launch(node)
+    await ready(node)
+    assert node.command(f"perms check {ID} after.seed").endswith(" = true")
+    print(f"Passed {'SQLite' if sql else 'file'} permission migration, validation and restart.")
+
+
+def main():
+    binary = binary_argument()
+    backend = Backend("lobby")
+    try:
+        with network(binary, ["alpha", "bravo", "charlie"]) as nodes:
+            asyncio.run(asyncio.wait_for(run(nodes, backend), 120))
+    finally:
+        backend.close()
+    with network(binary, ["alpha", "bravo"]) as nodes:
+        asyncio.run(asyncio.wait_for(policy_order(nodes), 45))
+    with network(binary, ["alpha", "bravo", "charlie"]) as nodes:
+        asyncio.run(asyncio.wait_for(deployment(nodes), 90))
+    for sql in (False, True):
+        with network(binary, ["alpha"]) as nodes:
+            asyncio.run(asyncio.wait_for(seed(nodes, sql), 60))
+
+
+if __name__ == "__main__":
+    main()

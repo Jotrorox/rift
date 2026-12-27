@@ -21,6 +21,10 @@ A configuration can return a table, fill in `rift.config`, or call
 applied last. Assign individual fields of `rift.config` to extend an existing
 section without replacing it.
 
+This loopback example lets unverified players run `/here`. For a public
+listener, replace `allow_offline_hooks` with [online authentication and
+forwarding](authentication.md).
+
 ```lua
 local rift = require("rift")
 
@@ -29,6 +33,7 @@ rift.config.backends.lobby = "127.0.0.1:25566"
 rift.config.backends.games = { address = "127.0.0.1:25567", version = 772 }
 
 return {
+    authentication = { allow_offline_hooks = true },
     routes = {
         public = {
             ["*"] = "lobby",
@@ -54,12 +59,13 @@ a nonzero port.
 Host matching ignores ASCII case, a final dot and handshake data after the
 first NUL. Exact names take priority, then the longest matching `*.suffix`,
 then `*`. A wildcard requires a label before the suffix. A listener without
-a matching route rejects the connection unless an `on_route` callback picks
-a backend. A Lua route callback can also replace a configured match.
+a matching route rejects the connection unless a callback picks a backend.
+A decision in `on_route` overrides the configured match. A later
+`on_handshake` decision takes precedence over either source.
 
 Rift validates references, duplicate addresses, host patterns, handler types
 and unknown configuration keys before activating a configuration. The limits
-are 64 listeners, 256 backend slots including managed targets and 256 explicit
+are 128 listeners, 512 backend slots including managed targets and 1,024 explicit
 host patterns. A listener's default route uses no pattern slot.
 
 ## Hooks
@@ -69,19 +75,25 @@ Use `on_login = function(p) ... end` in the configuration, or register
 callbacks such as `plugins = { login = fn, commands = { ping = reply } }`.
 Top-level callbacks run first, then callbacks from that table, then
 registrations in call order. Returning nothing or `nil` continues the chain.
+Player hooks and commands require [authenticated identities](authentication.md).
+For [local testing](authentication.md#offline-mode-and-testing) with the
+starter configuration, add `authentication = { allow_offline_hooks = true },`
+to the returned table.
+
 The first decision ends it. Each event accepts up to 32 callbacks.
 
 | Event | When it runs | Callback result |
 | --- | --- | --- |
-| `route` | On a handshake for login or server-list status | A backend name, `{backend = name}` or `{deny = text}` |
+| `route` | After connection admission, before reading the Minecraft handshake | A backend name, `{backend = name}` or `{deny = text}` |
+| `handshake` | After parsing the hostname, protocol and intent | A backend name, `{backend = name}` or `{deny = text}` |
 | `status` | Before answering a server-list ping | A table of fields to replace for this ping, or `nil` for the next handler |
 | `login` | After the player identity is known | Text or `{deny = text}` to refuse, or `{server = name}` to choose a backend |
 | `initial_server` | After login callbacks return no decision | A backend name, `{server = name}` or `{deny = text}` |
-| `join` | The player reaches their first backend | No result |
+| `join` | Once, after the first usable Join Game reaches the player | No result |
 | `transfer` | Before switching to a candidate backend | Denial text or `{server = name}` to redirect |
-| `switch` | After a successful switch | No result |
+| `switch` | When an admitted transfer succeeds or fails | No result |
 | `kick` | A backend kicks a player in play | Denial text or `{server = name}` |
-| `leave` | A joined session is closing | No result |
+| `leave` | An identified session closes, including a login that never joined | No result |
 | `chat` | Before forwarding a chat message | Text or `{deny = text}` to drop the message and tell the player |
 | `command` | For commands without a built-in or registered handler | `true` to consume, text to reply, `{server = name}` to transfer, or `nil` to pass through |
 | `message` | A subscribed bus message arrives | No result |
@@ -92,13 +104,26 @@ The first decision ends it. Each event accepts up to 32 callbacks.
 event names for `transfer`, `switch` and `leave`. Prefix the event name with
 `on_` when setting it directly on the configuration.
 
-A route context provides `listener`, `host`, `hostname`, `peer_ip`,
-`protocol` and the matching `default_backend`, when present. Use `hostname`
-for routing decisions. It excludes the trailing dot and extra handshake data.
+A route context provides `listener`, `peer_ip`, `peer_port`, `peer_addr`,
+`local_ip`, `local_port`, `local_addr` and the listener's `default_backend`.
+A trusted PROXY header supplies the client endpoint. A route denial closes
+the connection immediately. For routing by name, use the `handshake`
+event. It adds `host`, `hostname`, `protocol` and the matching default backend.
+The normalized `hostname` excludes the trailing dot and extra handshake data.
+
 Login adds `name`, a dashed `uuid`, `authenticated`, `connection_id` and
 `default_server`. Joined players have `server`, `language`, `since` and
-`connection_id`. Transfers have a `target`. A successful switch also has
-`previous_server` and `success`. A kick carries the backend's `reason`.
+`connection_id`. Both transfer hooks report the source as `server`, the
+destination as `target` and a `reason` of `command`, `admin`, `extension`,
+`queue`, `bungeecord`, `kick` or `recovery`. For a service group, the
+before hook sees the selected game. A redirect can change the final
+destination. A request to stay on the same game skips both hooks.
+Once a seat is reserved, the
+attempt produces one `after_transfer` with `previous_server` and a boolean
+`success`. A refused login or failed world handover reports `false`.
+A denial before reservation produces no after event. During recovery
+Rift skips a denied target and tries the next eligible hub. A kick carries
+the backend's `reason`.
 Chat and command callbacks have `text` and `kind`. A command also has
 `command` and the trimmed argument string `args`.
 
@@ -110,7 +135,9 @@ rift.on("login", function(p)
 end)
 
 rift.on("switch", function(p)
-    rift.message(p.uuid, "Moved from " .. p.previous_server .. " to " .. p.server)
+    if p.success then
+        rift.message(p.uuid, "Moved from " .. p.server .. " to " .. p.target)
+    end
 end)
 ```
 
@@ -290,20 +317,34 @@ the retired interpreter are cancelled before the new handlers run.
 
 The global `rift` and `require("rift")` refer to the same API. The modules
 `rift.players`, `rift.permissions`, `rift.servers`, `rift.config`, `rift.store`, `rift.cluster`
-and `rift.http` can also be required directly. Calls use dot syntax. A player target can be a name or UUID.
+and `rift.http` can also be required directly. Calls use dot syntax.
+
+Online player operations cover the connected cluster. Address a player by
+case-insensitive name, UUID, numeric connection ID or `#ID`. Use a connection
+ID when a delayed action should apply only to that login. Snapshots include
+the owning `peer` on a cluster, `ip`, `authenticated` and an array of login
+`properties` with `name`, `value` and optional `signature`. A hidden player
+can appear in a lookup or list. Call `rift.players.visible(viewer, target)`
+before sharing names with a player. A successful action queues work on the
+session's peer. [Menus](menus.md#events) and [dialogs](dialogs.md#which-clicks-come-back)
+send their events back to the callback that opened them.
+
+For counts, lists and broadcasts, a group alias such as `arena` includes
+every current instance. A numbered name such as `arena-5` selects that
+game alone, even if it replaced the first game in the group.
 
 | Call | Result |
 | --- | --- |
-| `rift.players()`, `rift.players.count(server)` | Joined player count, optionally limited to a backend |
+| `rift.players()`, `rift.players.count(server)` | Joined player count, optionally limited to a backend or service group |
 | `rift.players.get(target)` | A joined player snapshot, or `nil`. `locale` is the client setting and `language` includes the preferred language override |
 | `rift.players.lookup(target)` | A [directory record](database.md#player-directory) for an online or offline player, or `nil` |
 | `rift.players.search(prefix, limit)` | Recent directory records with a case-insensitive name prefix. Both arguments are optional. The limit defaults to 20 and ranges from 1 to 100 |
 | `rift.players.set_language(target, tag)` | Whether the preference was saved. Use `nil` to follow the client's locale |
 | `rift.players.visible(viewer, target)` | Whether the viewer may see that joined player. Pass `nil` for the public view |
-| `rift.players.names(server, offset)` | Names in directory order, skipping an optional zero-based offset |
-| `rift.players.list(server, offset)` | Up to 256 snapshots, with the same optional filter and offset |
+| `rift.players.names(filter, offset)` | Sorted names after an optional zero-based offset. A filter naming a configured backend or group selects its players. Other filters match a case-insensitive name prefix |
+| `rift.players.list(server, offset)` | Up to 256 snapshots after the zero-based offset, optionally limited to a backend or service group |
 | `rift.message(target, text)`, `rift.kick(target, text)` | Whether the player action was queued |
-| `rift.broadcast(text)` | Number of players queued for delivery |
+| `rift.broadcast(text, server)` | Number of matching players queued for delivery. Omit the server or group to reach the network |
 | `rift.transfer(target, server)` | Whether the transfer request was queued |
 | `rift.queue(target, server)`, `rift.position(target)` | A one-based queue position, or zero |
 | `rift.unqueue(target)` | Whether the player left a queue |

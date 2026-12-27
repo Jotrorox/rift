@@ -1,0 +1,34 @@
+use cluster
+use managed
+use mem
+use str
+
+// command() has already checked the token grant and its server scope.
+async fn console_route(op: &[u8], args: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    let (name, line) = words(args)
+    let send = str.eq(op, "console")
+    if name.len() == 0 || !send && line.len() != 0 { return fail(reply, 400, "Use logs SERVER or console SERVER COMMAND.") }
+    if send && !managed.console_line(line) { return fail(reply, 400, "Expected one console line of up to 511 bytes.") }
+    let i = match managed.resolve_instance(name) {
+        Some(i) => i,
+        None => return fail(reply, 404, "Unknown managed server."),
+    }
+    if !managed.delegated(i) {
+        var text: [u8; >..] = []
+        let ok = managed.owner_console(i, send, line, &mut text)
+        return console_reply(if ok { 200 } else { 400 }, &text, reply)
+    }
+    var result = mem.empty<u8>()
+    let status = await cluster.remote_console(i, send, line, &mut result)
+    let code = if status == 403 {
+        fail(reply, status, "The owner has not granted control of this server.")
+    } else if status == 409 {
+        fail(reply, status, "The server instance changed or is no longer registered.")
+    } else if status == 503 {
+        fail(reply, status, "No reply from the owner. Check the server before resending a command.")
+    } else {
+        console_reply(status, mem.values(&result), reply)
+    }
+    let _ = mem.release(result)
+    code
+}

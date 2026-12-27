@@ -100,6 +100,6 @@ fn dialog_click(slot: usize, packet: &[u8], r: &mut wire.Reader) -> bool {
     out.extend(",\"values\":{")
     if !input_values(s, button, &packet[c..d], &mut out) { return true }
     out.extend("}}")
-    if enqueue(s.plugin, false, &out) && button.close { discard_screen(slot, "") }
+    if screen_event(s, false, &out) && button.close { discard_screen(slot, "") }
     true
 }

@@ -11,7 +11,7 @@ use os.sys
 const PAGE_SIZE: usize = 2048
 const PAGES: usize = 8192
 const MESSAGES: usize = 2048
-const SUBSCRIPTIONS: usize = 256
+const SUBSCRIPTIONS: usize = 65536
 pub const PEERS: usize = config.CLUSTER_MEMBERS - 1
 
 struct Page { bytes: [u8; PAGE_SIZE], next: usize }
@@ -21,10 +21,10 @@ static var RECYCLED: usize = 0
 static var OCCUPIED: usize = 0
 
 struct Message {
-    refs: usize, first: usize, size: usize,
+    refs: usize, first: usize, size: usize, receipt: usize, interests: u64,
     subject: [u8; ..SUBJECT], reply: [u8; ..SUBJECT], principal: [u8; ..NAME],
 }
-const EMPTY: Message = Message { refs: 0, first: 0, size: 0, subject: [], reply: [], principal: [] }
+const EMPTY: Message = Message { receipt: 0, refs: 0, first: 0, size: 0, interests: 0, subject: [], reply: [], principal: [] }
 static var M: [Message; MESSAGES + 1] = [EMPTY; MESSAGES + 1]
 static var CURSOR: usize = 0
 
@@ -35,6 +35,10 @@ fn store(subject: &[u8], reply: &[u8], principal: &[u8], payload: &[u8]) -> usiz
         if M[CURSOR].refs != 0 { continue }
         let m = &mut M[CURSOR]
         m.refs = 1
+        m.receipt = 0
+        // A request has registered its reply inbox by now. Every remote
+        // copy needs this snapshot, even if more inboxes open while queued.
+        m.interests = REVISION
         m.subject.clear()
         m.subject.extend(subject)
         m.reply.clear()
@@ -103,71 +107,169 @@ fn copy_to(id: usize, out: &mut mem.Buffer<u8>) -> bool {
     true
 }
 
+// Allocate queue references in chunks. No message storage is reserved for
+// idle subscribers. A queue that straddles the last chunk of its logical
+// ring still appends a fresh chunk until its oldest readers have advanced.
+const REFERENCES: usize = 64
+struct Chunk { ids: [u16; REFERENCES], next: u32 }
+const EMPTY_CHUNK: Chunk = Chunk { ids: [0; REFERENCES], next: 0 }
+static var CHUNKS: Option<mem.Buffer<Chunk>> = None
+static var RECYCLED_CHUNK: u32 = 0
+
 struct Queue {
-    messages: [u16; CAPACITY],
-    head: usize, size: usize, owner: u32,
+    first: u32, last: u32, head: usize, size: usize, owner: u32,
 }
-const NO_QUEUE: Queue = Queue { messages: [0; CAPACITY], head: 0, size: 0, owner: 0 }
+const NO_QUEUE: Queue = Queue { first: 0, last: 0, head: 0, size: 0, owner: 0 }
+
+fn take_chunks() -> mem.Buffer<Chunk> {
+    let owned = CHUNKS
+    CHUNKS = None
+    match owned { Some(buffer) => buffer, None => mem.empty<Chunk>() }
+}
 
 fn push(q: &mut Queue, id: usize) -> bool {
-    if q.size == LIVE.capacity { return false }
-    q.messages[(q.head + q.size) % CAPACITY] = id as u16
+    if q.size >= LIVE.capacity { return false }
+    var chunks = take_chunks()
+    let offset = (q.head + q.size) % REFERENCES
+    if offset == 0 {
+        var next = RECYCLED_CHUNK
+        if next != 0 {
+            RECYCLED_CHUNK = mem.values(&chunks)[next as usize - 1].next
+            mem.values_mut(&mut chunks)[next as usize - 1].next = 0
+        } else {
+            if mem.try_push(&mut chunks, EMPTY_CHUNK).is_err() { CHUNKS = Some(chunks); return false }
+            next = mem.len(&chunks) as u32
+        }
+        if q.last == 0 { q.first = next } else { mem.values_mut(&mut chunks)[q.last as usize - 1].next = next }
+        q.last = next
+    }
+    mem.values_mut(&mut chunks)[q.last as usize - 1].ids[offset] = id as u16
+    CHUNKS = Some(chunks)
     q.size += 1
     M[id].refs += 1
     if q.owner != 0 { event.wake_set(q.owner) }
     true
 }
 
-// Move one reference from the queue to the caller.
-fn pop(q: &mut Queue) -> Option<usize> {
+fn pop(q: &mut Queue) -> Option<usize> { pop_through(q, REVISION) }
+
+// Move one reference to the caller. A peer still missing the head's
+// subscription snapshot leaves the queue and its recipient ring intact.
+fn pop_through(q: &mut Queue, advertised: u64) -> Option<usize> {
     if q.size == 0 { return None }
-    let id = q.messages[q.head]
+    var chunks = take_chunks()
+    let i = q.first as usize - 1
+    let id = mem.values(&chunks)[i].ids[q.head % REFERENCES] as usize
+    if M[id].interests > advertised { CHUNKS = Some(chunks); return None }
     q.head = (q.head + 1) % CAPACITY
     q.size -= 1
-    Some(id as usize)
+    if q.size == 0 || q.head % REFERENCES == 0 {
+        let next = mem.values(&chunks)[i].next
+        mem.values_mut(&mut chunks)[i].next = RECYCLED_CHUNK
+        RECYCLED_CHUNK = q.first
+        q.first = next
+        if q.size == 0 { q.last = 0; q.head = 0 }
+    }
+    CHUNKS = Some(chunks)
+    Some(id)
 }
 
 fn clear(q: &mut Queue) {
     while let Some(id) = pop(q) { release(id) }
 }
 
-struct Interest { filter: Filter, id: u64, served: u64 }
-const NO_INTEREST: Interest = Interest { filter: NO_FILTER, id: 0, served: 0 }
-struct Subscription { interest: Interest, messages: Queue, script: bool, dynamic: bool, slow: bool }
-const NO_SUB: Subscription = Subscription { interest: NO_INTEREST, messages: NO_QUEUE, script: false, dynamic: false, slow: false }
+struct Interest { id: u64, served: u64, local: bool }
+const NO_INTEREST: Interest = Interest { id: 0, served: 0, local: false }
+struct Subscription { interest: Interest, messages: Queue, script: bool, dynamic: bool, slow: bool, next: u32 }
+const NO_SUB: Subscription = Subscription { interest: NO_INTEREST, messages: NO_QUEUE, script: false, dynamic: false, slow: false, next: 0 }
 static var SUBS: [Subscription; SUBSCRIPTIONS] = [NO_SUB; SUBSCRIPTIONS]
 static var USED: usize = 0
+static var SUBSCRIBED: usize = 0
 static var SUB_ID: u64 = 0
+static var VACANT_SUB: u32 = 0
+static var SCRIPTS_IN_USE: [usize; ..SCRIPTS * 2] = []
 pub static var REVISION: u64 = 0
 
+// Subject and queue text can dominate the slot size. Keep it in a
+// separate growing mapping, touched only by matching and registration.
+struct Pattern { subject: [u8; SUBJECT], queue: [u8; QUEUE_NAME], subject_len: u16, queue_len: u8 }
+static var PATTERNS: Option<mem.Buffer<Pattern>> = None
+
+fn take_patterns() -> mem.Buffer<Pattern> {
+    let owned = PATTERNS
+    PATTERNS = None
+    match owned { Some(buffer) => buffer, None => mem.empty<Pattern>() }
+}
+
+fn pattern(subject: &[u8], group: &[u8]) -> Pattern {
+    var p = Pattern { subject: [0; SUBJECT], queue: [0; QUEUE_NAME], subject_len: subject.len() as u16, queue_len: group.len() as u8 }
+    for i in 0..subject.len() { p.subject[i] = subject[i] }
+    for i in 0..group.len() { p.queue[i] = group[i] }
+    p
+}
+
+fn filter_at(i: usize) -> Filter {
+    let filters = take_patterns()
+    let p = &mem.values(&filters)[i]
+    var filter = NO_FILTER
+    filter.subject.extend(&p.subject[0..p.subject_len as usize])
+    filter.queue.extend(&p.queue[0..p.queue_len as usize])
+    filter.local = SUBS[i].interest.local
+    PATTERNS = Some(filters)
+    filter
+}
+
 fn subscribe(filter: &Filter, script: bool, owner: u32) -> Option<usize> {
-    for i in 0..SUBSCRIPTIONS {
-        if SUBS[i].interest.id != 0 { continue }
-        // Old peer interest can briefly outlive a restarted process. Start
-        // each process in a fresh ID range, keeping zero for peer commands.
-        if SUB_ID == 0 {
-            var seed: [u8; 8] = [0; 8]
-            sys.random(&mut seed)
-            SUB_ID = bytes.get_u64be(&seed, 0)
-        }
-        SUB_ID +%= 1
-        if SUB_ID == 0 { SUB_ID = 1 }
-        SUBS[i] = NO_SUB
-        SUBS[i].interest.id = SUB_ID
-        SUBS[i].interest.filter = filter
-        SUBS[i].script = script
-        SUBS[i].messages.owner = owner
-        USED = USED.max(i + 1)
-        if !filter.local { REVISION += 1 }
-        return Some(i)
+    if SUBSCRIBED >= LIVE.subscriptions_max ||
+        script && SCRIPTS_IN_USE.len() == SCRIPTS * 2 { return None }
+    var filters = take_patterns()
+    let value = pattern(&filter.subject, &filter.queue)
+    let i = if VACANT_SUB == 0 {
+        if mem.try_push(&mut filters, value).is_err() { PATTERNS = Some(filters); return None }
+        mem.len(&filters) - 1
+    } else {
+        let free = VACANT_SUB as usize - 1
+        VACANT_SUB = SUBS[free].next
+        mem.values_mut(&mut filters)[free] = value
+        free
     }
-    None
+    PATTERNS = Some(filters)
+    // Old peer interest can briefly outlive a restarted process. Start
+    // each process in a fresh ID range, keeping zero for peer commands.
+    if SUB_ID == 0 {
+        var seed: [u8; 8] = [0; 8]
+        sys.random(&mut seed)
+        SUB_ID = bytes.get_u64be(&seed, 0)
+    }
+    SUB_ID +%= 1
+    if SUB_ID == 0 { SUB_ID = 1 }
+    SUBS[i] = NO_SUB
+    SUBS[i].interest.id = SUB_ID
+    SUBS[i].interest.local = filter.local
+    SUBS[i].script = script
+    SUBS[i].messages.owner = owner
+    if script { SCRIPTS_IN_USE.push(i) }
+    USED = USED.max(i + 1)
+    SUBSCRIBED += 1
+    if !filter.local { REVISION += 1 }
+    Some(i)
 }
 
 fn unsubscribe(i: usize) {
     clear(&mut SUBS[i].messages)
-    if !SUBS[i].interest.filter.local { REVISION += 1 }
+    if !SUBS[i].interest.local { REVISION += 1 }
+    if SUBS[i].script {
+        for j in 0..SCRIPTS_IN_USE.len() {
+            if SCRIPTS_IN_USE[j] != i { continue }
+            for k in j + 1..SCRIPTS_IN_USE.len() { SCRIPTS_IN_USE[k - 1] = SCRIPTS_IN_USE[k] }
+            let _ = SCRIPTS_IN_USE.pop()
+            break
+        }
+    }
     SUBS[i].interest.id = 0
+    SUBS[i].next = VACANT_SUB
+    VACANT_SUB = (i + 1) as u32
+    SUBSCRIBED -= 1
     while USED > 0 && SUBS[USED - 1].interest.id == 0 { USED -= 1 }
 }
 
@@ -179,7 +281,7 @@ fn enqueue(i: usize, id: usize) -> bool {
     clear(&mut sub.messages)
     if sub.script { return push(&mut sub.messages, id) }
     sub.slow = true
-    if !sub.interest.filter.local { REVISION += 1 }
+    if !sub.interest.local { REVISION += 1 }
     event.wake_set(sub.messages.owner)
     false
 }

@@ -400,7 +400,7 @@ async fn wake_server(client: Option<&mut Link>, to: usize) -> Option<bool> {
 }
 
 async fn attach(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Route,
-    body: &mut mem.Buffer<u8>, to: usize) -> Result<(Link, Reservation), Failure> {
+    body: &mut mem.Buffer<u8>, to: usize, generation: u64 = 0) -> Result<(Link, Reservation), Failure> {
     reason(p, "The server cannot be reached.")
     if !access(p, to) || !managed.eligible(to) {
         reason(p, "You cannot join this server.")
@@ -410,7 +410,14 @@ async fn attach(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Rou
         reason(p, "This server is full. Use /queue to wait for a place.")
         return Err(Failure.NoSeat)
     }
+    if client.is_none() {
+        p.attempt = Some(Attempt { source: players.SLOTS[p.slot].backend, target: to, cause: p.cause })
+    }
     var lease = Reservation { slot: p.slot, to: to, managed_ready: false }
+    if generation != 0 && (generation != managed.instance_id(to) || !managed.slot_active(to)) {
+        close(lease)
+        return Err(Failure.Retry)
+    }
     match await wake_server(client, to) {
         Some(true) => { lease.managed_ready = true }
         Some(false) => {
@@ -419,7 +426,7 @@ async fn attach(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Rou
         }
         None => { close(lease); return Err(Failure.Gone) }
     }
-    if !access(p, to) || control.DRAINING || (client.is_some() && control.MAINTENANCE) {
+    if generation != 0 && generation != managed.instance_id(to) || !access(p, to) || control.DRAINING || (client.is_some() && maintenance_blocks(p)) {
         close(lease)
         return Err(Failure.Retry)
     }

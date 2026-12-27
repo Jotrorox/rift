@@ -87,6 +87,7 @@ wasm-tools component wit welcome.wasm
 The component must export `rift:plugin/handler@0.3.0`. Copy the file
 beside your `rift.lua` and add it to the returned configuration table.
 This example constructs its reply locally and requires no Rift imports.
+Enable [online mode](plugins.md#player-identity) for its player command.
 
 ```lua
 components = { welcome = { path = "welcome.wasm", allow = {} } },
@@ -144,7 +145,8 @@ Use [background jobs](plugins.md#background-jobs) for work that can finish
 after the callback returns. The worker has separate memory and receives
 the same configuration through `OnWorkInit`. Send its result to the primary
 through the return value of `OnWork`. The guest has no host filesystem
-mounts. Use the private store to persist small values.
+mounts by default. See [directory grants](plugins.md#live-host-access)
+for direct access. Use the private store to persist small values.
 
 ## Defer a player decision
 

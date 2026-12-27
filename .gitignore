@@ -20,10 +20,17 @@ __pycache__/
 # Local configuration and operator history
 /rift.lua
 *.lua.records/
+*.lua.deployed
+*.lua.hand-edited
+/rift-dev/
+/rift-session-test
+/rift-session-test.exe
 /rift-component
 /rift-component.exe
 /rift-database
 /rift-database.exe
+/rift-luajit
+/rift-luajit.exe
 /database/.gyr/
 /components/.gyr/
 /.venv/

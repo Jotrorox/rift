@@ -2,6 +2,7 @@
 // as soon as the payload is copied. The primary instance receives the
 // outcome later through job-done, serialized with its ordinary callbacks.
 use component_io as ipc
+use os.stdio
 use str
 use wasm
 use wasm.rift
@@ -9,11 +10,11 @@ use wasm.wasi
 
 fn submit_job(w: &mut wasi.Writer, reply: wasi.Slot, bytes: &[u8]) -> Result<(), wasm.Error> {
     if WORKER { return reject(w, reply, "a background worker cannot submit jobs") }
-    if bytes.len() > ipc.JOB_LIMIT { return reject(w, reply, "job input exceeds 16 KiB") }
+    if bytes.len() > ipc.JOB_LIMIT { return reject(w, reply, "job input exceeds 4 MiB") }
     ipc.start(&mut OUT, ipc.SERVICE)
     ipc.put(&mut OUT, ipc.SUBMIT_JOB)
-    ipc.bytes(&mut OUT, bytes)
-    read_handle(w, reply)
+    ipc.number(&mut OUT, bytes.len() as u32)
+    read_handle(w, reply, bytes)
 }
 
 fn deferred_call(id: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
@@ -30,8 +31,8 @@ fn deferred_call(id: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slo
     response(ipc.RESOLVE, w, reply)
 }
 
-fn read_handle(w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
-    if !send() || !receive() { return Err(wasm.Error.Host) }
+fn read_handle(w: &mut wasi.Writer, reply: wasi.Slot, bytes: &[u8] = "") -> Result<(), wasm.Error> {
+    if !send() || stdio.write_out(bytes).is_err() || !receive() { return Err(wasm.Error.Host) }
     var r = ipc.reader()
     if ipc.byte(&IN, &mut r) != ipc.REPLY { return Err(wasm.Error.Signature) }
     let handle = ipc.read_wide(&IN, &mut r)
@@ -41,12 +42,21 @@ fn read_handle(w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> 
     wasi.set_unsigned(w, wasi.set_case(w, reply, "ok")?, handle)
 }
 
+static var JOB_BYTES: [u8; ipc.JOB_LIMIT] = [0; ipc.JOB_LIMIT]
+
+fn job_payload(r: &mut ipc.Reader) -> Result<&[u8], wasm.Error> {
+    let size = ipc.read_number(&IN, r) as usize
+    if !ipc.done(&IN, r) || size > ipc.JOB_LIMIT { return Err(wasm.Error.Limit) }
+    if !exact(&mut JOB_BYTES[0..size]) { return Err(wasm.Error.Host) }
+    Ok(&JOB_BYTES[0..size])
+}
+
 fn job_done(p: &mut rift.Plugin, w: &mut wasi.Writer, r: &mut ipc.Reader) -> Result<(), wasm.Error> {
     let root = rift.begin(p, w, "job-done")?
     wasi.set_unsigned(w, wasi.at_item(w, root, 0)?, ipc.read_wide(&IN, r))?
     let outcome = wasi.at_item(w, root, 1)?
     let ok = ipc.byte(&IN, r)
-    let bytes = ipc.read(&IN, r)
+    let bytes = job_payload(r)?
     if ok == 1 { return wasi.set_bytes(w, wasi.set_case(w, outcome, "ok")?, bytes) }
     if ok != 0 { return Err(wasm.Error.Signature) }
     wasi.set_text(w, wasi.set_case(w, outcome, "err")?, bytes)
@@ -54,17 +64,14 @@ fn job_done(p: &mut rift.Plugin, w: &mut wasi.Writer, r: &mut ipc.Reader) -> Res
 
 fn send_outcome(value: wasi.Value) -> Result<(), wasm.Error> {
     let ok = str.eq(wasi.case(value)?, "ok")
-    let data = payload(value)?
-    let bytes = if ok { wasi.blob_bytes(data)? } else { wasi.text(data)? }
+    let item = payload(value)?
+    let bytes = if ok { wasi.blob_bytes(item)? } else { wasi.text(item)? }
     ipc.start(&mut OUT, ipc.OUTCOME)
-    if bytes.len() <= ipc.JOB_LIMIT {
-        ipc.put(&mut OUT, if ok { 1 } else { 0 })
-        ipc.bytes(&mut OUT, bytes)
-    } else {
-        ipc.put(&mut OUT, 0)
-        ipc.bytes(&mut OUT, "job output exceeds 16 KiB")
-    }
-    if !send() { return Err(wasm.Error.Host) }
+    let oversized = bytes.len() > ipc.JOB_LIMIT
+    let data: &[u8] = if oversized { "job output exceeds 4 MiB" } else { bytes }
+    ipc.put(&mut OUT, if ok && !oversized { 1 } else { 0 })
+    ipc.number(&mut OUT, data.len() as u32)
+    if !send() || stdio.write_out(data).is_err() { return Err(wasm.Error.Host) }
     Ok(())
 }
 
@@ -85,8 +92,8 @@ fn jobs(p: &mut rift.Plugin, app: &wasi.App, w: &mut wasi.Writer, settings: &[u8
         let op = ipc.byte(&IN, &mut r)
         if op == ipc.STOP { break }
         if op != ipc.WORK { return Err(wasm.Error.Signature) }
-        let bytes = ipc.read(&IN, &mut r)
-        if bytes.len() > ipc.JOB_LIMIT || !ipc.done(&IN, &r) { return Err(wasm.Error.Limit) }
+        wasi.host_activate(UNRESTRICTED)
+        let bytes = job_payload(&mut r)?
         let job = rift.begin(p, w, "work")?
         wasi.set_bytes(w, wasi.at_item(w, job, 0)?, bytes)?
         call(p, app, w)?

@@ -1,0 +1,125 @@
+// The consensus owner is the only writer. Track one elapsed time for each
+// proposed log entry, including batched changes. Never hold a reference to
+// the log between ticks or charge a later leader's entry to the old term.
+use fmt
+use os.clock
+use raft
+
+const KINDS: [&[u8]; 12] = [
+    "kv", "permissions", "admission", "membership", "stream", "configuration",
+    "registry", "shared", "batch", "move", "other", "reconfigure",
+]
+const OUTCOMES: [&[u8]; 3] = ["ok", "refused", "failed"]
+const LATENCY_US: [u64; 12] = [1000, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2500000, 5000000, 10000000]
+const LATENCY_LE: [&[u8]; 13] = ["0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "+Inf"]
+struct Observation { index: u64, term: u64, since: u64, kind: usize }
+const WINDOW: usize = 4096
+const UNUSED_OBSERVATION: Observation = Observation { index: 0, term: 0, since: 0, kind: 0 }
+struct ProposalStats {
+    pending: [Observation; WINDOW], first: usize, count: usize, missed: u64,
+    totals: [[u64; 3]; 12], latency: [u64; 13], elapsed: u64, commit: u64, bytes: usize,
+}
+static var MEASUREMENTS: ProposalStats = ProposalStats {
+    pending: [UNUSED_OBSERVATION; WINDOW], first: 0, count: 0, missed: 0,
+    totals: [[0; 3]; 12], latency: [0; 13], elapsed: 0, commit: 0, bytes: 0,
+}
+
+fn entry_kind(code: u8) -> usize {
+    if code == ASSIGN { return 0 }
+    if code == ACCESS { return 1 }
+    if code == ADMISSION { return 2 }
+    if code == MEMBERSHIP { return 3 }
+    if code == STREAM { return 4 }
+    if code == DEPLOY { return 5 }
+    if code == REGISTRY { return 6 }
+    if code == SHARED { return 7 }
+    if code == BATCHED { return 8 }
+    if code == RELOCATE { return 9 }
+    10
+}
+
+fn observe_proposal(node: &raft.Node, result: Result<u64, raft.Error>, kind: usize, start: u64) -> Result<u64, raft.Error> {
+    let m = &mut MEASUREMENTS
+    match result {
+        Err(err) => {
+            m.totals[kind][1] += 1
+            Err(err)
+        }
+        Ok(index) => {
+            if m.count == WINDOW {
+                // Telemetry must never block replication or grow with a partition.
+                m.missed += 1
+            } else {
+                m.pending[(m.first + m.count) % WINDOW] = Observation {
+                    index: index, term: raft.term(node), since: start, kind: kind,
+                }
+                m.count += 1
+            }
+            Ok(index)
+        }
+    }
+}
+
+fn submit_log(node: &mut raft.Node, data: &[u8]) -> Result<u64, raft.Error> {
+    let start = clock.monotonic_us()
+    let result = raft.propose(node, data)
+    observe_proposal(node, result, if data.len() > 0 { entry_kind(data[0]) } else { 10 }, start)
+}
+
+fn submit_voters(node: &mut raft.Node, voters: raft.Members) -> Result<u64, raft.Error> {
+    let start = clock.monotonic_us()
+    let result = raft.reconfigure(node, voters)
+    observe_proposal(node, result, 11, start)
+}
+
+fn proposal_progress(node: &raft.Node) {
+    let m = &mut MEASUREMENTS
+    m.commit = raft.committed(node)
+    m.bytes = raft.log_bytes(node)
+    while m.count != 0 {
+        let o = m.pending[m.first]
+        if o.index > APPLIED && o.term == TERM && LEADER == LIVE.id { break }
+        var applied = false
+        if o.index <= APPLIED {
+            if let Some(e) = raft.entry(node, o.index) { applied = e.term == o.term }
+        }
+        if applied {
+            let elapsed = clock.monotonic_us() - o.since
+            var k: usize = 0
+            while k < LATENCY_US.len() && elapsed > LATENCY_US[k] { k += 1 }
+            m.latency[k] += 1
+            m.elapsed += elapsed
+            m.totals[o.kind][0] += 1
+        } else { m.totals[o.kind][2] += 1 }
+        m.first = (m.first + 1) % WINDOW
+        m.count -= 1
+    }
+}
+
+fn proposal_metrics(out: &mut [u8; >..]) {
+    let m = &MEASUREMENTS
+    fmt.push(out, "rift_cluster_commit_index {}\nrift_cluster_log_bytes {}\n", m.commit, m.bytes)
+    fmt.push(out, "rift_cluster_lease {}\n", if active_leader() { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_proposal_samples_dropped_total {}\n", m.missed)
+    for k in 0..KINDS.len() {
+        for j in 0..OUTCOMES.len() {
+            fmt.push(out, "rift_cluster_operations_total{{kind=\"{}\",outcome=\"{}\"}} {}\n", KINDS[k], OUTCOMES[j], m.totals[k][j])
+        }
+    }
+    out.extend("# TYPE rift_cluster_proposal_seconds histogram\n")
+    var count: u64 = 0
+    for i in 0..LATENCY_LE.len() {
+        count += m.latency[i]
+        fmt.push(out, "rift_cluster_proposal_seconds_bucket{{le=\"{}\"}} {}\n", LATENCY_LE[i], count)
+    }
+    fmt.push(out, "rift_cluster_proposal_seconds_count {}\nrift_cluster_proposal_seconds_sum {}", count, m.elapsed / 1000000)
+    var remainder = m.elapsed % 1000000
+    var divisor: u64 = 100000
+    if remainder != 0 { out.push(b'.') }
+    while remainder > 0 {
+        out.push(b'0' + (remainder / divisor) as u8)
+        remainder = remainder % divisor
+        divisor = divisor / 10
+    }
+    out.push(10)
+}

@@ -1,0 +1,127 @@
+// The in-process Lua web hook can exchange more text than a component
+// frame holds. Reserve four temporary buffers in addition to the ordinary
+// operator mailbox. A serial protects reuse after cancellation or timeout.
+use component_io as ipc
+use mem
+use str
+use str.utf8
+
+pub const WEB_LIMIT: usize = 256 * 1024
+pub const WEB_HOOK: &[u8] = "/ext"
+struct WebSlot {
+    slot: usize, serial: u64, digest: [u8; 32],
+    headers: [u8; ..8192], text: [u8; ..WEB_LIMIT],
+    mime: [u8; ..256], status: u16,
+}
+const EMPTY_WEB: WebSlot = WebSlot { slot: CAPACITY, serial: 0, digest: [0; 32], headers: [], text: [], mime: [], status: 0 }
+static var WEB_CALLS: [WebSlot; 4] = [EMPTY_WEB; 4]
+
+fn web_slot(k: usize) -> Option<usize> {
+    for i in 0..WEB_CALLS.len() {
+        let c = &WEB_CALLS[i]
+        if c.slot == k && c.serial == REQUESTS[k].serial { return Some(i) }
+    }
+    None
+}
+
+fn spare_web_slot() -> Option<usize> {
+    for i in 0..WEB_CALLS.len() {
+        let c = &WEB_CALLS[i]
+        if c.slot == CAPACITY || REQUESTS[c.slot].state == Status.Free || REQUESTS[c.slot].serial != c.serial { return Some(i) }
+    }
+    None
+}
+
+pub struct WebInput { pub digest: &[u8; 32], pub headers: &[u8], pub body: &[u8] }
+
+pub fn web_input(slot: usize) -> Option<WebInput> {
+    let i = match web_slot(slot) { Some(i) => i, None => return None }
+    let req = &WEB_CALLS[i]
+    Some(WebInput { digest: &req.digest, headers: &req.headers, body: &req.text })
+}
+
+pub async fn web_request(actor: &[u8], digest: [u8; 32], method: &[u8], path: &[u8], query: &[u8],
+    headers: &[u8], body: &[u8], mime: &mut [u8; ..256], out: &mut mem.Buffer<u8>) -> u16 {
+    if body.len() > WEB_LIMIT || headers.len() > 8192 { return write_out(out, 413, "Request too large.") }
+    let i = match spare_web_slot() { Some(i) => i, None => return write_out(out, 503, UNAVAILABLE) }
+    let k = match operator_slot(MAX, ipc.HTTP) { Some(k) => k, None => return write_out(out, 503, UNAVAILABLE) }
+    let guard = Reservation { slot: k }
+    WEB_CALLS[i].slot = k
+    WEB_CALLS[i].serial = REQUESTS[k].serial
+    WEB_CALLS[i].digest = digest
+    WEB_CALLS[i].headers.clear()
+    WEB_CALLS[i].headers.extend(headers)
+    WEB_CALLS[i].text.clear()
+    WEB_CALLS[i].text.extend(body)
+    let f = &mut QUEUE[k]
+    ipc.start(f, ipc.CALL)
+    ipc.put(f, ipc.HTTP as u8)
+    ipc.bytes(f, actor)
+    ipc.bytes(f, WEB_HOOK)
+    ipc.bytes(f, method)
+    ipc.bytes(f, path)
+    ipc.bytes(f, query)
+    ipc.bytes(f, "")
+    let result = if await answered(k, queue_deadline(MAX, ipc.HTTP)) {
+        match REQUESTS[k].action {
+            ipc.CONTINUE => write_out(out, 404, NOT_FOUND),
+            STORE_UNCONFIRMED => write_out(out, 503, STORE_WARNING),
+            ipc.RESPONSE => {
+                let response = &WEB_CALLS[i]
+                mime.clear()
+                mime.extend(&response.mime)
+                write_out(out, response.status, &response.text)
+            }
+            _ => write_out(out, 500, INVALID),
+        }
+    } else { write_out(out, 504, "The HTTP handler timed out.") }
+    WEB_CALLS[i].slot = CAPACITY
+    close(guard)
+    result
+}
+
+fn mime_token(s: &[u8]) -> bool {
+    if s.len() == 0 { return false }
+    for c in s {
+        if !str.is_alnum(c) && str.find("!#$%&'*+-.^_`|~", c).is_none() { return false }
+    }
+    true
+}
+
+fn quoted_parameter(s: &[u8]) -> bool {
+    if s.len() < 2 || s[0] != b'"' || s[s.len() - 1] != b'"' { return false }
+    var escaped = false
+    for i in 1..s.len() - 1 {
+        if escaped { escaped = false } else if s[i] == b'\\' { escaped = true } else if s[i] == b'"' { return false }
+    }
+    !escaped
+}
+
+fn valid_mime(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 256 { return false }
+    for c in s { if c < 32 || c > 126 { return false } }
+    var items = str.split(s, b';')
+    let first = str.trim(items.next().unwrap_or(""))
+    let (a, b) = match str.split_once(first, b'/') { Some(v) => v, None => return false }
+    if !mime_token(a) || !mime_token(b) || str.eq(a, "*") || str.eq(b, "*") { return false }
+    while let Some(item) = items.next() {
+        let (key, value) = match str.split_once(item, b'=') { Some(v) => v, None => return false }
+        if !mime_token(str.trim(key)) || (!mime_token(str.trim(value)) && !quoted_parameter(str.trim(value))) { return false }
+    }
+    true
+}
+
+fn web_response(slot: usize, i: usize, status: u32, mime: &[u8], body: &[u8]) {
+    if status < 200 || status > 599 || !valid_mime(mime) || body.len() > WEB_LIMIT || !utf8.valid(body) ||
+        ((status == 204 || status == 205 || status == 304) && body.len() != 0) {
+        deliver(slot, REJECT)
+        return
+    }
+    let c = &mut WEB_CALLS[i]
+    c.status = status as u16
+    c.mime.clear()
+    c.mime.extend(mime)
+    c.text.clear()
+    c.text.extend(body)
+    deliver(slot, Decision { action: ipc.RESPONSE, value: [] })
+}

@@ -17,6 +17,31 @@ fn permission_request(op: u8) {
     ipc.put(&mut OUT, op)
 }
 
+fn membership_count(r: &mut ipc.Reader) -> Result<usize, wasm.Error> {
+    if ipc.byte(&IN, r) != ipc.REPLY || ipc.byte(&IN, r) != 1 { return Err(wasm.Error.Signature) }
+    let count = ipc.read_number(&IN, r) as usize
+    if count > 1024 || ipc.read(&IN, r).len() != 0 { return Err(wasm.Error.Signature) }
+    Ok(count)
+}
+
+fn memberships(w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
+    var r = ipc.reader()
+    let count = membership_count(&mut r)?
+    wasi.set_list(w, reply, count)?
+    for i in 0..count {
+        if i == ipc.MEMBERSHIP_PAGE {
+            if !ipc.done(&IN, &r) { return Err(wasm.Error.Signature) }
+            permission_request(ipc.PERM_MORE_GROUPS)
+            if !send() || !receive() { return Err(wasm.Error.Host) }
+            r = ipc.reader()
+            if membership_count(&mut r)? != count - i { return Err(wasm.Error.Signature) }
+        }
+        wasi.set_text(w, wasi.at_item(w, reply, i)?, ipc.read(&IN, &mut r))?
+    }
+    if !ipc.done(&IN, &r) { return Err(wasm.Error.Signature) }
+    Ok(())
+}
+
 // A large directory is returned in pages. If the permission image was
 // replaced mid-read discard the partial result before requesting it again.
 fn list_groups(w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
@@ -87,7 +112,7 @@ fn permission_call(id: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.S
     }
     if OUT.bad { return reject(w, reply, "permission arguments exceed the component frame limit") }
     if !send() || !receive() { return Err(wasm.Error.Host) }
-    if op == PERM_GROUPS { return response(ipc.NAMES, w, reply) }
+    if op == PERM_GROUPS { return memberships(w, reply) }
     var r = ipc.reader()
     if ipc.byte(&IN, &mut r) != ipc.REPLY { return Err(wasm.Error.Signature) }
     let ok = ipc.byte(&IN, &mut r)

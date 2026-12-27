@@ -10,6 +10,7 @@ use str
 use thread
 
 pub static var CHECK_ONLY: bool = false
+pub static var STRICT: bool = false
 
 struct Health { ok: bool }
 struct Block { bytes: [u8; ..BLOCK] }

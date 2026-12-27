@@ -179,13 +179,14 @@ async def lifecycle(node, lobby, games):
         assert unpack_message(await read_frame(observer)) == (b"_INBOX.public", b"", b"sentinel")
         player.command("server lobby")
         move, _ = await receive(reader, "before_transfer", "Visitor", server="games", target="lobby",
-                                connection=connection)
+                                connection=connection, reason="command")
         await asyncio.to_thread(player.echo, b"old world still usable")
         await publish(worker, move, b'{"action":"deny","reason":{"text":"Wait","color":"red"}}')
         text = await asyncio.to_thread(player.message)
         assert b"Wait" in text and b"red" in text and player.where() == "games", text
         player.command("server lobby")
-        move, _ = await receive(reader, "before_transfer", "Visitor", server="games", target="lobby")
+        move, _ = await receive(reader, "before_transfer", "Visitor", server="games", target="lobby",
+                                reason="command")
         await publish(worker, move, b'{"action":"server","server":"lobby"}')
         assert b"could not check" in await asyncio.to_thread(player.message)
         assert player.where() == "games" and lobby.players == []
@@ -194,9 +195,11 @@ async def lifecycle(node, lobby, games):
         kick, _ = await receive(reader, "kick", "Visitor", server="games", connection=connection,
                                 reason="You were kicked from games: World closed")
         await publish(worker, kick, b'{"action":"server","server":"lobby"}')
-        move, _ = await receive(reader, "before_transfer", "Visitor", server="games", target="lobby")
+        move, _ = await receive(reader, "before_transfer", "Visitor", server="games", target="lobby",
+                                reason="kick")
         await publish(worker, move, CONTINUE)
         await asyncio.to_thread(player.moved)
+        assert b"You were kicked from games: World closed" in await asyncio.to_thread(player.message)
         assert player.where() == "lobby"
         kicked_by(lobby, player)
         kick, _ = await receive(reader, "kick", "Visitor", server="lobby",

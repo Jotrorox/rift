@@ -1,0 +1,34 @@
+// Every worker task exclusively owns one mapping from startup through
+// shutdown, including automatic restarts. Anonymous memory is page-aligned
+// and zero-filled, the exact representation of one ipc.EMPTY frame. The
+// mapping never moves. No channel borrows a different worker's frames.
+use component_io as ipc
+use config
+use hal.host
+use os.sys
+
+affine struct Mapping { address: usize }
+pub affine struct Frames { channel: usize }
+static var MAPPINGS: [Mapping; config.COMPONENT_CHANNELS] = [Mapping { address: 0 }; config.COMPONENT_CHANNELS]
+
+pub fn map_frames(i: usize) -> Option<Frames> {
+    let base = match sys.map_anon(host.size_of<ipc.Frame>()) {
+        Ok(addr) => addr, Err(_) => return None,
+    }
+    MAPPINGS[i].address = base
+    Some(Frames { channel: i })
+}
+
+pub fn close(frames: Frames) {
+    let Frames { channel } = frames
+    let m = &mut MAPPINGS[channel]
+    host.invalidate(m)
+    let _ = sys.unmap_anon(m.address, host.size_of<ipc.Frame>())
+    m.address = 0
+}
+
+pub fn tx(i: usize) -> &mut mapped ipc.Frame {
+    let m = &mut MAPPINGS[i]
+    let base = m.address
+    &mut host.view_mut_as<ipc.Frame, Mapping>(m, base, 1)[0]
+}

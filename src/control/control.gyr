@@ -15,14 +15,33 @@ pub static var CLOSING: bool = false
 static var LISTENING: usize = 0
 pub static var FORCED: bool = false
 pub static SIGNALS: Atomic<u8> = Atomic.new(0)
+// A hangup can arrive during an asynchronous deployment. Coalesce pending
+// requests and consume them only on the supervisor's executor.
+pub static RELOAD: Atomic<bool> = Atomic.new(false)
 static var FIRST_SIGNAL: u8 = 0
 pub static var MAINTENANCE: bool = false
 pub static var CORDON: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+static var MAINTENANCE_OVERRIDE: Option<bool> = None
+static var DRAIN_OVERRIDES: [Option<bool>; config.MAX_BACKENDS] = [None; config.MAX_BACKENDS]
 pub static var HEALTHY: [bool; config.MAX_BACKENDS] = [true; config.MAX_BACKENDS]
 
 pub fn available(backend: usize) -> bool {
     backend < config.NBACKENDS && !drained(backend) && HEALTHY[backend]
 }
+
+pub fn maintenance(on: bool) {
+    MAINTENANCE_OVERRIDE = Some(on)
+    MAINTENANCE = on
+}
+
+// Live deployment preserves backend indices. An explicit off is just as
+// significant as on. Replicated controls are reapplied after this step.
+pub fn configure(maintenance_mode: bool, drains: &[bool]) {
+    MAINTENANCE = MAINTENANCE_OVERRIDE.unwrap_or(maintenance_mode)
+    for i in 0..config.NBACKENDS { restore_drain(i, drains[i]) }
+}
+
+pub fn restore_drain(i: usize, configured: bool) { CORDON[i] = DRAIN_OVERRIDES[i].unwrap_or(configured) }
 
 pub fn stop() {
     if DRAINING { FORCED = true } else { FIRST_SIGNAL = SIGNALS.load().min(1) }

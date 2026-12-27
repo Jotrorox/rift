@@ -1,0 +1,196 @@
+// The endpoint in config.BACKENDS is a stable placement key. Each slot
+// allocates a disjoint sequence of instance numbers, so different owners
+// can create instances concurrently without recycling a retired name.
+use bus
+use cluster
+use config
+use crypto.sha256
+use encoding.hex
+use fmt
+use os.file
+use os.path
+use str
+
+static var SERIALS: [u64; MAX] = [0; MAX]
+
+pub fn instance_id(i: usize) -> u64 { if i < MAX { SERIALS[i] } else { 0 } }
+pub fn instance_name(i: usize) -> &[u8] { config.instance(i) }
+
+fn projected_name(i: usize, g: Group, id: u64) -> Option<[u8; ..32]> {
+    if id == 0 { return Some(config.BACKENDS[i].name) }
+    if g.slots == 0 || (id - 1) % (g.slots as u64) != (i - g.first) as u64 { return None }
+    if id <= g.slots as u64 { return Some(config.BACKENDS[i].name) }
+    let suffix = fmt.text(n = 24, "-{}", id)
+    var label = config.BACKENDS[g.first].name
+    if label.len() + suffix.bytes().len() > 32 {
+        // Keep even a maximum-length group usable when the next decimal
+        // suffix grows. The discriminator distinguishes truncated stems.
+        let digest = sha256.digest_of(&label)
+        var tag: [u8; 8] = [0; 8]
+        let _ = hex.encode(&digest[0..4], &mut tag)
+        label.clear()
+        label.extend(&config.BACKENDS[g.first].name[0..23 - suffix.bytes().len()])
+        label.push(b'-')
+        label.extend(&tag)
+    }
+    label.extend(suffix.bytes())
+    for j in 0..config.NBACKENDS {
+        if str.eq_ignore_case(&label, &config.BACKENDS[j].name) ||
+            j != i && str.eq_ignore_case(&label, &config.INSTANCE_NAMES[j]) { return None }
+    }
+    Some(label)
+}
+
+pub fn observe_instance(i: usize, id: u64) -> bool {
+    if i >= config.NBACKENDS || id < SERIALS[i] { return false }
+    if id == SERIALS[i] { return true }
+    if owns(i) { return false }
+    bind_instance(i, id, false)
+}
+
+pub fn resolve_instance(name: &[u8]) -> Option<usize> {
+    let i = match config.backend(name) { Some(v) => v, None => return None }
+    if config.equal(name, instance_name(i)) { Some(i) } else { None }
+}
+
+// Only the group's own routing alias survives retirement. Public player
+// actions must not resolve an old numbered name to a different world.
+pub fn destination(name: &[u8], fold: bool = false) -> Option<usize> {
+    if name.len() == 0 { return None }
+    if let Some(i) = config.backend(name) {
+        return if group_base(i) == i || config.equal(name, instance_name(i)) { Some(i) } else { None }
+    }
+    if fold {
+        for i in 0..config.NBACKENDS {
+            if str.eq_ignore_case(name, instance_name(i)) ||
+                group_base(i) == i && str.eq_ignore_case(name, &config.BACKENDS[i].name) { return Some(i) }
+        }
+    }
+    None
+}
+
+pub fn route_name(i: usize, requested: &[u8]) -> [u8; ..32] {
+    if group_base(i) == i && str.eq_ignore_case(requested, &config.BACKENDS[i].name) {
+        return config.BACKENDS[i].name
+    }
+    config.instance_label(i)
+}
+
+// A group's first slot can share its original name with the route. An
+// action on that name can still select a different eligible member.
+pub fn group_alias(i: usize, name: &[u8]) -> bool {
+    i < config.NBACKENDS && LIVE[i].group.slots > 0 && LIVE[i].group.first == i &&
+        str.eq_ignore_case(name, &config.BACKENDS[i].name)
+}
+
+// Zero denotes a group route or plain backend. Carry an explicit
+// occupant's serial through the player mailbox and asynchronous preflight.
+pub fn requested_id(i: usize, name: &[u8]) -> u64 {
+    if name.len() == 0 || group_base(i) == i && str.eq_ignore_case(name, &config.BACKENDS[i].name) { return 0 }
+    instance_id(i)
+}
+
+fn next_serial(i: usize) -> Option<u64> {
+    let g = LIVE[i].group
+    let step = g.slots as u64
+    var id = SERIALS[i]
+    // A future number may already be a configured slot, a current
+    // occupant or a manual server principal. Bound retries by that set.
+    for _ in 0..2 * config.NBACKENDS + bus.reserved_logins() + 1 {
+        if id > 0xffffffffffffffff - step { return None }
+        id = if id == 0 { (i - g.first + 1) as u64 } else { id + step }
+        if let Some(name) = projected_name(i, g, id) {
+            if bus.can_name_instance(i, &name) { return Some(id) }
+        }
+    }
+    None
+}
+
+fn directory_for(i: usize, d: &Spec, label: &[u8]) -> Option<[u8; ..1024]> {
+    var expanded: [u8; >..] = []
+    expand_named(&mut expanded, &d.pattern, i, d.group, false, label)
+    match resolved(&expanded) { Ok(p) => Some(p), Err(_) => None }
+}
+
+// A newly expanded name was not part of configuration-time path checks.
+// Validate it against the committed configuration, never a failed reload.
+fn separate_identity(i: usize, folder: &[u8]) -> bool {
+    if contains(folder, &STATE) || overlaps(folder, &BACKUP.directory) ||
+        ASSETS.sources.len() > 0 && overlaps(folder, &ASSETS.storage) ||
+        ASSETS.packages.len() > 0 && overlaps(folder, &ASSETS.cache) { return false }
+    if config.PATH.len() > 0 {
+        let script = match resolved(path.basename(&config.PATH)) { Ok(p) => p, Err(_) => return false }
+        if contains(folder, &script) { return false }
+    }
+    for j in 0..config.NBACKENDS {
+        let other = &LIVE[j]
+        if other.name.len() == 0 { continue }
+        if j != i && overlaps(folder, &other.directory) ||
+            other.policy.keep_ms > 0 && overlaps(folder, &sidecar(&other.directory, "")) ||
+            uses_assets(folder, &other.recipe) || contains(&other.recipe.map, folder) { return false }
+        var layers = str.split(&other.recipe.layers, 0)
+        while let Some(s) = layers.next() { if contains(s, folder) { return false } }
+        var plugins = str.split(&other.recipe.plugins, 0)
+        while let Some(s) = plugins.next() { if contains(s, folder) { return false } }
+    }
+    true
+}
+
+fn available_controller(i: usize) -> bool {
+    if !guarded(i) || STARTUP != 1 { return true }
+    if private_folder(i).is_err() { return false }
+    let lock = match exclusive(i, "controller.lock") { Ok(f) => f, Err(_) => return false }
+    let ok = world_offline(i) && retire_session(i).is_ok()
+    let _ = file.close(lock)
+    ok
+}
+
+// Synchronous with the state write. No worker can see a partially installed
+// identity, and a failed save leaves the previous name and authority intact.
+fn bind_instance(i: usize, id: u64, registering: bool) -> bool {
+    let d = &mut LIVE[i]
+    let name = match projected_name(i, d.group, id) { Some(v) => v, None => return false }
+    let old_name = d.name
+    let old_dir = d.directory
+    let old_serial = SERIALS[i]
+    let renamed = !str.eq(instance_name(i), &name)
+    if renamed {
+        if OWNER == i || COPYING[i] || SERVERS[i].pid != 0 || !bus.can_name_instance(i, &name) { return false }
+        if local_launch(i) {
+            let folder = match directory_for(i, d, &name) { Some(v) => v, None => return false }
+            if !separate_identity(i, &folder) || overlaps(&folder, &old_dir) ||
+                d.policy.keep_ms != 0 && (path.basename(&folder).len() > 240 || !separate_identity(i, &sidecar(&folder, ""))) { return false }
+            d.name = name
+            d.directory = folder
+            if !available_controller(i) { d.name = old_name; d.directory = old_dir; return false }
+        }
+    }
+    SERIALS[i] = id
+    if registering && !persist(i, Change.Add) {
+        SERIALS[i] = old_serial
+        d.name = old_name
+        d.directory = old_dir
+        return false
+    }
+    if renamed {
+        withdraw_identity(i)
+        bus.rename_instance(i, &name)
+        config.INSTANCE_NAMES[i] = name
+        CATALOG[i].clear()
+        DUE[i] = 0
+        SKIPPED[i].clear()
+        BACKUP_ERRORS[i] = []
+        LAST_ATTEMPT[i] = 0
+        REFRESHED[i] = false
+        REMOTE_CATALOG[i].objects.clear()
+        REATTACHED[i] = false
+    }
+    if old_serial != id { cluster.rebind_cordon(i) }
+    true
+}
+
+// An assignment can be replayed long after a later replacement occupied
+// this slot. A newer high-water mark takes precedence over that old move.
+pub fn install_identity(i: usize, id: u64) -> bool {
+    id <= SERIALS[i] || bind_instance(i, id, false)
+}

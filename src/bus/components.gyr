@@ -23,7 +23,7 @@ fn component_publisher(subject: &[u8]) -> Principal {
 }
 
 pub async fn component_request(subject: &[u8], data: &[u8], ms: usize, limit: usize, out: &mut [u8; ..65535], caller: &[u8] = "") -> Result<(), &[u8]> {
-    if !valid_subject(subject, false) || ms == 0 { return Err("invalid subject or timeout") }
+    if subject.len() > LIVE.subjects || !valid_subject(subject, false) || ms == 0 { return Err("invalid subject or timeout") }
     if under(subject, "rift.network") {
         var result: [u8; >..] = []
         if !host_network(caller, subject, data, &mut result) { return Err("network request denied") }
@@ -85,7 +85,7 @@ fn stored_sequence(out: &[u8]) -> Result<u64, &[u8]> {
 }
 
 pub async fn component_append(name: &[u8], subject: &[u8], data: &[u8], ms: usize) -> Result<u64, &[u8]> {
-    if !valid_subject(subject, false) || builtin(subject) { return Err("invalid stream subject") }
+    if subject.len() > LIVE.subjects || !valid_subject(subject, false) || builtin(subject) { return Err("invalid stream subject") }
     if FAILED[0] { return Err("stream storage unavailable") }
     // The WIT supplies only a subject. Picking the first matching stream
     // would make routing depend on the order of the Lua table.

@@ -1,6 +1,7 @@
 // A task owns one worker and its nonblocking pipes. Candidate workers do
 // not receive traffic, notifications or timers until the generation commits.
 use component_io as ipc
+use plugin_frames.tx
 use cluster
 use config
 use exec.event
@@ -8,6 +9,7 @@ use exec.full.with_timeout
 use fmt
 use hal.host.Errno
 use hal.timer
+use mem
 use os
 use os.clock
 use os.env
@@ -17,6 +19,7 @@ use os.file
 use os.process
 use os.sys
 use os.wake
+use plugin_frames
 use presentation
 use str
 use str.utf8
@@ -35,8 +38,8 @@ const EMPTY_WORKER: Worker = Worker {
     timed_out: false, occupied: false, retire: false, activate: false, invalid: false, since: 0,
 }
 static var WORKERS: [Worker; MAX] = [EMPTY_WORKER; MAX]
-static var TX: [ipc.Frame; MAX * 2] = [ipc.EMPTY; MAX * 2]
-static var RX: [ipc.Frame; MAX * 2] = [ipc.EMPTY; MAX * 2]
+// Primary input stays available to the menu task while the caller waits.
+static var RX: [ipc.Frame; MAX] = [ipc.EMPTY; MAX]
 static var WAITER: u32 = 0
 static var START: bool = false
 static var CLOSING: bool = false
@@ -59,6 +62,9 @@ fn runner(lua: bool) -> bool {
     }
     var configured: [u8; 4096] = [0; 4096]
     let n = env.get("RIFT_LUAJIT", &mut configured).unwrap_or(0)
+    if n == 0 {
+        if let Some(bundled) = config.worker_path("rift-luajit") { LUAJIT = bundled; return true }
+    }
     var path_: [u8; >..] = []
     let found = if n == 0 { process.find("luajit", &mut path_) } else { process.find(&configured[0..n], &mut path_) }
     if !found || path_.len() > 4096 { return false }
@@ -122,10 +128,14 @@ async fn pipe_ready(end: &file.File, interest: wake.Interest) -> bool {
 }
 
 async fn send(i: usize, feed: &file.File) -> bool {
-    if !ipc.finish(&mut TX[i]) { return false }
+    if !ipc.finish(tx(i)) { return false }
+    await send_bytes(feed, &tx(i).data[0..tx(i).end])
+}
+
+async fn send_bytes(feed: &file.File, bytes: &[u8]) -> bool {
     var at: usize = 0
-    while at < TX[i].end {
-        match sys_write(file.fd(feed), &TX[i].data[at..TX[i].end]) {
+    while at < bytes.len() {
+        match sys_write(file.fd(feed), &bytes[at..bytes.len()]) {
             Ok(0) => {
                 if sys.EXE_SUFFIX.len() == 0 { return false }
                 await timer.after(1.ms())
@@ -140,18 +150,18 @@ async fn send(i: usize, feed: &file.File) -> bool {
     true
 }
 
-async fn frame(i: usize, capture: &mut file.File) -> bool {
+async fn frame(packet: &mut ipc.Frame, capture: &mut file.File) -> bool {
     var at: usize = 0
-    RX[i].end = 2
-    while at < RX[i].end {
-        match sys_read(file.fd(capture), &mut RX[i].data[at..RX[i].end]) {
+    packet.end = 2
+    while at < packet.end {
+        match sys_read(file.fd(capture), &mut packet.data[at..packet.end]) {
             Ok(0) => return false,
             Ok(n) => {
                 at += n
                 if at == 2 {
-                    let length = ipc.size(&RX[i])
+                    let length = ipc.size(packet)
                     if length == 0 { return false }
-                    RX[i].end += length
+                    packet.end += length
                 }
             }
             Err(e) => {
@@ -169,13 +179,13 @@ fn due(i: usize, delay: u32) {
 
 // A log frame has no acknowledgement. Never allow a guest to extend its
 // execution deadline by logging, including in an initializer or work job.
-async fn receive(i: usize, capture: &mut file.File) -> bool {
-    while await frame(i, capture) {
-        if RX[i].data[2] != ipc.LOGGED { return true }
+async fn receive(i: usize, capture: &mut file.File, packet: &mut ipc.Frame) -> bool {
+    while await frame(packet, capture) {
+        if packet.data[2] != ipc.LOGGED { return true }
         var r = ipc.Reader { at: 3, bad: false }
-        let level = ipc.read(&RX[i], &mut r)
-        let text = ipc.read(&RX[i], &mut r)
-        if !ipc.done(&RX[i], &r) || level.len() > 8 { return false }
+        let level = ipc.read(packet, &mut r)
+        let text = ipc.read(packet, &mut r)
+        if !ipc.done(packet, &r) || level.len() > 8 { return false }
         diagnostic(i % MAX, level, text)
     }
     false
@@ -193,14 +203,41 @@ fn invalid(i: usize, what: &[u8]) -> bool {
     fail(i, what)
 }
 
-async fn exchange(i: usize, feed: &file.File, capture: &mut file.File, boot: bool) -> bool {
+// The outgoing frame is host-authored. Copy the actor before the first
+// service reply reuses that frame. A callback owns this copy until it
+// returns or is cancelled, including when its mailbox slot expires.
+fn exchange_actor(i: usize) -> Option<[u8; ..128]> {
+    var actor: [u8; ..128] = []
+    let f = tx(i)
+    if f.end > 3 && f.data[2] == ipc.CALL {
+        let kind = f.data[3] as usize
+        if kind == ipc.CONSOLE || kind == ipc.HTTP {
+            // First field after CALL and its kind is a length-prefixed name.
+            if f.end < 6 { return None }
+            let n = ((f.data[4] as usize) << 8) | f.data[5] as usize
+            if n == 0 || n > 128 || n + 6 > f.end { return None }
+            actor.extend(&f.data[6..6 + n])
+        }
+    }
+    Some(actor)
+}
+
+async fn exchange(i: usize, feed: &file.File, capture: &mut file.File, boot: bool, payload: &[u8], incoming: &mut mem.Buffer<u8>) -> bool {
+    let actor = match exchange_actor(i) { Some(name) => name, None => return fail(i, "invalid operator identity") }
+    var first = true
     loop {
-        if !await send(i, feed) || !await receive(i, capture) { return fail(i, "worker pipe closed") }
+        if !await send(i, feed) || (first && !await send_bytes(feed, payload)) ||
+            !await receive(i, capture, &mut RX[i]) { return fail(i, "worker pipe closed") }
+        first = false
         var r = ipc.reader()
         let op = ipc.byte(&RX[i], &mut r)
         if op == ipc.FAIL { return fail(i, ipc.read(&RX[i], &mut r)) }
         if op == ipc.SERVICE {
-            if !await service(i, &mut r) { return fail(i, "invalid service operation") }
+            if RX[i].end > 3 && RX[i].data[3] == ipc.SUBMIT_JOB {
+                if !await accept_job(i, capture, incoming) { return fail(i, "invalid job submission") }
+                continue
+            }
+            if !await service(i, &mut r, &RX[i], &actor) { return fail(i, "invalid service operation") }
             continue
         }
         if boot {
@@ -224,9 +261,12 @@ fn worker_limit(i: usize) -> u32 {
     if cluster.persistent() || cluster.distributed() { LIVE[i].timeout.max(5500) } else { LIVE[i].timeout }
 }
 
-async fn call(i: usize, feed: &file.File, capture: &mut file.File, boot: bool) -> bool {
+async fn call(i: usize, feed: &file.File, capture: &mut file.File, boot: bool, payload: &[u8] = "") -> bool {
     let limit = (exchange_limit(i, boot) as u64).ms()
-    match await with_timeout(limit, exchange(i, feed, capture, boot)) {
+    var incoming = mem.empty<u8>()
+    let answer = await with_timeout(limit, exchange(i, feed, capture, boot, payload, &mut incoming))
+    let _ = mem.release(incoming)
+    match answer {
         Ok(ok) => ok,
         Err(_) => { WORKERS[i].timed_out = true; fail(i, "worker deadline exceeded") }
     }
@@ -264,26 +304,32 @@ fn directories(i: usize) -> bool {
     true
 }
 
-fn boot(i: usize, background: bool = false) {
-    let n = if background { i + MAX } else { i }
+fn boot(n: usize) {
+    let i = n % MAX
+    let background = n >= MAX
     let spec = &LIVE[i]
-    ipc.start(&mut TX[n], ipc.BOOT)
-    ipc.bytes(&mut TX[n], ipc.SIGNATURE)
-    ipc.bytes(&mut TX[n], if spec.luajit { "" } else { &CONTRACT })
-    ipc.bytes(&mut TX[n], str.trim(&RELEASE))
-    ipc.bytes(&mut TX[n], &spec.name)
-    ipc.bytes(&mut TX[n], &spec.settings)
-    ipc.bytes(&mut TX[n], &spec.root)
-    ipc.bytes(&mut TX[n], &spec.allow)
-    ipc.bytes(&mut TX[n], &spec.routes)
-    ipc.number(&mut TX[n], runner_limit(i))
+    ipc.start(tx(n), ipc.BOOT)
+    ipc.bytes(tx(n), ipc.SIGNATURE)
+    ipc.bytes(tx(n), if spec.luajit { "" } else { &CONTRACT })
+    ipc.bytes(tx(n), str.trim(&RELEASE))
+    ipc.bytes(tx(n), &spec.name)
+    ipc.bytes(tx(n), &spec.settings)
+    ipc.bytes(tx(n), &spec.root)
+    ipc.bytes(tx(n), &spec.allow)
+    ipc.bytes(tx(n), &spec.routes)
+    ipc.number(tx(n), if background { runner_limit(i).max(budget(i, WORK)) } else { runner_limit(i) })
     if spec.luajit {
-        ipc.put(&mut TX[n], if background { 1 } else { 0 })
-        ipc.put(&mut TX[n], if spec.ffi { 1 } else { 0 })
-        ipc.put(&mut TX[n], if spec.native { 1 } else { 0 })
-        ipc.put(&mut TX[n], if spec.jit { 1 } else { 0 })
-        ipc.number(&mut TX[n], spec.memory_mb)
-        ipc.bytes(&mut TX[n], &spec.version)
+        ipc.put(tx(n), if background { 1 } else { 0 })
+        ipc.put(tx(n), if spec.ffi { 1 } else { 0 })
+        ipc.put(tx(n), if spec.native { 1 } else { 0 })
+        ipc.put(tx(n), if spec.jit { 1 } else { 0 })
+        ipc.number(tx(n), spec.memory_mb)
+        ipc.bytes(tx(n), &spec.version)
+        ipc.bytes(tx(n), &spec.entry)
+    } else {
+        ipc.put(tx(n), if spec.unrestricted { 1 } else { 0 })
+        ipc.put(tx(n), if spec.direct_data { 1 } else { 0 })
+        ipc.bytes(tx(n), &spec.mounts)
     }
     // Values cross only the private pipe. They cannot influence startup
     // of the LuaJIT binary, dynamic linker or the component runner.
@@ -291,19 +337,19 @@ fn boot(i: usize, background: bool = false) {
     var value: [u8; 8192] = [0; 8192]
     while let Some(key) = it.next() {
         if let Some(size) = env.get(key, &mut value) {
-            ipc.bytes(&mut TX[n], key)
-            ipc.bytes(&mut TX[n], &value[0..size])
+            ipc.bytes(tx(n), key)
+            ipc.bytes(tx(n), &value[0..size])
         }
     }
-    ipc.bytes(&mut TX[n], "")
+    ipc.bytes(tx(n), "")
 }
 
 async fn bridge(i: usize, feed: &file.File) -> bool {
     if !LIVE[i % MAX].luajit { return true }
     if BRIDGE.len() > ipc.LIMIT { return false }
-    TX[i].bad = false
-    TX[i].end = 2 + BRIDGE.len()
-    for k in 0..BRIDGE.len() { TX[i].data[k + 2] = BRIDGE[k] }
+    tx(i).bad = false
+    tx(i).end = 2 + BRIDGE.len()
+    for k in 0..BRIDGE.len() { tx(i).data[k + 2] = BRIDGE[k] }
     (await with_timeout(5.s(), send(i, feed))).unwrap_or(false)
 }
 
@@ -317,7 +363,7 @@ async fn supervise(i: usize, child: &mut process.Child, feed: &file.File, captur
     while !WORKERS[i].activate && !stopping(i) { await event.pending() }
     if stopping(i) { return true }
     if !await activate_store(i) { return fail(i, "cannot activate component store") }
-    ipc.start(&mut TX[i], ipc.ACTIVATE)
+    ipc.start(tx(i), ipc.ACTIVATE)
     if !await call(i, feed, capture, false) { return false }
     WORKERS[i].since = clock.monotonic_us()
     transition(i, State.Running)
@@ -332,12 +378,18 @@ async fn supervise(i: usize, child: &mut process.Child, feed: &file.File, captur
         // alternates with the oldest player or observer event.
         let now = clock.monotonic_us()
         if WORKERS[i].due != 0 && WORKERS[i].due <= now {
-            ipc.start(&mut TX[i], ipc.TICK)
+            observer_metric(i, ipc.TIMER, true)
+            ipc.start(tx(i), ipc.TICK)
             if !await call(i, feed, capture, false) { return false }
             config.CALLBACKS += 1
             config.COMPONENTS[i].callbacks += 1
         }
-        if let Some(slot) = next(i) {
+        let pending = next(i)
+        if completed_before(i, pending) {
+            if !await deliver_job(i, feed, capture) { return false }
+            continue
+        }
+        if let Some(slot) = pending {
             let serial = REQUESTS[slot].serial
             copy(i, slot)
             let ok = await call(i, feed, capture, false)
@@ -346,9 +398,6 @@ async fn supervise(i: usize, child: &mut process.Child, feed: &file.File, captur
             if !ok { return false }
             complete(i, slot, serial)
             continue
-        }
-        if LIVE[i].background && LIVE[i].restart != Restart.Never && JOB_STATE[i] == JobState.Off {
-            return fail(i, "background worker unavailable")
         }
         match process.try_wait(child) {
             Ok(None) => {}
@@ -387,16 +436,16 @@ async fn attempt(i: usize) -> bool {
     pause_subscriptions(i)
     abandon(i)
     await stop_jobs(i)
-    await reap(i, child, feed, capture, ok)
+    await reap(i, child, feed, capture, ok, &mut RX[i])
     ok
 }
 
-async fn reap(i: usize, var child: process.Child, feed: file.File, var capture: file.File, ok: bool) {
+async fn reap(i: usize, var child: process.Child, feed: file.File, var capture: file.File, ok: bool, packet: &mut ipc.Frame) {
     if ok {
-        ipc.start(&mut TX[i], ipc.STOP)
+        ipc.start(tx(i), ipc.STOP)
         let grace = (budget(i % MAX, SHUTDOWN) as u64).ms()
         if (await with_timeout(grace, send(i, &feed))).unwrap_or(false) {
-            let _ = await with_timeout(grace, receive(i, &mut capture))
+            let _ = await with_timeout(grace, receive(i, &mut capture, packet))
         }
     }
     let _ = file.close(feed)
@@ -447,7 +496,22 @@ async fn retry(i: usize, delay: u64) {
 
 #[pool(dynamic, stack = plugins)]
 async fn task(i: usize) {
-    if i >= MAX { await job_worker(i - MAX); return }
+    let frames = match plugin_frames.map_frames(i) {
+        Some(guard) => guard,
+        None => {
+            let _ = fail(i % MAX, "cannot allocate worker pipe buffers")
+            if i >= MAX {
+                JOB_STATE[i] = JobState.Off
+                event.wake_set(WORKERS[i % MAX].task)
+            } else {
+                transition(i, State.Stopped)
+                WORKERS[i].occupied = false
+                event.wake_set(WAITER)
+            }
+            return
+        }
+    }
+    if i >= MAX { await job_worker(i); plugin_frames.close(frames); return }
     WORKERS[i].task = event.me()
     var delay = LIVE[i].initial as u64
     var again = false
@@ -483,6 +547,7 @@ async fn task(i: usize) {
         again = true
     }
     transition(i, State.Stopped)
+    plugin_frames.close(frames)
     WORKERS[i].task = 0
     WORKERS[i].occupied = false
     event.wake_set(WAITER)

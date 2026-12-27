@@ -13,7 +13,7 @@ const MAX_LEASES: usize = 128
 pub const LEASE_CALLS: usize = 16
 // Primary and background processes use disjoint waiter slots above
 // those owned by the configuration interpreter.
-const LEASE_WAITERS: usize = LEASE_CALLS + config.MAX_COMPONENTS * 2
+const LEASE_WAITERS: usize = LEASE_CALLS + config.COMPONENT_CHANNELS
 const MAX_FENCE: u64 = 9007199254740991
 const DENIED: u64 = MAX_FENCE + 1
 struct Grant {

@@ -1,0 +1,4 @@
+fn host_ready(raw: i32, writing: bool) -> bool {
+    var p = PollFd { fd: raw as i64, events: if writing { 0x0010 } else { 0x0100 }, revents: 0 }
+    sys_WSAPoll(&mut p, 1, 0) != 0
+}

@@ -60,8 +60,8 @@ fn audit_record(k: usize) -> &[u8] {
     &EVENTS[(EVENT_HEAD + AUDIT_RECORDS - EVENT_COUNT + k) % AUDIT_RECORDS]
 }
 
-pub fn audit_json(out: &mut [u8; >..], actor: &[u8]) {
-    out.extend("{\"events\":[")
+pub fn audit_array(out: &mut [u8; >..], actor: &[u8]) {
+    out.push(b'[')
     var comma = false
     for i in 0..EVENT_COUNT {
         let line = audit_record(i)
@@ -70,7 +70,7 @@ pub fn audit_json(out: &mut [u8; >..], actor: &[u8]) {
         comma = true
         out.extend(line)
     }
-    out.extend("]}")
+    out.push(b']')
 }
 
 fn audit_image(buf: &mut [u8; >..], portable: bool) {

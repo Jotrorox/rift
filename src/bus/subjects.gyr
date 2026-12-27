@@ -5,8 +5,9 @@ use wire
 use crypto.hkdf
 use crypto.sha256
 
-pub const SUBJECT: usize = 255
+pub const SUBJECT: usize = 1024
 pub const NAME: usize = 64
+pub const QUEUE_NAME: usize = 128
 const GRANTS: usize = 32
 const IDENTITIES: usize = 32
 
@@ -14,6 +15,16 @@ pub fn valid_name(name: &[u8]) -> bool {
     if name.len() == 0 || name.len() > NAME { return false }
     for c in name {
         if !str.is_alnum(c) && c != b'_' && c != b'-' && c != b'.' { return false }
+    }
+    true
+}
+
+// The empty group selects fan-out. A named queue is an opaque printable
+// identifier, independent of subject tokens and principal names.
+pub fn valid_queue(group: &[u8]) -> bool {
+    if group.len() > QUEUE_NAME { return false }
+    for c in group {
+        if c < 33 || c > 126 || c == b'*' || c == b'>' { return false }
     }
     true
 }

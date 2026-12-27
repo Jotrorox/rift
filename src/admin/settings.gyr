@@ -3,14 +3,15 @@
 use config
 use crypto.hkdf
 use crypto.sha256
+use encoding.hex
 use fmt
 use lua
 use lua.HostValue
-use os.env
 use os.file
 use os.path
 use os.roots
 use os.socket
+use os.sys
 use str
 use tls
 
@@ -45,19 +46,21 @@ const PLUGINS: u32 = 32768
 const EXECUTE: u32 = 65536
 const HTTP_EXTENSION: u32 = 131072
 const FILES: u32 = 262144
-static GRANTS: [&[u8]; 19] = [
+const DEPLOY: u32 = 524288
+const EXTENSIONS: u32 = 1048576
+static GRANTS: [&[u8]; 21] = [
     "read", "maintenance", "drain", "transfer", "reload", "shutdown",
     "servers", "logs", "console", "config", "audit", "perms", "bus", "cluster", "backups", "plugins",
-    "execute", "http", "files",
+    "execute", "http", "files", "deploy", "extensions",
 ]
-const ALL: u32 = (FILES << 1) - 1
+const ALL: u32 = (EXTENSIONS << 1) - 1
 
 struct Actor {
-    name: [u8; ..32], grants: u32, limited: bool,
+    name: [u8; ..32], grants: u32, limited: bool, web: bool, digest: [u8; 32],
     groups: [[u8; ..32]; ..config.MAX_BACKENDS],
 }
-struct Account { actor: Actor, digest: [u8; 32], service: usize }
-struct Service { addr: Option<socket.SocketAddr>, ui: bool, metrics: bool }
+struct Account { actor: Actor, service: usize }
+struct Service { addr: Option<socket.SocketAddr>, ui: bool, metrics: bool, api: bool }
 struct Certificate {
     chain: [u8; 16384],
     der: [u8; 8192],
@@ -68,16 +71,28 @@ struct Settings {
     services: [Service; 3],
     accounts: [Account; ..MAX_OPERATORS],
     cert: Certificate,
+    temporary: bool, on_http: bool,
 }
 
 const EMPTY: Settings = Settings {
-    services: [Service { addr: None, ui: false, metrics: false }; 3],
+    services: [Service { addr: None, ui: false, metrics: false, api: true }; 3],
     accounts: [],
+    temporary: false, on_http: false,
     cert: Certificate { chain: [0; 16384], der: [0; 8192], chain_len: 0, key_len: 0 },
 }
 static var LIVE: Settings = EMPTY
 static var NEXT: Settings = EMPTY
 static var RUNNING: bool = false
+static var NEW_TOKEN: [u8; 64] = [0; 64]
+
+// Show a generated credential once, only after the listener is available.
+// Neither a check nor a rejected reload should write a token to the terminal.
+fn announce_token() {
+    if LIVE.temporary && NEW_TOKEN[0] != 0 {
+        fmt.eprintln("rift: web token for this run: {} (set RIFT_WEB_TOKEN to choose a permanent one)", &NEW_TOKEN)
+    }
+    NEW_TOKEN = [0; 64]
+}
 
 fn invalid(msg: &[u8]) -> bool {
     if config.LAST_ERROR.len() == 0 { config.LAST_ERROR.extend(&msg[0..msg.len().min(512)]) }
@@ -160,7 +175,7 @@ fn valid_token(s: &[u8]) -> bool {
     true
 }
 
-fn add_account(m: &mut lua.VM, t: HostValue, service: usize, name: &[u8], default_key: &[u8], grants: u32) -> Result<bool, lua.Error> {
+fn add_account(m: &mut lua.VM, t: HostValue, service: usize, name: &[u8], default_key: &[u8], grants: u32, local: bool = false) -> Result<bool, lua.Error> {
     if NEXT.accounts.len() >= MAX_OPERATORS { return Ok(invalid("too many operators")) }
     let mask = match permissions_of(m, t, grants)? {
         Some(p) => p,
@@ -173,27 +188,44 @@ fn add_account(m: &mut lua.VM, t: HostValue, service: usize, name: &[u8], defaul
     }
     // env.get truncates to its buffer. One extra byte detects oversize tokens.
     var buf: [u8; MAX_TOKEN + 1] = [0; MAX_TOKEN + 1]
-    let n = env.get(variable, &mut buf).unwrap_or(0)
-    if n > MAX_TOKEN || !valid_token(&buf[0..n]) {
-        let msg = fmt.text(n = 384, "{} must hold a token of 32 to 1024 printable non-space ASCII bytes", variable)
-        return Ok(invalid(msg.bytes()))
+    let value = config.credential(variable, &mut buf)
+    let temporary = local && unset(key) && value.is_none()
+    var digest: [u8; 32] = [0; 32]
+    if temporary {
+        NEXT.temporary = true
+        if LIVE.temporary {
+            for acct in &LIVE.accounts {
+                if acct.service == WEB && str.eq(&acct.actor.name, "local") { digest = acct.actor.digest }
+            }
+        } else {
+            var seed: [u8; 32] = [0; 32]
+            if sys.try_random(&mut seed).is_err() { return Ok(invalid("could not generate a web token")) }
+            let _ = hex.encode(&seed, &mut NEW_TOKEN)
+            digest = sha256.digest_of(&NEW_TOKEN)
+        }
+    } else {
+        let n = value.unwrap_or(0)
+        if n > MAX_TOKEN || !valid_token(&buf[0..n]) {
+            let msg = fmt.text(n = 384, "{} must hold a token of 32 to 1024 printable non-space ASCII bytes", variable)
+            return Ok(invalid(msg.bytes()))
+        }
+        digest = sha256.digest_of(&buf[0..n])
     }
-    let digest = sha256.digest_of(&buf[0..n])
     for acct in NEXT.accounts {
-        if hkdf.ct_eq(&digest, &acct.digest) { return Ok(invalid("each operator must use a distinct token")) }
+        if hkdf.ct_eq(&digest, &acct.actor.digest) { return Ok(invalid("each operator must use a distinct token")) }
     }
-    var actor = Actor { name: [], grants: mask, limited: false, groups: [] }
+    var actor = Actor { name: [], grants: mask, limited: false, web: service == WEB, digest: digest, groups: [] }
     if !read_scope(m, t, &mut actor)? { return Ok(false) }
-    actor.name.extend(name)
-    NEXT.accounts.push(Account { service: service, actor: actor, digest: digest })
+    actor.name.extend(if temporary { "local" } else { name })
+    NEXT.accounts.push(Account { service: service, actor: actor })
     Ok(true)
 }
 
-fn operators(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+fn operators(m: &mut lua.VM, t: HostValue, local: bool) -> Result<bool, lua.Error> {
     let entries = lua.get_field(m, t, "operators")?
     let key = lua.get_field(m, t, "token_env")?
     if unset(entries) || !unset(key) {
-        if !add_account(m, t, WEB, "web", "RIFT_WEB_TOKEN", ALL)? { return Ok(false) }
+        if !add_account(m, t, WEB, "web", "RIFT_WEB_TOKEN", ALL, local)? { return Ok(false) }
     } else if !unset(lua.get_field(m, t, "permissions")?) {
         return Ok(invalid("web.permissions needs a primary web token"))
     }
@@ -203,8 +235,8 @@ fn operators(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     while let Some((k, v)) = lua.table_next(m, entries, at)? {
         at = k
         let name = lua.value_bytes(m, k)?
-        if !safe_name(name) || str.eq(name, "admin") || str.eq(name, "web") {
-            return Ok(invalid("operator names must be distinct from admin and web and use 1 to 32 letters, digits, underscores or hyphens"))
+        if !safe_name(name) || str.eq(name, "admin") || str.eq(name, "web") || str.eq(name, "local") {
+            return Ok(invalid("operator names must be distinct from admin, web and local and use 1 to 32 letters, digits, underscores or hyphens"))
         }
         var copy: [u8; ..32] = []
         copy.extend(name)
@@ -264,7 +296,7 @@ fn settings(m: &mut lua.VM, t: HostValue, i: usize) -> Result<bool, lua.Error> {
     let known = match i {
         ADMIN => fields(m, t, &["enabled", "listen", "token_env", "permissions"])?,
         WEB => fields(m, t, &["enabled", "listen", "token_env", "permissions", "operators", "tls", "ui", "api"])?,
-        _ => fields(m, t, &["enabled", "listen", "ui", "metrics"])?,
+        _ => fields(m, t, &["enabled", "listen", "ui", "metrics", "exposure", "backends", "cors"])?,
     }
     if !known { return Ok(false) }
     let enabled = match flag(lua.get_field(m, t, "enabled")?, true) {
@@ -279,17 +311,20 @@ fn settings(m: &mut lua.VM, t: HostValue, i: usize) -> Result<bool, lua.Error> {
             None => return Ok(invalid("operator or status listen address must be HOST:PORT")),
         }
     }
+    var api = true
     if i == ADMIN {
         if !loopback(addr) { return Ok(invalid("admin.listen must be a loopback address")) }
         if !add_account(m, t, ADMIN, "admin", "RIFT_ADMIN_TOKEN", ALL)? { return Ok(false) }
     } else if i == WEB {
-        if !flag(lua.get_field(m, t, "api")?, true).unwrap_or(false) {
-            return Ok(invalid("the operator dashboard requires web.api"))
+        api = match flag(lua.get_field(m, t, "api")?, true) {
+            Some(v) => v,
+            None => return Ok(invalid("web.api must be a boolean")),
         }
-        if !tls_files(m, t)? || !operators(m, t)? { return Ok(false) }
+        if !tls_files(m, t)? || !operators(m, t, loopback(addr))? { return Ok(false) }
         if !loopback(addr) && NEXT.cert.key_len == 0 { return Ok(invalid("web.tls is required outside loopback")) }
     }
-    let ui = flag(lua.get_field(m, t, "ui")?, true)
+    if i == STATUS && !page_settings(m, t)? { return Ok(false) }
+    let ui = if i == STATUS { Some(NEXT_PAGE.enabled) } else { flag(lua.get_field(m, t, "ui")?, true) }
     let metrics = flag(lua.get_field(m, t, "metrics")?, false)
     if ui.is_none() || metrics.is_none() { return Ok(invalid("ui and metrics must be boolean flags")) }
     for j in 0..config.NLISTENERS {
@@ -303,30 +338,36 @@ fn settings(m: &mut lua.VM, t: HostValue, i: usize) -> Result<bool, lua.Error> {
             if config.overlaps(addr, previous) { return Ok(invalid("admin, web and status listeners need distinct addresses")) }
         }
     }
-    NEXT.services[i] = Service { addr: Some(addr), ui: i != ADMIN && ui.unwrap(), metrics: metrics.unwrap() }
+    NEXT.services[i] = Service { addr: Some(addr), ui: i != ADMIN && ui.unwrap(), metrics: metrics.unwrap(), api: api }
     Ok(true)
 }
 
 pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     NEXT = EMPTY
+    NEXT_PAGE = DEFAULT_PAGE
+    NEXT.on_http = !unset(lua.get_field(m, t, "on_http")?)
+    NEW_TOKEN = [0; 64]
     for i in 0..3 {
         let v = lua.get_field(m, t, SERVICES[i])?
         if !settings(m, v, i)? { return Ok(false) }
     }
     capture_records(m, t)
+    prepare_preflight(m, t)?
     Ok(true)
 }
 
 pub fn commit() {
     LIVE = NEXT
-    if RUNNING { publish_listeners() }
+    PAGE = NEXT_PAGE
+    if RUNNING { publish_listeners(); announce_token() }
+    publish_preflight()
 }
 
 // The operator identity on a Lua extension was authenticated by the
 // service that queued it. Recheck its current permission before editing.
 pub fn permits_permission_changes(name: &[u8]) -> bool {
     for account in &LIVE.accounts {
-        if str.eq(&account.actor.name, name) { return account.actor.grants & PERMS != 0 }
+        if str.eq(&account.actor.name, name) { return may_edit_permissions(&account.actor) }
     }
     false
 }

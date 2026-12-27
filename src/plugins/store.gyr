@@ -4,6 +4,7 @@
 use mem
 use cluster
 use component_io as ipc
+use plugin_frames.tx
 use config
 use crypto.sha256
 use os.clock
@@ -16,7 +17,10 @@ const STORE_VERSION: u8 = 1
 const RECORDS: usize = 128
 struct CandidateStore { image: ipc.Frame, base: [u8; 32], dirty: bool, active: bool }
 const NO_STORE: CandidateStore = CandidateStore { image: ipc.EMPTY, base: [0; 32], dirty: false, active: false }
-static var STORES: [CandidateStore; MAX * 2] = [NO_STORE; MAX * 2]
+// Only primaries retain uncommitted state between calls. Background
+// operations reload before use. They build the entire replicated entry
+// before yielding, so every worker can reuse one extra scratch image.
+static var STORES: [CandidateStore; MAX + 1] = [NO_STORE; MAX + 1]
 // Only synchronous functions use these scratch frames. Never borrow them
 // across an await or another worker's activation.
 static var SCRATCH: ipc.Frame = ipc.EMPTY
@@ -83,7 +87,7 @@ pub fn valid_private_image(name: &[u8], data: &[u8]) -> bool {
 }
 
 fn load_private(i: usize) -> bool {
-    let s = &mut STORES[i]
+    let s = &mut STORES[i.min(MAX)]
     if !read_private(i, &mut s.image) { return false }
     s.base = sha256.digest_of(&s.image.data[0..s.image.end])
     s.dirty = false
@@ -94,12 +98,12 @@ fn load_private(i: usize) -> bool {
 }
 
 fn reset_store(i: usize) -> bool {
-    STORES[i].active = false
+    STORES[i.min(MAX)].active = false
     load_private(i)
 }
 
 async fn save_private(i: usize) -> u8 {
-    let s = &STORES[i]
+    let s = &STORES[i.min(MAX)]
     let data = &s.image.data[0..s.image.end]
     if cluster.persistent() {
         let name = &LIVE[i % MAX].name
@@ -118,19 +122,19 @@ async fn save_private(i: usize) -> u8 {
 }
 
 async fn commit_store(i: usize) -> u8 {
-    if STORES[i].active { return cluster.ACCEPTED_WRITE }
-    if STORES[i].dirty {
+    if STORES[i.min(MAX)].active { return cluster.ACCEPTED_WRITE }
+    if STORES[i.min(MAX)].dirty {
         let status = await save_private(i)
         if status != cluster.ACCEPTED_WRITE { return status }
     }
-    STORES[i].active = true
+    STORES[i.min(MAX)].active = true
     cluster.ACCEPTED_WRITE
 }
 
 async fn activate_store(i: usize) -> bool { await commit_store(i) == cluster.ACCEPTED_WRITE }
 
 fn list_keys(i: usize, space: &[u8], prefix: &[u8]) -> bool {
-    let f = &STORES[i].image
+    let f = &STORES[i.min(MAX)].image
     var r = ipc.reader()
     let _ = ipc.byte(f, &mut r)
     let count = ipc.byte(f, &mut r) as usize
@@ -154,17 +158,17 @@ fn list_keys(i: usize, space: &[u8], prefix: &[u8]) -> bool {
     let _ = reply(i, true, n, "")
     for k in 0..n {
         var at = KEYS[k]
-        ipc.bytes(&mut TX[i], ipc.read(f, &mut at))
-        ipc.bytes(&mut TX[i], ipc.read(f, &mut at))
+        ipc.bytes(tx(i), ipc.read(f, &mut at))
+        ipc.bytes(tx(i), ipc.read(f, &mut at))
     }
-    !TX[i].bad || reply(i, false, 0, "store listing exceeds one reply")
+    !tx(i).bad || reply(i, false, 0, "store listing exceeds one reply")
 }
 
 // Construct the new image and its response together. Only a successful
 // compare-and-swap publishes either one to an active worker.
 fn private_operation(i: usize, op: u8, space: &[u8], key: &[u8], arg: &[u8]) -> bool {
     if op == ipc.STORE_LIST { return list_keys(i, space, key) }
-    let s = &mut STORES[i]
+    let s = &mut STORES[i.min(MAX)]
     let f = &s.image
     var r = ipc.reader()
     let _ = ipc.byte(f, &mut r)
@@ -212,22 +216,22 @@ fn private_operation(i: usize, op: u8, space: &[u8], key: &[u8], arg: &[u8]) -> 
     reply(i, true, if op == ipc.STORE_DELETE { 1 } else { 0 }, &sum)
 }
 
-async fn store_call(i: usize, r: &mut ipc.Reader) -> bool {
-    let op = ipc.byte(&RX[i], r)
-    let space = ipc.read(&RX[i], r)
-    let key = ipc.read(&RX[i], r)
-    let arg = ipc.read(&RX[i], r)
-    if !ipc.done(&RX[i], r) || op < ipc.STORE_GET || op > ipc.STORE_LIST { return false }
+async fn store_call(i: usize, r: &mut ipc.Reader, f: &ipc.Frame) -> bool {
+    let op = ipc.byte(f, r)
+    let space = ipc.read(f, r)
+    let key = ipc.read(f, r)
+    let arg = ipc.read(f, r)
+    if !ipc.done(f, r) || op < ipc.STORE_GET || op > ipc.STORE_LIST { return false }
     if !valid_space(space) || key.len() == 0 && op != ipc.STORE_LIST || key.len() > 128 || !utf8.valid(key) {
         return reply(i, false, 0, "invalid namespace or key")
     }
     if arg.len() > 4096 { return reply(i, false, 0, "store value exceeds 4096 bytes") }
-    if i >= MAX { STORES[i].active = true }
+    if i >= MAX { STORES[i.min(MAX)].active = true }
     let until = clock.monotonic_us() + 5000000
     loop {
-        if STORES[i].active && !load_private(i) { return reply(i, false, 0, "cannot read private store") }
+        if STORES[i.min(MAX)].active && !load_private(i) { return reply(i, false, 0, "cannot read private store") }
         if !private_operation(i, op, space, key, arg) { return false }
-        if !STORES[i].active || !STORES[i].dirty { return true }
+        if !STORES[i.min(MAX)].active || !STORES[i.min(MAX)].dirty { return true }
         let status = await save_private(i)
         if status == cluster.ACCEPTED_WRITE { return true }
         if status != cluster.WRITE_CONFLICT || clock.monotonic_us() >= until {

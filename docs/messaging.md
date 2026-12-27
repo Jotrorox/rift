@@ -113,13 +113,14 @@ For managed games the supervisor can issue a separate token on each
 launch. See [automatic logins, environment variables and
 failover](bus-logins.md#supervised-instances).
 
-Subjects contain 1–255 visible ASCII bytes, with nonempty dot-separated
+Subjects contain 1–1,024 visible ASCII bytes, with nonempty dot-separated
 tokens. Patterns can use `*` for exactly one token or terminal `>` for one or
 more remaining tokens. `game.>` covers `game.tasks` and `game.tasks.save`.
 The bare subject `game` needs its own grant. A subscription fits only when one
-grant covers the whole requested pattern. Names of principals, queues,
-streams and consumers contain 1–64 ASCII letters, digits, dots, underscores or
-hyphens. Matching is case-sensitive.
+grant covers the whole requested pattern. Names of principals, streams
+and consumers contain 1–64 ASCII letters, digits, dots, underscores or hyphens.
+A queue name can use up to 128 visible ASCII bytes except `*` and `>`.
+Matching is case-sensitive.
 
 * Every matching ungrouped subscription receives a copy. For each matching
   queue name the broker chooses one member, preferring local members and then
@@ -145,18 +146,25 @@ All settings below are positive integers in the `messaging` table.
 
 | Setting | Default | Maximum |
 | --- | ---: | ---: |
-| `subscription_capacity` | 64 | 128 |
+| `subscription_capacity` | 1,024 | 1,024 |
+| `max_subscriptions` | 65,536 | 65,536 |
+| `max_subject_bytes` | 1,024 | 1,024 |
 | `max_payload_bytes` | 1,048,576 | 1,048,576 |
-| `max_connections` | 64 | 128 |
-| `max_connections_per_principal` | 16 | 128 |
-| `max_connections_per_address` | 32 | 128 |
-| `max_streams_per_connection` | 16 | 64 |
+| `max_connections` | 1,024 | 1,024 |
+| `max_connections_per_principal` | 256 | 1,024 |
+| `max_connections_per_address` | 256 | 1,024 |
+| `max_streams_per_connection` | 128 | 128 |
 | `handshake_timeout_ms` | 5,000 | 120,000 |
 | `io_timeout_ms` | 30,000 | 120,000 |
 
 Address limits count individual IPv4 addresses and IPv6 /64 prefixes.
-Requests and subscriptions share 256 local subscription slots. There are up to
-32 configured script subscriptions and 32 dynamic component subscriptions.
+Requests that need a reply inbox and active subscriptions share the local
+`max_subscriptions` limit. This includes up to 32 configured script
+subscriptions and 32 dynamic component subscriptions. `subscription_capacity`
+bounds the queued messages on each subscription and outbound peer route.
+A registered subscriber releases its request buffer while waiting for messages.
+`max_subject_bytes` applies to client subjects, reply addresses and filters.
+Replicated streams require the same subject limit across peers.
 The live broker shares each payload across subscribers and budgets 16 MiB for
 queued payloads and 16 MiB for incoming frames and pull responses. The pool
 holds up to 2,048 different live messages. Reaching a pool limit can reject an
@@ -357,8 +365,9 @@ queue. The payload consumes the rest of the body and can be empty.
 
 PUBLISH, PUBLISH_ACK and PING may be pipelined on one stream. Use a separate
 stream for every other operation. SUBSCRIBE scope is 0 for cluster (default)
-or 1 for local. Cancel a subscription by resetting the stream. Finishing the
-sending half alone leaves it subscribed. REQUEST accepts 1–120,000 ms.
+or 1 for local. Cancel a subscription by resetting the stream or sending
+QUIC STOP_SENDING for the reply. Finishing the sending half alone leaves
+it subscribed. REQUEST accepts 1–120,000 ms.
 FETCH accepts 1–64 records. Timestamps count milliseconds since the Unix
 epoch. ERROR closes the operation stream. Code 1 indicates denied access and
 code 2 covers protocol errors, capacity, timeouts and missing responders.

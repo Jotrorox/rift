@@ -52,9 +52,11 @@ async fn accept(var l: socket.TcpListener, which: usize, http: bool) {
                 match spawn session.run(s, which, id) {
                     Ok(_) => {}
                     Err(unused) => {
-                        stats.ACTIVE -= 1
-                        busy(&unused.sock, which, id)
-                        unused.sock.close()
+                        if let Err(full) = spawn session.overflow(unused.sock, which, id) {
+                            stats.ACTIVE -= 1
+                            busy(&full.sock, which, id)
+                            full.sock.close()
+                        }
                     }
                 }
             }

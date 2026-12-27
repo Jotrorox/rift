@@ -38,7 +38,8 @@ from cluster_membership import (
     recover,
     wait_value,
 )
-from minecraft import Client, login_start, read_varint
+from minecraft import Client, PROTOCOLS, login_start, read_varint
+from network_gyr import world
 from proxy import Backend, Player, offline
 
 
@@ -58,7 +59,7 @@ async def capacity(nodes, backend):
     leader = await active_claims(nodes, 0)
     assert leader.command("cluster")["max_players"] == 2
     assert leader.metrics()["rift_cluster_max_players"] == 2
-    assert "Queued" in leader.command(f"perms user {offline('Staff')} permission set rift.max-players.bypass")
+    assert "Updated permissions at revision" in leader.command(f"perms user {offline('Staff')} permission set rift.max-players.bypass")
     for node in nodes:
         await eventually(lambda n=node: n.command("perms"), lambda p: p["revision"] == 2)
     arrivals = await asyncio.gather(*(asyncio.to_thread(Player, n.game, "Race" + n.name, 767) for n in nodes))
@@ -90,8 +91,8 @@ async def highest_target(nodes, lobby):
     roles = {n.name: "voter" for n in nodes}
     voters = [1, 128, 255]
     try:
-        routes = ", ".join(f'b{i} = "{HOST}:{games.port}"' for i in range(255))
-        caps = ", ".join(f"b{i} = 1" for i in range(255))
+        routes = ", ".join(f'b{i} = "{HOST}:{games.port}"' for i in range(511))
+        caps = ", ".join(f"b{i} = 1" for i in range(511))
         dormant = high_slot_members(nodes)[:-len(nodes)]
         for i, peer in zip((i for i in range(2, 255) if i != 128), dormant, strict=True):
             peer.name = f"peer{i:03}".ljust(64, "_")
@@ -124,7 +125,7 @@ end)
             edit(leader, f"transfer-leader {remote.name}")
             await converge(nodes, roles, leader=remote)
         targets = [e["name"] for e in seed.command("status")["backends"]]
-        assert len(targets) == 256
+        assert len(targets) == 512
         destination = targets[-1]
         assert destination != "lobby"
         holder = Player(seed.game, "Holder", 767)
@@ -196,7 +197,7 @@ end)
         middle.command("maintenance off")
     remote.stop()
     await active_claims(nodes[:2], 0)
-    print("ok: voters 1, 128 and 255, 252 learners, 256th backend, Lua and bus events, failover and handoff")
+    print("ok: voters 1, 128 and 255, 252 learners, 512th backend, Lua and bus events, failover and handoff")
 
 
 async def expiry(nodes, lobby):
@@ -310,6 +311,7 @@ def reconnect(port, name):
         while c.receive()[0] != 3:
             pass
         c.send(3)
+        assert c.receive() == (PROTOCOLS[767]["join"], world(767, 42)[0])
         c.send(0x7E)
         assert c.receive() == (0x7E, b"lobby")
 
@@ -424,7 +426,7 @@ async def portable(nodes, backend):
         assert await fetch(c) == [(1, 1, b"archive")]
         for payload in blocks:
             assert (await send_one(c, store("game.job", payload)))[0] == 11
-    assert "Queued" in leader.command(f"perms user {offline('Backup')} permission set test.restored")
+    assert "Updated permissions at revision" in leader.command(f"perms user {offline('Backup')} permission set test.restored")
     await eventually(lambda: leader.command("perms"), lambda p: p["revision"] == 2)
     p = Player(leader.game, "Backup", 767)
     archive = seed.root / "portable.rift"

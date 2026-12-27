@@ -1,6 +1,7 @@
-// Both runtimes address exact HTTP routes granted by the operator. Parse
-// and match the full method and URL again at the proxy before dialing.
+// Parse each HTTP request at the proxy before dialing. Only an explicit
+// unrestricted grant bypasses the method and URL allowlist.
 use component_io as ipc
+use plugin_frames.tx
 use config
 use http
 use lua
@@ -22,6 +23,7 @@ fn http_method(name: &[u8]) -> Option<http.Method> {
 }
 
 fn route_allowed(spec: &Spec, method: &[u8], url: &[u8]) -> bool {
+    if spec.unrestricted { return true }
     var entries = str.split(&spec.routes, b'\n')
     while let Some(entry) = entries.next() {
         if let Some((verb, target)) = str.split_once(entry, b' ') {
@@ -33,7 +35,9 @@ fn route_allowed(spec: &Spec, method: &[u8], url: &[u8]) -> bool {
 
 fn network_grants(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
     if let lua.HostValue.Bool(b) = v {
-        return Ok(!b || problem("component network requires a list of exact METHOD URL grants"))
+        spec.network = b
+        spec.unrestricted = b
+        return Ok(true)
     }
     var at = lua.HostValue.Nil
     var count: usize = 0
@@ -102,11 +106,11 @@ async fn fetch_stream<T: Stream>(i: usize, conn: &mut T, q: &mut Fetch) -> bool 
         if !allowed_header(field.name, field.value) { continue }
         count += 1
         if count > 32 { return false }
-        ipc.bytes(&mut TX[i], field.name)
-        ipc.bytes(&mut TX[i], field.value)
+        ipc.bytes(tx(i), field.name)
+        ipc.bytes(tx(i), field.value)
     }
-    ipc.bytes(&mut TX[i], "")
-    !TX[i].bad
+    ipc.bytes(tx(i), "")
+    !tx(i).bad
 }
 
 async fn fetch(i: usize, q: &mut Fetch) -> bool {
@@ -124,16 +128,19 @@ async fn fetch(i: usize, q: &mut Fetch) -> bool {
     ok
 }
 
-async fn outbound_http(i: usize, r: &mut ipc.Reader) -> bool {
+async fn outbound_http(i: usize, r: &mut ipc.Reader, f: &ipc.Frame) -> bool {
     let owner = i % MAX
-    let f = &RX[i]
     let verb = ipc.read(f, r)
     let target = ipc.read(f, r)
     if !available(owner) || !route_allowed(&LIVE[owner], verb, target) {
-        return reply(i, false, 0, "HTTP route requires an active plugin and an exact network grant")
+        return reply(i, false, 0, "HTTP route requires an active plugin and a network grant")
     }
-    let method = match http_method(verb) { Some(m) => m, None => return false }
-    let url = match outbound.parse(target) { Some(u) => u, None => return false }
+    let method = match http_method(verb) { Some(m) => m, None => return reply(i, false, 0, "unsupported HTTP method") }
+    let url = match outbound.parse(target, !LIVE[owner].unrestricted) {
+        Some(u) => u,
+        None => return reply(i, false, 0, "invalid network destination"),
+    }
+    if url.secure && !outbound.roots() { return reply(i, false, 0, "missing system HTTPS roots") }
     var q = Fetch { url: url, method: method, headers: [], body: [] }
     var count: usize = 0
     loop {

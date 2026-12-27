@@ -1,0 +1,9 @@
+use hal.host
+
+fn host_ready(raw: i32, writing: bool) -> bool {
+    var p: [u8; 16] = [0; 16]
+    put(&mut p, 0, 4, raw as usize)
+    p[4] = if writing { 4 } else { 1 }
+    let now = host.Timespec { sec: 0, nsec: 0 }
+    sys_ppoll(&mut p, 1, host.addr_of(&now), 0, 8).unwrap_or(1) != 0
+}

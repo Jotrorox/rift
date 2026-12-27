@@ -172,7 +172,7 @@ fn clicked(slot: usize, s: &mut Screen, d: &[u8], r: &mut wire.Reader, protocol:
             str.push_u32(&mut out, button as u32 + 1)
         }
         out.push(b'}')
-        if !enqueue(s.plugin, true, &out) { return }
+        if !screen_event(s, true, &out) { return }
     }
     if action.close { let _ = end_screen(slot, "button") }
 }
@@ -187,7 +187,7 @@ fn rename_item(s: &mut Screen, protocol: i32, d: &[u8], r: &mut wire.Reader) {
         var out: [u8; >..] = []
         menu_prefix(s, &mut out, "text")
         out.push(b'}')
-        let _ = enqueue(s.plugin, true, &out)
+        let _ = screen_event(s, true, &out)
     }
 }
 

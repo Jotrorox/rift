@@ -326,7 +326,7 @@ fn submit_admission(node: &mut raft.Node) {
         var entry: [u8; ..BATCH_MAX + 1] = []
         entry.push(ADMISSION)
         entry.extend(&s.packet)
-        s.index = raft.propose(node, &entry).unwrap_or(0)
+        s.index = submit_log(node, &entry).unwrap_or(0)
     }
 }
 

@@ -10,7 +10,8 @@ use translate
 // Each idle connection can park both sockets. A staged destination
 // needs one additional operation. Leave another 1024 for the gateways,
 // operators, cluster peers, login workers and health probes.
-pub const CONNECTIONS: usize = 16384
+pub const CONNECTIONS: usize = 32768
+const DEFAULT_CONNECTIONS: usize = 16384
 pub const STAGING: usize = 1024
 
 pub enum Mode { Off, Velocity, BungeeCord, BungeeGuard }
@@ -26,6 +27,8 @@ const NO_RATE: Rate = Rate { enabled: false, per_ip: 20, per_ip_burst: 40, globa
 pub struct Options {
     pub forwarding: Mode,
     pub online: bool,
+    pub offline_hooks: bool,
+    pub automatic_rate: bool,
     pub signed_chat: bool,
     pub server_permission: [u8; ..256],
     pub secret: [u8; ..1024],
@@ -50,6 +53,7 @@ pub struct Options {
     pub proxy: [bool; config.MAX_LISTENERS],
     pub trusted: [proxyproto.Network; ..128],
     pub maintenance: bool,
+    pub maintenance_permission: [u8; ..256],
     pub draining: [bool; config.MAX_BACKENDS],
     pub bungeecord: bool,
     pub recover_kicks: bool,
@@ -67,16 +71,16 @@ pub struct Options {
 }
 
 const DEFAULT: Options = Options {
-    forwarding: Mode.Off, online: false, signed_chat: true, server_permission: [], secret: [], auth_ms: 10000,
-    max_connections: CONNECTIONS, per_address: 256, max_players: CONNECTIONS, handshake_ms: 5000,
+    forwarding: Mode.Off, online: false, offline_hooks: false, automatic_rate: true, signed_chat: true, server_permission: [], secret: [], auth_ms: 10000,
+    max_connections: DEFAULT_CONNECTIONS, per_address: 256, max_players: DEFAULT_CONNECTIONS, handshake_ms: 5000,
     connect_ms: 5000, idle_ms: 0, shutdown_ms: 30000, buffer_size: 32768,
     rate: NO_RATE, logins: NO_RATE, health_ms: 0, probe_ms: 1000, fail_threshold: 2, success_threshold: 1,
     cache_ms: 0, cache_entries: 256, cache_bytes: 65536, proxy: [false; config.MAX_LISTENERS],
-    trusted: [], maintenance: false, draining: [false; config.MAX_BACKENDS],
+    trusted: [], maintenance: false, maintenance_permission: [], draining: [false; config.MAX_BACKENDS],
     bungeecord: false, recover_kicks: true, fallback: false, initial: [], hubs: [],
     fallbacks: [[]; config.MAX_BACKENDS],
     capacity: [0; config.MAX_BACKENDS], queue_ms: 300000, queue_limit: 1024,
-    detect: false, translation: true, versions: [0; config.MAX_BACKENDS], clients: [translate.ALL_CLIENTS; config.MAX_BACKENDS],
+    detect: true, translation: true, versions: [0; config.MAX_BACKENDS], clients: [translate.ALL_CLIENTS; config.MAX_BACKENDS],
 }
 pub static var CURRENT: Options = DEFAULT
 static var NEXT: Options = DEFAULT
@@ -87,8 +91,15 @@ pub fn commit() {
     config.FALLBACK = CURRENT.fallback
     config.ONLINE = CURRENT.online
     config.SECRET = CURRENT.secret
-    control.MAINTENANCE = CURRENT.maintenance
-    control.CORDON = CURRENT.draining
+    control.configure(CURRENT.maintenance, &CURRENT.draining)
+}
+
+pub fn candidate_player_hooks() -> bool { NEXT.online || NEXT.offline_hooks }
+
+// Apply this after augmenting the script registrations with the persistent
+// workers. An explicit rate_limit (including false) always wins.
+pub fn hook_limits() {
+    if CURRENT.automatic_rate { CURRENT.rate.enabled = config.ON_ROUTE || config.ON_HANDSHAKE || config.ON_STATUS }
 }
 
 pub fn maximum() -> usize { CURRENT.max_players }
@@ -144,5 +155,5 @@ pub fn candidate_queue_limit() -> usize { NEXT.queue_limit }
 // A persistent plugin initialized under the previous identity policy must
 // not keep that state when the next configuration takes effect.
 pub fn authentication_changed() -> bool {
-    CURRENT.signed_chat != NEXT.signed_chat || CURRENT.online != NEXT.online
+    CURRENT.signed_chat != NEXT.signed_chat || CURRENT.online != NEXT.online || CURRENT.offline_hooks != NEXT.offline_hooks
 }

@@ -2,6 +2,7 @@
 // learners until the final entry of a separate joint-consensus transition.
 use fmt
 use raft
+use str
 
 const MEMBERSHIP: u8 = 4
 const ALLOCATE: u8 = 1
@@ -102,11 +103,30 @@ fn roster_json_all(out: &mut [u8; >..]) {
 
 // Names, roles and slot numbers are authenticated in both directions.
 // A stale or misconfigured disk must never be treated as another slot.
-fn metadata(id: usize) -> [u8; ..48] {
-    var result: [u8; ..48] = []
-    let value = fmt.text(n = 48, "{{\"slot\":{},\"witness\":{}}}", id, witness(id))
+// Two fresh founders must agree on their initial grants. Once an image
+// is committed, Raft carries the policy to stale or newly joining disks.
+fn peer_identity(id: usize, baseline: &[u8]) -> [u8; ..128] {
+    var result: [u8; ..128] = []
+    let value = fmt.text(n = 128, "{{\"slot\":{},\"witness\":{},\"permissions\":\"{}\"}}", id, witness(id), baseline)
     result.extend(value.bytes())
     result
+}
+
+fn metadata(id: usize) -> [u8; ..128] {
+    if LIVE.permissions && IMAGE.permissions.len() == 0 { return peer_identity(id, &hex_hash(&LIVE.baseline)) }
+    peer_identity(id, "")
+}
+
+fn metadata_matches(id: usize, value: &[u8]) -> bool {
+    if equal_bytes(value, &metadata(id)) { return true }
+    if !LIVE.permissions { return false }
+    if IMAGE.permissions.len() == 0 { return equal_bytes(value, &peer_identity(id, "")) }
+    let empty = peer_identity(id, "")
+    let end = empty.len() - 2
+    if value.len() != empty.len() + 64 || !equal_bytes(&empty[0..end], &value[0..end]) ||
+        !equal_bytes(&empty[end..empty.len()], &value[end + 64..value.len()]) { return false }
+    for i in end..end + 64 { if !str.is_hex(value[i]) { return false } }
+    true
 }
 
 fn committed_roles(c: raft.Config) {

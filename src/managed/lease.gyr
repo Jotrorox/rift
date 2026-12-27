@@ -71,7 +71,8 @@ fn receipt(message: &mut [u8], received: usize) -> usize {
         LAST_ACCEPTED = apply_command(op, &message[PREFIX..n])
         for j in 0..32 { PREVIOUS[j] = message[9 + j] }
         NEXT_COMMAND += 1
-        LEASE_UNTIL = now_ms() + LIVE[0].policy.keep_ms as u64
+        let timeout = LIVE[0].policy.keep_ms
+        LEASE_UNTIL = if timeout == INDEFINITE { 0xffffffffffffffff } else { now_ms() + timeout as u64 }
     } else if seq != NEXT_COMMAND - 1 || !hkdf.ct_eq(&PREVIOUS, &message[9..PREFIX]) {
         return 0
     }

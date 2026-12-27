@@ -46,8 +46,8 @@ pub fn allowed(slot: usize, to: usize, forced: bool = false) -> bool {
     if base != to && !control.available(base) { return false }
     if forced { return true }
     var current: [u8; ..32] = []
-    if viewer.backend < config.NBACKENDS { current = config.BACKENDS[viewer.backend].name }
-    permissions.allowed(&viewer.name, &config.BACKENDS[to].name, &current)
+    if viewer.backend < config.NBACKENDS { current = config.instance_label(viewer.backend) }
+    permissions.allowed(&viewer.name, config.instance(to), &current)
 }
 
 // /server <destination> <player> has an independent permission, even
@@ -56,7 +56,7 @@ pub fn server_command(slot: usize, others: bool) -> bool {
     if slot >= players.limit() || !cluster.access_ready() { return false }
     let p = &players.SLOTS[slot]
     if !p.joined || p.backend >= config.NBACKENDS { return false }
-    let current = &config.BACKENDS[p.backend].name
+    let current = config.instance(p.backend)
     if others { return permissions.has(&p.name, "rift.command.server.others", current) }
     policy.CURRENT.server_permission.len() == 0 || permissions.has(&p.name, &policy.CURRENT.server_permission, current)
 }
@@ -65,9 +65,17 @@ fn places(out: &mut [u8; >..], slot: usize, prefix: &[u8], queue: bool, all: boo
     var count: i32 = 0
     if queue && matches("leave", prefix) { completion(out, "leave"); count += 1 }
     for i in 0..config.NBACKENDS {
-        let name = &config.BACKENDS[i].name
+        let name = config.instance(i)
+        let group = managed.group_name(i)
+        if group.len() > 0 && managed.group_base(i) == i && !config.equal(name, &group) &&
+            matches(&group, prefix) && !(queue && str.eq_ignore_case(&group, "leave")) &&
+            (all || allowed(slot, i) && managed.routable(i)) {
+            completion(out, &group)
+            count += 1
+        }
         if !matches(name, prefix) || (queue && str.eq_ignore_case(name, "leave")) { continue }
-        if !all && (i == players.SLOTS[slot].backend || !allowed(slot, i) || !managed.routable(i)) { continue }
+        if !all && (i == players.SLOTS[slot].backend && !managed.group_alias(i, name) ||
+            !allowed(slot, i) || !managed.routable(i, managed.requested_id(i, name))) { continue }
         completion(out, name)
         count += 1
     }
@@ -79,7 +87,7 @@ fn people(out: &mut [u8; >..], viewer: &players.Player, current: &[u8], prefix: 
     for i in 0..players.limit() {
         let p = &players.SLOTS[i]
         if !p.joined || p.backend >= config.NBACKENDS || !matches(&p.name, prefix) { continue }
-        if !permissions.visible(&viewer.name, current, &p.name, &config.BACKENDS[p.backend].name) { continue }
+        if !permissions.visible(&viewer.name, current, &p.name, config.instance(p.backend)) { continue }
         completion(out, &p.name)
         count += 1
         if count == MAX_COMPLETIONS { return count }
@@ -123,7 +131,7 @@ fn permitted(slot: usize, cmd: usize) -> bool {
     if cmd == config.NONE { return true }
     if cmd >= config.NCOMMANDS { return false }
     let node = &config.COMMAND_INFO[cmd].permission
-    node.len() == 0 || permissions.has(&viewer.name, node, &config.BACKENDS[viewer.backend].name)
+    node.len() == 0 || permissions.has(&viewer.name, node, config.instance(viewer.backend))
 }
 
 fn words(out: &mut [u8; >..], values: &[[u8; ..64]], prefix: &[u8]) -> i32 {
@@ -142,7 +150,7 @@ fn choices(out: &mut [u8; >..], slot: usize, q: Query, input: &[u8], dynamic: &c
     let viewer = &players.SLOTS[slot]
     if q.perms {
         let (start, _, _) = config.argument(input)
-        let current = &config.BACKENDS[viewer.backend].name
+        let current = config.instance(viewer.backend)
         var candidates: [[u8; ..256]; ..100] = []
         if permissions.suggestions(&viewer.name, current, &input[start..q.word], prefix, &mut candidates) {
             return people(out, viewer, current, prefix)
@@ -151,7 +159,7 @@ fn choices(out: &mut [u8; >..], slot: usize, q: Query, input: &[u8], dynamic: &c
         return candidates.len() as i32
     }
     match q.kind {
-        config.Suggest.Players => people(out, viewer, &config.BACKENDS[viewer.backend].name, prefix),
+        config.Suggest.Players => people(out, viewer, config.instance(viewer.backend), prefix),
         config.Suggest.Servers => places(out, slot, prefix, q.queue, all),
         config.Suggest.Values => words(out, &config.COMMAND_INFO[q.cmd].values, prefix),
         config.Suggest.Dynamic => {

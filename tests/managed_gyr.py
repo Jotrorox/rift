@@ -433,7 +433,9 @@ def check_scaling(binary, root):
         # spare. The replacement it chose must survive a restart, too.
         ready = await_condition(lambda: next(
             (s["name"] for s in proxy.request()["servers"]
-             if s["state"] == "running" and s["name"] in ("arena-2", "arena-3")), None))
+             if s["state"] == "running" and s["slot"] in ("arena-2", "arena-3")), None))
+        assert ready != "arena-3"
+        assert proxy.state(ready)["instance_id"] == int(ready.split("-")[1])
         with closing(proxy.player("East")) as player:
             assert player.where() == ready
     print("ok: layered provisioning, balancing, autoscaling, group drain and durable recovery")
@@ -901,7 +903,7 @@ def check_kept(binary, root):
             assert proxy.state("lobby")["state"] == "stopped"
             proxy.request("start lobby")
             first = proxy.wait("lobby", "running")
-            assert first["keep_running"] and not first["reattached"]
+            assert first["keep_running"] and first["keep_timeout_ms"] == 5000 and not first["reattached"]
             assert first["pid"] > 1
             assert folder.stat().st_mode & 0o077 == session.stat().st_mode & 0o077 == 0
             original = session.read_bytes()

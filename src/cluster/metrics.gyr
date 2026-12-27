@@ -26,6 +26,14 @@ pub fn metrics(out: &mut [u8; >..]) {
         peers += 1
         let l = &LINKS[i]
         if l.inbound && l.outbound { connected += 1 }
+        let id = LIVE.members[i].id
+        let name = &LIVE.members[i].name
+        fmt.push(out, "rift_cluster_peer_up{{peer=\"{}\",role=\"{}\"}} {}\n", name, role(id), if l.inbound && l.outbound { 1 } else { 0 })
+        fmt.push(out, "rift_cluster_bus_forwarded_total{{peer=\"{}\"}} {}\n", name, l.sent)
+        fmt.push(out, "rift_cluster_bus_lost_total{{peer=\"{}\"}} {}\n", name, l.lost)
+        if LIVE.store.len() != 0 && LEADER == LIVE.id && allocated(id) {
+            fmt.push(out, "rift_cluster_replication_lag{{peer=\"{}\"}} {}\n", name, LAST_LOG - MATCHED[id].min(LAST_LOG))
+        }
         connections += l.connected
         sent += l.sent
         received += l.received
@@ -35,6 +43,7 @@ pub fn metrics(out: &mut [u8; >..]) {
     fmt.push(out, "rift_cluster_raft_voter {}\nrift_cluster_witness {}\n", if voter(LIVE.id) { 1 } else { 0 }, if is_witness() { 1 } else { 0 })
     fmt.push(out, "rift_cluster_membership_changing {}\n", if changing_membership() { 1 } else { 0 })
     if LIVE.store.len() != 0 {
+        proposal_metrics(out)
         let through = AUDITED[local_allocation()]
         fmt.push(out, "rift_cluster_audit_outbox_entries {}\n", AUDIT_TAIL.max(through) - through)
         fmt.push(out, "rift_cluster_audit_outbox_ready {}\n", if AUDIT_READY { 1 } else { 0 })
@@ -61,6 +70,7 @@ pub fn metrics(out: &mut [u8; >..]) {
     fmt.push(out, "rift_cluster_claims_ready {}\n", if LIVE.claims && owner_ready() { 1 } else { 0 })
     if LIVE.configuration {
         fmt.push(out, "rift_cluster_configuration_index {}\nrift_cluster_configuration_installed {}\n", REVISION, INSTALLED)
+        fmt.push(out, "rift_cluster_configuration_pending_restart {}\n", if pending_restart() { 1 } else { 0 })
         fmt.push(out, "rift_cluster_configuration_ready {}\n", if configuration_ready() { 1 } else { 0 })
     }
     fmt.push(out, "rift_cluster_max_players {}\nrift_cluster_admission_slots {}\n", LIVE.max_players, SEATS)

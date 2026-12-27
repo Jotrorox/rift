@@ -1,0 +1,1 @@
+pub fn check_store_file() -> &[u8] { &STORAGE.path }

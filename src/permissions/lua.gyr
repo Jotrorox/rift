@@ -97,7 +97,7 @@ pub fn lua_meta(m: &mut lua.VM, player: &[u8], contexts: HostValue, data: &mut [
         return Err(e)
     }
     let s = current()
-    if !compile_subject(s, user(s, player), now()) { return Ok(None) }
+    if !compile_subject(s, query_user(s, player), now()) { return Ok(None) }
     meta_view(s, &ctx, data)
     Ok(match json.parse(data, &mut TAPE) { Ok(v) => Some(v), Err(_) => None })
 }
@@ -123,12 +123,12 @@ pub fn lua_report(kind: LuaReport, name: &[u8], server: &[u8], data: &mut [u8; >
         }
         LuaReport.Profile => {
             let ctx = match player_context(name, server) { Some(c) => c, None => return None }
-            let owner = user(s, name)
+            let owner = query_user(s, name)
             if owner == NO || !compile_subject(s, owner, now()) { return None }
             meta_view(s, &ctx, data)
         }
         LuaReport.UserNodes | LuaReport.GroupNodes => {
-            let owner = if kind == LuaReport.UserNodes { user(s, name) } else { group(s, name) }
+            let owner = if kind == LuaReport.UserNodes { query_user(s, name) } else { group(s, name) }
             if owner == NO { return None }
             data.push(b'[')
             var cursor = first(owner)

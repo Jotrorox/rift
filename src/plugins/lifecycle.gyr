@@ -8,6 +8,7 @@ use fmt
 use logger
 use os.clock
 use presentation
+use policy
 use str
 use str.utf8
 use wire
@@ -89,9 +90,14 @@ fn inventory(i: usize) {
     c.name = spec.name
     c.version = spec.version
     c.background = spec.background
+    c.workers = spec.workers
+    c.job_capacity = spec.capacity
+    c.cluster_warning = spec.cluster_warning
     c.ffi = spec.ffi
     c.native_modules = spec.native
     c.network = spec.network
+    c.host_filesystem = spec.direct_data || spec.mounts.len() != 0
+    c.unrestricted_network = spec.unrestricted
     c.data = spec.data
     c.config = spec.config_dir
     c.hot_reload = spec.hot_reload
@@ -147,7 +153,7 @@ fn fresh_slot() -> Option<usize> {
 fn prepare_worker(n: usize) -> bool {
     let spec = &DESIRED[n]
     if !runner(spec.luajit) {
-        return problem(if spec.luajit { "install LuaJIT or set RIFT_LUAJIT to its executable" } else { "install rift-component next to the Rift executable to use Wasm components" })
+        return problem(if spec.luajit { "install rift-luajit next to Rift or set RIFT_LUAJIT to a LuaJIT 2.1 executable" } else { "install rift-component next to the Rift executable to use Wasm components" })
     }
     let i = match fresh_slot() { Some(i) => i, None => return problem("no free component slot") }
     PLAN[n] = i
@@ -156,6 +162,7 @@ fn prepare_worker(n: usize) -> bool {
     WANTED[i] = 0
     ATTEMPT[i] = 0
     config.COMPONENTS[i] = config.EMPTY_COMPONENT
+    MEASURED[i] = [NO_MEASUREMENTS; METRIC_HOOKS]
     config.clear_plugin_logs(i)
     inventory(i)
     if let Some(old) = config.find_component(&spec.name) {
@@ -188,11 +195,12 @@ static var CHANGED: [bool; MAX] = [false; MAX]
 async fn reload_settings(i: usize, value: &[u8]) -> bool {
     let slot = match acquire(i, event.me()) { Some(k) => k, None => return false }
     let guard = Reservation { slot: slot }
-    ipc.start(&mut QUEUE[slot], ipc.RELOAD)
-    ipc.bytes(&mut QUEUE[slot], value)
-    let ok = await answered(slot, queue_deadline(i, RELOAD)) && REQUESTS[slot].result.action == ipc.CONTINUE
+    ipc.start(&mut QUEUE[LOCAL_SLOTS], ipc.RELOAD)
+    ipc.bytes(&mut QUEUE[LOCAL_SLOTS], value)
+    let ok = await answered(slot, queue_deadline(i, RELOAD)) && REQUESTS[slot].action == ipc.CONTINUE
     if !ok {
-        let message = &REQUESTS[slot].result.value
+        let d = read_answer(slot)
+        let message = &d.value
         component_error(i, if message.len() == 0 { "configuration reload failed" } else { message })
     }
     close(guard)
@@ -214,6 +222,21 @@ pub async fn cancel_stage() {
 
 fn valid_registrations(names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
     if !compatible(names, plugins) { return false }
+    if !policy.candidate_player_hooks() {
+        if STAGED_USED > 0 { return problem("plugin commands require authentication.online_mode") }
+        for i in &PLAN {
+            if WORKERS[i].hooks == 0 || WORKERS[i].hooks & ipc.DEFAULT_HOOKS != 0 {
+                let reason = fmt.text(n = 160, "plugin {} with an empty hook list requires authentication.online_mode", &LIVE[i].name)
+                return problem(reason.bytes())
+            }
+            for kind in [ipc.LOGIN, ipc.INITIAL, ipc.TRANSFER, ipc.COMMAND, ipc.SUGGEST, ipc.JOIN, ipc.SWITCH, ipc.LEAVE, ipc.CHAT, ipc.KICK] {
+                if requested(i, kind) {
+                    let reason = fmt.text(n = 160, "plugin {} hook {} requires authentication.online_mode", &LIVE[i].name, ipc.HOOKS[kind])
+                    return problem(reason.bytes())
+                }
+            }
+        }
+    }
     var total: usize = 0
     for s in &SUBS {
         if s.owner != MAX && (KEPT[s.owner] || !PUBLISHED[s.owner]) { total += 1 }
@@ -286,6 +309,11 @@ pub async fn stage(check: bool, names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -
 // This publication path cannot suspend. Registrations become visible at
 // the same instant as the proxy's new routes and script callbacks.
 pub fn publish() {
+    // Include calls made by the old instance while its replacement started.
+    for i in &PLAN {
+        if KEPT[i] { continue }
+        if let Some(old) = config.find_component(&LIVE[i].name) { MEASURED[i] = MEASURED[old] }
+    }
     for i in &ORDER { if !KEPT[i] { retire(i) } }
     COMMANDS = STAGED_COMMANDS
     USED = STAGED_USED
@@ -309,9 +337,37 @@ pub fn publish() {
     START = true
 }
 
+// Keep secrets, route URLs and local paths out of validation output.
+fn check_capabilities(spec: &Spec) {
+    var line: [u8; >..] = []
+    line.extend(if spec.luajit { "trusted LuaJIT, ordinary OS access" } else { "Wasm" })
+    if spec.data { line.extend(", data") }
+    if spec.config_dir { line.extend(", config") }
+    if spec.direct_data || spec.mounts.len() != 0 { line.extend(", live WASI files") }
+    if spec.ffi { line.extend(", FFI") }
+    if spec.native { line.extend(", native modules") }
+    if spec.env.len() != 0 { line.extend(", selected environment") }
+    if spec.unrestricted { line.extend(if spec.luajit { ", unrestricted HTTP" } else { ", unrestricted network" }) } else if spec.network { line.extend(", exact HTTP routes") }
+    if spec.http { line.extend(", HTTP hook") }
+    if spec.workers > 0 {
+        line.extend(", background workers=")
+        str.push_u64(&mut line, spec.workers as u64)
+        line.extend(", capacity=")
+        str.push_u64(&mut line, spec.capacity as u64)
+    }
+    fmt.eprintln("rift: plugin {} ({})", &spec.name, &line)
+}
+
 pub async fn start(check: bool, names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
+    if check && !config.ONLINE && PLAN.len() != 0 {
+        if policy.candidate_player_hooks() {
+            fmt.eprintln("rift: warning: persistent plugins receive unverified identities on loopback because authentication.allow_offline_hooks is enabled")
+        } else {
+            fmt.eprintln("rift: warning: persistent plugins require authentication.online_mode for player hooks, commands and empty hook lists")
+        }
+    }
     if !await stage(check, names, plugins) { return false }
-    if !check { publish() }
+    if check { for n in 0..PLAN.len() { check_capabilities(&DESIRED[n]) } } else { publish() }
     true
 }
 

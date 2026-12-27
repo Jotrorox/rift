@@ -3,6 +3,7 @@
 // an independent one-voter group. The old directory stays untouched.
 use bus
 use bytes
+use config
 use fmt
 use os.dir
 use os.file
@@ -50,7 +51,7 @@ fn write_survivor(dir_name: &[u8]) -> bool {
     // Deployed Lua may name the old group, peers and paths. Keep the
     // original bytes for inspection, and let a new first leader seed the
     // replacement configuration after it has passed normal validation.
-    if LIVE.configuration && SOURCES.deployed.len() > 0 {
+    if LIVE.configuration && !config.SEEDING && SOURCES.deployed.len() > 0 {
         path.join(&mut image, dir_name, "deployed.lua")
         if file.write_atomic_mode(&image, &SOURCES.deployed, 0x180).is_err() { return false }
         image.clear()
@@ -71,33 +72,40 @@ fn write_survivor(dir_name: &[u8]) -> bool {
     reset_leases()
     bus.restart_stream_epoch()
     checkpoint(&mut image)
-    var target = match disk.open(dir_name, LIVE.group_id, 1, SLOTS) { Ok(v) => v, Err(_) => return false }
+    var target = match disk.open(dir_name, LIVE.group_id, LIVE.id, SLOTS) { Ok(v) => v, Err(_) => return false }
     var node = raft.new()
     var seed: [u8; 8] = [0; 8]
     sys.random(&mut seed)
-    let ready = disk.start_group(&mut target, &mut node, bytes.get_u64be(&seed, 0), raft.member(1)).is_ok() &&
+    let ready = disk.start_group(&mut target, &mut node, bytes.get_u64be(&seed, 0), raft.member(LIVE.id)).is_ok() &&
         raft.campaign(&mut node).is_ok() && raft.committed(&node) == 1 &&
         compact_snapshot(dir_name, &mut node, 1, &image) && disk.flush(&mut target, &mut node).is_ok()
     if disk.close(target).is_err() || !ready { return false }
     // Read through the normal checksum, slot and group guards before
     // publishing the new directory, including a byte-for-byte image check.
-    var check = match disk.open(dir_name, LIVE.group_id, 1, SLOTS) { Ok(v) => v, Err(_) => return false }
+    var check = match disk.open(dir_name, LIVE.group_id, LIVE.id, SLOTS) { Ok(v) => v, Err(_) => return false }
     var restored = raft.new()
     let ok = disk.start(&mut check, &mut restored, 1, false).is_ok() && raft.committed(&restored) == 1
     if disk.close(check).is_err() || !ok { return false }
     let snap = match raft.snapshot(&restored) { Some(s) => s, None => return false }
-    raft.equal(snap.config.voters, raft.member(1)) && !raft.any(snap.config.outgoing) && equal_snapshot(dir_name, snap.data, &image)
+    raft.equal(snap.config.voters, raft.member(LIVE.id)) && !raft.any(snap.config.outgoing) && equal_snapshot(dir_name, snap.data, &image)
 }
 
 fn publish_survivor(dest: &[u8], group: &[u8], portable: bool) -> bool {
     NEXT.group.clear()
     NEXT.group.extend(group)
-    NEXT.members.clear()
-    NEXT.founders = 1
-    NEXT.id = 1
-    NEXT.voters = raft.member(1)
-    NEXT.witnesses = raft.EMPTY_MEMBERS
-    NEXT.omitted = raft.EMPTY_MEMBERS
+    // A replacement topology may need its host routes on the first
+    // startup. Retain them only when the operator explicitly selected
+    // this peer as the new group's sole voter and all others as learners.
+    let staged = portable && NEXT.members.len() != 0 && NEXT.founders == NEXT.members.len() + 1 &&
+        raft.equal(NEXT.voters, raft.member(NEXT.id)) && !raft.any(NEXT.witnesses)
+    if !staged {
+        NEXT.members.clear()
+        NEXT.founders = 1
+        NEXT.id = 1
+        NEXT.voters = raft.member(1)
+        NEXT.witnesses = raft.EMPTY_MEMBERS
+        NEXT.omitted = raft.EMPTY_MEMBERS
+    }
     roster()
     LIVE = NEXT
     initial_membership()
@@ -122,7 +130,12 @@ fn publish_survivor(dest: &[u8], group: &[u8], portable: bool) -> bool {
         return bad("cannot verify or publish recovered storage")
     }
     if !sync_directory(parent) { return bad("new directory published but its parent could not be synced") }
-    fmt.println("Recovered group {} into {}. Keep the old peers fenced. Use this peer alone with peers = {{}}, bootstrap = false, and a fresh cluster token.", group, dest)
+    if config.SEEDING { return true }
+    if staged {
+        fmt.println("Recovered group {} into {}. Keep the old peers fenced. Start this voter with bootstrap = false and a fresh cluster token. Bootstrap the configured learners on empty storage.", group, dest)
+    } else {
+        fmt.println("Recovered group {} into {}. Keep the old peers fenced. Use this peer alone with peers = {{}}, bootstrap = false, and a fresh cluster token.", group, dest)
+    }
     true
 }
 

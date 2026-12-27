@@ -13,8 +13,13 @@ service. Set `RIFT_POLICY_TOKEN` to a distinct secret of at least 32 bytes.
 Give the service that token and the CA for the broker's certificate.
 Keep a login responder available independently of servers started on demand.
 
+This loopback example lets test clients choose their own names. Before
+using the service for real admission decisions, replace `allow_offline_hooks`
+with [online authentication and forwarding](authentication.md).
+
 ```lua
 return {
+    authentication = { allow_offline_hooks = true },
     listeners = { public = "127.0.0.1:25565" },
     backends = { lobby = "127.0.0.1:25566" },
     routes = { public = "lobby" },
@@ -89,6 +94,7 @@ checked by the remaining admission policies. A local server selection for
    fallback checks.
 3. `before_transfer` checks the candidate for a move, including kick recovery.
    A refusal during an ordinary move leaves the player in the current world.
+   During recovery Rift skips a refused candidate and tries the next hub.
 4. `kick` runs after a play-phase backend kick. Continuing preserves the
    configured recovery policy. An explicit denial disconnects the player.
    Selecting a server attempts recovery there, subject to transfer checks.
@@ -110,13 +116,13 @@ digits and the connection ID is a decimal string. Missing fields are null.
   "default_server": null,
   "server": "lobby",
   "target": "games",
-  "reason": null
+  "reason": "command"
 }
 ```
 
-Login and initial routing include `default_server`. Transfers include
-`server` and `target`. Kicks include `server` and the proxy's readable
-summary of the backend's reason.
+Login and initial routing include `default_server`. Transfers include the
+source `server`, destination `target` and [transfer reason](lua.md#hooks).
+Kicks include `server` and the proxy's readable summary of the backend's reason.
 
 | Exact reply shape | Effect |
 | --- | --- |

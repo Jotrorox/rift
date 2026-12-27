@@ -1,0 +1,218 @@
+// A slow plugin can hold at most one running callback, its deferred
+// tickets and 1024 waiting messages, plus a reserved close for each open
+// menu. A separate local mailbox holds the in-process Lua operator's
+// borrowed Extension views.
+use component_io as ipc
+use plugin_frames.tx
+use exec.event
+use mem
+use os.clock
+use presentation
+
+const LOCAL_SLOTS: usize = 64
+const MAILBOX: usize = 1024
+const SLOTS: usize = MAILBOX + 1 + MAX_DEFERRED + presentation.MAX_SCREENS
+const CAPACITY: usize = LOCAL_SLOTS + SLOTS * MAX
+enum Status { Free, Pending, Active, Deferring, Deferred, Resolved, Done }
+struct Request {
+    state: Status, serial: u64, since: u64, caller: u32, owner: usize, deadline: u32,
+    previous: usize, following: usize, tag: u8, kind: u8, action: u8, bad: bool, expired: bool,
+    delayed_close: bool, overflow: bool,
+}
+const UNUSED: Request = Request {
+    state: Status.Free, serial: 0, since: 0, caller: 0, owner: 0, deadline: 0,
+    previous: 0, following: 0, tag: 0, kind: 0, action: 0, bad: false, expired: false, delayed_close: false, overflow: false,
+}
+struct Mailbox { head: usize, tail: usize, count: usize, used: usize, spare: usize, delayed: usize, active: usize, deferred: usize }
+const NO_MAIL: Mailbox = Mailbox { head: 0, tail: 0, count: 0, used: 0, spare: 0, delayed: 0, active: 0, deferred: 0 }
+static var BOXES: [Mailbox; MAX + 1] = [NO_MAIL; MAX + 1]
+static var REQUESTS: [Request; CAPACITY] = [UNUSED; CAPACITY]
+static var SERIAL: u64 = 0
+static var WAITING: u32 = 0
+
+// Only synchronously encoding an outgoing packet or decoding an incoming
+// result uses the shared scratch frame. Across a suspension, the packet
+// lives in its reserved slot. Larger payloads allocate storage on demand.
+static var QUEUE: [ipc.Frame; LOCAL_SLOTS + 1] = [ipc.EMPTY; LOCAL_SLOTS + 1]
+static var MAIL_PAYLOADS: Option<mem.Rows<u8>> = None
+// Deferred slots hold a ticket, not a packet. Keep the inline cache to
+// one mailbox per plugin, even with thousands of simultaneous tickets.
+const SMALL_LIMIT: usize = 192
+const SMALL_COUNT: usize = LOCAL_SLOTS + MAX * MAILBOX
+static var SMALL: [[u8; ..SMALL_LIMIT]; SMALL_COUNT] = [[]; SMALL_COUNT]
+
+fn small_index(k: usize) -> usize {
+    if k < LOCAL_SLOTS { return k }
+    let i = REQUESTS[k].owner
+    let index = k - first(i)
+    if index < MAILBOX { LOCAL_SLOTS + i * MAILBOX + index } else { SMALL_COUNT }
+}
+
+fn exchange_row(rows: &mut mem.Rows<u8>, k: usize, payload: &mut mem.Buffer<u8>) -> bool {
+    while mem.count(rows) <= k {
+        if mem.add_row(rows).is_err() { return false }
+    }
+    mem.swap_row(rows, k, payload)
+    true
+}
+
+fn swap_mail(k: usize, payload: &mut mem.Buffer<u8>) -> bool {
+    let old = MAIL_PAYLOADS
+    MAIL_PAYLOADS = None
+    var rows = match old { Some(r) => r, None => mem.rows<u8>() }
+    let ok = exchange_row(&mut rows, k, payload)
+    MAIL_PAYLOADS = Some(rows)
+    ok
+}
+
+fn save_packet(k: usize, data: &[u8]) -> bool {
+    let q = &mut REQUESTS[k]
+    let n = small_index(k)
+    if n < SMALL_COUNT && data.len() <= SMALL_LIMIT { SMALL[n].extend(data); return true }
+    var payload = mem.empty<u8>()
+    q.overflow = mem.try_extend(&mut payload, data).is_ok() && swap_mail(k, &mut payload)
+    let _ = mem.release(payload)
+    q.overflow
+}
+
+fn restore_packet(k: usize, f: &mut ipc.Frame) {
+    let q = &mut REQUESTS[k]
+    f.bad = false
+    if q.overflow {
+        var payload = mem.empty<u8>()
+        let _ = swap_mail(k, &mut payload)
+        f.end = mem.len(&payload)
+        let data = mem.values(&payload)
+        for j in 0..f.end { f.data[j] = data[j] }
+        let _ = mem.release(payload)
+        q.overflow = false
+    } else {
+        let n = small_index(k)
+        if n == SMALL_COUNT { f.end = 0; return }
+        f.end = SMALL[n].len()
+        for j in 0..f.end { f.data[j] = SMALL[n][j] }
+        SMALL[n].clear()
+    }
+}
+
+fn first(i: usize) -> usize {
+    if i == MAX { 0 } else { LOCAL_SLOTS + i * SLOTS }
+}
+
+fn available(i: usize) -> bool {
+    if i == MAX { return !CLOSING && LUA_OWNER != 0 }
+    PUBLISHED[i] && !stopping(i) && WANTED[i] == ATTEMPT[i] && WORKERS[i].state == State.Running
+}
+
+// Link pending requests in FIFO order. Cancellation removes an arbitrary
+// waiter in constant time. The spare list uses slot+1 so zero means empty.
+fn acquire(i: usize, who: u32, closing: bool = false) -> Option<usize> {
+    if !available(i) { return None }
+    let m = &mut BOXES[i]
+    // The final event for an already displayed menu must outlive a burst
+    // of unrelated observers. Hold later notifications behind that close.
+    let delayed = m.count >= MAILBOX || (who == 0 && m.delayed != 0)
+    if delayed && (!closing || m.delayed >= presentation.MAX_SCREENS) { return None }
+    var k = first(i) + m.used
+    if m.spare != 0 {
+        k = m.spare - 1
+        m.spare = REQUESTS[k].following
+    } else {
+        let limit = if i == MAX { LOCAL_SLOTS } else { SLOTS }
+        if m.used == limit { return None }
+        m.used += 1
+    }
+    SERIAL += 1
+    REQUESTS[k] = Request {
+        owner: i, serial: SERIAL, since: clock.monotonic_us(), state: Status.Pending, caller: who,
+        previous: m.tail, delayed_close: delayed, ..UNUSED,
+    }
+    if delayed { m.delayed += 1 }
+    if m.count == 0 { m.head = k } else { REQUESTS[m.tail].following = k }
+    m.count += 1
+    m.tail = k
+    Some(k)
+}
+
+fn submit(k: usize) -> bool {
+    let q = &mut REQUESTS[k]
+    let f = &QUEUE[k.min(LOCAL_SLOTS)]
+    q.tag = f.data[2]
+    q.kind = f.data[3]
+    q.bad = f.bad || (k >= LOCAL_SLOTS && !save_packet(k, &f.data[0..f.end]))
+    if q.bad { return false }
+    event.wake_set(if q.owner == MAX { LUA_OWNER } else { WORKERS[q.owner].task })
+    true
+}
+
+fn unlink(k: usize) {
+    let q = &REQUESTS[k]
+    let m = &mut BOXES[q.owner]
+    if m.head == k { m.head = q.following } else { REQUESTS[q.previous].following = q.following }
+    if m.tail == k { m.tail = q.previous } else { REQUESTS[q.following].previous = q.previous }
+    if q.delayed_close { m.delayed -= 1 }
+    m.count -= 1
+}
+
+fn discard_packet(k: usize) {
+    let q = &mut REQUESTS[k]
+    let n = small_index(k)
+    if n < SMALL_COUNT { SMALL[n].clear() }
+    if q.overflow {
+        var payload = mem.empty<u8>()
+        let _ = swap_mail(k, &mut payload)
+        let _ = mem.release(payload)
+    }
+    q.overflow = false
+}
+
+fn release(k: usize) {
+    record_request(k)
+    let q = &mut REQUESTS[k]
+    if q.state == Status.Pending { unlink(k) }
+    if held(q.state) { BOXES[q.owner].deferred -= 1 }
+    discard_packet(k)
+    q.state = Status.Free
+    let m = &mut BOXES[q.owner]
+    q.following = m.spare
+    m.spare = k + 1
+}
+
+fn next(i: usize) -> Option<usize> {
+    while BOXES[i].count != 0 {
+        let k = BOXES[i].head
+        let q = &mut REQUESTS[k]
+        if q.caller == 0 || (q.deadline -% event.now()) as i32 > 0 { return Some(k) }
+        // The worker may wake before the caller's deadline timer. Skip
+        // expired calls in either order to avoid running stale actions.
+        q.expired = true
+        deliver(k, REJECT)
+    }
+    None
+}
+
+fn activate_slot(k: usize) {
+    unlink(k)
+    REQUESTS[k].state = Status.Active
+    BOXES[REQUESTS[k].owner].active = k + 1
+}
+
+fn copy(i: usize, k: usize) {
+    activate_slot(k)
+    restore_packet(k, tx(i))
+}
+
+fn response_frame(k: usize) -> usize {
+    if k < LOCAL_SLOTS { return k }
+    restore_packet(k, &mut QUEUE[LOCAL_SLOTS])
+    LOCAL_SLOTS
+}
+
+fn read_answer(k: usize) -> Decision {
+    var d = Decision { action: REQUESTS[k].action, value: [] }
+    if REQUESTS[k].state == Status.Done && !large(d.action) {
+        restore_packet(k, &mut QUEUE[LOCAL_SLOTS])
+        d.value.extend(&QUEUE[LOCAL_SLOTS].data[0..QUEUE[LOCAL_SLOTS].end])
+    }
+    d
+}

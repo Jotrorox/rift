@@ -7,7 +7,6 @@ use fmt
 use hal.host.Errno
 use lua
 use hal.timer
-use os.env
 use os.file
 use os.sys
 use outbound
@@ -25,7 +24,7 @@ fn credential<N: usize>(name: &[u8], dest: &mut [u8; ..N]) -> bool {
     if name.len() == 0 || name.len() > 255 || str.is_digit(name[0]) { return false }
     for c in name { if !str.is_alnum(c) && c != b'_' { return false } }
     var buf: [u8; N + 1] = [0; N + 1]
-    let n = env.get(name, &mut buf).unwrap_or(0)
+    let n = config.credential(name, &mut buf).unwrap_or(0)
     if n == 0 || n > N { return false }
     for c in buf[0..n] { if c < 33 || c > 126 { return false } }
     dest.extend(&buf[0..n])

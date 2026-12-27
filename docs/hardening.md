@@ -66,7 +66,7 @@ login_rate_limit = { per_ip_per_second = 5, per_ip_burst = 10 },
 | `idle_timeout_ms` | 0 | Maximum idle time in play. Zero disables this deadline |
 | `buffer_size` | 32,768 | Starting receive buffer size, from 1,024 to 1,048,576 bytes |
 
-The three connection and player limits each accept 1–16,384. Each live
+The three connection and player limits each accept 1–32,768. Each live
 session may wait on two sockets. Rift stages up to 1,024 transfer logins
 concurrently and keeps 1,024 I/O operations available for other work.
 Additional transfers wait while the player's current server stays live.
@@ -75,8 +75,10 @@ connections, listeners, logs, and any local services.
 Use [`cluster.max_players`](clustering.md) to set a separate admission
 budget across several proxies. A process still enforces its own limits.
 
-Either rate limit can be a table or a boolean. Omitting it disables that bucket.
-Setting it to `true` uses the values shown for `rate_limit` above.
+Either rate limit can be a table or a boolean. Rift enables the connection
+bucket by default when a script or plugin handles routing, handshakes or
+status. Otherwise it starts disabled. The login bucket is opt-in. Set
+`rate_limit = false` to opt out or `true` to use the values shown above.
 `max_ips` bounds per-address history independently of live connection
 counts. Monitor rejection, authentication and queue metrics as you tune
 the numbers.
@@ -100,6 +102,24 @@ network prefixes with zero host bits. When `listeners` is omitted, every
 Minecraft listener requires a header. A malformed or missing header
 closes the connection. For a trusted PROXY address, admission and
 forwarding use the reported client address.
+
+## Protect process credentials
+
+On Linux, Rift clears the process dumpable flag at startup, before reading
+credentials. The database worker, component worker and bundled LuaJIT
+interpreter apply the same protection after launch. This disables core
+dumps and restricts other processes under the same account from reading
+memory and sensitive files such as
+`/proc/PID/environ`. A failure to apply the flag produces a warning.
+For a debugging session that needs a dump of the proxy, start it with
+`RIFT_DUMPABLE=1`. Remove that setting and restart after debugging.
+Treat any resulting dump as a copy of the service credentials.
+
+Rift filters the [managed process environment](managed-servers.md).
+A host variable used for a proxy credential stays excluded from automatic
+inheritance through later reloads. A process using the same account can
+still signal Rift or change writable files. Use separate service accounts
+and filesystem permissions to isolate untrusted workloads.
 
 ## Protect state and extensions
 

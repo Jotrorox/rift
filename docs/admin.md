@@ -120,9 +120,22 @@ Prefix each command with `rift admin`. The same table lists the permission names
 accepted by `admin.permissions`, `web.permissions` and named web operators.
 An explicit list grants only its entries. Use `{ "read" }` for observation.
 
+The table describes the local admin listener. Web accounts have these
+additional rules, enforced on both HTTP resources and command entry.
+
+- Unscoped `read` can inspect the cluster overview. Membership, the dedicated
+  remote roster and control commands require `cluster`.
+- `perms` allows inspection, including compiled subjects and POST traces.
+  Web edits, synchronization and permission commands that modify the store
+  require `config`. That grant also allows permission inspection.
+- `deploy` allows viewing revision metadata. Viewing archived Lua requires
+  `config`, and web rollback requires both `config` and `deploy`.
+- `extensions` allows authenticated [Lua web routes](http.md#lua-web-extensions)
+  under `/ext`. Registered plugin HTTP routes under `/api/plugins` use `http`.
+
 | Permission | Commands | Effect |
 | --- | --- | --- |
-| `read` | `status`, `players`, `metrics`, `metrics json` | Inspect listeners, routes, backend health, players and counters |
+| `read` | `status`, `players [OFFSET [LIMIT]]`, `metrics`, `metrics json` | Inspect listeners, routes, backend health, players and counters |
 | `read` or `plugins` | `plugins`, `plugins status NAME` | List plugins, commands and HTTP routes or inspect one persistent worker |
 | `logs` or `plugins` | `plugins logs NAME` | Read the worker's most recent diagnostic output |
 | `plugins` | `plugins restart NAME` | Restart one persistent Wasm or LuaJIT worker, including recovery after a failure |
@@ -133,7 +146,7 @@ An explicit list grants only its entries. Use `{ "read" }` for observation.
 | `maintenance` | `maintenance on`, `maintenance off` | Pause or resume new player logins on this proxy |
 | `drain` | `drain SERVER on`, `drain SERVER off` | Stop or resume new attachments to a backend |
 | `transfer` | `transfer PLAYER SERVER` | Queue a move to an available backend |
-| `console` | `message PLAYER TEXT`, `broadcast TEXT`, `kick PLAYER REASON` | Send a message, broadcast locally or disconnect a player |
+| `console` | `message PLAYER TEXT`, `broadcast TEXT`, `kick PLAYER REASON` | Send a message, broadcast across connected peers or disconnect a player |
 | `servers` | `start SERVER`, `stop SERVER`, `restart SERVER` | Control a configured managed process |
 | `servers` | `sync SOURCE`, `download TEMPLATE [refresh]` | Queue a Git sync, cache check or software refresh on this host |
 | `servers` | `create GROUP [PEER]`, `remove INSTANCE`, `group start GROUP [PEER]`, `group stop GROUP [PEER]` | Manage instances and pause or resume a service group. Use the optional peer to select one [distributed group host](managed-peers.md#control-a-distributed-group). |
@@ -165,7 +178,15 @@ An explicit list grants only its entries. Use `{ "read" }` for observation.
 | `console` | `language PLAYER LOCALE`, `language PLAYER default` | Set a preferred language or restore the client locale |
 | `shutdown` | `shutdown`, `shutdown all` | Shut down this proxy gracefully. Add `all` to also stop games kept alive by its local keepers. |
 
-Player targets accept a name, a dashed UUID or a connection ID prefixed with
+The ordinary player commands work across connected cluster peers.
+`players` lists joined sessions with their owning `peer` and visibility
+rule. It includes hidden players on servers in the operator's scope.
+Use the returned `next_offset` to continue a long list. The offset starts
+at zero and counts matching players. A transfer requires access to both
+the current server and destination. Commands for a remote player wait
+up to four seconds for the owning peer to acknowledge the action.
+
+Player targets accept a name, a UUID with or without dashes or a connection ID prefixed with
 `#`. Quote connection IDs in a shell, for example `./rift admin transfer '#4' games`.
 Names take precedence over bare numeric IDs. Messages and kick reasons have a
 2,048-byte limit. Commands fit on one UTF-8 line of at most 8,192 bytes.
@@ -176,18 +197,20 @@ stay connected. To take a managed server down, drain it, wait for players and
 pending reservations to leave, then stop it. After starting it again, verify
 its state before ending the drain.
 
-Local maintenance and drain commands change in-memory state. A successful
-configuration reload reapplies the Lua `maintenance` and `draining` settings.
+Local maintenance and drain commands override the Lua settings until the
+process restarts. Both `on` and `off` survive a configuration reload. Settings
+without an override follow the new configuration.
 Cluster-wide controls, where configured, use the `cluster` command and grant.
 
 ## Manage hosts and games
 
 In **Managed servers**, inspect processes, groups and their hosts.
-`stop arena` acts on the first instance. `group stop arena` pauses the whole
+`stop arena-2` acts on that instance. `group stop arena` pauses the whole
 group and drains occupied instances. Choose **Development** to limit a group
 to developers, then **Go active** to restore normal access and scaling.
-Use **Console** on the owner for game commands and **Follow logs** for
-recent process output.
+Use **Console** on the owner or an [authorized controller](managed-peers.md#read-logs-and-send-console-commands)
+for game commands and **Follow logs** for recent process output.
+The `console` and `logs` grants are independent.
 
 On a controller, open **Host scheduling** with an unscoped `servers` grant.
 
@@ -240,12 +263,29 @@ backup repositories outside these directories.
 
 ## Inspect and edit player permissions
 
-The `perms` grant gives console access to the
-[player permission store](permissions.md). In **Permissions**, inspect
-groups, users, direct nodes, promotion tracks, destination rules and recent
-changes. **Connected backends** shows each client's revision. **Force sync**
-requests fresh snapshots. **Registered permissions** lists the nodes
-advertised by backend plugins.
+Use `perms` for local console access to the
+[player permission store](permissions.md). The web dashboard allows
+inspection with `perms` and editing with `config`.
+
+- **Group inheritance** places each group under its heaviest parent.
+  Select a group to view all parents and direct nodes. Choose **New node**
+  or **Edit node** to set a permission, parent, prefix, suffix or metadata.
+  Enter contexts such as `server=lobby, region=spawn` and an optional expiry
+  such as `7d` or an ISO date. A context change moves the existing node.
+- **Promotion tracks** lists groups lowest first. Use **Up** and **Down**
+  to change the order. The server checks the displayed revision on each edit.
+- **Players** searches by name, UUID or group. Select **Inspect** or enter a
+  name or UUID in **Compiled subject**. Enter contexts and an optional node
+  to see effective groups, prefix, suffix, metadata, source ranks, the winning
+  assignment and why competing assignments lost. Use **Membership** to set
+  a primary group or promote and demote a player.
+- **Registered permissions** filters by node, plugin or backend. Select a
+  node to find direct assignments. **Connected backends** shows each client's
+  revision. **Force sync** requests fresh snapshots.
+- **Recent changes** filters by actor, subject and revision. Choose
+  **Compare** to inspect changes before and after the edit.
+
+For batches or edits that need a preview, use the following workflow.
 
 1. Under **Edit permissions**, choose a grant or denial, removal, parent
    group or new group. Enter the subject and optional contexts such as
@@ -442,9 +482,15 @@ the [configuration rollback](#edit-or-restore-a-configuration) workflow.
 
 ## Records on disk
 
-Enabling `admin` or `web` creates a private directory beside the configuration.
-For `rift.lua` the directory is `rift.lua.records/`. Keep its contents private
-and include them in your backup policy. The directory holds up to 16 distinct
+Rift uses a private directory beside the configuration. For `rift.lua` the
+directory is `rift.lua.records/`. A running proxy holds an advisory lock
+on `running`. The `deployment` file records settings and endpoint digests
+and a summary of cluster health for [strict checks](install.md#check-a-deployment).
+These records are optional on a read-only host with both operator services
+disabled. The lock is released when the process exits.
+
+Enabling `admin` or `web` requires access to this directory. Keep its contents
+private and include them in your backup policy. It holds up to 16 distinct
 previous Lua sources named by digest. Rift checks the digest before displaying
 or restoring an archived source. The archive covers the main file only. Keep
 separate backups of plugins, permission data, managed servers and certificates.
@@ -456,6 +502,11 @@ applicable and the HTTP result for operator actions, plugin requests, file
 mutations, configuration edits and source views. Plugin events identify
 the command or route ID. The log omits tokens, command arguments, HTTP
 paths and queries, message bodies, console input and Lua source.
+A burst of unauthenticated web requests records at most one anonymous
+401 event per minute on each proxy. The unrestricted audit response includes
+`unrecorded_denials` when additional attempts have been suppressed since
+startup.
+
 The log rolls to `audit.previous.jsonl` at 1 MiB. On a standalone proxy the
 API returns complete records from the last 64 KiB of the current file.
 With [durable cluster state](clustering.md#enable-durable-state), `audit`

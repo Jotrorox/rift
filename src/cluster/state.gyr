@@ -4,7 +4,8 @@ use bus
 use bytes
 use config
 use control
-use permissions
+use managed
+use policy
 use str
 use str.utf8
 
@@ -14,7 +15,7 @@ const CHANGE: usize = VALUE + 69
 const ASSIGN: u8 = 1
 const ACCESS: u8 = 2
 const ADMISSION: u8 = 3
-const VERSION: [u8] = "RCS9"
+const VERSION: [u8] = "RCSA"
 static var COMPACT_NOW: bool = false
 struct Entry { key: [u8; ..64], value: [u8; ..VALUE] }
 // The committed vectors are reconstructed together on snapshot install.
@@ -48,11 +49,19 @@ fn state_json(out: &mut [u8; >..]) {
     out.push(b'}')
 }
 
+fn cordon_generation(value: &[u8]) -> Option<u64> {
+    if equal_bytes(value, "on") || equal_bytes(value, "off") { return Some(0) }
+    let (state, raw) = match str.split_once(value, b':') { Some(v) => v, None => return None }
+    if !equal_bytes(state, "on") && !equal_bytes(state, "off") { return None }
+    let id = str.parse_u64(raw).unwrap_or(0)
+    if id == 0 { None } else { Some(id) }
+}
+
 fn valid_change(key: &[u8], value: &[u8]) -> bool {
     if !bus.valid_name(key) || !utf8.valid(value) || value.len() > VALUE { return false }
     if str.starts_with(key, "control.") {
-        if !equal_bytes(key, "control.maintenance") && !(str.starts_with(key, "control.cordon.") && key.len() > 15) { return false }
-        if !equal_bytes(value, "on") && !equal_bytes(value, "off") { return false }
+        if equal_bytes(key, "control.maintenance") { return equal_bytes(value, "on") || equal_bytes(value, "off") }
+        return str.starts_with(key, "control.cordon.") && key.len() > 15 && cordon_generation(value).is_some()
     }
     true
 }
@@ -91,10 +100,25 @@ fn enqueue(key: &[u8], value: &[u8]) -> bool {
 }
 
 fn restore_control(key: &[u8], value: &[u8]) {
-    let enabled = equal_bytes(value, "on")
+    let enabled = equal_bytes(value, "on") || str.starts_with(value, "on:")
     if equal_bytes(key, "control.maintenance") { control.MAINTENANCE = enabled }
     if str.starts_with(key, "control.cordon.") {
-        if let Some(i) = config.backend(&key[15..key.len()]) { control.cordon(i, enabled) }
+        if let Some(i) = config.backend_slot(&key[15..key.len()]) {
+            let id = cordon_generation(value).unwrap_or(0)
+            if id == 0 || id == managed.instance_id(i) { control.cordon(i, enabled, false) }
+        }
+    }
+}
+
+// Snapshot replay precedes recovery of the owners' instance numbers.
+// Reconcile only the affected slot as each newer identity becomes known.
+pub fn rebind_cordon(i: usize) {
+    var key: [u8; ..64] = []
+    key.extend("control.cordon.")
+    key.extend(&config.BACKENDS[i].name)
+    if let Some(value) = get(&key) {
+        control.restore_drain(i, policy.CURRENT.draining[i])
+        restore_control(&key, value)
     }
 }
 
@@ -109,6 +133,12 @@ fn update(key: &[u8], value: &[u8]) {
             if at < IMAGE.entries.len() { IMAGE.entries[at] = last }
         }
         return
+    }
+    if at < IMAGE.entries.len() && str.starts_with(key, "control.cordon.") {
+        // Compare only replicated numbers. Peers can learn about a new
+        // occupant at different times while the log must stay identical.
+        let id = cordon_generation(value).unwrap_or(0)
+        if id != 0 && id < cordon_generation(&IMAGE.entries[at].value).unwrap_or(0) { return }
     }
     if at == IMAGE.entries.len() {
         // Simultaneous proposals can fill the last free slot. All replicas
@@ -137,12 +167,7 @@ fn apply_change(data: &[u8], index: u64) -> Result<(), bytes.Error> {
             if !valid_change(key, value) || !r.is_done() { return Err(bytes.Error.Tag) }
             update(key, value)
         }
-        ACCESS => {
-            let base = r.read_u64be()?
-            if base != permissions.revision() || !restore_permissions(r.rest()) ||
-                permissions.revision() != base + 1 { return Err(bytes.Error.Tag) }
-            COMPACT_NOW = true
-        }
+        ACCESS => return apply_permission(&mut r),
         DEPLOY => return apply_deployment(r.rest(), index),
         BACKUP_BARRIER => return apply_barrier(r.rest(), index),
         EXPIRE_OWNER => return apply_expiry(&mut r),
@@ -176,7 +201,9 @@ fn read_payload(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error>
         update(key, value)
     }
     let size = r.read_u32be()? as usize
-    if size != 0 && !restore_permissions(r.read_bytes(size)?) { return Err(bytes.Error.Tag) }
+    let image = r.read_bytes(size)?
+    if !portable && LIVE.permissions { read_permission_prefix(r)? }
+    if size != 0 && !restore_permissions(image) { return Err(bytes.Error.Tag) }
     if !portable && coordinated() { restore_admission(r)? }
     if LIVE.configuration { restore_deployment(r)? }
     restore_leases(r)?
@@ -205,9 +232,11 @@ fn write_payload(buf: &mut [u8; >..], portable: bool) {
         bus.put_string(buf, &IMAGE.entries[i].value)
     }
     var size: [u8; 4] = [0; 4]
+    initial_permission_image()
     bytes.set_u32be(&mut size, 0, IMAGE.permissions.len() as u32)
     buf.extend(&size)
     buf.extend(&IMAGE.permissions)
+    if !portable && LIVE.permissions { write_permission_prefix(buf) }
     if !portable && coordinated() { admission_image(buf) }
     if LIVE.configuration { put_deployment(buf) }
     if portable {

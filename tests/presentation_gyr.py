@@ -448,6 +448,7 @@ rift.on("dialog",function(p)
     assert(rift.players.message(p.uuid, "reply:"..v.name..":"..v.mode..":"..tostring(v.ready)..":"..v.speed..":"..p.payload.token))
 end)
 return {
+    authentication={allow_offline_hooks=true}, translation={detect=false}, rate_limit=false,
     listeners={public="127.0.0.1:0"},
     backends={lobby="127.0.0.1:%d", arena="127.0.0.1:%d"},
     routes={public={["*"]="lobby",["arena.test"]="arena"}},

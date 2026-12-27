@@ -9,6 +9,26 @@ import unittest
 import zipfile
 
 from scripts import release
+from scripts.package import check_executable
+
+
+class PackageTests(unittest.TestCase):
+    def test_only_production_session_verifier_can_ship(self):
+        # Give both variants the same accepted architecture and release name.
+        header = b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00"
+        production = b"RIFT_TEST_SESSION_URL requires the session-test build"
+        fixture = b"A local test server will verify logins"
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "rift"
+            binary.write_bytes(header + production)
+            check_executable(binary, "linux-x86_64", "rift")
+            for content in (fixture, production + fixture):
+                binary.write_bytes(header + content)
+                with self.assertRaisesRegex(ValueError, "session-test build"):
+                    check_executable(binary, "linux-x86_64", "rift")
+            binary.write_bytes(header)
+            with self.assertRaisesRegex(ValueError, "missing production session verifier"):
+                check_executable(binary, "linux-x86_64", "rift")
 
 
 class ReleaseTests(unittest.TestCase):

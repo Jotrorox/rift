@@ -74,11 +74,11 @@ pub fn tab_list(slot: usize, header: &[u8], footer: &[u8]) -> bool {
 }
 
 fn visible(viewer: &players.Player, name: &[u8], server: &[u8]) -> bool {
-    !permissions.has_visibility() || permissions.visible(&viewer.name, &config.BACKENDS[viewer.backend].name, name, server)
+    !permissions.has_visibility() || permissions.visible(&viewer.name, config.instance(viewer.backend), name, server)
 }
 
 fn counts(viewer: &players.Player) -> (usize, usize) {
-    let backend = &config.BACKENDS[viewer.backend].name
+    let backend = config.instance(viewer.backend)
     if !permissions.has_visibility() && !cluster.restricted_rows() {
         return (players.count(config.NONE) + cluster.count(), players.count(viewer.backend) + cluster.remote_count(backend))
     }
@@ -86,7 +86,7 @@ fn counts(viewer: &players.Player) -> (usize, usize) {
     var here: usize = 0
     for i in 0..players.limit() {
         let p = &players.SLOTS[i]
-        if !p.joined || !visible(viewer, &p.name, &config.BACKENDS[p.backend].name) { continue }
+        if !p.joined || !visible(viewer, &p.name, config.instance(p.backend)) { continue }
         total += 1
         if p.backend == viewer.backend { here += 1 }
     }
@@ -101,7 +101,7 @@ fn counts(viewer: &players.Player) -> (usize, usize) {
 }
 
 fn tab_line(out: &mut [u8; >..], p: &players.Player, source: &[u8], total: usize, here: usize) {
-    let server = &config.BACKENDS[p.backend].name
+    let server = config.instance(p.backend)
     var value: [u8; >..] = []
     var i: usize = 0
     while i < source.len() {
@@ -160,8 +160,9 @@ fn update_header(slot: usize, c: &mut link.Link, force: bool) -> Result<(), link
     Ok(())
 }
 
-fn make_name(out: &mut [u8; >..], name: &[u8], server: &[u8], cfg: &Settings) -> i32 {
-    let rank = permissions.tab_name(name, server)
+fn make_name(out: &mut [u8; >..], name: &[u8], server: &[u8], profile_slot: usize, cfg: &Settings) -> i32 {
+    let from_peer: Option<permissions.TabName> = if profile_slot < players.MAX { None } else { cluster.remote_rank(profile_slot - players.MAX) }
+    let rank = match from_peer { Some(value) => value, None => permissions.tab_name(name, server) }
     let format = view(cfg, cfg.tabs.format)
     if format.len() == 0 && rank.prefix.len() == 0 && rank.suffix.len() == 0 { return 0 }
     out.extend("legacy:")
@@ -249,12 +250,12 @@ fn shared_group(cfg: &Settings, a: usize, b: usize) -> bool {
     false
 }
 
-fn sync_entry(slot: usize, c: &mut link.Link, uuid: &[u8; 16], name: &[u8], server: &[u8], profile_slot: usize, elsewhere: bool) -> Result<(), link.Fault> {
+fn sync_entry(slot: usize, c: &mut link.Link, uuid: &[u8; 16], name: &[u8], server: &[u8], profile_slot: usize, connection: u64, elsewhere: bool) -> Result<(), link.Fault> {
     let viewer = &players.SLOTS[slot]
     let cfg = &CONFIGS[CURRENT]
-    if !elsewhere && !cfg.tabs.all || profile_slot != config.NONE && !visible(viewer, name, server) { return Ok(()) }
+    if !elsewhere && !cfg.tabs.all || profile_slot < players.MAX && !visible(viewer, name, server) { return Ok(()) }
     var id = find_record(slot, uuid, false)
-    let add = id == 0
+    var add = id == 0
     if add {
         if !elsewhere { return Ok(()) }
         id = find_record(slot, uuid, true)
@@ -264,14 +265,23 @@ fn sync_entry(slot: usize, c: &mut link.Link, uuid: &[u8; 16], name: &[u8], serv
     let e = &mut RECORDS[id as usize - 1]
     if e.seen == CYCLE || e.remote && !elsewhere || !e.remote && !cfg.tabs.all { return Ok(()) }
     e.seen = CYCLE
+    // A logout and new login can coalesce into a single roster snapshot.
+    // Refresh the profile even when the account UUID and display survived.
+    if e.remote && !add && e.connection != connection {
+        removals(c, viewer.protocol, uuid)?
+        add = true
+    }
+    e.connection = connection
     var display: [u8; >..] = []
-    let weight = make_name(&mut display, name, server, cfg)
+    let weight = make_name(&mut display, name, server, profile_slot, cfg)
     let order: u64 = if viewer.protocol >= 768 { (weight as u32 as u64) << 1 } else { 0 }
     let hash: u64 = if display.len() == 0 { 0 } else { (str.hash(&display) ^ order) | 1 }
     if add || e.display != hash {
         // Only new entries carry a profile. Avoid reading skin data for
         // every viewer on a display-only refresh.
-        let props: &[u8] = if add { players.properties(profile_slot) } else { "" }
+        let props: &[u8] = if !add { "" } else if profile_slot < players.MAX {
+            players.properties(profile_slot)
+        } else { cluster.remote_properties(profile_slot - players.MAX) }
         update_player(c, viewer, name, props, uuid, add, &display, weight)?
         e.display = hash
     }
@@ -289,17 +299,17 @@ fn sync_roster(slot: usize, c: &mut link.Link) -> Result<(), link.Fault> {
             let p = &players.SLOTS[i]
             if !p.joined { continue }
             let elsewhere = p.backend != viewer.backend && (cfg.tabs.network || shared_group(cfg, viewer.backend, p.backend))
-            sync_entry(slot, c, &p.uuid, &p.name, &config.BACKENDS[p.backend].name, i, elsewhere)?
+            sync_entry(slot, c, &p.uuid, &p.name, config.instance(p.backend), i, p.id, elsewhere)?
         }
         for i in 0..cluster.count() {
             if let Some(p) = cluster.remote(i) {
-                if !cluster.remote_visible(&p, &viewer.name, &config.BACKENDS[viewer.backend].name) { continue }
-                let same = equal(&p.backend, &config.BACKENDS[viewer.backend].name)
+                if !cluster.remote_visible(&p, &viewer.name, config.instance(viewer.backend)) { continue }
+                let same = equal(&p.backend, config.instance(viewer.backend))
                 var elsewhere = !same && cfg.tabs.network
                 if !same && cfg.tabs.group {
                     if let Some(at) = config.backend(&p.backend) { elsewhere = shared_group(cfg, viewer.backend, at) }
                 }
-                sync_entry(slot, c, &p.uuid, &p.name, &p.backend, config.NONE, elsewhere)?
+                sync_entry(slot, c, &p.uuid, &p.name, &p.backend, players.MAX + i, p.id, elsewhere)?
             }
         }
     }

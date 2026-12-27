@@ -213,10 +213,37 @@ pub fn record_service(actor: &[u8], operation: &[u8], target: &[u8], status: u16
     }
 }
 
+// A burst of failed logins must not force a disk write and a replicated
+// event for every request. Never retain the supplied token or any headers.
+static var NEXT_LOGIN_EVENT: u64 = 0
+static var UNRECORDED_DENIALS: u64 = 0
+
+fn denied_login() {
+    let now = clock.monotonic_us()
+    if now < NEXT_LOGIN_EVENT { UNRECORDED_DENIALS += 1; return }
+    NEXT_LOGIN_EVENT = now + 60000000
+    record_service("anonymous", "authentication", "", 401)
+}
+
+fn audit_start(out: &mut [u8; >..], actor: &[u8]) {
+    out.push(b'{')
+    if actor.len() == 0 && UNRECORDED_DENIALS != 0 {
+        out.extend("\"unrecorded_denials\":")
+        str.push_u64(out, UNRECORDED_DENIALS)
+        out.push(b',')
+    }
+    out.extend("\"events\":")
+}
+
 fn audit_json(out: &mut [u8; >..], actor: &[u8] = "") -> u16 {
-    if cluster.persistent() { cluster.audit_json(out, actor); return 200 }
+    if cluster.persistent() {
+        audit_start(out, actor)
+        cluster.audit_array(out, actor)
+        out.push(b'}')
+        return 200
+    }
     let path = location("audit.jsonl")
-    if !file.exists(&path) { out.extend("{\"events\":[]}"); return 200 }
+    if !file.exists(&path) { audit_start(out, actor); out.extend("[]}"); return 200 }
     let info = match file.lstat(&path) { Ok(s) => s, Err(_) => return error(out, 503, "Cannot read the audit log.") }
     if info.kind != file.Kind.File { return error(out, 503, "Cannot read the audit log.") }
     let f = match file.open(&path) { Ok(f) => f, Err(_) => return error(out, 503, "Cannot read the audit log.") }
@@ -226,7 +253,8 @@ fn audit_json(out: &mut [u8; >..], actor: &[u8] = "") -> u16 {
     let read = file.read_exact_at(&f, &mut buf[0..n], size - n as u64)
     let _ = file.close(f)
     if read.is_err() { return error(out, 503, "Cannot read the audit log.") }
-    out.extend("{\"events\":[")
+    audit_start(out, actor)
+    out.push(b'[')
     var start: usize = 0
     var first = true
     for i in 0..n {
@@ -288,6 +316,9 @@ async fn edit_config(tag: &[u8], body: &mut mem.Buffer<u8>, dry_run: bool, rollb
     if SAVING || config.PENDING || config.RESTARTING_COMPONENT {
         return fail(reply, 409, "Another configuration update is in progress.")
     }
+    if !dry_run && cluster.pending_restart() {
+        return fail(reply, 409, "Restart this peer before saving again, or deploy an edited file with reload.")
+    }
     if !utf8.valid(mem.values(body)) { return fail(reply, 400, "The source must use UTF-8.") }
     var staged: Option<Revision> = None
     if !dry_run {
@@ -301,6 +332,11 @@ async fn edit_config(tag: &[u8], body: &mut mem.Buffer<u8>, dry_run: bool, rollb
         if ok { retain(snapshot, true) } else if !known_revision(&snapshot.id) { let _ = file.remove(&source_path(&snapshot.id)) }
     }
     if !ok { return rejected_config(reply) }
+    if !dry_run && cluster.pending_restart() {
+        let staged_reply = fmt.text(n = 360, "{{\"revision\":\"{}\",\"generation\":{},\"applied\":false,\"pending_restart\":true,\"message\":\"{}\"}}", &hash(mem.values(body)), config.REVISION, &cluster.restart_message())
+        if mem.try_extend(reply, staged_reply.bytes()).is_err() { return 503 }
+        return 202
+    }
     let response = fmt.text(n = 150, "{{\"revision\":\"{}\",\"generation\":{},\"applied\":{}}}", &hash(mem.values(body)), config.REVISION, !dry_run)
     if mem.try_extend(reply, response.bytes()).is_err() { return 503 }
     200

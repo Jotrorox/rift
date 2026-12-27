@@ -1,11 +1,9 @@
 // The forwarding payload already carries the authenticated properties in
 // order. Reframe it for the private pipe without using backend login data.
 use component_io as ipc
-use players
 use wire
 
-fn write_properties(f: &mut ipc.Frame, j: usize) {
-    let data = players.properties(j)
+fn write_properties(f: &mut ipc.Frame, data: &[u8]) {
     if data.len() == 0 { ipc.put(f, 0); return }
     var r = wire.reader()
     let count = wire.varint(data, &mut r)

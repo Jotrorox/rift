@@ -42,12 +42,18 @@ fn record(kind: EffectKind, old: usize, new: usize, previous: usize, destination
     if destination != NO { AFFECTED[destination] = true } else if previous != NO { REMOVED[previous] = true }
 }
 
+// Shared scratch keeps large imports off the command and session stacks.
+static var OWNER_MAP: [usize; OWNERS] = [0; OWNERS]
+static var PAIRED: [bool; OWNERS] = [false; OWNERS]
+
 fn collect_effects(old: &State, next: &State) {
     EFFECTS.clear()
     REMOVED = [false; OWNERS]
     AFFECTED = [false; OWNERS]
-    var owners: [usize; OWNERS] = [NO; OWNERS]
-    var paired: [bool; OWNERS] = [false; OWNERS]
+    // Every old group and user gets a mapping before it is read.
+    let owners = &mut OWNER_MAP
+    PAIRED = [false; OWNERS]
+    let paired = &mut PAIRED
     for i in 0..old.groups.len() {
         let j = group(next, &old.groups[i].name)
         owners[i] = j
@@ -85,11 +91,7 @@ fn collect_effects(old: &State, next: &State) {
     for i in 0..next.tracks.len() {
         if track(old, &next.tracks[i].name) == NO { record(EffectKind.Track, NO, i, NO, NO) }
     }
-    SLOTS = [0; SLOT_BUCKETS]
-    for i in 0..next.nodes.len() {
-        let n = &next.nodes[i]
-        SLOTS[slot_bucket(next, n, n.owner)] = (i + 1) as u16
-    }
+    build_slots(next)
     var seen: [bool; NODES] = [false; NODES]
     for i in 0..old.nodes.len() {
         let n = &old.nodes[i]

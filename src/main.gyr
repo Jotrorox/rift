@@ -19,6 +19,7 @@ use os
 use os.clock
 use os.file
 use policy
+use process_guard
 use plugins
 use queue
 use script
@@ -57,6 +58,13 @@ async fn watch() {
 async fn supervise() {
     while !control.DRAINING {
         if control.SIGNALS.load() != 0 { control.stop(); break }
+        if control.RELOAD.swap(false) && config.PATH.len() != 0 && !config.request_reload() {
+            // A simultaneous save or worker restart owns the standby VM.
+            // Keep the request until the configuration can be read again.
+            control.RELOAD.store(true)
+            await timer.after(25.ms())
+            continue
+        }
         await event.pending()
     }
     let until = clock.monotonic_us() + policy.CURRENT.shutdown_ms as u64 * 1000
@@ -76,24 +84,40 @@ async fn supervise() {
 }
 
 async fn main() {
+    process_guard.harden(true)
     if managed.keeper_mode() { os.exit(await managed.keeper()) }
-    let args = cli.parse()
+    var args = cli.parse()
+    if let cli.Action.Dev = args.action { if !await cli.development(&mut args) { cli.exit(1) } }
     if let cli.Action.Admin = args.action { os.exit(await admin.cli()) }
-    if !logger.init() { os.exit(1) }
+    if !logger.init() { cli.exit(1) }
     control.STARTED = clock.realtime_ns() / 1000000000
     if args.path.len() != 0 {
-        if !file.is_file(&args.path) {
-            fmt.eprintln("rift: error: cannot open {}. Run 'rift init' to create a configuration.", &args.path)
-            os.exit(1)
+        if let cli.Action.Start = args.action {
+            if !await cluster.prepare_start(&args.path, args.adopt, &args.seed) { cli.exit(1) }
         }
-        if let cli.Action.Check = args.action { script.CHECK_ONLY = true; database.CHECK_ONLY = true }
+        if !cluster.using_deployment() && !file.is_file(&args.path) {
+            fmt.eprintln("rift: error: cannot open {}. Run 'rift init' to create a configuration.", &args.path)
+            cli.exit(1)
+        }
+        if let cli.Action.Seed = args.action {
+            config.SEEDING = true
+            script.CHECK_ONLY = true
+            database.CHECK_ONLY = true
+            cluster.restoring_archive()
+        }
+        if let cli.Action.Check = args.action { script.CHECK_ONLY = true; database.CHECK_ONLY = true; database.STRICT = args.strict }
         if let cli.Action.Recover(plan) = args.action {
             script.CHECK_ONLY = true
             database.CHECK_ONLY = true
             if plan.archive.len() != 0 { cluster.restoring_archive() }
         }
         spawn script.run(args.path)
-        if !await script.configured() { database.shutdown(); os.exit(1) }
+        if !await script.configured() { database.shutdown(); cli.exit(1) }
+        if let cli.Action.Seed = args.action {
+            let ok = await cluster.seed_instance()
+            database.shutdown()
+            cli.exit(if ok { 0 } else { 1 })
+        }
         if let cli.Action.Recover(plan) = args.action {
             database.shutdown()
             if plan.archive.len() != 0 {
@@ -102,13 +126,14 @@ async fn main() {
             os.exit(if cluster.recover(&plan.destination, &plan.group) { 0 } else { 1 })
         }
         if let cli.Action.Check = args.action {
-            if config.ONLINE && !auth.configure() { database.shutdown(); os.exit(1) }
-            if !database.finish_check() { os.exit(1) }
+            if config.ONLINE && !auth.configure() { database.shutdown(); cli.exit(1) }
+            if args.strict && !cli.strict_check() { database.shutdown(); cli.exit(1) }
+            if !database.finish_check() { cli.exit(1) }
             fmt.println("rift: configuration valid ({} listeners, {} backends)", config.NLISTENERS, config.NBACKENDS)
             os.exit(0)
         }
         if config.ONLINE && !cluster.is_witness() {
-            if !auth.prepare() { database.shutdown(); os.exit(1) }
+            if !auth.prepare() { database.shutdown(); cli.exit(1) }
             auth.start()
         }
     }
@@ -117,11 +142,11 @@ async fn main() {
     if !await admin.start(&args.path) || !cluster.start() {
         await control.close_listeners()
         database.shutdown()
-        os.exit(1)
+        cli.exit(1)
     }
     // Keep an unconfirmed joining process or an old, removed disk from
     // opening client ports or starting managed servers on its own.
-    while !witness && cluster.awaiting_quorum() {
+    while !witness && cluster.waiting_to_bind() {
         if control.DRAINING || control.SIGNALS.load() != 0 {
             await supervise()
             database.shutdown()
@@ -133,16 +158,18 @@ async fn main() {
         if !bus.start() || !await gateway.bind() {
             await control.close_listeners()
             database.shutdown()
-            os.exit(1)
+            cli.exit(1)
         }
         spawn managed.run()
         if !await managed.ready() {
             await control.close_listeners()
             database.shutdown()
-            os.exit(1)
+            cli.exit(1)
         }
     }
     control.READY = true
+    admin.track_deployment()
+    if let cli.Action.Dev = args.action { cli.dev_ready() }
     config.emit_event("lifecycle", "{\"state\":\"ready\"}")
     event.wake()
     if !witness {
@@ -152,6 +179,6 @@ async fn main() {
     if args.watch { spawn watch() }
     await supervise()
     database.shutdown()
-    if database.failed() { os.exit(1) }
-    os.exit(0)
+    if database.failed() { cli.exit(1) }
+    cli.exit(0)
 }

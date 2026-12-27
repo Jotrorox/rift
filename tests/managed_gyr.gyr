@@ -117,7 +117,14 @@ fn managed_validates_group_bounds_and_process_isolation() {
 fn managed_manual_stops_and_group_actions() {
     assert(managed_config("return {service_groups={games={command={'x'},port_range={28710,28711},instances=1}}}"))
     managed.commit()
-    var reply: [u8; >..] = []
+    var reply: [u8; >..<] = []
+    // The configuration is visible while recovery still owns the registry.
+    assert(!managed.command("create games", &mut reply) && !managed.registered(2))
+    assert(str.contains(&reply, "starting"))
+    reply.clear()
+    assert(!managed.owner_console(1, false, "", &mut reply) && str.contains(&reply, "starting"))
+    reply.clear()
+    control.READY = true
     assert(managed.command("create games", &mut reply))
     assert(managed.registered(2) && !managed.command("create games", &mut reply))
     assert(managed.command("stop games", &mut reply))
@@ -136,6 +143,7 @@ fn managed_manual_stops_and_group_actions() {
 fn managed_distinguishes_stopped_from_start_on_connect() {
     assert(managed_config("return {managed_servers={lobby={directory='.',command={'x'},start_on_connect=false}}}"))
     managed.commit()
+    control.READY = true
     assert(managed.registered(0) && !managed.eligible(0))
     assert(!managed.eligible(config.NONE) && managed.choose(config.NONE).is_none())
     var out: [u8; >..] = []
@@ -148,7 +156,7 @@ fn managed_distinguishes_stopped_from_start_on_connect() {
 
 #[test]
 fn managed_checks_destructive_storage_boundaries() {
-    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30255}}}}"))
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30511}}}}"))
     assert(!managed_config("return {managed_state='servers/g/state.json',service_groups={g={command={'x'},port_range={30000,30000}}}}"))
     assert(!managed_config("return {managed_servers={lobby={directory='./servers/../servers/g',command={'x'}}}, service_groups={g={command={'x'},port_range={30000,30000}}}}"))
     assert(!managed_config("return {templates={t={server_jar='servers/g/my.jar'}},service_groups={g={template='t',storage='disposable',port_range={30000,30000}}}}"))
@@ -169,9 +177,9 @@ fn managed_group_order_and_environment_are_stable_across_reload() {
 
 #[test]
 fn managed_supports_all_backend_slots() {
-    assert(managed_config("return {templates={base={configs={'seed','overrides'},server_jar='game.jar',plugins={'p.jar'}}},service_groups={g={template='base',port_range={30000,30254},env={PORT='{port}',GAME='{name}'},scaling={min_instances=0,capacity_per_instance=10}}}}"))
+    assert(managed_config("return {templates={base={configs={'seed','overrides'},server_jar='game.jar',plugins={'p.jar'}}},service_groups={g={template='base',port_range={30000,30510},env={PORT='{port}',GAME='{name}'},scaling={min_instances=0,capacity_per_instance=10}}}}"))
     managed.commit()
-    assert(config.NBACKENDS == config.MAX_BACKENDS && config.backend("g-255") == Some(255))
+    assert(config.NBACKENDS == config.MAX_BACKENDS && config.backend("g-511") == Some(511))
     assert(!managed.registered(1))
     assert(managed.choose(1).unwrap() == 1 && managed.registered(1))
 }
@@ -189,6 +197,7 @@ fn managed_checks_backup_limits_and_ownership_before_requests() {
     assert(!managed_config("return {backups={},managed_servers={lobby={directory='servers',command={'x'}}},service_groups={g={command={'x'},port_range={30000,30000}}}}"))
     assert(managed_config("return {backups={keep=2,interval_ms=60000},managed_servers={lobby={directory='unprepared',command={'x'}}}}"))
     managed.commit()
+    control.READY = true
     var listing: [u8; >..] = []
     assert(managed.backups("lobby", &mut listing))
     assert(str.contains(&listing, "\"enabled\":true") && str.contains(&listing, "\"eligible\":false"))
@@ -209,6 +218,8 @@ fn managed_group_layout_and_fresh_owner_load() {
     managed.commit()
     assert(!managed.owns(1) && managed.group_base(3) == 1 && managed.capacity(3) == 2)
     assert(config.equal(&managed.group_name(2), "games"))
+    assert(managed.group_alias(1, "GAMES") && !managed.group_alias(2, "games"))
+    assert(!managed.group_alias(1, "games-2") && !managed.group_alias(config.NONE, "games"))
     managed.delegate(1, 0, 1000)
     managed.delegate(2, 1, 1000)
     managed.delegate(3, 1, 1000)

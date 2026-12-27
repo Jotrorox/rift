@@ -1,16 +1,20 @@
 # Persistent LuaJIT plugins
 
 A persistent Lua plugin runs in a dedicated LuaJIT 2.1 process. It keeps
-its globals and timers across unrelated configuration reloads. A worker
-for background jobs runs in a second process. For scripts that share
+its globals and timers across unrelated configuration reloads. Each
+background worker has its own process. For scripts that share
 the configuration interpreter, see [Lua folder plugins](plugins.md#lua-folder-plugins).
 
 ## Install a plugin
 
-Install LuaJIT 2.1 on each proxy that runs the plugin. Rift finds `luajit`
-on the executable search path or uses the executable named by
-`RIFT_LUAJIT`. Write this file as `plugins/visits/init.lua` under the
-configuration directory.
+Keep the bundled `rift-luajit` next to `rift`. When building from source,
+`make build` includes the interpreter and `make luajit` builds it alone.
+The build verifies a pinned LuaJIT source archive. Set `RIFT_LUAJIT_ARCHIVE`
+to a cached copy for an offline build. Set `RIFT_LUAJIT` at runtime to
+override the executable. If the bundled interpreter is missing, Rift
+looks for `luajit` on the executable search path.
+
+Write this file as `plugins/visits/init.lua` under the configuration directory.
 
 ```lua
 local name, settings = ...
@@ -37,7 +41,10 @@ end)
 ```
 
 Add the following entry to the `components` table returned by `rift.lua`.
-Only that table selects which persistent processes Rift starts.
+Only that table selects which persistent processes Rift starts. Player
+commands require [online mode](plugins.md#player-identity). On a local
+test proxy with only loopback listeners, the example can use
+`authentication = {allow_offline_hooks = true}`.
 
 ```lua
 visits = {
@@ -81,7 +88,7 @@ and candidate initialization execute plugin code too.
 | `native_modules` | `false` | Enables the C loaders, `package.loadlib` and the native search path, including the plugin's own directory and `lua/` |
 | `memory_limit_mb` | 256 | Lua heap threshold between callbacks and at interpreted instruction checks, from 4 to 4096 MiB. Native allocations and compiled loops may exceed it |
 | `env` | `{}` | Names available through `os.getenv`. The process starts with a cleared environment |
-| `network` | `{}` | Exact routes for `rift.http.request` |
+| `network` | `{}` | Exact routes for `rift.http.request` or `true` for arbitrary destinations |
 | `allow` | Ordinary host operations | When supplied, list all permitted host operations. Use hyphens in grants, for example `players.action-bar` for `rift.players.action_bar` |
 
 The [shared settings](plugins.md#filesystem-environment-and-network)
@@ -122,6 +129,13 @@ individual services. See the [host operations](plugins.md#component-lifecycle-an
 for grants and size limits. A failed operation raises a Lua error.
 Use `pcall` or `rift.try(fn, ...)` to handle it locally.
 
+Player lookups, lists, actions and broadcasts include connected cluster
+peers. A player record includes its `peer` when clustered. Pass
+`player.connection_id` as a number to select that exact session.
+`rift.players.broadcast(text, server)` accepts an optional backend or
+service group. Use `players.visible(viewer, subject)` before displaying
+another player's name. Pass `nil` for the viewer to check public visibility.
+
 | Service | Calls and values |
 | --- | --- |
 | `players` | `get`, `list`, `names`, `count`, `visible`, `lookup`, `search`, `set_language`, `message`, `action_bar`, `title`, `tab_list`, `boss_bar`, `broadcast`, `transfer`, `kick`, `dialog`, `clear_dialog`, `menu`, `update_menu`, `close_menu` |
@@ -147,8 +161,10 @@ See [operations and recovery](plugins.md#operations-and-recovery).
 Set `background = true` and omit `hot_reload`. Define a worker in
 `plugins/NAME/worker.lua`. When this file is absent, Rift loads
 `init.lua` in the worker too. Branch on `rift.background.is_worker()` in
-that case. Use the job callback in the primary to resolve a pending
-player decision.
+that case. Use `background = {workers = 4, capacity = 64, entry = "jobs/upper.lua"}`
+to use a particular file relative to the plugin directory. Each worker
+loads its own copy. Results may arrive out of order. Use the job callback
+in the primary to resolve a pending player decision.
 
 ```lua
 -- init.lua

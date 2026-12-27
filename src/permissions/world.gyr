@@ -182,7 +182,7 @@ fn player_context(player: &[u8], server: &[u8]) -> Option<Context> {
         let p = &players.SLOTS[slot]
         let r = &REPORTS[slot]
         if p.joined && p.id == r.id && p.backend == r.backend && p.backend < config.NBACKENDS &&
-            str.eq_ignore_case(&config.BACKENDS[p.backend].name, server) {
+            str.eq_ignore_case(config.instance(p.backend), server) {
             if r.mode.len() != 0 && !add_context(&mut ctx, "gamemode", &r.mode) { return None }
             if r.dimension.len() != 0 && !add_context(&mut ctx, "dimension", &r.dimension) { return None }
             if PROVIDERS && !merge(&mut ctx, &r.provided) { return None }

@@ -16,8 +16,9 @@ local function bytes(s)
     s = s or ""
     return u16(#s) .. s
 end
-local function send(s)
+local function send(s, payload)
     assert(output:write(bytes(s)))
+    if payload then assert(output:write(payload)) end
     assert(output:flush())
 end
 local function reader(data)
@@ -169,8 +170,8 @@ function json.encode(v) return encode(v, 0) end
 local function log(level, message)
     send(char(14) .. bytes(level) .. bytes(tostring(message):sub(1, 4096)))
 end
-local function invoke(op, data)
-    send(char(5, op) .. data)
+local function invoke(op, data, payload)
+    send(char(5, op) .. data, payload)
     local r = receive()
     assert(r.byte() == 6, "invalid response from Rift")
     return r
@@ -196,8 +197,8 @@ local function text(value)
     end
     return tostring(value or "")
 end
-local function handle(op, data)
-    local r = invoke(op, data)
+local function handle(op, data, payload)
+    local r = invoke(op, data, payload)
     local id, reason = r.wide(), r.text()
     if id == 0 then error(reason, 3) end
     return id
@@ -206,15 +207,27 @@ local function now()
     return invoke(37, "").wide()
 end
 
+-- Only job messages have a binary tail. Their control frame carries a
+-- 32-bit size, avoiding the ordinary 16-bit field and frame limits.
+local job_limit = 4 * 1024 * 1024
+local function read_job(r)
+    local n = r.number()
+    r.done()
+    assert(n <= job_limit, "job exceeds 4 MiB")
+    local data = n == 0 and "" or assert(input:read(n), "proxy closed pipe")
+    assert(#data == n, "truncated job")
+    return data
+end
+
 local function boot()
     local r = receive()
-    assert(r.byte() == 1 and r.text() == "rift:component/4", "component protocol mismatch")
+    assert(r.byte() == 1 and r.text() == "rift:component/5", "component protocol mismatch")
     assert(r.text() == "", "unexpected contract")
     local cfg = {
         release = r.text(), name = r.text(), settings = json.decode(r.text()), root = r.text(),
         allow = r.text(), routes = r.text(), timeout = r.number(), worker = r.byte() == 1,
         ffi = r.byte() == 1, native = r.byte() == 1, jit = r.byte() == 1,
-        memory = r.number() * 1024, version = r.text(), env = {},
+        memory = r.number() * 1024, version = r.text(), entry = r.text(), env = {},
     }
     while true do
         local key = r.text()
@@ -320,6 +333,12 @@ end
 local function identity(target)
     if type(target) == "table" then target = target.uuid or target.name or target.connection_id end
     assert(target ~= nil, "expected a player")
+    -- tostring shortens large connection IDs or prints them in scientific
+    -- notation. These IDs fit exactly in a Lua number.
+    if type(target) == "number" then
+        assert(target > 0 and target <= 9007199254740991 and floor(target) == target, "invalid connection ID")
+        return "#" .. string.format("%.0f", target)
+    end
     return tostring(target)
 end
 local function player(r)
@@ -334,6 +353,7 @@ local function player(r)
         if r.byte() == 1 then entry.signature = r.text() end
         result.properties[i] = entry
     end
+    result.peer = optional(r.text())
     return result
 end
 local function historical(r)
@@ -384,14 +404,19 @@ local function host(cfg, allowed)
     bind("players", "list", function(server) return directory(16, bytes(server), player) end)
     p.count = function(server) return #p.list(server) end
     bind("players", "visible", function(viewer, subject)
-        if not viewer or not subject then return false end
-        return bool(29, char(10) .. bytes(identity(viewer)) .. bytes(identity(subject)) .. bytes(""))
+        if viewer == false or not subject then return false end
+        local who = viewer == nil and "" or identity(viewer)
+        if viewer ~= nil and who == "" then return false end
+        return bool(29, char(10) .. bytes(who) .. bytes(identity(subject)) .. bytes(""))
     end)
     bind("players", "get", function(id) return directory(12, bytes(identity(id)), player)[1] end)
     bind("players", "names", function(prefix) return directory(13, bytes(prefix), function(r) return r.text() end) end)
     bind("players", "lookup", function(id) return directory(26, bytes(identity(id)), historical)[1] end)
     bind("players", "search", function(prefix, limit) return directory(27, bytes(prefix) .. u32(limit or 10), historical) end)
-    bind("players", "broadcast", function(value) local n = reply(2, bytes(text(value))); return n end)
+    bind("players", "broadcast", function(value, server)
+        local n = reply(2, bytes(text(value)) .. bytes(server))
+        return n
+    end)
     for name, op in pairs({message = 1, kick = 3, action_bar = 18}) do
         bind("players", name, function(id, value) return bool(op, bytes(identity(id)) .. bytes(text(value))) end)
     end
@@ -479,7 +504,19 @@ local function host(cfg, allowed)
         return optional(value)
     end)
     bind("permissions", "groups", function(id)
-        return directory(29, char(4) .. bytes(identity(id)), function(r) return r.text() end)
+        local n, _, r = reply(29, char(4) .. bytes(identity(id)))
+        local result = json.array()
+        for i = 1, n do
+            if i == 961 then
+                r.done()
+                local remaining
+                remaining, _, r = reply(29, char(12))
+                assert(remaining == n - 960, "invalid membership page")
+            end
+            result[i] = r.text()
+        end
+        r.done()
+        return result
     end)
     bind("permissions", "list_groups", function()
         local pages, retries = {}, 0
@@ -655,10 +692,14 @@ local function context(kind, r)
         language = optional(r.text()), command = optional(r.text()), console = false,
     }
     local line = r.text()
-    if kind == 0 then ctx.default_backend = ctx.target end
+    if kind == 0 then
+        ctx.default_backend = ctx.target
+        ctx.peer_addr, ctx.peer_port = r.text(), r.number()
+        ctx.local_addr, ctx.local_ip, ctx.local_port = r.text(), r.text(), r.number()
+    end
     if kind == 1 or kind == 2 then ctx.default_server = ctx.target end
-    if kind == 4 or kind == 5 or kind == 9 then ctx.reason = optional(line) end
-    if kind == 6 then ctx.success = true end
+    if kind == 4 or kind == 5 or kind == 6 or kind == 9 then ctx.reason = optional(line) end
+    if kind == 6 then ctx.success, ctx.previous_server = r.byte() == 1, ctx.server end
     if kind == 7 then
         ctx.kind, ctx.text = ctx.command and "command" or "message", line
         if ctx.command then ctx.args = line:sub(#ctx.command + 1):match("^%s*(.*)") end
@@ -813,7 +854,8 @@ local function main()
     end)
     api.subscribe, api.unsubscribe = api.bus.subscribe, api.bus.unsubscribe
     bind("background", "run", function(payload, fn)
-        local id = handle(25, bytes(payload))
+        assert(type(payload) == "string" and #payload <= job_limit, "job input exceeds 4 MiB")
+        local id = handle(25, u32(#payload), payload)
         jobs[id] = fn
         return id
     end)
@@ -826,9 +868,10 @@ local function main()
     for name, value in pairs(api) do
         if type(value) == "table" then package.loaded["rift." .. name] = value end
     end
-    local entry = cfg.worker and (cfg.root .. "/worker.lua") or (cfg.root .. "/init.lua")
+    local work_file = cfg.entry ~= "" and cfg.entry or "worker.lua"
+    local entry = cfg.root .. "/" .. (cfg.worker and work_file or "init.lua")
     local chunk, err = loadfile(entry)
-    if not chunk and cfg.worker then
+    if not chunk and cfg.worker and cfg.entry == "" then
         local f = io.open(entry, "rb")
         if f then f:close() else chunk, err = loadfile(cfg.root .. "/init.lua") end
     end
@@ -849,7 +892,7 @@ local function main()
     local function call(r)
         local kind = r.byte()
         if kind == 19 then
-            local id, ok, payload = r.wide(), r.byte(), r.text()
+            local id, ok, payload = r.wide(), r.byte(), read_job(r)
             local done = jobs[id]
             jobs[id] = nil
             local value, reason
@@ -895,12 +938,13 @@ local function main()
             return
         elseif cfg.worker then
             assert(op == 11, "expected job request")
-            local ok, value = pcall(dispatch, "work", r.text())
+            local ok, value = pcall(dispatch, "work", read_job(r))
             if not ok then value = tostring(value) end
             value = value or ""
-            if type(value) ~= "string" or #value > 16384 then ok, value = false, "invalid or oversized job result" end
+            if type(value) ~= "string" then ok, value = false, "invalid job result" end
+            if #value > job_limit then ok, value = false, "job output exceeds 4 MiB" end
             check_memory()
-            send(char(12, ok and 1 or 0) .. bytes(value))
+            send(char(12, ok and 1 or 0) .. u32(#value), value)
         else
             local function execute()
                 if op == 3 then return call(r) end

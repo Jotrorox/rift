@@ -128,11 +128,14 @@ async def automatic(node):
         await asyncio.wait_for(client.wait_closed(), 4)
     await refused(node, other)
     node.command("create arena")
-    replacement = await identity(node, "arena-2", "arena", before=other)
+    replacement = await identity(node, "arena-4", "arena", before=other)
+    node.command("stop arena-2", ok=False)
     await refused(node, other)
     node.env["INSTANCE"] = replacement["RIFT_BUS_TOKEN"]
     async with node.client("INSTANCE") as client:
-        assert not (await service(client, "rift.server.state"))["self_draining"]
+        report = await service(client, "rift.server.state")
+        assert report["server"] == "arena-4" and not report["self_draining"]
+        _inbox, _hold = await subscribe(client, "_INBOX.server.arena-4.>")
         node.config.write_text(source.replace("'game.login'", "'game.second'"))
         node.command("reload")
         await asyncio.wait_for(client.wait_closed(), 4)

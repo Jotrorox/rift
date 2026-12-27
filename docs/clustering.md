@@ -104,12 +104,13 @@ cluster = {
   client authentication. Use a PEM chain with the leaf first and an
   unencrypted P-256 or Ed25519 key in PKCS#8 or SEC 1 format. Protect the
   keys and use separate credentials for game servers and cluster members.
-* Give every member the same 16–1,024 byte secret through the environment.
+* Give every member the same secret through the environment. It must
+  contain 16–1,024 bytes without ASCII control characters.
   The default variable is `RIFT_CLUSTER_TOKEN`. Use a random high-entropy
   value, such as the output of `openssl rand -hex 32`. The peer handshake
   checks the secret, group, founding names and roles, ID, witness status,
   online mode, forwarding secret and shared-state settings. It uses ALPN
-  `rift-cluster/5`. Use the same Rift build throughout the group.
+  `rift-cluster/6`. Use the same Rift build throughout the group.
 * Treat every member as a trusted operator. Peers can send player actions,
   relay plugin messages and submit shared changes. Restrict the network to
   the configured hosts and protect the private CA. Use the same backend names
@@ -169,6 +170,22 @@ and reads the next 100. Increase the offset by the number returned until
 the page is shorter than requested. Joins and departures can move rows
 between page requests.
 
+The ordinary `players` and `status` commands combine local and remote
+sessions. Use `players 100 50` for the next 50 matching sessions after the
+first 100. The [HTTP player routes](http.md#online-players), Lua calls and
+plugin services find the same players. Operators with group restrictions
+see only their groups. Use `cluster players` to inspect just the remote
+part of the directory.
+
+Each owner publishes changes to a player's backend, language, visibility
+and tab name. Signed profile properties travel in separate pages so a
+language or permission update does not resend skin data. The peer holding
+the socket renders messages and screens in the player's protocol and
+language. Menu and dialog events return to the interpreter or component
+on the peer that opened the screen. A reload retires its outstanding
+screens and events. Login, transfer and disconnect hooks run where the
+player is connected.
+
 Remote actions include the process identity, player UUID and connection ID. A new session
 cannot consume an action addressed to its predecessor. The directory is a
 live snapshot refreshed on joins, moves, disconnects and reconnects. A lost
@@ -185,6 +202,23 @@ member can still remember the previous leader. Track
 and `rift_cluster_allocations_left` when planning a replacement. The last
 two count IDs that have never been allocated. Retiring a member does not
 increase either count.
+
+Use `rift_cluster_peer_up{peer,role}` to find a broken link. This gauge is
+one when both directions are connected. The leader reports
+`rift_cluster_replication_lag{peer}` in log entries, measured from its
+last entry to the last match acknowledged by that peer. The leader also
+reports an active lease through `rift_cluster_lease`. Compare
+`rift_cluster_commit_index` to `rift_cluster_raft_applied` on each replica.
+`rift_cluster_log_bytes` measures the retained Raft log.
+
+`rift_cluster_operations_total{kind,outcome}` counts log proposals on the
+submitting node. A batch counts as one entry. Outcomes are `ok` for an
+applied entry, `refused` for an immediate refusal and `failed` when the
+node loses leadership or the entry is replaced before applying.
+`rift_cluster_proposal_seconds` measures the time from submission to local
+application for successful proposals. If more than 4,096 observations are
+pending, `rift_cluster_proposal_samples_dropped_total` counts skipped
+samples. Replication continues.
 
 Each replica publishes `rift.events.cluster` to its own subscribers. A
 `leader` event carries the local `peer`, `term` and observed `leader`. A
@@ -434,8 +468,8 @@ partition_message = "This proxy lost contact with the network. Please reconnect.
 When `queues = true`, configure identical backend names, order, group
 assignments, capacities and `queue.max_waiting` on all peers. These settings
 form part of the durable identity. Backend addresses may differ. The shared
-admission table holds up to 4,177,920 distinct sessions across 255 members
-with 16,384 slots each, including login claims and waiting players. A session can
+admission table holds up to 8,355,840 distinct sessions across 255 members
+with 32,768 slots each, including login claims and waiting players. A session can
 hold its current backend and one pending destination while switching.
 
 A limited backend requires a committed reservation before Rift opens the
@@ -458,10 +492,11 @@ previous process's seats. Never run two copies with the same identity.
 ### Permissions
 
 With `permissions = true`, omit `permissions.file` and supply identical
-baseline Lua rules. Configure users by UUID. Submit authenticated permission
-edits to the current leader, one at a time. Peers apply one complete
-validated image, including absolute expiry times and audit history. The
-image limit is 512 KiB. See [replicated permissions](permissions.md#replicate-permissions-with-raft).
+Lua rules at bootstrap. Configure users by UUID. Any serving proxy accepts
+authenticated edits. Each revision installs a single validated image with
+absolute expiry times, access policy and audit history. Reloaded configured
+grants share that same revision order. Images must fit below 16 MiB.
+See [replicated permissions](permissions.md#replicate-permissions-with-raft).
 
 The leader checks for a committed entry in its current term and recent
 majority replies. Followers also need the advertised commit index and a
@@ -506,18 +541,25 @@ With the `cluster` grant, export a running group from any member.
 ```
 
 The CLI resolves relative paths locally. The selected proxy writes the
-file on its own host with mode 0600. The destination must be new. A fresh
-Raft marker confirms that this peer has applied all preceding committed
-changes. The archive includes the replicated settings, permissions,
-retained streams and consumers, deployed configuration and shared data.
+file on its own host with mode 0600. The destination must be new. The
+exporter checks the latest registration revision on connected game hosts,
+then waits for those updates and a fresh Raft marker to commit and apply.
+For an offline host it includes the last majority-committed revision.
+
+The archive includes the replicated settings, permissions, retained
+streams and consumers, deployed configuration, shared data, placements
+and [managed registrations](managed-servers.md#registration-storage).
+These preserve instance names and identifiers, suspended and development
+modes, disabled games, pending removals and node schedules.
 It is a single checksummed file independent of Raft storage and snapshot
 blocks. Protect it like the running service. Back up persistent world files,
 local configuration, certificates and secrets separately.
 
 To restore, fence any old group that could serve the same traffic. Set up a
 new peer with fresh credentials, a new group name, `peers = {}` and
-`bootstrap = false`. Use the original replicated permission baseline,
-stream definitions and configuration replication setting. Set
+`bootstrap = false`. Match the permission replication setting, stream
+definitions and configuration replication setting. The archive carries
+the last committed permission policy. Set
 `storage_path` to a new directory that does not yet exist.
 
 ```sh
@@ -531,6 +573,19 @@ reuse of the archived group name. The new group starts without old peers,
 claims, reservations, pending migrations or active lease holders. Review
 any exported `deployed.lua` before adapting it to the new group. Confirm
 the settings and retained messages on the new peer before adding others.
+
+For a service group that requires several hosts at startup, keep the host
+names, group definitions and port ranges. Give each host fresh credentials,
+an empty managed store and its own world files. Configure the new peer
+addresses and explicitly list **every peer except the restoring voter** in
+`learners` on all hosts. For example, with `charlie` as the restoring peer,
+use `learners = { "alpha", "bravo" }` on all three. Omit `join` and
+`witnesses`. Run the restore command once on `charlie`. Start that peer
+with `bootstrap = false` and start each learner with `bootstrap = true` on
+empty storage. Check `cluster members`, `nodes` and `servers` before promoting
+caught-up learners and opening traffic. The archive supplies each returning
+host's registrations under its peer name. A newer local registration
+snapshot takes precedence, so use fresh storage for a point-in-time restore.
 
 ### Restart and recovery
 
@@ -593,13 +648,13 @@ recovery. Run it from the repository root.
 ```
 
 The [admission capacity test](../tests/cluster_admission_capacity.py)
-fills all 4,177,920 session slots in a temporary build, restores the claim
+fills all 8,355,840 session slots in a temporary build, restores the claim
 checkpoint and releases the final owner. It also checks 254 busy replication
-routes, queue ranks after removal and recovery, a private roster of 16,384
-players, and the final page of a 4,161,536-player remote directory. It fills
+routes, queue ranks after removal and recovery, a private roster of 32,768
+players, and the final page of an 8,323,072-player remote directory. It fills
 all 4,194,304 player history slots, restores the directory and checks which
 account is evicted next. This exercises the storage and lookup code in one
-process without opening client sockets. Allow 2 GiB for the test process.
+process without opening client sockets. Allow 4 GiB for the test process.
 
 ```sh
 make toolchain

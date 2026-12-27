@@ -13,23 +13,39 @@ use presentation
 use str
 use str.utf8
 
-fn move_local(slot: usize, source: &[u8], to: usize) -> bool {
+fn move_local(slot: usize, source: &[u8], to: usize, reason: &[u8], name: &[u8]) -> bool {
     if slot >= players.limit() || !players.SLOTS[slot].joined { return false }
     let at = players.SLOTS[slot].backend
     if source.len() > 0 && !str.eq(source, server_name(at)) { return false }
-    network.allowed(slot, to) && players.move_to(slot, to)
+    cluster.access_ready() && network.allowed(slot, to) && players.transfer_from(slot, to, reason, name)
 }
 
 pub fn receive_move(slot: usize, body: &[u8]) -> Result<bool, bytes.Error> {
     var r = bytes.reader(body)
     let source = read_string(&mut r)?
     let name = read_string(&mut r)?
-    if !r.is_done() || source.len() > 32 { return Err(bytes.Error.Length) }
-    let to = match config.backend(name) { Some(i) => i, None => return Ok(false) }
-    Ok(move_local(slot, source, to))
+    let reason = read_string(&mut r)?
+    if !r.is_done() || source.len() > 32 || !str.eq(reason, "admin") && !str.eq(reason, "extension") {
+        return Err(bytes.Error.Length)
+    }
+    let to = match managed.destination(name) { Some(i) => i, None => return Ok(false) }
+    Ok(move_local(slot, source, to, reason, name))
 }
 
-fn transfer(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
+// A scoped operation is authorized only for the server in the selected
+// snapshot. Recheck that exact server on delivery, including for chat.
+pub fn move_player(row: &Online, source: &[u8], to: usize, reason: &[u8], receipt: usize = 0, requested: &[u8] = "") -> bool {
+    if to >= config.NBACKENDS || !control.available(to) { return false }
+    let name = managed.route_name(to, requested)
+    if row.peer == LOCAL { return move_local(row.index, source, to, reason, &name) }
+    var data: [u8; >..] = []
+    put_string(&mut data, source)
+    put_string(&mut data, &name)
+    put_string(&mut data, reason)
+    cluster.action_at(row.index, "player.move", &data, receipt)
+}
+
+fn transfer(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..], action: &mut ActionReply) -> bool {
     let connect = str.eq(subject, "rift.network.connect")
     let operator = str.eq(subject, "rift.control.transfer")
     let group = connect && req.has("group")
@@ -52,14 +68,15 @@ fn transfer(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..])
     }
     var ok = false
     if let Some(row) = selected {
-        if row.peer == LOCAL { ok = move_local(row.index, source, to) } else {
-            var data: [u8; >..] = []
-            put_string(&mut data, source)
-            put_string(&mut data, server_name(to))
-            ok = cluster.action_at(row.index, "player.move", &data)
+        if track_action(action, &row) {
+            ok = move_player(&row, source, to, if operator || connect { "admin" } else { "extension" }, action.receipt, server)
         }
     }
-    if !operator { audit(p, subject, ok, if by_id { req.get("connection_id").raw() } else { target }) }
+    let identity = if by_id { req.get("connection_id").raw() } else { target }
+    if ok && action.receipt != 0 {
+        action.posted = true
+        action.target.extend(if operator { server } else { identity })
+    } else if !operator { audit(p, subject, ok, identity) }
     boolean(out, ok)
     true
 }
@@ -95,13 +112,16 @@ const KICK: u8 = 3
 
 pub fn receive_text(slot: usize, body: &[u8]) -> Result<bool, bytes.Error> {
     var r = bytes.reader(body)
-    let kind = r.read_u8()?
+    let tag = r.read_u8()?
+    let kind = tag & 127
     let scope = read_string(&mut r)?
     let text = read_string(&mut r)?
     if text.len() > 32773 || (text.len() == 0 && kind != TITLE) || scope.len() > 32 { return Err(bytes.Error.Length) }
     if slot >= players.limit() || !players.SLOTS[slot].joined { return Ok(false) }
-    if scope.len() > 0 {
-        let filter = match config.backend(scope) { Some(i) => i, None => return Ok(false) }
+    if tag & 128 != 0 {
+        if scope.len() == 0 || !str.eq(scope, server_name(players.SLOTS[slot].backend)) { return Ok(false) }
+    } else if scope.len() > 0 {
+        let filter = match player_scope(scope) { Some(i) => i, None => return Ok(false) }
         if !in_scope(players.SLOTS[slot].backend, filter) { return Ok(false) }
     }
     if kind == TITLE {
@@ -120,20 +140,63 @@ pub fn receive_text(slot: usize, body: &[u8]) -> Result<bool, bytes.Error> {
     }
 }
 
-fn present(row: &Online, data: &[u8]) -> bool {
+fn present(row: &Online, data: &[u8], receipt: usize = 0) -> bool {
     if row.peer == LOCAL { receive_text(row.index, data).unwrap_or(false) } else {
-        cluster.action_at(row.index, "player.present", data)
+        cluster.action_at(row.index, "player.present", data, receipt)
     }
 }
 
-fn message(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
+pub fn player_text(row: &Online, text: &[u8], kick: bool, guard: bool = false, receipt: usize = 0) -> bool {
+    if text.len() == 0 || text.len() > 32773 { return false }
+    if row.peer == LOCAL { return players.component(row.index, text, kick) }
+    var data: [u8; >..] = []
+    let kind = if kick { KICK } else { CHAT }
+    data.push(if guard { kind | 128 } else { kind })
+    put_string(&mut data, if guard { &row.backend } else { "" })
+    put_string(&mut data, text)
+    present(row, &data, receipt)
+}
+
+pub fn receive_broadcast(server: &[u8], text: &[u8]) -> bool {
+    if text.len() == 0 || text.len() > 32773 { return false }
+    let filter = if server.len() == 0 { ALL_PLAYERS } else {
+        match player_scope(server) { Some(i) => i, None => return false }
+    }
+    let _ = broadcast_local(text, filter)
+    true
+}
+
+fn broadcast_local(text: &[u8], filter: PlayerScope) -> usize {
+    var sent: usize = 0
+    for i in 0..players.limit() {
+        let p = &players.SLOTS[i]
+        if p.joined && in_scope(p.backend, filter) && players.component(i, text, false) { sent += 1 }
+    }
+    sent
+}
+
+// One mailbox entry per peer, irrespective of how many players it owns.
+// Count only matching players on routes which accepted this publication.
+pub fn broadcast_text(text: &[u8], filter: PlayerScope = ALL_PLAYERS) -> usize {
+    if text.len() == 0 || text.len() > 32773 { return 0 }
+    var sent = broadcast_local(text, filter)
+    if cluster.count() == 0 { return sent }
+    var peers: [usize; PEERS] = [0; PEERS]
+    let _ = count_by_peer(filter, &mut peers)
+    for peer in 0..PEERS {
+        if peers[peer] > 0 && send_action(peer, "player.broadcast", scope_name(filter), text) { sent += peers[peer] }
+    }
+    sent
+}
+
+fn message(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..], action: &mut ActionReply) -> bool {
     let rich = str.ends_with(subject, "-json")
     let op = if rich { &subject[13..subject.len() - 5] } else { &subject[13..subject.len()] }
     let broadcast = str.eq(op, "broadcast")
     let kind = match op { "title" => TITLE, "action-bar" => BAR, "kick" => KICK, _ => CHAT }
     let target = req.get("target").as_str().unwrap_or("")
     let id = req.get("connection_id").as_u64().unwrap_or(0)
-    var scope = config.NONE
+    var scope = ALL_PLAYERS
     if broadcast {
         if !known(req, &["text", "server"]) { return false }
         scope = match server_filter(req) { Some(i) => i, None => return false }
@@ -150,7 +213,7 @@ fn message(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) 
     if !read_text(req.get(field), rich, kind == TITLE, &mut text) { return false }
     var data: [u8; >..] = []
     data.push(kind)
-    put_string(&mut data, server_name(scope))
+    put_string(&mut data, scope_name(scope))
     put_string(&mut data, &text)
     if kind == TITLE {
         var sub: [u8; >..] = []
@@ -165,19 +228,21 @@ fn message(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) 
         }
     }
     if broadcast {
-        var n: u32 = 0
-        for i in 0..players.limit() + cluster.count() {
-            if let Some(row) = online_row(i) {
-                if in_server(&row.backend, scope) && present(&row, &data) { n += 1 }
-            }
-        }
-        audit(p, subject, true, server_name(scope))
+        let n = broadcast_text(&text, scope) as u32
+        audit(p, subject, true, scope_name(scope))
         str.push_u32(out, n)
         return true
     }
     let selected = if id != 0 { by_connection(id) } else { target_row(target) }
-    let ok = match selected { Some(row) => present(&row, &data), None => false }
-    audit(p, subject, ok, if id == 0 { target } else { req.get("connection_id").raw() })
+    let ok = match selected {
+        Some(row) => track_action(action, &row) && present(&row, &data, action.receipt),
+        None => false,
+    }
+    let identity = if id == 0 { target } else { req.get("connection_id").raw() }
+    if ok && action.receipt != 0 {
+        action.posted = true
+        action.target.extend(identity)
+    } else { audit(p, subject, ok, identity) }
     boolean(out, ok)
     true
 }

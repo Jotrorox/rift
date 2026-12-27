@@ -326,25 +326,47 @@ multi-value requirements that LuckPerms cannot represent faithfully.
 
 On a [cluster](clustering.md) with `storage_path`, set
 `cluster.permissions = true` on every peer and omit `permissions.file`.
-Keep the same Lua permission definitions and access rules on all peers.
-Their fingerprint forms part of the cluster identity. Changing that baseline
-on reload is rejected. Use runtime commands for changes after bootstrap.
+With SQL enabled, set `database.permissions = false` so Raft owns permission
+writes. All founders must start with the same Lua definitions and access
+rules. Configure users by UUID. An edit may also name a player currently
+online on an authenticated peer. Login aliases remain local and each replica
+rebinds connected players after installing committed grants.
 
-Configure users by UUID. The leader can also resolve an online player's
-name on that proxy. Login aliases remain local and each replica rebinds
-connected players after installing committed grants. Imports are parsed
-once on the leader. Absolute deadlines are replicated with the data, so
-keep peer clocks synchronized.
+Submit an edit to any serving proxy. The receiving proxy checks the caller's
+grants, parses imports locally and forwards the validated result to the
+current leader. Only the committed revision becomes visible. Admin commands,
+HTTP writes and backend requests wait for local application before reporting
+success. In-game commands and component calls also wait for commitment.
+Concurrent edits are serialized. A stale `if_revision` returns a
+conflict. Checkpoints retain receipts for the last 128 permission commits
+so a follower catching up can identify its own edit. After a timeout or
+a change of leader, check
+`rift admin perms log --limit 1` before retrying an unconfirmed operation.
+Synchronous Lua callbacks can return a queued result.
 
-1. Use `rift admin cluster` to find the leader.
-2. Submit one edit on that proxy. A queued reply reports the proposed
-   revision. The previous revision stays active until a majority commits.
-3. Use `rift admin perms log --limit 1` to verify the revision, actor and
-   command before the next write. After a leadership change, check the
-   committed log before retrying an unconfirmed proposal.
+Reloading changed Lua rules replaces the configured layer and preserves
+operator and imported grants. Conflicting definitions reject the reload.
+The committed permission log records the update as `system:config`. With
+separate configuration files, keep the same rules on disk across peers.
+An unchanged reload leaves the committed policy in place.
+If a shared deployment requires a restart, the old grants remain active
+until a leader running the new configuration commits the updated policy.
+During the rollout, permission edits must fit both the active policy and
+the staged grants and limits. A rejected deployment leaves the staged
+policy in place. A later committed deployment replaces it.
 
-Each proposal contains the complete permissions image, including the audit
-tail, up to 512 KiB. A peer restores its image from its Raft log or checkpoint.
+`cluster configuration` shows `pending_permissions` while the committed
+grants differ from the deployment. A restarted peer reports `ready = false`
+until the grants catch up. If an older checkpoint contains conflicting
+grants, `failed` and `reload_error` identify the problem. Remove the
+conflicting grants or deploy a compatible policy. Rift retries activation
+after the permission revision changes.
+
+A proposal carries the permission data, access rules, limits and audit tail.
+The encoded image and its uncompressed JSON must each fit below 16 MiB.
+Large images travel in chunks and become visible together. A peer restores
+the last complete image from its Raft log or checkpoint. Peers use absolute
+expiry times, so keep their clocks synchronized.
 After losing contact with a current majority, the proxy refuses new logins,
 permission checks and edits until it is synchronized again. Operators can
 still inspect the local snapshot, revision, log and diagnostics.
@@ -393,12 +415,14 @@ file saves, imports and failures. These series contain no player labels.
 Use `rift_permissions_ready` to distinguish a synchronized replica from one
 whose last committed revision is only available for inspection.
 
-The store supports 512 groups, 16,384 users, 8,192 nodes, 64 tracks with up
-to 64 groups each and 256 access rules. Each selector list holds 32 entries.
+The store supports 1,024 groups, 61,440 user slots, 32,768 nodes, 64 tracks
+with up to 64 groups each and 256 access rules. Replication reserves one user
+slot per possible local connection to bind logins after every install.
+Each selector list holds 32 entries.
 A context set holds 32 pairs in 384 bytes. Keys and text fit 256 bytes.
-Commands fit 1,024 bytes and 64 arguments. Compilation allows 1,024 paths
+Commands fit 1,024 bytes and 64 arguments. Compilation allows 2,048 paths
 and 4,096 entries per subject. Oversized subjects fail closed. Store and
-import files are limited to 16 MiB and the JSON parser's 327,680-node budget.
+import files are limited to 16 MiB and the JSON parser's 1,572,864-node budget.
 A single imported node can expand to at most 256 combinations.
 
 Set positive integer limits in `permissions.limits` to bound individual
@@ -410,8 +434,8 @@ records rejects the reload and leaves the current configuration active.
 
 | Key | Maximum | Default |
 | --- | ---: | ---: |
-| `groups`, including `default` | 512 | 512 |
-| `group_nodes`, `user_nodes`, `parents` per subject | 8192 | 8192 |
+| `groups`, including `default` | 1024 | 1024 |
+| `group_nodes`, `user_nodes`, `parents` per subject | 32768 | 32768 |
 | `tracks` | 64 | 64 |
 | `contexts` per node | 32 | 32 |
 | `compiled_entries` per compiled subject | 4096 | 4096 |
@@ -419,10 +443,15 @@ records rejects the reload and leaves the current configuration active.
 
 ## HTTP resources
 
-All paths below start with `/api/perms/`. Use an unscoped operator with
-the `perms` capability. Witnesses cannot serve these requests. Send JSON
-objects up to 1 MiB, except for LuckPerms imports. GET resources also accept
-HEAD. Filters on `users`, `search` and `audit` accept `limit` from 1 to 1000
+All paths below start with `/api/perms/`. Use an unscoped operator. On the
+web listener, `perms` allows reads and POST traces. `config` allows reads and
+writes. The local admin listener uses `perms` for both. Witnesses cannot
+serve these requests. On a witness, use the local `rift admin perms`
+snapshot to check the replicated revision. Permission changes require a
+serving peer.
+
+Send JSON objects up to 1 MiB, except for LuckPerms imports. GET resources
+also accept HEAD. Filters on `users`, `search` and `audit` accept `limit` from 1 to 1000
 with a default of 100.
 
 | Path | Methods and parameters |
@@ -514,8 +543,8 @@ Filters accept `subjects`, `subject`, `kind`, `key_like`, `value` as text,
 request. The preview gives the current `revision`, `count` and a list of
 `ops`. Pass that revision number as `if_revision` on an apply or bulk write to get
 HTTP 409 if another edit landed since the preview. A write returns `revision`, `changed`, an integer `ops` count,
-`changed_users`, `changed_groups` and `queued`. A queued proposal still
-needs a quorum. A no-op keeps the revision unchanged.
+`changed_users`, `changed_groups` and `queued`. Confirmed HTTP and backend
+writes report `queued = false`. A no-op keeps the revision unchanged.
 
 ### Messaging and change delivery
 
@@ -608,6 +637,7 @@ callback. Supply an array of individual arguments, beginning with `user`,
 `group`, `track` or `sweep`. Strings, booleans and integers are accepted.
 Omit the `perms` prefix. Spaces, quotes and backslashes inside a string stay
 part of that argument. Lua cannot run the import or export file commands.
+Enable [player hooks](lua.md#hooks) to register the `/daypass` command.
 
 ```lua
 local p = require("rift.permissions")
@@ -628,8 +658,8 @@ Rift assigns an actor from the callback that initiated the operation.
 * A joined player must have the same `rift.perms.*` grants required for the
   corresponding player command. The usual restrictions on granting a
   permission or group the actor lacks still apply.
-* An operator running a Lua console command or HTTP route also needs the
-  operator `perms` grant.
+* An operator running a Lua console command or HTTP route needs `config` on
+  the web listener or `perms` on the local admin listener to edit permissions.
 * Timers and [jobs](host-services.md#scheduled-jobs) declared in the
   configuration run with the configuration author's permission to edit.
   Treat their inputs as untrusted data.
@@ -643,15 +673,16 @@ Each event allows 64 attempts. Errors raise a Lua error that `pcall` can
 catch. A successful call returns `revision`, `changed` and `queued`.
 Unchanged rules keep their revision. A local change commits before the
 call returns. For [replicated permissions](#replicate-permissions-with-raft),
-`queued = true` means the leader accepted a proposal. Wait for its
-revision to commit before issuing another change. The permission log
+`queued = true` means this proxy submitted a proposal. Check the committed
+revision and audit entry before relying on the change. The permission log
 records the submitted arguments with an actor such as `lua:player:…`,
 `lua:operator:…`, `lua:job:…` or `lua:timer`. Job labels retain the first
 56 bytes of the name.
 
 ## Observe changes and provide custom contexts
 
-Register callbacks while loading the configuration.
+Register callbacks while loading the configuration. The `region` provider
+requires [player hooks](lua.md#hooks).
 
 ```lua
 local p = require("rift.permissions")

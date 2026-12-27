@@ -108,8 +108,9 @@ class Elf:
     def check_static(self, program=None):
         require(not self.dynamic(), "executable depends on a runtime loader")
         if ".gyr_image" not in self.sections:
-            # The component worker only issues system calls.
+            # A build without resolver imports can be self-contained.
             require(program in (None, "rift-component") and not self.sections and
+                    b"rift-component is the private worker" in self.raw and
                     all(p.kind in (LOAD, GNU_STACK) for p in self.segments),
                     "unexpected standalone Gyr executable")
             return
@@ -121,7 +122,15 @@ class Elf:
         table = self.read(self.sections[".gyr_table"])
         require(len(table) in (len(REQUIRED) * 8, len(IMPORTS) * 8), "invalid static import table")
         if program:
-            expected = "rift" if len(table) == len(IMPORTS) * 8 else "rift-database"
+            expected = "rift"
+            if len(table) == len(REQUIRED) * 8:
+                # Both workers now import the resolver and thread support.
+                # Their own startup diagnostics identify which image this is.
+                image = self.read(self.sections[".gyr_image"])
+                workers = [name for name in ("rift-component", "rift-database")
+                           if f"{name} is the private worker".encode() in image]
+                require(len(workers) == 1, "ambiguous Gyr worker image")
+                expected = workers[0]
             require(program == expected, f"expected {program}, found {expected}")
         for address, in struct.iter_unpack("<Q", table):
             require(self.executable(address), "unresolved musl import")

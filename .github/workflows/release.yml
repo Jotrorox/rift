@@ -114,7 +114,7 @@ jobs:
           docker run --rm --entrypoint /bin/sh "$image:$version-$ARCH" -ec '
             rift init
             rift check
-            luajit -v
+            rift-luajit -v
           '
           docker push "$image:$version-$ARCH"
 

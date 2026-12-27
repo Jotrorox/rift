@@ -194,8 +194,12 @@ fn read_entry(m: &mut lua.VM, t: HostValue, cfg: &mut Settings, e: &mut Entry) -
     Ok(true)
 }
 
-fn read_status(m: &mut lua.VM, t: HostValue, cfg: &mut Settings) -> Result<bool, lua.Error> {
-    if absent(t) { return Ok(true) }
+fn read_status(m: &mut lua.VM, setting: HostValue, cfg: &mut Settings) -> Result<bool, lua.Error> {
+    if let HostValue.Bool(enabled) = setting {
+        if !enabled { return Ok(true) }
+        return Ok(bad("server_list must be a table or false"))
+    }
+    let t = if absent(setting) { lua.new_table(m)? } else { setting }
     var base = NO_ENTRY
     if !read_entry(m, t, cfg, &mut base)? { return Ok(false) }
     cfg.status.push(base)
@@ -250,9 +254,13 @@ static var HIDDEN_REV: u64 = 0
 static var HIDDEN_UNTIL: u64 = 0
 
 pub fn visible_count(online: usize) -> usize {
-    if !permissions.has_visibility() && !cluster.restricted_rows() { return online }
+    // Each directory publication updates the anonymous count. Do not
+    // rescan every remote row on the game server's public ping path.
+    let restricted = cluster.count() - cluster.public_count("")
+    let visible = online - online.min(restricted)
+    if !permissions.has_visibility() { return visible }
     let now = clock.realtime_ns()
-    let count = online
+    let count = players.count(config.NONE)
     if HIDDEN_REV != permissions.revision() || count != HIDDEN_COUNT || now >= HIDDEN_UNTIL {
         HIDDEN = 0
         HIDDEN_COUNT = count
@@ -260,15 +268,10 @@ pub fn visible_count(online: usize) -> usize {
         HIDDEN_UNTIL = now + 250000000
         for i in 0..players.limit() {
             let p = &players.SLOTS[i]
-            if p.joined && !permissions.visible("", "", &p.name, &config.BACKENDS[p.backend].name) { HIDDEN += 1 }
-        }
-        for i in 0..cluster.count() {
-            if let Some(p) = cluster.remote(i) {
-                if !cluster.remote_visible(&p, "", "") { HIDDEN += 1 }
-            }
+            if p.joined && !permissions.visible("", "", &p.name, config.instance(p.backend)) { HIDDEN += 1 }
         }
     }
-    online - online.min(HIDDEN)
+    visible - visible.min(HIDDEN)
 }
 
 // Empty strings inherit their configured values. A separate has_sample

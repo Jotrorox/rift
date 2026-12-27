@@ -7,7 +7,6 @@ use logger
 use hal.host.Errno
 use hal.timer
 use os
-use os.env
 use os.file
 use os.process
 use os.socket
@@ -59,15 +58,7 @@ fn base_environment(i: usize, cmd: &mut process.Command) {
     // Never inherit the proxy's ambient credentials. A fixed allowlist
     // provides the host paths most launchers need.
     process.env_clear(cmd)
-    if d.policy.inherit {
-        let keys: [&[u8]; 8] = ["PATH", "HOME", "LANG", "JAVA_HOME", "TMPDIR", "SystemRoot", "TEMP", "USERPROFILE"]
-        for key in keys {
-            var value: [u8; 4096] = [0; 4096]
-            if let Some(n) = env.get(key, &mut value) {
-                if n <= value.len() { process.env(cmd, key, &value[0..n]) }
-            }
-        }
-    }
+    if d.policy.inherit { config.inherit_host(cmd, false) }
 }
 
 fn environment(i: usize, cmd: &mut process.Command) -> Result<(), Errno> {
@@ -294,21 +285,35 @@ async fn run_child(i: usize, channel: Option<&mut udp.Udp>) -> bool {
 
 #[pool(dynamic, stack = managed)]
 async fn supervise(i: usize, needs_lock: bool) {
-    if !needs_lock { await work(i) } else {
-        let lock = await claim(i)
-        CLAIMING -= 1
-        match lock {
-            Ok(f) => { await work(i); let _ = file.close(f) }
-            Err(e) => { report(i, "cannot claim kept server", e); CLAIM_FAILED = true }
-        }
+    // A replacement may have a different world and keeper directory.
+    // Hold its own controller lock for the full lifetime of that identity.
+    var first = true
+    loop {
+        let serial = SERIALS[i]
+        if (if first { needs_lock } else { guarded(i) }) {
+            let lock = await claim(i)
+            if first { CLAIMING -= 1 }
+            match lock {
+                Ok(f) => { await work(i, serial); let _ = file.close(f) }
+                Err(e) => {
+                    report(i, "cannot claim kept server", e)
+                    if first { CLAIM_FAILED = true }
+                    SERVERS[i].disabled = true
+                    SERVERS[i].state = State.Failed
+                    break
+                }
+            }
+        } else { await work(i, serial) }
+        if CLOSING || STARTUP != 1 || SERIALS[i] == serial { break }
+        first = false
     }
     if !RELEASED[i] { WORKERS -= 1 }
 }
 
-async fn work(i: usize) {
+async fn work(i: usize, serial: u64) {
     while STARTUP == 0 && !CLOSING { await timer.after(5.ms()) }
     if STARTUP != 1 { return }
-    loop {
+    while SERIALS[i] == serial {
         let s = &mut SERVERS[i]
         if CLEAN_PENDING[i] { await finish_retirement(i) }
         if s.removing {

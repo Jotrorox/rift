@@ -9,6 +9,7 @@ use logger
 use permissions
 use players
 use str
+use mem
 use wire
 
 fn backend_subjects(req: json.Value, out: &mut [u8; >..]) -> bool {
@@ -71,8 +72,8 @@ fn backend_command(p: &Principal, req: json.Value, out: &mut [u8; >..]) -> u16 {
     } else if !p.control { return 403 }
     var reply: [u8; >..] = []
     let ok = permissions.from_backend(&p.name, actor, &server, &line, &mut reply)
-    audit(p, "rift.perms.command", ok)
-    fmt.push(out, "{{\"accepted\":{},\"revision\":{},\"text\":", ok, permissions.revision())
+    if !cluster.confirming_permissions() { audit(p, "rift.perms.command", ok) }
+    fmt.push(out, "{{\"accepted\":{},\"revision\":{},\"text\":", ok, cluster.permission_response_revision())
     quote(out, &reply)
     if json.has(req, "args") {
         out.extend(",\"component\":{\"text\":")
@@ -156,10 +157,10 @@ fn permission_service(p: &Principal, subject: &[u8], payload: &[u8], out: &mut [
                 permissions.backend_seen(&p.name)
                 if wire.equal(subject, "rift.perms.apply") {
                     status = backend_apply(p, req, &mut data)
-                    audit(p, subject, status == 200)
+                    if !cluster.confirming_permissions() { audit(p, subject, status == 200) }
                 } else if wire.equal(subject, "rift.perms.command") {
                     status = backend_command(p, req, &mut data)
-                    if status != 200 { audit(p, subject, false) }
+                    if status != 200 && !cluster.confirming_permissions() { audit(p, subject, false) }
                 } else if permission_operation(p, subject, req, &mut data) { status = 200 }
             }
         }
@@ -199,9 +200,12 @@ fn push_subject(id: &[u8]) {
     subject.extend("rift.perms.update.")
     subject.extend(id)
     var interested = false
+    let filters = take_patterns()
     for i in 0..USED {
-        if SUBS[i].interest.id != 0 && covers(&SUBS[i].interest.filter.subject, &subject) { interested = true; break }
+        let p = &mem.values(&filters)[i]
+        if SUBS[i].interest.id != 0 && covers(&p.subject[0..p.subject_len as usize], &subject) { interested = true; break }
     }
+    PATTERNS = Some(filters)
     if !interested && CONNECTED != 0 {
         let rows = take_interests()
         interested = remote_interested(&rows, &subject)

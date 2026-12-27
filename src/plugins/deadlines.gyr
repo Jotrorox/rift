@@ -1,6 +1,7 @@
 // The guest cannot change its deadline. Pick it once from the original
 // request before service calls begin reusing the transmit frame.
 use component_io as ipc
+use plugin_frames.tx
 use config
 use exec.event
 use lua
@@ -33,7 +34,8 @@ fn deadlines(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, 
             Some(k) => k, None => return Ok(problem("unknown or non-blocking plugin deadline")),
         }
         let max: i64 = match kind {
-            ipc.HTTP | INIT | WORK => 60000,
+            ipc.HTTP | INIT => 60000,
+            WORK => 300000,
             _ => 10000,
         }
         let n = match value { lua.HostValue.Integer(ms) => ms, _ => 0 }
@@ -49,6 +51,7 @@ fn budget(i: usize, kind: usize) -> u32 {
     if override != 0 { return override }
     match kind {
         INIT => 5000,
+        WORK => 30000,
         SHUTDOWN => 200,
         _ => worker_limit(i),
     }
@@ -59,7 +62,7 @@ fn queue_deadline(i: usize, kind: usize) -> u32 {
     if i < MAX {
         limit = LIVE[i].budgets[kind]
         if limit == 0 {
-            limit = if kind == ipc.STATUS || kind == ipc.SUGGEST { 250 } else { LIVE[i].timeout }
+            limit = if kind == ipc.STATUS || kind == ipc.SUGGEST { 250 } else { worker_limit(i) }
         }
     }
     event.now() +% (limit * 1000)
@@ -67,7 +70,7 @@ fn queue_deadline(i: usize, kind: usize) -> u32 {
 
 fn exchange_limit(i: usize, boot: bool) -> u32 {
     if boot { return budget(i, INIT) }
-    let frame = &TX[i]
+    let frame = tx(i)
     if frame.data[2] == ipc.RELOAD { return budget(i, RELOAD) }
     if frame.data[2] == ipc.CALL && frame.end > 3 {
         let kind = frame.data[3] as usize

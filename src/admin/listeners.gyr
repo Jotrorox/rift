@@ -71,6 +71,7 @@ pub async fn start(path: &[u8]) -> bool {
         }
     }
     RUNNING = true
+    announce_token()
     true
 }
 

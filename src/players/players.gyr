@@ -5,7 +5,7 @@ use config
 use exec.event
 use os.clock
 
-pub const MAX: usize = 16384
+pub const MAX: usize = 32768
 pub struct Player {
     pub active: bool,
     pub joined: bool,
@@ -111,9 +111,23 @@ pub fn release(slot: usize) {
 // Variable size packets share pages from a single arena. Most actions fit
 // one page. No pending queue can use more than 128 KiB and no storage is
 // reserved per idle player. Link indices are one-based so zero means empty.
-pub enum Action { Message, Kick, Move(usize), CommandTransfer(usize), ToClient, ToBackend(usize), Disconnect, Refresh }
+pub enum Cause { Command, Admin, Extension, Queue, BungeeCord, Kick, Recovery }
+
+pub fn trigger(cause: Cause) -> &[u8] {
+    match cause {
+        Cause.Command => "command",
+        Cause.Admin => "admin",
+        Cause.Extension => "extension",
+        Cause.Queue => "queue",
+        Cause.BungeeCord => "bungeecord",
+        Cause.Kick => "kick",
+        Cause.Recovery => "recovery",
+    }
+}
+
+pub enum Action { Message, Kick, Move(usize, Cause), CommandTransfer(usize), ToClient, ToBackend(usize), Disconnect, Refresh }
 const PAGE: usize = 2048
-const PAGES: usize = 16384
+const PAGES: usize = MAX
 const PER_PLAYER: usize = 64
 const MAX_PACKET: usize = 32800
 struct Block {
@@ -233,14 +247,27 @@ pub fn component(slot: usize, value: &[u8], kick: bool) -> bool {
 }
 
 pub fn move_to(slot: usize, backend: usize) -> bool {
-    backend < config.NBACKENDS && post(slot, Action.Move(backend), "", false)
+    transfer_from(slot, backend, "extension")
+}
+
+pub fn transfer_from(slot: usize, backend: usize, reason: &[u8], destination: &[u8] = "") -> bool {
+    let cause = match reason {
+        "admin" => Cause.Admin,
+        "queue" => Cause.Queue,
+        "bungeecord" => Cause.BungeeCord,
+        "extension" => Cause.Extension,
+        "command" => Cause.Command,
+        _ => return false,
+    }
+    slot < LIMIT && SLOTS[slot].joined && backend < config.NBACKENDS &&
+        post(slot, Action.Move(backend, cause), destination, false)
 }
 
 // Only the two-argument /server command and its authenticated peer
 // delivery pass a privileged transfer to the player's socket owner.
-pub fn command_transfer(slot: usize, backend: usize) -> bool {
+pub fn command_transfer(slot: usize, backend: usize, destination: &[u8] = "") -> bool {
     slot < LIMIT && SLOTS[slot].joined && backend < config.NBACKENDS &&
-        post(slot, Action.CommandTransfer(backend), "", false)
+        post(slot, Action.CommandTransfer(backend), destination, false)
 }
 
 pub fn packet(slot: usize, to_backend: bool, data: &[u8]) -> bool {

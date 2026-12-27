@@ -7,12 +7,27 @@ use mem
 
 const BUCKETS: usize = 524288
 struct Index { stamp: u64, uuid: u32, name: u32, older: u32, newer: u32 }
-const UNLINKED: Index = Index { stamp: 0, uuid: 0, name: 0, older: 0, newer: 0 }
-static var LINKS: [Index; CAPACITY] = [UNLINKED; CAPACITY]
+// Keep the hot links contiguous for merge sort and collision chains, but
+// allocate only as pages fill. Capacity doubles from 1,024 entries (24 KiB)
+// to 4,194,304 (96 MiB). The last growth briefly retains a 48 MiB old map.
+static var LINKS: Option<mem.Buffer<Index>> = None
 static var HEADS: [u32; BUCKETS] = [0; BUCKETS]
 static var NAMES: [u32; BUCKETS] = [0; BUCKETS]
 static var FIRST: u32 = 0
 static var LAST: u32 = 0
+
+fn take_links() -> mem.Buffer<Index> {
+    let owned = LINKS
+    LINKS = None
+    match owned { Some(links) => links, None => mem.empty<Index>() }
+}
+
+fn index_at(i: usize) -> Index {
+    let owned = take_links()
+    let entry = mem.values(&owned)[i]
+    LINKS = Some(owned)
+    entry
+}
 
 fn bucket(uuid: &[u8; 16]) -> usize { str.hash(uuid) as usize % BUCKETS }
 
@@ -26,13 +41,16 @@ fn by_uuid(uuid: &[u8; 16]) -> Option<usize> {
     var link = HEADS[bucket(uuid)]
     if link == 0 { return None }
     let rows = take_pages()
+    let owned = take_links()
+    let links = mem.values(&owned)
     var found: Option<usize> = None
     while link != 0 {
         let i = link as usize - 1
         let r = &mem.row(&rows, i / PAGE)[i % PAGE]
         if wire.equal(&r.uuid, uuid) { found = Some(i); break }
-        link = LINKS[i].uuid
+        link = links[i].uuid
     }
+    LINKS = Some(owned)
     PAGES = Some(rows)
     found
 }
@@ -42,15 +60,18 @@ fn by_name(target: &[u8]) -> Option<usize> {
     var newest: u64 = 0
     var found: Option<usize> = None
     let rows = take_pages()
+    let owned = take_links()
+    let links = mem.values(&owned)
     while link != 0 {
         let i = link as usize - 1
         let r = &mem.row(&rows, i / PAGE)[i % PAGE]
-        if LINKS[i].stamp > newest && str.eq_ignore_case(target, &r.name[0..r.name_len as usize]) {
+        if links[i].stamp > newest && str.eq_ignore_case(target, &r.name[0..r.name_len as usize]) {
             found = Some(i)
-            newest = LINKS[i].stamp
+            newest = links[i].stamp
         }
-        link = LINKS[i].name
+        link = links[i].name
     }
+    LINKS = Some(owned)
     PAGES = Some(rows)
     found
 }
@@ -62,10 +83,13 @@ fn insert(i: usize, r: Record) {
     let id = (i + 1) as u32
     let b = bucket(&r.uuid)
     let n = name_bucket(&r.name)
-    LINKS[i] = Index { stamp: r.stamp, uuid: HEADS[b], name: NAMES[n], older: FIRST, newer: 0 }
+    let entry = Index { stamp: r.stamp, uuid: HEADS[b], name: NAMES[n], older: FIRST, newer: 0 }
+    var owned = take_links()
+    if i == mem.len(&owned) { mem.try_push(&mut owned, entry).unwrap() } else { mem.values_mut(&mut owned)[i] = entry }
     HEADS[b] = id
     NAMES[n] = id
-    if FIRST != 0 { LINKS[FIRST as usize - 1].newer = id } else { LAST = id }
+    if FIRST != 0 { mem.values_mut(&mut owned)[FIRST as usize - 1].newer = id } else { LAST = id }
+    LINKS = Some(owned)
     FIRST = id
     LATEST = LATEST.max(r.stamp)
     COUNT = COUNT.max(i + 1)
@@ -76,47 +100,52 @@ fn remove(i: usize) {
     let id = (i + 1) as u32
     let b = bucket(&old.uuid)
     let n = name_bucket(&old.name)
-    let entry = LINKS[i]
+    var owned = take_links()
+    let links = mem.values_mut(&mut owned)
+    let entry = links[i]
     var link = HEADS[b]
     if link == id { HEADS[b] = entry.uuid } else {
-        while LINKS[link as usize - 1].uuid != id { link = LINKS[link as usize - 1].uuid }
-        LINKS[link as usize - 1].uuid = entry.uuid
+        while links[link as usize - 1].uuid != id { link = links[link as usize - 1].uuid }
+        links[link as usize - 1].uuid = entry.uuid
     }
     link = NAMES[n]
     if link == id { NAMES[n] = entry.name } else {
-        while LINKS[link as usize - 1].name != id { link = LINKS[link as usize - 1].name }
-        LINKS[link as usize - 1].name = entry.name
+        while links[link as usize - 1].name != id { link = links[link as usize - 1].name }
+        links[link as usize - 1].name = entry.name
     }
-    if entry.older == 0 { LAST = entry.newer } else { LINKS[entry.older as usize - 1].newer = entry.newer }
-    if entry.newer == 0 { FIRST = entry.older } else { LINKS[entry.newer as usize - 1].older = entry.older }
+    if entry.older == 0 { LAST = entry.newer } else { links[entry.older as usize - 1].newer = entry.newer }
+    if entry.newer == 0 { FIRST = entry.older } else { links[entry.newer as usize - 1].older = entry.older }
+    LINKS = Some(owned)
 }
 
 // Merge already-sorted runs by rewiring links. Restoring even a full
 // directory needs no auxiliary copy of its entries or sort-key array.
-fn merge(var a: u32, var b: u32) -> u32 {
+fn merge(links: &mut mapped [Index], var a: u32, var b: u32) -> u32 {
     var first: u32 = 0
     var end: u32 = 0
     while a != 0 && b != 0 {
-        let use_a = LINKS[a as usize - 1].stamp >= LINKS[b as usize - 1].stamp
+        let use_a = links[a as usize - 1].stamp >= links[b as usize - 1].stamp
         let id = if use_a { a } else { b }
-        if first == 0 { first = id } else { LINKS[end as usize - 1].older = id }
+        if first == 0 { first = id } else { links[end as usize - 1].older = id }
         end = id
-        if use_a { a = LINKS[a as usize - 1].older } else { b = LINKS[b as usize - 1].older }
+        if use_a { a = links[a as usize - 1].older } else { b = links[b as usize - 1].older }
     }
     let rest = if a == 0 { b } else { a }
     if end == 0 { return rest }
-    LINKS[end as usize - 1].older = rest
+    links[end as usize - 1].older = rest
     first
 }
 
 fn restore_order() {
+    var owned = take_links()
+    let links = mem.values_mut(&mut owned)
     var runs: [u32; 32] = [0; 32]
     for i in 0..COUNT {
         var row = (i + 1) as u32
-        LINKS[i].older = 0
+        links[i].older = 0
         var k: usize = 0
         while runs[k] != 0 {
-            row = merge(runs[k], row)
+            row = merge(links, runs[k], row)
             runs[k] = 0
             k += 1
         }
@@ -125,13 +154,14 @@ fn restore_order() {
     FIRST = 0
     LAST = 0
     for run in &runs {
-        if run != 0 { FIRST = merge(run, FIRST) }
+        if run != 0 { FIRST = merge(links, run, FIRST) }
     }
     var cursor = FIRST
     while cursor != 0 {
         let i = cursor as usize - 1
-        LINKS[i].newer = LAST
+        links[i].newer = LAST
         LAST = cursor
-        cursor = LINKS[i].older
+        cursor = links[i].older
     }
+    LINKS = Some(owned)
 }

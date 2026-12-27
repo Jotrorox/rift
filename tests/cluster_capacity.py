@@ -161,7 +161,7 @@ async def run(nodes, lobby, games, rounds):
             # A permission image forces compaction after the last append.
             leader = await converge(initial)
             reply = leader.command(f"perms user {offline('Waiting')} meta set wave {wave}")
-            assert "Queued" in reply, reply
+            assert f"Updated permissions at revision {1 + wave}." == reply, reply
             await verify(initial, cfg, wave, 1 + wave)
             if wave == 1:
                 assert leader.command(f"cluster add delta {HOST}:{added.peer}")["queued"]
@@ -246,7 +246,7 @@ async def mesh(nodes, backend):
 
     rows = await eventually(summary, ready, timeout=60, interval=.25)
     leader = next(node for node in nodes if node.name == rows[0][1])
-    assert leader.command("cluster")["admission_slots"] == 255 * 16384
+    assert leader.command("cluster")["admission_slots"] == 255 * 32768
     assert nodes[-1].command("cluster")["slot"] == count
     await eventually(lambda: members(leader), lambda r: all(p["lag"] == 0 for p in r.values()))
     if leader is not nodes[-1]:

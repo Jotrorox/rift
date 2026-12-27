@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real vanilla, Paper and Pumpkin integration tests; Python 3.11+ and the fixture-specific Java runtime.
+"""Real vanilla, Paper, Spigot and Pumpkin integration tests; Python 3.11+ and the fixture-specific Java runtime.
 
 Downloads pinned official jars, verifies checksums, and runs isolated loopback
 servers. Packet layouts: https://github.com/PrismarineJS/minecraft-data/tree/master/data/pc/1.21.11
@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import platform
 import socket
+import shutil
 import struct
 import subprocess
 import time
@@ -719,8 +720,80 @@ def wait_ready(proc, ready, log, timeout=180):
     raise TimeoutError(f"startup timed out: {log}\n{log.read_text()[-4000:]}")
 
 
+def _sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def build_spigot(fixture):
+    """Build the selected game locally. Only the tool itself is distributed upstream."""
+    version = fixture["version"]
+    root = CACHE / "spigot"
+    root.mkdir(exist_ok=True, parents=True)
+    directory = root / version
+    output = directory / fixture["filename"]
+    info = directory / "build-info.json"
+    if info.exists() and output.exists():
+        recorded = json.loads(info.read_text())
+        if recorded["version"] != version or recorded["buildtools_sha256"] != fixture["buildtools_sha256"]:
+            raise ValueError(f"{info} is for a different version or tool")
+        if _sha256(output) != recorded["sha256"]:
+            raise ValueError(f"{output} no longer matches its build record")
+        return output
+
+    # Private workspaces let workers run different versions in parallel.
+    # Publish a complete jar and matching manifest in one directory rename.
+    with tempfile.TemporaryDirectory(dir=root, prefix=f".{version}-") as tmp:
+        work = Path(tmp)
+        stage = work / "output"
+        stage.mkdir()
+        tools = root / f"BuildTools-{fixture['buildtools_sha256']}.jar"
+        headers = {"User-Agent": "rift-integration-tests (https://github.com/Jotrorox/rift)"}
+        if not tools.exists():
+            request = urllib.request.Request(fixture["url"], headers=headers)
+            pending = work / "BuildTools.jar"
+            with urllib.request.urlopen(request, timeout=120) as response, pending.open("wb") as target:
+                shutil.copyfileobj(response, target)
+            if _sha256(pending) != fixture["buildtools_sha256"]:
+                raise ValueError("BuildTools checksum changed. Review the new release before updating the catalog.")
+            pending.replace(tools)
+        if _sha256(tools) != fixture["buildtools_sha256"]:
+            raise ValueError(f"BuildTools checksum mismatch: {tools}")
+        request = urllib.request.Request(f"https://hub.spigotmc.org/versions/{version}.json", headers=headers)
+        with urllib.request.urlopen(request, timeout=60) as response:
+            refs = json.load(response)["refs"]
+        java = java_binary(fixture["java"])
+        env = os.environ.copy()
+        if java != "java":
+            env["JAVA_HOME"] = str(Path(java).resolve().parents[1])
+            env["PATH"] = str(Path(java).resolve().parent) + os.pathsep + env["PATH"]
+        log = root / f"buildtools-{version}.log"
+        print(f"Building Spigot {version} with BuildTools. Log: {log}", flush=True)
+        with log.open("wb") as out:
+            result = subprocess.run(
+                [java, "-Xmx1536M", "-jar", tools, "--rev", version, "--output-dir", stage,
+                 "--compile", "spigot"], cwd=work, stdout=out, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, env=env, timeout=3600)
+        built = stage / output.name
+        if result.returncode or not built.is_file():
+            raise RuntimeError(f"BuildTools failed for Spigot {version}. See {log}")
+        (stage / info.name).write_text(json.dumps({
+            "version": version, "refs": refs, "buildtools_sha256": _sha256(tools),
+            "sha256": _sha256(built), "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }, indent=2) + "\n")
+        try:
+            stage.rename(directory)
+        except OSError:
+            if not (info.is_file() and output.is_file()):
+                raise
+            return build_spigot(fixture)
+    return output
+
+
 def download(name):
     fixture = SERVERS[name]
+    if fixture.get("build") == "buildtools":
+        return build_spigot(fixture)
     directory = CACHE / "downloads"
     directory.mkdir(parents=True, exist_ok=True)
     artifact = directory / fixture["filename"]
@@ -827,6 +900,7 @@ def test_hostname_routing(name, binary, directory, compression, first_backend):
         wait_ready(server, lambda: status_ready(second_backend, protocol), second_dir / "server.log")
         config_path = directory / "routing.lua"
         config_path.write_text(f"""return {{
+            server_list = false,
             listeners = {{public = '127.0.0.1:{frontend}'}},
             backends = {{first = '127.0.0.1:{first_backend}', second = 'localhost:{second_backend}'}},
             routes = {{public = {{['survival.example.test']='first', ['creative.example.test']='second',
@@ -868,6 +942,7 @@ def test_server(name, binary, directory, compression):
     server_log = directory / "server.log"
     config_path = directory / "proxy.lua"
     config_path.write_text(f"""return {{
+        server_list = false,
         listeners = {{public = '127.0.0.1:{frontend}'}},
         backends = {{main = '127.0.0.1:{backend}'}}, routes = {{public = 'main'}}, status_cache = {{}},
     }}""")
@@ -932,7 +1007,8 @@ def main():
     parser.add_argument("--accept-eula", action="store_true",
                         help="accept https://aka.ms/MinecraftEULA for the local test servers")
     parser.add_argument("--server", action="append", choices=SERVERS,
-                        help="server to test; repeat to select several (default: all)")
+                        help="repeat to select servers, including optional Spigot builds "
+                             "(defaults to vanilla, Paper and the matching Pumpkin fixture if available)")
     parser.add_argument("--jobs", type=int, choices=range(1, 4), default=1,
                         help="number of server processes to test in parallel")
     parser.add_argument("--compression", choices=["enabled", "disabled"], default="enabled")
@@ -942,11 +1018,11 @@ def main():
     if not __debug__:
         parser.error("do not use python -O: integration assertions must be enabled")
     names = list(dict.fromkeys(args.server or [name for name in SERVERS
-                                               if not name.startswith("pumpkin") or name == PUMPKIN]))
+                                               if not name.startswith(("spigot-", "pumpkin")) or name == PUMPKIN]))
     if any(n.startswith("pumpkin") and n != PUMPKIN for n in names):
         parser.error("this Pumpkin fixture does not match your operating system and CPU")
     if not args.accept_eula and any(not name.startswith("pumpkin") for name in names):
-        parser.error("--accept-eula is required for vanilla and Paper game servers")
+        parser.error("--accept-eula is required for vanilla, Spigot and Paper game servers")
     CACHE.mkdir(parents=True, exist_ok=True)
     binary = args.binary.resolve(strict=True)
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:

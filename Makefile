@@ -15,8 +15,10 @@ OUT ?= .
 DIST ?= dist
 SUFFIX := $(if $(findstring windows,$(HOST)),.exe,)
 RIFT := $(OUT)/rift$(SUFFIX)
+SESSION_TEST := $(OUT)/rift-session-test$(SUFFIX)
 COMPONENT := $(OUT)/rift-component$(SUFFIX)
 DATABASE := $(OUT)/rift-database$(SUFFIX)
+LUAJIT := $(OUT)/rift-luajit$(SUFFIX)
 SDK_OUT ?= $(abspath build/sdk)
 BACKEND_OUT ?= $(abspath sdk/backend/target)
 # Linux containers may disable io_uring. Use epoll for the distributed
@@ -26,12 +28,15 @@ WAKE := --wake $(LINUX_WAKE)
 STD := --std "$(abspath build/.rift-std/std)"
 NATIVE_WAKE := $(if $(filter Linux,$(shell uname -s)),$(WAKE))
 FLAGS := --locked $(STD) --host $(GYR_HOST) $(if $(filter native,$(HOST)),$(NATIVE_WAKE),$(if $(filter linux-%,$(HOST)),$(WAKE)))
-SOURCES := src tests components/src components/protocol/src database/src database/protocol/src
+SOURCES := src tests process_guard/src components/src components/support components/protocol/src database/src database/protocol/src
 SUITES ?= tests src
 
-.PHONY: all build proxy component database toolchain check test unit wire matrix quic dashboard sdk sdk-c sdk-go sdk-rust capacity integration bench stress package source fmt fmt-check docs-check clean
+.PHONY: all build session-test proxy component database luajit toolchain check test unit wire matrix quic dashboard sdk sdk-c sdk-go sdk-rust capacity integration bench stress package source fmt fmt-check docs-check clean
 all: build
-build: proxy component database
+build: proxy component database luajit
+
+luajit:
+	"$(PYTHON)" scripts/build-luajit.py --host "$(HOST)" --output "$(LUAJIT)" --zig "$(ZIG)"
 
 ifeq ($(GYR),$(PINNED_GYR))
 toolchain: $(PINNED_GYR)
@@ -88,14 +93,17 @@ site: site-check
 unit: toolchain
 	"$(GYR)" test --locked $(STD) --host native $(NATIVE_WAKE) $(SUITES)
 
-wire: build
-	"$(PYTHON)" scripts/test.py --binary "$(RIFT)"
+session-test: toolchain
+	"$(PYTHON)" scripts/build-test-proxy.py --compiler "$(GYR)" $(STD) --output "$(SESSION_TEST)"
+
+wire: build session-test
+	"$(PYTHON)" scripts/test.py --binary "$(RIFT)" --session-binary "$(SESSION_TEST)"
 
 matrix: proxy
 	"$(PYTHON)" tests/translate_matrix.py --binary "$(RIFT)" --deep
 
-quic: build
-	"$(PYTHON)" scripts/test.py --binary "$(RIFT)" --quic
+quic: build session-test
+	"$(PYTHON)" scripts/test.py --binary "$(RIFT)" --session-binary "$(SESSION_TEST)" --quic
 
 test: unit wire
 
@@ -104,6 +112,7 @@ dashboard: build
 	"$(PYTHON)" tests/dashboard.py --binary "$(RIFT)"
 
 capacity: build
+	"$(PYTHON)" tests/plugins_persistent.py --binary "$(RIFT)" --deferred-capacity
 	"$(PYTHON)" tests/cluster_admission_capacity.py --gyr "$(GYR)" $(STD)
 	"$(PYTHON)" tests/cluster_routes.py --binary "$(RIFT)" --gyr "$(GYR)" $(STD)
 	"$(PYTHON)" tests/cluster_capacity.py --binary "$(RIFT)"
@@ -113,13 +122,14 @@ capacity: build
 # proxy and sandbox as the hand-written fixtures in the standard suite.
 sdk: sdk-c sdk-go sdk-rust
 
-sdk-c: proxy component
+sdk-c: proxy component luajit session-test
 	$(MAKE) -C examples/plugins/c OUT="$(SDK_OUT)/c/upper.wasm"
 	"$(PYTHON)" tests/sdk_c.py --binary "$(RIFT)" --guest "$(SDK_OUT)/c/upper.wasm"
 	@set -e; for fixture in permissions servers bus profile deferred files; do \
 		./sdk/c/build.sh -o "$(SDK_OUT)/c/$$fixture.wasm" "tests/fixtures/guests/$$fixture.c"; \
-		case "$$fixture" in permissions) set -- --cluster;; servers) set -- --quic;; *) set --;; esac; \
-		"$(PYTHON)" "tests/component_$${fixture}.py" --binary "$(RIFT)" --guest "$(SDK_OUT)/c/$$fixture.wasm" "$$@"; \
+		exe="$(RIFT)"; set --; \
+		case "$$fixture" in permissions) set -- --cluster;; servers) set -- --quic;; profile) exe="$(SESSION_TEST)";; esac; \
+		"$(PYTHON)" "tests/component_$${fixture}.py" --binary "$$exe" --guest "$(SDK_OUT)/c/$$fixture.wasm" "$$@"; \
 	done
 
 sdk-go: proxy component
@@ -150,10 +160,10 @@ stress: proxy
 	"$(PYTHON)" tests/stress.py --binary "$(RIFT)"
 
 package: build
-	"$(PYTHON)" scripts/package.py --binary "$(RIFT)" --component "$(COMPONENT)" --database "$(DATABASE)" --host "$(HOST)" --dist "$(DIST)"
+	"$(PYTHON)" scripts/package.py --binary "$(RIFT)" --component "$(COMPONENT)" --database "$(DATABASE)" --luajit "$(LUAJIT)" --host "$(HOST)" --dist "$(DIST)"
 
 source:
 	"$(PYTHON)" scripts/package.py --host source --dist "$(DIST)"
 
 clean:
-	rm -f "$(RIFT)" "$(COMPONENT)" "$(DATABASE)"
+	rm -f "$(RIFT)" "$(COMPONENT)" "$(DATABASE)" "$(LUAJIT)" "$(SESSION_TEST)"

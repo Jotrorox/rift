@@ -31,6 +31,7 @@ fn call(p: &mut rift.Plugin, app: &wasi.App, w: &mut wasi.Writer) -> Result<(), 
     let step = rift.call(p, app, w)?
     let outcome = finish(step, p, app, w)
     captured(&mut p.instance.ctx)?
+    if outcome.is_ok() { wasi.collect_http(&mut p.instance) }
     outcome
 }
 
@@ -51,6 +52,7 @@ fn registration(p: &rift.Plugin, app: &wasi.App) -> Result<(), wasm.Error> {
     ipc.start(&mut OUT, ipc.READY)
     var mask: u32 = 0
     let explicit = wasi.count(wasi.field(payload(result)?, "hooks")?)? != 0
+    if !explicit { mask |= ipc.DEFAULT_HOOKS }
     for i, hook in &ipc.HOOKS {
         if !explicit && (i == ipc.HTTP || i == ipc.EVENT) { continue }
         if rift.enabled(p, hook) { mask |= (1 as u32) << (i as u32) }
@@ -125,6 +127,11 @@ fn begin(p: &mut rift.Plugin, w: &mut wasi.Writer, kind: usize, r: &mut ipc.Read
     if kind == ipc.ROUTE {
         wasi.set_text(w, wasi.at_field(w, input, "listener")?, listener)?
         wasi.set_text(w, wasi.at_field(w, input, "peer-ip")?, ip)?
+        wasi.set_text(w, wasi.at_field(w, input, "peer-addr")?, ipc.read(&IN, r))?
+        wasi.set_unsigned(w, wasi.at_field(w, input, "peer-port")?, ipc.read_number(&IN, r) as u64)?
+        wasi.set_text(w, wasi.at_field(w, input, "local-addr")?, ipc.read(&IN, r))?
+        wasi.set_text(w, wasi.at_field(w, input, "local-ip")?, ipc.read(&IN, r))?
+        wasi.set_unsigned(w, wasi.at_field(w, input, "local-port")?, ipc.read_number(&IN, r) as u64)?
         return option(w, wasi.at_field(w, input, "default-backend")?, target)
     }
     let ctx = if kind == ipc.CHAT || kind == ipc.DIALOG || kind == ipc.MENU { wasi.at_field(w, input, "ctx")? } else { input }
@@ -144,10 +151,10 @@ fn begin(p: &mut rift.Plugin, w: &mut wasi.Writer, kind: usize, r: &mut ipc.Read
         wasi.set_text(w, wasi.at_field(w, ctx, "word")?, ipc.read(&IN, r))?
         wasi.set_unsigned(w, wasi.at_field(w, ctx, "position")?, ipc.read_number(&IN, r) as u64)?
     }
-    if kind == ipc.TRANSFER || kind == ipc.LEAVE || kind == ipc.KICK { option(w, wasi.at_field(w, ctx, "reason")?, line)? }
+    if kind == ipc.TRANSFER || kind == ipc.SWITCH || kind == ipc.LEAVE || kind == ipc.KICK { option(w, wasi.at_field(w, ctx, "reason")?, line)? }
     if kind == ipc.SWITCH {
         let some = wasi.set_case(w, wasi.at_field(w, ctx, "success")?, "some")?
-        wasi.set_bool(w, some, true)?
+        wasi.set_bool(w, some, ipc.byte(&IN, r) == 1)?
     }
     if kind == ipc.CHAT {
         wasi.set_text(w, wasi.at_field(w, input, "text")?, line)?
@@ -247,6 +254,7 @@ fn run(code: &wasi.Linked, name: &[u8], config: &[u8]) -> Result<(), wasm.Error>
             wasi.set_text(&mut w, wasi.at_item(&w, stop, 0)?, "Rift stopped")?
             return call(&mut p, &app, &mut w)
         } else if op == ipc.ACTIVATE {
+            wasi.host_activate(UNRESTRICTED)
             save_files(&p.instance.ctx)?
         } else if op == ipc.RELOAD {
             let reload = rift.begin(&mut p, &mut w, "reload")?

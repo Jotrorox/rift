@@ -7,7 +7,7 @@ use presentation
 
 const MAX_SUBS: usize = 64
 struct Subscription {
-    active: bool, dynamic: bool, owner: usize, subject: [u8; ..bus.SUBJECT], group: [u8; ..bus.NAME],
+    active: bool, dynamic: bool, owner: usize, subject: [u8; ..bus.SUBJECT], group: [u8; ..bus.QUEUE_NAME],
 }
 const NONE_SUB: Subscription = Subscription { active: false, dynamic: false, owner: MAX, subject: [], group: [] }
 static var SUBS: [Subscription; MAX_SUBS] = [NONE_SUB; MAX_SUBS]
@@ -49,7 +49,7 @@ fn subscribe(i: usize, subject: &[u8], group: &[u8]) -> bool {
         for s in &SUBS { if s.owner != MAX && PUBLISHED[s.owner] { used += 1 } }
         if used >= MAX_SUBS / 2 { return reply(i, false, 0, "too many component subscriptions") }
     }
-    if !bus.valid_subject(subject, true) || (group.len() > 0 && !bus.valid_name(group)) { return reply(i, false, 0, "invalid subject or group") }
+    if !bus.valid_subject(subject, true) || !bus.valid_queue(group) { return reply(i, false, 0, "invalid subject or group") }
     if PUBLISHED[i] && !dynamic {
         for k in 0..MAX_SUBS {
             let s = &SUBS[k]
@@ -115,7 +115,9 @@ fn field(m: &mut lua.VM, t: lua.HostValue, name: &[u8]) -> Result<&[u8], lua.Err
 }
 
 fn accepted(slot: usize) {
-    if QUEUE[slot].bad {
+    let ok = submit(slot)
+    observer_metric(REQUESTS[slot].owner, REQUESTS[slot].kind as usize, ok)
+    if !ok {
         release(slot)
         config.FAILURES += 1
     }
@@ -133,8 +135,8 @@ pub fn message(m: &mut lua.VM, ctx: lua.HostValue) -> Result<bool, lua.Error> {
         let j = (k + CURSOR) % MAX_SUBS
         let s = &SUBS[j]
         if !s.active || !requested(s.owner, ipc.BUS) || !config.equal(group, &s.group) || !config.equal(filter, &s.subject) { continue }
-        let at = match acquire(s.owner, 0) { Some(at) => at, None => { config.FAILURES += 1; continue } }
-        let f = &mut QUEUE[at]
+        let at = match acquire(s.owner, 0) { Some(at) => at, None => { observer_metric(s.owner, ipc.BUS, false); config.FAILURES += 1; continue } }
+        let f = &mut QUEUE[LOCAL_SLOTS]
         ipc.start(f, ipc.CALL)
         ipc.put(f, ipc.BUS as u8)
         ipc.wide(f, j as u64 + 1)
@@ -163,6 +165,7 @@ fn write_click(m: &mut lua.VM, ctx: lua.HostValue, menu: bool, f: &mut ipc.Frame
     let listener = config.listener(field(m, ctx, "listener")?).unwrap_or(0)
     let protocol = match lua.get_field(m, ctx, "protocol")? { lua.HostValue.Integer(n) => n as i32, _ => 0 }
     let details = Context {
+        details: NO_DETAILS,
         kind: if menu { ipc.MENU } else { ipc.DIALOG }, slot: config.NONE, listener: listener,
         protocol: protocol, target: config.NONE,
         name: field(m, ctx, "name")?, uuid: uuid, host: field(m, ctx, "hostname")?, ip: field(m, ctx, "peer_ip")?, line: "",
@@ -188,8 +191,9 @@ fn write_click(m: &mut lua.VM, ctx: lua.HostValue, menu: bool, f: &mut ipc.Frame
 
 pub fn click(m: &mut lua.VM, owner: usize, ctx: lua.HostValue, menu: bool) -> Result<(), lua.Error> {
     if owner == 0 || owner > MAX || !PUBLISHED[owner - 1] { return Ok(()) }
-    let at = match acquire(owner - 1, 0) { Some(k) => k, None => { config.FAILURES += 1; return Ok(()) } }
-    if let Err(e) = write_click(m, ctx, menu, &mut QUEUE[at]) {
+    let closing = menu && config.equal(field(m, ctx, "kind")?, "close")
+    let at = match acquire(owner - 1, 0, closing) { Some(k) => k, None => { observer_metric(owner - 1, if menu { ipc.MENU } else { ipc.DIALOG }, false); config.FAILURES += 1; return Ok(()) } }
+    if let Err(e) = write_click(m, ctx, menu, &mut QUEUE[LOCAL_SLOTS]) {
         release(at)
         return Err(e)
     }
@@ -203,8 +207,8 @@ pub fn notify(notice: &config.Notice) {
     for i in &ORDER {
         let bit = (1 as u64) << (i as u32)
         if notice.audience & bit == 0 { continue }
-        let k = match acquire(i, 0) { Some(k) => k, None => { config.EVENT_DROPS += 1; continue } }
-        let f = &mut QUEUE[k]
+        let k = match acquire(i, 0) { Some(k) => k, None => { observer_metric(i, ipc.EVENT, false); config.EVENT_DROPS += 1; continue } }
+        let f = &mut QUEUE[LOCAL_SLOTS]
         ipc.start(f, ipc.CALL)
         ipc.put(f, ipc.EVENT as u8)
         ipc.bytes(f, &notice.subject)

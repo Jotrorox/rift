@@ -257,9 +257,8 @@ type Context struct {
 
 // Connection represents the record "rift:plugin/types@0.3.0#connection".
 //
-// The route hook runs after the handshake. The Gyr host supplies the
-// listener, peer IP and matching default backend. Other address and port
-// fields have empty or zero values.
+// The route hook runs before the Minecraft handshake. The peer reflects a
+// trusted PROXY header when present. The local endpoint belongs to the socket.
 //
 //	record connection {
 //		listener: string,

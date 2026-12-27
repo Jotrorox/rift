@@ -4,10 +4,12 @@
 import argparse
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -54,7 +56,14 @@ def limits(binary):
             ("restart_ms=200", "restart_ms=0", "invalid component limit"),
             ("restart_ms=200", "timeout_ms=30001", "30 seconds"),
             ("restart_ms=200", "hot_reload=true, background=true", "hot_reload requires"),
-            ("restart_ms=200", "network=true", "exact METHOD URL"),
+            ("restart_ms=200", "background={workers=17}", "workers must be"),
+            ("restart_ms=200", "background={workers=0}", "workers must be"),
+            ("restart_ms=200", "background={capacity=1025}", "capacity must be"),
+            ("restart_ms=200", "background={capacity=0}", "capacity must be"),
+            ("restart_ms=200", 'background={entry="../worker.lua"}', "invalid Lua worker"),
+            ("restart_ms=200", 'background={entry="worker.lua"}', "requires a Lua plugin"),
+            ("restart_ms=200", 'cluster="unknown"', "cluster must be"),
+            ("restart_ms=200", 'filesystem={"relative"}', "absolute directory"),
             ("restart_ms=200", 'network={"GET http://example.org/"}', "loopback HTTP URL"),
             ("restart_ms=200", "ffi=true", "LuaJIT options require"),
         ):
@@ -212,7 +221,7 @@ def wasm(binary):
         logs = operator(admin, "/api/command", "plugins logs guard")["lines"]
         assert any("restart_requested" in line for line in logs) and any("failed" in line for line in logs)
         # A signing-policy change replaces even hot-reloadable workers.
-        path.write_text(original.replace("listeners =", "authentication = {signed_chat = false}, listeners =", 1))
+        path.write_text(original.replace("listeners =", "authentication = {signed_chat = false, allow_offline_hooks=true}, listeners =", 1))
         wait("reloaded configuration, revision 4")
         assert state()["restarts"] == 5
         assert console(admin, "greet unsigned") == "unsigned"
@@ -245,8 +254,8 @@ class Responder(BaseHTTPRequestHandler):
         self.wfile.write(value)
 
 
-def serve(cleanup):
-    http = ThreadingHTTPServer(("127.0.0.1", 0), Responder)
+def serve(cleanup, handler=Responder):
+    http = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     http.requests = []
     cleanup.callback(http.server_close)
     thread = threading.Thread(target=http.serve_forever, daemon=True)
@@ -473,6 +482,734 @@ def native(binary):
     print("ok: LuaJIT optional FFI, native modules, interpreter mode and private paths")
 
 
+def wasi_host(binary):
+    """Probe direct WASI descriptors and real loopback sockets from a component."""
+    with ExitStack() as cleanup:
+        root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        mount = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        cfg = root / "rift.lua"
+        for name in ("host", "jobs"):
+            shutil.copy(FIXTURE.with_name(name + ".wasm"), root / (name + ".wasm"))
+        probe = root / "probe.txt"
+        probe.write_bytes(b"X" * 1048577)
+        server = serve(cleanup)
+        upstream = f"127.0.0.1:{server.server_port}".encode()
+        entries = '''
+            host = {path="host.wasm", http=true, allow={}},
+            fetch = {path="jobs.wasm", http=true}
+        '''
+        restricted = config(25566, entries)
+        check(binary, cfg, restricted)
+        with running(binary, cfg) as (_, wait):
+            admin = ready_operator(wait)
+            assert extension(admin, "host", "/file", b"ungranted") == "denied"
+            assert extension(admin, "host", "/tcp", b"80") == "denied"
+            assert extension(admin, "fetch", "/fetch", upstream) == "0"
+            assert not server.requests and not (mount / "ungranted").exists()
+
+        grants = 'filesystem={"host",%s},' % json.dumps(str(mount))
+        enabled = restricted.replace("http=true", "http=true, network=true").replace("allow={}", grants + " allow={}")
+        check(binary, cfg, enabled.replace(grants, 'filesystem={%s},' % json.dumps(str(root))), "absolute directory")
+        check(binary, cfg, enabled.replace(grants, 'filesystem={"host","host"},'), "duplicate filesystem")
+        report = check(binary, cfg, enabled)
+        assert "live WASI files" in report and "unrestricted network" in report, report
+        assert str(mount) not in report
+        with running(binary, cfg) as (_, wait):
+            admin = ready_operator(wait)
+            caps = operator(admin, "/api/command", "plugins status host")["capabilities"]
+            assert caps["host_filesystem"] and caps["unrestricted_network"]
+            assert extension(admin, "host", "/file", b"capture.bin") == "ok"
+            assert (mount / "capture.bin").read_bytes() == b"ping"
+            assert extension(admin, "host", "/file", b"../capture.bin") == "denied"
+            assert extension(admin, "host", "/file", b"/capture.bin") == "denied"
+            try:
+                (mount / "link").symlink_to(root, target_is_directory=True)
+            except OSError:
+                pass
+            else:
+                assert extension(admin, "host", "/file", b"link/probe.txt") == "denied"
+            assert probe.read_bytes() == b"X" * 1048577
+            # A second open reads current host bytes, even after activation.
+            probe.write_bytes(b"Y" * 1048577)
+            assert extension(admin, "host", "/file", b"changed") == "denied"
+            assert not (mount / "changed").exists()
+            # Numeric DNS lookup, stream and datagram I/O each use the host.
+            with socket.create_server(("127.0.0.1", 0)) as tcp:
+                tcp.settimeout(4)
+
+                def stream_echo():
+                    with tcp.accept()[0] as client:
+                        client.settimeout(4)
+                        assert client.makefile("rb").read(4) == b"ping"
+                        client.sendall(b"pong")
+
+                thread = threading.Thread(target=stream_echo, daemon=True)
+                thread.start()
+                assert extension(admin, "host", "/tcp", str(tcp.getsockname()[1]).encode()) == "ok"
+                thread.join(5)
+                assert not thread.is_alive()
+            port = int(extension(admin, "host", "/srv", b""))
+            with socket.create_connection(("127.0.0.1", port), timeout=4) as client:
+                client.sendall(b"pong")
+                assert extension(admin, "host", "/accept", b"") == "ok"
+                assert client.makefile("rb").read(4) == b"ping"
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.bind(("127.0.0.1", 0))
+                udp.settimeout(4)
+
+                def datagram_echo():
+                    data, peer = udp.recvfrom(1024)
+                    assert data == b"ping"
+                    udp.sendto(b"pong", peer)
+
+                thread = threading.Thread(target=datagram_echo, daemon=True)
+                thread.start()
+                assert extension(admin, "host", "/udp", str(udp.getsockname()[1]).encode()) == "ok"
+                thread.join(5)
+                assert not thread.is_alive()
+            for _ in range(2):
+                assert extension(admin, "fetch", "/fetch", upstream) == "201"
+            assert server.requests == ["/", "/"]
+
+        # Live /data uses the plugin's own data directory and can coexist
+        # with ordinary metadata imports without creating a second mount.
+        plugin_root = root / "plugins" / "host"
+        plugin_root.mkdir(parents=True)
+        probe.write_bytes(b"X" * 1048577)
+        data = enabled.replace(grants, 'filesystem={"host","data"},').replace('allow={}', 'allow={"meta.data-dir"}')
+        check(binary, cfg, data)
+        with running(binary, cfg) as (_, wait):
+            admin = ready_operator(wait)
+            assert extension(admin, "host", "/file", b"save.bin") == "ok"
+            assert (plugin_root / "data" / "save.bin").read_bytes() == b"ping"
+    print("ok: explicit WASI host and data directories, read-only host, containment, DNS, HTTP, TCP and UDP")
+
+
+def wasi_http_lifetime(binary):
+    """Keep live WASI handles across callbacks while reclaiming dropped ones."""
+    class Replies(Responder):
+        def do_GET(self):
+            self.server.requests.append(self.path)
+            self.send_response(self.server.code)
+            self.send_header("Content-Length", "32768")
+            for i in range(6):
+                self.send_header(f"X-Reply-{i}", "present")
+            self.end_headers()
+            self.wfile.write(b"x" * 32768)
+
+    with ExitStack() as cleanup:
+        root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        cfg = root / "rift.lua"
+        shutil.copy(FIXTURE.with_name("jobs.wasm"), root / "jobs.wasm")
+        server = serve(cleanup, Replies)
+        target = f"127.0.0.1:{server.server_port}"
+        cfg.write_text(config(25566, '''
+            exact = {path="jobs.wasm", http=true, restart="never", network={"GET http://%s/"}},
+            unrestricted = {path="jobs.wasm", http=true, restart="never", network=true}
+        ''' % target))
+        _, wait = cleanup.enter_context(running(binary, cfg))
+        admin = ready_operator(wait)
+        for name in ("exact", "unrestricted"):
+            server.requests.clear()
+            # Abandon one request before polling. A second future stays
+            # pending while later calls use the same permission.
+            server.code = 207
+            assert extension(admin, name, "/abort", target.encode()) == "1"
+            assert extension(admin, name, "/begin", target.encode()) == "1"
+            assert not server.requests
+            assert extension(admin, name, "/saved", target.encode()) == "1"
+            # Exceed the 1,024 message, 4,096 header and 16 MiB storage
+            # limits cumulatively, keeping only two handles alive.
+            server.code = 201
+            for _ in range(520):
+                assert extension(admin, name, "/fetch", target.encode()) == "201"
+            assert extension(admin, name, "/check", b"") == "207"
+            server.code = 202
+            assert extension(admin, name, "/reply", b"") == "202"
+            assert server.requests == ["/"] * 522
+            assert inventory(admin)[name]["failures"] == 0
+        assert extension(admin, "exact", "/fetch", b"127.0.0.1:9") == "0"
+    print("ok: WASI HTTP storage reuse, overlapping requests, cancellation and retained responses")
+
+
+def identity_gate(binary):
+    """No implicit or named player registrations on unauthenticated listeners."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        cfg = root / "rift.lua"
+        plugin = root / "plugins" / "filter"
+        plugin.mkdir(parents=True)
+        init = plugin / "init.lua"
+        config = '''
+          return {
+            listeners = {public = "127.0.0.1:0"},
+            admin = {listen = "127.0.0.1:0", token_env = "RIFT_ADMIN_TOKEN",
+                     permissions = {"plugins","read","http","reload"}},
+            backends = {lobby = "127.0.0.1:25566"},
+            routes = {public = "lobby"},
+            components = {filter = {path="plugins/filter/init.lua", trusted=true,
+                                    restart="always", restart_ms=20}}
+          }'''
+        online = config.replace("listeners =", '''authentication={online_mode=true},
+            forwarding={mode="bungeecord"}, listeners =''')
+        warning = "persistent plugins require authentication.online_mode"
+        for hook in ("login", "initial_server", "before_transfer", "command", "suggest",
+                     "join", "after_transfer", "disconnect", "chat", "kick"):
+            init.write_text(f'rift.on("{hook}", function() end)')
+            reason = "hook " + hook.replace("_", "-") + " requires authentication.online_mode"
+            assert warning in check(binary, cfg, config, reason)
+        init.write_text('rift.command("checkplayer", function() end)')
+        check(binary, cfg, config, "plugin commands require authentication.online_mode")
+        init.write_text('return true')
+        check(binary, cfg, config, "empty hook list")
+        assert warning not in check(binary, cfg, online)
+        shutil.copy(FIXTURE.with_name("host.wasm"), root / "host.wasm")
+        wasm = config.replace('path="plugins/filter/init.lua", trusted=true', 'path="host.wasm", config_json="true"')
+        check(binary, cfg, wasm, "empty hook list")
+
+        # A failed replacement initializes once, even with restart=always.
+        attempts = root / "attempts"
+        init.write_text('''
+            local _, settings = ...
+            if settings.invalid then
+                local f = assert(io.open(settings.invalid, "a"))
+                f:write("x")
+                f:close()
+                rift.on("login", function() end)
+            end
+            rift.on("route", function() end)
+            rift.on("status", function() end)
+            rift.on("event", function() end)
+            rift.on("message", function() end)
+            rift.on("timer", function() end)
+            rift.on("http", function() return "running" end)
+        ''')
+        safe = config.replace("trusted=true", "trusted=true, http=true")
+        assert warning in check(binary, cfg, safe)
+        strict = subprocess.run([binary, "check", "--strict", cfg], capture_output=True, text=True, timeout=10)
+        assert strict.returncode == 0 and warning in strict.stderr, (strict.stdout, strict.stderr)
+        with running(binary, cfg) as (_, wait):
+            admin = ready_operator(wait)
+            assert extension(admin, "filter", "/") == "running"
+            bad = "config_json=[[%s]]," % json.dumps({"invalid": str(attempts)})
+            cfg.write_text(safe.replace("trusted=true,", "trusted=true, " + bad))
+            wait("hook login requires authentication.online_mode")
+            assert inventory(admin)["filter"]["restarts"] == 0
+            assert extension(admin, "filter", "/") == "running"
+            # Every allowed identity-policy change creates a fresh worker.
+            cfg.write_text(safe.replace("listeners =", "authentication={allow_offline_hooks=true}, listeners ="))
+            wait("reloaded configuration, revision 2")
+            assert inventory(admin)["filter"]["restarts"] == 1
+            cfg.write_text(safe)
+            wait("reloaded configuration, revision 3")
+            assert inventory(admin)["filter"]["restarts"] == 2
+            assert attempts.read_text() == "x"
+    print("ok: verified player registrations, implicit lists, offline-safe hooks, check warnings and reloads")
+
+
+def mailbox(binary):
+    """Saturate one observer queue while a second plugin and logins make progress."""
+    with ExitStack() as cleanup:
+        root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        cfg = root / "rift.lua"
+        slow = root / "plugins" / "slow"
+        sender = root / "plugins" / "sender"
+        gate = slow / "data"
+        gate.mkdir(parents=True)
+        sender.mkdir()
+        backend = Backend("lobby")
+        cleanup.callback(backend.close)
+        (slow / "init.lua").write_text(r'''
+            local _, cfg = ...
+            local received, failures, closed = 0, 0, false
+            rift.subscribe("backlog.slow", function(msg)
+                if msg.payload == "block" then
+                    assert(io.open(cfg.gate .. "/blocked", "wb")):close()
+                    repeat
+                        local ready = io.open(cfg.gate .. "/go", "rb")
+                        if ready then ready:close(); break end
+                    until false
+                    return
+                end
+                received = received + 1
+                local padding = string.rep("x", received % 2 == 0 and 1500 or 0)
+                if msg.payload ~= tostring(received) .. padding then failures = failures + 1 end
+            end)
+            rift.on("login", function(ctx)
+                if ctx.name == "Backlog" then return {deny = "unexpected queued login"} end
+            end)
+            rift.command("openbox", function(ctx)
+                assert(rift.players.menu(ctx.uuid, {id="backlog", type="hopper", title="Backlog",
+                    state={marker="retained"}, slots={{slot=2, item="stone", id="pick"}}}))
+                return true
+            end)
+            rift.on("menu", function(ctx)
+                closed = ctx.kind == "close" and ctx.reason == "player" and
+                    ctx.state.marker == "retained" and received == 1024
+            end)
+            rift.on("http", function(ctx)
+                if ctx.path == "/stale" then failures = failures + 1 end
+                return {json = {received = received, failures = failures, closed = closed}}
+            end)
+        ''')
+        (sender / "init.lua").write_text(r'''
+            local sent = 0
+            rift.on("http", function(ctx)
+                if ctx.path == "/start" then
+                    assert(rift.publish("backlog.slow", "block") == 1)
+                elseif ctx.path == "/send" then
+                    for j = 1, 64 do
+                        sent = sent + 1
+                        local padding = string.rep("x", sent % 2 == 0 and 1500 or 0)
+                        assert(rift.publish("backlog.slow", tostring(sent) .. padding) == 1)
+                    end
+                elseif ctx.path == "/overflow" then
+                    assert(rift.publish("backlog.slow", "extra") == 1)
+                end
+                return {json = {sent = sent}}
+            end)
+        ''')
+        cfg.write_text(config(backend.port, '''
+            slow = {path="plugins/slow/init.lua", trusted=true, http=true, timeout_ms=30000,
+                    on_timeout="continue", deadlines={http=150,login=10000}, config_json=[[%s]]},
+            sender = {path="plugins/sender/init.lua", trusted=true, http=true, timeout_ms=10000}
+        ''' % json.dumps({"gate": str(gate)})))
+        port, wait = cleanup.enter_context(running(binary, cfg))
+        admin = ready_operator(wait)
+
+        def calls(hook, outcome):
+            labels = {"plugin": "slow", "hook": hook, "outcome": outcome}
+            samples = operator(admin, "/api/metrics.json")["samples"]
+            return next((s["value"] for s in samples if s["metric"] == "rift_plugin_calls_total"
+                         and s["labels"] == labels), 0)
+
+        viewer = Player(port, "Viewer", 774)
+        cleanup.callback(viewer.close)
+        viewer.command("openbox")
+        packet, data = viewer.client.receive()
+        assert packet == 57 and b"Backlog" in data, (packet, data)
+        window = data[0]
+        for _ in range(5):
+            assert viewer.client.receive()[0] == 20
+        assert viewer.client.receive() == (94, b"\0")
+        prior = inventory(admin)["slow"]["callbacks"]
+        try:
+            assert extension(admin, "sender", "/start")["sent"] == 0
+            eventually((gate / "blocked").exists, bool)
+            # A timed-out request must release its slot before the queue fills.
+            extension(admin, "slow", "/stale", expected=503)
+            for batch in range(1, 17):
+                assert extension(admin, "sender", "/send")["sent"] == batch * 64
+            eventually(lambda: calls("message", "queued"), lambda n: n == 1025)
+            extension(admin, "sender", "/overflow")
+            eventually(lambda: calls("message", "dropped"), lambda n: n == 1)
+            # Menu closure must still arrive behind all earlier messages.
+            viewer.client.send(18, bytes([window]))
+            eventually(lambda: calls("menu", "queued"), lambda n: n == 1)
+            extension(admin, "slow", "/full", expected=503)
+            assert calls("http", "timeout") == 2
+            # A full inbox applies on_timeout immediately, even for a
+            # ten-second login budget. The sender's own mailbox is empty.
+            player = Player(port, "Backlog", 774)
+            cleanup.callback(player.close)
+            assert not player.kicked and player.where() == "lobby"
+            assert calls("login", "timeout") == 1
+            assert extension(admin, "sender", "/alive") == {"sent": 1024}
+        finally:
+            (gate / "go").touch()
+        eventually(lambda: inventory(admin)["slow"]["callbacks"], lambda n: n >= prior + 1026, timeout=15)
+        assert extension(admin, "slow", "/progress") == {"received": 1024, "failures": 0, "closed": True}
+        assert not backend.errors, backend.errors
+    print("ok: 1024 pending calls per plugin, FIFO delivery, menu close, overload, cancellation and continued service")
+
+
+def deferred_lifecycle(binary):
+    """Keep 32 simultaneous tickets, check reload boundaries, and drain pending work."""
+    with ExitStack() as cleanup:
+        root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        cfg = root / "rift.lua"
+        plugin = root / "plugins" / "tickets"
+        plugin.mkdir(parents=True)
+        lobby = Backend("lobby")
+        cleanup.callback(lobby.close)
+        games = Backend("games")
+        cleanup.callback(games.close)
+        (plugin / "init.lua").write_text(r'''
+            local pending, joined, left, moved = {}, {}, {}, {}
+            rift.on("join", function(ctx)
+                joined[ctx.name] = ctx.server
+            end)
+            rift.on("disconnect", function(ctx)
+                left[ctx.name] = ctx.reason
+            end)
+            rift.on("after_transfer", function(ctx)
+                assert(ctx.previous_server == ctx.server)
+                moved[ctx.name] = {ctx.server, ctx.target, ctx.reason, ctx.success}
+            end)
+            rift.command("holdmany", function(ctx)
+                local ticket = rift.defer()
+                assert(not pcall(rift.defer))
+                pending[#pending + 1] = {ticket = ticket, name = ctx.name}
+            end)
+            rift.on("http", function(ctx)
+                if ctx.path == "/release" then
+                    for i = #pending, 1, -1 do
+                        local p = pending[i]
+                        assert(rift.resolve(p.ticket, "hello " .. p.name .. string.rep("x", 300)))
+                        assert(not rift.resolve(p.ticket, "stale"))
+                        pending[i] = nil
+                    end
+                elseif ctx.path == "/stale" then
+                    assert(not rift.resolve(tonumber(ctx.body), "wrong generation"))
+                end
+                return {json = {waiting = #pending, joined = joined, left = left, moved = moved,
+                    first = pending[1] and pending[1].ticket or 0}}
+            end)
+        ''')
+        original = config(lobby.port, '''
+            tickets = {path="plugins/tickets/init.lua", version="a", trusted=true,
+                       http=true, deadlines={command=10000,http=5000}}
+        ''').replace('backends = {', f'backends = {{games="127.0.0.1:{games.port}",')
+        original = original.replace("return {", "return {shutdown_timeout_ms=200,", 1)
+        cfg.write_text(original)
+        port, wait = cleanup.enter_context(running(binary, cfg))
+        admin = ready_operator(wait)
+
+        def pending():
+            return extension(admin, "tickets", "/progress")
+
+        players = []
+        for n in range(32):
+            player = Player(port, f"Ticket{n}", 774)
+            cleanup.callback(player.close)
+            players.append(player)
+            assert player.where() == "lobby"
+        eventually(pending, lambda s: len(s["joined"]) == 32)
+        assert all(server == "lobby" for server in pending()["joined"].values())
+        for player in players:
+            player.command("holdmany")
+        state = eventually(pending, lambda s: s["waiting"] == 32)
+        assert state["first"]
+        cfg.write_text(original + "\n-- keep the same worker")
+        wait("reloaded configuration, revision 2")
+        assert pending()["waiting"] == 32
+        assert extension(admin, "tickets", "/release")["waiting"] == 0
+        for n, player in enumerate(players):
+            assert f"hello Ticket{n}xxx".encode() in player.message()
+        players[0].command("server games")
+        players[0].moved()
+        assert players[0].where() == "games"
+        moved = eventually(pending, lambda s: "Ticket0" in s["moved"])
+        assert moved["moved"]["Ticket0"] == ["lobby", "games", "command", True], moved
+        players[0].close()
+        left = eventually(pending, lambda s: "Ticket0" in s["left"])
+        assert left["left"]["Ticket0"] == "session_closed", left
+        players[1].command("holdmany")
+        old = eventually(pending, lambda s: s["waiting"] == 1)["first"]
+        cfg.write_text(original.replace('version="a"', 'version="b"'))
+        wait("reloaded configuration, revision 3")
+        assert b"could not run" in players[1].message()
+        assert pending()["waiting"] == 0
+        players[2].command("holdmany")
+        fresh = eventually(pending, lambda s: s["waiting"] == 1)["first"]
+        assert fresh != old
+        assert extension(admin, "tickets", "/stale", str(old).encode())["waiting"] == 1
+        if os.name == "posix":
+            os.kill(wait.pid, signal.SIGTERM)
+            assert wait.exit(timeout=5) == 0
+        else:
+            assert extension(admin, "tickets", "/release")["waiting"] == 0
+            assert b"hello Ticket2" in players[2].message()
+        assert not lobby.errors and not games.errors, (lobby.errors, games.errors)
+    print("ok: concurrent deferred decisions, lifecycle snapshots, reload, stale generations and shutdown")
+
+
+def deferred_failure(binary):
+    """Retiring a worker on one deadline must fail its other unresolved calls."""
+    from bench import handshake, login_start
+    from minecraft import read_varint
+    with ExitStack() as cleanup:
+        root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        cfg = root / "rift.lua"
+        plugin = root / "plugins" / "policy"
+        plugin.mkdir(parents=True)
+        backend = Backend("lobby")
+        cleanup.callback(backend.close)
+        (plugin / "init.lua").write_text('''
+            local waiting = false
+            rift.on("login", function(ctx)
+                if ctx.name == "Waiting" then
+                    rift.defer()
+                    waiting = true
+                end
+            end)
+            rift.on("http", function() return {json={waiting=waiting}} end)
+            rift.command("broken", function(ctx)
+                local ticket = rift.defer()
+                if ctx.args == "resolved" then
+                    assert(rift.resolve(ticket, "premature response" .. string.rep("x", 300)))
+                end
+                error("failed after deferring")
+            end)
+            rift.command("stall", function() while true do end end)
+        ''')
+        cfg.write_text(config(backend.port, '''
+            policy = {path="plugins/policy/init.lua", trusted=true, http=true,
+                      on_timeout="continue", on_failure="deny", deadlines={login=10000,command=200}}
+        '''))
+        port, wait = cleanup.enter_context(running(binary, cfg))
+        admin = ready_operator(wait)
+        player = Player(port, "Runner", 774)
+        cleanup.callback(player.close)
+        assert player.where() == "lobby"
+        # A failed callback invalidates both open and tentatively resolved
+        # tickets. Neither may publish success or use the timeout policy.
+        for mode in ("resolved", "open"):
+            player.command("broken " + mode)
+            assert b"could not run" in player.message()
+        assert inventory(admin)["policy"]["running"]
+        sock = cleanup.enter_context(socket.create_connection(("127.0.0.1", port), timeout=3))
+        sock.sendall(handshake(port) + login_start("Waiting"))
+        eventually(lambda: extension(admin, "policy", "/progress"), lambda s: s["waiting"])
+        player.command("stall")
+        with sock.makefile("rb") as stream:
+            packet = stream.read(read_varint(stream))
+            assert packet[:1] == b"\x00" and b"could not check" in packet, packet
+        assert player.where() == "lobby"
+        calls = {(s["labels"]["hook"], s["labels"]["outcome"]): s["value"]
+                 for s in operator(admin, "/api/metrics.json")["samples"]
+                 if s["metric"] == "rift_plugin_calls_total" and s["labels"]["plugin"] == "policy"}
+        assert calls["login", "error"] == 1 and calls["command", "timeout"] == 1, calls
+        assert calls["command", "error"] == 2, calls
+    print("ok: worker timeout and unrelated deferred failure use separate policies and counters")
+
+
+def deferred_capacity(binary):
+    """Stress the entire deferred ticket space without login backend resources."""
+    from bench import handshake, login_start
+    from minecraft import read_varint
+    count = 4096
+    with ExitStack() as cleanup:
+        root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        cfg = root / "rift.lua"
+        plugin = root / "plugins" / "tickets"
+        plugin.mkdir(parents=True)
+        (plugin / "init.lua").write_text(r'''
+            local held, rejected = {}, 0
+            rift.on("login", function(ctx)
+                local ok, key = pcall(rift.defer)
+                if ok then held[#held + 1] = key; return end
+                assert(key:match("too many deferred decisions"))
+                rejected = rejected + 1
+                return {deny = "deferred capacity"}
+            end)
+            rift.on("http", function(ctx)
+                if ctx.path == "/release" then
+                    for i = #held, 1, -1 do
+                        assert(rift.resolve(held[i], {deny="released"}))
+                        held[i] = nil
+                    end
+                end
+                return {json={waiting=#held, rejected=rejected}}
+            end)
+        ''')
+        cfg.write_text(config(25566, '''
+            tickets = {path="plugins/tickets/init.lua", trusted=true,
+                       http=true, deadlines={login=10000,http=10000}}
+        ''').replace("return {", """return {shutdown_timeout_ms=100,login_rate_limit=false,
+            limits={max_players=5000,max_connections=5000,max_connections_per_address=5000,
+                    handshake_timeout_ms=30000},""", 1))
+        port, wait = cleanup.enter_context(running(binary, cfg))
+        admin = ready_operator(wait)
+        start = time.monotonic()
+
+        def counters():
+            return extension(admin, "tickets", "/progress")
+
+        def connect(n):
+            sock = socket.create_connection(("127.0.0.1", port), timeout=3)
+            cleanup.callback(sock.close)
+            sock.sendall(handshake(port) + login_start(f"T{n}"))
+            return sock
+
+        def denial(sock):
+            with sock.makefile("rb") as stream:
+                return stream.read(read_varint(stream))
+
+        readers = []
+        for n in range(1, count + 1):
+            readers.append(connect(n))
+            if n % 128 == 0:
+                eventually(counters, lambda s: s["waiting"] == n, timeout=3)
+        print(f"filled {count} in {time.monotonic() - start:.2f} seconds")
+        extra = connect(count + 1)
+        assert b"deferred capacity" in denial(extra)
+        assert counters() == {"waiting": count, "rejected": 1}
+        assert extension(admin, "tickets", "/release") == {"waiting": 0, "rejected": 1}
+        for reader in readers:
+            assert b"released" in denial(reader)
+    print("ok: 4096 simultaneous real deferred logins, overflow and reverse-order delivery")
+
+
+def worker_pool(binary):
+    """Fill 1,024 waiting slots behind 16 simultaneous active jobs."""
+    with ExitStack() as cleanup:
+        root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        cfg = root / "rift.lua"
+        plugin = root / "plugins" / "pool"
+        gate = plugin / "data"
+        gate.mkdir(parents=True)
+        (plugin / "jobs").mkdir()
+        backend = Backend("lobby")
+        cleanup.callback(backend.close)
+        (plugin / "init.lua").write_text(r'''
+            local finished, failed, full = 0, 0, false
+            local big = string.rep("\0\255", 2 * 1024 * 1024)
+            rift.on("http", function(ctx)
+                if ctx.path == "/prime" or ctx.path == "/batch" then
+                    local first, last = 1, 16
+                    if ctx.path == "/batch" then first, last = 17, 1040 end
+                    for i = first, last do
+                        local value = tostring(i)
+                        local id = rift.background.run(value, function(data)
+                            if data ~= value then failed = failed + 1 end
+                            finished = finished + 1
+                        end)
+                        assert(id == i)
+                    end
+                    if ctx.path == "/batch" then
+                        assert(tonumber(rift.store.get("test", "started")) == 16)
+                        local ok, err = pcall(rift.background.run, "extra")
+                        assert(not ok and err:find("queue is full"))
+                    end
+                elseif ctx.path == "/large" then
+                    assert(not pcall(rift.background.run, big .. "X"))
+                    rift.background.run(big, function(data) full = (data == big) end)
+                    rift.background.run("oversized", function(data, err)
+                        if data == nil and err:find("exceeds 4 MiB") then failed = failed + 1 end
+                    end)
+                elseif ctx.path == "/error" then
+                    error("intentional pool test")
+                end
+                return {json = {finished=finished, failed=failed, full=full}}
+            end)
+        ''')
+        (plugin / "jobs" / "echo.lua").write_text(r'''
+            local _, cfg = ...
+            assert(rift.background.is_worker())
+            rift.on("work", function(data)
+                if data == "oversized" then return string.rep("x", 4194305) end
+                if #data <= 2 and tonumber(data) <= 16 then
+                    assert(rift.store.increment("test", "started", 1) <= 16)
+                    assert(io.open(cfg.gate .. "/started-" .. data, "wb")):close()
+                    repeat
+                        local ready = io.open(cfg.gate .. "/go", "rb")
+                        if ready then ready:close(); break end
+                    until false
+                end
+                return data
+            end)
+        ''')
+        entry = '''
+            pool = {path="plugins/pool/init.lua", trusted=true, http=true,
+                    cluster="aware", background={workers=16, entry="jobs/echo.lua"},
+                    deadlines={http=30000,work=30000}, config_json=[[%s]]}
+        ''' % json.dumps({"gate": str(gate)})
+        cfg.write_text(config(backend.port, entry))
+        _, wait = cleanup.enter_context(running(binary, cfg))
+        admin = ready_operator(wait)
+        status = inventory(admin)["pool"]
+        assert status["workers_running"] == status["workers"] == 16 and status["job_capacity"] == 1024, status
+        assert not status["cluster_warning"]
+        try:
+            assert extension(admin, "pool", "/prime")["finished"] == 0
+            eventually(lambda: len(list(gate.glob("started-*"))), lambda n: n == 16)
+            assert extension(admin, "pool", "/batch")["finished"] == 0
+            assert inventory(admin)["pool"]["jobs_pending"] == 1040
+            assert extension(admin, "pool", "/progress")["finished"] == 0
+        finally:
+            (gate / "go").touch()
+
+        def progress():
+            return extension(admin, "pool", "/progress")
+
+        assert eventually(progress, lambda s: s["finished"] == 1040, timeout=15)["failed"] == 0
+        extension(admin, "pool", "/large")
+        done = eventually(progress, lambda s: s["full"] and s["failed"] == 1)
+        assert done["finished"] == 1040
+        extension(admin, "pool", "/error", expected=502)
+        assert operator(admin, "/api/command", "plugins restart pool")["ok"]
+        samples = operator(admin, "/api/metrics.json")["samples"]
+
+        def metric(name, **labels):
+            return next(s["value"] for s in samples if s["metric"] == "rift_plugin_" + name and
+                        s["labels"] == {"plugin": "pool", **labels})
+
+        assert metric("up") == 1 and metric("restarts_total") == 1
+        assert metric("calls_total", hook="http", outcome="error") == 1
+        assert metric("calls_total", hook="work", outcome="ok") == 1041
+        assert metric("calls_total", hook="work", outcome="error") == 1
+        assert metric("call_seconds_bucket", hook="work", le="+Inf") == 1042
+        assert metric("call_seconds_count", hook="work") == 1042
+        assert metric("call_seconds_sum", hook="work") > 0
+    print("ok: 16 active workers and 1024 queued jobs, 4 MiB LuaJIT binary round trip, worker entry and plugin metrics")
+
+
+def worker_recovery(binary):
+    """Retain waiting work while the only worker is automatically restarting."""
+    with ExitStack() as cleanup:
+        root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        cfg = root / "rift.lua"
+        plugin = root / "plugins" / "recover"
+        plugin.mkdir(parents=True)
+        (plugin / "init.lua").write_text('''
+            local results = {}
+            rift.on("http", function(ctx)
+                if ctx.path == "/queue" then
+                    results = {}
+                    for _, value in ipairs({"stall", "first", "second"}) do
+                        rift.background.run(value, function(data, err)
+                            results[#results+1] = err and "failed" or data
+                        end)
+                    end
+                end
+                return {json = {count = #results, results = results}}
+            end)
+        ''')
+        (plugin / "worker.lua").write_text('''
+            local _, cfg = ...
+            if io.open(cfg.marker, "rb") then error("worker initialization refused") end
+            rift.on("work", function(data)
+                if data == "stall" then while true do end end
+                return data
+            end)
+        ''')
+        marker = root / "refuse-init"
+        cfg.write_text(config(25566, '''
+            recover = {path="plugins/recover/init.lua", trusted=true, http=true, background=true,
+                       restart="on-failure", restart_ms=150, deadlines={work=300}, config_json=[[%s]]}
+        ''' % json.dumps({"marker": str(marker)})))
+        _, wait = cleanup.enter_context(running(binary, cfg))
+        admin = ready_operator(wait)
+
+        def batch(expected):
+            extension(admin, "recover", "/queue")
+            state = eventually(lambda: extension(admin, "recover", "/progress"), lambda s: s["count"] == 3)
+            assert state["results"] == expected, state
+            info = inventory(admin)["recover"]
+            assert info["jobs_pending"] == 0, info
+            return info
+
+        info = batch(["failed", "first", "second"])
+        assert info["worker_running"] and info["restarts"] == 1 and info["job_errors"] == 1, info
+        # The next restart fails to initialize. Once no worker can
+        # recover, every still-pending job must receive an error.
+        marker.touch()
+        info = batch(["failed", "failed", "failed"])
+        assert not info["worker_running"] and info["restarts"] == 2 and info["job_errors"] == 4, info
+    print("ok: automatic worker recovery preserves accepted jobs in order")
+
+
 def background(binary):
     with ExitStack() as cleanup:
         root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
@@ -492,6 +1229,8 @@ def background(binary):
         ''')
         (plugin / "worker.lua").write_text('''
             assert(rift.background.is_worker())
+            local _, settings = ...
+            if io.open(settings.marker, "rb") then error("worker initialization refused") end
             rift.on("work", function(payload)
                 if payload == "error" then error("expected failure") end
                 if payload == "slow" then while true do end end
@@ -501,11 +1240,14 @@ def background(binary):
                 return "worker " .. payload .. " " .. n
             end)
         ''')
+        marker = root / "refuse-init"
         settings = config(backend.port, '''
             jobs = {path="plugins/jobs/init.lua", trusted=true, background=true,
-                    restart="on-failure", restart_ms=150, deadlines={work=300}}
-        ''')
-        check(binary, cfg, settings)
+                    restart="on-failure", restart_ms=150, deadlines={work=300},
+                    config_json=[[%s]]}
+        ''' % json.dumps({"marker": str(marker)}))
+        report = check(binary, cfg, settings)
+        assert "trusted LuaJIT, ordinary OS access" in report and "background workers=1, capacity=1024" in report
         port, wait = cleanup.enter_context(running(binary, cfg))
         admin = ready_operator(wait)
         player = Player(port, "Steve", 774)
@@ -517,6 +1259,18 @@ def background(binary):
         eventually(lambda: inventory(admin)["jobs"], lambda s: s["restarts"] == 1 and s["worker_running"])
         player.command("work again")
         assert b"worker again 2" in player.message()
+        # A failed initialization stops on-failure retries. The primary is
+        # still available for an operator restart after the setup is fixed.
+        marker.touch()
+        player.command("work slow")
+        assert b"failed work" in player.message()
+        stopped = eventually(lambda: inventory(admin)["jobs"],
+                             lambda s: s["restarts"] == 2 and "initialization refused" in (s["last_error"] or ""))
+        assert stopped["running"] and not stopped["worker_running"], stopped
+        marker.unlink()
+        assert operator(admin, "/api/command", "plugins restart jobs")["ok"]
+        player.command("work recovered")
+        assert b"worker recovered 3" in player.message()
         assert not backend.errors, backend.errors
     print("ok: LuaJIT deferred results, background errors, deadline, automatic restart and shared store")
 
@@ -562,15 +1316,28 @@ def policies(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
-    binary = parser.parse_args().binary.resolve()
+    parser.add_argument("--deferred-capacity", action="store_true", help="run the 4096-ticket capacity test only")
+    args = parser.parse_args()
+    binary = args.binary.resolve()
     os.environ["RIFT_ADMIN_TOKEN"] = secrets.token_hex(24)
+    if args.deferred_capacity:
+        deferred_capacity(binary)
+        raise SystemExit(0)
     limits(binary)
     listener_rollback(binary)
     wasm(binary)
-    if os.getenv("RIFT_LUAJIT") or shutil.which("luajit"):
+    wasi_host(binary)
+    wasi_http_lifetime(binary)
+    if binary.with_name("rift-luajit" + binary.suffix).is_file() or os.getenv("RIFT_LUAJIT") or shutil.which("luajit"):
+        identity_gate(binary)
         luajit(binary)
         native(binary)
         background(binary)
+        worker_recovery(binary)
+        worker_pool(binary)
+        mailbox(binary)
+        deferred_lifecycle(binary)
+        deferred_failure(binary)
         policies(binary)
     else:
         print("skip: set RIFT_LUAJIT or install LuaJIT 2.1 to test the optional runtime")

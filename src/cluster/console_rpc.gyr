@@ -1,0 +1,53 @@
+// Console traffic uses the authenticated, serialized file RPC lane.
+// Each call binds the static routing slot to a process and instance, so
+// a late request cannot be executed on a replacement owner or game.
+use bytes
+use config
+use managed
+use mem
+
+const CONSOLE_RPC: u8 = 14
+const CONSOLE_HEAD: usize = 50
+
+fn console_message(peer: usize, packet: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    if packet.len() < CONSOLE_HEAD || packet[0] > 1 || packet[1] == 0 || packet[1] > 32 { return 400 }
+    let end = CONSOLE_HEAD + packet[1] as usize
+    if end > packet.len() { return 400 }
+    let send = packet[0] == 1
+    let line = &packet[end..packet.len()]
+    if !send && line.len() != 0 || send && !managed.console_line(line) { return 400 }
+    let i = config.backend_slot(&packet[CONSOLE_HEAD..end]).unwrap_or(config.NONE)
+    if i >= GAMES || service_role(i) != EXPORT || !controlled_by(i, peer) ||
+        !equal_bytes(&packet[2..34], managed.service_contract(i)) { return 403 }
+    if !managed.slot_active(i) || !valid_stamp(i, packet, 34) { return 409 }
+    var text: [u8; >..] = []
+    let ok = managed.owner_console(i, send, line, &mut text)
+    if text.len() > managed.TAIL || mem.try_extend(reply, &text).is_err() { return 503 }
+    if ok { 200 } else { 400 }
+}
+
+pub async fn remote_console(i: usize, send: bool, line: &[u8], out: &mut mem.Buffer<u8>) -> u16 {
+    let role = service_role(i)
+    if role == 0 || role == EXPORT || !managed.can_control(i) { return 403 }
+    let peer = role as usize - 1
+    if !managed.current_owner(i, peer) || !managed.slot_active(i) { return 409 }
+    let name = &config.BACKENDS[i].name
+    var header: [u8; CONSOLE_HEAD] = [0; CONSOLE_HEAD]
+    header[0] = if send { 1 } else { 0 }
+    header[1] = name.len() as u8
+    for k, b in managed.service_contract(i) { header[2 + k] = b }
+    for k, b in &owner_stamp(i, peer) { header[34 + k] = b }
+    var request = mem.empty<u8>()
+    var answer = mem.empty<u8>()
+    let sent = mem.try_extend(&mut request, &header).is_ok() && mem.try_extend(&mut request, name).is_ok() &&
+        mem.try_extend(&mut request, line).is_ok() && await file_call(peer, CONSOLE_RPC, &request, &mut answer)
+    let _ = mem.release(request)
+    var status: u16 = 503
+    let n = mem.len(&answer)
+    if sent && n >= FILE_RESULT && n <= FILE_RESULT + managed.TAIL {
+        let response = mem.values(&answer)
+        if mem.try_extend(out, &response[FILE_RESULT..n]).is_ok() { status = bytes.get_u16be(response, 0) }
+    }
+    let _ = mem.release(answer)
+    status
+}

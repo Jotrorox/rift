@@ -43,6 +43,7 @@ def test(binary, guest):
         shutil.copyfile(guest, root / "deferred.wasm")
         source = """
           return {
+            authentication = {allow_offline_hooks = true},
             listeners = {public = "127.0.0.1:0"},
             admin = {listen = "127.0.0.1:0", permissions = {"read", "plugins", "execute"}},
             backends = {lobby = "127.0.0.1:%d", games = "127.0.0.1:%d"},
@@ -82,6 +83,7 @@ def test(binary, guest):
                 packet = varint(a.ids["disconnect"]) + b"\x08\x00\x06Closed"
                 games.sockets[-1].sendall(varint(len(packet)) + packet)
                 a.moved()
+                assert b"You were kicked from games: Closed" in a.message()
                 assert a.where() == "lobby"
 
                 start = time.monotonic()

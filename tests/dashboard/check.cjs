@@ -44,7 +44,7 @@ async function visit(port, script, run) {
       return fetch(target, opts);
     };
     const scripts = [...w.document.querySelectorAll("script[src]")].map(node => node.src);
-    const expected = script === "/app.js" ? ["/editors.js", script] : [script];
+    const expected = script === "/app.js" ? ["/editors.js", "/access.js", script] : [script];
     assert.deepEqual(scripts, expected.map(path => origin + path));
     for (const url of scripts) {
       const js = await fetch(url);
@@ -205,11 +205,39 @@ async function definitionTest(w, $) {
 
 const roles = {
   operator: "overview players metrics servers console files backups plugins perms bus cluster definitions config directory audit actions".split(" "),
-  viewer: "overview players metrics servers plugins".split(" "),
+  viewer: "overview players metrics servers plugins cluster".split(" "),
 };
 
 // jsdom cannot measure overflow. Exercise the embedded stylesheet in a
 // clean browser profile, including visually hidden table headers on phones.
+async function parityLayout(page, origin, status) {
+  const widths = [320, 390, 820, 1440];
+  const fits = async section => {
+    for (const width of widths) {
+      await page.setViewportSize({width, height: 900});
+      const actual = await page.evaluate(() => document.documentElement.scrollWidth);
+      assert.equal(actual, width, section + " overflows at " + width + "px");
+    }
+  };
+  await page.goto(origin + "/#perms");
+  await page.locator("#token").fill(config.reader);
+  await page.locator("#login button").click();
+  await page.locator(".inheritance").waitFor();
+  await page.locator(".group-name", {hasText: "staff"}).click();
+  await page.getByLabel("Inspector contexts", {exact: true}).fill("server=lobby");
+  await page.getByLabel("Permission to check", {exact: true}).fill("example.use");
+  await page.getByRole("button", {name: "Inspect", exact: true}).click();
+  await page.locator(".compiled-results", {hasText: "Allowed"}).waitFor();
+  await page.getByRole("button", {name: "Compare", exact: true}).first().click();
+  await page.locator(".change-comparison").waitFor();
+  await fits("Permissions inspector and activity");
+  await page.goto(status);
+  await page.locator("#server-list strong small").waitFor();
+  assert.equal(await page.locator("#status").evaluate(el => getComputedStyle(el).getPropertyValue("--brand-accent")), "#ff6a00");
+  await fits("Public status");
+  console.log("PASS inspector, activity and branded status at " + widths.join(", ") + "px in Chromium");
+}
+
 async function layoutTest(executablePath) {
   const { chromium } = require("playwright-core");
   const browser = await chromium.launch({executablePath});
@@ -218,8 +246,14 @@ async function layoutTest(executablePath) {
     const page = await browser.newPage();
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
-    await page.route("**/*", route => new URL(route.request().url()).origin === origin
+    const status = "http://127.0.0.1:" + config.status;
+    await page.route("**/*", route => [origin, status].includes(new URL(route.request().url()).origin)
       ? route.continue() : route.abort());
+    if (config.suite === "parity") {
+      await parityLayout(page, origin, status);
+      assert.deepEqual(errors, []);
+      return;
+    }
     await page.goto(origin);
     for (const width of [320, 390, 820, 1440]) {
       await page.setViewportSize({width, height: 900});
@@ -434,6 +468,16 @@ async function connectedTest(w, $) {
         assert.deepEqual([...$('[aria-label="File location"]').options].map(o => o.text), ["red", "red-2"]);
       }
       if (name === "servers") assert.match(view(), /red-2/);
+      if (name === "players") {
+        assert.match(view(), /GuestOne/);
+        assert.doesNotMatch(view(), /GuestTwo/);
+        const search = $('[aria-label="Find player"]');
+        const {change} = workbench(w, $);
+        change(search, "GuestTwo");
+        assert.match(view(), /No players match/);
+        change(search, "RED");
+        assert.match(view(), /GuestOne/);
+      }
     }
     console.log("PASS worker status, restart, log-only and scoped operator access");
   } else if (config.suite === "cluster") {
@@ -451,6 +495,32 @@ async function connectedTest(w, $) {
     assert.doesNotMatch(view(), /Visitor00/);
     await action("Previous");
     assert.match(view(), /1–80 of 81/);
+    await navigate("players");
+    const {change} = workbench(w, $);
+    async function filterPlayers(text) {
+      change($('[aria-label="Find player"]'), text);
+      await until(() => !view().includes("Searching…"), "searching the network roster");
+      assert.equal($("#failure").textContent, "");
+    }
+    assert.match(view(), /Visitor00/);
+    assert.doesNotMatch(view(), /Visitor80/);
+    await action("Next");
+    assert.match(view(), /Visitor80/);
+    assert.doesNotMatch(view(), /Visitor00/);
+    await action("Previous");
+    await filterPlayers("vIsItOr80");
+    assert.match(view(), /Visitor80/);
+    assert.doesNotMatch(view(), /Visitor00/);
+    const uuid = $("#view tbody small").textContent;
+    await filterPlayers(uuid.toUpperCase());
+    assert.match(view(), /Visitor80/);
+    await filterPlayers("lObBy");
+    await action("Next");
+    assert.match(view(), /Visitor80/);
+    assert.equal($('[aria-label="Find player"]').value, "lObBy");
+    await filterPlayers("unknown & unavailable");
+    assert.match(view(), /No players match/);
+    console.log("PASS network player navigation and search across scoped and remote rosters");
     await navigate("config");
     assert.match(view(), /Local changes/);
     await action("Adopt revision", 0, /archive the previous file/);
@@ -471,10 +541,22 @@ async function connectedTest(w, $) {
     await action("Sync");
     await action("Download");
     await refreshUntil(() => buttons("Refresh").length && $("#view code")?.textContent.length === 12, "assets");
+    assert.match(view(), /CPUs/);
+    assert.match(view(), /MiB disk free/);
+    await action("Plan moves");
+    assert.match(view(), /Memory spread/);
     await action("Create here");
-    await navigate("console");
-    assert.match(view(), /No managed processes have a console/);
-    console.log("PASS host budgets, remote creation, console isolation, Git sync and download");
+    await refreshUntil(() => buttons("Start").length, "remote registration");
+    await action("Start");
+    await refreshUntil(() => buttons("Restart").length, "remote game running");
+    await action("Console");
+    assert.match($('[aria-label="Managed server"]').selectedOptions[0].text, /arena · bravo/);
+    const input = $('[aria-label="Console command"]');
+    input.value = "say hello from the controller";
+    await input.closest("form").onsubmit({preventDefault() {}});
+    assert.equal($("#failure").textContent, "");
+    await refreshUntil(() => view().includes("received say hello from the controller"), "remote console");
+    console.log("PASS host telemetry, move preview, remote creation and console, Git sync and download");
   } else if (config.suite === "backups") {
     await navigate("backups");
     assert.match(view(), /Local snapshots/);
@@ -490,6 +572,137 @@ async function connectedTest(w, $) {
     throw Error("Unknown scenario");
   }
   await $("#leave").onclick();
+}
+
+async function parityTest(w, $) {
+  const {click, find, change} = workbench(w, $);
+  const input = label => $('[aria-label="' + label + '"]');
+  async function login(token, page) {
+    if ($("#gate").hidden) await $("#leave").onclick();
+    $("#token").value = token;
+    await $("#login").onsubmit({preventDefault() {}});
+    assert.equal($("#login-error").textContent, "");
+    if (w.location.hash !== "#" + page) $('nav a[href="#' + page + '"]').click();
+    await until(() => !$("#refresh").disabled && $("#updated").textContent, "permissions page " + page);
+    assert.equal($("#failure").textContent, "");
+  }
+
+  await login(config.reader, "perms");
+  for (const label of ["Preview changes", "Force sync", "Add node", "New node", "Up", "Delete track"]) {
+    assert.ok(!find(label), "Read-only operator can see " + label);
+  }
+  assert.ok(!$("#view .definition-form"));
+  assert.equal($(".inheritance").getAttribute("aria-label"), "Group inheritance");
+  await click("staff");
+  assert.ok($(".group-inspector").textContent.includes("example.use"));
+  assert.equal(input("Expand staff").getAttribute("aria-expanded"), "false");
+  await click("+");
+  assert.ok(find("senior"));
+  await click("senior");
+  assert.ok($(".group-inspector").textContent.includes("staff"));
+  change(input("Find a group"), "senior");
+  assert.equal(w.document.querySelectorAll(".group-name").length, 1);
+  change(input("Find a permission user"), "senior");
+  change(input("Inspector contexts"), "server=lobby");
+  change(input("Permission to check"), "example.use");
+  await click("Inspect");
+  const results = () => $(".compiled-results").textContent;
+  assert.ok(results().includes("Allowed") && results().includes("group:staff"), results());
+  assert.ok(results().includes("blue") && results().includes("won"), results());
+  change(input("Inspector contexts"), "server=games");
+  await click("Inspect permissions");
+  assert.ok(results().includes("Denied"), results());
+  change(input("Filter by actor"), "missing-actor");
+  assert.match($("#view").textContent, /No matching changes/);
+  change(input("Filter by actor"), "operator:web");
+  change(input("Filter by subject"), "staff");
+  await click("Compare");
+  assert.match($(".change-comparison").textContent, /BeforeAfter/);
+  assert.match($(".change-comparison").textContent, /example\.use/);
+  assert.match($(".change-comparison").textContent, /"weight": 4/);
+  change(input("Filter by revision"), "9999999");
+  assert.match($("#view").textContent, /No matching changes/);
+
+  await login(config.editor, "perms");
+  assert.ok(find("Force sync") && find("Preview changes"));
+  assert.equal($(".rank-order li span").textContent, "default");
+  await click("Down");
+  assert.equal($(".rank-order li span").textContent, "staff");
+  await click("Down");
+  assert.equal($(".rank-order li span").textContent, "default");
+  await click("staff");
+  await click("New node");
+  change(input("Node key"), "example.more");
+  change(input("Node contexts"), "server=lobby");
+  change(input("Node expiry"), "7d");
+  await click("Add node");
+  assert.match($(".group-inspector").textContent, /example.more/);
+  const edit = [...w.document.querySelectorAll(".group-inspector tr")].find(row => row.textContent.includes("example.more"));
+  edit.querySelector("button").click();
+  change(input("Node contexts"), "server=games");
+  await click("Save node");
+  const moved = [...w.document.querySelectorAll(".group-inspector tr")].filter(row => row.textContent.includes("example.more"));
+  assert.equal(moved.length, 1);
+  assert.match(moved[0].textContent, /server=games/);
+  await click("Inspect");
+  await click("Demote");
+  await click("Inspect permissions");
+  assert.match(results(), /Primary groupstaff/);
+  await click("Promote");
+  await click("Inspect permissions");
+  assert.match(results(), /Primary groupsenior/);
+  change(input("New track name"), "trial");
+  await click("Create track");
+  change(input("Append group to trial"), "staff");
+  await click("Append");
+  assert.equal(w.document.querySelectorAll(".rank-order")[1].firstChild.firstChild.textContent, "staff");
+  await login(config.deployer, "config");
+  assert.match($("#view").textContent, /Revision history/);
+  assert.ok(!find("View") && !find("Restore") && !$("textarea"));
+
+  await login(config.extension, "extensions");
+  change(input("Extension path"), "/ext/html");
+  await click("Send request");
+  assert.equal($(".extension-reply pre").textContent, "<p>Hi</p>");
+  assert.equal($(".extension-reply p"), null);
+  change(input("Extension path"), "/ext/../api/access");
+  find("Send request").click();
+  await until(() => $("#failure").textContent, "reject normalized API path");
+  assert.match($("#failure").textContent, /Enter an \/ext path/);
+  change(input("Extension path"), "/ext/method");
+  change(input("HTTP method"), "PATCH");
+  await click("Send request");
+  assert.equal($(".extension-reply pre").textContent, "PATCH");
+  console.log("PASS permission tree, inspection, tracks, node changes, activity, deploy and safe Lua responses");
+}
+
+async function brandedStatus(w, $) {
+  await until(() => $("#checked").textContent.length > 0, "branded public status");
+  assert.equal(w.document.title, "Network status · Example & Co");
+  assert.equal($("#brand").textContent, "Example & Co");
+  assert.equal($("#incident").textContent, "Maintenance <Sunday>");
+  assert.equal($("#links a").href, "https://discord.gg/example");
+  assert.equal($("#status").style.getPropertyValue("--brand-accent"), "#ff6a00");
+  assert.equal($("#servers").hidden, false);
+  assert.equal($("#server-list strong").firstChild.textContent, "Survival <1>");
+  assert.equal($("#server-list strong small").textContent, "Minecraft 1.21.11");
+  assert.equal($("#server-list").children.length, 1);
+  assert.ok($("#metrics").hidden && $("#listeners").hidden && $("#prometheus").hidden);
+  assert.equal($("#incident").children.length, 0);
+  console.log("PASS branded and filtered status page");
+}
+
+async function extensionOnly(w, $) {
+  const {click, change} = workbench(w, $);
+  $("#token").value = config.extension;
+  await $("#login").onsubmit({preventDefault() {}});
+  assert.equal($("#login-error").textContent, "");
+  assert.equal(w.location.hash, "#extensions");
+  assert.equal(w.document.querySelectorAll("nav a").length, 1);
+  change($('[aria-label="Extension path"]'), "/ext/who");
+  await click("Send request");
+  assert.equal($(".extension-reply pre").textContent, "extension|extensions,read");
+  console.log("PASS extension console with the operator API disabled");
 }
 
 async function statusTest(w, $) {
@@ -514,6 +727,12 @@ async function statusTest(w, $) {
     if (process.env.RIFT_TEST_CHROMIUM) await layoutTest(process.env.RIFT_TEST_CHROMIUM);
     await visit(config.web, "/app.js", consoleTest);
     await visit(config.status, "/status.js", statusTest);
+  } else if (config.suite === "parity") {
+    await visit(config.web, "/app.js", parityTest);
+    await visit(config.status, "/status.js", brandedStatus);
+    if (process.env.RIFT_TEST_CHROMIUM) await layoutTest(process.env.RIFT_TEST_CHROMIUM);
+  } else if (config.suite === "extensionOnly") {
+    await visit(config.web, "/app.js", extensionOnly);
   } else {
     await visit(config.web, "/app.js", connectedTest);
   }

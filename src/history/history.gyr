@@ -2,6 +2,7 @@
 // departure or language change only rewrites the affected account. A UUID
 // index keeps the hot login and logout paths independent of directory size.
 use config
+use bus
 use cluster
 use logger
 use mem
@@ -56,12 +57,15 @@ pub fn search(prefix: &[u8], limit: usize) -> [usize; ..100] {
     if !database.track_players() || limit == 0 || limit > 100 || prefix.len() > 16 { return hits }
     var link = FIRST
     let rows = take_pages()
+    let owned = take_links()
+    let links = mem.values(&owned)
     while link != 0 && hits.len() < limit {
         let i = link as usize - 1
         let r = &mem.row(&rows, i / PAGE)[i % PAGE]
         if prefix.len() <= r.name_len as usize && str.eq_ignore_case(prefix, &r.name[0..prefix.len()]) { hits.push(i) }
-        link = LINKS[i].older
+        link = links[i].older
     }
+    LINKS = Some(owned)
     PAGES = Some(rows)
     hits
 }
@@ -91,6 +95,7 @@ fn refresh_language(i: usize) {
     if !database.track_players() { return }
     if let Some(slot) = live(i) {
         players.SLOTS[slot].preferred = record_at(i).language
+        bus.PLAYERS_REVISION += 1
         players.refresh()
     }
 }
@@ -110,7 +115,7 @@ fn refresh_languages() {
             changed = true
         }
     }
-    if changed { players.refresh() }
+    if changed { bus.PLAYERS_REVISION += 1; players.refresh() }
 }
 
 fn language_command(i: usize, value: &[u8]) -> [u8; ..49] {
@@ -144,7 +149,7 @@ fn vacant() -> usize {
     while cursor != 0 {
         let i = cursor as usize - 1
         if REPLICATED || live(i).is_none() { return i }
-        cursor = LINKS[i].newer
+        cursor = index_at(i).newer
     }
     CAPACITY
 }
@@ -187,7 +192,7 @@ pub async fn seen(slot: usize) {
     record.stamp = now
     record.last_seen = record.first_seen
     if RECORD_IP { record.last_ip = p.peer }
-    if p.backend < config.NBACKENDS { record.last_server.extend(&config.BACKENDS[p.backend].name) }
+    if p.backend < config.NBACKENDS { record.last_server.extend(config.instance(p.backend)) }
     if !REPLICATED {
         if !observe(record) { logger.error("failed to update the player directory") }
         return

@@ -10,6 +10,7 @@ use config
 use encoding.json
 use exec.event
 use hal.timer
+use mem
 use os.sys
 use permissions
 use players
@@ -162,4 +163,86 @@ async fn remote_permission(principal: usize, row: Online, subject: &[u8], data: 
     }
     if reply.len() > 0 && publish_as(reply, &body, "", "").is_none() { return Err(ResultCode.Full) }
     Ok(0)
+}
+
+fn replicated_edit(subject: &[u8]) -> bool {
+    cluster.permissions_enabled() &&
+        (str.eq(subject, "rift.perms.command") || str.eq(subject, "rift.perms.apply"))
+}
+
+fn permission_answer(reply: &[u8], body: &[u8], direct: bool) -> Result<usize, ResultCode> {
+    if body.len() > LIVE.payload { return Err(ResultCode.Full) }
+    if direct {
+        let id = store(reply, "", "", body)
+        if id == 0 { return Err(ResultCode.Full) }
+        return Ok(id)
+    }
+    if publish_as(reply, body, "", "").is_none() { return Err(ResultCode.Full) }
+    Ok(0)
+}
+
+fn prepare_permission_reply(principal: usize, generation: u64, remote: Option<Online>, subject: &[u8],
+    data: &[u8], proof: usize, pending: &mut mem.Buffer<u8>) -> bool {
+    var body: [u8; >..] = []
+    if let Some(row) = remote {
+        if !authorized_result(principal, generation, &row, subject, data, proof, &mut body) {
+            body.extend("{\"ok\":false,\"code\":\"forbidden\",\"error\":\"backend or player unavailable\"}")
+        }
+    } else { let _ = permission_service(principal_at(principal), subject, data, &mut body) }
+    if mem.try_extend(pending, &body).is_err() { return false }
+    str.starts_with(&body, "{\"ok\":true,") && !str.contains(&body, "\"accepted\":false,")
+}
+
+// Never carry the temporary actor context across a suspension. Each retry
+// obtains a new proof and repeats authorization against the new revision.
+async fn confirmed_permission(principal: usize, subject: &[u8], data: &[u8], reply: &[u8], direct: bool,
+    ms: usize) -> Result<usize, ResultCode> {
+    let generation = epoch(principal)
+    let configuration = config.REVISION
+    let operator_name = principal_at(principal).name
+    for _ in 0..32 {
+        if !await cluster.permission_turn() { break }
+        if generation != epoch(principal) || config.REVISION != configuration { return Err(ResultCode.Denied) }
+        let remote = remote_request(principal_at(principal), subject, data)
+        var proof: usize = 0
+        if let Some(row) = remote {
+            proof = (await actor_check(&row, false, data, ms.min(5000).min(LIVE.io_ms))).unwrap_or(0)
+            if proof == 0 {
+                audit_as(&operator_name, subject, false, "")
+                return permission_answer(reply, "{\"ok\":false,\"code\":\"forbidden\",\"error\":\"backend or player unavailable\"}", direct)
+            }
+            if !cluster.permission_available() {
+                release(proof)
+                await timer.after(10.ms())
+                continue
+            }
+        }
+        if !await cluster.permission_begin() {
+            if proof != 0 { release(proof) }
+            break
+        }
+        if configuration != config.REVISION || generation != epoch(principal) ||
+            !can_publish(principal_at(principal), subject, if direct { "" } else { reply }) {
+            if proof != 0 { release(proof) }
+            cluster.cancel_permission()
+            return Err(ResultCode.Denied)
+        }
+        var pending = mem.empty<u8>()
+        let accepted = prepare_permission_reply(principal, generation, remote, subject, data, proof, &mut pending)
+        let result = await cluster.permission_finish()
+        if result == cluster.PermissionResult.Applied {
+            audit_as(&operator_name, subject, accepted, "")
+            flush_permissions()
+            let answer: Result<usize, ResultCode> = if mem.len(&pending) == 0 { Err(ResultCode.Full) } else {
+                permission_answer(reply, mem.values(&pending), direct)
+            }
+            let _ = mem.release(pending)
+            return answer
+        }
+        let _ = mem.release(pending)
+        if result != cluster.PermissionResult.Retry { break }
+        await timer.after(10.ms())
+    }
+    audit_as(&operator_name, subject, false, "")
+    permission_answer(reply, "{\"ok\":false,\"code\":\"unavailable\",\"error\":\"permission revision unconfirmed, check the change log\"}", direct)
 }

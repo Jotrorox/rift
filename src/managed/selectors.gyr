@@ -1,0 +1,168 @@
+// Labels are sorted, unique identifiers separated by a single space.
+// This keeps heartbeat reports bounded and makes equivalent Lua selectors
+// produce the same service contract, independent of their input order.
+use config
+use fmt
+use lua
+use lua.HostValue
+use str
+
+const SPREAD: u8 = 0
+const PACK: u8 = 1
+const LEAST_MEMORY: u8 = 2
+const FEWEST_INSTANCES: u8 = 3
+
+fn placement_name(kind: u8) -> &[u8] {
+    if kind == PACK { return "pack" }
+    if kind == LEAST_MEMORY { return "least_memory" }
+    if kind == FEWEST_INSTANCES { return "fewest_instances" }
+    "spread"
+}
+
+const MAX_LABELS: usize = 32
+pub const LABEL_BYTES: usize = MAX_LABELS * 33 - 1
+static var LABELS: [u8; ..LABEL_BYTES] = []
+static var NEXT_LABELS: [u8; ..LABEL_BYTES] = []
+
+struct Selector {
+    allowed: [bool; config.CLUSTER_MEMBERS], labels: [u8; ..LABEL_BYTES], specified: bool,
+}
+const ANY_HOST: Selector = Selector { allowed: [false; config.CLUSTER_MEMBERS], labels: [], specified: false }
+static var SELECTORS: [Selector; MAX] = [ANY_HOST; MAX]
+static var NEXT_SELECTORS: [Selector; MAX] = [ANY_HOST; MAX]
+
+pub fn host_labels() -> &[u8] { &LABELS }
+
+fn read_labels(m: &mut lua.VM, v: HostValue) -> Result<[u8; ..LABEL_BYTES], lua.Error> {
+    var labels: [u8; ..LABEL_BYTES] = []
+    if missing(v) { return Ok(labels) }
+    let n = count_array(m, v, MAX_LABELS, "labels")?
+    var names: [[u8; ..32]; MAX_LABELS] = [[]; MAX_LABELS]
+    for i in 0..n {
+        let s = lua.value_bytes(m, lua.table_get(m, v, HostValue.Integer(i as i64 + 1))?)?
+        if !valid_name(s) { return Err(invalid("invalid node label", s)) }
+        var j = i
+        while j > 0 && str.less(s, &names[j - 1]) {
+            names[j] = names[j - 1]
+            j -= 1
+        }
+        if j > 0 && str.eq(&names[j - 1], s) { return Err(invalid("duplicate node label", s)) }
+        names[j].clear()
+        names[j].extend(s)
+    }
+    for i in 0..n {
+        if i > 0 { labels.push(b' ') }
+        labels.extend(&names[i])
+    }
+    Ok(labels)
+}
+
+pub fn valid_labels(data: &[u8]) -> bool {
+    if data.len() > LABEL_BYTES { return false }
+    if data.len() == 0 { return true }
+    var labels = str.split(data, b' ')
+    var count: usize = 0
+    var prev: &[u8] = ""
+    while let Some(label) = labels.next() {
+        count += 1
+        if !valid_name(label) || !str.less(prev, label) || count > MAX_LABELS { return false }
+        prev = label
+    }
+    true
+}
+
+fn read_selector(m: &mut lua.VM, t: HostValue, hosts: &[HostRange], first: usize) -> Result<(), lua.Error> {
+    NEXT_SELECTORS[first] = ANY_HOST
+    let pick = &mut NEXT_SELECTORS[first]
+    let nodes = lua.get_field(m, t, "nodes")?
+    if missing(nodes) { return Ok(()) }
+    if hosts[0].peer.len() == 0 { return Err(invalid("nodes requires group hosts", "")) }
+    pick.specified = true
+    let labels = lua.get_field(m, nodes, "labels")?
+    var names = lua.get_field(m, nodes, "names")?
+    if missing(labels) && missing(names) {
+        names = nodes
+    } else {
+        fields(m, nodes, "names labels")?
+        pick.labels = read_labels(m, labels)?
+    }
+    if missing(names) {
+        if pick.labels.len() == 0 { return Err(invalid("empty node selector", "")) }
+        pick.allowed = [true; config.CLUSTER_MEMBERS]
+        return Ok(())
+    }
+    let n = count_array(m, names, hosts.len(), "nodes.names")?
+    if n == 0 { return Err(invalid("empty node name list", "")) }
+    for i in 0..n {
+        let name = lua.value_bytes(m, lua.table_get(m, names, HostValue.Integer(i as i64 + 1))?)?
+        var found = false
+        for k, host in hosts {
+            if !str.eq(&host.peer, name) { continue }
+            if pick.allowed[k] { return Err(invalid("duplicate node name", name)) }
+            pick.allowed[k] = true
+            found = true
+        }
+        if !found { return Err(invalid("node not listed in group hosts", name)) }
+    }
+    Ok(())
+}
+
+fn selector_contract(first: usize, n: usize, out: &mut [u8; >..]) {
+    let pick = &NEXT_SELECTORS[first]
+    for k in 0..n { out.push(if !pick.specified || pick.allowed[k] { b'1' } else { b'0' }) }
+    fmt.push(out, " {}\n", &pick.labels)
+}
+
+fn matches(pick: &Selector, hosts: &[HostRange], name: &[u8], labels: &[u8]) -> bool {
+    if !pick.specified { return true }
+    var found = false
+    for k, host in hosts {
+        if pick.allowed[k] && str.eq(&host.peer, name) { found = true; break }
+    }
+    if !found { return false }
+    var required = str.fields(&pick.labels)
+    while let Some(need) = required.next() {
+        var offered = str.fields(labels)
+        var present = false
+        while let Some(label) = offered.next() {
+            if str.eq(label, need) { present = true; break }
+        }
+        if !present { return false }
+    }
+    true
+}
+
+pub fn matches_node(i: usize, name: &[u8], labels: &[u8]) -> bool {
+    let base = group_base(i)
+    matches(&SELECTORS[base], &ENDPOINTS[base].hosts, name, labels)
+}
+
+// Initial manual registrations are a one-time request. An explicit
+// removal, or restarting a host with saved state, must not recreate one.
+static var INITIAL_GROUP: [bool; MAX] = [false; MAX]
+
+fn prepare_initial_groups() {
+    for i in 0..config.NBACKENDS {
+        let g = LIVE[i].group
+        if g.first != i || g.scale || g.initial == 0 || !distributed(i) || !local_launch(i) { continue }
+        var fresh = true
+        for j in i..i + g.slots {
+            if owns(j) && SAVED[j].known { fresh = false; break }
+        }
+        INITIAL_GROUP[i] = fresh
+    }
+}
+
+fn place_initial(g: Group, now: u64) {
+    if g.scale || members(g) >= g.initial { INITIAL_GROUP[g.first] = false; return }
+    // A disconnected or mismatched peer may already hold a registration.
+    // Wait for a complete view before selecting an initial slot.
+    for j in g.first..g.first + g.slots {
+        if delegated(j) && remote_status(j) <= UNEXPORTED { return }
+    }
+    if paused(g.first) || now < SERVERS[g.first].scale_at { return }
+    let i = match choose_open(g, &[false; MAX], true) { Some(i) => i, None => return }
+    if !owns(i) { return }
+    if register(i, false) && members(g) >= g.initial { INITIAL_GROUP[g.first] = false }
+    SERVERS[g.first].scale_at = now + 1000
+}

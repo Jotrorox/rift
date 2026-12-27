@@ -447,12 +447,12 @@ window.createRiftEditors = function ({el, glyph, button, field, ask, group, bloc
       working = true;
       form.inert = true;
       try {
-        await request(path, preview ? "POST" : "PUT", payload, data.revision);
+        const saved = await request(path, preview ? "POST" : "PUT", payload, data.revision);
         if (stamp !== ticket()) return;
         if (preview) { message.textContent = "Validation passed. The running proxy is unchanged."; return; }
         selection = {kind, name: remove ? "" : key};
         mark(false);
-        notify(remove ? "Definition removed." : "Definition saved.");
+        notify(saved.pending_restart ? saved.message : remove ? "Definition removed." : "Definition saved.");
         await refreshAccess();
       } finally { working = false; form.inert = false; }
     }

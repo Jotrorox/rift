@@ -111,9 +111,9 @@ fn roster() {
     // Bind disk and peer identities to the shared state-machine inputs.
     let start = buf.len()
     bus.stream_settings(&mut buf)
-    if NEXT.configuration { buf.extend("configuration-v1") }
+    if NEXT.configuration { buf.extend("configuration-v2") }
     buf.push(if NEXT.permissions { 1 } else { 0 })
-    if NEXT.permissions { buf.extend(&NEXT.baseline) }
+    // The mutable permission policy travels in its own committed image.
     NEXT.portable = sha256.digest_of(&buf[start..buf.len()])
     put_number(&mut buf, NEXT.max_players as u64)
     put_number(&mut buf, NEXT.timeout)
@@ -207,9 +207,10 @@ fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     var variable: [u8; ..255] = []
     if !bus.setting(m, t, "token_env", &mut variable, true)? { return Ok(bad("invalid token_env")) }
     if variable.len() == 0 { variable.extend("RIFT_CLUSTER_TOKEN") }
-    var token: [u8; 1024] = [0; 1024]
-    let n = env.get(&variable, &mut token).unwrap_or(0)
-    if n < 16 || n > token.len() { return Ok(bad("the cluster token must contain 16 to 1024 bytes")) }
+    var token: [u8; 1025] = [0; 1025]
+    let n = config.credential(&variable, &mut token).unwrap_or(0)
+    if n < 16 || n > 1024 { return Ok(bad("the cluster token must contain 16 to 1024 bytes")) }
+    for b in &token[0..n] { if b < 32 || b == 127 { return Ok(bad("control character in cluster token")) } }
     NEXT.token.extend(&token[0..n])
     if !read_peers(m, lua.get_field(m, t, "peers")?)? { return Ok(false) }
     let storage = lua.get_field(m, t, "storage_path")?
@@ -279,7 +280,7 @@ fn same(a: &Settings, b: &Settings) -> bool {
     true
 }
 
-pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+pub fn configure(m: &mut lua.VM, t: HostValue, registrations: [u8; 32]) -> Result<bool, lua.Error> {
     NEXT = DEFAULT
     match lua.get_field(m, t, "cluster")? {
         HostValue.Nil => {}
@@ -292,7 +293,26 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         }
     }
     if bus.candidate_streams() && NEXT.store.len() == 0 { return Ok(bad("replicated_streams requires cluster.storage_path")) }
-    if INITIALIZED && !same(&ORIGINAL, &NEXT) { return Ok(bad("changing cluster settings requires a restart")) }
+    if !startup_mode() { return Ok(false) }
+    if NEXT.configuration && !evaluate_shared(m, t, registrations)? { return Ok(false) }
+    if INITIALIZED && !same(&ORIGINAL, &NEXT) {
+        // A rolling restart can replace transport and host settings.
+        // Never authorize a peer to reopen a different Raft disk or to
+        // change its identity, voting founders or state-machine schema.
+        if ORIGINAL.group_id != NEXT.group_id || ORIGINAL.id != NEXT.id ||
+            !equal_bytes(&ORIGINAL.store, &NEXT.store) || !equal_bytes(&ORIGINAL.name, &NEXT.name) ||
+            !raft.equal(ORIGINAL.voters, NEXT.voters) || !raft.equal(ORIGINAL.witnesses, NEXT.witnesses) {
+            return Ok(bad("cannot deploy a different cluster identity, storage path or replicated schema"))
+        }
+        // A rolling restart has to leave a route between the restarted
+        // member and the old quorum. The proof covers online identities,
+        // the forwarding secret and the cluster token.
+        if LIVE.members.len() != 0 && (!hkdf.ct_eq(&ORIGINAL.identity, &NEXT.identity) ||
+            !hkdf.ct_eq(&ORIGINAL.token, &NEXT.token)) {
+            return Ok(bad("cannot rotate the cluster membership proof during a rolling restart"))
+        }
+        if !config.require_restart(config.RESTART_CLUSTER) { return Ok(bad("changing cluster settings requires a restart")) }
+    }
     Ok(true)
 }
 

@@ -487,7 +487,7 @@
      if r.term > n.term { follow(n, r.term) }
 --- a/src/storage.gyr
 +++ b/src/storage.gyr
-@@ -1,12 +1,23 @@
+@@ -1,12 +1,26 @@
  use std.bytes
  use std.math.crc32c
  
@@ -502,6 +502,9 @@
 +const MAGIC: u32 = 0x33535247
 +const HEADER: usize = 56 + 2 * MEMBERS_BYTES
 +const RECORD: usize = 17 + 2 * MEMBERS_BYTES
++
++// Bytes occupied by entries in the durable checkpoint, excluding the snapshot.
++pub fn log_bytes(n: &Node) -> usize { n.log.len() * RECORD + n.data.len() }
 +
 +fn write_config(out: &mut [u8], at: usize, c: Config) {
 +    for i, b in encode_members(c.voters) { out[at + i] = b }

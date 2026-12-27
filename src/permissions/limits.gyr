@@ -58,12 +58,17 @@ fn write_limits(limits: &Limits, out: &mut [u8; >..]) {
 
 pub fn batch_limit() -> usize { STATES[LIVE].limits.batch }
 
+static var NODE_COUNTS: [u16; OWNERS] = [0; OWNERS]
+static var PARENT_COUNTS: [u16; OWNERS] = [0; OWNERS]
+
 fn within_limits(s: &State) -> bool {
     let limits = &s.limits
     if s.groups.len() > limits.groups || s.tracks.len() > limits.tracks { return false }
     if limits.group_nodes == NODES && limits.user_nodes == NODES && limits.parents == NODES && limits.contexts == 32 { return true }
-    var nodes: [u16; OWNERS] = [0; OWNERS]
-    var parents: [u16; OWNERS] = [0; OWNERS]
+    NODE_COUNTS = [0; OWNERS]
+    PARENT_COUNTS = [0; OWNERS]
+    let nodes = &mut NODE_COUNTS
+    let parents = &mut PARENT_COUNTS
     for i in 0..s.nodes.len() {
         let n = &s.nodes[i]
         if n.ctx.count > limits.contexts { return false }

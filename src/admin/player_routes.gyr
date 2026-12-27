@@ -1,0 +1,274 @@
+// The command, status and JSON endpoints use the same authenticated
+// directory. A page offset counts only rows in the operator's scope.
+use auth
+use bus
+use cluster
+use config
+use encoding.json
+use encoding.url
+use fmt
+use hal.timer
+use http
+use mem
+use players
+use presentation
+use str
+use str.utf8
+
+const PLAYER_ACTIONS: &[u8] = "/api/players/"
+const PLAYER_BODY: usize = 32768 + 1024
+
+struct PlayerQuery { offset: u64, limit: u64, search: [u8; ..96] }
+
+fn player_query(query: &[u8], remote: bool) -> Option<PlayerQuery> {
+    var offset: Option<u64> = None
+    var limit: Option<u64> = None
+    var search: [u8; ..96] = []
+    var filtered = false
+    if query.len() > 0 {
+        var items = str.split(query, b'&')
+        while let Some(field) = items.next() {
+            let (key, value) = match str.split_once(field, b'=') { Some(v) => v, None => return None }
+            if str.eq(key, "q") && !remote && !filtered {
+                var decoded: [u8; 96] = [0; 96]
+                let n = match url.decode_form(value, &mut decoded) { Ok(n) => n, Err(_) => return None }
+                if !utf8.valid(&decoded[0..n]) { return None }
+                search.extend(str.trim(&decoded[0..n]))
+                filtered = true
+                continue
+            }
+            let n = match str.parse_u64(value) { Some(v) => v, None => return None }
+            if str.eq(key, "offset") && offset.is_none() { offset = Some(n) } else if str.eq(key, "limit") && limit.is_none() { limit = Some(n) } else { return None }
+        }
+    }
+    let maximum = if remote { cluster.PLAYER_PAGE } else { players.MAX as u64 }
+    Some(PlayerQuery { offset: offset.unwrap_or(0), limit: limit.unwrap_or(maximum), search: search })
+}
+
+fn matches_player(field: &[u8], search: &[u8]) -> bool {
+    if field.len() < search.len() { return false }
+    for i in 0..field.len() - search.len() + 1 {
+        if str.eq_ignore_case(&field[i..i + search.len()], search) { return true }
+    }
+    false
+}
+
+struct PlayerScan { skip: usize, emitted: usize, limit: usize }
+
+// Only decoded rows in this synchronous batch can refer to a roster index.
+// The return value indicates there is another matching player after the page.
+fn player_rows(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS], limited: bool,
+    scan: &mut PlayerScan, search: &[u8], start: usize, end: usize) -> bool {
+    for i in start..end {
+        let p = match bus.online_row(i) { Some(row) => row, None => continue }
+        if limited {
+            let j = match config.backend(&p.backend) { Some(j) => j, None => continue }
+            if !visible[j] { continue }
+        }
+        if search.len() > 0 && !matches_player(&p.name, search) && !matches_player(&p.backend, search) &&
+            !matches_player(&auth.dashed(&p.uuid), search) { continue }
+        if scan.skip > 0 { scan.skip -= 1; continue }
+        if scan.emitted == scan.limit { return true }
+        if scan.emitted > 0 { out.push(b',') }
+        scan.emitted += 1
+        var online = false
+        var since: u64 = 0
+        var language: [u8; ..32] = []
+        if p.peer == bus.LOCAL {
+            let local = &players.SLOTS[p.index]
+            online = local.online
+            since = local.since
+            language.extend(players.language(local))
+        } else {
+            let row = cluster.remote(p.index).unwrap()
+            let detail = cluster.details(&row)
+            online = row.online
+            since = detail.since
+            language = detail.language
+        }
+        fmt.push(out, "{{\"connection_id\":{},\"uuid\":\"{}\",\"protocol\":{},\"online_mode\":{},\"since\":{},\"name\":",
+            p.id, &auth.dashed(&p.uuid), p.protocol, online, since)
+        quote(out, &p.name)
+        out.extend(",\"locale\":")
+        quote(out, &p.locale)
+        out.extend(",\"language\":")
+        quote(out, &language)
+        out.extend(",\"server\":")
+        quote(out, &p.backend)
+        out.extend(",\"visible_to\":")
+        let rule = bus.player_rule(&p)
+        if rule.len() > 0 { quote(out, &rule) } else { out.extend("null") }
+        let peer = if p.peer == bus.LOCAL { cluster.local_name() } else { cluster.peer_name(p.peer) }
+        if peer.len() > 0 { out.extend(",\"peer\":"); quote(out, peer) }
+        out.push(b'}')
+    }
+    false
+}
+
+fn players_json(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS], limited: bool, offset: usize, limit: usize) {
+    out.push(b'[')
+    let (start, remaining) = bus.roster_start(offset, !limited)
+    var scan = PlayerScan { skip: remaining, emitted: 0, limit: limit }
+    let more = player_rows(out, visible, limited, &mut scan, "", start, players.limit() + cluster.count())
+    out.push(b']')
+    if more { fmt.push(out, ",\"next_offset\":{}", offset + scan.emitted) }
+}
+
+fn player_batch(reply: &mut mem.Buffer<u8>, visible: &[bool; config.MAX_BACKENDS], limited: bool,
+    scan: &mut PlayerScan, args: &PlayerQuery, at: usize, next: usize, end: usize) -> u16 {
+    var part: [u8; >..] = []
+    let more = player_rows(&mut part, visible, limited, scan, &args.search, at, next)
+    if more || next == end {
+        part.push(b']')
+        if more { fmt.push(&mut part, ",\"next_offset\":{}", args.offset + args.limit) }
+        part.push(b'}')
+    }
+    if mem.try_extend(reply, &part).is_err() { mem.clear(reply); return 503 }
+    if more || next == end { 200 } else { 0 }
+}
+
+// A filtered or restricted page can cross many peer snapshots. Bound work
+// per executor turn even for a search that matches nobody on the network.
+async fn read_players(who: &Actor, query: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    if who.grants & READ == 0 { return fail(reply, 403, "Permission denied.") }
+    let args = match player_query(query, false) {
+        Some(v) => v,
+        None => return fail(reply, 400, "Invalid player query."),
+    }
+    if args.offset > 4294967295 || args.limit == 0 || args.limit > players.MAX as u64 {
+        return fail(reply, 400, "Invalid player offset or limit.")
+    }
+    let revision = config.REVISION
+    let visible = visible_backends(who)
+    let (start, remaining) = bus.roster_start(args.offset as usize, !scoped(who) && args.search.len() == 0)
+    let end = players.limit() + cluster.count()
+    var scan = PlayerScan { skip: remaining, emitted: 0, limit: args.limit as usize }
+    var at = start
+    if mem.try_extend(reply, "{\"players\":[").is_err() { return 503 }
+    loop {
+        let next = (at + 4096).min(end)
+        let status = player_batch(reply, &visible, scoped(who), &mut scan, &args, at, next, end)
+        if status != 0 { return status }
+        at = next
+        await timer.after(1.ms())
+        if config.REVISION != revision {
+            mem.clear(reply)
+            return fail(reply, 409, "Configuration changed. Refresh the player list.")
+        }
+    }
+}
+
+fn player_page(who: &Actor, offset: u64, limit: u64, out: &mut [u8; >..]) -> bool {
+    if offset > 4294967295 || limit == 0 || limit > players.MAX as u64 { return false }
+    out.extend("{\"players\":")
+    players_json(out, &visible_backends(who), scoped(who), offset as usize, limit as usize)
+    out.push(b'}')
+    true
+}
+
+fn player_request(who: &Actor, target: &[u8], op: &[u8], data: &[u8], out: &mut [u8; >..], receipt: usize) -> u16 {
+    if who.grants & grant_for(op) == 0 { return error(out, 403, "Permission denied.") }
+    if cluster.is_witness() { return error(out, 409, "A witness has no player directory.") }
+    if scoped(who) {
+        let p = match bus.target_row(target) { Some(p) => p, None => return error(out, 403, "Permission denied.") }
+        if !allows_server(who, &p.backend) { return error(out, 403, "Permission denied.") }
+    }
+    var document: [u8; >..] = []
+    document.extend(data)
+    let request = match json.parse(&document, &mut EDIT_NODES) {
+        Ok(v) => v,
+        Err(_) => return error(out, 400, "Expected a JSON request."),
+    }
+    if !request.is_object() || request.len() != 1 { return error(out, 400, "Expected one player action argument.") }
+    if str.eq(op, "transfer") {
+        let server = request.get("server").as_str().unwrap_or("")
+        if server.len() == 0 { return error(out, 400, "Missing server.") }
+        if !allows_server(who, server) { return error(out, 403, "Permission denied.") }
+        return post_player(op, target, server, true, out, receipt)
+    }
+    let value = request.get(if str.eq(op, "kick") { "reason" } else { "text" })
+    var encoded: [u8; >..] = []
+    if value.is_string() {
+        var buffer: [u8; 2048] = [0; 2048]
+        let plain = value.text(&mut buffer).unwrap_or("")
+        if plain.len() == 0 || plain.len() > 2048 || !utf8.valid(plain) { return error(out, 400, "Expected 1 to 2048 bytes of text.") }
+        encoded.extend("plain:")
+        encoded.extend(plain)
+    } else if (value.is_array() || value.is_object()) && value.raw().len() <= 32768 {
+        encoded.extend("json:")
+        encoded.extend(value.raw())
+        if !presentation.valid_component(&encoded) { return error(out, 400, "Invalid text component.") }
+    } else { return error(out, 400, "Expected text or a JSON component.") }
+    post_player(op, target, &encoded, true, out, receipt)
+}
+
+fn submit_player(who: &Actor, target: &[u8], op: &[u8], data: &[u8], reply: &mut mem.Buffer<u8>, receipt: usize) -> u16 {
+    var out: [u8; >..] = []
+    let status = player_request(who, target, op, data, &mut out, receipt)
+    if mem.try_extend(reply, &out).is_err() { return 503 }
+    status
+}
+
+fn action_receipt(who: &Actor, op: &[u8], target: &[u8]) -> Option<usize> {
+    if who.grants & grant_for(op) != 0 {
+        if let Some(p) = bus.target_row(target) {
+            if p.peer != bus.LOCAL && allows_server(who, &p.backend) {
+                let receipt = bus.begin_delivery()
+                if receipt == 0 { return None }
+                return Some(receipt)
+            }
+        }
+    }
+    Some(0)
+}
+
+async fn confirm_action(receipt: usize, code: u16, reply: &mut mem.Buffer<u8>) -> u16 {
+    var status = code
+    if receipt != 0 {
+        match await bus.finish_delivery(receipt, status == 200) {
+            bus.Acknowledgement.Accepted => {}
+            bus.Acknowledgement.Refused => {
+                mem.clear(reply)
+                status = fail(reply, 409, "The owning peer declined this player action.")
+            }
+            bus.Acknowledgement.Unavailable => {
+                mem.clear(reply)
+                status = fail(reply, 503, "The owning peer did not confirm delivery.")
+            }
+        }
+    }
+    status
+}
+
+fn queue_command(op: &[u8], name: &[u8], value: &[u8], reply: &mut mem.Buffer<u8>, receipt: usize) -> u16 {
+    var out: [u8; >..] = []
+    let code = post_player(op, name, value, false, &mut out, receipt)
+    if mem.try_extend(reply, &out).is_err() { 503 } else { code }
+}
+
+async fn player_command(who: &Actor, op: &[u8], args: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    let (name, value) = words(args)
+    if name.len() == 0 || value.len() == 0 { return fail(reply, 400, "Provide a player name, UUID or #connection-id and an argument.") }
+    if !str.eq(op, "transfer") && value.len() > 2048 { return fail(reply, 400, "Text is limited to 2048 bytes.") }
+    let receipt = match action_receipt(who, op, name) {
+        Some(id) => id, None => return fail(reply, 503, "Too many pending player actions."),
+    }
+    let status = queue_command(op, name, value, reply, receipt)
+    await confirm_action(receipt, status, reply)
+}
+
+async fn player_route(who: &Actor, req: &http.MessageHead, body: &mut mem.Buffer<u8>, reply: &mut mem.Buffer<u8>) -> u16 {
+    if req.method != http.Post { return fail(reply, 405, "Player actions require POST.") }
+    let (target, op) = str.split_once(&req.path[PLAYER_ACTIONS.len()..req.path.len()], b'/').unwrap_or(("", ""))
+    if target.len() == 0 || target.len() > 36 || req.query.len() != 0 ||
+        !str.eq(op, "message") && !str.eq(op, "kick") && !str.eq(op, "transfer") {
+        return fail(reply, 404, "Unknown player action.")
+    }
+    let receipt = match action_receipt(who, op, target) {
+        Some(id) => id, None => return fail(reply, 503, "Too many pending player actions."),
+    }
+    let code = submit_player(who, target, op, mem.values(body), reply, receipt)
+    let status = await confirm_action(receipt, code, reply)
+    audit(who, op, if status == 403 { "" } else { target }, status)
+    status
+}

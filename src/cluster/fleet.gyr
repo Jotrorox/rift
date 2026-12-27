@@ -27,7 +27,8 @@ struct FleetSlot {
 }
 
 struct Machine {
-    report: managed.HostUsage, schedule: u8, drained: bool, may_control: bool, until: u64,
+    // None keeps the entire idle fleet table zero-initialized until discovery.
+    report: Option<managed.HostUsage>, labels: [u8; ..managed.LABEL_BYTES], schedule: u8, drained: bool, may_control: bool, until: u64,
     schedule_result: u8, slots: [FleetSlot; GAMES],
 }
 
@@ -35,7 +36,7 @@ const EMPTY_SLOT: FleetSlot = FleetSlot {
     flags: 0, status: 0, template: [], cache: 0, mb: 0, queued: 0, pending: 0, outcome: 0,
 }
 const EMPTY_MACHINE: Machine = Machine {
-    report: managed.HostUsage { instances: 0, instance_limit: 0, allocated_mb: 0, memory_limit_mb: 0 },
+    report: None, labels: [],
     schedule: 0, drained: false, may_control: false, until: 0, schedule_result: 0, slots: [EMPTY_SLOT; GAMES],
 }
 static var MACHINES: [Machine; HOST_COUNT] = [EMPTY_MACHINE; HOST_COUNT]
@@ -81,9 +82,11 @@ fn fleet_apply(i: usize, peer: usize, code: u8) -> bool {
     managed.apply_operation(i, code)
 }
 
-fn fleet_usage(peer: usize, usage: managed.HostUsage, schedule: u8, drained: bool, may_control: bool, sent: u64) {
+fn fleet_usage(peer: usize, usage: managed.HostUsage, labels: &[u8], schedule: u8, drained: bool, may_control: bool, sent: u64) {
     let machine = &mut MACHINES[peer]
-    machine.report = usage
+    machine.report = Some(usage)
+    machine.labels.clear()
+    machine.labels.extend(labels)
     machine.schedule = schedule
     machine.drained = drained
     machine.may_control = may_control
@@ -131,7 +134,7 @@ fn fleet_reply(peer: usize, i: usize, data: &[u8]) -> bool {
 }
 
 fn sample_local() {
-    fleet_usage(HERE, managed.host_usage(), managed.schedule(), managed.drained(), true, clock.monotonic_us())
+    fleet_usage(HERE, managed.host_usage(), managed.host_labels(), managed.schedule(), managed.drained(), true, clock.monotonic_us())
     for i in 0..config.NBACKENDS {
         if !managed.local_launch(i) { continue }
         let slot = &mut MACHINES[HERE].slots[i]
@@ -224,10 +227,11 @@ fn fleet_warm(which: &[u8], out: &mut [u8; >..]) -> bool {
 
 fn machine_json(host: usize, planned: managed.HostUsage, out: &mut [u8; >..]) {
     let m = &MACHINES[host]
-    let u = m.report
+    let u = m.report.unwrap_or(managed.UNBOUNDED)
     fmt.push(out, "{{\"name\":\"{}\",\"state\":\"{}\",\"schedule\":\"{}\",\"drained\":{},\"can_control\":{},",
         host_name(host), if host_online(host) { "online" } else { "offline" }, managed.schedule_name(m.schedule),
         m.drained && host_online(host), m.may_control && host_online(host))
+    telemetry(m, u, out)
     let response: &[u8] = match m.schedule_result {
         1 => "pending",
         2 => "accepted",

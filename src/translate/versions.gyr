@@ -74,6 +74,16 @@ static RELEASES: [Release; 66] = [
     Release { label: "26.3", protocol: 777 },
 ]
 
+// A numeric protocol can cover multiple vanilla releases. Use the
+// first matching release label for protocol-only status displays.
+pub fn release_label(protocol: i32) -> [u8; ..32] {
+    var label: [u8; ..32] = []
+    for i in 0..RELEASES.len() {
+        if RELEASES[i].protocol == protocol { label.extend(RELEASES[i].label); break }
+    }
+    label
+}
+
 pub fn version(name: &[u8]) -> Option<i32> {
     for i in 0..RELEASES.len() {
         if str.eq(name, RELEASES[i].label) { return Some(RELEASES[i].protocol) }

@@ -348,3 +348,63 @@ dialog .actions { margin-top: 1.5rem; justify-content: flex-end }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0s !important }
 }
+
+.public { border-top: 5px solid var(--brand-accent, var(--accent)); min-width: 0 }
+.public .brand { display: flex; overflow-wrap: anywhere; line-height: 1.18 }
+.public .brand img { flex: none }
+.public .summary { border-left: 5px solid var(--brand-accent, var(--accent)) }
+.public #incident:not(:empty) { margin: -.6rem 0 1.6rem }
+.public h2 { font-size: 1.1rem; margin-bottom: .65rem }
+.status-rows { list-style: none; padding: 0; margin: 0 0 1.7rem }
+.status-rows li { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem 1rem; padding: .8rem 0; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums }
+.status-rows strong { flex: 1 1 8rem; overflow-wrap: anywhere }
+.status-rows small { display: block; font-weight: normal }
+.status-rows .pill { min-width: 6rem }
+.status-rows code { overflow-wrap: anywhere }
+.status-links, .status-links span, .public footer { display: flex; gap: .65rem 1rem; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere }
+.status-links span:empty { display: none }
+@media (max-width: 480px) {
+  .status-rows strong { flex-basis: 100% }
+  .status-rows .pill { margin-left: auto }
+}
+
+/* Permission directory */
+.group-directory { display: grid; grid-template-columns: minmax(13rem, 26%) minmax(0, 1fr); align-items: start; gap: 1.6rem }
+.group-directory > .stack { gap: .75rem }
+.inheritance { list-style: none; margin: 0; padding: .35rem; max-height: 28rem; overflow: auto; border: 1px solid var(--line); background: var(--paper); border-radius: 9px }
+.branch { position: relative; display: grid; grid-template-columns: 1.55rem minmax(0, 1fr) auto; align-items: center; gap: .25rem; padding: .15rem .55rem .15rem calc(.15rem + var(--level) * .75rem); border-radius: 5px }
+.branch:has([aria-current]) { background-color: var(--light) }
+.branch .group-name, .branch .fold { background: transparent; color: var(--ink); border: none; padding: .42rem .2rem; text-align: left; min-width: 0; justify-content: flex-start; line-height: 1.35; overflow-wrap: anywhere }
+.branch .group-name:is(:hover, [aria-current]) { color: var(--accent) }
+.branch .fold { justify-content: center; color: var(--accent); font-size: 1rem; line-height: 1 }
+.branch .fold:is(:hover,:focus-visible) { background: var(--canvas) }
+.branch small { font-variant-numeric: tabular-nums }
+.group-inspector { padding: .2rem 0 }
+.access-edit { margin-top: .9rem }
+.access-edit.actions input, .access-edit .actions label, .rank-track .actions select { flex: 1 1 11rem; max-width: 24rem }
+.access-edit .actions { align-items: flex-end }
+.rank-track { padding: 1rem 1.25rem; border: 1px solid var(--line); border-radius: 9px; background: var(--paper) }
+.rank-order { list-style: none; padding: 0; margin: 0; counter-reset: rank }
+.rank-order li { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .8rem; padding: .5rem 0; border-top: 1px solid var(--line); counter-increment: rank }
+.rank-order li:before { content: counter(rank, decimal-leading-zero); font-variant-numeric: tabular-nums; color: var(--muted); font-size: .88rem }
+.rank-order li > span { flex: 1; overflow-wrap: anywhere; min-width: 7rem }
+.rank-order li button { padding: .25rem .6rem }
+.inspector-fields, .request-line { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .95rem }
+.request-line { grid-template-columns: minmax(6rem, 8rem) minmax(0,1fr) }
+.extension-console textarea { min-height: 11rem }
+.extension-reply pre, .change-comparison pre { white-space: pre-wrap; overflow-wrap: anywhere }
+.change-comparison pre { margin: 0; max-height: 20rem; min-width: min(15rem, 31vw); font-size: .86rem }
+.change-comparison td:nth-child(3) pre { border-left: 3px solid var(--warning) }
+.change-comparison td:nth-child(4) pre { border-left: 3px solid var(--accent) }
+.compiled-results h3, .group-inspector h3, .group-inspector code { overflow-wrap: anywhere }
+:where(.compiled-results,.change-comparison,.extension-reply):empty { display: none }
+@media (max-width: 810px) {
+  .group-directory { grid-template-columns: minmax(0,1fr); gap: 1rem }
+  .inheritance { max-height: 16rem }
+}
+@media (max-width: 600px) {
+  .inspector-fields { grid-template-columns: minmax(0,1fr) }
+  .rank-order li .actions { flex: 1 1 100%; margin-left: 1.9rem }
+  .change-comparison pre { min-width: 0; width: 100% }
+  .request-line { grid-template-columns: 1fr }
+}

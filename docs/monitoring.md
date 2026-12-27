@@ -83,7 +83,7 @@ separately and retain an instance label.
 | Is the server list busy? | `rift_status_requests_total`, `rift_status_cache_hits_total`, `rift_status_cache_misses_total` | These measure Minecraft status traffic. Cache misses are recorded when caching is enabled. |
 | Do large frames leave buffers allocated? | `rift_packet_buffer_bytes_released_total` | Cumulative bytes of oversized packet capacity returned when relays become idle. A partially received frame keeps its input buffer. |
 | How much data is moving? | `rift_bytes_total` | The `direction` label is `client_to_backend` or `backend_to_client`. |
-| Are hooks failing? | `rift_plugin_callbacks_total`, `rift_plugin_failures_total` | Check `rift admin plugins` for component state and per-worker counts. |
+| Are hooks failing? | `rift_plugin_callbacks_total`, `rift_plugin_failures_total`, `rift_plugin_calls_total`, `rift_plugin_call_seconds`, `rift_plugin_restarts_total`, `rift_plugin_up` | Use the per-plugin call histogram and restart count to identify a slow or crashing plugin. Check `rift admin plugins` for per-worker counts. |
 
 ### Login latency and timeouts
 
@@ -149,6 +149,7 @@ health = {
 | [Permissions](permissions.md) | `rift_permissions_ready`, `rift_permissions_replicated`, `rift_permissions_revision`, `rift_permissions_save_failures_total`, `rift_permissions_import_failures_total` | Check `rift admin perms` for synchronization, destination rules and recent edits. |
 | [Messaging](messaging.md) | `rift_bus_queued`, `rift_bus_queue_bytes`, `rift_bus_pending_acks`, `rift_bus_slow_consumers_total`, `rift_bus_dropped_total`, `rift_bus_storage_failed` | Inspect `rift admin bus`, `rift admin bus subscriptions` and `rift admin bus streams`. Check disk space and permissions if storage has failed. |
 | [Cluster](clustering.md) | `rift_cluster_peers_connected`, `rift_cluster_peers`, `rift_cluster_lost_total`, `rift_cluster_raft_enabled`, `rift_cluster_raft_has_leader`, `rift_cluster_raft_ready`, `rift_cluster_raft_applied` | Inspect `rift admin cluster` on each peer. Only expect quorum when replicated state is enabled. |
+| [Replication](clustering.md) | `rift_cluster_peer_up`, `rift_cluster_replication_lag`, `rift_cluster_proposal_seconds`, `rift_cluster_operations_total`, `rift_cluster_log_bytes` | Compare lag on the leader with peer link state and proposal latency. Check the per-peer `rift_cluster_bus_lost_total` counters for message loss. |
 | [Configuration](cluster-configuration.md) | `rift_cluster_configuration_index`, `rift_cluster_configuration_installed`, `rift_cluster_configuration_ready` | Compare committed and installed indices on each host. Check `rift admin cluster configuration` for a conflict or rejected reload. |
 | [Durable streams](messaging.md) | `rift_bus_streams_replicated`, `rift_bus_streams_unavailable` | Check the leader and `rift admin bus streams` before retrying a failed publish. |
 | [Replicated queues](queues.md) | `rift_cluster_queue_ready`, `rift_cluster_queue_waiting`, `rift_cluster_queue_reserved` | Check that the local peer is registered and the cluster has quorum. Replicas report shared totals, so summing them can double-count players. |

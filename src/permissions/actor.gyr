@@ -13,7 +13,7 @@ pub fn actor_context(slot: usize, out: &mut [u8; >..]) -> bool {
     if !ready() || slot >= players.limit() { return false }
     let p = &players.SLOTS[slot]
     if !p.joined || p.backend >= config.NBACKENDS { return false }
-    let ctx = match player_context(&p.name, &config.BACKENDS[p.backend].name) { Some(c) => c, None => return false }
+    let ctx = match player_context(&p.name, config.instance(p.backend)) { Some(c) => c, None => return false }
     out.extend(&ctx.text)
     true
 }

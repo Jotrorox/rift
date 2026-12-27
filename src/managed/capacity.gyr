@@ -13,15 +13,43 @@ pub struct HostUsage {
     pub allocated_mb: usize,
     pub instance_limit: usize,
     pub memory_limit_mb: usize,
+    pub min_free_disk_mb: usize,
+    pub resources: Resources,
 }
-const UNBOUNDED: HostUsage = HostUsage { instances: 0, allocated_mb: 0, instance_limit: 0, memory_limit_mb: 0 }
+pub const UNBOUNDED: HostUsage = HostUsage {
+    instances: 0, allocated_mb: 0, instance_limit: 0, memory_limit_mb: 0,
+    min_free_disk_mb: 0, resources: NO_RESOURCES,
+}
 static var HOST: HostUsage = UNBOUNDED
 static var NEXT_HOST: HostUsage = UNBOUNDED
+static var STAGED_HOST: HostUsage = UNBOUNDED
+
+// Only a published deployment may change the reservation ceiling. Keep it
+// separate from NEXT_HOST, which also holds probes and rejected edits.
+pub fn deployed_capacity(pending: bool) {
+    STAGED_HOST = if pending { NEXT_HOST } else { UNBOUNDED }
+}
+
+fn smaller_limit(a: usize, b: usize) -> usize {
+    if a == 0 { b } else if b == 0 { a } else { a.min(b) }
+}
+
+// Never claim space that the next launch cannot recover. An increase
+// still waits for restart, and a replacement deployment supersedes the
+// previous staged ceiling.
+fn admission_capacity() -> HostUsage {
+    var u = HOST
+    u.instance_limit = smaller_limit(u.instance_limit, STAGED_HOST.instance_limit)
+    u.memory_limit_mb = smaller_limit(u.memory_limit_mb, STAGED_HOST.memory_limit_mb)
+    u
+}
 
 fn read_capacity(m: &mut lua.VM, services: HostValue) -> Result<(), lua.Error> {
+    NEXT_HOST.min_free_disk_mb = 1024
     let c = lua.get_field(m, services, "capacity")?
     if missing(c) { return Ok(()) }
-    fields(m, c, "max_instances memory_mb")?
+    fields(m, c, "max_instances memory_mb min_free_disk_mb")?
+    NEXT_HOST.min_free_disk_mb = count(m, c, "min_free_disk_mb", 1024, 0, MAX_MIB)?
     NEXT_HOST.instance_limit = count(m, c, "max_instances", 0, 1, MAX)?
     NEXT_HOST.memory_limit_mb = count(m, c, "memory_mb", 0, 1, MAX_HOST_MB)?
     Ok(())
@@ -35,42 +63,15 @@ fn read_reservation(m: &mut lua.VM, t: HostValue, d: &mut Spec) -> Result<(), lu
     Ok(())
 }
 
-fn room_on_host(u: HostUsage, mb: usize) -> bool {
-    (u.instance_limit == 0 || u.instances < u.instance_limit) &&
-        (u.memory_limit_mb == 0 || u.allocated_mb + mb <= u.memory_limit_mb)
+pub fn room_on_host(u: HostUsage, mb: usize) -> bool {
+    (u.instance_limit == 0 || u.instances < u.instance_limit) && memory_headroom(u) >= mb && !low_disk(u)
 }
 
 fn initial_registration(i: usize, d: &Spec) -> bool {
     let g = d.group
-    // Let the owners place the distributed minimum after discovering
-    // one another's headroom. It need not fit on the first host.
-    g.slots == 0 || !(g.scale && d.place.owner.len() > 0) && i < g.first + g.initial
-}
-
-fn check_capacity() -> Result<(), lua.Error> {
-    if CONFIGURED {
-        if HOST.instance_limit != NEXT_HOST.instance_limit || HOST.memory_limit_mb != NEXT_HOST.memory_limit_mb {
-            return Err(invalid("changing host capacity requires a restart", ""))
-        }
-        return Ok(())
-    }
-    var u = NEXT_HOST
-    for i in 0..config.NBACKENDS {
-        let d = &NEXT[i]
-        if d.name.len() == 0 || d.place.owner.len() > 0 && !NEXT_EXPORT[i] && !SAVED[i].known { continue }
-        let r = SAVED[i]
-        // A moved member's old home can now hold another registration.
-        // Do not also charge the original configured instance on restart.
-        if !r.known && SAVED_ENDPOINT[i] { continue }
-        let used = if r.known { r.active || r.removing } else { initial_registration(i, d) }
-        if !used { continue }
-        if !room_on_host(u, d.reservation_mb) {
-            return Err(invalid("initial or saved registrations exceed cluster.services.capacity", &d.name))
-        }
-        u.instances += 1
-        u.allocated_mb += d.reservation_mb
-    }
-    Ok(())
+    // Place distributed groups after discovery. A configured initial
+    // count must satisfy the same host constraints as a manual creation.
+    g.slots == 0 || d.place.owner.len() == 0 && i < g.first + g.initial
 }
 
 fn charged(i: usize) -> bool {
@@ -78,12 +79,58 @@ fn charged(i: usize) -> bool {
     s.active || s.reservations != 0 || s.stopping || s.pid != 0 || s.removing
 }
 
-pub fn host_usage() -> HostUsage {
-    var u = HOST
+fn charged_here(i: usize) -> bool {
+    // A receiving node has promised the sender a slot. Keep it charged
+    // until commit or rollback while other groups scale.
+    owns(i) && charged(i) || PREVIOUS_ADDRESS[i].port != 0
+}
+
+fn candidate_charge(i: usize, d: &Spec) -> bool {
+    if STARTUP == 1 { return charged_here(i) }
+    // An initial install may run before the managed controller starts.
+    // Use the saved registrations until live ownership is authoritative.
+    let r = SAVED[i]
+    if d.name.len() == 0 || d.place.owner.len() > 0 && !NEXT_EXPORT[i] && !r.known { return false }
+    // A moved member's old home can now hold another registration.
+    if !r.known && SAVED_ENDPOINT[i] { return false }
+    if r.known { r.active || r.removing } else { initial_registration(i, d) }
+}
+
+fn changing_capacity() -> bool {
+    HOST.instance_limit != NEXT_HOST.instance_limit || HOST.memory_limit_mb != NEXT_HOST.memory_limit_mb
+}
+
+fn excess_registration() -> usize {
+    var u = NEXT_HOST
     for i in 0..config.NBACKENDS {
-        // A receiving node has promised the sender a slot. Keep it
-        // charged until commit or rollback while other groups scale.
-        if owns(i) && charged(i) || PREVIOUS_ADDRESS[i].port != 0 {
+        let d = &NEXT[i]
+        if !candidate_charge(i, d) { continue }
+        if !room_on_host(u, d.reservation_mb) { return i }
+        u.instances += 1
+        u.allocated_mb += d.reservation_mb
+    }
+    config.NONE
+}
+
+pub fn capacity_still_fits() -> bool { !changing_capacity() || excess_registration() == config.NONE }
+
+fn check_capacity() -> Result<(), lua.Error> {
+    if CONFIGURED {
+        if !changing_capacity() { return Ok(()) }
+        if !config.require_restart(config.RESTART_MANAGED) { return Err(invalid("changing host capacity requires a restart", "")) }
+    }
+    let i = excess_registration()
+    if i != config.NONE {
+        return Err(invalid("initial or saved registrations exceed cluster.services.capacity", &NEXT[i].name))
+    }
+    Ok(())
+}
+
+pub fn host_usage() -> HostUsage {
+    var u = admission_capacity()
+    u.resources = resources()
+    for i in 0..config.NBACKENDS {
+        if charged_here(i) {
             u.instances += 1
             u.allocated_mb += LIVE[i].reservation_mb
         }
@@ -98,11 +145,26 @@ fn within_budget() -> bool {
 }
 
 fn fits_host(i: usize) -> bool {
-    if HOST.instance_limit == 0 && HOST.memory_limit_mb == 0 || charged(i) { return true }
-    room_on_host(host_usage(), LIVE[i].reservation_mb)
+    let u = admission_capacity()
+    if charged(i) || !distributed(i) && u.instance_limit == 0 && u.memory_limit_mb == 0 { return true }
+    matches_node(i, service_owner(i), &LABELS) && room_on_host(host_usage(), LIVE[i].reservation_mb)
 }
 
-pub fn service_usage(i: usize, u: HostUsage) { REMOTE[i].usage = u }
+pub fn service_usage(i: usize, u: HostUsage, labels: &[u8], mb: usize) {
+    REMOTE[i].usage = u
+    REMOTE[i].matches = matches_node(i, service_owner(i), labels)
+    REMOTE[i].reservation_mb = mb
+}
+
+fn owner_matches(i: usize) -> bool {
+    if delegated(i) { return REMOTE[i].matches }
+    matches_node(i, service_owner(i), &LABELS)
+}
+
+fn owner_cost(i: usize) -> usize {
+    if delegated(i) { return REMOTE[i].reservation_mb }
+    LIVE[i].reservation_mb
+}
 
 fn owner_usage(i: usize) -> HostUsage {
     if owns(i) { return host_usage() }

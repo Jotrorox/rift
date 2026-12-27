@@ -5,5 +5,6 @@ name = "rift-component"
 host = "native"
 
 [deps]
+process_guard = { path = "../process_guard" }
 wasm = { lib = "wasm" }
 component_io = { path = "protocol" }

@@ -5,6 +5,29 @@ use fmt
 use os.file
 
 pub const MAX_SOURCE: usize = 262144
+// Offline conversion reads an existing standalone store exactly once.
+pub static var SEEDING: bool = false
+pub static var SEED_PERMISSIONS: [u8; ..1024] = []
+pub static var SEED_EXTENSIONS: [u8; ..1024] = []
+// Only a deployment may carry a validated restart-only change. The
+// active interpreter keeps running until a fresh process loads the file.
+pub static var CAN_STAGE: bool = false
+pub const RESTART_LISTENERS: u8 = 1
+pub const RESTART_BACKENDS: u8 = 2
+pub const RESTART_MESSAGING: u8 = 4
+pub const RESTART_STORAGE: u8 = 8
+pub const RESTART_CLUSTER: u8 = 16
+pub const RESTART_MANAGED: u8 = 32
+pub const RESTART_AUTH: u8 = 64
+pub static var NEEDS_RESTART: u8 = 0
+pub static var STAGED: bool = false
+
+pub fn require_restart(section: u8) -> bool {
+    if !CAN_STAGE { return false }
+    NEEDS_RESTART |= section
+    true
+}
+
 pub enum Request { Read, Validate, Write, Probe, Install }
 pub enum Interpreter { Starting, Active, Failed }
 pub static var INTERPRETER: Interpreter = Interpreter.Starting
@@ -63,7 +86,7 @@ pub fn pending_file(stamp: file.Stamp) {
 pub fn request_reload() -> bool { submit(Request.Read, "", 0) }
 
 pub fn complete(ok: bool) {
-    if REQUEST != Request.Validate && REQUEST != Request.Probe {
+    if !STAGED && REQUEST != Request.Validate && REQUEST != Request.Probe {
         if ok {
             RELOADS += 1
             let payload = fmt.text(n = 48, "{{\"revision\":{}}}", REVISION)

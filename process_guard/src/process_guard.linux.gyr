@@ -1,0 +1,16 @@
+use fmt
+use os.env
+
+// Call before reading credentials and before starting any children. Linux
+// resets this process flag on exec. The child environment is filtered too.
+pub fn harden(allow_debug: bool = false) {
+    var value: [u8; 2] = [0; 2]
+    if allow_debug && env.get("RIFT_DUMPABLE", &mut value).unwrap_or(0) == 1 && value[0] == b'1' {
+        fmt.eprintln("rift: warning: RIFT_DUMPABLE=1 allows core dumps and access to Rift's memory by processes of the same user")
+        return
+    }
+    // PR_SET_DUMPABLE
+    if sys_prctl(4, 0, 0, 0, 0).is_err() {
+        fmt.eprintln("rift: warning: could not disable core dumps and same-user access to Rift's process memory")
+    }
+}

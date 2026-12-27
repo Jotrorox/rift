@@ -28,6 +28,7 @@ const EMPTY_EXCHANGE: Exchange = Exchange {
 static var CALLS: [Exchange; HTTP_QUEUE] = [EMPTY_EXCHANGE; HTTP_QUEUE]
 static var LAST_TICKET: i64 = 0
 static var HTTP_CURSOR: usize = 0
+static var HTTP_ACTIVE: usize = 0
 
 fn commit_integrations() {
     INTEGRATIONS = NEXT_INTEGRATIONS
@@ -85,9 +86,10 @@ fn enqueue_http(m: &mut lua.VM, rt: &Runtime, req: lua.Request, a: HostValue, b:
         q.owner = config.REVISION
         q.status = 0
         q.stage = Stage.Queued
-        // Both workers can be busy. Each drains the oldest pending request
-        // before exiting, so saturated workers need no separate wake-up.
-        let _ = spawn deliver_http()
+        // Two workers drain the oldest pending requests. The compiler
+        // reserves a slot for each VM call site, including the read-only
+        // deployment validator, which cannot make HTTP requests.
+        if HTTP_ACTIVE < 2 && (spawn deliver_http()).is_ok() { HTTP_ACTIVE += 1 }
         return Ok(HostValue.Integer(q.ticket))
     }
     Err(error("HTTP queue is full"))
@@ -101,7 +103,7 @@ fn next_exchange() -> Option<usize> {
     if first == HTTP_QUEUE { None } else { Some(first) }
 }
 
-#[pool(2)]
+#[pool(3)]
 async fn deliver_http() {
     while let Some(i) = next_exchange() {
         let q = &mut CALLS[i]
@@ -121,6 +123,7 @@ async fn deliver_http() {
             event.wake_set(OWNER)
         } else { q.stage = Stage.Free }
     }
+    HTTP_ACTIVE -= 1
 }
 
 async fn send_http(q: &mut Exchange) -> Outcome {

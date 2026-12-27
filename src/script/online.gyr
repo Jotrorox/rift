@@ -1,0 +1,142 @@
+// Expose the same detail fields for the local socket and the authenticated
+// player directory. Never retain a peer index across a yield.
+use auth
+use bus
+use cluster
+use collections.vec
+use config
+use lua
+use lua.HostValue
+use players
+use str
+use wire
+
+fn online_arg(m: &lua.VM, v: HostValue) -> Result<Option<bus.Online>, lua.Error> {
+    match v {
+        HostValue.Integer(id) => Ok(if id > 0 { bus.by_connection(id as u64) } else { None }),
+        _ => Ok(bus.target_row(lua.value_bytes(m, v)?)),
+    }
+}
+
+fn login_properties(m: &mut lua.VM, t: HostValue, data: &[u8]) -> Result<(), lua.Error> {
+    let properties = lua.new_table(m)?
+    if data.len() > 0 {
+        var r = wire.reader()
+        let count = wire.varint(data, &mut r)
+        if r.bad || count < 0 || count > 16 { return Err(error("invalid player properties")) }
+        for i in 0..count as usize {
+            let mark = lua.value_mark(m)
+            let property = lua.new_table(m)?
+            let (a, b) = wire.string(data, &mut r, 8192)
+            let (c, d) = wire.string(data, &mut r, 8192)
+            let signed = wire.u8_(data, &mut r)
+            if r.bad || signed > 1 { return Err(error("invalid player property")) }
+            put(m, property, "name", &data[a..b])?
+            put(m, property, "value", &data[c..d])?
+            if signed == 1 {
+                let (e, f) = wire.string(data, &mut r, 8192)
+                if r.bad { return Err(error("invalid property signature")) }
+                put(m, property, "signature", &data[e..f])?
+            }
+            lua.table_set(m, properties, HostValue.Integer((i + 1) as i64), property)?
+            lua.release_values(m, mark)?
+        }
+    }
+    lua.set_field(m, t, "properties", properties)
+}
+
+fn online_table(m: &mut lua.VM, row: &bus.Online) -> Result<HostValue, lua.Error> {
+    let t = lua.new_table(m)?
+    if row.peer == bus.LOCAL {
+        let p = &players.SLOTS[row.index]
+        player_fields(m, t, p)?
+        login_properties(m, t, players.properties(row.index))?
+        return Ok(t)
+    }
+    let p = cluster.remote(row.index).unwrap()
+    let details = cluster.details(&p)
+    put(m, t, "name", &p.name)?
+    put(m, t, "uuid", &auth.dashed(&p.uuid))?
+    put(m, t, "peer", cluster.peer_name(p.peer))?
+    put(m, t, "server", &p.backend)?
+    put(m, t, "host", &details.host)?
+    put(m, t, "hostname", config.trim_host(&details.host))?
+    put(m, t, "peer_ip", &p.ip)?
+    put(m, t, "ip", &p.ip)?
+    put(m, t, "locale", &p.locale)?
+    put(m, t, "language", &details.language)?
+    if details.listener.len() > 0 { put(m, t, "listener", &details.listener)? }
+    let rule = cluster.remote_rule(&p)
+    if rule.len() > 0 { put(m, t, "visible_to", &rule)? }
+    lua.set_field(m, t, "authenticated", HostValue.Bool(p.online))?
+    lua.set_field(m, t, "connection_id", HostValue.Integer(p.id as i64))?
+    lua.set_field(m, t, "since", HostValue.Integer(details.since as i64))?
+    lua.set_field(m, t, "protocol", HostValue.Integer(p.protocol as i64))?
+    login_properties(m, t, cluster.remote_properties(row.index))?
+    Ok(t)
+}
+
+fn visible(m: &mut lua.VM, viewer: HostValue, target: HostValue) -> Result<bool, lua.Error> {
+    let p = match online_arg(m, target)? { Some(p) => p, None => return Ok(false) }
+    if is_nil(viewer) { return Ok(bus.player_visible("", "", &p)) }
+    let v = match online_arg(m, viewer)? { Some(v) => v, None => return Ok(false) }
+    Ok(bus.player_visible(&v.name, &v.backend, &p))
+}
+
+fn player_names(m: &mut lua.VM, prefix: &[u8], scope: bus.PlayerScope, start: usize) -> Result<HostValue, lua.Error> {
+    var names: [[u8; ..16]; >..] = []
+    for i in 0..players.limit() + cluster.count() {
+        let p = match bus.online_row(i) { Some(p) => p, None => continue }
+        if !bus.in_server(&p.backend, scope) || prefix.len() > p.name.len() ||
+            !str.eq_ignore_case(&p.name[0..prefix.len()], prefix) { continue }
+        names.push(p.name)
+    }
+    vec.sort(&mut names, fn(a: [u8; ..16], b: [u8; ..16]) -> bool { str.less(&a, &b) })
+    let t = lua.new_table(m)?
+    for i in start..names.len() {
+        let mark = lua.value_mark(m)
+        let v = lua.new_string(m, &names[i])?
+        lua.table_set(m, t, HostValue.Integer((i - start + 1) as i64), v)?
+        lua.release_values(m, mark)?
+    }
+    Ok(t)
+}
+
+fn lookup(m: &mut lua.VM, id: u32, a: HostValue, b: HostValue) -> Result<HostValue, lua.Error> {
+    if id == PLAYER {
+        if let Some(p) = online_arg(m, a)? { return online_table(m, &p) }
+        return Ok(HostValue.Nil)
+    }
+    // A call to rift.players() supplies the table itself as argument zero.
+    let server = if id == COUNT && is_table(m, a) { b } else { a }
+    let filter: &[u8] = if is_nil(server) { "" } else { lua.value_bytes(m, server)? }
+    let scope = if filter.len() == 0 { bus.ALL_PLAYERS } else {
+        match bus.player_scope(filter) {
+            Some(i) => i,
+            None => if id == NAMES { bus.ALL_PLAYERS } else { return Err(error("unknown backend")) },
+        }
+    }
+    if id == COUNT { return Ok(HostValue.Integer(bus.player_count(scope) as i64)) }
+    var skip = match b {
+        HostValue.Nil => 0,
+        HostValue.Integer(n) => if n >= 0 { n as usize } else { return Err(error("invalid list offset")) },
+        _ => return Err(error("expected a list offset")),
+    }
+    if id == NAMES { return player_names(m, if scope.backend == config.NONE { filter } else { "" }, scope, skip) }
+    let (start, remaining) = bus.roster_start(skip, scope.backend == config.NONE)
+    skip = remaining
+    let t = lua.new_table(m)?
+    var n: i64 = 0
+    for i in start..players.limit() + cluster.count() {
+        let row = match bus.online_row(i) { Some(p) => p, None => continue }
+        if !bus.in_server(&row.backend, scope) { continue }
+        if skip > 0 { skip -= 1; continue }
+        let mark = lua.value_mark(m)
+        let v = online_table(m, &row)?
+        n += 1
+        lua.table_set(m, t, HostValue.Integer(n), v)?
+        lua.release_values(m, mark)?
+        if n == 256 { break }
+    }
+    Ok(t)
+}

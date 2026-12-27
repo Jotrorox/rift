@@ -1,6 +1,6 @@
 --- a/src/storage.gyr
 +++ b/src/storage.gyr
-@@ -27,6 +27,7 @@
+@@ -27,10 +27,13 @@
  struct SocketState {
      settings: Endpoint,
      anchors: [u8; 262144],
@@ -8,6 +8,44 @@
  }
  
  struct StreamState {
+     channel: Channel,
++    // Keep the receive bitmap and the first bytes together so a small
++    // request touches only one page of this zero-filled mapping.
++    present: [u8; WINDOW / 8],
+     data: [u8; WINDOW],
+-    present: [bool; WINDOW],
+ }
+--- a/src/streams.gyr
++++ b/src/streams.gyr
+@@ -98,7 +98,7 @@
+         if off + j < ch.offset { continue }
+         let at = (off + j) % WINDOW
+         mapped_at<StreamState>(i).data[at] = bytes[j]
+-        mapped_at<StreamState>(i).present[at] = true
++        mapped_at<StreamState>(i).present[at / 8] |= 1 << (at % 8) as u8
+     }
+     Ok(())
+ }
+@@ -108,14 +108,16 @@
+     let ch = stream_at(i)
+     if ch.owner == 0 || ch.reset || session(ch.owner).failed { return Err(Error.Closed) }
+     var n: usize = 0
+-    while n < dst.len() && mapped_at<StreamState>(i).present[ch.offset % WINDOW] {
++    while n < dst.len() && ch.offset < ch.highest {
+         let at = ch.offset % WINDOW
++        let mask: u8 = 1 << (at % 8) as u8
++        if mapped_at<StreamState>(i).present[at / 8] & mask == 0 { break }
+         dst[n] = mapped_at<StreamState>(i).data[at]
+-        mapped_at<StreamState>(i).present[at] = false
++        mapped_at<StreamState>(i).present[at / 8] &= ~mask
+         ch.offset += 1
+         n += 1
+     }
+-    session(ch.owner).consumed += n
++    if n != 0 { session(ch.owner).consumed += n }
+     if n == 0 && dst.len() > 0 && !(ch.ended && ch.offset == ch.final_size) { return Err(Error.Again) }
+     Ok(n)
+ }
 --- a/src/quic.gyr
 +++ b/src/quic.gyr
 @@ -233,14 +233,23 @@
@@ -37,3 +75,55 @@
              Err(e) => {
                  if e.code == sys.EAGAIN || e.code == sys.EINTR { break }
                  // Winsock reports ICMP port-unreachable for a previous
+--- a/src/peers/peers.gyr
++++ b/src/peers/peers.gyr
+@@ -90,13 +90,27 @@
+     }
+ }
+ 
+-async fn answer_hello<T: Admission>(st: &mut quic.Stream, id: &Identity, b: &[u8; 32], policy: &T, timeout: Duration) -> Result<Peer, Error> {
++async fn answer_hello<T: Admission>(st: &mut quic.Stream, control: &Identity, bulk: &Identity, b: &[u8; 32], policy: &T, timeout: Duration) -> Result<Peer, Error> {
+     var msg: [u8; HELLO_MAX] = [0; HELLO_MAX]
+     let n = match await quic.read_message(st, &mut msg, timeout) {
+         Ok(k) => k, Err(e) => return Err(Error.Transport(e)),
+     }
+     if n < 2 || msg[0] != HELLO || msg[1] != 1 || quic.id(st) != 0 { return Err(Error.Malformed) }
+-    let peer = verify(id, true, b, &msg[2..n])?
++    // A bulk-only credential cannot open a control route. Check the
++    // selected class against the identity that actually verified it.
++    let peer = match verify(control, true, b, &msg[2..n]) {
++        Ok(v) => match v.class {
++            Class.Control => v,
++            Class.Bulk => verify(bulk, true, b, &msg[2..n])?,
++        },
++        Err(Error.Secrets) => {
++            let v = verify(bulk, true, b, &msg[2..n])?
++            if let Class.Control = v.class { return Err(Error.Secrets) }
++            v
++        }
++        Err(e) => return Err(e),
++    }
++    let id = match peer.class { Class.Control => control, Class.Bulk => bulk }
+     if !policy.admit(&peer) { return Err(Error.Refused) }
+     msg[0] = OK
+     let size = encode(id, peer.class, false, b, &mut msg[1..HELLO_MAX])?
+@@ -115,12 +129,17 @@
+ // Apply an application membership rule after proof verification and
+ // before exposing this peer's own handshake.
+ pub async fn welcome_if<T: Admission>(c: &quic.Connection, id: &Identity, policy: &T) -> Result<Peer, Error> {
+-    if !valid_identity(id) { return Err(Error.Identity) }
++    await welcome_classes(c, id, id, policy)
++}
++
++pub async fn welcome_classes<T: Admission>(c: &quic.Connection, id: &Identity, bulk: &Identity, policy: &T) -> Result<Peer, Error> {
++    if !valid_identity(id) || !valid_identity(bulk) || !str.eq(id.alpn, bulk.alpn) ||
++        !str.eq(id.name, bulk.name) || !str.eq(id.token, bulk.token) { return Err(Error.Identity) }
+     if let Err(e) = await quic.ready(c) { return Err(Error.Transport(e)) }
+     let b = binding(c, true, id.alpn)?
+     let timeout = quic.handshake_timeout(c)
+     var st = match await quic.next(c, timeout) { Ok(v) => v, Err(e) => return Err(Error.Transport(e)) }
+-    let result = await answer_hello(&mut st, id, &b, policy, timeout)
++    let result = await answer_hello(&mut st, id, bulk, &b, policy, timeout)
+     if let Err(e) = result { let _ = await quic.reply(&mut st, refusal(e), 1.s()) }
+     quic.close_stream(st)
+     result

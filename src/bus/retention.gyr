@@ -115,7 +115,7 @@ fn write_record(index: usize, p: &Principal, r: &mut bytes.Reader, args: &[u8], 
     let reply = match read_string(r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
     let data = &args[r.position()..args.len()]
     let rule = retention_rule(&LIVE, index)
-    if index == CHANGES_SLOT || !valid_subject(subject, false) || !authorized(&rule.subjects, subject) || data.len() > rule.payload || builtin(subject) {
+    if index == CHANGES_SLOT || subject.len() > LIVE.subjects || reply.len() > LIVE.subjects || !valid_subject(subject, false) || !authorized(&rule.subjects, subject) || data.len() > rule.payload || builtin(subject) {
         return ResultCode.Invalid
     }
     if !can_publish(p, subject, reply) { return ResultCode.Denied }
@@ -147,7 +147,7 @@ fn valid_consumer(c: &Consumer, rule: &Retention) -> bool {
 
 fn open_consumer(index: usize, p: &Principal, name: &[u8], r: &mut bytes.Reader, check: bool) -> ResultCode {
     let filter = match read_string(r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
-    if !valid_subject(filter, true) { return ResultCode.Invalid }
+    if filter.len() > LIVE.subjects || !valid_subject(filter, true) { return ResultCode.Invalid }
     var c = NO_CONSUMER
     c.owner = p.name
     c.name.extend(name)

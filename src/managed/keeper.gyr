@@ -130,14 +130,18 @@ fn validate_owner(i: usize) -> Result<(), Errno> {
 async fn claim(i: usize) -> Result<file.File, Errno> {
     private_folder(i)?
     let lock = exclusive(i, "controller.lock")?
-    if !owns(i) && PLACEMENT_REVISION[i] != 0 && LIVE[i].policy.keep_ms != 0 && owner_present(i).unwrap_or(false) {
+    // A crash can land after the registration write and before a stop
+    // reaches the keeper. Reconcile that intent even with no lease expiry.
+    let pending = SERVERS[i].disabled || SERVERS[i].removing || paused(i)
+    let fenced = !owns(i) && PLACEMENT_REVISION[i] != 0
+    if (fenced || owns(i) && pending) && LIVE[i].policy.keep_ms != 0 && owner_present(i).unwrap_or(false) {
         SERVERS[i].stopping = true
         SERVERS[i].state = State.Stopping
         SERVERS[i].deadline = now_ms() + 2000
         let stopped = await reconnect(i)
         SERVERS[i].stopping = false
         SERVERS[i].state = State.Stopped
-        if !stopped { let _ = file.close(lock); return Err(CONFLICT) }
+        if !stopped || SERVERS[i].removing && !port_free(i) { let _ = file.close(lock); return Err(CONFLICT) }
     }
     match validate_owner(i) {
         Ok(_) => Ok(lock),
@@ -225,7 +229,7 @@ fn decode_boot(data: &[u8]) -> Result<(), bytes.Error> {
     d.limits.memory_mb = bytes.read_u32be(&mut r)? as usize
     d.limits.pids = bytes.read_u32be(&mut r)? as usize
     if bytes.remaining(&r) != 0 || !valid_name(&d.name) || !path.is_native_abs(&d.directory) ||
-        d.directory.len() > 960 || d.policy.keep_ms < 1000 || d.policy.keep_ms > DAY ||
+        d.directory.len() > 960 || d.policy.keep_ms < 1000 || d.policy.keep_ms > DAY && d.policy.keep_ms != INDEFINITE ||
         d.policy.start_ms == 0 || d.policy.start_ms > DAY || d.policy.stop_ms == 0 || d.policy.stop_ms > DAY ||
         d.env_start < 2 || d.env_start > d.argv.len() || d.argv[0] == 0 || d.argv[d.env_start - 1] != 0 ||
         d.stop.len() < 2 || d.stop[d.stop.len() - 1] != 10 { return Err(bytes.Error.Tag) }

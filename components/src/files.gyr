@@ -18,6 +18,8 @@ static var ROOT: [u8; ..960] = []
 static var DATA_ROOT: [u8; ..1024] = []
 static var HAS_DATA: bool = false
 static var HAS_CONFIG: bool = false
+static var DIRECT_DATA: bool = false
+static var MOUNTS: [u8; ..4096] = []
 static var FILES: [wasi.SnapshotEntry; ..256] = []
 struct Snapshot {
     name: [u8; ..512], directory: bool, hash: [u8; 32],
@@ -93,6 +95,18 @@ fn catalog(c: &wasi.Context) -> bool {
 }
 
 fn setup_files(c: &mut wasi.Context) -> bool {
+    var grants = str.split(&MOUNTS, b'\n')
+    while let Some(grant) = grants.next() {
+        if grant.len() == 0 { continue }
+        let (guest, base) = match str.split_once(grant, b'\t') { Some(v) => v, None => return false }
+        if guest.len() < 2 || !wasi.host_mount(c, &guest[1..guest.len()], base, guest[0] == b'w') { return false }
+    }
+    if DIRECT_DATA {
+        var base: [u8; >..] = []
+        path.join(&mut base, &ROOT, "data")
+        if !wasi.host_mount(c, "/data", &base, true) { return false }
+        HAS_DATA = false
+    }
     if !HAS_DATA && !HAS_CONFIG { return true }
     if !directory(path.dirname(&ROOT)) || !directory(&ROOT) { return false }
     if HAS_CONFIG && !seed(c, "/config", true) { return false }

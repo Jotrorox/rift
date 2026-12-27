@@ -1,5 +1,5 @@
-// The operator service authenticates before calling these functions. Only
-// the actor name and explicit command/route data may cross into a plugin.
+// Named plugins receive the authenticated actor and explicit route data.
+// The web hook also gets a filtered request and an operator snapshot.
 use config
 use control
 use http
@@ -83,5 +83,44 @@ async fn extension_http(who: &Actor, req: &http.MessageHead, body: &[u8], reply:
     }
     let action: &[u8] = if req.method == http.Get { "plugin_get" } else if req.method == http.Post { "plugin_post" } else { "plugin_http" }
     audit(who, action, id, code)
+    code
+}
+
+// Copy only non-credential fields into the in-process Lua mailbox. NUL
+// cannot occur inside a validated HTTP/1.1 header name or field value.
+fn web_headers(req: &http.MessageHead) -> [u8; ..8192] {
+    var data: [u8; ..8192] = []
+    var at: usize = 0
+    while let Some(field) = http.at(&req.headers, at) {
+        at = field.next
+        if str.eq_ignore_case(field.name, "authorization") || str.eq_ignore_case(field.name, "cookie") ||
+            str.eq_ignore_case(field.name, "proxy-authorization") || str.eq_ignore_case(field.name, "set-cookie") ||
+            !utf8.valid(field.value) { continue }
+        for c in field.name { data.push(str.lower(c)) }
+        data.push(0)
+        data.extend(field.value)
+        data.push(0)
+    }
+    data
+}
+
+fn web_route(path: &[u8]) -> bool { str.eq(path, "/ext") || str.starts_with(path, "/ext/") }
+
+async fn site_http(req: &http.MessageHead, head: &[u8], body: &[u8], reply: &mut mem.Buffer<u8>, mime: &mut [u8; ..256]) -> u16 {
+    let who = match authenticate(req, WEB) {
+        Some(actor) => actor,
+        None => return fail(reply, 401, "A valid bearer token is required."),
+    }
+    if who.grants & EXTENSIONS == 0 || scoped(&who) { return fail(reply, 403, "Permission denied.") }
+    if !LIVE.on_http { return fail(reply, 404, "Not found.") }
+    if extension_busy() { return fail(reply, 503, "HTTP callbacks are temporarily unavailable.") }
+    if !utf8.valid(body) || !utf8.valid(req.path) || !utf8.valid(req.query) { return fail(reply, 400, "Expected a UTF-8 request.") }
+    // Preserve the actual method, including verbs outside std.http's enum.
+    let method = &head[0..str.find(head, b' ').unwrap_or(0)]
+    if method.len() == 0 { return fail(reply, 400, "Invalid HTTP method.") }
+    let headers = web_headers(req)
+    mime.extend("text/plain; charset=utf-8")
+    let code = await plugins.web_request(&who.name, who.digest, method, req.path, req.query, &headers, body, mime, reply)
+    audit(&who, "on_http", "", code)
     code
 }

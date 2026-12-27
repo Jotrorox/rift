@@ -26,10 +26,10 @@ fn quote(out: &mut [u8; >..], s: &[u8]) {
 fn boolean(out: &mut [u8; >..], b: bool) { out.extend(if b { "true" } else { "false" }) }
 
 fn server_name(i: usize) -> &[u8] {
-    if i < config.NBACKENDS { &config.BACKENDS[i].name } else { "" }
+    if i < config.NBACKENDS { config.instance(i) } else { "" }
 }
 
-fn server_rows(out: &mut [u8; >..], p: &mut RosterPage, filter: usize, budget: usize) {
+fn server_rows(out: &mut [u8; >..], p: &mut RosterPage, filter: PlayerScope, budget: usize) {
     var indices: [usize; >..] = []
     for i in 0..config.NBACKENDS {
         if !in_scope(i, filter) || !managed.registered(i) || ((managed.owns(i) || managed.delegated(i)) && !managed.running(i)) { continue }
@@ -68,7 +68,7 @@ fn server_list(req: json.Value, out: &mut [u8; >..]) -> bool {
     !p.more || p.count == p.limit
 }
 
-fn operate(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
+fn operate(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..], action: &mut ActionReply) -> bool {
     match subject {
         "rift.server.state" => return server_state(p, req, out),
         "rift.control.cluster" => return cluster_request(req, out),
@@ -91,9 +91,10 @@ fn operate(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) 
             let enabled = match req.get("enabled").as_bool() { Some(v) => v, None => return false }
             if str.eq(subject, "rift.control.drain") {
                 let name = req.get("backend").as_str().unwrap_or("")
-                let i = match config.backend(name) { Some(i) => i, None => return false }
+                let i = match managed.destination(name) { Some(i) => i, None => return false }
+                if !managed.registered(i) { return false }
                 control.cordon(i, enabled)
-            } else { control.MAINTENANCE = enabled }
+            } else { control.maintenance(enabled) }
             boolean(out, true)
         }
         "rift.control.reload" => {
@@ -114,18 +115,23 @@ fn operate(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) 
             quote(out, &reply)
         }
         "rift.network.servers" => return server_list(req, out),
-        "rift.network.connect" | "rift.players.transfer" | "rift.control.transfer" => return transfer(p, subject, req, out),
+        "rift.network.connect" | "rift.players.transfer" | "rift.control.transfer" => return transfer(p, subject, req, out, action),
         "rift.network.players" | "rift.network.player" | "rift.players.get" | "rift.players.names" | "rift.players.list" => return player_list(subject, req, out),
         "rift.players.lookup" | "rift.players.search" => return player_directory(p, subject, req, out),
         "rift.players.message" | "rift.players.kick" | "rift.players.broadcast" |
             "rift.players.action-bar" | "rift.players.title" | "rift.players.message-json" | "rift.players.kick-json" |
-            "rift.players.broadcast-json" | "rift.players.action-bar-json" | "rift.players.title-json" => return message(p, subject, req, out),
+            "rift.players.broadcast-json" | "rift.players.action-bar-json" | "rift.players.title-json" => return message(p, subject, req, out, action),
         _ => return false,
     }
     true
 }
 
 fn service(p: &Principal, subject: &[u8], payload: &[u8], out: &mut [u8; >..]) {
+    var action = IMMEDIATE
+    dispatch_service(p, subject, payload, out, &mut action)
+}
+
+fn dispatch_service(p: &Principal, subject: &[u8], payload: &[u8], out: &mut [u8; >..], action: &mut ActionReply) {
     if under(subject, "rift.perms") { let _ = permission_service(p, subject, payload, out); return }
     var data: [u8; >..] = []
     let rich = under(subject, "rift.players") && str.ends_with(subject, "-json")
@@ -133,8 +139,8 @@ fn service(p: &Principal, subject: &[u8], payload: &[u8], out: &mut [u8; >..]) {
         REQUEST_DOCUMENT.clear()
         if str.trim(payload).len() == 0 { REQUEST_DOCUMENT.extend("{}") } else { REQUEST_DOCUMENT.extend(payload) }
         if let Ok(req) = json.parse(&REQUEST_DOCUMENT, &mut REQUEST_TAPE) {
-            let done = req.is_object() && operate(p, subject, req, &mut data) && data.len() + 19 <= LIVE.payload
-            control_result(p, subject, req, done && !str.eq(&data, "false"))
+            let done = req.is_object() && operate(p, subject, req, &mut data, action) && data.len() + 19 <= LIVE.payload
+            if !action.posted { control_result(p, subject, req, done && !str.eq(&data, "false")) }
             if done {
                 out.extend("{\"ok\":true,\"data\":")
                 out.extend(&data)
@@ -147,11 +153,35 @@ fn service(p: &Principal, subject: &[u8], payload: &[u8], out: &mut [u8; >..]) {
     out.extend("{\"ok\":false,\"error\":\"invalid request or unavailable operation\"}")
 }
 
-fn service_message(p: &Principal, subject: &[u8], data: &[u8], reply: &[u8]) -> usize {
-    var result: [u8; >..] = []
-    service(p, subject, data, &mut result)
+fn service_response(reply: &[u8], direct: bool, result: &[u8]) -> usize {
     if result.len() > LIVE.payload { return 0 }
-    store(reply, "", "", &result)
+    if direct { return store(reply, "", "", result) }
+    if publish_as(reply, result, "", "").is_some() { 1 } else { 0 }
+}
+
+fn stage_service(p: &Principal, subject: &[u8], data: &[u8], reply: &[u8], direct: bool, action: &mut ActionReply) -> usize {
+    var result: [u8; >..] = []
+    dispatch_service(p, subject, data, &mut result, action)
+    if action.receipt != 0 { return 0 }
+    service_response(reply, direct, &result)
+}
+
+async fn service_message(p: &Principal, subject: &[u8], data: &[u8], reply: &[u8], direct: bool, timeout_ms: usize) -> usize {
+    var action = IMMEDIATE
+    action.wait = true
+    let id = stage_service(p, subject, data, reply, direct, &mut action)
+    if action.receipt != 0 {
+        let caller = p.name
+        let decision = await finish_delivery(action.receipt, action.posted, timeout_ms)
+        if action.posted {
+            let ok = match decision { Acknowledgement.Accepted => true, _ => false }
+            audit_as(&caller, subject, ok, &action.target)
+            if str.eq(subject, "rift.control.transfer") { control_event("transfer", ok) }
+            if ok { return service_response(reply, direct, "{\"ok\":true,\"data\":true}") }
+        }
+        return service_response(reply, direct, "{\"ok\":true,\"data\":false}")
+    }
+    id
 }
 
 fn service_publish(p: &Principal, subject: &[u8], data: &[u8], reply: &[u8]) -> bool {

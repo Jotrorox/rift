@@ -74,7 +74,8 @@ def exercise(binary, guest, root, lobby, games, url):
     proxy = Proxy(binary, root, free_range(2), servers, "lobby", extra)
     proxy.env.update(RIFT_TEST_SESSION_URL=url, RIFT_FORWARDING_SECRET=SECRET.decode())
     proxy.check()
-    with proxy.running():
+    # Online mode generates a fresh server key before binding the listener.
+    with proxy.running(startup_timeout=30):
         with joined(proxy, "Signed") as first:
             check_guest(first)
             with joined(proxy, "Bare") as second:

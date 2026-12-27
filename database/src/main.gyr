@@ -5,6 +5,7 @@ use database_io as ipc
 use database_io.{Start, Backend, Boot, Job, Op, Component}
 use os
 use os.env
+use process_guard
 use os.stdio
 use os.sys
 use str
@@ -58,6 +59,7 @@ fn sqlite_worker() {
 }
 
 async fn main() {
+    process_guard.harden()
     var flag: [u8; 16] = [0; 16]
     let n = env.arg(1, &mut flag).unwrap_or(0)
     if env.count() != 2 || !str.eq(&flag[0..n], "--serve") {

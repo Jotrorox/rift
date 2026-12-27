@@ -54,11 +54,15 @@ pub fn clear_candidates() {
     }
 }
 
-pub fn instance_settings(m: &mut lua.VM, t: HostValue, i: usize, name: &[u8]) -> Result<bool, lua.Error> {
+pub fn instance_settings(m: &mut lua.VM, t: HostValue, i: usize, name: &[u8], stage: bool = true) -> Result<bool, lua.Error> {
     let item = lua.get_field(m, t, "messaging")?
     if nil(item) { return Ok(true) }
     if let HostValue.Bool(false) = item { return Ok(true) }
-    instance_grants(m, item, i, name)
+    let result = instance_grants(m, item, i, name)
+    // Validate shared launch settings on an ingress without provisioning
+    // an automatic login or requiring an instance listener there.
+    if !stage { PROPOSED[i] = ANONYMOUS }
+    result
 }
 
 fn instance_grants(m: &mut lua.VM, item: HostValue, i: usize, name: &[u8]) -> Result<bool, lua.Error> {
@@ -185,3 +189,35 @@ fn remember_bound(addr: socket.SocketAddr) {
 pub fn instance_address() -> &[u8] { &ADVERTISED }
 pub fn instance_host() -> &[u8] { &HOST }
 pub fn instance_cert() -> &[u8] { if LIVE.ca.len() > 0 { &LIVE.ca } else { &LIVE.certificate } }
+
+pub fn reserved_logins() -> usize { LIVE.principals.len() }
+
+pub fn can_name_instance(i: usize, name: &[u8]) -> bool {
+    if !instance_enabled(i) { return true }
+    if name.len() > NAME - 7 || !valid_name(name) { return false }
+    let principal = fmt.text(n = 64, "server.{}", name)
+    for j in 0..LIVE.principals.len() {
+        if str.eq(&LIVE.principals[j].name, principal.bytes()) { return false }
+    }
+    true
+}
+
+// A replacement server must not inherit credentials or inbox access from
+// the previous occupant of its endpoint. The broad, generated private
+// grant covers any narrower subscriptions to the old private inbox.
+pub fn rename_instance(i: usize, name: &[u8]) {
+    if !instance_enabled(i) { return }
+    revoke_login(i)
+    drop_remote_login(i)
+    let p = &mut INSTANCES[i]
+    p.name = []
+    p.name.extend("server.")
+    p.name.extend(name)
+    var grants_: [[u8; ..SUBJECT]; ..GRANTS] = []
+    for grant in &p.subscribe {
+        if !intersects(&grant, "_INBOX.>") { grants_.push(grant) }
+    }
+    let private = fmt.text(n = 80, "_INBOX.{}.>", &p.name)
+    let _ = add_grant(&mut grants_, private.bytes())
+    p.subscribe = grants_
+}

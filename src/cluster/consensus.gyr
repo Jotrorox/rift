@@ -8,6 +8,7 @@ use fmt
 use logger
 use hal.timer
 use history
+use mem
 use script
 use os
 use os.clock
@@ -29,11 +30,74 @@ struct Outbox { blocks: bool, bulk: usize, len: usize, active: bool, sent: u64, 
 struct Inbox { blocks: bool, bulk: usize, waiting: u32, result: [u8; wire.REPLY_SIZE], ready: bool, data: [u8; ..CONTROL_FRAME] }
 static var OUT: [Outbox; bus.PEERS] = [Outbox { blocks: false, bulk: 0, len: 0, active: false, sent: 0, result: [0; wire.REPLY_SIZE], answered: false, data: [0; CONTROL_FRAME] }; bus.PEERS]
 static var IN: [Inbox; bus.PEERS] = [Inbox { blocks: false, bulk: 0, waiting: 0, result: [0; wire.REPLY_SIZE], ready: false, data: [] }; bus.PEERS]
-static var BULK_OUT: [[u8; FRAME]; BULK_SEND] = [[0; FRAME]; BULK_SEND]
-static var BULK_IN: [[u8; ..FRAME]; BULK_RECV] = [[]; BULK_RECV]
+// One mapping per lease, allocated on first use and retained for reuse.
+// The first BULK_SEND rows hold outbound frames. The remaining rows are
+// reserved for inbound frames, even when every outbound lease is busy.
+static var BULK_FRAMES: Option<mem.Rows<u8>> = None
 static var BULK_SENDING: [bool; BULK_SEND] = [false; BULK_SEND]
 static var BULK_READING: [bool; BULK_RECV] = [false; BULK_RECV]
 static var SEND_CURSOR: usize = 0
+
+// Only the frame owner crosses an await. Other routes can check out
+// different rows or grow the directory without moving a borrowed view.
+fn bulk_rows() -> mem.Rows<u8> {
+    let rows = BULK_FRAMES
+    BULK_FRAMES = None
+    match rows { Some(r) => r, None => mem.rows<u8>() }
+}
+
+fn take_bulk(index: usize) -> mem.Buffer<u8> {
+    var rows = bulk_rows()
+    var packet = mem.empty<u8>()
+    if index < mem.count(&rows) { mem.swap_row(&mut rows, index, &mut packet) }
+    BULK_FRAMES = Some(rows)
+    packet
+}
+
+fn cache_bulk(index: usize, var packet: mem.Buffer<u8>) -> bool {
+    var rows = bulk_rows()
+    while mem.count(&rows) <= index {
+        if mem.add_row(&mut rows).is_err() {
+            BULK_FRAMES = Some(rows)
+            let _ = mem.release(packet)
+            return false
+        }
+    }
+    mem.swap_row(&mut rows, index, &mut packet)
+    BULK_FRAMES = Some(rows)
+    let _ = mem.release(packet)
+    true
+}
+
+fn encode_bulk(index: usize, frame: &raft.Request, quorum: bool) -> usize {
+    var packet = take_bulk(index)
+    if mem.len(&packet) == 0 && mem.try_extend_zeroed(&mut packet, FRAME).is_err() {
+        let _ = mem.release(packet)
+        return 0
+    }
+    let n = encode_frame(frame, quorum, mem.values_mut(&mut packet))
+    if cache_bulk(index, packet) { n } else { 0 }
+}
+
+fn store_bulk_input(index: usize, packet: &[u8]) -> bool {
+    var input = take_bulk(BULK_SEND + index)
+    mem.clear(&mut input)
+    if mem.try_reserve(&mut input, FRAME).is_err() || mem.try_extend(&mut input, packet).is_err() {
+        let _ = mem.release(input)
+        return false
+    }
+    cache_bulk(BULK_SEND + index, input)
+}
+
+// wire.decode_request borrows the payload in ordinary RAM. Only the
+// supervisor decodes, so all incoming leases share one temporary view.
+fn handle_bulk_input(node: &mut raft.Node, remote_id: usize, recv: &mut Inbox) {
+    let packet = take_bulk(BULK_SEND + recv.bulk - 1)
+    var data: [u8; >..] = []
+    data.extend(mem.values(&packet))
+    let _ = cache_bulk(BULK_SEND + recv.bulk - 1, packet)
+    handle_inbox(node, remote_id, recv.blocks, &data, &mut recv.result)
+}
 
 // A lease is one-based. Zero leaves the per-peer control frame selected.
 fn acquire_buffer(used: &mut [bool], limit: usize) -> usize {
@@ -83,7 +147,8 @@ fn queue_requests(node: &mut raft.Node) {
                 let limit = if voter(id) || raft.has(LEAVING, id) { BULK_SEND } else { BULK_SEND - 8 }
                 slot.bulk = acquire_buffer(&mut BULK_SENDING, limit)
                 if slot.bulk == 0 { raft.retry_peer(node, id); continue }
-                slot.len = encode_frame(&frame, quorum, &mut BULK_OUT[slot.bulk - 1])
+                slot.len = encode_bulk(slot.bulk - 1, &frame, quorum)
+                if slot.len == 0 { release_outbound(i); raft.retry_peer(node, id); continue }
                 SEND_CURSOR = (i + 1) % members
             } else {
                 slot.len = encode_frame(&frame, quorum, &mut slot.data)
@@ -111,7 +176,10 @@ async fn send_request(peer: usize, route: &mut peers.Route) -> bool {
     let result = if slot.bulk == 0 {
         await peers.call(route, kind, &slot.data[0..slot.len], &mut buf, 2.s())
     } else {
-        await peers.call(route, kind, &BULK_OUT[slot.bulk - 1][0..slot.len], &mut buf, 2.s())
+        let packet = take_bulk(slot.bulk - 1)
+        let reply = await peers.call(route, kind, &mem.values(&packet)[0..slot.len], &mut buf, 2.s())
+        let _ = cache_bulk(slot.bulk - 1, packet)
+        reply
     }
     slot.active = false
     release_outbound(peer)
@@ -136,9 +204,11 @@ async fn receive_request(peer: usize, s: &mut quic.Stream, packet: &[u8], blocks
             if slot.bulk != 0 { break }
             await timer.after(1.ms())
         }
-        let input = &mut BULK_IN[slot.bulk - 1]
-        input.clear()
-        input.extend(packet)
+        if !store_bulk_input(slot.bulk - 1, packet) {
+            BULK_READING[slot.bulk - 1] = false
+            slot.bulk = 0
+            return false
+        }
     }
     slot.blocks = blocks
     slot.waiting = event.me()
@@ -243,7 +313,7 @@ fn submit_requests(node: &mut raft.Node) {
     let count = REQUESTS.len()
     var sent: usize = 0
     while sent < count && raft.last_index(node) - raft.committed(node) < 128 {
-        if raft.propose(node, &REQUESTS[sent]).is_err() { break }
+        if submit_log(node, &REQUESTS[sent]).is_err() { break }
         sent += 1
     }
     if sent == 0 { return }
@@ -273,7 +343,7 @@ fn transition(store: &mut disk.Store, node: &mut raft.Node, work: &mut Compactio
         if recv.bulk == 0 {
             handle_inbox(node, remote_id, recv.blocks, &recv.data, &mut recv.result)
         } else {
-            handle_inbox(node, remote_id, recv.blocks, &BULK_IN[recv.bulk - 1], &mut recv.result)
+            handle_bulk_input(node, remote_id, recv)
             BULK_READING[recv.bulk - 1] = false
             recv.bulk = 0
         }
@@ -304,8 +374,10 @@ fn transition(store: &mut disk.Store, node: &mut raft.Node, work: &mut Compactio
     TERM = raft.term(node)
     let previous_image = COMPACTED
     replay_log(node, work)
+    proposal_progress(node)
     if COMPACTED != previous_image { collect_blocks(node) }
     relocation_tick()
+    registry_tick()
     if coordinated() { acknowledge_admission() }
     membership_progress(node)
     report_cluster()

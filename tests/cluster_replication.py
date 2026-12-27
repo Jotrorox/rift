@@ -435,6 +435,14 @@ async def templates(nodes, follower, second, repo):
         target = tree(n) / "map/base/hello.txt"
         await eventually(lambda: target.exists() and target.read_bytes(), lambda s: s == b"first")
         assert http(n, entry) == b"first"
+    # Replace one folder across a 512 KiB command boundary, then shrink it.
+    # The unrelated Git checkout must retain its own bytes throughout.
+    for data in (b"block" * 105001, b"last"):
+        http(follower, entry, "PUT", data)
+        for n in nodes:
+            target = tree(n) / "map/base/hello.txt"
+            await eventually(lambda: target.exists() and target.read_bytes() == data, bool)
+            assert (tree(n) / "world/base/motd.txt").read_text() == "next"
     http(follower, entry, "DELETE")
     for n in nodes:
         await eventually(lambda: (tree(n) / "map/base/hello.txt").exists(), lambda exists: not exists)
@@ -579,6 +587,10 @@ async def private_stores(nodes):
         (modules / f"initial_{node.name}.lua").write_text("return false")
     leader = await converged(nodes)
     await applied(nodes, text, 123)
+    for node in nodes:
+        status = node.command("plugins status demo")
+        assert status["cluster_warning"], status
+        assert "plugin demo does not declare cluster awareness" in node.log.read_text()
 
     def call(n, op="get"):
         return n.command("plugins run privatecounter " + op)
@@ -683,7 +695,7 @@ def main():
                     if n.log.exists():
                         print(n.name, n.log.read_text()[-3000:])
                 raise
-    if os.getenv("RIFT_LUAJIT") or shutil.which("luajit"):
+    if binary.with_name("rift-luajit" + binary.suffix).is_file() or os.getenv("RIFT_LUAJIT") or shutil.which("luajit"):
         with network(binary, ["alpha", "bravo", "charlie"]) as nodes:
             asyncio.run(private_stores(nodes))
     with network(binary, ["alpha", "bravo", "charlie"]) as nodes:

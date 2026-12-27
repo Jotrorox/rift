@@ -9,6 +9,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+MOCK_SESSION = {"login", "proxy", "session_gyr", "player_network"}
 WIRE = [
     ("protocol_wire",),
     ("proxy",),
@@ -37,6 +38,8 @@ WIRE = [
     ("permissions_gyr",),
     ("permissions_lua",),
     ("admin_gyr",),
+    ("runtime_parity",),
+    ("admin_parity",),
     ("admin_live",),
     ("admin_definitions",),
     ("managed_gyr",),
@@ -46,21 +49,29 @@ WIRE = [
     ("s3_gyr",),
 ]
 QUIC = [
+    ("hostcli",),
     ("bus_gyr",),
+    ("broker_capacity",),
     ("instance_logins",),
     ("cluster_gyr",),
     ("permissions_gyr_bus",),
     ("permissions_parity",),
+    ("permissions_replicated",),
     ("network_gyr_cluster",),
     ("managed_peers",),
     ("managed_files", "--quic"),
     ("cluster_configuration",),
+    ("cluster_bootstrap",),
     ("cluster_directory",),
     ("cluster_replication",),
     ("cluster_membership",),
     ("cluster_operations",),
     ("cluster_streams",),
     ("managed_groups",),
+    ("managed_hosts",),
+    ("managed_registry",),
+    ("status_cluster",),
+    ("player_network",),
     ("managed_fleet",),
     ("templates_gyr",),
     ("s3_gyr", "--tls"),
@@ -73,6 +84,7 @@ QUIC = [
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / ("rift.exe" if os.name == "nt" else "rift"))
+    parser.add_argument("--session-binary", type=Path, help="login fixture built by make session-test")
     parser.add_argument("--quic", action="store_true", help="run the optional QUIC and Raft suites only")
     parser.add_argument("--only", nargs="+", help="select one or more suite names")
     args = parser.parse_args()
@@ -85,6 +97,9 @@ def main():
         if unknown:
             parser.error("unknown suite: " + ", ".join(sorted(unknown)))
         suites = [suite for suite in suites if suite[0] in args.only]
+    fixture = args.session_binary or binary.with_name("rift-session-test" + binary.suffix)
+    if any(name in MOCK_SESSION for name, *_ in suites) and not fixture.is_file():
+        parser.error("run make session-test or pass --session-binary for the mock online-login suites")
     # Run each case in a fresh interpreter, with no inherited proxy settings.
     env = {k: v for k, v in os.environ.items() if not k.startswith("RIFT_")}
     failed = []
@@ -98,7 +113,8 @@ def main():
             command = [sys.executable, "-u", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
         else:
             script = ROOT / "tests" / (name + ".py")
-            command = [sys.executable, "-u", script, "--binary", binary, *flags]
+            exe = fixture.resolve() if name in MOCK_SESSION else binary
+            command = [sys.executable, "-u", script, "--binary", exe, *flags]
         result = subprocess.run(command, cwd=ROOT, env=env)
         if result.returncode:
             failed.append(label)

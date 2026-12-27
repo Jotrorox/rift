@@ -37,11 +37,28 @@ fn count_local(db: &mut sqlite.Database, query: &[u8], args: &[sqlite.Value] = &
     result
 }
 
-fn setup_local(db: &mut sqlite.Database, check: bool) -> Result<bool, sqlite.Error> {
+// Statement finalization must run even when a damaged page aborts step().
+fn integrity_result(q: &mut sqlite.Statement) -> Result<bool, sqlite.Error> {
+    Ok(sqlite.step(q)? && str.eq(sqlite.text(q, 0)?, "ok") && !sqlite.step(q)?)
+}
+
+fn integrity(db: &mut sqlite.Database) -> Result<(), sqlite.Error> {
+    var q = sqlite.query(db, "PRAGMA quick_check", &[])?
+    let result = integrity_result(&mut q)
+    sqlite.finalize(q)?
+    if !result? {
+        fmt.eprintln("rift: SQLite quick_check reported database corruption")
+        return Err(sqlite.Error.State)
+    }
+    Ok(())
+}
+
+fn setup_local(db: &mut sqlite.Database, check: bool, strict: bool) -> Result<bool, sqlite.Error> {
     // A concurrent read (including 'rift check') can briefly overlap the
     // commit's exclusive lock. Keep waits below the peer lease interval.
     // The sidecar lock still rejects a competing controller immediately.
     sqlite.busy_timeout(db, 250)?
+    if strict { integrity(db)? }
     // The paged SQLite planner conservatively treats a quoted table name
     // in the catalog query as a reference to the entire table. Bind the
     // name so startup only materializes the catalog, even on large stores.
@@ -206,12 +223,12 @@ fn open_local(name: &[u8], check: bool) -> Result<sqlite.Database, sqlite.Error>
     sqlite.open(name, mode, uri = false)
 }
 
-fn start_local(name: &[u8], check: bool) {
+fn start_local(name: &[u8], check: bool, strict: bool = false) {
     var db = match open_local(name, check) {
         Ok(d) => d,
         Err(e) => { let _ = fail_local(e); boot(Boot.Failed); return }
     }
-    match setup_local(&mut db, check) {
+    match setup_local(&mut db, check, strict) {
         Ok(exists) => local_loop(&mut db, exists, check),
         Err(e) => { let _ = fail_local(e); boot(Boot.Failed) }
     }
@@ -220,7 +237,7 @@ fn start_local(name: &[u8], check: bool) {
 
 fn run_local(start: &Start) {
     let name = &start.settings.path
-    if start.check { start_local(name, true); return }
+    if start.check { start_local(name, true, start.strict); return }
     if start.source && missing(name) { fmt.eprintln("rift: missing SQLite source file"); boot(Boot.Failed); return }
     loop {
         match local_lock(name) {

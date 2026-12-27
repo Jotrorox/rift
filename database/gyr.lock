@@ -14,5 +14,9 @@ name = "postgres"
 lib = "postgres"
 
 [[dep]]
+name = "process_guard"
+path = "../process_guard"
+
+[[dep]]
 name = "sqlite"
 lib = "sqlite"

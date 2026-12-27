@@ -8,7 +8,6 @@ use fmt
 use hal.host.Errno
 use hal.timer
 use os.dir
-use os.env
 use os.file
 use os.process
 use os.sys
@@ -57,13 +56,7 @@ fn installed_revision(k: usize) -> [u8; ..64] {
 
 fn git_environment(cmd: &mut process.Command) {
     process.env_clear(cmd)
-    let keys: [&[u8]; 10] = ["PATH", "HOME", "LANG", "TMPDIR", "SystemRoot", "TEMP", "USERPROFILE", "SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "XDG_CONFIG_HOME"]
-    for key in keys {
-        var b: [u8; 4096] = [0; 4096]
-        if let Some(n) = env.get(key, &mut b) {
-            if n <= b.len() { process.env(cmd, key, &b[0..n]) }
-        }
-    }
+    config.inherit_host(cmd, true)
     process.env(cmd, "GIT_TERMINAL_PROMPT", "0")
     process.env(cmd, "GCM_INTERACTIVE", "never")
     process.env(cmd, "GIT_ALLOW_PROTOCOL", "file:ssh:https")

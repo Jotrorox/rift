@@ -18,8 +18,8 @@ const OP_ACTIVE: u8 = 9
 pub const OP_LAST: u8 = OP_ACTIVE
 
 enum OperationOutcome { Idle, Queued, Sent, Accepted, Refused, Cancelled, Unknown }
-struct Operation { code: u8, outcome: OperationOutcome, sequence: u64 }
-const IDLE_OP: Operation = Operation { code: 0, outcome: OperationOutcome.Idle, sequence: 0 }
+struct Operation { code: u8, outcome: OperationOutcome, sequence: u64, serial: u64 }
+const IDLE_OP: Operation = Operation { code: 0, outcome: OperationOutcome.Idle, sequence: 0, serial: 0 }
 static var OP_SEQUENCE: u64 = 0
 
 pub fn can_control(i: usize) -> bool {
@@ -35,8 +35,14 @@ fn possible(i: usize) -> bool {
 
 fn queue_operation(i: usize, code: u8) {
     OP_SEQUENCE += 1
-    REMOTE[i].op = Operation { code: code, outcome: OperationOutcome.Queued, sequence: OP_SEQUENCE }
+    REMOTE[i].op = Operation { code: code, outcome: OperationOutcome.Queued, sequence: OP_SEQUENCE, serial: instance_id(i) }
     let _ = changed(i)
+}
+
+pub fn operation_identity(i: usize) -> u64 { REMOTE[i].op.serial }
+
+pub fn operation_matches(i: usize, code: u8, serial: u64) -> bool {
+    code >= OP_PAUSE || serial == instance_id(i)
 }
 
 pub fn send_operation(i: usize) -> u8 {
@@ -87,7 +93,7 @@ pub fn operation_status(i: usize) -> &[u8] {
 // stale snapshot cannot remove an occupied game or disturb a backup.
 pub fn apply_operation(i: usize, code: u8) -> bool {
     if moving_group(i) { return false }
-    if !distributed(i) || !owns(i) || !EXPORTED[i] || CLOSING || control.DRAINING || !control.READY || OWNER == i { return false }
+    if !owns(i) || !EXPORTED[i] || CLOSING || control.DRAINING || !control.READY || OWNER == i { return false }
     var out: [u8; >..] = []
     let g = LIVE[i].group
     if g.slots == 0 && (code == OP_CREATE || code == OP_PAUSE || code == OP_RESUME) { return false }
@@ -119,13 +125,43 @@ fn remote_action(i: usize, verb: &[u8], out: &mut [u8; >..]) -> bool {
         "remove" => OP_REMOVE,
         _ => return reject(out, "Use the game owner for this operation."),
     }
+    if code == OP_REMOVE && LIVE[i].group.slots == 0 { return reject(out, "Cannot remove a named server.") }
     if !possible(i) { return reject(out, "Owner unavailable, control not granted or another operation is pending.") }
     if !slot_active(i) { return reject(out, "Instance is not registered.") }
     if (code == OP_START || code == OP_RESTART) && slot_paused(i) { return reject(out, "Group is stopped.") }
     if code != OP_START && total_demand(i).reservations > 0 { return reject(out, "Server has players or pending connections.") }
     queue_operation(i, code)
-    fmt.push(out, "Requested {} {} on {}.", verb, &config.BACKENDS[i].name, &LIVE[i].place.owner)
+    fmt.push(out, "Requested {} {} on {}.", verb, instance_name(i), remote_owner(i))
     true
+}
+
+fn placement_error(g: Group, host: &[u8], out: &mut [u8; >..]) -> bool {
+    var seen: [bool; config.CLUSTER_MEMBERS] = [false; config.CLUSTER_MEMBERS]
+    out.extend("No free instance.")
+    for i in g.first..g.first + g.slots {
+        let route = REMOTE[i].route
+        let name = &LIVE[i].place.owner
+        if seen[route] || host.len() > 0 && !config.equal(host, name) { continue }
+        seen[route] = true
+        fmt.push(out, " {} ", name)
+        let u = owner_usage(i)
+        if delegated(i) && remote_status(i) <= UNEXPORTED {
+            out.extend("is unavailable.")
+        } else if !can_control(i) {
+            out.extend("has not granted control.")
+        } else if !owner_matches(i) {
+            out.extend("does not match the node selector.")
+        } else if low_disk(u) {
+            fmt.push(out, "has {} MiB of free disk, below min_free_disk_mb of {}.", u.resources.disk_free_mb, u.min_free_disk_mb)
+        } else if u.instance_limit != 0 && u.instances >= u.instance_limit {
+            out.extend("has reached max_instances.")
+        } else if memory_headroom(u) < owner_cost(i) {
+            fmt.push(out, "has {} MiB of memory available for a {} MiB reservation.", memory_headroom(u), owner_cost(i))
+        } else if slot_paused(i) {
+            out.extend("has paused the group.")
+        } else { out.extend("has no open slot.") }
+    }
+    false
 }
 
 fn create_on(g: Group, host: &[u8], out: &mut [u8; >..]) -> bool {
@@ -135,14 +171,14 @@ fn create_on(g: Group, host: &[u8], out: &mut [u8; >..]) -> bool {
     }
     let i = match choose_open(g, &excluded, true) {
         Some(i) => i,
-        None => return reject(out, "No free instance on a reachable host with control granted."),
+        None => return placement_error(g, host, out),
     }
     if owns(i) {
         if !register(i, g.scale) { return reject(out, "Could not register the instance.") }
         fmt.push(out, "Created {} on {}.", &LIVE[i].name, &LIVE[i].address)
     } else {
         queue_operation(i, OP_CREATE)
-        fmt.push(out, "Requested creation of {} on {}.", &config.BACKENDS[i].name, &LIVE[i].place.owner)
+        fmt.push(out, "Requested creation in group {} on {}.", &config.BACKENDS[g.first].name, &LIVE[i].place.owner)
     }
     true
 }
@@ -208,6 +244,7 @@ fn group_hosts(g: Group, out: &mut [u8; >..]) {
         fmt.push(out, "{{\"peer\":\"{}\",\"active\":{},\"slots\":{},\"reachable\":{},", &LIVE[i].place.owner, active, count, reachable)
         fmt.push(out, "\"allocated_instances\":{},\"allocated_mb\":{},\"instance_limit\":{},\"memory_limit_mb\":{},",
             usage.instances, usage.allocated_mb, usage.instance_limit, usage.memory_limit_mb)
+        fmt.push(out, "\"matches_nodes\":{},\"low_disk\":{},\"reservation_mb\":{},", owner_matches(i), low_disk(usage), owner_cost(i))
         fmt.push(out, "\"paused\":{},\"can_control\":{},\"can_create\":{},", slot_paused(i), controllable, create)
         fmt.push(out, "\"operation\":\"{}\",\"result\":\"{}\"}}", operation_name(latest), operation_status(latest))
     }

@@ -47,10 +47,11 @@ struct Record {
     next: u32,
     collision: u32,
     seen: u32,
+    connection: u64,
     display: u64,
 }
 const EMPTY_RECORD: Record = Record {
-    uuid: [0; 16], viewer: 0, remote: false, next: 0, collision: 0, seen: 0, display: 0,
+    uuid: [0; 16], viewer: 0, remote: false, next: 0, collision: 0, seen: 0, connection: 0, display: 0,
 }
 static var RECORDS: [Record; CAPACITY] = [EMPTY_RECORD; CAPACITY]
 static var INDEX: [u32; BUCKETS] = [0; BUCKETS]
@@ -87,6 +88,7 @@ fn find_record(slot: usize, uuid: &[u8], create: bool) -> u32 {
     for i in 0..16 { e.uuid[i] = uuid[i] }
     e.viewer = slot as u16
     e.remote = false
+    e.connection = 0
     e.display = 0
     e.seen = 0
     e.next = VIEWS[slot].head

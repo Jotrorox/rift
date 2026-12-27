@@ -57,6 +57,14 @@ fn like(pattern: &[u8], key: &[u8]) -> bool {
 const SLOT_BUCKETS: usize = NODES * 2
 static var SLOTS: [u16; SLOT_BUCKETS] = [0; SLOT_BUCKETS]
 
+fn build_slots(s: &State) {
+    SLOTS = [0; SLOT_BUCKETS]
+    for i in 0..s.nodes.len() {
+        let n = &s.nodes[i]
+        SLOTS[slot_bucket(s, n, n.owner)] = (i + 1) as u16
+    }
+}
+
 fn slot_bucket(s: &State, n: &Node, owner: usize) -> usize {
     let h = str.hash(&n.key) ^ str.hash(&n.ctx.text) ^ (n.priority as u32 as u64)
     var at = ((h as usize) ^ owner ^ ((n.kind as usize) << 10)) & (SLOT_BUCKETS - 1)

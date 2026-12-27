@@ -1,10 +1,14 @@
 // Service subtypes mirror components/src/permission_calls.gyr. The runner
 // never supplies the name used in the audit trail or a command to execute.
+use admin
 use component_io as ipc
+use plugin_frames.tx
 use control
+use cluster
+use hal.timer
 use permissions
 use permissions.ComponentEdit
-use players
+use bus
 use str.utf8
 
 const PERM_SET: u8 = 1
@@ -19,10 +23,47 @@ const PERM_MEMBER: u8 = 9
 const PERM_VISIBLE: u8 = 10
 const PERM_CONTEXT_SET: u8 = 11
 
-static var GROUP_CURSORS: [permissions.GroupCursor; MAX * 2] = [permissions.GROUP_START; MAX * 2]
+static var GROUP_CURSORS: [permissions.GroupCursor; CHANNELS] = [permissions.GROUP_START; CHANNELS]
+// Hold only the tail of each reply, so a commit between the two frames
+// cannot change the list the guest is reading.
+type MembershipTail = [[u8; ..64]; ..1024 - ipc.MEMBERSHIP_PAGE]
+static var MEMBERSHIP_TAIL: [MembershipTail; CHANNELS] = [[]; CHANNELS]
 
-fn permission_call(i: usize, r: &mut ipc.Reader) -> bool {
-    let f = &RX[i]
+// This worker owns RX and TX until service returns. Re-read the same
+// request after a lost revision race and check the active grant each time.
+async fn permission_call(i: usize, r: &mut ipc.Reader, f: &ipc.Frame, actor: &[u8]) -> bool {
+    let at = r.at
+    let code = ipc.byte(f, r)
+    r.at = at
+    if i >= MAX || (code != PERM_SET && code != PERM_CONTEXT_SET &&
+        code != PERM_ADD_GROUP && code != PERM_REMOVE_GROUP && code != PERM_SET_META) {
+        return permission_now(i, r, f)
+    }
+    // Permission imports authorize the plugin. Operator callbacks also
+    // require the authenticated caller's grant, even on a standalone peer.
+    if actor.len() > 0 && !admin.permits_permission_changes(actor) {
+        return reply(i, false, 0, "permission edits require config on web or perms on admin")
+    }
+    if !cluster.permissions_enabled() { return permission_now(i, r, f) }
+    for _ in 0..32 {
+        if !await cluster.permission_begin() { return reply(i, false, 0, "permission quorum unavailable") }
+        if actor.len() > 0 && !admin.permits_permission_changes(actor) {
+            cluster.cancel_permission()
+            return reply(i, false, 0, "operator permission revoked")
+        }
+        r.at = at
+        let sent = permission_now(i, r, f)
+        let outcome = await cluster.permission_finish()
+        if outcome == cluster.PermissionResult.Applied { return sent }
+        if outcome != cluster.PermissionResult.Retry {
+            return reply(i, false, 0, "permission change unconfirmed, check the change log")
+        }
+        await timer.after(10.ms())
+    }
+    reply(i, false, 0, "concurrent permission changes")
+}
+
+fn permission_now(i: usize, r: &mut ipc.Reader, f: &ipc.Frame) -> bool {
     let code = ipc.byte(f, r)
     let op = if code == PERM_CONTEXT_SET { PERM_SET } else { code }
     var out: [u8; >..] = []
@@ -36,17 +77,27 @@ fn permission_call(i: usize, r: &mut ipc.Reader) -> bool {
         }
         return reply(i, true, status, &out)
     }
+    if op == ipc.PERM_MORE_GROUPS {
+        let tail = &mut MEMBERSHIP_TAIL[i]
+        if !ipc.done(f, r) || tail.len() == 0 || !reply(i, true, tail.len(), "") { return false }
+        for j in 0..tail.len() { ipc.bytes(tx(i), &tail[j]) }
+        tail.clear()
+        return !tx(i).bad
+    }
     let target = ipc.read(f, r)
     if op >= PERM_CHECK && op <= PERM_VISIBLE {
         if !LIVE[i % MAX].luajit { return false }
         let key = ipc.read(f, r)
         let contexts = ipc.read(f, r)
         if !ipc.done(f, r) || !utf8.valid(target) || !utf8.valid(key) || !utf8.valid(contexts) { return false }
-        let backend = match lookup(target) { Some(j) => server(players.SLOTS[j].backend), None => "" }
+        let current = online_backend(target)
+        let backend = &current
         if op == PERM_MEMBER { return result(i, permissions.in_group(target, key, backend)) }
         if op == PERM_VISIBLE {
-            let other = match lookup(key) { Some(j) => server(players.SLOTS[j].backend), None => return result(i, false) }
-            return result(i, lookup(target).is_some() && permissions.visible(target, backend, key, other))
+            let subject = match bus.target_row(key) { Some(p) => p, None => return result(i, false) }
+            if target.len() == 0 { return result(i, bus.player_visible("", "", &subject)) }
+            let viewer = match bus.target_row(target) { Some(p) => p, None => return result(i, false) }
+            return result(i, bus.player_visible(&viewer.name, &viewer.backend, &subject))
         }
         let n = match permissions.component_query(target, key, backend, contexts, op == PERM_PROFILE, &mut out) {
             Some(n) => n, None => return reply(i, false, 0, "invalid permission query"),
@@ -56,12 +107,16 @@ fn permission_call(i: usize, r: &mut ipc.Reader) -> bool {
     }
     if op == PERM_GROUPS {
         if !ipc.done(f, r) || !utf8.valid(target) { return false }
-        let backend = match lookup(target) { Some(j) => server(players.SLOTS[j].backend), None => "" }
-        var groups: [[u8; ..64]; ..512] = []
+        let current = online_backend(target)
+        let backend = &current
+        var groups: [[u8; ..64]; ..1024] = []
         permissions.component_memberships(target, backend, &mut groups)
         if !reply(i, true, groups.len(), "") { return false }
-        for j in 0..groups.len() { ipc.bytes(&mut TX[i], &groups[j]) }
-        return !TX[i].bad
+        MEMBERSHIP_TAIL[i].clear()
+        for j in 0..groups.len() {
+            if j < ipc.MEMBERSHIP_PAGE { ipc.bytes(tx(i), &groups[j]) } else { MEMBERSHIP_TAIL[i].push(groups[j]) }
+        }
+        return !tx(i).bad
     }
     if i >= MAX { return reply(i, false, 0, "permission edits require an active primary") }
     let method = match op {

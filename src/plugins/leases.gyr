@@ -10,9 +10,8 @@ use fmt
 
 static var NEXT_LEASE: u64 = 9223372036854775808
 
-async fn plugin_lease(channel: usize, r: &mut ipc.Reader) -> bool {
+async fn plugin_lease(channel: usize, r: &mut ipc.Reader, frame: &ipc.Frame) -> bool {
     let owner = channel % MAX
-    let frame = &RX[channel]
     let key = ipc.read(frame, r)
     let token = ipc.read_wide(frame, r)
     let ttl = ipc.read_number(frame, r)

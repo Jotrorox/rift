@@ -98,8 +98,8 @@ fn checked_name(m: &lua.VM, key: HostValue) -> Result<[u8; ..32], lua.Error> {
 
 // Neither slot assignments nor the serialized environment should depend
 // on the traversal order of a Lua table.
-fn sorted_keys(m: &mut lua.VM, t: HostValue, max: usize, label: &[u8]) -> Result<[HostValue; ..112], lua.Error> {
-    var keys: [HostValue; ..112] = []
+fn sorted_keys(m: &mut lua.VM, t: HostValue, max: usize, label: &[u8]) -> Result<[HostValue; ..MAX], lua.Error> {
+    var keys: [HostValue; ..MAX] = []
     var at = HostValue.Nil
     while let Some((key, _)) = lua.table_next(m, t, at)? {
         at = key
@@ -184,12 +184,16 @@ fn local_address(a: socket.SocketAddr) -> bool {
 }
 
 fn expand(out: &mut [u8; >..], s: &[u8], i: usize, g: Group, defer_port: bool) {
+    expand_named(out, s, i, g, defer_port, config.instance(i))
+}
+
+fn expand_named(out: &mut [u8; >..], s: &[u8], i: usize, g: Group, defer_port: bool, name: &[u8]) {
     let server = &config.BACKENDS[i]
     var p: usize = 0
     while p < s.len() {
         let rest = &s[p..s.len()]
         if str.starts_with(rest, "{name}") {
-            out.extend(&server.name)
+            if defer_port && g.slots > 0 { out.extend("{name}") } else { out.extend(name) }
             p += 6
         } else if str.starts_with(rest, "{group}") {
             if g.slots > 0 { out.extend(&config.BACKENDS[g.first].name) }
@@ -320,15 +324,29 @@ fn read_spec(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usize, g: Gr
     if !numeric_host(i) || !local_address(b.addr) && !((NEXT_EXPORT[i] || NEXT[i].place.mobile) && private_game(b.addr)) {
         return Err(invalid("expected a literal loopback address or an exported private address with a nonzero port", &b.name))
     }
+    read_launch(m, t, templates, i, g, &mut NEXT[i], true)
+}
+
+// Keep remote commands, paths and credentials out of the launch table.
+// The assigned hosts additionally check their own OS and storage policy.
+fn check_remote_spec(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usize, g: Group) -> Result<(), lua.Error> {
+    var remote = NONE
+    read_launch(m, t, templates, i, g, &mut remote, false)?
+    if g.slots == 0 && NEXT[i].place.mobile && remote.policy.storage != Storage.Persistent {
+        return Err(invalid("mobile named games need persistent storage", &remote.name))
+    }
+    Ok(())
+}
+
+fn read_launch(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usize, g: Group, d: &mut Spec, local: bool) -> Result<(), lua.Error> {
     if g.slots == 0 {
         fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb reservation_mb storage isolation limits messaging keep_running keep_timeout_ms hosts")?
     } else {
-        fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb reservation_mb storage isolation limits messaging keep_running keep_timeout_ms port_range hosts placement balance instances scaling version translation")?
+        fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb reservation_mb storage isolation limits messaging keep_running keep_timeout_ms port_range hosts nodes placement balance instances scaling version translation")?
     }
-    let d = &mut NEXT[i]
-    d.name = b.name
-    if !bus.instance_settings(m, t, i, &d.name)? { return Err(invalid("invalid messaging grants", &d.name)) }
-    let address = socket.display_socket_addr(&b.addr)
+    d.name.extend(config.instance(i))
+    if !bus.instance_settings(m, t, i, &d.name, local)? { return Err(invalid("invalid messaging grants", &d.name)) }
+    let address = socket.display_socket_addr(&config.BACKENDS[i].addr)
     d.address.extend(address.bytes())
     d.group = g
     d.policy.autostart = flag(m, t, "autostart", false)?
@@ -366,22 +384,24 @@ fn read_spec(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usize, g: Gr
     if directory.len() == 0 || g.slots > 0 && !str.contains(&directory, "{name}") {
         return Err(invalid("directory required, group paths must include {name}", &d.name))
     }
+    if directory.len() > 1024 { return Err(invalid("directory pattern too long", &d.name)) }
+    d.pattern.extend(&directory)
     if str.contains(&directory, "{port}") { d.place.mobile = false }
     var folder: [u8; >..] = []
     expand(&mut folder, &directory, i, g, false)
     d.directory = resolved(&folder)?
     if flag(m, t, "keep_running", false)? {
-        if !SUPPORTS_KEEP || d.policy.storage == Storage.Ephemeral {
+        if local && !SUPPORTS_KEEP || d.policy.storage == Storage.Ephemeral {
             return Err(invalid("keep_running requires persistent or disposable storage on Linux or macOS", &d.name))
         }
         if path.dirname(&d.directory).len() == d.directory.len() || path.basename(&d.directory).len() > 240 {
             return Err(invalid("keep_running needs a dedicated directory", &d.name))
         }
-        d.policy.keep_ms = count(m, t, "keep_timeout_ms", 60000, 1000, DAY)?
+        d.policy.keep_ms = count(m, t, "keep_timeout_ms", INDEFINITE, 1000, DAY)?
     } else if !missing(lua.get_field(m, t, "keep_timeout_ms")?) {
         return Err(invalid("keep_timeout_ms requires keep_running", &d.name))
     }
-    read_limits(m, t, d)?
+    read_limits(m, t, d, local)?
     read_reservation(m, t, d)?
     read_command(m, t, d, i)
 }
@@ -395,11 +415,20 @@ fn add_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostValue
     let mode = value(m, t, "balance", "least_players")?
     g.fill = str.eq(&mode, "fill")
     if !g.fill && !str.eq(&mode, "least_players") { return Err(invalid("unknown balance policy", &name)) }
+    if g.first >= MAX { return Err(invalid("group exceeds available backend slots", &name)) }
+    read_selector(m, t, &hosts, g.first)?
+    if NEXT_SELECTORS[g.first].specified { g.placement = LEAST_MEMORY }
     if !missing(lua.get_field(m, t, "placement")?) {
         let placement = value(m, t, "placement", "spread")?
         if hosts[0].peer.len() == 0 { return Err(invalid("placement requires group hosts", &name)) }
-        g.pack = config.equal(&placement, "pack")
-        if !g.pack && !config.equal(&placement, "spread") { return Err(invalid("expected spread or pack placement", &name)) }
+        let kind: &[u8] = &placement
+        g.placement = match kind {
+            "spread" => SPREAD,
+            "pack" => PACK,
+            "least_memory" => LEAST_MEMORY,
+            "fewest_instances" => FEWEST_INSTANCES,
+            _ => return Err(invalid("expected least_memory, fewest_instances, spread or pack placement", &name)),
+        }
     }
     let scaling = lua.get_field(m, t, "scaling")?
     if !missing(scaling) {
@@ -430,13 +459,13 @@ fn same_policy(a: Policy, b: Policy) -> bool {
 fn same_group(a: Group, b: Group) -> bool {
     a.first == b.first && a.slots == b.slots && a.initial == b.initial && a.scale == b.scale &&
         a.minimum == b.minimum && a.spare == b.spare && a.capacity == b.capacity && a.percent == b.percent &&
-        a.cooldown_ms == b.cooldown_ms && a.queue_threshold == b.queue_threshold && a.fill == b.fill && a.pack == b.pack
+        a.cooldown_ms == b.cooldown_ms && a.queue_threshold == b.queue_threshold && a.fill == b.fill && a.placement == b.placement
 }
 
 fn same(a: &Spec, b: &Spec) -> bool {
     a.reservation_mb == b.reservation_mb && same_place(&a.place, &b.place) && same_limits(&a.limits, &b.limits) &&
         same_policy(a.policy, b.policy) && same_group(a.group, b.group) && a.env_start == b.env_start && a.recipe.eula == b.recipe.eula &&
-        str.eq(&a.name, &b.name) && str.eq(&a.address, &b.address) && str.eq(&a.directory, &b.directory) &&
+        str.eq(&a.name, &b.name) && str.eq(&a.address, &b.address) && str.eq(&a.directory, &b.directory) && str.eq(&a.pattern, &b.pattern) &&
         str.eq(&a.argv, &b.argv) && str.eq(&a.stop, &b.stop) && str.eq(&a.recipe.name, &b.recipe.name) &&
         str.eq(&a.recipe.jar, &b.recipe.jar) && str.eq(&a.recipe.layers, &b.recipe.layers) &&
         str.eq(&a.recipe.plugins, &b.recipe.plugins) && str.eq(&a.recipe.map, &b.recipe.map)
@@ -449,7 +478,7 @@ fn compatible(i: usize, a: &Spec, b: &Spec) -> bool {
     if same(a, b) { return true }
     if SERVERS[i].state == State.Starting || SERVERS[i].state == State.Stopping ||
         SERVERS[i].removing || OWNER == i || COPYING[i] { return false }
-    if !str.eq(&a.name, &b.name) || !str.eq(&a.address, &b.address) || !str.eq(&a.directory, &b.directory) ||
+    if !str.eq(&a.name, &b.name) || !str.eq(&a.address, &b.address) || !str.eq(&a.directory, &b.directory) || !str.eq(&a.pattern, &b.pattern) ||
         !str.eq(&a.place.owner, &b.place.owner) || a.place.mobile != b.place.mobile || !same_limits(&a.limits, &b.limits) || a.reservation_mb != b.reservation_mb ||
         a.policy.storage != b.policy.storage || a.policy.keep_ms != b.policy.keep_ms ||
         a.group.first != b.group.first || a.group.slots != b.group.slots { return false }

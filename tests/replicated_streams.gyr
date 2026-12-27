@@ -183,7 +183,7 @@ fn journal_full_request(code: u8, stream: &[u8], owner: &[u8], subject: &[u8], a
     bus.put_string(args, stream)
     if code == 10 {
         bus.put_string(args, subject)
-        var reply: [u8; ..255] = []
+        var reply: [u8; ..bus.SUBJECT] = []
         reply.extend("_INBOX.")
         reply.extend(&subject[7..subject.len()])
         bus.put_string(args, &reply)
@@ -207,7 +207,7 @@ fn journal_checkpoint_keeps_maximum_labels_and_pending_deliveries() {
     bus.commit()
     var stream: [u8; 64] = [b's'; 64]
     var owner: [u8; 64] = [b'o'; 64]
-    let subject: [u8; 255] = [b'x'; 255]
+    let subject: [u8; bus.SUBJECT] = [b'x'; bus.SUBJECT]
     var args: [u8; >..<] = []
     var reply: [u8; >..<] = []
     for i in 0..4 {
@@ -233,7 +233,7 @@ fn journal_checkpoint_keeps_maximum_labels_and_pending_deliveries() {
     bus.stream_image(&mut image)
     // All four MiB payloads, 1,024 maximum-length subject/reply pairs,
     // 128 consumers and 8,192 pending acknowledgements with deadlines.
-    assert(image.len() == 4950109 + 4 && image.len() <= 6 * 1024 * 1024)
+    assert(image.len() == 6623457 && image.len() <= 7 * 1024 * 1024)
     var r = bytes.reader(&image)
     bus.restore_streams(&mut r).unwrap()
     assert(r.is_done())

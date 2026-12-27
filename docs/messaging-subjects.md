@@ -63,6 +63,10 @@ replace `target` with a positive numeric `connection_id`. The same form works
 in place of `player` on the network API. A session ID is meaningful only
 while the connection is live.
 
+Use a group alias such as `arena` to include all its instances in a
+`server` filter. Use the current numbered name, such as `arena-5`, to
+select a single instance. Retired instance names no longer resolve.
+
 | Operation | Request fields | Reply data |
 | --- | --- | --- |
 | `list` | Optional `server`, `prefix`, `offset` and `limit` | Online player rows |
@@ -134,9 +138,13 @@ For example, send this body to `rift.players.title-json`.
 }
 ```
 
-The reply reports queue acceptance. Delivery can still fail if a player
-leaves, a peer disconnects or a transfer hook refuses the destination.
-Moves use the normal access, availability and capacity checks.
+For a single player, a remote request waits for the connection owner
+to accept the action into its queue. A refusal or missing acknowledgement
+returns `false`. Rift waits up to four seconds, or less if the request has
+a shorter timeout. Broadcasts count matching players on peers that accept
+the outgoing publication. Delivery can still fail if a player leaves, a
+peer disconnects or a transfer hook refuses the destination. Moves use the
+normal access, availability and capacity checks.
 
 ## Network API
 

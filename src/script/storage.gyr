@@ -82,19 +82,21 @@ fn configure_storage(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
             next.bytes = quota(m, q, "bytes", next.bytes, STORE_BYTES)?
         }
     }
+    if cluster.persistent_candidate() && next.path.len() != 0 {
+        return Ok(bad("use storage.database or the Raft store instead of storage.path in a persistent cluster"))
+    }
     if config.REVISION != 0 {
         if !str.eq(&next.path, &STORAGE.path) || next.sql != STORAGE.sql || next.entries != STORAGE.entries || next.bytes != STORAGE.bytes {
-            return Ok(bad("changing storage needs a restart"))
+            return Ok(config.require_restart(config.RESTART_STORAGE) || bad("changing storage needs a restart"))
         }
     } else {
         STORAGE = next
-        if cluster.persistent_candidate() {
-            if next.path.len() != 0 { return Ok(bad("use storage.database or the Raft store instead of storage.path in a persistent cluster")) }
-            return Ok(true)
-        }
+        if cluster.persistent_candidate() && !config.SEEDING { return Ok(true) }
         // Validate existing state without creating it. The database session
         // already owns the instance. Files are read again under a lock.
-        if next.sql {
+        // A stopped standalone database may already contain the extension
+        // image even if the cluster is changing to a Raft-only store.
+        if next.sql || (config.SEEDING && database.enabled()) {
             var encoded: [u8; >..] = []
             if !database.read(database.Component.Lua, &mut encoded) { return Ok(bad("cannot read Lua database storage")) }
             IMAGES[0].clear()
@@ -195,6 +197,24 @@ fn empty_store() -> bool {
 }
 
 static var RESTORE_BUFFER: [u8; STORE_BYTES + 8] = [0; STORE_BYTES + 8]
+
+// An explicit standalone extension image is imported only by offline
+// initialization. Hold the same sibling lock as a normal file-backed VM.
+pub fn seed_store() -> bool {
+    if config.SEED_EXTENSIONS.len() == 0 { return true }
+    if IMAGES[0].len() > 8 { return bad("both the SQL and file extension stores contain data") }
+    STORAGE.path.extend(&config.SEED_EXTENSIONS)
+    var name: [u8; ..2053] = []
+    name.extend(&STORAGE.path)
+    name.extend(".lock")
+    if file.is_link(&name) || !file.is_file(&STORAGE.path) { return bad("invalid extension store or lock") }
+    let lock = match file.open_with(&name, sys.O_CREAT | sys.O_RDWR | sys.O_NONBLOCK, 0x180) {
+        Ok(f) => f, Err(_) => return bad("cannot lock the extension store"),
+    }
+    let ok = file.try_lock(&lock).unwrap_or(false) && read_store_file(false) && IMAGES[0].len() >= 8
+    if file.close(lock).is_err() || !ok { return bad("extension store is in use, unreadable or corrupt") }
+    true
+}
 
 fn read_store_file(create: bool) -> bool {
     let name = &STORAGE.path

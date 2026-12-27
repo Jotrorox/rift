@@ -50,6 +50,7 @@ def run(binary, guest):
         check(binary, path, source)
         path.write_text(source.replace("return {", """
             return {
+                translation = {detect = false}, server_list = false,
                 permissions = {
                     groups = { guide = {}, staff = { inherits = { "guide" } } },
                     users = { Alex = { inherits = { "staff" } } },

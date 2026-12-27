@@ -1,7 +1,8 @@
 --- a/src/roots.c
 +++ b/src/roots.c
 @@ -32,14 +32,14 @@
- #define ROOTS_MAX 128           /* roots and locations per function */
+-#define ROOTS_MAX 128           /* roots and locations per function */
++#define ROOTS_MAX 192           /* roots and locations per function */
  #define ROOTS_MAX_BLOCKS 4096
  #define ROOTS_MAX_TEMPS 16384
 -#define ROOTS_MAX_SUMMARY 64    /* entries per summary list */
@@ -16,7 +17,7 @@
  #define ROOTS_MAX_PARAMS 32
  #define ROOTS_MAX_LAMBDA 8      /* local fn bodies expanded in each other */
 -#define ROOTS_MAX_TEV 64        /* truncations per block, for T3 */
-+#define ROOTS_MAX_TEV 128        /* truncations per block, for T3 */
++#define ROOTS_MAX_TEV 256        /* truncations per block, for T3 */
  #define ROOTS_MAX_FNVALS 256    /* functions used as values */
  #define ROOTS_MAX_DEC_TABLE 4096  /* modules, files a cache entry names (docs/cache.md §3.3) */
  #define ROOTS_MAX_DEC_INST 65536  /* specialisations a function's entry records */

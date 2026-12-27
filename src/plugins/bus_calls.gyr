@@ -1,5 +1,6 @@
 use bus
 use component_io as ipc
+use plugin_frames.tx
 
 const BUS_WAIT_MS: usize = 400
 
@@ -16,16 +17,15 @@ fn network_access(owner: usize, subject: &[u8]) -> bool {
 }
 
 fn bus_result(i: usize, ok: bool, sequence: u64, body: &[u8]) -> bool {
-    ipc.start(&mut TX[i], ipc.REPLY)
-    ipc.put(&mut TX[i], if ok { 1 } else { 0 })
-    ipc.wide(&mut TX[i], sequence)
-    ipc.bytes(&mut TX[i], body)
-    !TX[i].bad
+    ipc.start(tx(i), ipc.REPLY)
+    ipc.put(tx(i), if ok { 1 } else { 0 })
+    ipc.wide(tx(i), sequence)
+    ipc.bytes(tx(i), body)
+    !tx(i).bad
 }
 
-async fn bus_call(i: usize, r: &mut ipc.Reader) -> bool {
+async fn bus_call(i: usize, r: &mut ipc.Reader, frame: &ipc.Frame) -> bool {
     let owner = i % MAX
-    let frame = &RX[i]
     let kind = ipc.byte(frame, r)
     if kind != 1 && kind != 2 { return false }
     let ms = (ipc.read_number(frame, r) as usize).min(BUS_WAIT_MS)

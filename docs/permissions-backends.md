@@ -10,6 +10,10 @@ affect the local backend. You can share selected keys with the proxy.
 Use the [Java API](network-java.md) or [Rust and C clients](permissions-clients.md)
 to integrate another server. The clients all speak the proxy's native messaging protocol.
 
+For a disposable local network, [run `rift dev`](install.md#start-a-development-proxy).
+It creates a TLS broker, one backend identity and a dashboard for editing
+in-memory permissions. Each run prints the client settings.
+
 ## Connect a backend
 
 1. Configure [profile forwarding](authentication.md) so the proxy and game

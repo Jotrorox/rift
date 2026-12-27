@@ -17,7 +17,7 @@ use permissions
 use raft.disk
 
 const BACKUP_BARRIER: u8 = 13
-const ARCHIVE_MAGIC: [u8] = "RIFT-CLUSTER-1"
+const ARCHIVE_MAGIC: [u8] = "RIFT-CLUSTER-2"
 static var BARRIER: [u8; 16] = [0; 16]
 static var BARRIER_UNTIL: u64 = 0
 static var BARRIER_AT: u64 = 0
@@ -109,8 +109,8 @@ async fn write_archive(dest: &[u8], image: &[u8]) -> bool {
 
 pub async fn backup(dest: &[u8], out: &mut mem.Buffer<u8>) -> bool {
     if EXPORTING || LIVE.store.len() == 0 || dest.len() == 0 || dest.len() >= sys.PATH_MAX || !missing(dest) { return false }
-    if !await read_barrier() { return false }
     EXPORTING = true
+    if !await registry_barrier() || !await read_barrier() { EXPORTING = false; return false }
     let index = APPLIED
     var image = mem.empty<u8>()
     let ok = capture_archive(index, &mut image) && await write_archive(dest, mem.values(&image))

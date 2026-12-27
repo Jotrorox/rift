@@ -14,6 +14,7 @@ use str
 use str.utf8
 
 const MAX: usize = config.MAX_COMPONENTS
+const CHANNELS: usize = config.COMPONENT_CHANNELS
 const LIMIT: usize = config.MAX_ACTIVE_COMPONENTS
 enum Restart { Never, OnFailure, Always }
 
@@ -21,16 +22,20 @@ struct Spec {
     name: [u8; ..32], file: [u8; ..4096], root: [u8; ..4096],
     settings: [u8; ..16384], allow: [u8; ..4096], version: [u8; ..64], env: [u8; ..1024], routes: [u8; ..4096],
     fingerprint: [u8; 32], http: bool, background: bool, hot_reload: bool,
+    workers: usize, capacity: usize, entry: [u8; ..256], cluster_aware: bool, cluster_warning: bool,
     trusted: bool, luajit: bool, ffi: bool, native: bool, jit: bool, network: bool,
     data: bool, config_dir: bool, memory_mb: u32,
+    mounts: [u8; ..4096], direct_data: bool, unrestricted: bool,
     budgets: [u32; BUDGETS], on_failure: bool, on_timeout: bool,
     restart: Restart, initial: u32, maximum: u32, reset: u32, timeout: u32,
 }
 const NONE: Spec = Spec {
     name: [], file: [], root: [], settings: [], allow: [], version: [], env: [], routes: [],
     fingerprint: [0; 32], http: false, background: false, hot_reload: false,
+    workers: 0, capacity: 0, entry: [], cluster_aware: false, cluster_warning: false,
     trusted: false, luajit: false, ffi: false, native: false, jit: true, network: false,
     data: false, config_dir: false, memory_mb: 256,
+    mounts: [], direct_data: false, unrestricted: false,
     budgets: [0; BUDGETS], on_failure: false, on_timeout: false,
     restart: Restart.Never, initial: 1000, maximum: 60000, reset: 60000, timeout: 1000,
 }
@@ -194,13 +199,121 @@ fn fingerprint(spec: &Spec) -> Option<[u8; 32]> {
     if ok { Some(sum) } else { None }
 }
 
+fn background_config(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
+    spec.background = true
+    spec.workers = 1
+    spec.capacity = MAX_JOBS
+    match v {
+        lua.HostValue.Bool(true) => return Ok(true),
+        lua.HostValue.Bool(false) => {
+            spec.background = false
+            spec.workers = 0
+            spec.capacity = 0
+            return Ok(true)
+        }
+        _ => {}
+    }
+    if lua.table_next(m, v, lua.HostValue.Nil).is_err() { return Ok(problem("component background must be a boolean or table")) }
+    var at = lua.HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, v, at)? {
+        at = key
+        let n = match value { lua.HostValue.Integer(n) => n, _ => 0 }
+        match lua.value_bytes(m, key)? {
+            "workers" => {
+                if n < 1 || n > config.MAX_BACKGROUND_WORKERS as i64 { return Ok(problem("background workers must be 1 through 16")) }
+                spec.workers = n as usize
+            }
+            "capacity" => {
+                if n < 1 || n > MAX_JOBS as i64 { return Ok(problem("background capacity must be 1 through 1024")) }
+                spec.capacity = n as usize
+            }
+            "entry" => {
+                let name = lua.value_bytes(m, value)?
+                if name.len() > 256 || !str.ends_with(name, ".lua") { return Ok(problem("expected a relative Lua worker entry")) }
+                var it = str.split(name, b'/')
+                while let Some(part) = it.next() {
+                    if part.len() == 0 || part[0] == b'.' { return Ok(problem("invalid Lua worker entry")) }
+                    for c in part {
+                        if !str.is_alnum(c) && c != b'-' && c != b'_' && c != b'.' { return Ok(problem("invalid Lua worker entry")) }
+                    }
+                }
+                spec.entry.extend(name)
+            }
+            _ => return Ok(problem("unknown background option")),
+        }
+    }
+    Ok(true)
+}
+
+// Encode a finite set of canonical, existing roots. Relative names live
+// only in the worker's WASI descriptor table. Writable external mounts may
+// not cover Rift's configuration or plugin installation, even indirectly.
+fn contains_dir(parent: &[u8], child: &[u8]) -> bool {
+    if parent.len() == 0 || parent.len() > child.len() || !str.eq_ignore_case(parent, &child[0..parent.len()]) { return false }
+    parent.len() == child.len() || parent[parent.len() - 1] == b'/' || parent[parent.len() - 1] == b'\\' ||
+        child[parent.len()] == b'/' || child[parent.len()] == b'\\'
+}
+
+fn filesystem(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
+    var base: [u8; >..] = []
+    if path.canonicalize(&mut base, &config.BASE_DIR).is_err() { return Ok(problem("invalid plugin base")) }
+    var installation: [u8; >..] = []
+    path.join(&mut installation, &base, "plugins")
+    var at = lua.HostValue.Nil
+    var count: usize = 0
+    while let Some((key, _)) = lua.table_next(m, v, at)? {
+        at = key
+        count += 1
+        if count > 16 { return Ok(problem("at most 16 WASI filesystem grants")) }
+    }
+    for i in 0..count {
+        let item = lua.table_get(m, v, lua.HostValue.Integer(i as i64 + 1))?
+        let name = lua.value_bytes(m, item)?
+        if config.equal(name, "data") {
+            if spec.direct_data { return Ok(problem("duplicate filesystem grant")) }
+            spec.direct_data = true
+            continue
+        }
+        let host = config.equal(name, "host")
+        var canonical: [u8; >..] = []
+        if host { canonical.extend(&base) } else {
+            if !path.is_abs(name) || file.is_link(name) || !file.is_dir(name) || path.canonicalize(&mut canonical, name).is_err() ||
+                contains_dir(&canonical, &base) || contains_dir(&canonical, &installation) || contains_dir(&installation, &canonical) {
+                return Ok(problem("filesystem grant requires host, data or an absolute directory outside the plugin installation"))
+            }
+            if name.len() > 255 { return Ok(problem("WASI mount names may be at most 255 bytes")) }
+        }
+        let guest: &[u8] = if host { "/host" } else { name }
+        if !utf8.valid(guest) || !utf8.valid(&canonical) || canonical.len() > 3500 ||
+            spec.mounts.len() + canonical.len() + guest.len() + 3 > 4096 { return Ok(problem("filesystem grants exceed 4096 bytes")) }
+        for c in guest { if c < 32 || c == 127 { return Ok(problem("invalid filesystem grant")) } }
+        for c in &canonical { if c < 32 || c == 127 { return Ok(problem("invalid filesystem grant")) } }
+        var entries = str.split(&spec.mounts, b'\n')
+        while let Some(row) = entries.next() {
+            if let Some((label, root)) = str.split_once(row, b'\t') {
+                if config.equal(&label[1..label.len()], guest) || str.eq_ignore_case(root, &canonical) {
+                    return Ok(problem("duplicate filesystem grant"))
+                }
+            }
+        }
+        spec.mounts.push(if host { b'r' } else { b'w' })
+        spec.mounts.extend(guest)
+        spec.mounts.push(b'\t')
+        spec.mounts.extend(&canonical)
+        spec.mounts.push(b'\n')
+    }
+    Ok(true)
+}
+
 fn finish_spec(spec: &mut Spec) -> bool {
     if spec.file.len() == 0 { return problem("component path is required") }
     if spec.initial > spec.maximum { return problem("restart_ms must not exceed restart_max_ms") }
     if spec.luajit != spec.trusted { return problem("only plugins/<name>/init.lua with trusted=true may run under LuaJIT") }
     if !spec.luajit && (spec.ffi || spec.native || !spec.jit || spec.memory_mb != 256) { return problem("LuaJIT options require a trusted Lua plugin") }
+    if !spec.luajit && spec.entry.len() != 0 { return problem("a separate worker entry requires a Lua plugin") }
     if spec.hot_reload && spec.background { return problem("hot_reload requires a plugin without background workers") }
-    spec.data = granted(spec, "meta.data-dir")
+    if spec.luajit && (spec.direct_data || spec.mounts.len() != 0) { return problem("WASI filesystem grants require a Wasm component") }
+    spec.data = spec.direct_data || granted(spec, "meta.data-dir")
     spec.config_dir = granted(spec, "meta.config-dir")
     if spec.luajit || spec.data || spec.config_dir {
         var base: [u8; >..] = []
@@ -233,6 +346,7 @@ fn parse(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.
         match key {
             "allow" => if !imports(m, setting, spec)? { return Ok(false) },
             "network" => if !network_grants(m, setting, spec)? { return Ok(false) },
+            "filesystem" => if !filesystem(m, setting, spec)? { return Ok(false) },
             "env" => if !environment(m, setting, spec)? { return Ok(false) },
             "path" => if !resolve(lua.value_bytes(m, setting)?, spec) {
                 return Ok(problem("expected a .wasm file under the configuration directory or plugins/<name>/init.lua"))
@@ -284,7 +398,17 @@ fn parse(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.
                     }
                 }
             }
-            "background" | "http" | "trusted" | "ffi" | "native_modules" | "jit" | "hot_reload" => {
+            "background" => if !background_config(m, setting, spec)? { return Ok(false) },
+            "cluster" => {
+                spec.cluster_aware = match setting {
+                    lua.HostValue.Bool(b) => b,
+                    _ => {
+                        if !config.equal(lua.value_bytes(m, setting)?, "aware") { return Ok(problem("cluster must be true, false or aware")) }
+                        true
+                    }
+                }
+            }
+            "http" | "trusted" | "ffi" | "native_modules" | "jit" | "hot_reload" => {
                 let b = match setting {
                     lua.HostValue.Bool(b) => b,
                     _ => return Ok(problem(fmt.text(n = 128, "component {} must be a boolean", key).bytes())),
@@ -295,8 +419,7 @@ fn parse(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.
                     "ffi" => { spec.ffi = b }
                     "native_modules" => { spec.native = b }
                     "jit" => { spec.jit = b }
-                    "hot_reload" => { spec.hot_reload = b }
-                    _ => { spec.background = b }
+                    _ => { spec.hot_reload = b }
                 }
             }
             _ => return Ok(problem("unknown component option")),
@@ -307,7 +430,9 @@ fn parse(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.
 
 fn same_code(a: &Spec, b: &Spec) -> bool {
     for k in 0..BUDGETS { if a.budgets[k] != b.budgets[k] { return false } }
-    a.background == b.background && a.http == b.http && a.hot_reload == b.hot_reload &&
+    a.direct_data == b.direct_data && a.unrestricted == b.unrestricted && config.equal(&a.mounts, &b.mounts) &&
+        a.workers == b.workers && a.capacity == b.capacity && config.equal(&a.entry, &b.entry) &&
+        a.http == b.http && a.hot_reload == b.hot_reload &&
         a.luajit == b.luajit && a.ffi == b.ffi && a.native == b.native && a.jit == b.jit &&
         a.memory_mb == b.memory_mb && a.timeout == b.timeout && config.equal(&a.routes, &b.routes) && config.equal(&a.env, &b.env) &&
         config.equal(&a.file, &b.file) && config.equal(&a.allow, &b.allow) &&
@@ -316,6 +441,7 @@ fn same_code(a: &Spec, b: &Spec) -> bool {
 
 pub fn configure(m: &mut lua.VM, root: lua.HostValue) -> Result<bool, lua.Error> {
     let list = lua.get_field(m, root, "components")?
+    let clustered = match lua.get_field(m, root, "cluster")? { lua.HostValue.Nil | lua.HostValue.Bool(false) => false, _ => true }
     PLAN.clear()
     KEPT = [false; MAX]
     RECONFIGURE = [false; MAX]
@@ -330,6 +456,10 @@ pub fn configure(m: &mut lua.VM, root: lua.HostValue) -> Result<bool, lua.Error>
             let spec = &mut DESIRED[PLAN.len()]
             spec.name.extend(name)
             if !parse(m, v, spec)? { return Ok(false) }
+            spec.cluster_warning = clustered && !spec.cluster_aware
+            if spec.cluster_warning {
+                fmt.eprintln("rift: warning: plugin {} does not declare cluster awareness. An independent instance runs on each peer.", name)
+            }
             var owner = MAX
             if let Some(i) = config.find_component(name) {
                 if !policy.authentication_changed() && same_code(spec, &LIVE[i]) {

@@ -19,6 +19,7 @@ from script_gyr import check, running
 def source(body="", options=""):
     return body + """
 return {
+    authentication = {allow_offline_hooks=true},
     listeners = { entry = "127.0.0.1:0" },
     backends = { lobby = "127.0.0.1:25566" },
     routes = { entry = "lobby" },

@@ -41,9 +41,9 @@ pub async fn status(ctx: &Context, ping: &Ping, patch: &mut presentation.Overrid
     for i in &ORDER {
         let deadline = queue_deadline(i, ipc.STATUS)
         if !requested(i, ipc.STATUS) { continue }
-        let k = match await reserve(i, deadline) { Some(k) => k, None => continue }
+        let k = match await reserve(i, deadline, ipc.STATUS) { Some(k) => k, None => continue }
         let guard = Reservation { slot: k }
-        let f = &mut QUEUE[k]
+        let f = &mut QUEUE[LOCAL_SLOTS]
         ipc.start(f, ipc.CALL)
         ipc.put(f, ipc.STATUS as u8)
         ipc.bytes(f, &config.LISTENERS[ctx.listener].name)
@@ -55,8 +55,8 @@ pub async fn status(ctx: &Context, ping: &Ping, patch: &mut presentation.Overrid
         ipc.wide(f, presentation.visible_count(ping.online) as u64)
         ipc.wide(f, ping.maximum as u64)
         if !await answered(k, deadline) { close(guard); return false }
-        if REQUESTS[k].result.action == ipc.OVERRIDE {
-            let ok = read_patch(&QUEUE[k], patch)
+        if REQUESTS[k].action == ipc.OVERRIDE {
+            let ok = read_patch(&QUEUE[response_frame(k)], patch)
             close(guard)
             return ok
         }
@@ -93,10 +93,10 @@ pub async fn suggest(ctx: &Context, result: &mut config.Suggestions) {
     if cmd.info.suggest != config.Suggest.Dynamic { return }
     if cmd.info.permission.len() > 0 && !permissions.has(ctx.name, &cmd.info.permission, server(players.SLOTS[ctx.slot].backend)) { return }
     let deadline = queue_deadline(cmd.owner, ipc.SUGGEST)
-    let k = match await reserve(cmd.owner, deadline) { Some(k) => k, None => return }
+    let k = match await reserve(cmd.owner, deadline, ipc.SUGGEST) { Some(k) => k, None => return }
     let guard = Reservation { slot: k }
-    header(&mut QUEUE[k], ctx, &cmd.canonical)
+    header(&mut QUEUE[LOCAL_SLOTS], ctx, &cmd.canonical)
     if !await answered(k, deadline) { close(guard); return }
-    if REQUESTS[k].result.action == ipc.CHOICES && !read_choices(&QUEUE[k], result) { result.values.clear(); result.tips.clear() }
+    if REQUESTS[k].action == ipc.CHOICES && !read_choices(&QUEUE[response_frame(k)], result) { result.values.clear(); result.tips.clear() }
     close(guard)
 }

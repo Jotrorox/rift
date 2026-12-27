@@ -14,7 +14,7 @@ fn batchable(item: &[u8]) -> bool {
     if item.len() == 0 { return false }
     if item[0] == SHARED {
         return item.len() > ENVELOPE && item[1] != 0 &&
-            item[ENVELOPE - 1] >= PLAYER_RECORD && item[ENVELOPE - 1] <= TEMPLATE_INSTALL
+            item[ENVELOPE - 1] >= PLAYER_RECORD && item[ENVELOPE - 1] <= REGISTRY
     }
     // Stream opcode 10 is an append. Its reply is a sequence number.
     item[0] == STREAM && item.len() > STREAM_HEADER && item[9] != 0 && item[STREAM_HEADER] == 10
@@ -34,12 +34,12 @@ fn batch_end(data: &[u8], offsets: &[usize], first: usize, total: usize) -> usiz
 }
 
 fn propose_staged(node: &mut raft.Node, data: &[u8], offsets: &[usize], first: usize, end: usize) -> u64 {
-    if end == first + 1 { return raft.propose(node, &data[offsets[first]..offsets[end]]).unwrap_or(0) }
+    if end == first + 1 { return submit_log(node, &data[offsets[first]..offsets[end]]).unwrap_or(0) }
     var packet: [u8; >..] = []
     packet.push(BATCHED)
     packet.push((end - first) as u8)
     for i in first..end { bus.put_string(&mut packet, &data[offsets[i]..offsets[i + 1]]) }
-    raft.propose(node, &packet).unwrap_or(0)
+    submit_log(node, &packet).unwrap_or(0)
 }
 
 fn apply_batch(r: &mut bytes.Reader) -> Result<(), bytes.Error> {

@@ -284,7 +284,7 @@ fn bungee_lookups_use_canonical_names_and_exact_packet_sizes() {
     assert(!bungee_request(alice, "ConnectOther", "bob", "games", "", &mut out))
     var body: [u8; >..] = []
     match players.take(bob, &mut body) {
-        Some(players.Action.Move(k)) => assert(k == 1),
+        Some(players.Action.Move(k, cause)) => assert(k == 1 && cause == players.Cause.BungeeCord),
         _ => assert(false),
     }
     players.release(bob)

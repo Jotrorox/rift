@@ -35,12 +35,22 @@ fn setup_network(instance: &mut wasi.Instance) -> Result<(), wasm.Error> {
 }
 
 fn outbound(p: &mut rift.Plugin, app: &wasi.App, id: u32) -> Result<wasi.Step, wasm.Error> {
-    let (method, url) = match route(id) { Some(pair) => pair, None => return Err(wasm.Error.Signature) }
     let req = wasi.http_exchange(&p.instance)?
+    var url: [u8; >..] = []
+    url.extend(req.scheme)
+    url.extend("://")
+    url.extend(req.authority)
+    url.extend(req.path)
     ipc.start(&mut OUT, ipc.SERVICE)
     ipc.put(&mut OUT, ipc.OUTBOUND_HTTP)
-    ipc.bytes(&mut OUT, method)
-    ipc.bytes(&mut OUT, url)
+    if UNRESTRICTED {
+        ipc.bytes(&mut OUT, req.method)
+        ipc.bytes(&mut OUT, &url)
+    } else {
+        let (verb, exact_url) = match route(id) { Some(pair) => pair, None => return Err(wasm.Error.Signature) }
+        ipc.bytes(&mut OUT, verb)
+        ipc.bytes(&mut OUT, exact_url)
+    }
     var index: usize = 0
     while let Some(header) = wasi.request_field(&req, false, index) {
         ipc.bytes(&mut OUT, header.name)
@@ -67,8 +77,5 @@ fn outbound(p: &mut rift.Plugin, app: &wasi.App, id: u32) -> Result<wasi.Step, w
         }
     }
     if !ipc.done(&IN, &r) { return Err(wasm.Error.Signature) }
-    // A provider grant is single-use. Replenish the consumed route, keeping
-    // limits on total HTTP messages, bytes and host callbacks in force.
-    grant_route(&mut p.instance, id)?
     rift.http_resume(p, app, if ok { code as u16 } else { 502 }, &fields, &trailers, body)
 }

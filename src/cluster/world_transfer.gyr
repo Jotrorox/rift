@@ -55,7 +55,7 @@ fn world_message(peer: usize, packet: &[u8]) -> u16 {
     let name_end = WORLD_PART_HEADER + packet[1] as usize
     let path_end = name_end + bytes.get_u16be(packet, 2) as usize
     if path_end > packet.len() || path_end - name_end > 1023 { return 400 }
-    let i = config.backend(&packet[WORLD_PART_HEADER..name_end]).unwrap_or(config.NONE)
+    let i = config.backend_slot(&packet[WORLD_PART_HEADER..name_end]).unwrap_or(config.NONE)
     if i >= GAMES || !receiving_world(i, peer, ticket) { return 403 }
     var digest: [u8; 32] = [0; 32]
     for j in 0..32 { digest[j] = packet[28 + j] }

@@ -21,6 +21,12 @@ fn take_pages() -> mem.Rows<Stored> {
 fn reserve(i: usize) -> bool {
     if i >= CAPACITY { return false }
     if i < COUNT || i % PAGE != 0 { return true }
+    // Reserve both parts before persistently assigning this SQL slot.
+    // If either mapping fails, COUNT and the committed indexes stay put.
+    var links = take_links()
+    let indexed = mem.try_reserve(&mut links, PAGE).is_ok()
+    LINKS = Some(links)
+    if !indexed { return false }
     var rows = take_pages()
     let k = i / PAGE
     var ok = true
@@ -69,7 +75,7 @@ pub fn record_at(i: usize) -> Record {
     r.uuid = row.uuid
     r.first_seen = row.first
     r.last_seen = row.last
-    r.stamp = LINKS[i].stamp
+    r.stamp = index_at(i).stamp
     r.name.extend(&row.name[0..row.name_len as usize])
     r.last_ip.extend(&row.ip[0..row.ip_len as usize])
     r.last_server.extend(&row.server[0..row.server_len as usize])
@@ -79,6 +85,7 @@ pub fn record_at(i: usize) -> Record {
 
 fn clear_directory() {
     let _ = mem.release_rows(take_pages())
+    let _ = mem.release(take_links())
     HEADS = [0; BUCKETS]
     NAMES = [0; BUCKETS]
     COUNT = 0

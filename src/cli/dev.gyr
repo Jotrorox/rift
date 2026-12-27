@@ -1,0 +1,257 @@
+// The development launcher goes through the normal configuration path so a
+// plugin sees the same permissions, broker and operator API as a deployment.
+use admin
+use bus
+use config
+use control
+use encoding.hex
+use fmt
+use os
+use os.clock
+use os.dir
+use os.env
+use os.file
+use os.path
+use os.socket
+use os.stdio
+use os.sys
+use os.temp
+use str
+use tls
+use wire
+
+static var SESSION: [u8; ..960] = []
+static var GENERATED: [bool; 3] = [false; 3]
+static VARIABLES: [&[u8]; 3] = ["RIFT_DEV_TOKEN", "RIFT_ADMIN_TOKEN", "RIFT_WEB_TOKEN"]
+
+pub fn exit(code: i32) -> never {
+    if SESSION.len() > 0 && dir.remove_all(&SESSION).is_err() {
+        fmt.eprintln("rift: warning: remove development credentials in {} manually", &SESSION)
+    }
+    os.exit(code)
+}
+
+struct Options {
+    listen: socket.SocketAddr,
+    backend: socket.SocketAddr,
+    server: [u8; ..32],
+    broker: socket.SocketAddr,
+    admin_addr: socket.SocketAddr,
+    web: Option<socket.SocketAddr>,
+    directory: [u8; ..1024],
+}
+
+fn dev_address(arg: &[u8], local: bool) -> socket.SocketAddr {
+    let a = match config.address(arg) {
+        Some(a) => a,
+        None => fail("expected a HOST:PORT address for rift dev"),
+    }
+    if local && !config.loopback(a.ip) { fail("development operator services must bind to loopback") }
+    a
+}
+
+fn dev_options() -> Options {
+    var opts = Options {
+        listen: dev_address("127.0.0.1:25565", false),
+        backend: dev_address("127.0.0.1:25566", false),
+        server: [],
+        broker: dev_address("127.0.0.1:7443", false),
+        admin_addr: dev_address("127.0.0.1:9091", true),
+        web: Some(dev_address("127.0.0.1:8080", true)),
+        directory: [],
+    }
+    let names: [&[u8]; 7] = ["--listen", "--backend", "--server", "--bus", "--admin", "--web", "--dir"]
+    var seen: [bool; 7] = [false; 7]
+    var i: usize = 2
+    while i < env.count() {
+        let key = argument(i)
+        if str.eq(&key, "-h") || str.eq(&key, "--help") {
+            stdio.out("Usage: rift dev [--listen 127.0.0.1:25565] [--backend 127.0.0.1:25566] [--server dev]\n")
+            stdio.out("    [--bus 127.0.0.1:7443] [--admin 127.0.0.1:9091] [--web 127.0.0.1:8080|off] [--dir rift-dev]\n")
+            stdio.out("Starts an offline proxy with in-memory permissions and a temporary TLS broker.\n")
+            stdio.out("Prints client instructions and generates missing RIFT_DEV_TOKEN, RIFT_ADMIN_TOKEN and RIFT_WEB_TOKEN values.\n")
+            os.exit(0)
+        }
+        var k: usize = 0
+        while k < names.len() && !str.eq(names[k], &key) { k += 1 }
+        if k == names.len() || seen[k] { fail("unknown or repeated development option, see 'rift dev --help'") }
+        seen[k] = true
+        let value = filename(i + 1)
+        match k {
+            0 => { opts.listen = dev_address(&value, false) }
+            1 => { opts.backend = dev_address(&value, false) }
+            2 => {
+                if value.len() > 32 || !str.is_alnum(value[0]) || !bus.valid_name(&value) {
+                    fail("invalid development server name")
+                }
+                opts.server.extend(&value)
+            }
+            3 => { opts.broker = dev_address(&value, false) }
+            4 => { opts.admin_addr = dev_address(&value, true) }
+            5 => { opts.web = if str.eq(&value, "off") { None } else { Some(dev_address(&value, true)) } }
+            _ => { opts.directory = value }
+        }
+        i += 2
+    }
+    if opts.server.len() == 0 { opts.server.extend("dev") }
+    if opts.directory.len() == 0 { opts.directory.extend("rift-dev") }
+    opts
+}
+
+// Always reserve a fresh private directory. Neither cleanup nor certificate
+// generation touches existing files in an operator-supplied directory.
+fn dev_directory(parent: &[u8]) -> bool {
+    var absolute: [u8; >..] = []
+    var scratch: [u8; >..] = []
+    if dir.create_all(parent).is_err() || path.canonicalize(&mut absolute, parent).is_err() ||
+        absolute.len() > 880 || temp.create_dir_in(&absolute, "session-", &mut scratch).is_err() { return false }
+    SESSION.extend(&scratch)
+    true
+}
+
+fn dev_path(name: &[u8]) -> [u8; ..1024] {
+    var result: [u8; ..1024] = []
+    result.extend(&SESSION)
+    result.push(b'/')
+    result.extend(name)
+    result
+}
+
+fn save(name: &[u8], bytes: &[u8]) -> bool {
+    file.write_atomic_mode(&dev_path(name), bytes, 0x180).is_ok()
+}
+
+// The CA signing key stays in memory. The broker reads a separate leaf key.
+async fn certificates() -> Result<bool, tls.Error> {
+    let ca = await tls.generate_p256()?
+    let now = (clock.realtime_ns() / 1000000000) as i64
+    let params = tls.CertificateParams {
+        common_name: "Rift development CA", dns: &[], ips: &[],
+        not_before: now - 300, not_after: now + 2592000,
+        ca: true, server: false, client: false,
+    }
+    var der: [u8; 2048] = [0; 2048]
+    var pem: [u8; 4096] = [0; 4096]
+    let n = await tls.issue_p256(&params, &ca.public, &ca, None, &mut der)?
+    let m = tls.certificate_pem(&der[0..n], &mut pem)?
+    if !save("ca.pem", &pem[0..m]) { return Ok(false) }
+    let issuer = match tls.x509_parse(&der[0..n]) { Some(c) => c, None => return Ok(false) }
+    let key = await tls.generate_p256()?
+    let names: [&[u8]; 1] = ["localhost"]
+    let v4: [u8; 4] = [127, 0, 0, 1]
+    let v6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let ips: [&[u8]; 2] = [&v4, &v6]
+    let leaf = tls.CertificateParams {
+        common_name: "localhost", dns: &names, ips: &ips,
+        not_before: params.not_before, not_after: params.not_after,
+        ca: false, server: true, client: false,
+    }
+    var cert: [u8; 2048] = [0; 2048]
+    let size = await tls.issue_p256(&leaf, &key.public, &ca, Some(&issuer), &mut cert)?
+    let out = tls.certificate_pem(&cert[0..size], &mut pem)?
+    if !save("server.pem", &pem[0..out]) { return Ok(false) }
+    let pk = tls.p256_pkcs8(&key, &mut cert)?
+    let written = tls.pkcs8_pem(&cert[0..pk], &mut pem)?
+    Ok(save("key.pem", &pem[0..written]))
+}
+
+fn secret(i: usize) -> bool {
+    let name = VARIABLES[i]
+    var data: [u8; 1025] = [0; 1025]
+    if let Some(n) = env.get(name, &mut data) {
+        if n < 32 || n > 1024 { return false }
+        for b in &data[0..n] { if b <= 32 || b > 126 { return false } }
+        return true
+    }
+    var random: [u8; 32] = [0; 32]
+    if sys.try_random(&mut random).is_err() || hex.encode(&random, &mut data).is_err() { return false }
+    GENERATED[i] = true
+    env.set(name, &data[0..64]).is_ok()
+}
+
+fn distinct(i: usize) -> bool {
+    var current: [u8; 1024] = [0; 1024]
+    let n = env.get(VARIABLES[i], &mut current).unwrap_or(0)
+    for j in 0..i {
+        var prior: [u8; 1024] = [0; 1024]
+        let size = env.get(VARIABLES[j], &mut prior).unwrap_or(0)
+        if str.eq(&current[0..n], &prior[0..size]) { return false }
+    }
+    true
+}
+
+fn write_config(opts: &Options) -> bool {
+    var web: [u8; ..128] = []
+    if let Some(a) = opts.web {
+        web.extend(fmt.text(n = 128, "{{listen=\"{}\"}}", a).bytes())
+    } else { web.extend("false") }
+    // Addresses have been parsed and the server name is an ASCII identifier.
+    // No directory paths, arbitrary option strings or secrets enter the Lua.
+    var lua: [u8; >..] = []
+    lua.extend("return {\n")
+    fmt.push(&mut lua, "  listeners = {{ public = \"{}\" }},\n", opts.listen)
+    fmt.push(&mut lua, "  backends = {{ [\"{}\"] = \"{}\" }},\n", &opts.server, opts.backend)
+    fmt.push(&mut lua, "  routes = {{ public = \"{}\" }},\n", &opts.server)
+    fmt.push(&mut lua, "  admin = {{ listen = \"{}\" }}, web = {},\n", opts.admin_addr, &web)
+    lua.extend("  messaging = {\n")
+    fmt.push(&mut lua, "    listen = \"{}\",\n", opts.broker)
+    lua.extend("    certificate = \"server.pem\", private_key = \"key.pem\", ca = \"ca.pem\",\n")
+    lua.extend("    principals = {{\n")
+    fmt.push(&mut lua, "      name = \"server.{}\", token_env = \"RIFT_DEV_TOKEN\", preset = \"backend\",\n", &opts.server)
+    lua.extend("      control = true, players = true, publish = {\"rift.players.*\", \"rift.control.*\"}\n")
+    lua.extend("    }}\n  }\n}\n")
+    save("rift.lua", &lua)
+}
+
+pub async fn development(args: &mut Arguments) -> bool {
+    let opts = dev_options()
+    if !env.has("RIFT_LOG_LEVEL") { let _ = env.set("RIFT_LOG_LEVEL", "debug") }
+    for i in 0..VARIABLES.len() {
+        if i == 2 && opts.web.is_none() { continue }
+        if !secret(i) {
+            fmt.eprintln("rift: error: {} must contain 32 to 1024 printable non-space ASCII bytes", VARIABLES[i])
+            return false
+        }
+        if !distinct(i) {
+            fmt.eprintln("rift: error: use distinct development, admin and web tokens")
+            return false
+        }
+    }
+    if !dev_directory(&opts.directory) || !(await certificates()).unwrap_or(false) || !write_config(&opts) {
+        fmt.eprintln("rift: error: could not prepare private development configuration and certificates under {}", &opts.directory)
+        return false
+    }
+    args.path = dev_path("rift.lua")
+    true
+}
+
+fn instruction(i: usize) {
+    let name = VARIABLES[i]
+    if GENERATED[i] {
+        var data: [u8; 64] = [0; 64]
+        let n = env.get(name, &mut data).unwrap_or(0)
+        fmt.println("rift dev: export {}={}", name, &data[0..n])
+    } else {
+        fmt.println("rift dev: using the supplied {} value", name)
+    }
+}
+
+// Report the actual endpoints, including ephemeral ports, only after all
+// requested services have started successfully.
+pub fn dev_ready() {
+    let backend = &config.BACKENDS[0]
+    let ca = dev_path("ca.pem")
+    var escaped: [u8; >..] = []
+    wire.put_escaped(&mut escaped, &ca)
+    fmt.println("rift dev: temporary proxy with in-memory permissions")
+    fmt.println("rift dev: players connect to {}, backend {} is {} (offline mode)", control.BOUND[0].unwrap(), &backend.name, backend.addr)
+    fmt.println("rift dev: backend plugins connect to {} as server.{}", bus.instance_address(), &backend.name)
+    instruction(0)
+    fmt.println("rift dev: plugin configuration: {{\"address\":\"{}\",\"server_name\":\"localhost\",\"ca\":\"{}\",\"token_env\":\"RIFT_DEV_TOKEN\",\"server\":\"{}\"}}", bus.instance_address(), &escaped, &backend.name)
+    instruction(1)
+    fmt.println("rift dev: edit permissions with: rift admin --address {} perms help", admin.operator_bound(false).unwrap())
+    if let Some(a) = admin.operator_bound(true) {
+        instruction(2)
+        fmt.println("rift dev: open http://{}/ and log in with RIFT_WEB_TOKEN", a)
+    }
+}

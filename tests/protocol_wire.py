@@ -129,7 +129,7 @@ def check(binary):
         # Every deliberate backend close is a structured failure. A pipe
         # read only at startup would fill and block the proxy mid-session.
         log = Path(raw) / "proxy.log"
-        command = [str(binary), "127.0.0.1:0", f"127.0.0.1:{backend.getsockname()[1]}", "--translation", "off"]
+        command = [str(binary), "127.0.0.1:0", f"127.0.0.1:{backend.getsockname()[1]}", "--translation", "off", "--backend-status"]
         with process(command, log.parent, log.name) as proxy:
             def listener():
                 return re.search(r"rift: listening on 127\.0\.0\.1:(\d+)", log.read_text())

@@ -9,16 +9,41 @@ use str
 
 const MAX_MOVES: usize = 20
 
-fn utilization(report: managed.HostUsage) -> usize {
-    if report.memory_limit_mb == 0 { return 0 }
-    (report.allocated_mb * 100 + report.memory_limit_mb / 2) / report.memory_limit_mb
+fn measured(u: managed.HostUsage) -> bool {
+    u.resources.memory_total_mb > 0 && u.resources.memory_available_mb != managed.UNKNOWN
+}
+
+fn memory_known(u: managed.HostUsage) -> bool { u.memory_limit_mb > 0 || measured(u) }
+
+fn utilization(u: managed.HostUsage) -> usize {
+    var used: usize = 0
+    if u.memory_limit_mb != 0 { used = (u.allocated_mb * 100 + u.memory_limit_mb / 2) / u.memory_limit_mb }
+    if !measured(u) { return used }
+    let total = u.resources.memory_total_mb
+    let physical = total - u.resources.memory_available_mb
+    used.max((physical * 100 + total / 2) / total)
+}
+
+// Simulate the full reservation on both ledgers. Releasing a reservation
+// cannot make more physical RAM available than the machine contains.
+fn release_slot(u: &mut managed.HostUsage, mb: usize) {
+    u.instances -= 1
+    u.allocated_mb -= mb
+    let r = &mut u.resources
+    if r.memory_available_mb != managed.UNKNOWN { r.memory_available_mb = (r.memory_available_mb + mb).min(r.memory_total_mb) }
+}
+
+fn acquire_slot(u: &mut managed.HostUsage, mb: usize) {
+    u.instances += 1
+    u.allocated_mb += mb
+    if u.resources.memory_available_mb != managed.UNKNOWN { u.resources.memory_available_mb -= mb }
 }
 
 fn spread(hosts: &[managed.HostUsage; HOST_COUNT]) -> usize {
     var low: usize = 100
     var high: usize = 0
     for p in 0..HOST_COUNT {
-        if hosts[p].memory_limit_mb == 0 || !known_host(p) || !host_online(p) { continue }
+        if !memory_known(hosts[p]) || !known_host(p) || !host_online(p) { continue }
         let pct = utilization(hosts[p])
         low = low.min(pct)
         high = high.max(pct)
@@ -27,8 +52,8 @@ fn spread(hosts: &[managed.HostUsage; HOST_COUNT]) -> usize {
 }
 
 fn host_usage_snapshot() -> [managed.HostUsage; HOST_COUNT] {
-    var usage = [EMPTY_MACHINE.report; HOST_COUNT]
-    for peer in 0..HOST_COUNT { usage[peer] = MACHINES[peer].report }
+    var usage = [managed.UNBOUNDED; HOST_COUNT]
+    for peer in 0..HOST_COUNT { usage[peer] = MACHINES[peer].report.unwrap_or(managed.UNBOUNDED) }
     usage
 }
 
@@ -49,8 +74,7 @@ fn destination(i: usize, host: usize, usage: managed.HostUsage, locked: &[bool; 
     let slot = &m.slots[i]
     let required = PERSISTENT_SLOT | managed.MAY_CONTROL | STANDBY_SLOT
     if m.schedule != managed.AVAILABLE || slot.flags & required != required || slot.mb == 0 ||
-        usage.instance_limit != 0 && usage.instances >= usage.instance_limit ||
-        usage.memory_limit_mb != 0 && usage.allocated_mb + slot.mb > usage.memory_limit_mb { return None }
+        !managed.matches_node(i, host_name(host), &m.labels) || !managed.room_on_host(usage, slot.mb) { return None }
     if managed.group_name(i).len() == 0 {
         for j in 0..config.NBACKENDS {
             if j != i && config.BACKENDS[j].addr.port == config.BACKENDS[i].addr.port &&
@@ -80,25 +104,34 @@ fn plan_moves(hosts: &mut [managed.HostUsage; HOST_COUNT], limit: usize, out: &m
         var replacement = config.NONE
         var source = HERE
         var target = HERE
+        var busiest: usize = 0
         var score: usize = 0
         for i in 0..config.NBACKENDS {
             if locked[i] || !managed.distributed(i) { continue }
             let p = match host_id(managed.service_owner(i)) { Some(p) => p, None => continue }
             let old = hosts[p]
-            if !movable_slot(i, p) || old.memory_limit_mb == 0 || old.instances == 0 { continue }
+            if !movable_slot(i, p) || !memory_known(old) || old.instances == 0 { continue }
             let cost = MACHINES[p].slots[i].mb
             if cost == 0 || cost > old.allocated_mb { continue }
             let busy = utilization(old)
+            if busy < busiest { continue }
             var released = old
-            released.allocated_mb -= cost
+            release_slot(&mut released, cost)
             for q in 0..HOST_COUNT {
                 let mut_dest = hosts[q]
-                if q == p || mut_dest.memory_limit_mb == 0 || utilization(mut_dest) >= busy { continue }
+                let light = utilization(mut_dest)
+                if q == p || !memory_known(mut_dest) || light >= busy { continue }
                 let j = match destination(i, q, mut_dest, &locked) { Some(j) => j, None => continue }
                 var added = mut_dest
-                added.allocated_mb += MACHINES[q].slots[i].mb
-                let after = utilization(released).max(utilization(added))
-                if after >= busy || busy - after <= score { continue }
+                acquire_slot(&mut added, MACHINES[q].slots[i].mb)
+                let left = utilization(released)
+                let right = utilization(added)
+                let after = left.max(right)
+                // A large game and unequal budgets can reverse the imbalance.
+                // Keep only moves that narrow the gap between the pair.
+                if after >= busy || after - left.min(right) >= busy - light { continue }
+                if busy == busiest && busy - after <= score { continue }
+                busiest = busy
                 score = busy - after
                 best = i
                 replacement = j
@@ -108,14 +141,12 @@ fn plan_moves(hosts: &mut [managed.HostUsage; HOST_COUNT], limit: usize, out: &m
         }
         if best == config.NONE { break }
         let mb = MACHINES[source].slots[best].mb
-        hosts[source].allocated_mb -= mb
-        hosts[source].instances -= 1
-        hosts[target].allocated_mb += MACHINES[target].slots[best].mb
-        hosts[target].instances += 1
+        release_slot(&mut hosts[source], mb)
+        acquire_slot(&mut hosts[target], MACHINES[target].slots[best].mb)
         locked[best] = true
         locked[replacement] = true
         if n > 0 { out.push(b',') }
-        let name = &config.BACKENDS[best].name
+        let name = managed.instance_name(best)
         fmt.push(out, "{{\"server\":\"{}\",\"group\":\"{}\",\"from\":\"{}\",\"to\":\"{}\",",
             name, &managed.group_name(best), host_name(source), host_name(target))
         fmt.push(out, "\"memory_mb\":{},\"players\":{},\"command\":\"rift admin move {} {}\"}}",
@@ -148,10 +179,10 @@ fn plan_nodes(plan: bool, args: &[u8], out: &mut [u8; >..]) -> bool {
     out.extend("],\"notes\":[")
     comma = false
     for p in 0..HOST_COUNT {
-        if !known_host(p) || host_online(p) && hosts[p].memory_limit_mb > 0 { continue }
+        if !known_host(p) || host_online(p) && memory_known(hosts[p]) && !managed.low_disk(hosts[p]) { continue }
         if comma { out.push(b',') }
         comma = true
-        fmt.push(out, "\"{} {}\"", host_name(p), if host_online(p) { "has no memory budget" } else { "is offline" })
+        fmt.push(out, "\"{} {}\"", host_name(p), if !host_online(p) { "is offline" } else if managed.low_disk(hosts[p]) { "is below min_free_disk_mb" } else { "has no memory budget or measurement" })
     }
     if plan && spread(&hosts) > limit {
         if comma { out.push(b',') }

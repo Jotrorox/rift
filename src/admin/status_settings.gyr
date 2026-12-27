@@ -1,0 +1,213 @@
+// Status presentation is staged with the listener configuration. A failed
+// reload must keep the previous disclosure policy, CORS allowlist and labels.
+use config
+use lua
+use lua.HostValue
+use managed
+use str
+use str.utf8
+
+struct PageLink { label: [u8; ..320], href: [u8; ..2048] }
+struct PageBackend { hidden: bool, display: [u8; ..256] }
+struct StatusPage {
+    details: bool, operator: bool, enabled: bool,
+    backends: [PageBackend; config.MAX_BACKENDS],
+    cors: [[u8; ..300]; ..32],
+    title: [u8; ..320], notice: [u8; ..2000], accent: [u8; ..7],
+    interval: usize, panels: [bool; 4], links: [PageLink; ..8],
+}
+static PANELS: [&[u8]; 4] = ["summary", "backends", "listeners", "metrics"]
+const DEFAULT_PAGE: StatusPage = StatusPage {
+    details: false, operator: false, enabled: true,
+    backends: [PageBackend { hidden: false, display: [] }; config.MAX_BACKENDS],
+    cors: [], title: [], notice: [], accent: [], interval: 5000,
+    panels: [true; 4], links: [],
+}
+static var PAGE: StatusPage = DEFAULT_PAGE
+static var NEXT_PAGE: StatusPage = DEFAULT_PAGE
+
+fn page_text(value: &[u8], limit: usize) -> bool {
+    if str.trim(value).len() == 0 || utf8.count(value).unwrap_or(limit + 1) > limit { return false }
+    for c in value { if c < 32 || c == 127 { return false } }
+    true
+}
+
+// Only absolute HTTP(S) links and paths on this origin are navigation
+// targets. In URLs a backslash can introduce a second authority.
+fn page_url(value: &[u8], origin: bool) -> bool {
+    if value.len() == 0 || !utf8.valid(value) { return false }
+    for c in value { if c <= 32 || c == 127 || c == b'\\' || c == b'<' || c == b'>' || c == b'"' { return false } }
+    if !origin && value[0] == b'/' { return !str.starts_with(value, "//") }
+    let start: usize = if str.starts_with(value, "https://") { 8 } else if str.starts_with(value, "http://") { 7 } else { return false }
+    var end = start
+    while end < value.len() && value[end] != b'/' && value[end] != b'?' && value[end] != b'#' { end += 1 }
+    if start == end || (origin && end != value.len()) { return false }
+    var pos = start
+    if value[pos] == b'[' {
+        pos += 1
+        while pos < end && (str.is_hex(value[pos]) || value[pos] == b':' || value[pos] == b'.') { pos += 1 }
+        if pos == end || value[pos] != b']' { return false }
+        pos += 1
+        if !config.valid_host(&value[start..pos]) { return false }
+    } else {
+        while pos < end && (str.is_alnum(value[pos]) || value[pos] == b'-' || value[pos] == b'.') { pos += 1 }
+        let host = &value[start..pos]
+        if host.len() > 253 || !config.valid_host(host) { return false }
+        var labels = str.split(host, b'.')
+        while let Some(label) = labels.next() {
+            if label[0] == b'-' || label[label.len() - 1] == b'-' { return false }
+        }
+    }
+    if pos == end { return true }
+    if value[pos] != b':' || pos + 1 == end || end - pos > 6 { return false }
+    for i in pos + 1..end { if !str.is_digit(value[i]) { return false } }
+    let port = str.parse_u32(&value[pos + 1..end]).unwrap_or(0)
+    port > 0 && port <= 65535
+}
+
+fn page_items(m: &mut lua.VM, t: HostValue, max: usize) -> Result<Option<usize>, lua.Error> {
+    var count: usize = 0
+    var last: usize = 0
+    var at = HostValue.Nil
+    while let Some((key, _)) = lua.table_next(m, t, at)? {
+        at = key
+        match key {
+            HostValue.Integer(i) => {
+                if i < 1 || i as usize > max { return Ok(None) }
+                last = last.max(i as usize)
+                count += 1
+            }
+            _ => return Ok(None),
+        }
+    }
+    if count == last { Ok(Some(count)) } else { Ok(None) }
+}
+
+fn page_links(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    if unset(t) { return Ok(true) }
+    let count = match page_items(m, t, 8)? {
+        Some(n) => n,
+        None => return Ok(invalid("status.ui.links must be an array of up to 8 links")),
+    }
+    for i in 0..count {
+        let v = lua.table_get(m, t, HostValue.Integer(i as i64 + 1))?
+        if !fields(m, v, &["label", "href"])? { return Ok(false) }
+        var link = PageLink { label: [], href: [] }
+        let label = lua.get_field(m, v, "label")?
+        let text = lua.value_bytes(m, label)?
+        if !page_text(text, 80) { return Ok(invalid("status.ui.links labels must contain 1 to 80 characters")) }
+        link.label.extend(text)
+        let href = lua.get_field(m, v, "href")?
+        let url = lua.value_bytes(m, href)?
+        if url.len() > 2048 || !page_url(url, false) { return Ok(invalid("status.ui.links href must be an HTTP(S) URL or a local path")) }
+        link.href.extend(url)
+        NEXT_PAGE.links.push(link)
+    }
+    Ok(true)
+}
+
+fn page_ui(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    if let Some(enabled) = flag(t, true) {
+        NEXT_PAGE.enabled = enabled
+        return Ok(true)
+    }
+    NEXT_PAGE.details = true
+    if !fields(m, t, &["enabled", "title", "notice", "accent", "refresh_ms", "panels", "links"])? { return Ok(false) }
+    NEXT_PAGE.enabled = match flag(lua.get_field(m, t, "enabled")?, true) {
+        Some(v) => v,
+        None => return Ok(invalid("status.ui.enabled must be a boolean")),
+    }
+    let title = lua.get_field(m, t, "title")?
+    if !unset(title) {
+        let text = lua.value_bytes(m, title)?
+        if !page_text(text, 80) { return Ok(invalid("status.ui.title must contain 1 to 80 characters")) }
+        NEXT_PAGE.title.clear()
+        NEXT_PAGE.title.extend(text)
+    }
+    let notice = lua.get_field(m, t, "notice")?
+    if !unset(notice) {
+        let text = lua.value_bytes(m, notice)?
+        if !page_text(text, 500) { return Ok(invalid("status.ui.notice must contain 1 to 500 characters")) }
+        NEXT_PAGE.notice.extend(text)
+    }
+    let accent = lua.get_field(m, t, "accent")?
+    if !unset(accent) {
+        let text = lua.value_bytes(m, accent)?
+        if (text.len() != 4 && text.len() != 7) || text[0] != b'#' { return Ok(invalid("status.ui.accent must be #rgb or #rrggbb")) }
+        for i in 1..text.len() { if !str.is_hex(text[i]) { return Ok(invalid("status.ui.accent must be #rgb or #rrggbb")) } }
+        NEXT_PAGE.accent.extend(text)
+    }
+    match lua.get_field(m, t, "refresh_ms")? {
+        HostValue.Nil => {}
+        HostValue.Integer(i) => {
+            if i < 1000 || i > 300000 { return Ok(invalid("status.ui.refresh_ms must be 1000 to 300000")) }
+            NEXT_PAGE.interval = i as usize
+        }
+        _ => return Ok(invalid("status.ui.refresh_ms must be an integer")),
+    }
+    let panels = lua.get_field(m, t, "panels")?
+    if !unset(panels) {
+        if !fields(m, panels, &PANELS)? { return Ok(false) }
+        for i in 0..PANELS.len() {
+            NEXT_PAGE.panels[i] = match flag(lua.get_field(m, panels, PANELS[i])?, true) {
+                Some(v) => v,
+                None => return Ok(invalid("status.ui.panels entries must be booleans")),
+            }
+        }
+    }
+    let links = lua.get_field(m, t, "links")?
+    page_links(m, links)
+}
+
+fn page_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let exposure = lua.get_field(m, t, "exposure")?
+    if !unset(exposure) {
+        let value = lua.value_bytes(m, exposure)?
+        NEXT_PAGE.details = true
+        NEXT_PAGE.operator = str.eq(value, "operator")
+        if !NEXT_PAGE.operator && !str.eq(value, "public") { return Ok(invalid("status.exposure must be public or operator")) }
+    }
+    let names = lua.get_field(m, t, "backends")?
+    if !unset(names) {
+        NEXT_PAGE.details = true
+        var at = HostValue.Nil
+        while let Some((key, value)) = lua.table_next(m, names, at)? {
+            at = key
+            let i = match config.backend_slot(lua.value_bytes(m, key)?) {
+                Some(i) => i,
+                None => return Ok(invalid("status.backends contains an unknown backend")),
+            }
+            if managed.candidate_group_base(i) != i { return Ok(invalid("status.backends must refer to a service group by its group name")) }
+            match value {
+                HostValue.Bool(false) => { NEXT_PAGE.backends[i].hidden = true }
+                _ => {
+                    let display = lua.value_bytes(m, value)?
+                    if !page_text(display, 64) { return Ok(invalid("status.backends needs a display name of 1 to 64 characters or false")) }
+                    NEXT_PAGE.backends[i].display.extend(display)
+                }
+            }
+        }
+    }
+    let cors = lua.get_field(m, t, "cors")?
+    if !unset(cors) {
+        let single = str.eq(lua.value_type(m, cors)?, "string")
+        let count = if single { 1 } else { match page_items(m, cors, 32)? {
+            Some(n) => n,
+            None => return Ok(invalid("status.cors must be a single origin or an array of up to 32 origins")),
+        } }
+        for i in 0..count {
+            let item = if single { cors } else { lua.table_get(m, cors, HostValue.Integer(i as i64 + 1))? }
+            let origin = lua.value_bytes(m, item)?
+            if origin.len() > 300 { return Ok(invalid("status.cors origin is too long")) }
+            var value: [u8; ..300] = []
+            for c in origin { value.push(str.lower(c)) }
+            if !(count == 1 && str.eq(&value, "*")) && !page_url(&value, true) {
+                return Ok(invalid("status.cors entries must be HTTP(S) origins without a path, or a single *"))
+            }
+            NEXT_PAGE.cors.push(value)
+        }
+    }
+    NEXT_PAGE.title.extend("Rift")
+    let ui = lua.get_field(m, t, "ui")?
+    page_ui(m, ui)
+}

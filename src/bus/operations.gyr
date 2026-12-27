@@ -7,7 +7,9 @@ use os.sys
 use quic
 use str
 
-enum ResultCode { More, Done, Denied, Invalid, Full, Empty, Timeout, Slow, Unavailable }
+const PREFIX_BYTES: usize = 2 * SUBJECT + NAME + 16
+
+enum ResultCode { More, Done, Subscribed(usize), Denied, Invalid, Full, Empty, Timeout, Slow, Unavailable }
 
 fn header(buf: &mut [u8], subject: &[u8], reply: &[u8], n: usize) -> usize {
     let len = 9 + subject.len() + reply.len()
@@ -51,19 +53,27 @@ async fn deliveries(s: &mut quic.Stream, i: usize, limit_ms: u32) -> ResultCode 
             if !sent || limit_ms != 0 { return ResultCode.Done }
             continue
         }
-        // A subscriber may finish its sending half. Only a reset, additional
-        // client data, or connection loss cancels a registered subscription.
+        // A subscriber may finish its sending half. Check the reply half
+        // separately so STOP_SENDING cancels even a quiet subscription.
+        // A zero-length write only checks stream state, consuming no credit.
+        if quic.write(s, "").is_err() { return ResultCode.Done }
         match quic.read(s, &mut probe) {
             Ok(0) => {}
             Err(quic.Error.Again) => {}
             _ => return ResultCode.Done,
         }
-        var micros: u64 = 250000
-        if limit_ms > 0 {
-            let now = clock.monotonic_us()
-            if now >= end { return ResultCode.Timeout }
-            micros = micros.min(end - now)
+        if limit_ms == 0 {
+            // Completing an unrelated operation also wakes every task in
+            // this pool. Avoid revisiting the stream mapping on such wakes.
+            let seen = SUBSCRIBER_PROBE
+            while seen == SUBSCRIBER_PROBE && !SUBS[i].slow && SUBS[i].messages.size == 0 {
+                await event.pending()
+            }
+            continue
         }
+        let now = clock.monotonic_us()
+        if now >= end { return ResultCode.Timeout }
+        let micros = (end - now).min(250000)
         select {
             _ = wait_for(i) => {}
             _ = timer.after(micros.us()) => {}
@@ -71,23 +81,22 @@ async fn deliveries(s: &mut quic.Stream, i: usize, limit_ms: u32) -> ResultCode 
     }
 }
 
-async fn subscription(s: &mut quic.Stream, principal: usize, data: &[u8]) -> ResultCode {
+fn subscription(principal: usize, data: &[u8]) -> ResultCode {
     var r = bytes.reader(data)
     let pattern = match read_string(&mut r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
     let queue = match read_string(&mut r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
     let scope = if r.is_done() { 0 } else { r.read_u8().unwrap_or(2) }
-    if scope > 1 || !r.is_done() || !valid_subject(pattern, true) ||
-        (queue.len() > 0 && !valid_name(queue)) { return ResultCode.Invalid }
+    if scope > 1 || !r.is_done() || pattern.len() > LIVE.subjects || !valid_subject(pattern, true) ||
+        !valid_queue(queue) { return ResultCode.Invalid }
     if !can_subscribe(principal_at(principal), pattern) { return ResultCode.Denied }
     var filter = NO_FILTER
     filter.subject.extend(pattern)
     filter.queue.extend(queue)
     filter.local = scope == 1
-    let i = match subscribe(&filter, false, event.me()) { Some(k) => k, None => return ResultCode.Full }
-    var result = ResultCode.Done
-    if await send(s, &OK, deadline()) { result = await deliveries(s, i, 0) }
-    unsubscribe(i)
-    result
+    match subscribe(&filter, false, event.me()) {
+        Some(i) => ResultCode.Subscribed(i),
+        None => ResultCode.Full,
+    }
 }
 
 fn inbox() -> [u8; ..SUBJECT] {
@@ -106,14 +115,19 @@ async fn request(s: &mut quic.Stream, principal: usize, prefix: &[u8], data: &[u
     let timeout = r.read_u32be().unwrap_or(0)
     if timeout == 0 || timeout > 120000 { return ResultCode.Invalid }
     let subject = match read_string(&mut r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
-    if !valid_subject(subject, false) || data.len() - r.position() > LIVE.payload { return ResultCode.Invalid }
+    if subject.len() > LIVE.subjects || !valid_subject(subject, false) || data.len() - r.position() > LIVE.payload { return ResultCode.Invalid }
     let p = principal_at(principal)
     if !can_publish(p, subject, "") { report_refused(p, subject); return ResultCode.Denied }
     var filter = NO_FILTER
     filter.subject = inbox()
     if builtin(subject) {
         let body = &data[r.position()..data.len()]
-        let id = if let Some(row) = remote_request(p, subject, body) {
+        let id = if replicated_edit(subject) {
+            match await confirmed_permission(principal, subject, body, &filter.subject, true, timeout as usize) {
+                Ok(id) => id,
+                Err(code) => return code,
+            }
+        } else if let Some(row) = remote_request(p, subject, body) {
             match await remote_permission(principal, row, subject, body, &filter.subject, true, timeout as usize) {
                 Ok(id) => id,
                 Err(code) => return code,
@@ -121,7 +135,7 @@ async fn request(s: &mut quic.Stream, principal: usize, prefix: &[u8], data: &[u
         } else if str.eq(subject, &LANGUAGE_SERVICE) {
             let response = await language_service(p.name, body)
             store(&filter.subject, "", "", &response)
-        } else { service_message(p, subject, body, &filter.subject) }
+        } else { await service_message(p, subject, body, &filter.subject, true, timeout as usize) }
         if id == 0 { return ResultCode.Full }
         let _ = await send_message(s, id)
         release(id)
@@ -141,19 +155,21 @@ async fn execute(s: &mut quic.Stream, principal: usize, data: &[u8]) -> ResultCo
     let args = &data[1..data.len()]
     // Only the subject fields need ordinary RAM. A large payload stays in
     // the mapped receive buffer until the broker accepts it.
-    var prefix: [u8; ..1024] = []
-    prefix.extend(&args[0..args.len().min(1024)])
+    var prefix: [u8; ..PREFIX_BYTES] = []
+    prefix.extend(&args[0..args.len().min(PREFIX_BYTES)])
     match data[0] {
         4 | 5 => {
             var r = bytes.reader(&prefix)
             let subject = match read_string(&mut r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
             let reply = match read_string(&mut r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
-            if !valid_subject(subject, false) || args.len() - r.position() > LIVE.payload { return ResultCode.Invalid }
+            if subject.len() > LIVE.subjects || reply.len() > LIVE.subjects || !valid_subject(subject, false) || args.len() - r.position() > LIVE.payload { return ResultCode.Invalid }
             let p = principal_at(principal)
             if !can_publish(p, subject, reply) { report_refused(p, subject); return ResultCode.Denied }
             if builtin(subject) {
                 let body = &args[r.position()..args.len()]
-                if let Some(row) = remote_request(p, subject, body) {
+                if reply.len() > 0 && replicated_edit(subject) {
+                    if let Err(code) = await confirmed_permission(principal, subject, body, reply, false, LIVE.io_ms) { return code }
+                } else if let Some(row) = remote_request(p, subject, body) {
                     if let Err(code) = await remote_permission(principal, row, subject, body, reply, false, LIVE.io_ms) { return code }
                 } else if reply.len() == 0 {
                     if str.eq(subject, SERVER_STATE) {
@@ -162,11 +178,11 @@ async fn execute(s: &mut quic.Stream, principal: usize, data: &[u8]) -> ResultCo
                 } else if str.eq(subject, &LANGUAGE_SERVICE) {
                     let response = await language_service(p.name, &args[r.position()..args.len()])
                     if publish_as(reply, &response, "", "").is_none() { return ResultCode.Full }
-                } else if !service_publish(p, subject, &args[r.position()..args.len()], reply) { return ResultCode.Full }
+                } else if await service_message(p, subject, body, reply, false, LIVE.io_ms) == 0 { return ResultCode.Full }
             } else if publish_as(subject, &args[r.position()..args.len()], reply, &p.name).is_none() { return ResultCode.Full }
             if data[0] == 4 { return ResultCode.More }
         }
-        6 => return if args.len() > prefix.len() { ResultCode.Invalid } else { await subscription(s, principal, &prefix) },
+        6 => return if args.len() > prefix.len() { ResultCode.Invalid } else { subscription(principal, &prefix) },
         8 => if args.len() != 0 { return ResultCode.Invalid },
         9 => return await request(s, principal, &prefix, args),
         10 | 12 | 13 | 15 | 16 => return await stream_operation(s, principal, data[0], &prefix, args),

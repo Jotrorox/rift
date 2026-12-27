@@ -67,14 +67,15 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
         for i in 0..USED {
             let sub = &SUBS[i]
             if sub.interest.id == 0 { continue }
+            let filter = filter_at(i)
             if !first { out.push(b',') }
             first = false
             out.extend("{\"subject\":\"")
-            wire.put_escaped(out, &sub.interest.filter.subject)
+            wire.put_escaped(out, &filter.subject)
             out.extend("\",\"queue\":\"")
-            wire.put_escaped(out, &sub.interest.filter.queue)
+            wire.put_escaped(out, &filter.queue)
             out.extend("\",\"scope\":\"")
-            out.extend(if sub.interest.filter.local { "local" } else { "cluster" })
+            out.extend(if filter.local { "local" } else { "cluster" })
             out.extend("\",\"source\":\"")
             out.extend(if sub.script { "lua" } else { "quic" })
             out.extend("\",\"queued\":")

@@ -17,12 +17,13 @@ use os.wake.wait
 use players
 use policy
 use presentation
+use queue
 use stats
 use str.utf8
 use translate
 use wire
 
-enum Flow { Continue, Close, Lost, Kicked, Reconfigure, Reattach, Move(usize, bool) }
+enum Flow { Continue, Close, Lost, Kicked, Reconfigure, Reattach, Move(usize, bool, players.Cause, u64) }
 
 // Bound uninterrupted CPU time even when every socket operation succeeds
 // immediately. A single packet is always translated and queued atomically.
@@ -141,7 +142,7 @@ async fn upstream(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.
         match decision {
             Command.Handled => return Ok(Flow.Continue),
             Command.Reattach => return Ok(Flow.Reattach),
-            Command.Move(to) => return Ok(Flow.Move(to, false)),
+            Command.Move(to, generation) => return Ok(Flow.Move(to, false, players.Cause.Command, generation)),
             Command.Pass => {}
         }
     }
@@ -445,10 +446,14 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
             if mem.len(&b.tx) >= 65536 || mem.len(&c.tx) >= 65536 || players.pending(p.slot) && in_play(p) && !t.configuring { break }
         }
         if processed > 0 { work_us += clock.monotonic_us() - started }
-        if moving(p.slot) {
-            if let Flow.Move(_, _) = result {
+        if let Flow.Move(_, _, cause, _) = result {
+            // The configuration acknowledgement only changes packet IDs.
+            // Keep the pending attempt until its world arrives or fails.
+            if !p.playing || moving(p.slot) {
+                if cause == players.Cause.Queue { queue.failure(p.slot) }
                 result = Flow.Continue
-                if tell(p, c, "server.switching", "A transfer is in progress.").is_err() { return Flow.Close }
+                let message: &[u8] = if p.playing { "A transfer is in progress." } else { "Wait for your world to load before changing servers." }
+                if tell(p, c, "server.switching", message).is_err() { return Flow.Close }
             }
         }
         let sent = match await with_timeout(15.s(), flush(c, b)) {
@@ -464,6 +469,9 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
             if let Flow.Reconfigure = result { return Flow.Close }
             return sent
         }
+        // A modern handover starts configuration. Its first usable world
+        // is committed only once Join Game or Respawn has reached the client.
+        if p.playing && (!p.announced || p.attempt.is_some()) { await report_world(p) }
         if !continuing(result) { return result }
         if completed(p.slot) {
             // A continually writing backend must not block a ready transfer.

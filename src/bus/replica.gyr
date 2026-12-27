@@ -13,6 +13,9 @@ use str
 use time
 
 static var DELIVERY_TERM: u64 = 0
+// Forwarding a stream publish carries both lists of ACL patterns in
+// addition to the complete external operation and principal name.
+const REPLICA_LIMIT: usize = PAYLOAD + PREFIX_BYTES + NAME + 5 + 2 * GRANTS * (SUBJECT + 2)
 
 pub fn candidate_streams() -> bool { NEXT.replicated }
 pub fn replicated_streams() -> bool { LIVE.replicated }
@@ -26,6 +29,7 @@ pub fn restart_stream_epoch() { DELIVERY_TERM = 0 }
 pub fn stream_settings(buf: &mut [u8; >..]) {
     buf.push(if NEXT.replicated { 1 } else { 0 })
     if !NEXT.replicated { return }
+    word(buf, NEXT.subjects as u32)
     var order: [usize; ..STORES] = []
     for i in 0..NEXT.retained.len() { order.push(i) }
     vec.sort(&mut order, fn(a: usize, b: usize) -> bool { str.less(&NEXT.retained[a].name, &NEXT.retained[b].name) })
@@ -77,7 +81,7 @@ fn propose_stream(leader: usize, key: &[u8], p: &Principal, opcode: u8, args: &[
 }
 
 fn replay_stream(data: &[u8], now: u64, check: bool, out: &mut [u8; >..]) -> Result<ResultCode, bytes.Error> {
-    if !LIVE.replicated || data.len() > FRAME_LIMIT { return Err(bytes.Error.Length) }
+    if !LIVE.replicated || data.len() > REPLICA_LIMIT { return Err(bytes.Error.Length) }
     var r = bytes.reader(data)
     let opcode = r.read_u8()?
     let name = read_string(&mut r)?
@@ -93,7 +97,7 @@ fn replay_stream(data: &[u8], now: u64, check: bool, out: &mut [u8; >..]) -> Res
     // or restored command must never advance a local subscriber.
     var stream = bytes.reader(args)
     if str.eq(read_string(&mut stream)?, CHANGES) { return Err(bytes.Error.Tag) }
-    Ok(stream_command(&p, opcode, &args[0..args.len().min(1024)], args, now, check, out))
+    Ok(stream_command(&p, opcode, &args[0..args.len().min(PREFIX_BYTES)], args, now, check, out))
 }
 
 pub fn valid_stream_request(data: &[u8]) -> bool {

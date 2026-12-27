@@ -3,7 +3,6 @@ use fmt
 use ids
 use lua
 use lua.HostValue
-use os.env
 use permissions
 use players
 use proxyproto
@@ -119,12 +118,20 @@ fn backends(m: &mut lua.VM, list: HostValue, out: &mut [usize; ..config.MAX_BACK
 fn authentication(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
     let auth = lua.get_field(m, root, "authentication")?
     if !nil(auth) {
-        if !fields(m, auth, "authentication", "online_mode timeout_ms signed_chat")? { return Ok(false) }
+        if !fields(m, auth, "authentication", "online_mode timeout_ms signed_chat allow_offline_hooks")? { return Ok(false) }
         NEXT.online = flag(m, auth, "online_mode", false)?
+        NEXT.offline_hooks = flag(m, auth, "allow_offline_hooks", false)?
+        if NEXT.offline_hooks {
+            for i in 0..config.NLISTENERS {
+                if !config.loopback(config.LISTENERS[i].addr.ip) {
+                    return Ok(bad("allow_offline_hooks requires loopback game listeners"))
+                }
+            }
+        }
         NEXT.signed_chat = flag(m, auth, "signed_chat", true)?
         NEXT.auth_ms = number(m, auth, "timeout_ms", 10000, 100, 120000)?
     }
-    if config.REVISION > 0 && CURRENT.online != NEXT.online {
+    if config.REVISION > 0 && CURRENT.online != NEXT.online && !config.require_restart(config.RESTART_AUTH) {
         return Ok(bad("changing online_mode requires a restart"))
     }
     let forwarding = lua.get_field(m, root, "forwarding")?
@@ -141,8 +148,9 @@ fn authentication(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
                 return Ok(bad("invalid forwarding.secret_env name"))
             }
             var buf: [u8; 1025] = [0; 1025]
-            let n = env.get(name, &mut buf).unwrap_or(0)
+            let n = config.credential(name, &mut buf).unwrap_or(0)
             if n == 0 || n > 1024 { return Ok(bad("the forwarding secret must contain 1 to 1024 bytes")) }
+            for b in &buf[0..n] { if b < 32 || b == 127 { return Ok(bad("control character in forwarding secret")) } }
             if let Mode.BungeeGuard = NEXT.forwarding {
                 if !utf8.valid(&buf[0..n]) { return Ok(bad("a BungeeGuard token must be UTF-8")) }
             }
@@ -172,19 +180,31 @@ fn limits(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     let l = lua.get_field(m, t, "limits")?
     if !nil(l) {
         if !fields(m, l, "limits", "max_connections max_connections_per_address max_players handshake_timeout_ms connect_timeout_ms idle_timeout_ms buffer_size")? { return Ok(false) }
-        NEXT.max_connections = number(m, l, "max_connections", CONNECTIONS, 1, CONNECTIONS)?
+        NEXT.max_connections = number(m, l, "max_connections", DEFAULT_CONNECTIONS, 1, CONNECTIONS)?
         NEXT.per_address = number(m, l, "max_connections_per_address", 256, 1, CONNECTIONS)?
-        NEXT.max_players = number(m, l, "max_players", CONNECTIONS, 1, CONNECTIONS)?
+        NEXT.max_players = number(m, l, "max_players", DEFAULT_CONNECTIONS, 1, CONNECTIONS)?
         NEXT.handshake_ms = number(m, l, "handshake_timeout_ms", 5000, 100, 120000)?
         NEXT.connect_ms = number(m, l, "connect_timeout_ms", 5000, 10, 120000)?
         NEXT.idle_ms = number(m, l, "idle_timeout_ms", 0, 0, 3600000)?
         NEXT.buffer_size = number(m, l, "buffer_size", 32768, 1024, 1048576)?
     }
     let r = lua.get_field(m, t, "rate_limit")?
+    NEXT.automatic_rate = nil(r)
     if !rate(m, r, &mut NEXT.rate)? { return Ok(false) }
     let logins = lua.get_field(m, t, "login_rate_limit")?
     if !rate(m, logins, &mut NEXT.logins)? { return Ok(false) }
     NEXT.maintenance = flag(m, t, "maintenance", false)?
+    let bypass = lua.get_field(m, t, "maintenance_permission")?
+    if !nil(bypass) {
+        let node = match lua.value_bytes(m, bypass) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(bad("maintenance_permission must be a permission name")),
+        }
+        if !permissions.valid_node(node) || str.find(node, b'*').is_some() {
+            return Ok(bad("maintenance_permission must name a single permission"))
+        }
+        NEXT.maintenance_permission.extend(node)
+    }
     NEXT.shutdown_ms = number(m, t, "shutdown_timeout_ms", 30000, 0, 3600000)?
     let shutdown = lua.get_field(m, t, "shutdown")?
     if !nil(shutdown) {
@@ -353,7 +373,7 @@ fn versions(m: &mut lua.VM, t: HostValue, groups: &[usize], seats: usize) -> Res
         if let HostValue.Bool(b) = spec { NEXT.translation = b } else {
             if !fields(m, spec, "translation", "enabled detect clients")? { return Ok(false) }
             NEXT.translation = flag(m, spec, "enabled", true)?
-            NEXT.detect = flag(m, spec, "detect", false)?
+            NEXT.detect = flag(m, spec, "detect", true)?
             let selectors = lua.get_field(m, spec, "clients")?
             defaults = read_clients(m, selectors, defaults)?
         }

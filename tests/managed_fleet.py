@@ -75,6 +75,7 @@ return {{
         for ms, valid in ((999, False), (1000, True), (86400000, True), (86400001, False)):
             node.check(source.replace("keep_timeout_ms=7000", f"keep_timeout_ms={ms}"), valid)
         node.start(source)
+        ready([node])
         first = state(node, "running", "build")["pid"]
         other = state(node, "running", "save")["pid"]
         node.command("group mode build invalid", ok=False)
@@ -92,6 +93,7 @@ return {{
         assert node.process.wait(timeout=8) == 0
         node.stop()
         node.start(changed)
+        ready([node])
         assert group(node)["mode"] == "dev"
         assert state(node, "running", "build")["pid"] == first
         assert state(node, "running", "save")["pid"] == other
@@ -194,8 +196,16 @@ def relocation(nodes, first, lobby):
     launch(alpha, "bravo", "arena")
     launch(alpha, "bravo", "arena-3")
     plan = alpha.command("node plan --spread 0")
-    assert len(plan["moves"]) == 1 and plan["spread_percent"] == 50 and plan["planned_spread_percent"] == 0, plan
-    assert {plan["moves"][0]["from"], plan["moves"][0]["to"]} == {"bravo", "charlie"}
+    # The plan considers measured pressure as well as configured usage.
+    # These peers share a machine so physical usage can dominate both.
+    reports = {h["name"]: h for h in plan["nodes"]}
+    assert reports["bravo"]["memory_used_percent"] >= 50, plan
+    if all(h["memory_available_mb"] is None for h in reports.values()):
+        assert len(plan["moves"]) == 1 and plan["spread_percent"] == 50 and plan["planned_spread_percent"] == 0, plan
+    if plan["moves"]:
+        assert len(plan["moves"]) == 1
+        assert (plan["moves"][0]["from"], plan["moves"][0]["to"]) == ("bravo", "charlie")
+        assert plan["planned_spread_percent"] < plan["spread_percent"], plan
     alpha.command("node plan --spread 101", ok=False)
     source = alpha.root / "bravo/arena-3"
     target = alpha.root / "charlie/arena-3"
@@ -248,6 +258,9 @@ def lost_host(nodes, first, lobby):
     bravo.stop()
     disconnected(alpha, "bravo")
     online(alpha, "unreachable", "arena")
+    # Service expiry can precede a new election when bravo was leader.
+    until(lambda: alpha.command("cluster")["state"],
+          lambda row: row["ready"] and row["leader"] in (alpha.name, charlie.name), timeout=20)
     alpha.command("move arena charlie", ok=False)
     alpha.command("move arena charlie --no-copy")
     failure = moved(alpha, "arena", "charlie", "failed")

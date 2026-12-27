@@ -75,9 +75,36 @@ extern "C" {
     fn statvfs(folder: &u8, data: &mut [u64; 32]) -> i32
 }
 
-fn free_space(folder: &[u8]) -> u64 {
-    let cpath = match sys.cpath(folder) { Ok(v) => v, Err(_) => return 0 }
+fn disk_space(folder: &[u8]) -> (u64, u64) {
+    let cpath = match sys.cpath(folder) { Ok(v) => v, Err(_) => return (0, 0) }
     var data: [u64; 32] = [0; 32]
-    if statvfs(sys.first(&cpath), &mut data) != 0 { return 0 }
-    space_bytes(data[1], data[4])
+    if statvfs(sys.first(&cpath), &mut data) != 0 { return (0, 0) }
+    (space_bytes(data[1], data[2]), space_bytes(data[1], data[4]))
+}
+
+// procfs snapshots report a size of zero. Read a bounded prefix directly.
+fn proc_snapshot(name: &[u8], data: &mut [u8]) -> usize {
+    var f = match file.open(name) { Ok(f) => f, Err(_) => return 0 }
+    let n = file.read(&mut f, data).unwrap_or(0)
+    let _ = file.close(f)
+    n
+}
+
+fn read_machine(r: &mut Resources) {
+    var data: [u8; 4096] = [0; 4096]
+    let n = proc_snapshot("/proc/meminfo", &mut data)
+    var lines = str.split(&data[0..n], 10)
+    while let Some(line) = lines.next() {
+        var fields_ = str.fields(line)
+        let field = fields_.next().unwrap_or("")
+        let kb = match str.parse_u64(fields_.next().unwrap_or("")) { Some(k) => k, None => continue }
+        if !str.eq(fields_.next().unwrap_or(""), "kB") { continue }
+        if str.eq(field, "MemTotal:") { r.memory_total_mb = (kb / 1024) as usize }
+        if str.eq(field, "MemAvailable:") { r.memory_available_mb = (kb / 1024) as usize }
+    }
+    let k = proc_snapshot("/proc/loadavg", &mut data)
+    var avg = str.fields(&data[0..k])
+    if let Some(load) = str.parse_f64(avg.next().unwrap_or("")) {
+        if load >= 0.0 && load < 1000000000.0 { r.load_milli = (load * 1000.0 + 0.5) as usize }
+    }
 }

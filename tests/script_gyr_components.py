@@ -30,6 +30,8 @@ FIXTURE = Path(__file__).resolve().parents[1] / "components/tests/guard.wasm"
 def source(port, revision=1):
     return """
         return {
+            authentication = {allow_offline_hooks=true},
+            translation = {detect=false}, server_list = false, rate_limit = false,
             listeners = {public = "127.0.0.1:0"},
             admin = {listen = "127.0.0.1:0", token_env = "RIFT_ADMIN_TOKEN", permissions = {"plugins"}},
             backends = {lobby = "127.0.0.1:%d"},
@@ -456,7 +458,7 @@ def jobs(binary):
             return int(extension(admin, name, suffix, data, 202))
 
         def result(ticket, expected, code=200, name="jobs"):
-            until = time.monotonic() + 5
+            until = time.monotonic() + (30 if name == "third" else 5)
             while int(extension(admin, name, "/id")) != ticket:
                 assert time.monotonic() < until, (ticket, state(name))
                 time.sleep(0.01)
@@ -493,6 +495,10 @@ def jobs(binary):
                 if pid in children().values():
                     os.kill(pid, signal.SIGCONT)
 
+        # Use the normal 30 s work budget for a full 4 MiB transfer.
+        # Only the suspended-worker case needs a short work deadline.
+        enabled = enabled.replace("background=true", "background={capacity=8}, deadlines={work=1500}", 1)
+        enabled = enabled.replace("background=true", "background=true, timeout_ms=7000")
         path.write_text(enabled)
         child_ids = []
         with running(binary, path) as (port, wait):
@@ -500,25 +506,30 @@ def jobs(binary):
             assert all(state(n)["background"] and state(n)["worker_running"] for n in names)
             assert all(state(n)["jobs_pending"] == 0 for n in names)
             result(submit(b"", suffix="/binary"), "binary")
-            payload = "a" * 16384
+            payload = "a" * 16385
             result(submit(payload.encode()), payload)
-            assert "exceeds" in extension(admin, "jobs", "/work", b"x" * 16385, 503)
+            result(submit(b"", name="third", suffix="/megabytes"), "full payload", name="third")
+            assert state("third")["jobs"] == 1 and state("third")["job_errors"] == 0
+            assert "exceeds 4 MiB" in extension(admin, "third", "/oversized!", b"", 503)
             result(submit(b"#"), "guest failure", 409)
-            result(submit(b"+"), "job output exceeds 16 KiB", 409)
-            assert state()["jobs"] == 4 and state()["job_errors"] == 2
+            result(submit(b"+", name="third"), "job output exceeds 4 MiB", 409, name="third")
+            assert state()["jobs"] == 3 and state()["job_errors"] == 1
+            assert state("third")["jobs"] == 2 and state("third")["job_errors"] == 1
 
-            path.write_text(enabled.replace("background=true", 'background=true, config_json="false"', 1))
+            path.write_text(enabled.replace("http=true", 'http=true, config_json="false"', 1))
             wait("work-init refused")
             assert state()["worker_running"]
             path.write_text(enabled + "\n-- refreshed Lua\n")
             wait("reloaded configuration, revision 2")
-            assert extension(admin, "jobs", "/count") == "4"
+            assert extension(admin, "jobs", "/count") == "3"
 
             if hasattr(signal, "SIGSTOP") and shutil.which("ps"):
                 with suspended():
-                    handles = [submit(f"queued-{i}".encode()) for i in range(8)]
+                    # The suspended worker has one active call in addition to
+                    # the eight waiting payloads.
+                    handles = [submit(f"queued-{i}".encode()) for i in range(9)]
                     assert handles == sorted(set(handles))
-                    assert state()["jobs_pending"] == 8
+                    assert state()["jobs_pending"] == 9
                     assert extension(admin, "jobs", "/work", b"overflow", 503) == "job queue is full"
                     # The same plugin handles normal calls while its worker
                     # is suspended. A second worker still drains its own jobs.
@@ -530,8 +541,8 @@ def jobs(binary):
                     finally:
                         player.close()
                     assert operator(admin, "/api/command", "reload")["ok"]
-                    assert state()["jobs_pending"] == 8
-                result(handles[-1], "queued-7")
+                    assert state()["jobs_pending"] == 9
+                result(handles[-1], "queued-8")
                 assert state()["jobs_pending"] == 0 and extension(admin, "jobs", "/count") == "12"
 
                 with suspended() as pid:
@@ -650,8 +661,8 @@ def screens(binary):
 
 
 def concurrent(binary):
-    # More sessions than the component mailbox has slots. The worker must
-    # serve every login and command without misdirecting any completion.
+    # Concurrent requests must deliver each login and command completion
+    # to the matching player even while queue slots are being reused.
     with ExitStack() as cleanup:
         root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
         shutil.copy(FIXTURE, root / "guard.wasm")

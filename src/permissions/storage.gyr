@@ -7,7 +7,7 @@ use os.sys
 use str
 
 const MAX_FILE: usize = 16777216
-const TAPE_SIZE: usize = 327680
+const TAPE_SIZE: usize = 1572864
 static var TAPE: [json.Node; TAPE_SIZE] = [json.NODE; TAPE_SIZE]
 
 fn append_changes_path(s: &State, out: &mut [u8; >..]) {
@@ -150,8 +150,10 @@ fn read_subjects(s: &mut State, list: json.Value, groups: bool) -> bool {
         var ni = json.iter(nodes)
         while let Some(item) = json.next(&mut ni) {
             let n = match read_node(item, owner, s.replicated) { Some(n) => n, None => return false }
-            if node_index(s, &n) != NO || s.nodes.len() == NODES { return false }
+            let bucket = slot_bucket(s, &n, owner)
+            if SLOTS[bucket] != 0 || s.nodes.len() == NODES { return false }
             s.nodes.push(n)
+            SLOTS[bucket] = s.nodes.len() as u16
         }
     }
     !groups || seen_default
@@ -180,6 +182,9 @@ fn read_track(s: &mut State, name: &[u8], groups: json.Value, source: u8) -> boo
 fn read_state(s: &mut State, doc: json.Value) -> bool {
     if json.as_u32(json.get(doc, "version")).unwrap_or(0) != 1 { return false }
     s.revision = match json.as_u64(json.get(doc, "revision")) { Some(v) => v, None => return false }
+    // Build the temporary slot index incrementally. A full store is
+    // parsed on every peer, including during snapshot catch-up.
+    SLOTS = [0; SLOT_BUCKETS]
     if !read_subjects(s, json.get(doc, "groups"), true) || !read_subjects(s, json.get(doc, "users"), false) { return false }
     let tracks = json.get(doc, "tracks")
     if !json.is_object(tracks) { return false }

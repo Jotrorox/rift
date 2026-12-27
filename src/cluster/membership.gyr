@@ -194,7 +194,7 @@ fn submit_membership(node: &mut raft.Node) {
         EDIT = IDLE
         return
     }
-    let proposed = if !raft.any(EDIT.voters) { raft.propose(node, &EDIT.data) } else { raft.reconfigure(node, EDIT.voters) }
+    let proposed = if !raft.any(EDIT.voters) { submit_log(node, &EDIT.data) } else { submit_voters(node, EDIT.voters) }
     match proposed {
         Ok(index) => { EDIT.index = index }
         Err(_) => {

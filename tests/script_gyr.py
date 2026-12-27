@@ -31,6 +31,9 @@ def modules(root):
         assert(... == "settings")
         local config = require("rift.config")
         config.listeners.public = "127.0.0.1:0"
+        config.authentication = {allow_offline_hooks=true}
+        config.translation = {detect=false}
+        config.server_list = false
         return { count = 0 }
     """)
     (folder / "lua" / "visits" / "init.lua").write_text("""

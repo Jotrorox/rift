@@ -29,7 +29,7 @@ throughout the transfer.
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `translation.enabled` | `true` | Allow cross-version connections. The shorter setting `translation = false` disables it globally. |
-| `translation.detect` | `false` | Send a status request to a backend with no declared version before login. |
+| `translation.detect` | `true` | Send a status request to a backend with no declared version before login. |
 | `translation.clients` | `"all"` | Select the client versions to translate by default. |
 | `backends.<name>.version` | Unset | Use a known release name or a protocol number. Without a declaration or discovery, Rift uses the client's protocol. |
 | `backends.<name>.translation` | Inherited | Replace `translation.clients` for one backend. |

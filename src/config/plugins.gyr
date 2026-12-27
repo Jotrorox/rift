@@ -11,22 +11,29 @@ pub static var NPLUGINS: usize = 0
 // Only indices in COMPONENT_INDEX[0..NCOMPONENTS] are published.
 pub const MAX_ACTIVE_COMPONENTS: usize = 32
 pub const MAX_COMPONENTS: usize = MAX_ACTIVE_COMPONENTS * 2
+pub const MAX_BACKGROUND_WORKERS: usize = 16
+pub const COMPONENT_CHANNELS: usize = MAX_COMPONENTS * (MAX_BACKGROUND_WORKERS + 1)
 pub static var COMPONENT_INDEX: [usize; MAX_ACTIVE_COMPONENTS] = [0; MAX_ACTIVE_COMPONENTS]
 pub struct ComponentStatus {
     pub name: [u8; ..32], pub running: bool,
     pub callbacks: u64, pub failures: u64,
-    pub background: bool, pub worker_running: bool,
+    pub background: bool, pub worker_running: bool, pub cluster_warning: bool,
+    pub workers: usize, pub workers_running: usize, pub job_capacity: usize,
     pub jobs: u64, pub jobs_pending: usize, pub job_errors: u64,
     pub engine: [u8; ..8], pub version: [u8; ..64], pub state: [u8; ..16],
     pub policy: [u8; ..16], pub restarts: u64, pub retry_ms: u64,
     pub last_error: [u8; ..300], pub hooks: [u8; ..384], pub commands: [u8; ..2112],
     pub grants: [u8; ..4096], pub ffi: bool, pub native_modules: bool,
     pub data: bool, pub config: bool, pub network: bool, pub hot_reload: bool,
+    pub host_filesystem: bool, pub unrestricted_network: bool,
 }
-pub const EMPTY_COMPONENT: ComponentStatus = ComponentStatus { name: [], running: false, callbacks: 0, failures: 0, background: false, worker_running: false, jobs: 0, jobs_pending: 0, job_errors: 0,
+pub const EMPTY_COMPONENT: ComponentStatus = ComponentStatus { name: [], running: false, callbacks: 0, failures: 0, background: false, worker_running: false,
+    workers: 0, workers_running: 0, job_capacity: 0, cluster_warning: false,
+    jobs: 0, jobs_pending: 0, job_errors: 0,
     engine: [], version: [], state: [], policy: [], restarts: 0, retry_ms: 0,
     last_error: [], hooks: [], commands: [], grants: [], ffi: false, native_modules: false,
     data: false, config: false, network: false, hot_reload: false,
+    host_filesystem: false, unrestricted_network: false,
 }
 pub static var COMPONENTS: [ComponentStatus; MAX_COMPONENTS] = [EMPTY_COMPONENT; MAX_COMPONENTS]
 pub static var NCOMPONENTS: usize = 0
@@ -119,6 +126,14 @@ fn describe(c: &ComponentStatus, out: &mut [u8; >..], detail: bool) {
     out.extend(if c.background { "true" } else { "false" })
     out.extend(",\"worker_running\":")
     out.extend(if c.worker_running { "true" } else { "false" })
+    out.extend(",\"workers\":")
+    str.push_u64(out, c.workers as u64)
+    out.extend(",\"workers_running\":")
+    str.push_u64(out, c.workers_running as u64)
+    out.extend(",\"job_capacity\":")
+    str.push_u64(out, c.job_capacity as u64)
+    out.extend(",\"cluster_warning\":")
+    out.extend(if c.cluster_warning { "true" } else { "false" })
     out.extend(",\"jobs\":")
     str.push_u64(out, c.jobs)
     out.extend(",\"jobs_pending\":")
@@ -160,6 +175,10 @@ fn describe(c: &ComponentStatus, out: &mut [u8; >..], detail: bool) {
         out.extend(if c.config { "true" } else { "false" })
         out.extend(",\"network\":")
         out.extend(if c.network { "true" } else { "false" })
+        out.extend(",\"host_filesystem\":")
+        out.extend(if c.host_filesystem { "true" } else { "false" })
+        out.extend(",\"unrestricted_network\":")
+        out.extend(if c.unrestricted_network { "true" } else { "false" })
         out.extend("},\"hot_reload\":")
         out.extend(if c.hot_reload { "true" } else { "false" })
     }

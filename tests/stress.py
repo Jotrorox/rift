@@ -198,8 +198,8 @@ def main():
     parser.add_argument("--source-port", type=positive_int, default=None,
                         help="bind client sockets starting here, skipping occupied ports")
     args = parser.parse_args()
-    if args.players > 16384:
-        parser.error("--players must be at most 16384")
+    if args.players > 32768:
+        parser.error("--players must be at most 32768")
     if args.source_port and (args.source_port < 1024 or args.source_port + args.players > 65536):
         parser.error("client source ports must stay in the range 1024..65535")
     asyncio.run(run(args))

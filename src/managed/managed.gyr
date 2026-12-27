@@ -11,6 +11,7 @@ use os.file
 
 const MAX: usize = config.MAX_BACKENDS
 const DAY: usize = 86400000
+const INDEFINITE: usize = 4294967295
 const MAX_ARGS: usize = 16384
 const MAX_LAYERS: usize = 4096
 const MAX_LINE: usize = 512
@@ -43,10 +44,10 @@ struct Group {
     cooldown_ms: usize,
     queue_threshold: usize,
     fill: bool,
-    pack: bool,
+    placement: u8,
 }
 
-const SOLO: Group = Group { first: 0, slots: 0, initial: 0, scale: false, minimum: 0, spare: 0, capacity: 0, percent: 0, cooldown_ms: 0, queue_threshold: 0, fill: false, pack: false }
+const SOLO: Group = Group { first: 0, slots: 0, initial: 0, scale: false, minimum: 0, spare: 0, capacity: 0, percent: 0, cooldown_ms: 0, queue_threshold: 0, fill: false, placement: SPREAD }
 
 struct Recipe {
     name: [u8; ..32],
@@ -62,6 +63,7 @@ struct Spec {
     name: [u8; ..32],
     address: [u8; ..47],
     directory: [u8; ..1024],
+    pattern: [u8; ..1024],
     argv: [u8; ..MAX_ARGS],  // NUL-terminated arguments, then KEY=VALUE entries.
     env_start: usize,
     stop: [u8; ..MAX_LINE],
@@ -74,7 +76,7 @@ struct Spec {
 }
 
 const NONE: Spec = Spec {
-    name: [], address: [], directory: [], argv: [], env_start: 0, stop: [], recipe: NO_RECIPE, group: SOLO, place: ON_HOST, reservation_mb: 0, limits: UNLIMITED,
+    name: [], address: [], directory: [], pattern: [], argv: [], env_start: 0, stop: [], recipe: NO_RECIPE, group: SOLO, place: ON_HOST, reservation_mb: 0, limits: UNLIMITED,
     policy: Policy { autostart: false, wake: false, inherit: false, idle_ms: 0, keep_ms: 0, start_ms: 0, stop_ms: 0, retry_ms: 0, retries: 0, storage: Storage.Persistent },
 }
 
@@ -127,6 +129,11 @@ fn now_ms() -> u64 { clock.monotonic_us() / 1000 }
 
 // Publish all staged launch settings in one synchronous operation.
 pub fn commit() {
+    HOST = NEXT_HOST
+    LABELS = NEXT_LABELS
+    for i in 0..config.NBACKENDS {
+        if NEXT[i].group.slots != 0 && NEXT[i].group.first == i { SELECTORS[i] = NEXT_SELECTORS[i] }
+    }
     if CONFIGURED {
         for i in 0..config.NBACKENDS {
             if !same(&LIVE[i], &NEXT[i]) { LIVE[i] = NEXT[i]; WARM[i] = 0 }
@@ -148,9 +155,11 @@ pub fn commit() {
         LIVE[i] = NEXT[i]
         if !owns(i) { continue }
         let g = LIVE[i].group
-        if initial_registration(i, &LIVE[i]) { activate(i, g.scale) }
+        if initial_registration(i, &LIVE[i]) {
+            if g.slots != 0 { SERIALS[i] = (i - g.first + 1) as u64 }
+            activate(i, g.scale)
+        }
     }
-    HOST = NEXT_HOST
     STATE = NEXT_STATE
     ASSETS = NEXT_ASSETS
     BACKUP = NEXT_BACKUP
@@ -324,6 +333,7 @@ async fn start_workers() {
     spawn installer()
     WORKERS += 1
     if BACKUP.directory.len() != 0 { spawn backup_worker(); WORKERS += 1 }
+    prepare_initial_groups()
     DISCOVERY_UNTIL = now_ms() + 1000
     STARTUP = 1
     while !CLOSING {
@@ -333,6 +343,7 @@ async fn start_workers() {
         for i in 0..config.NBACKENDS {
             if SCHEDULE == EVACUATING { drain_empty(i) }
             let g = LIVE[i].group
+            if INITIAL_GROUP[i] && now >= DISCOVERY_UNTIL { place_initial(g, now) }
             if g.scale && g.first == i && !paused(i) && now >= SERVERS[i].scale_at {
                 scale(g, now)
             }

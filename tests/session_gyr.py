@@ -140,7 +140,7 @@ def moderation_matrix(binary):
 
 def moderation_options(signed_chat):
     return """
-        authentication = { signed_chat = %s },
+        authentication = { signed_chat = %s, allow_offline_hooks = true },
         queue = { capacity = { lobby = 1 } },
         on_chat = function(p)
             if p.text == 'muted' or p.text == 'say muted' then return {deny = 'blocked ' .. p.kind} end

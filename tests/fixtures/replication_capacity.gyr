@@ -3,8 +3,37 @@
 use bus
 use bytes
 use fmt
+use mem
 use raft
 use raft.wire
+
+// Every peer may send the same empty interest list concurrently, including
+// at startup when its revision is still zero. Pin distinct revisions in
+// the remaining slots to make any accidental rebuild observable.
+fn stress_empty_interests() {
+    let first = roster_copy(0, true)
+    assert(first >= ROSTER_COPIES && first < COPIES)
+    for _ in 0..bus.PEERS {
+        assert(roster_copy(0, true) == first && build_roster(first, 0))
+        READERS[first] += 1
+    }
+    let rows = take_rosters()
+    assert(mem.count(&rows) > first && SIZES[first] == 0)
+    ROSTERS = Some(rows)
+    for n in 1..ROSTER_COPIES {
+        let i = roster_copy(n as u64, true)
+        assert(i < COPIES && i != first && build_roster(i, n as u64))
+        READERS[i] += 1
+    }
+    assert(roster_copy(ROSTER_COPIES as u64, true) == COPIES)
+    assert(roster_copy(0, true) == first && READERS[first] == bus.PEERS)
+    assert(roster_copy(0, false) < ROSTER_COPIES)
+    for i in ROSTER_COPIES..COPIES {
+        READERS[i] = 0
+        VERSIONS[i] = None
+    }
+    mem.release_rows(take_rosters()).unwrap()
+}
 
 fn stress_mailboxes() {
     var node = raft.new()
@@ -40,9 +69,28 @@ fn stress_mailboxes() {
             let slot = &mut OUT[i]
             if slot.len == 0 { continue }
             assert(slot.bulk != 0 && slot.len == PAYLOAD + entry.len())
-            let packet = wire.decode_request(&BULK_OUT[slot.bulk - 1][9..slot.len]).unwrap()
+            let frame = take_bulk(slot.bulk - 1)
+            var raw: [u8; >..] = []
+            raw.extend(&mem.values(&frame)[9..slot.len])
+            let packet = wire.decode_request(&raw).unwrap()
             assert(packet.sender == SLOTS && packet.target == i + 1 && packet.kind == raft.Kind.Command)
             assert(equal_bytes(packet.data, &entry))
+            // Grow the incoming directory while an outgoing route owns
+            // its frame. Reusing an input must discard the previous tail.
+            if sent < BULK_RECV {
+                assert(store_bulk_input(sent, mem.values(&frame)))
+                let full = take_bulk(BULK_SEND + sent)
+                assert(mem.len(&full) == FRAME)
+                assert(equal_bytes(&mem.values(&full)[0..slot.len], &mem.values(&frame)[0..slot.len]))
+                assert(cache_bulk(BULK_SEND + sent, full))
+                assert(store_bulk_input(sent, &entry))
+                let incoming = take_bulk(BULK_SEND + sent)
+                assert(equal_bytes(mem.values(&incoming), &entry))
+                assert(mem.capacity(&incoming) == FRAME)
+                assert(cache_bulk(BULK_SEND + sent, incoming))
+            }
+            assert(mem.capacity(&frame) == FRAME)
+            assert(cache_bulk(slot.bulk - 1, frame))
             seen[i] = true
             sent += 1
             slot.active = true
@@ -258,6 +306,7 @@ fn stress_full_window() {
 }
 
 pub fn verify_replication() {
+    stress_empty_interests()
     stress_mailboxes()
     stress_manifest()
     stress_batches()

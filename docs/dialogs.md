@@ -5,6 +5,9 @@ the proxy. Older clients can use [inventory menus](menus.md).
 
 ## Show a dialog
 
+Enable [player hooks](lua.md#hooks) in `rift.lua`, then register the
+`/survey` command and its response handler before the main `return`.
+
 ```lua
 rift.command("survey", function(p)
     local ok = rift.players.dialog(p.uuid, {
@@ -48,6 +51,11 @@ such as `survey` delivers a `dialog` event. Rift stores its ID and optional
 for the current dialog and button. A namespaced ID such as
 `minigames:vote` goes through to the backend. The `rift:` namespace is
 reserved.
+
+When the player connects through another peer, that peer checks the
+active dialog, button and input values. The event goes back to the Lua
+interpreter or plugin that showed the dialog. Reloading it retires the
+dialog and prevents the replacement from receiving old clicks.
 
 | Event field | Meaning |
 | --- | --- |

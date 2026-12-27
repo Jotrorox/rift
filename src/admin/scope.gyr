@@ -4,7 +4,7 @@ use config
 use lua
 use lua.HostValue
 use managed
-use players
+use bus
 use str
 
 fn scoped(who: &Actor) -> bool { who.limited }
@@ -75,9 +75,8 @@ fn within_scope(who: &Actor, op: &[u8], args: &[u8]) -> bool {
     match op {
         "status" | "players" | "metrics" | "metrics.json" | "servers" | "groups" | "audit" | "files" => true,
         "message" | "kick" | "transfer" => {
-            let slot = match player_slot(first) { Some(i) => i, None => return false }
-            let i = players.SLOTS[slot].backend
-            i < config.NBACKENDS && allows_server(who, &config.BACKENDS[i].name) &&
+            let row = match bus.target_row(first) { Some(p) => p, None => return false }
+            allows_server(who, &row.backend) &&
                 (!config.equal(op, "transfer") || allows_server(who, rest))
         }
         "start" | "stop" | "restart" | "remove" | "move" | "drain" | "console" | "logs" | "backup" => allows_server(who, first),

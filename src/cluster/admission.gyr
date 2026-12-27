@@ -18,7 +18,7 @@ const BATCH_MAX: usize = HEADER + BATCH * ITEM
 
 // A seat number is stable across inserts, queue changes and owner resets.
 // One page holds 256 consecutive slots on one proxy. Only pages with a
-// live seat are mapped. One-based u32 links cover all 255 * 16384 slots.
+// live seat are mapped. One-based u32 links cover all 255 * 32768 slots.
 const PAGE: usize = 256
 const PAGES: usize = SEATS / PAGE
 struct Seat {

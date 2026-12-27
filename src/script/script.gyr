@@ -6,7 +6,10 @@ use cluster
 use config
 use config.Interpreter
 use control
+use managed
 use plugins
+use policy
+use permissions
 use exec.event
 use hal.timer
 use fmt
@@ -126,9 +129,14 @@ static var CANDIDATE_STAMP: file.Stamp = file.Stamp { mtime: 0, size: 0 }
 
 fn parse_candidate(m: &mut lua.VM, rt: &mut Runtime) -> bool {
     config.LAST_ERROR.clear()
+    config.CAN_STAGE = config.INTERPRETER == Interpreter.Active && cluster.distributed()
+    config.NEEDS_RESTART = 0
+    config.STAGED = false
     var source: [u8; >..] = []
     CANDIDATE_STAMP = config.PUBLISHED_STAMP
-    if config.PENDING && config.REQUEST != config.Request.Read {
+    if config.INTERPRETER == Interpreter.Starting && cluster.using_deployment() {
+        cluster.startup_source(&mut source)
+    } else if config.PENDING && config.REQUEST != config.Request.Read {
         source.extend(&config.SOURCE)
     } else {
         CANDIDATE_STAMP = match read_source(&config.PATH, &mut source) {
@@ -155,9 +163,19 @@ fn parse_candidate(m: &mut lua.VM, rt: &mut Runtime) -> bool {
 async fn prepare(m: &mut lua.VM, rt: &mut Runtime, check_only: bool) -> bool {
     let stage = staging()
     if !parse_candidate(m, rt) { return false }
-    if check_only { return true }
+    if check_only {
+        if config.SEEDING { config.SOURCE.clear(); config.SOURCE.extend(&CANDIDATE_FILE) }
+        return true
+    }
+    // A failed enrollment or adoption must leave the working file and
+    // empty destination untouched, including when a peer variant differs.
+    if config.INTERPRETER == Interpreter.Starting &&
+        (!cluster.validate_restart(&CANDIDATE_FILE) || !await validate_members(false)) {
+        revert()
+        return false
+    }
     let changing = config.INTERPRETER == Interpreter.Active && !cluster.is_witness()
-    let verify = config.REQUEST == config.Request.Validate || config.REQUEST == config.Request.Probe || stage
+    let verify = config.REQUEST == config.Request.Validate || config.REQUEST == config.Request.Probe || stage || cluster.restart_required()
     // Binding can fail. Reserve the candidate's sockets before a replacement
     // worker activates its store and data files, and release them on revert.
     if !admin.prepare_listeners(verify) { revert(); return false }
@@ -174,6 +192,11 @@ async fn prepare(m: &mut lua.VM, rt: &mut Runtime, check_only: bool) -> bool {
 }
 
 fn finish_candidate(rt: &Runtime, stage: bool, changing: bool, source: &[u8], var stamp: file.Stamp) -> bool {
+    // Plugin staging may have yielded while the host accepted a new game.
+    if changing && !managed.capacity_still_fits() {
+        revert()
+        return bad("managed registrations exceed the proposed cluster.services.capacity")
+    }
     if config.REQUEST == config.Request.Validate || config.REQUEST == config.Request.Probe || stage {
         revert()
         if stage && config.REQUEST == config.Request.Read {
@@ -190,12 +213,18 @@ fn finish_candidate(rt: &Runtime, stage: bool, changing: bool, source: &[u8], va
         }
         return true
     }
+    if !cluster.restart_required() && !permissions.prepare_reload() { revert(); return false }
     if config.REQUEST == config.Request.Install {
+        if !cluster.shared_valid() {
+            revert()
+            return bad("evaluated shared configuration differs from the committed deployment")
+        }
         var scratch: [u8; >..] = []
         if read_source(&config.PATH, &mut scratch).is_none() || !config.unchanged() || !cluster.may_install(&scratch, source) {
             revert()
             return bad("local configuration changed or is unknown to the cluster, inspect cluster configuration")
         }
+        if !cluster.cache_deployment() { revert(); return false }
         if !config.equal(source, &scratch) {
             if !admin.archive_source(&scratch) || !config.unchanged() || file.write_atomic_mode(&config.PATH, source, 0x180).is_err() {
                 revert()
@@ -211,7 +240,17 @@ fn finish_candidate(rt: &Runtime, stage: bool, changing: bool, source: &[u8], va
     if config.REQUEST == config.Request.Write {
         stamp = file.stamp(&config.PATH).unwrap_or(file.Stamp { mtime: 0, size: 0 })
     }
+    if config.INTERPRETER == Interpreter.Starting && cluster.using_deployment() {
+        if !cluster.publish_start() { revert(); return false }
+        stamp = file.stamp(&config.PATH).unwrap_or(file.Stamp { mtime: 0, size: 0 })
+    }
     config.PUBLISHED_STAMP = stamp
+    if config.REQUEST == config.Request.Install && cluster.restart_required() {
+        revert()
+        cluster.staged()
+        logger.info("configuration deployed, restart required")
+        return true
+    }
     admin.publish_records(source)
     commit(rt)
     if changing { plugins.publish() }
@@ -269,7 +308,43 @@ async fn standby(lock: Option<file.File>) {
     if let Some(f) = lock { let _ = file.close(f) }
 }
 
+// This VM only computes the returned table. Resource preparation, plugin
+// activation and storage access still run exclusively on the actual host.
+fn verify_peer(peer: &[u8], provisioned: bool) -> bool {
+    var vm = lua.create()
+    var rt = runtime()
+    var out: [u8; >..] = []
+    let result = load(&mut vm, &mut rt, &CANDIDATE_FILE, &mut out, peer)
+    let _ = lua.close(&mut vm, &mut out)
+    match result {
+        Ok(value) => value,
+        Err(e) => {
+            // Imported files live on the host. A peer can legitimately be
+            // the only machine with its bootstrap module installed. The
+            // actual host must still match the committed hash on admission.
+            // The roster can also reserve a learner's slot before any
+            // local listener or module settings exist for that host.
+            if !provisioned || str.contains(&e.message, "cannot load module '") { return true }
+            problem("cannot evaluate shared configuration for peer", peer)
+        }
+    }
+}
+
+async fn validate_members(all: bool) -> bool {
+    for i in 0..cluster.validation_count() {
+        if let Some((name, provisioned)) = cluster.validation_peer(i, all) {
+            if !verify_peer(&name, provisioned) { return false }
+            if control.DRAINING { return false }
+            await timer.after(1.ms())
+        }
+    }
+    true
+}
+
 async fn worker(m: &mut lua.VM, rt: &mut Runtime, var ok: bool) {
+    if ok && cluster.distributed() && !CHECK_ONLY && (staging() || config.REQUEST == config.Request.Validate) {
+        ok = await validate_members(config.REQUEST == config.Request.Validate)
+    }
     if staging() && ok {
         if await cluster.deploy() {
             // Keep the caller's ticket open. The standby loop retires this
@@ -280,7 +355,7 @@ async fn worker(m: &mut lua.VM, rt: &mut Runtime, var ok: bool) {
         ok = false
     }
     if config.REQUEST == config.Request.Probe { cluster.validated_probe(ok) }
-    if config.REQUEST == config.Request.Install { cluster.installed() }
+    if config.REQUEST == config.Request.Install { cluster.installed(ok) }
     let starting = config.INTERPRETER == Interpreter.Starting
     if starting && ok && !CHECK_ONLY && !cluster.is_witness() && cluster.persistent() && plugins.configured() {
         // Component init reads and stages its private store. Catch up before
@@ -294,12 +369,13 @@ async fn worker(m: &mut lua.VM, rt: &mut Runtime, var ok: bool) {
     if starting && ok && !cluster.is_witness() {
         ok = await plugins.start(CHECK_ONLY, &rt.names[0..rt.ncommands], &rt.plugins[0..rt.nplugins])
     }
-    let activate = ok && !CHECK_ONLY && config.REQUEST != config.Request.Validate && config.REQUEST != config.Request.Probe
+    let activate = ok && !config.STAGED && !CHECK_ONLY && config.REQUEST != config.Request.Validate && config.REQUEST != config.Request.Probe
     if activate {
         OWNER = event.me()
         if !cluster.is_witness() {
             config.observe(0, rt.counts[LOCAL_EVENT] > 0)
             plugins.augment()
+            policy.hook_limits()
             plugins.bind(rt.counts[MESSAGE] > 0)
             presentation.listen()
         }

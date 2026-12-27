@@ -26,7 +26,7 @@ def verify(archive):
         raise ValueError("unexpected archive name or version")
     files = {f"{label}/{key}": (path, mode) for key, path, mode in entries("source", None, None)}
     if target != "source":
-        for exe in ("rift", "rift-component", "rift-database"):
+        for exe in ("rift", "rift-component", "rift-database", "rift-luajit"):
             files[f"{label}/{exe}" + (".exe" if windows else "")] = None, 0o755
     with tempfile.TemporaryDirectory(prefix="rift-dist-") as directory:
         root = Path(directory) / label
@@ -62,7 +62,7 @@ def verify(archive):
             raise ValueError(f"missing archive entries: {', '.join(sorted(files))}")
         suffix = ".exe" if windows else ""
         if target != "source":
-            for program in ("rift", "rift-component", "rift-database"):
+            for program in ("rift", "rift-component", "rift-database", "rift-luajit"):
                 check_executable(root / (program + suffix), target, program)
         if target.removesuffix("-musl") == native():
             def request(*args):
@@ -76,17 +76,24 @@ def verify(archive):
                 raise ValueError("starter configuration differs from the release example")
             request("check")
             shutil.copyfile(root / "components/tests/guard.wasm", Path(directory) / "guard.wasm")
+            plugin = Path(directory) / "plugins" / "smoke"
+            plugin.mkdir(parents=True)
+            (plugin / "init.lua").write_text('assert(jit.version_num >= 20100)\n')
             config.write_text("""return {
                 listeners = {public = "127.0.0.1:0"},
                 backends = {lobby = "127.0.0.1:25566"},
                 routes = {public = "lobby"},
                 database = {backend = "sqlite"},
-                components = {guard = {path = "guard.wasm", config_json = "{}"}},
+                authentication = {allow_offline_hooks = true},
+                components = {
+                    guard = {path = "guard.wasm", config_json = "{}"},
+                    smoke = {path = "plugins/smoke/init.lua", trusted = true},
+                },
             }""")
             request("check")
             if not windows:
                 # The launch path has no adjacent workers. The proxy must
-                # locate both programs through the actual executable.
+                # locate all worker programs through the actual executable.
                 launcher = Path(directory) / "proxy-link"
                 launcher.symlink_to(root / "rift")
                 subprocess.run([launcher, "check"], cwd=directory, check=True,

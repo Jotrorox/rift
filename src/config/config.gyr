@@ -7,10 +7,10 @@ use str
 // One-based Raft slots include the local peer. Keep every route table
 // and host placement limit on the same bound as the voting masks.
 pub const CLUSTER_MEMBERS: usize = raft.MEMBERS_MAX
-pub const MAX_LISTENERS: usize = 64
-pub const MAX_BACKENDS: usize = 256
+pub const MAX_LISTENERS: usize = 128
+pub const MAX_BACKENDS: usize = 512
 pub static ALL_BACKENDS: [bool; MAX_BACKENDS] = [true; MAX_BACKENDS]
-pub const MAX_HOSTS: usize = 256
+pub const MAX_HOSTS: usize = 1024
 pub const MAX_COMMANDS: usize = 64
 pub const NONE: usize = 65535
 
@@ -70,8 +70,10 @@ pub static var METRICS: Option<socket.SocketAddr> = None
 pub static var ONLINE: bool = false
 pub static var SECRET: [u8; ..1024] = []
 pub static var FALLBACK: bool = false
+pub static var DIRECT_BACKEND_STATUS: bool = false
 pub static var ON_STATUS: bool = false
 pub static var ON_ROUTE: bool = false
+pub static var ON_HANDSHAKE: bool = false
 pub static var ON_LOGIN: bool = false
 pub static var ON_JOIN: bool = false
 pub static var ON_LEAVE: bool = false
@@ -161,8 +163,27 @@ pub fn reserved(name: &[u8]) -> bool {
     false
 }
 
-pub fn backend(name: &[u8]) -> Option<usize> {
+// A service-group slot is a stable routing and replication address. Its
+// current instance may have a newer name after the slot was retired.
+pub static var INSTANCE_NAMES: [[u8; ..32]; MAX_BACKENDS] = [[]; MAX_BACKENDS]
+
+pub fn instance(i: usize) -> &[u8] {
+    if INSTANCE_NAMES[i].len() > 0 { &INSTANCE_NAMES[i] } else { &BACKENDS[i].name }
+}
+
+pub fn instance_label(i: usize) -> [u8; ..32] {
+    if INSTANCE_NAMES[i].len() > 0 { INSTANCE_NAMES[i] } else { BACKENDS[i].name }
+}
+
+pub fn backend_slot(name: &[u8]) -> Option<usize> {
     for i in 0..NBACKENDS { if equal(&BACKENDS[i].name, name) { return Some(i) } }
+    None
+}
+
+pub fn backend(name: &[u8]) -> Option<usize> {
+    if let Some(i) = backend_slot(name) { return Some(i) }
+    if name.len() == 0 { return None }
+    for i in 0..NBACKENDS { if equal(&INSTANCE_NAMES[i], name) { return Some(i) } }
     None
 }
 

@@ -1,0 +1,255 @@
+// The session owner alone parses UI definitions, creates client packets
+// and verifies clicks. Route the verified event to the interpreter or
+// component that opened the screen, even if the player has since left.
+use bus
+use bytes
+use cluster
+use component_io as ipc
+use config
+use encoding.json
+use exec.event
+use lua
+use lua.HostValue
+use mem
+use players
+
+const OWNERS: usize = config.MAX_COMPONENTS + 1
+struct Origin { peer: usize, owner: usize, epoch: u64, generation: u64 }
+const LOCAL_ORIGIN: Origin = Origin { peer: bus.LOCAL, owner: 0, epoch: 0, generation: 0 }
+static var GENERATION: [u64; OWNERS] = [0; OWNERS]
+static var SENT_TO: [[bool; bus.PEERS]; OWNERS] = [[false; bus.PEERS]; OWNERS]
+static var RETIRED_BEFORE: [[u64; OWNERS]; bus.PEERS] = [[0; OWNERS]; bus.PEERS]
+
+const TOKEN: usize = 17
+const HEADER: usize = TOKEN + 10
+const DRAW_LIMIT: usize = HEADER + 2 * 65535
+struct Draw { slot: usize, session: u64, origin: Origin }
+static var DRAWS: [Draw; MAX_EVENTS] = [Draw { slot: 0, session: 0, origin: LOCAL_ORIGIN }; MAX_EVENTS]
+static var DRAW_HEAD: usize = 0
+static var DRAW_COUNT: usize = 0
+static var DRAW_DATA: Option<mem.Rows<u8>> = None
+
+fn ticket(origin: &Origin) -> [u8; TOKEN] {
+    var key: [u8; TOKEN] = [0; TOKEN]
+    bytes.set_u64be(&mut key, 0, origin.epoch)
+    bytes.set_u64be(&mut key, 8, origin.generation)
+    key[16] = origin.owner as u8
+    key
+}
+
+fn read_origin(peer: usize, key: &[u8]) -> Option<Origin> {
+    if key.len() != TOKEN || key[16] as usize >= OWNERS { return None }
+    let epoch = bytes.get_u64be(key, 0)
+    if epoch == 0 || cluster.player_epoch(peer) != epoch { return None }
+    Some(Origin { peer: peer, owner: key[16] as usize, epoch: epoch, generation: bytes.get_u64be(key, 8) })
+}
+
+fn local_origin(owner: usize) -> Origin {
+    Origin { peer: bus.LOCAL, owner: owner, epoch: cluster.player_epoch(bus.LOCAL), generation: GENERATION[owner] }
+}
+
+fn same_origin(a: &Origin, b: &Origin) -> bool {
+    a.peer == b.peer && a.epoch == b.epoch && a.owner == b.owner && a.generation == b.generation
+}
+
+fn screen_event(s: &Screen, menu: bool, data: &[u8], closing: bool = false) -> bool {
+    if s.origin.peer == bus.LOCAL { return enqueue(s.plugin, menu, data, closing) }
+    if data.len() > MAX_EVENT_BYTES || cluster.player_epoch(s.origin.peer) != s.origin.epoch { return false }
+    var payload: [u8; >..] = []
+    payload.push(if menu { 1 } else { 0 })
+    payload.extend(data)
+    bus.send_action(s.origin.peer, "ui.event", &ticket(&s.origin), &payload)
+}
+
+pub fn remote_event(peer: usize, key: &[u8], data: &[u8]) -> bool {
+    let source = match read_origin(bus.LOCAL, key) { Some(o) => o, None => return false }
+    if source.generation != GENERATION[source.owner] || !SENT_TO[source.owner][peer] ||
+        data.len() <= 1 || data.len() > MAX_EVENT_BYTES + 1 || data[0] > 1 { return false }
+    let doc = &data[1..data.len()]
+    let root = match json.parse(doc, &mut NODES) { Ok(v) => v, Err(_) => return false }
+    if !root.is_object() || !root.get("peer").eq(cluster.peer_name(peer)) { return false }
+    enqueue(source.owner, data[0] == 1, doc, data[0] == 1 && root.get("kind").eq("close"))
+}
+
+fn retire_remote(owner: usize) {
+    if owner >= OWNERS { return }
+    GENERATION[owner] +%= 1
+    let key = ticket(&local_origin(owner))
+    for peer in 0..bus.PEERS {
+        if !SENT_TO[owner][peer] { continue }
+        SENT_TO[owner][peer] = false
+        let _ = bus.send_action(peer, "ui.retire", &key, "")
+    }
+}
+
+fn close_remote(peer: usize, owner: usize) {
+    if NSCREENS == 0 { return }
+    for i in 0..MAX_SCREENS {
+        let s = &SCREENS[i]
+        if s.owner == 0 || s.origin.peer != peer || owner < OWNERS && s.origin.owner != owner { continue }
+        let slot = s.owner - 1
+        if !end_screen(slot, "") { discard_screen(slot, "") }
+    }
+}
+
+pub fn peer_left(peer: usize) {
+    close_remote(peer, OWNERS)
+    for i in 0..OWNERS {
+        RETIRED_BEFORE[peer][i] = 0
+        SENT_TO[i][peer] = false
+    }
+    for i in 0..DRAW_COUNT {
+        let at = (DRAW_HEAD + i) % MAX_EVENTS
+        if DRAWS[at].origin.peer == peer { DRAWS[at].session = 0 }
+    }
+}
+
+pub fn remote_retire(peer: usize, key: &[u8]) -> bool {
+    let o = match read_origin(peer, key) { Some(o) => o, None => return false }
+    if RETIRED_BEFORE[peer][o.owner] >= o.generation { return false }
+    RETIRED_BEFORE[peer][o.owner] = o.generation
+    close_remote(peer, o.owner)
+    true
+}
+
+fn supported(protocol: i32, op: u8) -> bool {
+    match op {
+        211 | 213 | 218 | ipc.SHOW_MENU | ipc.CLOSE_MENU | ipc.PATCH_MENU => protocol >= 335,
+        212 | 214 | ipc.SHOW_DIALOG | ipc.CLEAR_DIALOG => protocol >= 771,
+        210 | 215 | 216 | 217 | ipc.TAB_LIST | ipc.ACTION_BAR | ipc.TITLE | ipc.BOSS_BAR => true,
+        _ => false,
+    }
+}
+
+fn send_draw(row: &bus.Online, owner: usize, op: u8, count: usize, data: &[u8], extra: &[u8], times: &[i32; 3]) -> bool {
+    if owner >= OWNERS || row.peer >= bus.PEERS || !supported(row.protocol, op) ||
+        data.len() > 65535 || extra.len() > 65535 { return false }
+    var payload: [u8; >..] = []
+    payload.extend(&ticket(&local_origin(owner)))
+    payload.push(op)
+    payload.push(count as u8)
+    for t in times {
+        if t < 0 || t > 60000 { return false }
+        payload.push((t >> 8) as u8)
+        payload.push(t as u8)
+    }
+    bus.put_string(&mut payload, data)
+    payload.extend(extra)
+    if !cluster.action_at(row.index, "player.ui", &payload) { return false }
+    if op == 211 || op == 212 || op == ipc.SHOW_MENU || op == ipc.SHOW_DIALOG {
+        SENT_TO[owner][row.peer] = true
+    }
+    true
+}
+
+pub fn remote_component(row: &bus.Online, owner: usize, op: u8, data: &[u8], extra: &[u8], times: &[i32; 3]) -> bool {
+    owner > 0 && op < 210 && send_draw(row, owner, op, 0, data, extra, times)
+}
+
+fn remote_lua(m: &mut lua.VM, row: &bus.Online, op: u32, count: usize, second: HostValue, third: HostValue) -> Result<bool, lua.Error> {
+    if op < 210 || op > 218 || count > 3 { return Ok(false) }
+    var a: [u8; >..] = []
+    var b: [u8; >..] = []
+    if !record_json(m, second, &mut a, 65535)? || !record_json(m, third, &mut b, 65535)? { return Ok(false) }
+    Ok(send_draw(row, 0, op as u8, count, &a, &b, &[0; 3]))
+}
+
+// A network callback cannot enter the interpreter. Transfer an owned copy
+// into the bounded queue and recheck both session and source at dequeue.
+fn take_draws() -> mem.Rows<u8> {
+    let owned = DRAW_DATA
+    DRAW_DATA = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
+
+pub fn accept_draw(peer: usize, slot: usize, body: &[u8]) -> bool {
+    if OWNER == 0 || DRAW_COUNT == MAX_EVENTS || body.len() < HEADER || body.len() > DRAW_LIMIT { return false }
+    let o = match read_origin(peer, &body[0..TOKEN]) { Some(o) => o, None => return false }
+    let op = body[TOKEN]
+    if !supported(players.SLOTS[slot].protocol, op) || (o.owner == 0) != (op >= 210) ||
+        RETIRED_BEFORE[peer][o.owner] > o.generation || body[TOKEN + 1] > 3 ||
+        bytes.get_u16be(body, TOKEN + 8) as usize > body.len() - HEADER { return false }
+    let at = (DRAW_HEAD + DRAW_COUNT) % MAX_EVENTS
+    var rows = take_draws()
+    while mem.count(&rows) <= at {
+        if mem.add_row(&mut rows).is_err() { DRAW_DATA = Some(rows); return false }
+    }
+    var copy = mem.empty<u8>()
+    let written = mem.try_extend(&mut copy, body).is_ok()
+    if written { mem.swap_row(&mut rows, at, &mut copy) }
+    let _ = mem.release(copy)
+    DRAW_DATA = Some(rows)
+    if !written { return false }
+    DRAWS[at] = Draw { slot: slot, session: players.SLOTS[slot].id, origin: o }
+    DRAW_COUNT += 1
+    event.wake_set(OWNER)
+    true
+}
+
+pub fn draw_pending() -> bool { DRAW_COUNT > 0 }
+
+fn decode_value(m: &mut lua.VM, raw: &[u8]) -> Option<HostValue> {
+    let root = match json.parse(raw, &mut NODES) { Ok(v) => v, Err(_) => return None }
+    match as_lua(m, root, 0) { Ok(value) => Some(value), Err(_) => None }
+}
+
+fn draw_remote(m: &mut lua.VM, task: &Draw, body: &[u8]) -> bool {
+    let slot = task.slot
+    let op = body[TOKEN]
+    let end = HEADER + bytes.get_u16be(body, TOKEN + 8) as usize
+    let data = &body[HEADER..end]
+    let extra = &body[end..body.len()]
+    let own = owns_screen(slot) && same_origin(&SCREENS[OPEN[slot] - 1].origin, &task.origin)
+    let ok = match op {
+        ipc.SHOW_MENU => menu(m, slot, data),
+        ipc.SHOW_DIALOG => dialog(m, slot, data),
+        ipc.PATCH_MENU => own && update_menu(m, slot, data, extra),
+        ipc.BOSS_BAR => boss_bar(m, slot, data, extra),
+        ipc.ACTION_BAR => action_bar(slot, data),
+        ipc.TITLE => {
+            var times: [i32; 3] = [0; 3]
+            for i in 0..3 {
+                times[i] = bytes.get_u16be(body, TOKEN + 2 + i * 2) as i32
+                if times[i] > 60000 { return false }
+            }
+            (data.len() > 0 || extra.len() > 0) && title(slot, data, extra, times[0], times[1], times[2])
+        }
+        ipc.CLOSE_MENU => (data.len() == 0 || own) && close_menu(slot, data),
+        ipc.CLEAR_DIALOG => own && clear_dialog(slot),
+        ipc.TAB_LIST => tab_list(slot, data, extra),
+        _ => {
+            let second = match decode_value(m, data) { Some(v) => v, None => return false }
+            let third = match decode_value(m, extra) { Some(v) => v, None => return false }
+            lua_draw(m, slot, op as u32, body[TOKEN + 1] as usize, second, third, own).unwrap_or(false)
+        }
+    }
+    if ok && (op == 211 || op == 212 || op == ipc.SHOW_MENU || op == ipc.SHOW_DIALOG) {
+        let s = &mut SCREENS[OPEN[slot] - 1]
+        s.plugin = config.NONE
+        s.origin = task.origin
+    }
+    ok
+}
+
+pub fn process_draw(m: &mut lua.VM) {
+    if DRAW_COUNT == 0 { return }
+    let at = DRAW_HEAD
+    DRAW_HEAD = (DRAW_HEAD + 1) % MAX_EVENTS
+    DRAW_COUNT -= 1
+    let task = DRAWS[at]
+    let o = &task.origin
+    var rows = take_draws()
+    var copy = mem.empty<u8>()
+    mem.swap_row(&mut rows, at, &mut copy)
+    DRAW_DATA = Some(rows)
+    if task.session != 0 && task.slot < players.limit() && players.SLOTS[task.slot].joined &&
+        players.SLOTS[task.slot].id == task.session && cluster.player_epoch(o.peer) == o.epoch &&
+        RETIRED_BEFORE[o.peer][o.owner] <= o.generation {
+        var packet: [u8; >..] = []
+        packet.extend(mem.values(&copy))
+        let mark = lua.value_mark(m)
+        let _ = draw_remote(m, &task, &packet)
+        let _ = lua.release_values(m, mark)
+    }
+    let _ = mem.release(copy)
+}

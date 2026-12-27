@@ -107,8 +107,9 @@ wasm-tools component wit target/wasm32-wasip2/release/greeting.wasm
 ```
 
 Copy `greeting.wasm` next to your `rift.lua`. This guest builds its reply
-locally, so its import allowlist can be empty. Add these fields to the
-configuration and run `rift check` before starting.
+locally, so its import allowlist can be empty. Enable [online mode](plugins.md#player-identity)
+for its player command. Add these fields to the configuration and run
+`rift check` before starting.
 
 ```lua
 components = { greeting = { path = "greeting.wasm", allow = {} } },

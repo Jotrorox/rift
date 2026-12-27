@@ -51,7 +51,7 @@ pub fn report_body(i: usize, event: bool, effective: bool, out: &mut [u8; >..]) 
     out.push(b'{')
     if event { out.extend("\"event\":\"state\",") }
     out.extend("\"server\":")
-    string(out, &config.BACKENDS[i].name)
+    string(out, config.instance(i))
     out.extend(",\"state\":")
     fields(i, out)
     if !event {
@@ -70,7 +70,8 @@ fn changed(i: usize) {
     config.emit_event("servers", &notice)
 }
 
-pub fn cordon(i: usize, on: bool) {
+pub fn cordon(i: usize, on: bool, local: bool = true) {
+    if local { DRAIN_OVERRIDES[i] = Some(on) }
     CORDON[i] = on
     if REPORTS[i].draining {
         REPORTS[i].draining = false

@@ -1,8 +1,8 @@
 # Installation
 
 `rift` runs the proxy and its operator CLI. Keep the optional workers in the
-same directory as the proxy. Use `rift-component` for [Wasm](plugins.md)
-or [trusted LuaJIT workers](plugins-lua.md)
+same directory as the proxy. Use `rift-component` for [Wasm](plugins.md),
+`rift-luajit` for [trusted LuaJIT workers](plugins-lua.md)
 and `rift-database` for [SQL storage](database.md). A deployment without
 those features needs only `rift`. The web interface, Lua interpreter, starter
 configuration and translation data are embedded.
@@ -13,12 +13,12 @@ Select the archive for your operating system and CPU.
 
 | Host | Archive suffix | Programs |
 | --- | --- | --- |
-| Linux x86-64 | `linux-x86_64.tar.gz` | `rift`, `rift-component`, `rift-database` |
-| Linux ARM64 | `linux-aarch64.tar.gz` | `rift`, `rift-component`, `rift-database` |
-| Linux x86-64, static | `linux-x86_64-musl.tar.gz` | `rift`, `rift-component`, `rift-database` |
-| Linux ARM64, static | `linux-aarch64-musl.tar.gz` | `rift`, `rift-component`, `rift-database` |
-| macOS Apple silicon | `macos-aarch64.tar.gz` | `rift`, `rift-component`, `rift-database` |
-| Windows x86-64 | `windows-x86_64.zip` | `rift.exe`, `rift-component.exe`, `rift-database.exe` |
+| Linux x86-64 | `linux-x86_64.tar.gz` | `rift`, `rift-component`, `rift-luajit`, `rift-database` |
+| Linux ARM64 | `linux-aarch64.tar.gz` | `rift`, `rift-component`, `rift-luajit`, `rift-database` |
+| Linux x86-64, static | `linux-x86_64-musl.tar.gz` | `rift`, `rift-component`, `rift-luajit`, `rift-database` |
+| Linux ARM64, static | `linux-aarch64-musl.tar.gz` | `rift`, `rift-component`, `rift-luajit`, `rift-database` |
+| macOS Apple silicon | `macos-aarch64.tar.gz` | `rift`, `rift-component`, `rift-luajit`, `rift-database` |
+| Windows x86-64 | `windows-x86_64.zip` | `rift.exe`, `rift-component.exe`, `rift-luajit.exe`, `rift-database.exe` |
 
 The standard Linux proxy uses the glibc dynamic loader. Choose a static
 archive for Alpine or a container without glibc. All Linux archives use
@@ -31,7 +31,7 @@ include a standalone proxy for each target, a source archive, the
 [RiftPerms Paper plugin](permissions-backends.md), the
 [standalone Java client](network-java.md) and a Maven repository ZIP.
 Use the full target archive when deploying a database or plugin worker.
-The optional LuaJIT runtime needs a LuaJIT 2.1 executable on the host.
+The full archive includes `rift-luajit` for trusted LuaJIT plugins.
 Daily and weekly prereleases are built only when that channel has new
 commits. A nightly uses the source tree's development version, so identify
 it by its tag and checksum.
@@ -54,11 +54,12 @@ You can run them in place or copy them onto your path.
 
 ## Build from source
 
-On a Linux or Apple silicon macOS development machine, install Git, Make,
-a C11 compiler, Meson, Ninja, tar, patch and a POSIX shell. For example, on a
-Debian-family machine with a current Meson package, install `build-essential`,
-`git`, `meson`, `ninja-build`, `patch` and `ca-certificates`. On macOS, use the
-command-line developer tools and install Meson and Ninja.
+On a Linux or Apple silicon macOS development machine, install Python 3.11
+or newer, Git, Make, a C11 compiler, Meson, Ninja, curl, tar, patch and a
+POSIX shell. On a Debian-family machine with current Python and Meson
+packages, install `build-essential`, `python3`, `git`, `meson`, `ninja-build`,
+`curl`, `tar`, `patch` and `ca-certificates`. On macOS, use the command-line
+developer tools and install Python, Meson and Ninja.
 
 For a source build, budget about 8 GiB of available RAM and swap combined.
 A cold cross-build of the Linux ARM64 proxy on Apple silicon used about
@@ -85,11 +86,23 @@ them in zero-initialized memory without materializing every element. Run
 An override such as `make GYR=/absolute/path/to/gyr build` needs a compiler
 with the same changes.
 
+The [LuaJIT build script](../scripts/build-luajit.py) downloads the pinned
+source archive with curl, checks its SHA-256 digest and caches the archive
+and compiled interpreters in `build/luajit/`. For a first build offline,
+provide a local Gyr Git checkout containing the pinned commit and the
+original GitHub tarball for the script's `REVISION`. The same checksum
+check applies to a local archive.
+
+```sh
+GYR_SOURCE=/path/to/gyr RIFT_LUAJIT_ARCHIVE=/path/to/LuaJIT.tar.gz make build
+```
+
 Make prepares a project-local copy of the standard library under
 `build/.rift-std/` for both compiler choices. The [TLS fix](../scripts/gyr-tls-ip.patch)
 checks literal addresses against IP certificate entries and omits DNS
 server names on those connections. It uses the proxy's [address parser](../src/proxyproto/address.gyr).
 The private copy includes the [I/O capacity patch](../scripts/gyr-io-capacity.patch),
+[POSIX reload support](../scripts/gyr-sighup.patch),
 [255-member Raft support](../scripts/gyr-raft-members.patch),
 the worker's [WASI file support](../components/support/wasi_files.gyr)
 and a [QUIC receive buffer patch](../scripts/gyr-quic-poll.patch).
@@ -99,7 +112,10 @@ The original compiler and standard library stay unchanged. Use the Make
 targets so all programs and tests pick up the same library.
 
 Build a different target into its own directory to preserve the native
-executables.
+executables. For a Linux cross-build, install Zig 0.17.1 and put `zig` on
+your path or set `ZIG` to the executable. The Windows build uses
+`x86_64-w64-mingw32-gcc` and the matching MinGW-w64 tools when available,
+and otherwise uses Zig. Build the macOS distribution on Apple silicon.
 
 ```sh
 make HOST=linux-x86_64 OUT=build/linux build
@@ -128,16 +144,17 @@ python3 scripts/verify-package.py dist/rift-*-linux-*-musl.tar.gz
 
 The [build script](../scripts/build-musl) compiles all three Gyr programs.
 The [link step](../scripts/link-musl.py) uses Zig's static musl startup code,
-name resolver and POSIX threads for the proxy and database worker. It
-preserves Gyr's executable addresses and checks the thread-local storage
-layout for each CPU. The component worker already uses Linux system calls
-directly. The build rejects any output with a dynamic loader or shared
-library dependency. The archive verifier repeats these checks on the
-extracted programs and confirms that the two workers match their roles.
+name resolver and POSIX threads. It preserves Gyr's executable addresses
+and checks the thread-local storage layout for each CPU. The [LuaJIT build
+script](../scripts/build-luajit.py) links the interpreter statically with
+the same toolchain. The build rejects any output with a dynamic loader
+or shared library dependency. The archive verifier repeats these checks on
+the extracted programs and confirms the roles of the Gyr workers.
 
 Run `python3 tests/musl.py linux-x86_64 build/linux-x86_64-musl` to check a
 build, substituting `aarch64` for `x86_64` on ARM64. On a matching Linux
-host this also starts the proxy with a Wasm component and a SQLite database.
+host this also starts the proxy with a Wasm component, a trusted LuaJIT
+plugin and a SQLite database.
 In minimal containers, provide `/proc`, writable state directories and the
 usual resolver files under `/etc` for backend hostnames. Gyr reserves
 virtual address space for connection slots and task stacks. If Linux
@@ -174,6 +191,77 @@ for example `[::1]:25566`. Backend DNS names resolve at configuration load
 and reload. Rift tries up to 16 addresses in resolver order within the
 connection deadline.
 
+## Check a deployment
+
+Use the same account, working directory and environment as the service.
+
+```sh
+rift check rift.lua
+rift check --strict rift.lua
+```
+
+Both commands evaluate the Lua configuration and validate its dependencies,
+including TLS identities, required credentials, database records and saved
+permissions. A plain check can run while someone else owns the ports.
+
+`--strict` also tries each TCP and UDP bind, checks that stores and operator
+records are writable, checks for colliding data and lock file names, and
+runs SQLite's `PRAGMA quick_check`. It validates existing
+Raft checkpoints offline and checks a distributed configuration against the
+local deployment record. The write probe creates and immediately removes a
+private temporary file. For [Linux resource limits](managed-servers.md),
+Rift creates an empty child cgroup, checks control file access and removes
+the child. It leaves the parent's controls untouched. The check leaves
+missing stores and directories uncreated. It never starts a backend or
+reserves a port for a future start.
+
+After a successful start, Rift keeps a [deployment record](admin.md#records-on-disk)
+beside the configuration. The strict check recognizes this controller's
+live sockets and still probes newly requested addresses. It reports changes
+that need a restart, including gameplay listeners, removed backends, database
+settings, broker identities and persistent storage. Those changes fail the
+check while the controller runs and produce a warning after shutdown.
+A running peer also reports quorum, connectivity, replication lag and pending
+cluster configuration. Peer status can take a moment to reflect a reconnect.
+An offline check cannot establish reachability. If the record is unavailable,
+Rift reports that it has no previous deployment and checks the requested ports.
+
+## Start a development proxy
+
+To test a backend plugin against a temporary broker and permission store,
+start your local game server on `127.0.0.1:25566` and run the following.
+
+```sh
+rift dev
+```
+
+Players connect to `127.0.0.1:25565` in offline mode. Rift creates the
+`server.dev` backend principal with the [backend preset](permissions-backends.md),
+player API and control access. It prints a JSON client configuration with
+the actual QUIC address, TLS server name `localhost`, CA file and token
+variable. Copy the configuration into your client, then export
+`RIFT_DEV_TOKEN` in the environment that starts the backend plugin.
+
+The terminal also shows the local administrator command and dashboard URL.
+Use `RIFT_ADMIN_TOKEN` with `rift admin` and `RIFT_WEB_TOKEN` for the
+dashboard. Set any of the three variables before launch to reuse a value.
+Choose distinct tokens of 32 to 1,024 printable ASCII bytes without spaces.
+Rift generates and prints only missing tokens. Keep the output private.
+
+```sh
+rift dev --server lobby --backend 127.0.0.1:25570 \
+  --listen 127.0.0.1:0 --bus 127.0.0.1:0 --admin 127.0.0.1:0 --web off
+```
+
+By default the broker uses UDP 7443, the admin service uses TCP 9091 and
+the dashboard uses TCP 8080, all on loopback. The operator endpoints must
+stay on loopback. Set a listener port to `0` to choose a free port, or
+pass `--web off` to disable the dashboard. Use `--dir PATH` to put the
+private session directory under a different parent than `rift-dev/`.
+Each run creates a fresh CA and server key. On normal shutdown Rift removes
+its session directory and discards permission changes. After an abrupt
+termination, remove the abandoned session directory yourself.
+
 ## Direct routing
 
 For a local test without Lua, run the proxy with a listen address, a default
@@ -185,7 +273,9 @@ backend and optional hostname rules.
   --metrics 127.0.0.1:9090 --max-connections 256 --translation auto
 ```
 
-Direct routing uses offline identities. The default assumes the backend uses
-the requested protocol. `--translation auto` and `on` enable discovery.
-`off` disables translation. Use a Lua file for authentication, explicit
-backend versions, health checks, plugin hooks and live reload.
+Direct routing uses offline identities and answers multiplayer menu pings
+locally. Add `--backend-status` to forward those pings to the selected backend.
+Rift discovers backend versions by default (`--translation auto` or `on`).
+Use `--translation off` to disable discovery and translation. Use a Lua file
+for authentication, explicit backend versions, health checks, plugin hooks
+and live reload.

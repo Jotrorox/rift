@@ -26,7 +26,7 @@ group. Run the following installation commands as a system administrator
 from the extracted Linux distribution.
 
 ```sh
-install -m 0755 rift rift-component rift-database /usr/local/bin/
+install -m 0755 rift rift-component rift-database rift-luajit /usr/local/bin/
 install -d -o root -g rift -m 0750 /etc/rift
 install -m 0644 examples/rift.service /etc/systemd/system/rift.service
 ```
@@ -62,8 +62,9 @@ Tagged releases build an AMD64 and ARM64 image from the verified static
 Linux archives and publish the joined image as `ghcr.io/jotrorox/rift:VERSION`.
 Use the version without the leading `v`. Prereleases leave `latest` unchanged.
 To build locally, use the [Dockerfile](../examples/Dockerfile) in an
-extracted Linux archive for the image's CPU. It copies all three executables
-into a Debian runtime with Git, LuaJIT and system CA certificates and runs as
+extracted Linux archive for the image's CPU. It copies the proxy and its
+three workers, including the bundled LuaJIT interpreter, into a Debian
+runtime with Git and system CA certificates. The image runs as
 UID and GID 10001. Only enable native code in [trusted plugins](plugins-lua.md).
 
 ```sh

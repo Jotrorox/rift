@@ -311,6 +311,16 @@ fn write_state(s: &State, runtime: bool, replica: bool, out: &mut [u8; >..]) {
         change_json(&s.log[i], out)
     }
     out.push(b']')
+    if replica {
+        out.extend(",\"access\":")
+        write_access(s, out)
+        out.extend(",\"report_contexts\":")
+        write_names(&s.report_contexts, out)
+        out.extend(",\"limits\":")
+        write_limits(&s.limits, out)
+        out.extend(",\"sweep_interval_ms\":")
+        str.push_u64(out, s.limits.sweep_ms as u64)
+    }
     if !runtime && !replica {
         out.extend(",\"replicated\":")
         boolean(out, s.replicated)

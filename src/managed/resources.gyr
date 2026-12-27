@@ -1,0 +1,51 @@
+// The owner samples once for all its service subscribers and local
+// scheduling decisions. Failure to obtain a measurement is distinct from
+// a host with zero available memory or zero free disk.
+use config
+use thread
+
+const MIB: u64 = 1048576
+pub const UNKNOWN: usize = 0xffffffffffffffff
+pub const MAX_MIB: usize = 0xfffffffffff
+
+pub struct Resources {
+    pub memory_total_mb: usize, pub memory_available_mb: usize,
+    pub disk_total_mb: usize, pub disk_free_mb: usize,
+    pub cpus: usize, pub load_milli: usize,
+}
+
+pub const NO_RESOURCES: Resources = Resources {
+    memory_total_mb: 0, memory_available_mb: UNKNOWN,
+    disk_total_mb: 0, disk_free_mb: UNKNOWN,
+    cpus: 0, load_milli: UNKNOWN,
+}
+
+static var LAST_RESOURCES: Resources = NO_RESOURCES
+static var NEXT_SAMPLE: u64 = 0
+
+fn resources() -> Resources {
+    let now = now_ms()
+    if now < NEXT_SAMPLE { return LAST_RESOURCES }
+    NEXT_SAMPLE = now + 2000
+    var r = NO_RESOURCES
+    r.cpus = thread.cores() as usize
+    read_machine(&mut r)
+    if r.memory_available_mb > r.memory_total_mb { r.memory_available_mb = UNKNOWN }
+    let (total, available) = if config.BASE_DIR.len() == 0 { disk_space(".") } else { disk_space(&config.BASE_DIR) }
+    if total > 0 {
+        r.disk_total_mb = (total / MIB) as usize
+        r.disk_free_mb = (available.min(total) / MIB) as usize
+    }
+    LAST_RESOURCES = r
+    r
+}
+
+pub fn memory_headroom(u: HostUsage) -> usize {
+    if u.memory_limit_mb == 0 { return u.resources.memory_available_mb }
+    let budget = u.memory_limit_mb - u.allocated_mb.min(u.memory_limit_mb)
+    budget.min(u.resources.memory_available_mb)
+}
+
+pub fn low_disk(u: HostUsage) -> bool {
+    u.resources.disk_free_mb < u.min_free_disk_mb
+}

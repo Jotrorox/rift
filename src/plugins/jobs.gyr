@@ -1,115 +1,236 @@
-// A background instance gets its own child process, pipes and task. A job
-// holds one observer slot until job-done completes. Handles are scoped to
-// the component. A separate serial rejects late results after restart.
+// The primary owns one bounded mailbox. A channel number is its owner's
+// index plus a multiple of MAX. Every process has separate pipes and IPC
+// state, even across a reload with both generations alive.
 use component_io as ipc
+use plugin_frames.tx
 use config
 use exec.event
-use exec.full.with_timeout
+use hal.timer
+use mem
 use os
+use os.clock
 use os.file
 use os.process
+use os.sys
+use os.wake
 use str.utf8
 
-const MAX_JOBS: usize = 8
+const MAX_JOBS: usize = 1024
+// Running jobs and completed results do not consume the input queue. A
+// backed-up result queue pauses workers, preserving every accepted job.
+const JOB_SLOTS: usize = MAX_JOBS + config.MAX_BACKGROUND_WORKERS + MAILBOX
 enum JobState { Off, Starting, Running, Stopping }
-static var JOB_STATE: [JobState; MAX] = [JobState.Off; MAX]
-static var JOB_TASK: [u32; MAX] = [0; MAX]
+static var JOB_STATE: [JobState; CHANNELS] = [JobState.Off; CHANNELS]
+static var JOB_TASK: [u32; CHANNELS] = [0; CHANNELS]
+static var JOB_READY: [bool; CHANNELS] = [false; CHANNELS]
+
+struct Job { handle: u64, serial: u64, ok: bool }
+const NO_JOB: Job = Job { handle: 0, serial: 0, ok: false }
+struct Jobs { slots: [usize; JOB_SLOTS], start: usize, count: usize }
+const EMPTY_JOBS: Jobs = Jobs { slots: [0; JOB_SLOTS], start: 0, count: 0 }
+static var JOBS: [Job; MAX * JOB_SLOTS] = [NO_JOB; MAX * JOB_SLOTS]
+static var FREE_JOBS: [Jobs; MAX] = [EMPTY_JOBS; MAX]
+static var QUEUED_JOBS: [Jobs; MAX] = [EMPTY_JOBS; MAX]
+static var DONE_JOBS: [Jobs; MAX] = [EMPTY_JOBS; MAX]
+static var JOB_PAYLOADS: Option<mem.Rows<u8>> = None
+
+fn enqueue_job(q: &mut Jobs, k: usize) {
+    q.slots[(q.start + q.count) % JOB_SLOTS] = k
+    q.count += 1
+}
+
+fn pop_job(q: &mut Jobs) -> usize {
+    let k = q.slots[q.start]
+    q.start = (q.start + 1) % JOB_SLOTS
+    q.count -= 1
+    k
+}
+
+// Rows own only the payloads currently waiting in the input or completion
+// queue. Ownership transfers in constant time. No view of the shared row
+// directory survives a suspension, including on timeout or cancellation.
+fn swap_payload(k: usize, payload: &mut mem.Buffer<u8>) -> bool {
+    let old = JOB_PAYLOADS
+    JOB_PAYLOADS = None
+    var rows = match old { Some(r) => r, None => mem.rows<u8>() }
+    let ok = exchange_row(&mut rows, k, payload)
+    JOB_PAYLOADS = Some(rows)
+    ok
+}
+
+fn discard_payload(k: usize) {
+    var payload = mem.empty<u8>()
+    let _ = swap_payload(k, &mut payload)
+    let _ = mem.release(payload)
+}
 
 fn handle_reply(i: usize, handle: u64, reason: &[u8]) -> bool {
-    ipc.start(&mut TX[i], ipc.REPLY)
-    ipc.wide(&mut TX[i], handle)
-    ipc.bytes(&mut TX[i], reason)
-    !TX[i].bad
+    ipc.start(tx(i), ipc.REPLY)
+    ipc.wide(tx(i), handle)
+    ipc.bytes(tx(i), reason)
+    !tx(i).bad
 }
 
-fn submit_job(i: usize, bytes: &[u8]) -> bool {
-    if !available(i) || JOB_STATE[i] != JobState.Running { return handle_reply(i, 0, "background worker unavailable") }
-    if bytes.len() > ipc.JOB_LIMIT { return handle_reply(i, 0, "job input exceeds 16 KiB") }
-    if config.COMPONENTS[i].jobs_pending >= MAX_JOBS { return handle_reply(i, 0, "job queue is full") }
-    let k = match acquire(i, 0) { Some(k) => k, None => return handle_reply(i, 0, "job queue is full") }
-    let q = &mut REQUESTS[k]
-    q.state = Status.Working
-    config.COMPONENTS[i].jobs += 1
-    q.job = config.COMPONENTS[i].jobs
-    config.COMPONENTS[i].jobs_pending += 1
-    ipc.start(&mut QUEUE[k], ipc.WORK)
-    ipc.bytes(&mut QUEUE[k], bytes)
-    event.wake_set(JOB_TASK[i])
-    handle_reply(i, q.job, "")
-}
-
-fn next_job(i: usize) -> Option<usize> {
-    var first = CAPACITY
-    for k in 0..CAPACITY {
-        let q = &REQUESTS[k]
-        if q.owner != i || q.state != Status.Working { continue }
-        if first == CAPACITY || q.serial < REQUESTS[first].serial { first = k }
+// Job records use a u32 length in the ordinary frame followed by exactly
+// that many bytes on the same pipe, all under the original call deadline.
+async fn read_payload(capture: &mut file.File, payload: &mut mem.Buffer<u8>, size: usize) -> bool {
+    mem.clear(payload)
+    if size > ipc.JOB_LIMIT || mem.try_extend_zeroed(payload, size).is_err() { return false }
+    var at: usize = 0
+    while at < size {
+        match sys_read(file.fd(capture), &mut mem.values_mut(payload)[at..size]) {
+            Ok(0) => return false,
+            Ok(n) => { at += n }
+            Err(e) => {
+                if e.code == sys.EINTR { continue }
+                if e.code != sys.EAGAIN || !await pipe_ready(capture, wake.Interest.Read) { return false }
+            }
+        }
     }
-    if first == CAPACITY { None } else { Some(first) }
+    true
 }
 
-fn job_done(i: usize, k: usize, ticket: u64, ok: bool, bytes: &[u8]) {
-    let q = &mut REQUESTS[k]
-    if q.owner != i || q.state != Status.Working || q.serial != ticket || !available(i) { return }
-    let f = &mut QUEUE[k]
-    ipc.start(f, ipc.CALL)
-    ipc.put(f, ipc.JOB_DONE as u8)
-    ipc.wide(f, q.job)
-    ipc.put(f, if ok { 1 } else { 0 })
-    ipc.bytes(f, bytes)
+async fn accept_job(i: usize, capture: &mut file.File, payload: &mut mem.Buffer<u8>) -> bool {
+    var r = ipc.Reader { at: 4, bad: false }
+    let size = ipc.read_number(&RX[i], &mut r) as usize
+    if !ipc.done(&RX[i], &r) || !await read_payload(capture, payload, size) { return false }
+    if !available(i) || !config.COMPONENTS[i].worker_running { return handle_reply(i, 0, "background worker unavailable") }
+    if QUEUED_JOBS[i].count >= LIVE[i].capacity || FREE_JOBS[i].count == 0 { return handle_reply(i, 0, "job queue is full") }
+    let k = pop_job(&mut FREE_JOBS[i])
+    if !swap_payload(k, payload) { enqueue_job(&mut FREE_JOBS[i], k); return handle_reply(i, 0, "job storage unavailable") }
+    config.COMPONENTS[i].jobs += 1
+    config.COMPONENTS[i].jobs_pending += 1
+    JOBS[k] = Job { handle: config.COMPONENTS[i].jobs, ..NO_JOB }
+    enqueue_job(&mut QUEUED_JOBS[i], k)
+    // All dynamic instances share one Gyr pool waker.
+    event.wake_set(WORKERS[i].task)
+    handle_reply(i, JOBS[k].handle, "")
+}
+
+fn finish_job(i: usize, k: usize, ok: bool, payload: &mut mem.Buffer<u8>) {
+    if !available(i) { return }
+    let _ = swap_payload(k, payload)
+    SERIAL += 1
+    JOBS[k].serial = SERIAL
+    JOBS[k].ok = ok
     if !ok { config.COMPONENTS[i].job_errors += 1 }
-    q.state = Status.Pending
+    enqueue_job(&mut DONE_JOBS[i], k)
     event.wake_set(WORKERS[i].task)
 }
 
-async fn job_exchange(i: usize, feed: &file.File, capture: &mut file.File) -> bool {
-    let channel = i + MAX
+fn failed_job(i: usize, k: usize) {
+    var payload = mem.empty<u8>()
+    let _ = mem.try_extend(&mut payload, "background worker stopped")
+    finish_job(i, k, false, &mut payload)
+    let _ = mem.release(payload)
+}
+
+fn completed_before(i: usize, next_request: Option<usize>) -> bool {
+    let q = &DONE_JOBS[i]
+    if q.count == 0 { return false }
+    match next_request {
+        None => true,
+        Some(k) => JOBS[q.slots[q.start]].serial < REQUESTS[k].serial,
+    }
+}
+
+async fn deliver_job(i: usize, feed: &file.File, capture: &mut file.File) -> bool {
+    let k = pop_job(&mut DONE_JOBS[i])
+    if DONE_JOBS[i].count == MAILBOX - 1 { event.wake_set(WORKERS[i].task) }
+    var payload = mem.empty<u8>()
+    let _ = swap_payload(k, &mut payload)
+    ipc.start(tx(i), ipc.CALL)
+    ipc.put(tx(i), ipc.JOB_DONE as u8)
+    ipc.wide(tx(i), JOBS[k].handle)
+    ipc.put(tx(i), if JOBS[k].ok { 1 } else { 0 })
+    ipc.number(tx(i), mem.len(&payload) as u32)
+    let since = clock.monotonic_us()
+    let ok = await call(i, feed, capture, false, mem.values(&payload))
+    let outcome = if !ok && WORKERS[i].timed_out { TIMEOUT } else if !ok || ANSWERS[i].action == ipc.FAIL { ERROR } else { SUCCESS }
+    call_metric(i, ipc.JOB_DONE, since, outcome)
+    let _ = mem.release(payload)
+    enqueue_job(&mut FREE_JOBS[i], k)
+    config.COMPONENTS[i].jobs_pending -= 1
+    config.COMPONENTS[i].callbacks += 1
+    config.CALLBACKS += 1
+    ok
+}
+
+async fn job_exchange(n: usize, feed: &file.File, capture: &mut file.File, payload: &mut mem.Buffer<u8>, starting: bool, packet: &mut ipc.Frame) -> bool {
+    let i = n % MAX
+    var first = true
     loop {
-        if !await send(channel, feed) || !await receive(channel, capture) { return fail(i, "background worker pipe closed") }
-        let f = &RX[channel]
+        if !await send(n, feed) || (first && !await send_bytes(feed, mem.values(payload))) ||
+            !await receive(n, capture, packet) { return fail(i, "background worker pipe closed") }
+        first = false
+        let f = packet
         var r = ipc.reader()
         let tag = ipc.byte(f, &mut r)
         if tag == ipc.FAIL { return fail(i, ipc.read(f, &mut r)) }
-        if tag != ipc.SERVICE { return true }
-        if !await service(channel, &mut r) { return false }
+        if tag == ipc.SERVICE {
+            if !await service(n, &mut r, f) { return fail(i, "invalid background service") }
+            continue
+        }
+        if starting {
+            if tag != ipc.READY || !ipc.done(f, &r) { return fail(i, "invalid work-init response") }
+            return true
+        }
+        let status = ipc.byte(f, &mut r)
+        let size = ipc.read_number(f, &mut r) as usize
+        if tag != ipc.OUTCOME || status > 1 || !ipc.done(f, &r) || !await read_payload(capture, payload, size) ||
+            (status == 0 && !utf8.valid(mem.values(payload))) { return fail(i, "invalid work outcome") }
+        return true
     }
 }
 
-async fn job_call(i: usize, feed: &file.File, capture: &mut file.File, starting: bool) -> bool {
+async fn cancelled_job(n: usize) {
+    while !stopping(n % MAX) && JOB_STATE[n] != JobState.Stopping { await event.pending() }
+}
+
+async fn job_call(n: usize, feed: &file.File, capture: &mut file.File, payload: &mut mem.Buffer<u8>, starting: bool, packet: &mut ipc.Frame) -> bool {
+    let i = n % MAX
     let limit = (budget(i, if starting { INIT } else { WORK }) as u64).ms()
-    match await with_timeout(limit, job_exchange(i, feed, capture)) {
-        Ok(ok) => ok,
-        Err(_) => fail(i, "background worker deadline exceeded"),
+    let since = clock.monotonic_us()
+    let answer: Option<bool> = select {
+        _ = cancelled_job(n) => return false,
+        _ = timer.after(limit) => None,
+        result = job_exchange(n, feed, capture, payload, starting, packet) => Some(result),
+    }
+    if !starting {
+        let outcome = match answer { Some(true) => if packet.data[3] == 1 { SUCCESS } else { ERROR }, Some(false) => ERROR, None => TIMEOUT }
+        call_metric(i, METRIC_WORK, since, outcome)
+    }
+    match answer {
+        Some(ok) => ok,
+        None => fail(i, "background worker deadline exceeded"),
     }
 }
 
-async fn run_jobs(i: usize, child: &mut process.Child, feed: &file.File, capture: &mut file.File) -> bool {
-    let channel = i + MAX
-    if !await bridge(channel, feed) { return fail(i, "cannot start LuaJIT job worker") }
-    boot(i, true)
-    if !await job_call(i, feed, capture, true) { return false }
-    if RX[channel].end != 3 || RX[channel].data[2] != ipc.READY { return fail(i, "invalid work-init response") }
-    if CLOSING || JOB_STATE[i] != JobState.Starting { return true }
-    JOB_STATE[i] = JobState.Running
+async fn run_jobs(n: usize, child: &mut process.Child, feed: &file.File, capture: &mut file.File, packet: &mut ipc.Frame) -> bool {
+    let i = n % MAX
+    if !await bridge(n, feed) { return fail(i, "cannot start LuaJIT job worker") }
+    boot(n)
+    var empty = mem.empty<u8>()
+    let ready = await job_call(n, feed, capture, &mut empty, true, packet)
+    let _ = mem.release(empty)
+    if !ready { return false }
+    if stopping(i) || JOB_STATE[n] != JobState.Starting { return true }
+    JOB_STATE[n] = JobState.Running
+    JOB_READY[n] = true
+    config.COMPONENTS[i].workers_running += 1
     config.COMPONENTS[i].worker_running = true
     event.wake_set(WORKERS[i].task)
-    while !CLOSING && JOB_STATE[i] == JobState.Running {
-        if let Some(k) = next_job(i) {
-            let ticket = REQUESTS[k].serial
-            let f = &mut TX[channel]
-            f.bad = false
-            f.end = QUEUE[k].end
-            for j in 2..f.end { f.data[j] = QUEUE[k].data[j] }
-            if !await job_call(i, feed, capture, false) { return false }
-            let response = &RX[channel]
-            var r = ipc.reader()
-            if ipc.byte(response, &mut r) != ipc.OUTCOME { return fail(i, "invalid work outcome") }
-            let tag = ipc.byte(response, &mut r)
-            let data = ipc.read(response, &mut r)
-            if tag > 1 || data.len() > ipc.JOB_LIMIT || !ipc.done(response, &r) || (tag == 0 && !utf8.valid(data)) {
-                return fail(i, "invalid work outcome")
-            }
-            job_done(i, k, ticket, tag == 1, data)
+    while !stopping(i) && JOB_STATE[n] == JobState.Running {
+        if QUEUED_JOBS[i].count != 0 && DONE_JOBS[i].count < MAILBOX && available(i) {
+            let k = pop_job(&mut QUEUED_JOBS[i])
+            var payload = mem.empty<u8>()
+            let _ = swap_payload(k, &mut payload)
+            ipc.start(tx(n), ipc.WORK)
+            ipc.number(tx(n), mem.len(&payload) as u32)
+            let ok = await job_call(n, feed, capture, &mut payload, false, packet)
+            if ok { finish_job(i, k, packet.data[3] == 1, &mut payload) } else { failed_job(i, k) }
+            let _ = mem.release(payload)
+            if !ok { return false }
             continue
         }
         match process.try_wait(child) {
@@ -122,49 +243,102 @@ async fn run_jobs(i: usize, child: &mut process.Child, feed: &file.File, capture
     true
 }
 
-async fn job_worker(i: usize) {
-    JOB_TASK[i] = event.me()
-    match open(i, true) {
-        Ok((process_, feed, read)) => {
-            var child = process_
-            var capture = read
-            let ok = await run_jobs(i, &mut child, &feed, &mut capture)
-            config.COMPONENTS[i].worker_running = false
-            if !ok && JOB_STATE[i] == JobState.Running {
-                if LIVE[i].restart == Restart.Never {
-                    config.FAILURES += 1
-                    config.COMPONENTS[i].failures += 1
+async fn job_worker(n: usize) {
+    let i = n % MAX
+    JOB_TASK[n] = event.me()
+    // Allocate input only for live worker tasks, once across restarts.
+    var packet = ipc.EMPTY
+    var delay = LIVE[i].initial as u64
+    while !stopping(i) && JOB_STATE[n] == JobState.Starting {
+        let since = clock.monotonic_us()
+        var initialized = false
+        match open(i, true) {
+            Ok((process_, feed, read)) => {
+                var child = process_
+                var capture = read
+                let ok = await run_jobs(n, &mut child, &feed, &mut capture, &mut packet)
+                if JOB_READY[n] {
+                    initialized = true
+                    JOB_READY[n] = false
+                    config.COMPONENTS[i].workers_running -= 1
+                    config.COMPONENTS[i].worker_running = config.COMPONENTS[i].workers_running != 0
                 }
-                for k in 0..CAPACITY {
-                    if REQUESTS[k].owner == i && REQUESTS[k].state == Status.Working {
-                        job_done(i, k, REQUESTS[k].serial, false, "background worker stopped")
-                    }
-                }
+                if JOB_STATE[n] == JobState.Running { JOB_STATE[n] = JobState.Starting }
+                await reap(n, child, feed, capture, ok, &mut packet)
+                if ok { break }
             }
-            JOB_STATE[i] = JobState.Stopping
-            await reap(i + MAX, child, feed, capture, ok)
+            Err(e) => { let _ = fail(i, os.strerror(e)) }
         }
-        Err(e) => { let _ = fail(i, os.strerror(e)) }
+        if !available(i) || JOB_STATE[n] == JobState.Stopping { break }
+        config.FAILURES += 1
+        config.COMPONENTS[i].failures += 1
+        // A worker that cannot initialize after a crash follows the same
+        // retry policy as its primary. Only "always" retries a failed boot.
+        if LIVE[i].restart == Restart.Never || (!initialized && LIVE[i].restart == Restart.OnFailure) { break }
+        if clock.monotonic_us() - since >= LIVE[i].reset as u64 * 1000 { delay = LIVE[i].initial as u64 }
+        let end = clock.monotonic_us() + delay * 1000
+        while available(i) && JOB_STATE[n] == JobState.Starting {
+            let now = clock.monotonic_us()
+            if now >= end { break }
+            event.schedule(event.now() +% (end - now) as u32)
+            await event.pending()
+        }
+        if !available(i) || JOB_STATE[n] != JobState.Starting { break }
+        if !unchanged(i) { let _ = fail(i, "background worker file changed, reload the configuration"); break }
+        config.COMPONENTS[i].restarts += 1
+        delay = (delay * 2).min(LIVE[i].maximum as u64)
     }
-    JOB_TASK[i] = 0
-    JOB_STATE[i] = JobState.Off
+    JOB_TASK[n] = 0
+    JOB_STATE[n] = JobState.Off
+    // A worker in backoff still owns its place in the pool. Preserve the
+    // FIFO until every worker has given up, including failed reinitialization.
+    if available(i) && QUEUED_JOBS[i].count != 0 {
+        var exhausted = true
+        for j in 0..LIVE[i].workers {
+            if JOB_STATE[i + (j + 1) * MAX] != JobState.Off { exhausted = false; break }
+        }
+        if exhausted {
+            while QUEUED_JOBS[i].count != 0 { failed_job(i, pop_job(&mut QUEUED_JOBS[i])) }
+        }
+    }
     event.wake_set(WORKERS[i].task)
 }
 
 async fn start_jobs(i: usize) -> bool {
     if !LIVE[i].background { return true }
-    JOB_STATE[i] = JobState.Starting
-    if (spawn task(i + MAX)).is_err() {
-        JOB_STATE[i] = JobState.Off
-        return fail(i, "no task slot for background worker")
+    FREE_JOBS[i] = EMPTY_JOBS
+    for k in 0..LIVE[i].capacity + LIVE[i].workers + MAILBOX { enqueue_job(&mut FREE_JOBS[i], i * JOB_SLOTS + k) }
+    for j in 0..LIVE[i].workers {
+        let n = i + (j + 1) * MAX
+        JOB_STATE[n] = JobState.Starting
+        if (spawn task(n)).is_err() {
+            JOB_STATE[n] = JobState.Off
+            return fail(i, "no task slot for background worker")
+        }
     }
-    while !CLOSING && JOB_STATE[i] == JobState.Starting { await event.pending() }
-    JOB_STATE[i] == JobState.Running
+    while !stopping(i) {
+        if config.COMPONENTS[i].workers_running == LIVE[i].workers { return true }
+        for j in 0..LIVE[i].workers {
+            if JOB_STATE[i + (j + 1) * MAX] == JobState.Off { return false }
+        }
+        await event.pending()
+    }
+    false
 }
 
 async fn stop_jobs(i: usize) {
-    if JOB_STATE[i] == JobState.Off { return }
-    JOB_STATE[i] = JobState.Stopping
-    event.wake_set(JOB_TASK[i])
-    while JOB_STATE[i] != JobState.Off { await event.pending() }
+    for j in 0..LIVE[i].workers {
+        let n = i + (j + 1) * MAX
+        if JOB_STATE[n] == JobState.Off { continue }
+        JOB_STATE[n] = JobState.Stopping
+        event.wake_set(JOB_TASK[n])
+    }
+    for j in 0..LIVE[i].workers {
+        while JOB_STATE[i + (j + 1) * MAX] != JobState.Off { await event.pending() }
+    }
+    while QUEUED_JOBS[i].count != 0 { discard_payload(pop_job(&mut QUEUED_JOBS[i])) }
+    while DONE_JOBS[i].count != 0 { discard_payload(pop_job(&mut DONE_JOBS[i])) }
+    config.COMPONENTS[i].jobs_pending = 0
+    config.COMPONENTS[i].workers_running = 0
+    config.COMPONENTS[i].worker_running = false
 }

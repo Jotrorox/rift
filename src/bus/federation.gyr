@@ -16,8 +16,8 @@ static var CONNECTED: usize = 0
 // at most SUBSCRIPTIONS entries. All row views end before the executor can
 // run another publication or replace a peer's interests.
 struct RemoteInterest {
-    id: u64, served: u64, subject: [u8; SUBJECT], queue: [u8; NAME],
-    subject_len: u8, queue_len: u8,
+    id: u64, served: u64, subject: [u8; SUBJECT], queue: [u8; QUEUE_NAME],
+    subject_len: u16, queue_len: u8,
 }
 static var INTERESTS: Option<mem.Rows<RemoteInterest>> = None
 static var STAGING: Option<mem.Buffer<RemoteInterest>> = None
@@ -57,39 +57,73 @@ fn put_id(out: &mut [u8; >..], id: u64) {
     out.extend(&buf)
 }
 
+pub const INTEREST_LIMIT: usize = SUBSCRIPTIONS * (SUBJECT + QUEUE_NAME + 12)
+
 pub fn interests(out: &mut mem.Buffer<u8>) -> bool {
     var buf: [u8; >..] = []
+    let filters = take_patterns()
+    var ok = true
     for i in 0..USED {
         let sub = &SUBS[i]
-        if sub.interest.id == 0 || sub.slow || sub.interest.filter.local { continue }
+        if sub.interest.id == 0 || sub.slow || sub.interest.local { continue }
+        let p = &mem.values(&filters)[i]
+        if !buf.try_reserve(p.subject_len as usize + p.queue_len as usize + 12) { ok = false; break }
         put_id(&mut buf, sub.interest.id)
-        put_string(&mut buf, &sub.interest.filter.subject)
-        put_string(&mut buf, &sub.interest.filter.queue)
+        put_string(&mut buf, &p.subject[0..p.subject_len as usize])
+        put_string(&mut buf, &p.queue[0..p.queue_len as usize])
     }
-    mem.try_extend(out, &buf).is_ok()
+    PATTERNS = Some(filters)
+    ok && mem.try_extend(out, &buf).is_ok()
+}
+
+// Use separate ID indices for the old and proposed rows. The generation
+// makes a small refresh proportional to the row size. The fixed table is
+// at most half full, even for a complete broker.
+const INDEX_SIZE: usize = SUBSCRIPTIONS * 2
+struct IndexEntry { generation: u64, slot: usize }
+const FREE_ENTRY: IndexEntry = IndexEntry { generation: 0, slot: 0 }
+static var OLD_IDS: [IndexEntry; INDEX_SIZE] = [FREE_ENTRY; INDEX_SIZE]
+static var NEW_IDS: [IndexEntry; INDEX_SIZE] = [FREE_ENTRY; INDEX_SIZE]
+static var INDEX_GENERATION: u64 = 0
+
+fn id_bucket(id: u64) -> usize {
+    ((id ^ (id >> 32) ^ (id >> 16)) % INDEX_SIZE as u64) as usize
 }
 
 fn parse_interests(packet: &[u8], old: &[RemoteInterest], next: &mut mem.Buffer<RemoteInterest>) -> Result<(), bytes.Error> {
+    INDEX_GENERATION += 1
+    for i in 0..old.len() {
+        var b = id_bucket(old[i].id)
+        while OLD_IDS[b].generation == INDEX_GENERATION { b = (b + 1) % INDEX_SIZE }
+        OLD_IDS[b] = IndexEntry { generation: INDEX_GENERATION, slot: i }
+    }
     var r = bytes.reader(packet)
     while !r.is_done() {
         if mem.len(next) == SUBSCRIPTIONS { return Err(bytes.Error.Length) }
         let id = r.read_u64be()?
         let subject = read_string(&mut r)?
         let group = read_string(&mut r)?
-        if id == 0 || !valid_subject(subject, true) || (group.len() > 0 && !valid_name(group)) { return Err(bytes.Error.Tag) }
+        if id == 0 || !valid_subject(subject, true) || !valid_queue(group) { return Err(bytes.Error.Tag) }
         let entries = mem.values(next)
-        for i in 0..entries.len() {
-            if entries[i].id == id { return Err(bytes.Error.Tag) }
+        let bucket = id_bucket(id)
+        var b = bucket
+        while NEW_IDS[b].generation == INDEX_GENERATION {
+            if entries[NEW_IDS[b].slot].id == id { return Err(bytes.Error.Tag) }
+            b = (b + 1) % INDEX_SIZE
         }
-        var interest = RemoteInterest { id: id, served: 0, subject: [0; SUBJECT], queue: [0; NAME],
-            subject_len: subject.len() as u8, queue_len: group.len() as u8 }
+        NEW_IDS[b] = IndexEntry { generation: INDEX_GENERATION, slot: entries.len() }
+        var interest = RemoteInterest { id: id, served: 0, subject: [0; SUBJECT], queue: [0; QUEUE_NAME],
+            subject_len: subject.len() as u16, queue_len: group.len() as u8 }
         for i in 0..subject.len() { interest.subject[i] = subject[i] }
         for i in 0..group.len() { interest.queue[i] = group[i] }
         // Opening an unrelated reply inbox must not reset which worker
         // was served most recently on this peer.
         if group.len() != 0 {
-            for i in 0..old.len() {
+            var prior = bucket
+            while OLD_IDS[prior].generation == INDEX_GENERATION {
+                let i = OLD_IDS[prior].slot
                 if old[i].id == id { interest.served = old[i].served; break }
+                prior = (prior + 1) % INDEX_SIZE
             }
         }
         if mem.try_push(next, interest).is_err() { return Err(bytes.Error.Length) }
@@ -132,7 +166,10 @@ pub fn online(peer: usize, owner: u32) {
 pub fn offline(peer: usize) {
     if REMOTE[peer].online { CONNECTED -= 1 }
     REMOTE[peer].online = false
-    clear(&mut REMOTE[peer].messages)
+    while let Some(id) = pop(&mut REMOTE[peer].messages) {
+        delivered(M[id].receipt, Acknowledgement.Unavailable)
+        release(id)
+    }
 }
 
 pub fn forget(peer: usize) {
@@ -154,15 +191,23 @@ fn forward(peer: usize, recipient: u64, id: usize) -> bool {
 }
 
 pub fn outgoing(peer: usize, out: &mut mem.Buffer<u8>) -> bool {
+    var receipt: usize = 0
+    outgoing_delivery(peer, out, &mut receipt, REVISION)
+}
+
+pub fn outgoing_delivery(peer: usize, out: &mut mem.Buffer<u8>, receipt: &mut usize, advertised: u64) -> bool {
     let remote = &mut REMOTE[peer]
     let receiver = remote.recipients[remote.messages.head]
-    let id = match pop(&mut remote.messages) { Some(x) => x, None => return false }
+    let id = match pop_through(&mut remote.messages, advertised) { Some(x) => x, None => return false }
+    receipt = M[id].receipt
+    if receipt != 0 && !awaiting_delivery(receipt) { release(id); return false }
     var header: [u8; >..] = []
     put_id(&mut header, receiver)
     put_string(&mut header, &M[id].subject)
     put_string(&mut header, &M[id].reply)
     put_string(&mut header, &M[id].principal)
     let ok = mem.try_extend(out, &header).is_ok() && copy_to(id, out)
+    if !ok { delivered(receipt, Acknowledgement.Unavailable) }
     release(id)
     ok
 }
@@ -186,7 +231,9 @@ pub fn incoming(packet: &[u8]) -> Result<bool, bytes.Error> {
     }
     for i in 0..USED {
         let interest = &SUBS[i].interest
-        if interest.id != recipient || interest.filter.local || !covers(&interest.filter.subject, subject) { continue }
+        if interest.id != recipient || interest.local { continue }
+        let filter = filter_at(i)
+        if !covers(&filter.subject, subject) { continue }
         let id = store(subject, reply, principal, payload)
         if id == 0 { DROPPED += 1; return Ok(false) }
         let ok = enqueue(i, id)
@@ -199,12 +246,13 @@ pub fn incoming(packet: &[u8]) -> Result<bool, bytes.Error> {
 
 // Reserved target zero carries a trusted peer operation. It is never a
 // subscription and is unreachable via external PUBLISH or REQUEST.
-pub fn send_action(peer: usize, verb: &[u8], target: &[u8], payload: &[u8]) -> bool {
+pub fn send_action(peer: usize, verb: &[u8], target: &[u8], payload: &[u8], receipt: usize = 0) -> bool {
     // Internal stream commands and fetch replies include framing and grants
     // in addition to the user payload. External publish limits are unchanged.
-    if peer >= PEERS || !REMOTE[peer].online || verb.len() > SUBJECT || target.len() > SUBJECT || payload.len() > FRAME_LIMIT { return false }
+    if peer >= PEERS || !REMOTE[peer].online || verb.len() > SUBJECT || target.len() > SUBJECT || payload.len() > REPLICA_LIMIT { return false }
     let id = store(verb, target, "", payload)
     if id == 0 { return false }
+    M[id].receipt = receipt
     let sent = forward(peer, 0, id)
     release(id)
     sent

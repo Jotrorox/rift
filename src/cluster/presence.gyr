@@ -109,7 +109,7 @@ fn submit_expiry(node: &mut raft.Node) {
         packet[0] = EXPIRE_OWNER
         packet[1] = id as u8
         bytes.set_u64be(&mut packet, 2, EPOCHS[id])
-        EXPIRING[id] = raft.propose(node, &packet).unwrap_or(0)
+        EXPIRING[id] = submit_log(node, &packet).unwrap_or(0)
     }
 }
 

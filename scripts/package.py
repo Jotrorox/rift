@@ -5,6 +5,7 @@ import argparse
 import gzip
 import hashlib
 import io
+import mmap
 from pathlib import Path
 import platform
 import re
@@ -28,15 +29,18 @@ FILES = (
     "gyr.toml", "gyr.lock", "gyr.version", "Makefile",
     "scripts/bootstrap-gyr", "scripts/prepare-std", "scripts/gyr-tls-ip.patch",
     "scripts/java-maven.py", "scripts/build-musl", "scripts/link-musl.py",
+    "scripts/build-luajit.py", "scripts/luajit-COPYRIGHT",
     "scripts/musl-COPYRIGHT", "scripts/musl-ZIG-LICENSE",
-    "scripts/gyr-compiler.patch", "scripts/gyr-io-capacity.patch", "scripts/gyr-raft-members.patch",
-    "scripts/gyr-quic-poll.patch",
-    "scripts/check-docs.py", "scripts/package.py", "scripts/test.py", "scripts/verify-package.py",
+    "scripts/gyr-compiler.patch", "scripts/gyr-io-capacity.patch", "scripts/gyr-sighup.patch", "scripts/gyr-raft-members.patch",
+    "scripts/gyr-quic-poll.patch", "scripts/gyr-wasi-host.patch",
+    "scripts/check-docs.py", "scripts/package.py", "scripts/test.py", "scripts/build-test-proxy.py", "scripts/verify-package.py",
     "scripts/nightly.py", "scripts/release.py",
     "site/README.md", "site/package.json", "site/package-lock.json",
+    "process_guard/gyr.toml",
     "database/gyr.toml", "database/gyr.lock", "database/protocol/gyr.toml",
     "components/gyr.toml", "components/gyr.lock", "components/protocol/gyr.toml",
     "components/tests/guard.wat", "components/tests/guard.wasm",
+    "components/tests/host.wat", "components/tests/host.wasm",
     "components/tests/jobs.wat", "components/tests/jobs.wasm", "components/tests/http.wit", "wit/rift-plugin.wit",
     "java/gradlew", "java/gradlew.bat", "java/gradle/wrapper/gradle-wrapper.jar",
     "java/gradle/wrapper/gradle-wrapper.properties", "java/settings.gradle.kts", "java/build.gradle.kts",
@@ -64,6 +68,7 @@ PATTERNS = (
     "site/*.mjs", "site/assets/*",
     "components/src/*.lua", "components/support/*.gyr",
     "docs/*.md", "src/**/*.gyr", "components/src/*.gyr", "components/protocol/src/*.gyr",
+    "process_guard/src/**/*.gyr",
     "database/src/**/*.gyr", "database/protocol/src/**/*.gyr",
     "java/*/build.gradle.kts", "java/*/src/**/*.java", "java/*/src/*/resources/*.yml",
     "java/*.md", "adapters/pumpkin/*.md", "adapters/pumpkin/src/**/*.rs", "adapters/pumpkin/examples/*.rs",
@@ -109,7 +114,23 @@ def check_executable(path, target, program):
     host = target.removesuffix("-musl")
     if not path or executable_target(path) != host:
         raise ValueError(f"{program} must be a {target} executable")
-    if target.endswith("-musl"):
+    # The pinned release compiler keeps only the selected branch of
+    # auth.configure. Check the image even for renamed or cross-built files.
+    with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        if image.find(b"A local test server will verify logins") >= 0:
+            raise ValueError("the session-test build cannot be distributed")
+        if program == "rift" and image.find(b"RIFT_TEST_SESSION_URL requires the session-test build") < 0:
+            raise ValueError("missing production session verifier in rift")
+    if target.endswith("-musl") and program == "rift-luajit":
+        # The interpreter is built by its own toolchain. Require an ELF
+        # executable without an interpreter or a dynamic section.
+        data = path.read_bytes()
+        offset = struct.unpack_from("<Q", data, 32)[0]
+        stride, count = struct.unpack_from("<HH", data, 54)
+        if stride != 56 or not count or any(
+                struct.unpack_from("<I", data, offset + i * stride)[0] in (2, 3) for i in range(count)):
+            raise ValueError("rift-luajit is not statically linked")
+    elif target.endswith("-musl"):
         # Inspect the program headers, Gyr image, linked imports and TLS
         # before packing and again after extracting the final archive.
         subprocess.run([sys.executable, ROOT / "scripts/link-musl.py", host,
@@ -133,10 +154,11 @@ def locked_inputs(paths):
                 raise ValueError(f"compile-time input changed since the last Gyr build: {path}")
 
 
-def entries(target, binary, component, database=None):
+def entries(target, binary, component, database=None, luajit=None):
     if target != "source":
         suffix = ".exe" if target.startswith("windows") else ""
-        for name, path in (("rift", binary), ("rift-component", component), ("rift-database", database)):
+        for name, path in (("rift", binary), ("rift-component", component), ("rift-database", database),
+                           ("rift-luajit", luajit)):
             check_executable(path, target, name)
             yield name + suffix, path, 0o755
     paths = {ROOT / file for file in FILES}
@@ -175,6 +197,7 @@ def main():
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--component", type=Path)
     parser.add_argument("--database", type=Path)
+    parser.add_argument("--luajit", type=Path)
     parser.add_argument("--host", choices=("native", "source", *TARGETS), default="native")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
@@ -191,7 +214,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.dist) as folder:
         tmp = Path(folder) / name
         with tmp.open("wb") as stream:
-            pack(stream, label, entries(target, args.binary, args.component, args.database), windows)
+            pack(stream, label, entries(target, args.binary, args.component, args.database, args.luajit), windows)
         with tmp.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         manifest = tmp.with_name(name + ".sha256")

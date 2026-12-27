@@ -17,7 +17,7 @@ const WORLD_RPC: u8 = 11
 const FILE_REQUEST_MAX: usize = managed.FILE_PART + 2048
 // 2,000 escaped NAME_MAX entries plus metadata.
 const FILE_ANSWER_MAX: usize = 1310720
-const FILE_HEAD: usize = 62
+const FILE_HEAD: usize = 78
 const FILE_RESULT: usize = 19
 
 struct FileRequest {
@@ -69,7 +69,7 @@ fn collect_file_reply(peer: usize, answer: &mut mem.Buffer<u8>) -> bool {
 }
 
 fn file_peer(peer: usize) -> bool {
-    peer < LIVE.members.len() && serving_peer(peer) && !retired(LIVE.id) && !retired(LIVE.members[peer].id) && !control.DRAINING
+    control.READY && serving_peer(peer) && !control.DRAINING
 }
 
 fn queued_files(peer: usize, serial: u64) -> bool {
@@ -120,7 +120,12 @@ async fn send_files(peer: usize, route: &mut peers.Route) -> bool {
     if serial == 0 || req.sent || !queued_files(peer, serial) { return true }
     req.sent = true
     let kind = peers.Kind { code: req.code, class: peers.Class.Control }
-    let limit = if req.code == WORLD_RPC { FILE_RESULT } else if req.code == COPY_RPC { FILE_RESULT + managed.FILE_PART } else { FILE_ANSWER_MAX }
+    let limit = match req.code {
+        WORLD_RPC => FILE_RESULT,
+        CONSOLE_RPC => FILE_RESULT + managed.TAIL,
+        COPY_RPC => FILE_RESULT + managed.FILE_PART,
+        _ => FILE_ANSWER_MAX,
+    }
     var packet = mem.empty<u8>()
     swap_file_payload(peer, &mut packet)
     var answer = mem.empty<u8>()
@@ -140,14 +145,29 @@ async fn send_files(peer: usize, route: &mut peers.Route) -> bool {
     ok
 }
 
+// A stable routing slot can acquire a new instance between service
+// reports. Check the generation and the owner's process epoch before
+// dispatching console, file, backup or controller-copy operations.
+fn owner_stamp(i: usize, peer: usize) -> [u8; 16] {
+    var stamp: [u8; 16] = [0; 16]
+    bytes.set_u64be(&mut stamp, 0, REMOTE_EPOCH[peer])
+    bytes.set_u64be(&mut stamp, 8, managed.instance_id(i))
+    stamp
+}
+
+fn valid_stamp(i: usize, packet: &[u8], at: usize) -> bool {
+    bytes.get_u64be(packet, at) == PLAYER_EPOCH && bytes.get_u64be(packet, at + 8) == managed.instance_id(i)
+}
+
 fn parse_file(peer: usize, packet: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
     if packet.len() < FILE_HEAD { return 400 }
     let n = packet[1] as usize
     let end = FILE_HEAD + n + bytes.get_u16be(packet, 2) as usize
     if n == 0 || n > 32 || end > packet.len() || end - FILE_HEAD - n > 1023 { return 400 }
-    let i = config.backend(&packet[FILE_HEAD..FILE_HEAD + n]).unwrap_or(config.NONE)
+    let i = config.backend_slot(&packet[FILE_HEAD..FILE_HEAD + n]).unwrap_or(config.NONE)
     if i >= GAMES || service_role(i) != EXPORT || !controlled_by(i, peer) ||
         !equal_bytes(&packet[30..62], managed.service_contract(i)) { return 403 }
+    if !valid_stamp(i, packet, 62) { return 409 }
     var op = managed.FileOp {
         action: packet[0], token: bytes.get_u64be(packet, 4), offset: bytes.get_u32be(packet, 12) as usize,
         size: bytes.get_u32be(packet, 16) as usize, modified: bytes.get_u64be(packet, 20), directory: false,
@@ -163,17 +183,28 @@ fn parse_file(peer: usize, packet: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
 }
 
 async fn receive_files(peer: usize, kind: u8, s: &mut quic.Stream, packet: &[u8]) -> bool {
-    if !file_peer(peer) || packet.len() > FILE_REQUEST_MAX { return false }
+    if packet.len() > FILE_REQUEST_MAX { return false }
     var reply = mem.empty<u8>()
     if mem.try_extend_zeroed(&mut reply, FILE_RESULT).is_err() { let _ = mem.release(reply); return false }
-    let status: u16 = if kind == FILE_RPC { parse_file(peer, packet, &mut reply) } else if kind == BACKUP_RPC { backup_message(peer, packet, &mut reply) } else if kind == COPY_RPC { copy_message(peer, packet, &mut reply) } else { world_message(peer, packet) }
+    // A controller can still have a recent grant from the previous process.
+    // Keep the shared route open while the new owner recovers its locks.
+    let status: u16 = if !file_peer(peer) { 503 } else {
+        match kind {
+            FILE_RPC => parse_file(peer, packet, &mut reply),
+            CONSOLE_RPC => console_message(peer, packet, &mut reply),
+            BACKUP_RPC => backup_message(peer, packet, &mut reply),
+            COPY_RPC => copy_message(peer, packet, &mut reply),
+            WORLD_RPC => world_message(peer, packet),
+            _ => 400,
+        }
+    }
     bytes.set_u16be(mem.values_mut(&mut reply), 0, status)
     let sent = await peers.respond(s, peers.OK, mem.values(&reply), RPC_TIMEOUT)
     let _ = mem.release(reply)
     sent.is_ok()
 }
 
-fn encode_file(i: usize, op: &managed.FileOp, path: &[u8], data: &[u8], packet: &mut mem.Buffer<u8>) -> bool {
+fn encode_file(i: usize, peer: usize, op: &managed.FileOp, path: &[u8], data: &[u8], packet: &mut mem.Buffer<u8>) -> bool {
     let name = &config.BACKENDS[i].name
     var header: [u8; FILE_HEAD] = [0; FILE_HEAD]
     header[0] = op.action
@@ -184,6 +215,7 @@ fn encode_file(i: usize, op: &managed.FileOp, path: &[u8], data: &[u8], packet: 
     bytes.set_u32be(&mut header, 16, op.size as u32)
     bytes.set_u64be(&mut header, 20, op.modified)
     for k, b in managed.service_contract(i) { header[30 + k] = b }
+    for k, b in &owner_stamp(i, peer) { header[62 + k] = b }
     mem.try_extend(packet, &header).is_ok() && mem.try_extend(packet, name).is_ok() &&
         mem.try_extend(packet, path).is_ok() && mem.try_extend(packet, data).is_ok()
 }
@@ -213,7 +245,7 @@ async fn next_file(i: usize, path: &[u8], op: &mut managed.FileOp, input: &mem.B
     if role == 0 || role == EXPORT || !managed.can_control(i) { return 403 }
     var packet = mem.empty<u8>()
     var answer = mem.empty<u8>()
-    let made = encode_file(i, op, path, &mem.values(input)[start..end], &mut packet)
+    let made = encode_file(i, role as usize - 1, op, path, &mem.values(input)[start..end], &mut packet)
     let ok = made && await file_call(role as usize - 1, FILE_RPC, &packet, &mut answer)
     let _ = mem.release(packet)
     let status: u16 = if ok { decode_file(op, mem.values(&answer), reply) } else { 503 }
@@ -223,8 +255,11 @@ async fn next_file(i: usize, path: &[u8], op: &mut managed.FileOp, input: &mem.B
 
 pub async fn file_action(i: usize, path: &[u8], op: &mut managed.FileOp, input: &mem.Buffer<u8>, reply: &mut mem.Buffer<u8>) -> u16 {
     if !managed.file_relative(path) || mem.len(input) > managed.FILE_LIMIT { return 400 }
+    let generation = if i < GAMES { managed.instance_id(i) } else { 0 }
     loop {
+        if i < GAMES && generation != managed.instance_id(i) { return 409 }
         let status = await next_file(i, path, op, input, reply)
+        if i < GAMES && generation != managed.instance_id(i) { return 409 }
         if status != 200 {
             if op.action == managed.FILE_PUT && op.offset != 0 {
                 op.action = managed.FILE_CANCEL

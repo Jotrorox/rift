@@ -1,6 +1,5 @@
 // Both the CLI and the dashboard use this dispatcher. The privilege check
 // happens here, even when the caller can reach the same action via a URL.
-use auth
 use bus
 use cluster
 use config
@@ -8,7 +7,6 @@ use control
 use fmt
 use managed
 use mem
-use network
 use os.clock
 use os.socket
 use permissions
@@ -35,6 +33,7 @@ fn actor_json(actor: &Actor, out: &mut [u8; >..]) {
         quote(out, name)
     }
     out.push(b']')
+    if actor.web && actor.grants & EXTENSIONS != 0 && LIVE.on_http { out.extend(",\"on_http\":true") }
     if scoped(actor) {
         out.extend(",\"groups\":[")
         for i in 0..actor.groups.len() {
@@ -48,8 +47,8 @@ fn actor_json(actor: &Actor, out: &mut [u8; >..]) {
 
 // A group drain also closes its members. An idle process configured for
 // on-demand startup remains eligible before it has opened its game port.
-fn available(i: usize) -> bool {
-    control.available(i) && control.available(managed.group_base(i)) && managed.routable(i)
+fn available(i: usize, generation: u64 = 0) -> bool {
+    control.available(i) && control.available(managed.group_base(i)) && managed.routable(i, generation)
 }
 
 // Keep one admission decision for the public probe, badge and operators.
@@ -78,101 +77,74 @@ fn counts() -> (usize, usize) {
     (total, accepting)
 }
 
-fn summary(out: &mut [u8; >..], public: bool) {
+fn summary(out: &mut [u8; >..]) {
     let (total, accepting) = counts()
     let pause = paused_by(accepting)
     let now = timestamp()
     let age = now - now.min(control.STARTED)
     let line = fmt.text(n = 320, "\"ready\":{},\"players_online\":{},\"max_players\":{},\"backends_available\":{},\"backends_total\":{},\"maintenance\":{},\"draining\":{},\"uptime_seconds\":{}",
-        pause.len() == 0, players.count(config.NONE), policy.maximum(), accepting, total,
+        pause.len() == 0, players.count(config.NONE) + cluster.count(), policy.maximum(), accepting, total,
         control.MAINTENANCE, control.DRAINING, age)
     out.extend(line.bytes())
-    if !public {
-        let detail = fmt.text(n = 156, ",\"admission\":\"{}\",\"players_reserved\":{},\"connection_limit\":{}",
-            if pause.len() > 0 { pause } else { "open" }, players.RESERVED, policy.CURRENT.max_connections)
-        out.extend(detail.bytes())
-    }
+    let detail = fmt.text(n = 156, ",\"admission\":\"{}\",\"players_reserved\":{},\"connection_limit\":{}",
+        if pause.len() > 0 { pause } else { "open" }, players.RESERVED, policy.CURRENT.max_connections)
+    out.extend(detail.bytes())
 }
 
-fn players_json(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) {
-    out.push(b'[')
-    var first = true
-    for i in 0..players.limit() {
-        let p = &players.SLOTS[i]
-        if !p.active || !p.joined || p.backend >= config.NBACKENDS || !visible[p.backend] { continue }
-        if !first { out.push(b',') }
-        first = false
-        let head = fmt.text(n = 206, "{{\"connection_id\":{},\"uuid\":\"{}\",\"protocol\":{},\"online_mode\":{},\"since\":{},\"name\":",
-            p.id, &auth.dashed(&p.uuid), p.protocol, p.online, p.since)
-        out.extend(head.bytes())
-        quote(out, &p.name)
-        out.extend(",\"locale\":")
-        quote(out, &p.locale)
-        out.extend(",\"language\":")
-        quote(out, players.language(p))
-        out.extend(",\"server\":")
-        if p.backend < config.NBACKENDS { quote(out, &config.BACKENDS[p.backend].name) } else { out.extend("null") }
+fn status_json(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS], limited: bool) {
+    out.push(b'{')
+    summary(out)
+    let counters = fmt.text(n = 320, ",\"generation\":{},\"connections\":{},\"active\":{},\"switches\":{},\"bytes_up\":{},\"bytes_down\":{},\"online_mode\":{},\"listeners\":[",
+        config.REVISION, stats.CONNECTIONS, stats.ACTIVE, stats.SWITCHES, stats.UP, stats.DOWN, config.ONLINE)
+    out.extend(counters.bytes())
+    for i in 0..config.NLISTENERS {
+        if i != 0 { out.push(b',') }
+        let l = &config.LISTENERS[i]
+        out.extend("{\"name\":")
+        quote(out, &l.name)
+        let line = fmt.text(n = 98, ",\"address\":\"{}\",\"default_backend\":", control.BOUND[i].unwrap_or(l.addr))
+        out.extend(line.bytes())
+        if !limited && l.route < config.NBACKENDS { quote(out, &managed.route_name(l.route, &config.BACKENDS[l.route].name)) } else { out.extend("null") }
         out.push(b'}')
     }
-    out.push(b']')
-}
-
-fn status_json(out: &mut [u8; >..], public: bool, visible: &[bool; config.MAX_BACKENDS], limited: bool) {
-    out.push(b'{')
-    summary(out, public)
-    if !public {
-        let counters = fmt.text(n = 320, ",\"generation\":{},\"connections\":{},\"active\":{},\"switches\":{},\"bytes_up\":{},\"bytes_down\":{},\"online_mode\":{},\"listeners\":[",
-            config.REVISION, stats.CONNECTIONS, stats.ACTIVE, stats.SWITCHES, stats.UP, stats.DOWN, config.ONLINE)
-        out.extend(counters.bytes())
-        for i in 0..config.NLISTENERS {
-            if i != 0 { out.push(b',') }
-            let l = &config.LISTENERS[i]
-            out.extend("{\"name\":")
-            quote(out, &l.name)
-            let line = fmt.text(n = 98, ",\"address\":\"{}\",\"default_backend\":", control.BOUND[i].unwrap_or(l.addr))
-            out.extend(line.bytes())
-            if !limited && l.route < config.NBACKENDS { quote(out, &config.BACKENDS[l.route].name) } else { out.extend("null") }
-            out.push(b'}')
-        }
-        out.extend("],\"routes\":[")
-        for i in 0..config.NHOSTS {
-            if limited { break }
-            if i != 0 { out.push(b',') }
-            let h = &config.HOSTS[i]
-            out.extend("{\"listener\":")
-            quote(out, &config.LISTENERS[h.listener].name)
-            out.extend(",\"host\":")
-            quote(out, &h.name)
-            out.extend(",\"backend\":")
-            quote(out, &config.BACKENDS[h.backend].name)
-            out.push(b'}')
-        }
-        out.extend("],\"services\":{")
-        for i in 0..4 {
-            if i != 0 { out.push(b',') }
-            quote(out, service_name(i))
-            out.push(b':')
-            if let Some(addr) = ACTIVE[i].bound { quote(out, socket.display_socket_addr(&addr).bytes()) } else { out.extend("null") }
-        }
-        out.extend("},\"backends\":[")
-        var first = true
-        for i in 0..config.NBACKENDS {
-            if !visible[i] || !managed.registered(i) { continue }
-            if !first { out.push(b',') }
-            first = false
-            let b = &config.BACKENDS[i]
-            out.extend("{\"name\":")
-            quote(out, &b.name)
-            let group = managed.group_base(i)
-            control.report_json(i, out)
-            let line = fmt.text(n = 300, ",\"address\":\"{}\",\"healthy\":{},\"available\":{},\"draining\":{},\"group_draining\":{},\"players\":{},\"capacity\":{},\"queued\":{}}}",
-                b.addr, control.HEALTHY[i], available(i), control.drained(i), group != i && control.CORDON[group],
-                players.count(i), managed.admission_limit(i), queue.waiting(i))
-            out.extend(line.bytes())
-        }
-        out.extend("],\"players\":")
-        players_json(out, visible)
+    out.extend("],\"routes\":[")
+    for i in 0..config.NHOSTS {
+        if limited { break }
+        if i != 0 { out.push(b',') }
+        let h = &config.HOSTS[i]
+        out.extend("{\"listener\":")
+        quote(out, &config.LISTENERS[h.listener].name)
+        out.extend(",\"host\":")
+        quote(out, &h.name)
+        out.extend(",\"backend\":")
+        quote(out, &managed.route_name(h.backend, &config.BACKENDS[h.backend].name))
+        out.push(b'}')
     }
+    out.extend("],\"services\":{")
+    for i in 0..4 {
+        if i != 0 { out.push(b',') }
+        quote(out, service_name(i))
+        out.push(b':')
+        if let Some(addr) = ACTIVE[i].bound { quote(out, socket.display_socket_addr(&addr).bytes()) } else { out.extend("null") }
+    }
+    out.extend("},\"backends\":[")
+    var first = true
+    for i in 0..config.NBACKENDS {
+        if !visible[i] || !managed.registered(i) { continue }
+        if !first { out.push(b',') }
+        first = false
+        let b = &config.BACKENDS[i]
+        out.extend("{\"name\":")
+        quote(out, config.instance(i))
+        let group = managed.group_base(i)
+        control.report_json(i, out)
+        let line = fmt.text(n = 300, ",\"address\":\"{}\",\"healthy\":{},\"available\":{},\"draining\":{},\"group_draining\":{},\"players\":{},\"capacity\":{},\"queued\":{}}}",
+            b.addr, control.HEALTHY[i], available(i), control.drained(i), group != i && control.CORDON[group],
+            players.count(i) + cluster.remote_count(config.instance(i)), managed.admission_limit(i), queue.waiting(i))
+        out.extend(line.bytes())
+    }
+    out.extend("],\"players\":")
+    players_json(out, visible, limited, 0, players.MAX)
     out.push(b'}')
 }
 
@@ -184,21 +156,6 @@ fn words(line: &[u8]) -> (&[u8], &[u8]) {
 
 fn switch_value(v: &[u8]) -> Option<bool> {
     if str.eq(v, "on") { Some(true) } else if str.eq(v, "off") { Some(false) } else { None }
-}
-
-fn player_slot(name: &[u8]) -> Option<usize> {
-    if !str.starts_with(name, "#") {
-        if let Some(i) = players.find(name) { if players.SLOTS[i].joined { return Some(i) } }
-    }
-    let offset: usize = if str.starts_with(name, "#") { 1 } else { 0 }
-    let digits = &name[offset..name.len()]
-    if digits.len() == 0 { return None }
-    let id = match str.parse_u64(digits) { Some(v) => v, None => return None }
-    for i in 0..players.limit() {
-        let p = &players.SLOTS[i]
-        if p.active && p.joined && p.id == id { return Some(i) }
-    }
-    None
 }
 
 fn valid_line(line: &[u8]) -> bool {
@@ -215,28 +172,34 @@ fn reply_text(out: &mut [u8; >..], success: bool, message: &[u8]) -> u16 {
     200
 }
 
-fn player_action(op: &[u8], args: &[u8], out: &mut [u8; >..]) -> u16 {
-    let (name, value) = words(args)
-    if name.len() == 0 || value.len() == 0 { return error(out, 400, "Provide a player name, UUID or #connection-id and an argument.") }
-    let slot = match player_slot(name) {
-        Some(i) => i,
+fn post_player(op: &[u8], name: &[u8], value: &[u8], http: bool, out: &mut [u8; >..], receipt: usize = 0) -> u16 {
+    let row = match bus.target_row(name) {
+        Some(p) => p,
         None => return error(out, 404, "That player is no longer online."),
     }
     var queued = false
     if str.eq(op, "transfer") {
-        let to = match config.backend(value) {
+        let to = match managed.destination(value) {
             Some(i) => i,
             None => return error(out, 404, "Unknown destination server."),
         }
-        if !available(to) { return error(out, 409, "The destination is unavailable.") }
-        if !cluster.access_ready() || !network.allowed(slot, to) { return error(out, 409, "This player cannot access the destination.") }
-        if players.SLOTS[slot].backend == to { return error(out, 409, "The player is already on that server.") }
-        queued = players.move_to(slot, to)
+        if !available(to, managed.requested_id(to, value)) { return error(out, 409, "The destination is unavailable.") }
+        // Only the session owner has the live world and backend contexts.
+        // For a remote player, move_local checks these before acknowledging.
+        if !cluster.access_ready() || row.peer == bus.LOCAL && !permissions.allowed(&row.name, config.instance(to), &row.backend) {
+            return error(out, 409, "This player cannot access the destination.")
+        }
+        // A group alias shares its first member's slot. The session owner
+        // balances the group, so only reject an exact current destination.
+        if str.eq(&row.backend, config.instance(to)) && !managed.group_alias(to, value) {
+            return error(out, 409, "The player is already on that server.")
+        }
+        queued = bus.move_player(&row, &row.backend, to, "admin", receipt, value)
     } else {
-        if value.len() > 2048 { return error(out, 400, "Text is limited to 2048 bytes.") }
-        queued = if str.eq(op, "kick") { players.kick(slot, value) } else { players.send(slot, value) }
+        queued = bus.player_text(&row, value, str.eq(op, "kick"), true, receipt)
     }
     if !queued { return error(out, 409, "Could not queue this player action.") }
+    if http { out.extend("{\"online\":true}"); return 200 }
     reply_text(out, true, "Player action queued.")
 }
 
@@ -265,6 +228,19 @@ fn grant_for(op: &[u8]) -> u32 {
     }
 }
 
+// Keep web-only inspection grants narrow. In particular, a cluster
+// summary read cannot be used for a roster dump or a cluster command.
+fn operator_grant(who: &Actor, op: &[u8], args: &[u8]) -> u32 {
+    if who.web {
+        if str.eq(op, "perms") {
+            return permission_grant(true, args.len() == 0 || permissions.read_only(args))
+        }
+        if str.eq(op, "cluster") && (args.len() == 0 || str.eq(args, "status")) { return CLUSTER | READ }
+        if str.eq(op, "history") { return DEPLOY | CONFIG }
+    }
+    grant_for(op)
+}
+
 fn backup_json(name: &[u8], out: &mut [u8; >..]) -> u16 {
     var result: [u8; >..] = []
     if !managed.backups(name, &mut result) { return error(out, 400, &result) }
@@ -275,8 +251,8 @@ fn backup_json(name: &[u8], out: &mut [u8; >..]) -> u16 {
 fn snapshot(who: &Actor, op: &[u8], out: &mut [u8; >..]) -> u16 {
     let visible = visible_backends(who)
     match op {
-        "status" => status_json(out, false, &visible, scoped(who)),
-        "players" => { out.extend("{\"players\":"); players_json(out, &visible); out.push(b'}') }
+        "status" => status_json(out, &visible, scoped(who)),
+        "players" => { out.extend("{\"players\":"); players_json(out, &visible, scoped(who), 0, players.MAX); out.push(b'}') }
         "metrics" => stats.render_for(out, &visible),
         "metrics.json" => return metrics_json(out, &visible),
         "servers" | "groups" => managed.snapshot_for(out, &visible),
@@ -284,7 +260,11 @@ fn snapshot(who: &Actor, op: &[u8], out: &mut [u8; >..]) -> u16 {
         "nodes/plan" => { let _ = cluster.fleet_command("node plan", out) }
         "templates" => managed.templates(out),
         "backups" => return backup_json("", out),
-        "perms" => permissions.snapshot(out),
+        "perms" => {
+            // The local console can inspect a witness's replicated revision.
+            if who.web && cluster.is_witness() { return error(out, 409, "A witness cannot manage permissions.") }
+            permissions.snapshot(out)
+        }
         "cluster" => cluster.snapshot(out),
         "bus" => bus.snapshot(out),
         "plugins" => config.plugins(out),
@@ -307,6 +287,13 @@ fn operate(who: &Actor, op: &[u8], args: &[u8], line: &[u8], out: &mut [u8; >..]
         return reply_text(out, ok, &result)
     }
     match op {
+        "players" => {
+            let (page, size) = words(args)
+            let offset = if page.len() == 0 { 0 } else { str.parse_u64(page).unwrap_or(4294967296) }
+            let limit = if size.len() == 0 { players.MAX as u64 } else { str.parse_u64(size).unwrap_or(0) }
+            if !player_page(who, offset, limit, out) { return error(out, 400, "Use players [OFFSET [LIMIT]].") }
+            200
+        }
         "metrics" => {
             if wire.equal(args, "json") { return metrics_json(out, &visible_backends(who)) }
             if args.len() != 0 { return error(out, 400, "Use metrics or metrics json.") }
@@ -324,21 +311,21 @@ fn operate(who: &Actor, op: &[u8], args: &[u8], line: &[u8], out: &mut [u8; >..]
         "directory" => directory_json(args, out),
         "maintenance" => {
             let on = match switch_value(args) { Some(b) => b, None => return error(out, 400, "Use maintenance on or maintenance off.") }
-            control.MAINTENANCE = on
+            control.maintenance(on)
             reply_text(out, true, if on { "Maintenance enabled." } else { "Maintenance disabled." })
         }
         "drain" => {
+            if !control.READY { return error(out, 409, "Managed servers are starting.") }
             let (name, value) = words(args)
             let on = match switch_value(value) { Some(b) => b, None => return error(out, 400, "Use drain SERVER on or drain SERVER off.") }
-            let i = match config.backend(name) { Some(i) => i, None => return error(out, 404, "Unknown server.") }
+            let i = match managed.destination(name) { Some(i) => i, None => return error(out, 404, "Unknown server.") }
             if !managed.registered(i) { return error(out, 404, "Unregistered server.") }
             control.cordon(i, on)
             reply_text(out, true, if on { "Server is draining." } else { "Drain ended." })
         }
-        "transfer" | "message" | "kick" => player_action(op, args, out),
         "broadcast" => {
             if args.len() == 0 || args.len() > 2048 { return error(out, 400, "Provide a message of 1 to 2048 bytes.") }
-            let count = players.broadcast(args)
+            let count = bus.broadcast_text(args)
             let text = fmt.text(n = 64, "Queued for {} {}.", count, if count == 1 { "player" } else { "players" })
             reply_text(out, true, text.bytes())
         }
@@ -350,7 +337,7 @@ fn operate(who: &Actor, op: &[u8], args: &[u8], line: &[u8], out: &mut [u8; >..]
             reply_text(out, true, "Shutdown accepted.")
         }
         "start" | "stop" | "restart" | "create" | "remove" | "group" | "backup" | "restore" | "sync" | "download" |
-            "logs" | "console" | "perms" | "cluster" | "bus" => {
+            "perms" | "cluster" | "bus" => {
             if args.len() == 0 && (str.eq(op, "perms") || str.eq(op, "cluster") || str.eq(op, "bus")) {
                 return snapshot(who, op, out)
             }
@@ -471,11 +458,18 @@ async fn command(who: &Actor, body: &[u8], reply: &mut mem.Buffer<u8>, stop: &mu
         audit(who, event, name, status)
         return status
     }
-    let grant = grant_for(op)
+    let grant = operator_grant(who, op, args)
     if grant == 0 { return fail(reply, 400, "Unknown command. Run rift admin --help for the list.") }
     var code: u16 = 200
     if who.grants & grant == 0 {
         code = fail(reply, 403, "Permission denied.")
+    } else if str.eq(op, "perms") && cluster.is_witness() &&
+        (who.web || (args.len() > 0 && !permissions.read_only(args))) {
+        code = fail(reply, 409, "A witness cannot manage permissions.")
+    } else if str.eq(op, "transfer") || str.eq(op, "message") || str.eq(op, "kick") {
+        code = await player_command(who, op, args, reply)
+    } else if str.eq(op, "logs") || str.eq(op, "console") {
+        code = await console_route(op, args, reply)
     } else if str.eq(op, "language") {
         code = await change_language(args, reply)
     } else if str.eq(op, "cluster") && str.starts_with(args, "backup ") {
@@ -489,12 +483,18 @@ async fn command(who: &Actor, body: &[u8], reply: &mut mem.Buffer<u8>, stop: &mu
         if config.PENDING || config.RESTARTING_COMPONENT || SAVING {
             code = fail(reply, 409, "Another configuration update is in progress.")
         } else if await config.reload() {
-            if mem.try_extend(reply, "{\"ok\":true,\"message\":\"Configuration reloaded.\"}").is_err() { code = 503 }
+            if cluster.pending_restart() {
+                code = 202
+                let staged = fmt.text(n = 256, "{{\"ok\":true,\"pending_restart\":true,\"message\":\"{}\"}}", &cluster.restart_message())
+                if mem.try_extend(reply, staged.bytes()).is_err() { code = 503 }
+            } else if mem.try_extend(reply, "{\"ok\":true,\"message\":\"Configuration reloaded.\"}").is_err() { code = 503 }
         } else if who.grants & CONFIG != 0 {
             code = rejected_config(reply)
         } else {
             code = fail(reply, 400, "Configuration rejected. Check the proxy log.")
         }
+    } else if str.eq(op, "perms") && args.len() > 0 && !permissions.read_only(args) && cluster.permissions_enabled() {
+        code = await permission_command(who, args, reply)
     } else {
         code = run_now(who, op, args, line, reply)
         if code == 200 && str.eq(op, "shutdown") { stop = true }
@@ -503,20 +503,6 @@ async fn command(who: &Actor, body: &[u8], reply: &mut mem.Buffer<u8>, stop: &mu
         audit(who, op, target_of(op, args), code)
     }
     code
-}
-
-fn remote_players(query: &[u8], out: &mut [u8; >..]) -> bool {
-    var offset: Option<u64> = None
-    var limit: Option<u64> = None
-    if query.len() > 0 {
-        var items = str.split(query, b'&')
-        while let Some(field) = items.next() {
-            let (key, value) = match str.split_once(field, b'=') { Some(v) => v, None => return false }
-            let n = match str.parse_u64(value) { Some(v) => v, None => return false }
-            if str.eq(key, "offset") && offset.is_none() { offset = Some(n) } else if str.eq(key, "limit") && limit.is_none() { limit = Some(n) } else { return false }
-        }
-    }
-    cluster.roster_page(offset.unwrap_or(0), limit.unwrap_or(cluster.PLAYER_PAGE), out)
 }
 
 fn get_json(who: &Actor, route: &[u8], query: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
@@ -530,7 +516,10 @@ fn get_json(who: &Actor, route: &[u8], query: &[u8], reply: &mut mem.Buffer<u8>)
         actor_json(who, &mut out)
     } else if str.eq(route, "cluster/players") {
         if who.grants & CLUSTER == 0 { return fail(reply, 403, "Permission denied.") }
-        if !remote_players(query, &mut out) { return fail(reply, 400, "Use a nonnegative offset and a limit from 1 to 4096.") }
+        let args = player_query(query, true)
+        if args.is_none() || !cluster.roster_page(args.unwrap().offset, args.unwrap().limit, &mut out) {
+            return fail(reply, 400, "Use a nonnegative offset and a limit from 1 to 4096.")
+        }
     } else if str.eq(route, "files") {
         if who.grants & FILES == 0 { return fail(reply, 403, "Permission denied.") }
         file_roots(who, &mut out)
@@ -547,10 +536,16 @@ fn get_json(who: &Actor, route: &[u8], query: &[u8], reply: &mut mem.Buffer<u8>)
         code = config_json(&mut out, &route[8..route.len()])
         audit(who, "view_revision", "", code)
     } else {
-        let allowed = grant_for(route)
+        let allowed = operator_grant(who, route, "")
         if allowed == 0 { return fail(reply, 404, "Unknown API resource.") }
         if who.grants & allowed == 0 { return fail(reply, 403, "Permission denied.") }
-        code = snapshot(who, route, &mut out)
+        if str.eq(route, "nodes/plan") && query.len() > 0 {
+            if !str.starts_with(query, "spread=") { return fail(reply, 400, "Use spread=0..100.") }
+            let spread = str.parse_u64(&query[7..query.len()]).unwrap_or(101)
+            if spread > 100 { return fail(reply, 400, "Use spread=0..100.") }
+            let plan = fmt.text(n = 32, "node plan --spread {}", spread)
+            let _ = cluster.fleet_command(plan.bytes(), &mut out)
+        } else { code = snapshot(who, route, &mut out) }
         if str.eq(route, "config") { audit(who, "view_config", "", code) }
         if str.eq(route, "definitions") { audit(who, "view_definitions", "", code) }
     }

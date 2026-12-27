@@ -44,12 +44,12 @@ fn snapshot(p: &Player) -> Player {
         protocol: p.protocol, ids: p.ids, phase: Phase.Login, listener: p.listener,
         host: p.host, port: p.port, peer: p.peer, peer_port: p.peer_port, name: p.name,
         uuid: p.uuid, world_id: p.world_id, key: p.key, key_start: p.key_start, key_end: p.key_end,
-        settings: p.settings, brand: p.brand, slot: p.slot, negotiated: false, admitted: false, forced: false, signed_chat: p.signed_chat, playing: false, switch_reason: [], failure: [],
+        settings: p.settings, brand: p.brand, slot: p.slot, negotiated: false, admitted: false, identified: true, forced: false, cause: players.Cause.Command, attempt: None, signed_chat: p.signed_chat, playing: false, announced: p.announced, switch_reason: [], failure: [],
     }
 }
 
 async fn prepare(p: &mut Player, t: &mut translate.Route,
-    body: &mut mem.Buffer<u8>, to: usize) -> Result<(Link, Reservation), Failure> {
+    body: &mut mem.Buffer<u8>, to: usize, generation: u64) -> Result<(Link, Reservation), Failure> {
     let slot = p.slot
     // During a mass transfer keep the old worlds usable as the candidate
     // budget fills. A cancelled client must not hold or wait for a permit.
@@ -61,7 +61,7 @@ async fn prepare(p: &mut Player, t: &mut translate.Route,
     let choices = [to]
     let result: Result<(Link, Reservation), Failure> = select {
         _ = cancelled(slot) => Err(Failure.Gone),
-        attempt = change(p, t, body, &choices, false) => attempt,
+        attempt = change(p, t, body, &choices, false, generation) => attempt,
     }
     IN_FLIGHT -= 1
     STAGE[slot] = Progress.Ready
@@ -88,6 +88,9 @@ async fn current(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.R
 async fn finish_transfer(p: &mut Player, c: &mut Link, fresh: &mut translate.Route, body: &mut mem.Buffer<u8>,
     staged: &mem.Buffer<u8>, candidate: &Player, flow: Flow,
     result: Result<(Link, Reservation), Failure>) -> Result<Link, Failure> {
+    // The staged connection no longer owns this attempt. Finish it here
+    // on rollback or in the live relay after the new world is usable.
+    p.attempt = candidate.attempt
     var denied = false
     match result {
         Ok((next, lease)) => {
@@ -108,6 +111,7 @@ async fn finish_transfer(p: &mut Player, c: &mut Link, fresh: &mut translate.Rou
             if let Failure.Denied = failure { denied = true }
         }
     }
+    await report_transfer(p, false)
     if let Flow.Continue = flow { logger.switch_failed(&candidate.trace, &p.failure, denied) }
     queue.failure(p.slot)
     match flow {
@@ -126,13 +130,14 @@ async fn replacement(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut transla
     fresh: &mut translate.Route, body: &mut mem.Buffer<u8>, flow: Flow) -> Result<Link, Failure> {
     if let Flow.Reconfigure = flow { return Err(Failure.Reconfigure) }
     var end = flow
-    if let Flow.Move(to, forced) = flow {
+    if let Flow.Move(to, forced, cause, generation) = flow {
         var staged = mem.empty<u8>()
         var candidate = snapshot(p)
         candidate.forced = forced
+        candidate.cause = cause
         candidate.trace.backend = to
         STAGE[p.slot] = Progress.Pending
-        let (old, prepared) = await join(current(p, c, b, t, body), prepare(&mut candidate, fresh, &mut staged, to))
+        let (old, prepared) = await join(current(p, c, b, t, body), prepare(&mut candidate, fresh, &mut staged, to, generation))
         STAGE[p.slot] = Progress.Idle
         let result = await finish_transfer(p, c, fresh, body, &staged, &candidate, old, prepared)
         let _ = mem.release(staged)

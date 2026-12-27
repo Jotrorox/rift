@@ -78,7 +78,7 @@ fn target_context(a: &Args, start: usize) -> Option<Context> {
         if !context_args(a, start, &mut ctx) { return None }
     } else if let Some(slot) = players.find(arg(a, 1)) {
         let p = &players.SLOTS[slot]
-        if p.joined && p.backend < config.NBACKENDS { return player_context(arg(a, 1), &config.BACKENDS[p.backend].name) }
+        if p.joined && p.backend < config.NBACKENDS { return player_context(arg(a, 1), config.instance(p.backend)) }
     }
     Some(ctx)
 }
@@ -90,7 +90,7 @@ fn check_command(s: &State, a: &Args, out: &mut [u8; >..]) -> bool {
     let key = arg(a, at)
     if !valid_node(key) { return fail(out, "Invalid permission node.") }
     let ctx = match target_context(a, at + 1) { Some(ctx) => ctx, None => return fail(out, "Invalid contexts.") }
-    let owner = if is(a, 0, "group") { group(s, target) } else { user(s, target) }
+    let owner = if is(a, 0, "group") { group(s, target) } else { query_user(s, target) }
     if owner == NO && (is(a, 0, "group") || (!valid_username(target) && uuid(target).is_none())) {
         return fail(out, reason(Issue.Missing))
     }
@@ -286,16 +286,53 @@ fn list_records(s: &State, a: &Args, out: &mut [u8; >..]) -> bool {
     subject_info(s, owner, a, out)
 }
 
+enum Query { Help, Log, Doctor, Directory, Meta, Compiled, Check, List }
+
+// Keep web authorization and dispatch on exactly the same parsed tokens.
+// In particular, sync changes the backend generation, and export writes
+// a file on the proxy even though neither changes the permission store.
+fn query(a: &Args) -> Option<Query> {
+    if a.spans.len() == 0 || is(a, 0, "help") { return Some(Query.Help) }
+    if is(a, 0, "log") { return Some(Query.Log) }
+    if is(a, 0, "doctor") { return Some(Query.Doctor) }
+    if is(a, 0, "registered") || is(a, 0, "backends") { return Some(Query.Directory) }
+    if is(a, 0, "meta") { return Some(Query.Meta) }
+    if is(a, 0, "compiled") { return Some(Query.Compiled) }
+    let subject = is(a, 0, "user") || is(a, 0, "group")
+    if is(a, 0, "check") || is(a, 0, "trace") || (subject && is(a, 2, "permission") && is(a, 3, "check")) {
+        return Some(Query.Check)
+    }
+    if is(a, 0, "listgroups") || is(a, 0, "listtracks") || is(a, 0, "search") ||
+        ((subject || is(a, 0, "track")) && (a.spans.len() == 2 || is(a, 2, "info"))) ||
+        (is(a, 0, "group") && is(a, 2, "listmembers")) ||
+        (subject && (is(a, 2, "permission") || is(a, 2, "parent") || is(a, 2, "meta")) && is(a, 3, "info")) {
+        return Some(Query.List)
+    }
+    None
+}
+
+pub fn read_only(line: &[u8]) -> bool {
+    let a = match parse(line) { Some(v) => v, None => return false }
+    if is(&a, 0, "bulk") {
+        var f = ANY_NODE
+        var patch = UNCHANGED
+        var dry = false
+        return bulk_args(current(), &a, &mut f, &mut patch, &mut dry) && dry
+    }
+    query(&a).is_some()
+}
+
 fn read_command(a: &Args, out: &mut [u8; >..]) -> Option<bool> {
     let s = current()
-    if a.spans.len() == 0 || is(a, 0, "help") {
+    let op = match query(a) { Some(v) => v, None => return None }
+    if op == Query.Help {
         out.extend("perms check|trace PLAYER NODE [key=value ...]\nperms user|group NAME info|permission|parent|meta|clear\nperms group NAME create|delete|setweight|setdisplayname|listmembers\nperms user NAME promote|demote TRACK\nperms track NAME create|delete|append|insert|remove|clear|info\nperms listgroups|listtracks|compiled|meta|search|log|doctor|sweep\nperms registered|backends|sync\nperms bulk [users|groups|all] [filters] ACTION [--dry-run]\nperms import|export FILE.json[.gz]")
         return Some(true)
     }
-    if is(a, 0, "log") { return Some(log_command(s, a, out)) }
-    if is(a, 0, "doctor") { inspect_store(s, out); print_backends(out, true); return Some(true) }
-    if is(a, 0, "registered") || is(a, 0, "backends") || is(a, 0, "sync") { return Some(directory_command(a, out)) }
-    if is(a, 0, "meta") {
+    if op == Query.Log { return Some(log_command(s, a, out)) }
+    if op == Query.Doctor { inspect_store(s, out); print_backends(out, true); return Some(true) }
+    if op == Query.Directory { return Some(directory_command(a, out)) }
+    if op == Query.Meta {
         let owner = user(s, arg(a, 1))
         if owner == NO { return Some(fail(out, reason(Issue.Missing))) }
         let ctx = match target_context(a, 2) { Some(ctx) => ctx, None => return Some(fail(out, "Invalid contexts.")) }
@@ -303,21 +340,12 @@ fn read_command(a: &Args, out: &mut [u8; >..]) -> Option<bool> {
         meta_view(s, &ctx, out)
         return Some(true)
     }
-    if is(a, 0, "compiled") {
+    if op == Query.Compiled {
         if a.spans.len() == 2 && compiled(arg(a, 1), out) { return Some(true) }
         return Some(fail(out, "Could not compile this user."))
     }
-    let subject = is(a, 0, "user") || is(a, 0, "group")
-    if is(a, 0, "check") || is(a, 0, "trace") || (subject && is(a, 2, "permission") && is(a, 3, "check")) {
-        return Some(check_command(s, a, out))
-    }
-    if is(a, 0, "listgroups") || is(a, 0, "listtracks") || is(a, 0, "search") ||
-        ((subject || is(a, 0, "track")) && (a.spans.len() == 2 || is(a, 2, "info"))) ||
-        (is(a, 0, "group") && is(a, 2, "listmembers")) ||
-        (subject && (is(a, 2, "permission") || is(a, 2, "parent") || is(a, 2, "meta")) && is(a, 3, "info")) {
-        return Some(list_records(s, a, out))
-    }
-    None
+    if op == Query.Check { return Some(check_command(s, a, out)) }
+    Some(list_records(s, a, out))
 }
 
 fn publish(s: &mut State, actor: &[u8], line: &[u8], out: &mut [u8; >..]) -> bool {
@@ -415,12 +443,12 @@ pub struct Mutation { pub revision: u64, pub changed: bool, pub queued: bool }
 // Keep every permission edit on the same authorization, audit and
 // publication path. Scripts only enter here, never the file commands.
 fn mutate(actor: &[u8], server: &[u8], audit: &[u8], line: &[u8], a: &Args, out: &mut [u8; >..]) -> Option<Mutation> {
-    if current().replicated && is(a, 0, "user") && uuid(arg(a, 1)).is_none() && players.find(arg(a, 1)).is_none() {
-        out.extend("Use a UUID for a player who is offline on this proxy.")
-        return None
-    }
     let s = &mut STATES[1 - LIVE]
     copy_state(s, current())
+    if s.replicated && is(a, 0, "user") && !valid_target(s, arg(a, 1)) {
+        out.extend("Use a UUID for a player who is offline or unavailable.")
+        return None
+    }
     let trusted = actor.len() == 0 || has(actor, "rift.perms.escalate", server)
     let result = if trusted { edit(s, "", a) } else { edit(s, actor, a) }
     match result {
@@ -440,6 +468,7 @@ fn dispatch(actor: &[u8], server: &[u8], audit: &[u8], line: &[u8], out: &mut [u
     let a = match parse(line) { Some(a) => a, None => return fail(out, reason(Issue.Syntax)) }
     if !permitted(actor, server, &a, out) { return false }
     if let Some(ok) = read_command(&a, out) { return ok }
+    if is(&a, 0, "sync") { return directory_command(&a, out) }
     if is(&a, 0, "bulk") { return bulk_command(actor, server, audit, line, &a, out) }
     if is(&a, 0, "export") { return export_file(&a, out) }
     if is(&a, 0, "import") {

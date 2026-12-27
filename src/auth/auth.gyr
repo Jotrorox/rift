@@ -55,6 +55,10 @@ pub fn prepare() -> bool {
 pub fn configure() -> bool {
     var url: [u8; 257] = [0; 257]
     if let Some(n) = env.get("RIFT_TEST_SESSION_URL", &mut url) {
+        if !TEST_SESSION_SERVER {
+            fmt.eprintln("rift: error: RIFT_TEST_SESSION_URL requires the session-test build")
+            return false
+        }
         if n <= 256 && test_server(&url[0..n]) {
             logger.warn("RIFT_TEST_SESSION_URL is set. A local test server will verify logins.")
             return true

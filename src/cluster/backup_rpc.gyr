@@ -8,12 +8,13 @@ use mem
 const BACKUP_RPC: u8 = 12
 
 fn backup_message(peer: usize, packet: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
-    if packet.len() < 35 || packet.len() > 194 { return 400 }
-    let end = 34 + packet[1] as usize
-    if end > packet.len() || end > 66 || packet.len() - end > 128 { return 400 }
-    let i = config.backend(&packet[34..end]).unwrap_or(config.NONE)
+    if packet.len() < 51 || packet.len() > 210 { return 400 }
+    let end = 50 + packet[1] as usize
+    if end > packet.len() || end > 82 || packet.len() - end > 128 { return 400 }
+    let i = config.backend_slot(&packet[50..end]).unwrap_or(config.NONE)
     if i >= GAMES || service_role(i) != EXPORT || !controlled_by(i, peer) ||
         !equal_bytes(&packet[2..34], managed.service_contract(i)) { return 403 }
+    if !valid_stamp(i, packet, 34) { return 409 }
     var options: [u8; ..128] = []
     options.extend(&packet[end..packet.len()])
     var text: [u8; >..] = []
@@ -29,17 +30,19 @@ pub async fn remote_backup(i: usize, action: u8, options: &[u8], result: &mut me
     if role == 0 || role == EXPORT || !managed.can_control(i) { return 403 }
     if options.len() > 128 { return 400 }
     let name = &config.BACKENDS[i].name
-    var msg: [u8; ..194] = []
+    let generation = managed.instance_id(i)
+    var msg: [u8; ..210] = []
     msg.push(action)
     msg.push(name.len() as u8)
     msg.extend(managed.service_contract(i))
+    msg.extend(&owner_stamp(i, role as usize - 1))
     msg.extend(name)
     msg.extend(options)
     var request = mem.empty<u8>()
     var answer = mem.empty<u8>()
     let sent = mem.try_extend(&mut request, &msg).is_ok() && await file_call(role as usize - 1, BACKUP_RPC, &request, &mut answer)
     var status: u16 = 503
-    if sent && mem.len(&answer) >= FILE_RESULT {
+    if generation != managed.instance_id(i) { status = 409 } else if sent && mem.len(&answer) >= FILE_RESULT {
         status = bytes.get_u16be(mem.values(&answer), 0)
         if status == 200 && action == managed.BACKUP_CREATE {
             let id = bytes.get_u64be(mem.values(&answer), 2)

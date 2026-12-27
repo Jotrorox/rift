@@ -1,3 +1,4 @@
+use config
 // Named integrations are the sandbox's outbound HTTP allowlist. The Lua
 // owner validates requests synchronously and never gives a worker a VM
 // reference. Both requests and results have independent size limits.
@@ -5,7 +6,6 @@ use bus
 use http
 use lua
 use lua.HostValue
-use os.env
 use outbound
 use str
 
@@ -105,7 +105,7 @@ fn render_headers(lines: &mut HeaderLines, defaults: &Fields, overrides: &Fields
             if count > MAX_FIELDS { return Err(error("too many HTTP headers")) }
             let value = &fields.data[f.value..f.end]
             if f.variable {
-                let n = env.get(value, &mut buffer).unwrap_or(0)
+                let n = config.credential(value, &mut buffer).unwrap_or(0)
                 if n == 0 || n > buffer.len() || !header_value(&buffer[0..n]) {
                     return Err(error("missing or invalid HTTP header environment variable"))
                 }

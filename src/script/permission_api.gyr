@@ -66,14 +66,14 @@ fn permission_actor(rt: &mut Runtime) -> Result<PermissionActor, lua.Error> {
                 return Err(error("permission actor has left"))
             }
             actor = p.name
-            server = config.BACKENDS[p.backend].name
+            server = config.instance_label(p.backend)
             audit.extend("lua:player:")
             audit.extend(&p.name)
             audit.push(b':')
             audit.extend(&auth.dashed(&p.uuid))
         }
         Caller.Operator(name) => {
-            if !admin.permits_permission_changes(&name) { return Err(error("operator requires the perms grant")) }
+            if !admin.permits_permission_changes(&name) { return Err(error("permission edits require config on web or perms on admin")) }
             audit.extend("lua:operator:")
             audit.extend(&name)
         }
@@ -212,9 +212,9 @@ fn provide_contexts(m: &mut lua.VM, rt: &mut Runtime, slot: usize) -> Result<(),
     let player = lua.new_table(m)?
     put(m, player, "uuid", &auth.dashed(&p.uuid))?
     put(m, player, "name", &p.name)?
-    put(m, player, "server", &config.BACKENDS[backend].name)?
+    put(m, player, "server", config.instance(backend))?
     rt.subject = p.name
-    rt.server = config.BACKENDS[backend].name
+    rt.server = config.instance_label(backend)
     var steps: u64 = 150000
     for i in 0..rt.providers.len() {
         if steps == 0 { return Err(error("permission context provider instruction limit")) }

@@ -78,6 +78,7 @@ fn commit(rt: &Runtime) {
     LEASE_OPS = [NO_LEASE_CALL; cluster.LEASE_CALLS]
     config.ON_STATUS = rt.counts[STATUS] > 0
     config.ON_ROUTE = rt.counts[ROUTE] > 0
+    config.ON_HANDSHAKE = rt.counts[HANDSHAKE] > 0
     LIVE_HOOKS = rt.counts
     if rt.providers.len() > 0 { LIVE_HOOKS[JOIN] += 1; LIVE_HOOKS[SWITCH] += 1 }
     permissions.observe_changes(rt.counts[PERMISSION_CHANGE] > 0)
@@ -152,11 +153,11 @@ fn listeners(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     }
     if config.NLISTENERS == 0 { return Ok(bad("at least one listener is required")) }
     if config.REVISION == 0 { return Ok(true) }
-    if config.NLISTENERS != OLD_NLISTENERS { return Ok(bad("adding or removing a listener needs a restart")) }
+    if config.NLISTENERS != OLD_NLISTENERS { return Ok(config.require_restart(config.RESTART_LISTENERS) || bad("adding or removing a listener needs a restart")) }
     for i in 0..OLD_NLISTENERS {
         let j = config.listener(&OLD_LISTENERS[i].name).unwrap_or(config.NONE)
         if j == config.NONE || !config.same(config.LISTENERS[j].addr, OLD_LISTENERS[i].addr) {
-            return Ok(problem("changing this listener needs a restart", &OLD_LISTENERS[i].name))
+            return Ok(config.require_restart(config.RESTART_LISTENERS) || problem("changing this listener needs a restart", &OLD_LISTENERS[i].name))
         }
         let tmp = config.LISTENERS[i]
         config.LISTENERS[i] = config.LISTENERS[j]
@@ -195,7 +196,7 @@ fn backends(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     // New backends may be appended, removals require draining and restarting.
     for i in 0..DECLARED {
         let j = config.backend(&OLD_BACKENDS[i].name).unwrap_or(config.NONE)
-        if j == config.NONE { return Ok(problem("removing this backend needs a restart", &OLD_BACKENDS[i].name)) }
+        if j == config.NONE { return Ok(config.require_restart(config.RESTART_BACKENDS) || problem("removing this backend needs a restart", &OLD_BACKENDS[i].name)) }
         let tmp = config.BACKENDS[i]
         config.BACKENDS[i] = config.BACKENDS[j]
         config.BACKENDS[j] = tmp
@@ -210,6 +211,7 @@ fn targets() -> bool {
     if config.NBACKENDS == 0 { return bad("at least one backend or managed target is required") }
     for i in 0..OLD_NBACKENDS {
         if i >= config.NBACKENDS || !config.equal(&OLD_BACKENDS[i].name, &config.BACKENDS[i].name) {
+            if config.require_restart(config.RESTART_BACKENDS) { break }
             return bad("reordering or removing managed targets needs a restart")
         }
     }
@@ -317,25 +319,34 @@ fn directory_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         // On a clustered node the local SQL rows are a projection, never the
         // source from which a new Raft state machine is seeded.
         let group = lua.get_field(m, t, "cluster")?
-        history.REPLICATED = is_table(m, group) && !is_nil(lua.get_field(m, group, "storage_path")?)
+        history.REPLICATED = !config.SEEDING && is_table(m, group) && !is_nil(lua.get_field(m, group, "storage_path")?)
     }
     Ok(true)
 }
 
-fn read_config(m: &mut lua.VM, rt: &mut Runtime) -> Result<bool, lua.Error> {
+fn read_config(m: &mut lua.VM, rt: &mut Runtime, registrations: [u8; 32]) -> Result<bool, lua.Error> {
     let t = rt.root
-    let allowed = "players jobs storage integrations listeners backends routes metrics authentication forwarding fallback fallbacks translation health health_check proxy_protocol limits rate_limit login_rate_limit maintenance shutdown shutdown_timeout_ms status_cache_ms status_cache draining network queue backups database managed_state managed_servers service_groups templates template_sources template_storage software_cache permissions admin web status messaging cluster server_list tab_list text on_status on_route on_login on_initial_server on_join on_leave on_disconnect on_transfer on_before_transfer on_switch on_after_transfer on_kick on_chat on_command on_message on_menu on_dialog on_event on_permission_change context_providers extensions commands plugins components"
+    let allowed = "players jobs storage integrations listeners backends routes metrics authentication forwarding fallback fallbacks translation health health_check proxy_protocol limits rate_limit login_rate_limit maintenance maintenance_permission shutdown shutdown_timeout_ms status_cache_ms status_cache draining network queue backups database managed_state managed_servers service_groups templates template_sources template_storage software_cache permissions admin web status messaging cluster server_list tab_list text on_http on_status on_route on_handshake on_login on_initial_server on_join on_leave on_disconnect on_transfer on_before_transfer on_switch on_after_transfer on_kick on_chat on_command on_message on_menu on_dialog on_event on_permission_change context_providers extensions commands plugins components"
     if !keys(m, t, allowed, "unknown setting")? { return Ok(false) }
-    if !register_hooks(m, rt)? || !listeners(m, t)? || !backends(m, t)? { return Ok(false) }
+    if !register_web(m, rt, t)? || !register_hooks(m, rt)? || !listeners(m, t)? || !backends(m, t)? { return Ok(false) }
     rt.declared = config.NBACKENDS
     if !directory_settings(m, t)? { return Ok(false) }
     if !managed.configure(m, t)? { return Ok(bad("invalid managed server configuration")) }
-    if !targets() || !routes(m, t, rt.counts[ROUTE] > 0)? || !metrics(m, t)? { return Ok(false) }
+    if !targets() || !routes(m, t, rt.counts[ROUTE] > 0 || rt.counts[HANDSHAKE] > 0)? || !metrics(m, t)? { return Ok(false) }
     let groups = managed.pending_groups()
     if !policy.configure(m, t, &groups)? { return Ok(bad("invalid proxy policy")) }
+    if !policy.candidate_player_hooks() {
+        let player_events = [LOGIN, INITIAL, JOIN, LEAVE, TRANSFER, SWITCH, CHAT, COMMAND, KICK, MENU, DIALOG]
+        var needs_identity = rt.ncommands != 0 || rt.providers.len() > 0
+        for kind in &player_events { if rt.counts[kind] != 0 { needs_identity = true } }
+        for rule in &NEXT_DECISIONS { if rule.subject.len() > 0 { needs_identity = true } }
+        if needs_identity {
+            return Ok(bad("player hooks and commands require authentication.online_mode (for local testing only, set authentication.allow_offline_hooks=true on loopback)"))
+        }
+    }
     if !permissions.configure(m, t)? { return Ok(bad("invalid permissions configuration")) }
     if !bus.configure(m, t)? { return Ok(bad("invalid messaging configuration")) }
-    if !cluster.configure(m, t)? { return Ok(bad("invalid cluster configuration")) }
+    if !cluster.configure(m, t, registrations)? { return Ok(bad("invalid cluster configuration")) }
     if !configure_integrations(m, t)? || !configure_storage(m, t)? || !configure_jobs(m, rt)? { return Ok(false) }
     if !presentation.configure(m, t)? { return Ok(bad("invalid display settings")) }
     for rule in &NEXT_DECISIONS {

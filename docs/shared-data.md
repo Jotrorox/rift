@@ -111,8 +111,10 @@ the peer from loading a partial image.
 
 Each route has space for control messages and one manifest. Large log
 entries and inline snapshots share 32 outgoing and four incoming buffers
-per member. Block transfers share another 32 outgoing buffers and rotate
-after each block so several returning members can make progress together.
+per member. Rift allocates each buffer on first use and retains it for
+later transfers. Allow about 144 MiB for all 36 buffers at peak activity.
+Block transfers share another 32 outgoing buffers and rotate after each
+block so several returning members can make progress together.
 
 Allow disk space for the previous and next snapshots, blocks still being
 sent to slow peers, and the intervening log. Compaction and installation
@@ -123,10 +125,13 @@ cluster state and template files.
 
 ## Testing large deployments
 
-After `make toolchain`, run
-`python3 tests/cluster_admission_capacity.py --replication-only` to check
-the 254 remote routes, snapshot manifest limits, malformed batches and
-uncertain write outcomes in one process. This test opens no sockets.
+After `make toolchain`, use the project's compiler to check all 254
+remote routes, buffer reuse, snapshot manifest limits, malformed batches
+and uncertain write outcomes in one process. This test opens no sockets.
+
+```sh
+python3 tests/cluster_admission_capacity.py --gyr "$(./scripts/bootstrap-gyr --path)" --replication-only
+```
 
 From a development checkout, run the following optional test on a host
 with room for 37 simultaneous Rift processes and 1,332 directed routes.

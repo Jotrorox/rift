@@ -182,9 +182,9 @@ results. The client receives matches for the current word, with replacement
 ranges in UTF-16 code units. Requests for unrelated commands continue to the
 backend.
 
-For example, a Lua command can suggest the second argument based on the
-first. The callback receives the command name, arguments, one-based word
-position and current word.
+With [player hooks](lua.md#hooks) enabled, a Lua command can suggest the
+second argument based on the first. The callback receives the command
+name, arguments, one-based word position and current word.
 
 ```lua
 local rift = require("rift")

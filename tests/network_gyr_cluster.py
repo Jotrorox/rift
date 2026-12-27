@@ -25,6 +25,11 @@ local cfg = settings()
 cfg.backends.games = "{HOST}:{games.port}"
 cfg.network = {{bungeecord = true, access = {{games = {{allow = {{"Carol"}}}}}}}}
 cfg.permissions = {{users = {{Alice = {{permissions = {{["rift.command.server.others"] = true}}}}}}}}
+-- Bob's owner (bravo) hides him in games. Alice's peer has the opposite rule.
+local hidden = cfg.cluster.peer == "alpha" and "lobby" or "games"
+cfg.permissions.users.Bob = {{meta = {{
+    ["rift.visible-to"] = {{value = "staff.see", contexts = {{server = hidden}}}}
+}}}}
 cfg.translation = {{detect = false}}
 rift.command("who", {{run = function(p) return p.name end, suggest = "players"}})
 return cfg
@@ -63,6 +68,13 @@ def privileged_transfer(alice, bob, node):
     bob.joined("games")
     bob.probe("games")
     eventually(lambda: at("games"), "privileged remote transfer")
+    # The same command now sees the owner's restriction in both completion
+    # and direct lookup. The operator directory above still includes Bob.
+    alice.send(14, varint(54) + string("/server lobby b"))
+    assert alice.receive() == (15, varint(54) + bytes([14, 1, 0]))
+    alice.command("server lobby Bob")
+    alice.until("message", b"Player Bob is not online.")
+    bob.probe("games")
     bob.command("server lobby")
     bob.joined("lobby")
     eventually(lambda: at("lobby"), "return from remote transfer")

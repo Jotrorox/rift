@@ -1,0 +1,274 @@
+// A private launch copy lets the process rebuild its Lua VM and transport
+// before Raft can run. Consensus is still authoritative. A stale copy must
+// catch up under the ordinary revision and shared-configuration checks.
+use bytes
+use config
+use crypto.sha256
+use fmt
+use os.clock
+use os.file
+use os.sys
+use str.utf8
+
+const CACHE_MAGIC: &[u8] = "RIFTDEP3"
+const HEADER_SIZE: usize = 8 + 8 + 8 + 32
+const CACHE_SIZE: usize = config.MAX_SOURCE + HEADER_SIZE + 1 + HISTORY * 32 + 32
+struct Startup {
+    source: [u8; ..config.MAX_SOURCE],
+    source_hash: [u8; 32],
+    fingerprint: [u8; 32],
+    group: u64,
+    edit: [u8; ..config.MAX_SOURCE],
+    exists: bool,
+    preserve: bool,
+    binding: bool,
+    deadline: u64,
+}
+static var STARTUP: Startup = Startup {
+    source: [],
+    source_hash: [0; 32],
+    fingerprint: [0; 32],
+    group: 0,
+    edit: [],
+    exists: false,
+    preserve: false,
+    binding: false,
+    deadline: 0,
+}
+
+// A returning voter can have both its working file and its private launch
+// copy at an older revision. After quorum, let the standby interpreter
+// finish the first committed install before any game port is bound. A
+// conflict or an unsuccessful install is still visible through the API.
+pub fn waiting_to_bind() -> bool {
+    if awaiting_quorum() { STARTUP.deadline = 0; return true }
+    if LIVE.configuration && REVISION != 0 && INSTALLED == 0 &&
+        (ATTEMPTED != REVISION || (config.PENDING && config.REQUEST == config.Request.Install)) {
+        let now = clock.monotonic_us()
+        if STARTUP.deadline == 0 { STARTUP.deadline = now + 30000000 }
+        if now >= STARTUP.deadline { fatal("timed out installing the startup deployment before binding game listeners") }
+        return true
+    }
+    STARTUP.binding = true
+    false
+}
+
+fn companion(path: &[u8], suffix: &[u8]) -> [u8; ..2080] {
+    var name: [u8; ..2080] = []
+    name.extend(path)
+    name.extend(suffix)
+    name
+}
+
+fn read_local(name: &[u8], limit: usize, out: &mut [u8; >..]) -> bool {
+    let st = match file.lstat(name) { Ok(st) => st, Err(_) => return false }
+    if st.kind != file.Kind.File || st.size > limit as u64 { return false }
+    var f = match file.open(name) { Ok(f) => f, Err(_) => return false }
+    var buf: [u8; 8192] = [0; 8192]
+    let ok = loop {
+        let n = match file.read(&mut f, &mut buf) { Ok(n) => n, Err(_) => break false }
+        if n == 0 { break true }
+        if out.len() + n > limit { break false }
+        out.extend(&buf[0..n])
+    }
+    let _ = file.close(f)
+    ok && out.len() as u64 == st.size
+}
+
+fn cache_image(out: &mut [u8; >..]) {
+    out.extend(CACHE_MAGIC)
+    put_number(out, LIVE.group_id)
+    put_number(out, REVISION)
+    out.extend(&HASHES.committed)
+    out.push(SOURCES.previous.len() as u8)
+    for i in 0..SOURCES.previous.len() { out.extend(&SOURCES.previous[i]) }
+    out.extend(&SOURCES.deployed)
+    let digest = sha256.digest_of(out)
+    out.extend(&digest)
+}
+
+pub fn cache_deployment() -> bool {
+    let name = companion(&config.PATH, ".deployed")
+    var image: [u8; >..] = []
+    cache_image(&mut image)
+    if !missing(&name) {
+        var old: [u8; >..] = []
+        if !read_local(&name, CACHE_SIZE, &mut old) { return bad("cannot read the private .deployed file") }
+        if old.len() < 8 || !equal_bytes(&old[0..8], CACHE_MAGIC) {
+            return bad("move the unrelated file at the private .deployed path before continuing")
+        }
+        if equal_bytes(&old, &image) {
+            let st = match file.lstat(&name) { Ok(st) => st, Err(_) => return false }
+            if st.mode & 0x3F == 0 { return true }
+        }
+    }
+    if file.write_atomic_mode(&name, &image, 0x180).is_err() { return bad("cannot save the private .deployed file") }
+    true
+}
+
+fn decode_deployment(image: &[u8]) -> bool {
+    if image.len() <= HEADER_SIZE + 32 || image.len() > CACHE_SIZE || !equal_bytes(&image[0..8], CACHE_MAGIC) ||
+        bytes.get_u64be(image, 16) == 0 { return false }
+    let end = image.len() - 32
+    let count = image[HEADER_SIZE] as usize
+    let body = HEADER_SIZE + 1 + count * 32
+    if count > HISTORY || body >= end || end - body > config.MAX_SOURCE ||
+        !equal_bytes(&sha256.digest_of(&image[0..end]), &image[end..image.len()]) ||
+        !utf8.valid(&image[body..end]) { return false }
+    STARTUP.group = bytes.get_u64be(image, 8)
+    for i in 0..32 { STARTUP.fingerprint[i] = image[24 + i] }
+    STARTUP.source.clear()
+    STARTUP.source.extend(&image[body..end])
+    true
+}
+
+fn read_launch_copy(path: &[u8], image: &mut [u8; >..]) -> bool {
+    let name = companion(path, ".deployed")
+    let info = match file.lstat(&name) { Ok(st) => st, Err(_) => return false }
+    if info.mode & 0x3F != 0 { return false }
+    read_local(&name, CACHE_SIZE, image) && decode_deployment(image)
+}
+
+// A crash can leave an older known source beside a newer launch copy.
+// Recognize those exact bytes before binding the old game's sockets.
+fn resume_known_source(path: &[u8]) -> bool {
+    if missing(&companion(path, ".deployed")) { return true }
+    var image: [u8; >..] = []
+    if !read_launch_copy(path, &mut image) { return true }
+    var current: [u8; >..] = []
+    if read_local(path, config.MAX_SOURCE, &mut current) && !equal_bytes(&current, &STARTUP.source) {
+        let hash = sha256.digest_of(&current)
+        for i in 0..image[HEADER_SIZE] as usize {
+            let at = HEADER_SIZE + 1 + i * 32
+            if !equal_bytes(&hash, &image[at..at + 32]) { continue }
+            STARTUP.edit.extend(&current)
+            return true
+        }
+    }
+    STARTUP.source_hash = sha256.digest_of(&STARTUP.source)
+    STARTUP.source.clear()
+    true
+}
+
+// A local import can change even when the main file is byte-identical.
+// Check the actual parsed source against the private launch copy before
+// exposing the interpreter. Unknown edits still follow conflict recovery.
+pub fn validate_restart(source: &[u8]) -> bool {
+    if STARTUP.group == 0 || using_deployment() ||
+        !equal_bytes(&sha256.digest_of(source), &STARTUP.source_hash) { return true }
+    if !NEXT.configuration || STARTUP.group != NEXT.group_id || !equal_bytes(&HASHES.candidate, &STARTUP.fingerprint) {
+        return bad("evaluated shared configuration differs from the last deployment")
+    }
+    true
+}
+
+fn local_deployment(path: &[u8]) -> bool {
+    var image: [u8; >..] = []
+    if !read_launch_copy(path, &mut image) {
+        return bad("missing or damaged private .deployed file, supply --join-from with an enrolled peer's connection settings")
+    }
+    true
+}
+
+// A permanent deployment may contain bootstrap = true. Only a virgin
+// directory may create a group. A previously launched peer must recover
+// its term and vote, even after losing its working file.
+fn startup_mode() -> bool {
+    if INITIALIZED || RESTORING || !NEXT.configuration || !NEXT.bootstrap { return true }
+    let marker = companion(&NEXT.store, "/raft.lock")
+    let state = companion(&NEXT.store, "/raft.state")
+    if !missing(&marker) || !missing(&state) {
+        if file.is_link(&marker) || file.is_link(&state) || !file.is_file(&marker) || !file.is_file(&state) {
+            return bad("both raft.lock and raft.state are needed to reopen cluster storage")
+        }
+        NEXT.bootstrap = false
+        return true
+    }
+    if !missing(&companion(&config.PATH, ".deployed")) {
+        return bad("refusing to bootstrap over missing Raft state for a previously deployed peer")
+    }
+    true
+}
+
+pub fn strict_configuration() -> bool {
+    if !NEXT.configuration { return true }
+    if missing(&companion(&config.PATH, ".deployed")) {
+        if NEXT.bootstrap || missing(&companion(&NEXT.store, "/raft.state")) { return true }
+        return bad("no record of the last deployed configuration")
+    }
+    if !local_deployment(&config.PATH) { return false }
+    if STARTUP.group != NEXT.group_id || !equal_bytes(&HASHES.candidate, &STARTUP.fingerprint) {
+        return bad("evaluated shared configuration differs from the last deployment")
+    }
+    var text: [u8; >..] = []
+    if !read_local(&config.PATH, config.MAX_SOURCE, &mut text) || !equal_bytes(&STARTUP.source, &text) {
+        return bad("working file differs from the last deployment")
+    }
+    true
+}
+
+fn remember_edit(path: &[u8]) -> bool {
+    var original: [u8; >..] = []
+    if !read_local(path, config.MAX_SOURCE, &mut original) {
+        return bad("cannot preserve a non-regular or oversized hand edit")
+    }
+    STARTUP.edit.extend(&original)
+    true
+}
+
+pub async fn prepare_start(path: &[u8], adopt_old: bool, seed: &[u8]) -> bool {
+    STARTUP.exists = !missing(path)
+    if STARTUP.exists && !adopt_old {
+        if seed.len() != 0 { return bad("--join-from requires a missing main file or --adopt-deployed") }
+        return resume_known_source(path)
+    }
+    STARTUP.preserve = STARTUP.exists && adopt_old
+    if STARTUP.exists && !remember_edit(path) { return false }
+    if seed.len() != 0 { return await fetch_deployment(seed) }
+    if !adopt_old && missing(&companion(path, ".deployed")) { return true }
+    local_deployment(path)
+}
+
+pub fn using_deployment() -> bool { STARTUP.source.len() != 0 }
+
+pub fn startup_source(out: &mut [u8; >..]) { out.extend(&STARTUP.source) }
+
+fn save_edit(name: &[u8]) -> bool {
+    var f = match file.open_with(name, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, 0x180) {
+        Ok(f) => f,
+        Err(_) => return bad("cannot create .hand-edited, move any previous backup to a safe place first"),
+    }
+    let ok = file.write(&mut f, &STARTUP.edit).is_ok() && file.sync(&f).is_ok()
+    if file.close(f).is_err() || !ok { let _ = file.remove(name); return bad("cannot save the hand edit") }
+    true
+}
+
+// Called only after normal Lua evaluation, credential checks and listener
+// preparation. No bytes received from the network go straight onto disk.
+pub fn publish_start() -> bool {
+    if !NEXT.configuration || !equal_bytes(&HASHES.candidate, &STARTUP.fingerprint) ||
+        (STARTUP.group != 0 && STARTUP.group != NEXT.group_id) || !target_matches() {
+        return bad("restored deployment does not match this peer or its evaluated shared configuration")
+    }
+    if STARTUP.group != 0 {
+        // A cached copy belongs to an existing disk. Even if the source
+        // still says bootstrap, never create a new cluster from the cache.
+        if !file.is_file(&companion(&NEXT.store, "/raft.state")) || !file.is_file(&companion(&NEXT.store, "/raft.lock")) {
+            return bad("the original Raft state is missing, use a fresh learner or restore a backup")
+        }
+        NEXT.bootstrap = false
+    }
+    if !NEXT.bootstrap && !check_checkpoint(false) { return false }
+    if STARTUP.exists {
+        var now: [u8; >..] = []
+        if !read_local(&config.PATH, config.MAX_SOURCE, &mut now) || !equal_bytes(&now, &STARTUP.edit) {
+            return bad("the hand-edited file changed while preparing adoption")
+        }
+        if STARTUP.preserve && !equal_bytes(&STARTUP.edit, &STARTUP.source) && !save_edit(&companion(&config.PATH, ".hand-edited")) { return false }
+    } else if !missing(&config.PATH) { return bad("the main file appeared while restoring it") }
+    if file.write_atomic_mode(&config.PATH, &STARTUP.source, 0x180).is_err() { return bad("cannot install the validated deployment") }
+    fmt.println("Restored cluster configuration at {}", &config.PATH)
+    STARTUP.edit.clear()
+    STARTUP.source.clear()
+    true
+}

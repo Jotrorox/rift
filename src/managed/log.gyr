@@ -7,7 +7,7 @@ use os.sys
 use str
 
 const LOG_LIMIT: u64 = 32 * 1024 * 1024
-const TAIL: usize = 16384
+pub const TAIL: usize = 16384
 
 fn regular(pathname: &[u8], flags: i32) -> Result<file.File, Errno> {
     match file.lstat(pathname) {

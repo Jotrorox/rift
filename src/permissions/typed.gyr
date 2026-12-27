@@ -1,6 +1,8 @@
 // Typed requests use the same staged bank, resolver and publication path
 // as commands. The principal is supplied by the transport. Every operation
 // in a batch is authorized against the committed bank, never earlier edits.
+use auth
+use cluster
 use encoding.json
 use fmt
 use players
@@ -17,8 +19,16 @@ fn may(w: &Writer, prefix: &[u8], verb: &[u8]) -> bool {
     has(w.actor, &key, w.server)
 }
 
-fn valid_target(s: &State, target: &[u8]) -> bool {
-    uuid(target).is_some() || (valid_username(target) && (!s.replicated || players.find(target).is_some()))
+// Resolve a visible login on this proxy or its authenticated peer. Pin the
+// UUID in the staged bank. Replication strips these ephemeral name aliases.
+fn valid_target(s: &mut State, target: &[u8]) -> bool {
+    if uuid(target).is_some() { return true }
+    if !valid_username(target) { return false }
+    if !s.replicated || players.find(target).is_some() { return true }
+    let row = match cluster.find_remote(target) { Some(p) => p, None => return false }
+    if !cluster.serving_peer(row.peer) { return false }
+    let id = uuid(&auth.dashed(&row.uuid)).unwrap()
+    bind_identity(s, &row.name, id, user(s, &id), user(s, &row.name))
 }
 
 fn subject_owner(s: &mut State, subject: json.Value, create: bool) -> Result<usize, Issue> {
@@ -281,7 +291,7 @@ fn issue_status(e: Issue) -> u16 {
 }
 
 fn apply_result(old: &State, next: &State, bulk: bool, limit: usize, out: &mut [u8; >..]) {
-    fmt.push(out, "{{\"revision\":{},\"ops\":{},\"queued\":{},\"changed\":{}", next.revision, EFFECTS.len(), next.replicated && EFFECTS.len() > 0, EFFECTS.len() > 0)
+    fmt.push(out, "{{\"revision\":{},\"ops\":{},\"queued\":{},\"changed\":{}", next.revision, EFFECTS.len(), next.replicated && !cluster.confirming_permissions() && EFFECTS.len() > 0, EFFECTS.len() > 0)
     if bulk { out.extend(",\"dry_run\":false") }
     affected_ids(old, next, false, limit - limit.min(192), out)
     out.push(b'}')

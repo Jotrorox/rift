@@ -94,7 +94,8 @@ An unreadable or incompatible record prevents startup.
 ## What persists
 
 * The [managed server](managed-servers.md) registration snapshot stores
-  group members, manual pauses, disabled members and pending removals.
+  group members, instance identifiers, group modes, disabled members,
+  node schedules and pending removals.
   Omit `managed_state` when using a database.
 * By default [permissions](permissions.md) use the instance database.
   Set `database.permissions = false` to use `permissions.file` or

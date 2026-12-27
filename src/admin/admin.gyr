@@ -15,6 +15,7 @@ use http
 use mem
 use os.socket
 use os.socket.tcp
+use plugins
 use stats
 use str
 use str.utf8
@@ -167,9 +168,25 @@ fn authenticate(req: &http.MessageHead, service: usize) -> Option<Actor> {
     if !valid_token(token) { return None }
     let digest = sha256.digest_of(token)
     for entry in LIVE.accounts {
-        if entry.service == service && hkdf.ct_eq(&digest, &entry.digest) { return Some(entry.actor) }
+        if entry.service == service && hkdf.ct_eq(&digest, &entry.actor.digest) { return Some(entry.actor) }
     }
     None
+}
+
+// A queued action must still belong to the same operator after reload.
+// Compare the whole authority, including group restrictions and token.
+fn still_allowed(who: &Actor) -> bool {
+    if who.web && !LIVE.services[WEB].api { return false }
+    for entry in &LIVE.accounts {
+        let a = &entry.actor
+        if a.web != who.web || !str.eq(&a.name, &who.name) { continue }
+        if a.grants != who.grants || a.limited != who.limited || a.groups.len() != who.groups.len() { return false }
+        for i in 0..who.groups.len() {
+            if !str.eq(&a.groups[i], &who.groups[i]) { return false }
+        }
+        return hkdf.ct_eq(&a.digest, &who.digest)
+    }
+    false
 }
 
 async fn receive<T: Stream>(s: &mut T, reader: &mut http.Reader, count: usize, body: &mut mem.Buffer<u8>) -> bool {
@@ -187,34 +204,39 @@ async fn receive<T: Stream>(s: &mut T, reader: &mut http.Reader, count: usize, b
     true
 }
 
-async fn write<T: Stream>(s: &mut T, code: u16, mime: &[u8], bytes: &[u8], head_only: bool) {
-    // A 204 has no Content-Length or transfer framing.
-    if code == 204 {
-        let empty = fmt.text(n = 512, "HTTP/1.1 204 No Content\r\n{}\r\n", HEADERS)
+async fn write<T: Stream>(s: &mut T, code: u16, mime: &[u8], bytes: &[u8], head_only: bool, extra: &[u8] = "") {
+    let common: &[u8] = if code == 401 { CHALLENGE } else if str.eq(mime, OCTETS) { DOWNLOAD_HEADERS } else { HEADERS }
+    // A 204 or 304 never carries a response body or transfer framing.
+    if code == 204 || code == 304 {
+        let empty = fmt.text(n = 1024, "HTTP/1.1 {} {}\r\n{}{}\r\n", code, http.reason(code), common, extra)
         let _ = await s.write(empty.bytes())
         return
     }
-    let extra: &[u8] = if code == 401 { CHALLENGE } else if str.eq(mime, OCTETS) { DOWNLOAD_HEADERS } else { HEADERS }
-    if (await http.response_head(s, code, mime, extra, Some(bytes.len()))).is_err() || head_only { return }
-    let _ = await s.write(bytes)
+    // 202 is not in the standard library's table of reason phrases.
+    if code == 202 {
+        let accepted = fmt.text(n = 1024, "HTTP/1.1 202 Accepted\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}\r\n", mime, bytes.len(), common, extra)
+        if (await s.write(accepted.bytes())).is_err() { return }
+    } else {
+        var lines: [u8; ..1024] = []
+        lines.extend(common)
+        lines.extend(extra)
+        if (await http.response_head(s, code, mime, &lines, Some(bytes.len()))).is_err() { return }
+    }
+    if !head_only { let _ = await s.write(bytes) }
 }
 
 fn public_status(route: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
     var out: [u8; >..] = []
     var code: u16 = 200
     if str.eq(route, "/status") {
-        status_json(&mut out, true, &config.ALL_BACKENDS, false)
+        status_document(&mut out)
     } else if str.eq(route, "/ready") {
         let (_, accepting) = counts()
         if ready(accepting) { out.extend("{\"ready\":true}") } else { out.extend("{\"ready\":false}"); code = 503 }
     } else if str.eq(route, "/metrics") && LIVE.services[STATUS].metrics {
         stats.render(&mut out)
     } else if str.eq(route, "/badge.svg") {
-        let (_, accepting) = counts()
-        let offline = !ready(accepting)
-        let svg = fmt.text(n = 640, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"162\" height=\"24\" role=\"img\" aria-label=\"Rift {}\"><rect width=\"162\" height=\"24\" rx=\"4\" fill=\"{}\"/><text x=\"81\" y=\"16\" font-family=\"sans-serif\" font-size=\"13\" text-anchor=\"middle\" fill=\"white\">Rift · {}</text></svg>",
-            if offline { "unavailable" } else { "online" }, if offline { "#994420" } else { "#006c73" }, if control.DRAINING || control.MAINTENANCE { "Maintenance" } else if offline { "Unavailable" } else { "Online" })
-        out.extend(svg.bytes())
+        status_badge(&mut out)
     } else {
         return fail(reply, 404, "Not found.")
     }
@@ -225,28 +247,35 @@ fn public_status(route: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
 async fn route(req: &http.MessageHead, service: usize, body: &mut mem.Buffer<u8>, reply: &mut mem.Buffer<u8>, stop: &mut bool, plain: &mut bool, binary: &mut bool) -> u16 {
     let read = req.method == http.Get || req.method == http.Head
     if service == STATUS {
+        if req.method == http.Options && str.eq(req.path, "/status") && PAGE.cors.len() > 0 { return 204 }
         if !read { return fail(reply, 405, "This service is read-only.") }
         return public_status(req.path, reply)
     }
-    if !str.starts_with(req.path, "/api/") { return fail(reply, 404, "Not found.") }
+    if !LIVE.services[service].api || !str.starts_with(req.path, "/api/") { return fail(reply, 404, "Not found.") }
     let who = match authenticate(req, service) {
         Some(actor) => actor,
         None => return fail(reply, 401, "A valid bearer token is required."),
     }
-    if str.starts_with(req.path, PERMS_PATH) { return permission_route(&who, req, body, reply, binary) }
+    if str.starts_with(req.path, PERMS_PATH) { return await permission_route(&who, req, body, reply, binary) }
     if str.starts_with(req.path, FILES_PATH) { return await file_route(&who, req, body, reply, binary) }
     if str.starts_with(req.path, "/api/definitions/") { return await definition_route(&who, req, body, reply) }
+    if str.starts_with(req.path, PLAYER_ACTIONS) { return await player_route(&who, req, body, reply) }
     if str.starts_with(req.path, PLUGIN_HTTP) {
         if cluster.is_witness() { return fail(reply, 409, "A witness does not run plugins.") }
         return await extension_http(&who, req, mem.values(body), reply, plain)
     }
     let name = &req.path[5..req.path.len()]
+    if read && str.eq(name, "players") { return await read_players(&who, req.query, reply) }
     if read && str.eq(name, "backups") { return await backup_route(&who, "backups", "", true, reply) }
     if read && str.starts_with(name, "backups/") {
         if name.len() == 8 { return fail(reply, 404, "Missing server name.") }
         return await backup_route(&who, "backups", &name[8..name.len()], true, reply)
     }
     if read { return get_json(&who, name, req.query, reply) }
+    if req.method == http.Post && str.eq(name, "reload") {
+        if mem.len(body) != 0 { return fail(reply, 400, "A reload takes no body.") }
+        return await command(&who, "reload", reply, stop)
+    }
     if req.method == http.Post && str.eq(name, "command") {
         var line: [u8; ..MAX_LINE] = []
         line.extend(mem.values(body))
@@ -258,7 +287,7 @@ async fn route(req: &http.MessageHead, service: usize, body: &mut mem.Buffer<u8>
     if !validate && !save && !rollback { return fail(reply, 405, "Unsupported method or endpoint.") }
     let action: &[u8] = if validate { "validate" } else if rollback { "rollback" } else { "save" }
     let tag = http.get(&req.headers, "if-match").unwrap_or("")
-    let code = if who.grants & CONFIG == 0 {
+    let code = if who.grants & CONFIG == 0 || (rollback && who.web && who.grants & DEPLOY == 0) {
         fail(reply, 403, "Permission denied.")
     } else {
         await edit_config(tag, body, validate, rollback, reply)
@@ -294,15 +323,28 @@ async fn exchange<T: Stream>(s: &mut T, service: usize, id: usize, encrypted: bo
     let read = req.method == http.Get || head_only
     let forbidden = service != STATUS && !same_origin(&req, service)
     let n = req.content_length.unwrap_or(0)
+    if service == WEB && !LIVE.services[WEB].api && str.starts_with(req.path, "/api/") {
+        if n != 0 || req.chunked { let _ = await with_timeout(200.ms(), discard(s, &mut reader)) }
+        let _ = await with_timeout(5.s(), write(s, 404, JSON, "{\"error\":\"Operator API disabled.\",\"api\":false}", head_only))
+        return
+    }
+    let site = service == WEB && web_route(req.path)
     let files = service != STATUS && str.starts_with(req.path, FILES_PATH)
     let perms = service != STATUS && str.starts_with(req.path, PERMS_PATH)
     let editing = service != STATUS && (str.starts_with(req.path, "/api/config") || str.starts_with(req.path, DEFINITIONS))
     let timeout = if files || perms { 120.s() } else { 5.s() }
-    let limit = if perms { permission_limit(&req) } else if files && req.method == http.Put { managed.FILE_LIMIT } else if files { 0 } else if service == STATUS { MAX_LINE } else if str.starts_with(req.path, PLUGIN_HTTP) { MAX_HTTP_BODY } else if editing { MAX_SOURCE } else { MAX_LINE }
-    let rejected = forbidden || req.chunked || n > limit || (read && n != 0)
+    let limit = if site { plugins.WEB_LIMIT } else if perms { permission_limit(&req) } else if files && req.method == http.Put { managed.FILE_LIMIT } else if files { 0 } else if service == STATUS { MAX_LINE } else if str.starts_with(req.path, PLUGIN_HTTP) { MAX_HTTP_BODY } else if editing { MAX_SOURCE } else if str.starts_with(req.path, PLAYER_ACTIONS) { PLAYER_BODY } else { MAX_LINE }
+    let rejected = forbidden || req.chunked || n > limit || (read && !site && n != 0)
     if !rejected && read && LIVE.services[service].ui {
         if let Some(asset) = web.asset(req.path, service == STATUS) {
-            let _ = await with_timeout(5.s(), write(s, 200, asset.mime, asset.content, head_only))
+            if service == STATUS && str.eq(req.path, "/") {
+                var page = mem.empty<u8>()
+                let code: u16 = if status_page(asset.content, &mut page) { 200 } else { 503 }
+                let _ = await with_timeout(5.s(), write(s, code, asset.mime, mem.values(&page), head_only))
+                let _ = mem.release(page)
+            } else {
+                let _ = await with_timeout(5.s(), write(s, 200, asset.mime, asset.content, head_only))
+            }
             return
         }
     }
@@ -311,11 +353,12 @@ async fn exchange<T: Stream>(s: &mut T, service: usize, id: usize, encrypted: bo
     var stop = false
     var plain = false
     var binary = false
+    var custom: [u8; ..256] = []
     // Authenticate before allocating a large upload. Re-evaluate the
     // account after reading the body in case of an intervening reload.
     var early: u16 = 0
-    if (perms || editing) && !rejected && n > MAX_LINE {
-        let grant = if perms { PERMS } else { CONFIG }
+    if (site || ((perms || editing) && n > MAX_LINE)) && !rejected {
+        let grant = if site { EXTENSIONS } else if perms { permission_grant(service == WEB, permission_read(&req)) } else { CONFIG }
         match authenticate(&req, service) {
             None => { early = 401 }
             Some(actor) => if actor.grants & grant == 0 || scoped(&actor) { early = 403 },
@@ -352,16 +395,23 @@ async fn exchange<T: Stream>(s: &mut T, service: usize, id: usize, encrypted: bo
         fail(&mut reply, 400, "Incomplete request body.")
     } else if !current(service, id, encrypted) {
         fail(&mut reply, 409, "This listener has changed. Reconnect before retrying.")
+    } else if site {
+        if cluster.is_witness() { fail(&mut reply, 409, "A witness does not run plugins.") } else {
+            await site_http(&req, &head, mem.values(&body), &mut reply, &mut custom)
+        }
     } else {
         await route(&req, service, &mut body, &mut reply, &mut stop, &mut plain, &mut binary)
     }
+    if service == WEB && code == 401 && authenticate(&req, service).is_none() { denied_login() }
     let metrics_command = str.eq(req.path, "/api/command") && str.eq(str.trim(mem.values(&body)), "metrics")
-    let mime: &[u8] = if code == 200 && (str.eq(req.path, "/api/metrics") || str.eq(req.path, "/metrics") || metrics_command) {
+    let mime: &[u8] = if custom.len() != 0 { &custom } else if code == 200 && (str.eq(req.path, "/api/metrics") || str.eq(req.path, "/metrics") || metrics_command) {
         METRICS
     } else if code == 200 && str.eq(req.path, "/badge.svg") {
         "image/svg+xml"
     } else if binary && perms { "application/gzip" } else if binary { OCTETS } else if plain { "text/plain; charset=utf-8" } else { JSON }
-    let _ = await with_timeout(timeout, write(s, code, mime, mem.values(&reply), head_only))
+    var extra: [u8; ..512] = []
+    if service == STATUS && str.eq(req.path, "/status") && (code == 200 || code == 204) { cors_headers(&req, &mut extra) }
+    let _ = await with_timeout(timeout, write(s, code, mime, mem.values(&reply), head_only, &extra))
     let _ = mem.release(reply)
     let _ = mem.release(body)
     if held { TRANSFERS -= 1 }

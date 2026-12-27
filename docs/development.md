@@ -1,6 +1,8 @@
 # Developing Rift
 
 The proxy, component worker and database worker are Gyr projects.
+The [LuaJIT build script](../scripts/build-luajit.py) verifies the upstream
+source checksum and compiles the interpreter for each release target.
 The build uses Gyr's bundled libraries and two local protocols for
 [WebAssembly](../components/protocol/src/component_io.gyr) and
 [database requests](../database/protocol/src/database_io.gyr).
@@ -77,12 +79,13 @@ make fmt-check docs-check check test quic
 
 | Command | Scope |
 | --- | --- |
-| `make check` | Check all three programs against their lockfiles |
+| `make check` | Check all three Gyr programs against their lockfiles |
+| `make luajit` | Build only the pinned interpreter for trusted LuaJIT plugins. Cross builds use Zig or MinGW |
 | `make unit` | Gyr tests in `tests` and all module test directories under `src` |
 | `make wire` | Independent local peers, Lua and Wasm guests, forwarding, packet conversion, operator APIs, process supervision and recovery |
 | `make matrix` | All 1,722 cross-version sessions, including terrain sections, biome palettes, heightmaps and lighting |
 | `make quic` | Mutual TLS, Raft membership and recovery, shared settings, streams, jobs, permissions, remote decisions and [remote game startup](managed-peers.md) |
-| `make capacity` | Exercise all 255 voter IDs, full admission and player indexes, 762 concurrent QUIC connections on one proxy, a 31-process voting mesh, a 64 MiB journal, backup and recovery, and a 131,073-account SQL import. Run separately from timing-sensitive suites |
+| `make capacity` | Exercise 4,096 deferred plugin logins, all 255 voter IDs, full admission and player indexes, 762 concurrent QUIC connections on one proxy, a 31-process voting mesh, a 64 MiB journal, backup and recovery, and a 131,073-account SQL import. Run separately from timing-sensitive suites |
 | `make dashboard` | Use Node.js 24 and npm to exercise the proxy's embedded operator and status pages in jsdom |
 | `make sdk` | Build and run the [C](plugins-c.md), [Go](plugins-go.md) and [Rust](plugins-rust.md) examples with their guest toolchains. Select one with `make sdk-c`, `make sdk-go` or `make sdk-rust` |
 | `make docs-check` | Check relative links and headings against the set of files in a distribution |
@@ -106,11 +109,14 @@ voters. Each voter opens a route to every other voter. Check the
 The test removes the source state directories before restoring the
 backup, then checks each payload and the consumer's replay position.
 
-For a shorter cycle after `make build`, pass one or more suite names.
+For a shorter cycle, pass one or more suite names. Build the login fixture
+alongside the proxy when selecting `proxy`, `login`, `session_gyr` or
+`player_network`.
 
 ```sh
 make unit SUITES=src/translate/routing/tests
-python3 scripts/test.py --binary ./rift --only proxy operations network_gyr_preflight
+make build session-test
+.venv/bin/python scripts/test.py --binary ./rift --only proxy operations network_gyr_preflight
 .venv/bin/python scripts/test.py --binary ./rift --quic --only cluster_gyr
 ```
 
@@ -185,8 +191,19 @@ processes. Test fixtures generate temporary credentials and use local
 listeners. The optional [real server harness](../tests/minecraft.py)
 has its own download cache under `target/minecraft`. Use
 `--server pumpkin` on Linux x86-64 or `--server pumpkin-macos-arm64`
-on Apple silicon. The vanilla and Paper fixtures require a suitable Java
-runtime and explicit EULA acceptance.
+on Apple silicon. Vanilla, Paper and Spigot require a suitable Java runtime
+and explicit EULA acceptance. Select Spigot builds explicitly with
+`--server spigot-1.12.2`, `spigot-1.16.5`, `spigot-1.20.4`,
+`spigot-1.21.11` or `spigot-26.3`. Set `RIFT_JAVA_8`, `RIFT_JAVA_17`,
+`RIFT_JAVA_21` or `RIFT_JAVA_25` to the matching Java executable. The
+runner verifies BuildTools against the catalog, builds in a temporary
+directory, records the source revisions and jar checksum, and checks the
+cached jar before reuse. BuildTools also needs Git, network access and free
+space for its Maven workspace.
+
+`make wire` and `make quic` build a separate `rift-session-test` for the
+encrypted login tests. Use `make session-test` for that binary alone. It
+is excluded from releases.
 
 Run the [Pumpkin harness](../tests/pumpkin.py) with the full version sweep
 to play on all 42 protocols from 1.12 onwards. Each client acknowledges a
@@ -275,10 +292,11 @@ make package source
 
 Choose the host suffix that matches your platform. The verifier checks the
 archive hash, file list, file modes, every bundled source file against
-the checkout, the three executable formats and the embedded version. On
+the checkout, the target architecture of all four executables and the embedded version. On
 the native host it starts the extracted CLI from another working directory,
-initializes and validates a configuration, then checks a Wasm component
-and SQLite together. On Unix it repeats that check through a symlink.
+initializes and validates a configuration, then checks a Wasm component,
+a trusted LuaJIT plugin and SQLite together. On Unix it repeats that check
+through a symlink.
 The release workflow also exercises the Windows package on a Windows runner.
 
 ## Release checks

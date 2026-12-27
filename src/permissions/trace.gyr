@@ -89,6 +89,14 @@ fn trace_json(req: json.Value, out: &mut [u8; >..]) -> u16 {
     out.extend("],\"ranks\":{\"0\":\"user:")
     if owner != NO { out.extend(subject_key(s, owner)) } else if id.len() > 0 { out.extend(&id) } else { out.extend(target) }
     out.push(b'"')
+    group_ranks(s, out)
+    out.extend("}}")
+    200
+}
+
+// Rank zero is the user. Both traces and the compiled subject inspector
+// need the same mapping from inherited ranks to their source groups.
+fn group_ranks(s: &State, out: &mut [u8; >..]) {
     var previous: usize = 0
     for i in 0..SCRATCH.entries.len() {
         let e = &SCRATCH.entries[i]
@@ -96,6 +104,4 @@ fn trace_json(req: json.Value, out: &mut [u8; >..]) -> u16 {
         previous = e.rank
         fmt.push(out, ",\"{}\":\"group:{}\"", e.rank, &s.groups[e.owner].name)
     }
-    out.extend("}}")
-    200
 }

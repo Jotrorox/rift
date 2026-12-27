@@ -85,12 +85,20 @@ rift admin status
 ```
 
 Existing players remain connected and Minecraft server-list pings continue.
-A successful configuration reload reapplies the Lua maintenance and drain
-settings. To keep a restriction across reloads or restarts, include the
-desired state in the table returned by the configuration.
+An explicit operator choice, including `off`, survives reloads on that
+process. On restart the configuration supplies the initial values. Cluster
+control settings are restored from the replicated store. Put long-lived
+restrictions in the configuration.
+
+To admit staff during maintenance, set `maintenance_permission` to a
+permission node. Rift checks it after verifying the login identity and
+again if the backend had to start. This exception does not bypass a
+backend drain, capacity checks or a proxy shutdown. Use online mode before
+relying on a player's identity.
 
 ```lua
 maintenance = true,
+maintenance_permission = "staff.maintenance",
 draining = { "games" },
 ```
 
@@ -122,6 +130,11 @@ whether it can apply the change live. The second command needs the `config`
 grant and the reload needs `reload`. If a reload fails, the previous
 configuration stays live. Look for the error in the proxy log and repair
 the file on disk before restarting.
+
+On Linux and macOS, send `SIGHUP` to reload a file-based configuration.
+The process keeps existing connections. A rejected edit leaves the previous
+configuration in effect. Use `rift admin reload` on any platform for an
+immediate response.
 
 Start with `rift --config rift.lua --watch` to reload automatically after
 the main file changes. Rift polls every 250 ms and waits for two matching
@@ -213,7 +226,7 @@ ports and state files.
 
 On Linux and macOS, persistent and disposable games, including group instances,
 can stay online across proxy restarts with [`keep_running`](managed-servers.md#keep-a-world-online-during-a-proxy-restart).
-A separate keeper process owns
-the game. Restart the proxy with the same server definition before
-`keep_timeout_ms` expires. Use `rift admin shutdown all` to stop the
+A separate keeper process owns the game and waits indefinitely for the
+proxy to return by default. Restart with the same server definition. If you
+configure `keep_timeout_ms`, restart before that interval expires. Use `rift admin shutdown all` to stop the
 local games including those with keepers when shutting down the proxy.

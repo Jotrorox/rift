@@ -121,72 +121,6 @@ fn bind(m: &mut lua.VM, rt: &Runtime, out: &mut [u8; >..]) -> Result<(), lua.Err
     lua.set_field(m, rt.loaded, "rift.permissions", perms)
 }
 
-fn list(m: &mut lua.VM, id: u32, backend: usize, start: usize) -> Result<HostValue, lua.Error> {
-    let t = lua.new_table(m)?
-    var n: usize = 0
-    var skip = start
-    for i in 0..players.limit() {
-        let p = &players.SLOTS[i]
-        if !p.active || !p.joined || (backend != config.NONE && p.backend != backend) { continue }
-        if skip > 0 { skip -= 1; continue }
-        let mark = lua.value_mark(m)
-        let v = if id == NAMES {
-            lua.new_string(m, &p.name)?
-        } else {
-            let item = lua.new_table(m)?
-            player_fields(m, item, p)?
-            item
-        }
-        n += 1
-        lua.table_set(m, t, HostValue.Integer(n as i64), v)?
-        lua.release_values(m, mark)?
-        if id == LIST && n == 256 { break }
-    }
-    Ok(t)
-}
-
-fn visible(m: &mut lua.VM, viewer: HostValue, target: HostValue) -> Result<bool, lua.Error> {
-    let i = match players.find(lua.value_bytes(m, target)?) { Some(i) => i, None => return Ok(false) }
-    let p = &players.SLOTS[i]
-    if !p.joined || p.backend >= config.NBACKENDS { return Ok(false) }
-    let server = &config.BACKENDS[p.backend].name
-    if is_nil(viewer) { return Ok(permissions.visible("", "", &p.name, server)) }
-    let k = match players.find(lua.value_bytes(m, viewer)?) { Some(k) => k, None => return Ok(false) }
-    let v = &players.SLOTS[k]
-    if !v.joined || v.backend >= config.NBACKENDS { return Ok(false) }
-    Ok(permissions.visible(&v.name, &config.BACKENDS[v.backend].name, &p.name, server))
-}
-
-fn lookup(m: &mut lua.VM, id: u32, a: HostValue, b: HostValue) -> Result<HostValue, lua.Error> {
-    if id == PLAYER {
-        if let Some(slot) = players.find(lua.value_bytes(m, a)?) {
-            let p = &players.SLOTS[slot]
-            if !p.joined { return Ok(HostValue.Nil) }
-            let t = lua.new_table(m)?
-            player_fields(m, t, p)?
-            return Ok(t)
-        }
-        return Ok(HostValue.Nil)
-    }
-    // A call to rift.players() supplies the table itself as argument zero.
-    let server = if id == COUNT && is_table(m, a) { b } else { a }
-    let backend = if is_nil(server) {
-        config.NONE
-    } else {
-        match config.backend(lua.value_bytes(m, server)?) {
-            Some(i) => i,
-            None => return Err(error("unknown backend")),
-        }
-    }
-    if id == COUNT { return Ok(HostValue.Integer(players.count(backend) as i64)) }
-    let start = match b {
-        HostValue.Nil => 0,
-        HostValue.Integer(n) => if n >= 0 { n as usize } else { return Err(error("invalid list offset")) },
-        _ => return Err(error("expected a list offset")),
-    }
-    list(m, id, backend, start)
-}
-
 fn permission(m: &mut lua.VM, rt: &Runtime, id: u32, a: HostValue, b: HostValue, c: HostValue) -> Result<HostValue, lua.Error> {
     if id == HAS_SELF {
         if rt.subject.len() == 0 { return Err(error("no player in this callback")) }
@@ -224,38 +158,46 @@ fn permission(m: &mut lua.VM, rt: &Runtime, id: u32, a: HostValue, b: HostValue,
 fn action(m: &mut lua.VM, id: u32, a: HostValue, b: HostValue, c: HostValue) -> Result<HostValue, lua.Error> {
     if id == BROADCAST {
         var encoded: [u8; >..] = []
-        if !presentation.to_text(m, a, &mut encoded)? || encoded.len() == 0 || encoded.len() > 2048 || !utf8.valid(&encoded) {
+        if !presentation.to_text(m, a, &mut encoded)? || encoded.len() == 0 || encoded.len() > 32773 || !utf8.valid(&encoded) {
             return Err(error("invalid broadcast text"))
         }
-        return Ok(HostValue.Integer(players.broadcast(&encoded) as i64))
+        let filter = if is_nil(b) { bus.ALL_PLAYERS } else {
+            match bus.player_scope(lua.value_bytes(m, b)?) { Some(i) => i, None => return Err(error("unknown backend")) }
+        }
+        return Ok(HostValue.Integer(bus.broadcast_text(&encoded, filter) as i64))
     }
-    let name = lua.value_bytes(m, a)?
     if id == PUBLISH {
+        let name = lua.value_bytes(m, a)?
         let payload = lua.value_bytes(m, b)?
         let reply: &[u8] = if is_nil(c) { "" } else { lua.value_bytes(m, c)? }
         return Ok(HostValue.Integer(bus.host_publish(name, payload, reply, "lua") as i64))
     }
     if id == WAITING_COUNT {
-        let backend = match config.backend(name) { Some(i) => i, None => return Err(error("unknown backend")) }
+        let name = lua.value_bytes(m, a)?
+        let backend = match managed.destination(name) { Some(i) => i, None => return Err(error("unknown backend")) }
         return Ok(HostValue.Integer(queue.waiting(backend) as i64))
     }
-    let slot = match players.find(name) {
-        Some(i) => i,
+    let row = match online_arg(m, a)? {
+        Some(p) => p,
         None => return Ok(if id == POSITION || id == QUEUE { HostValue.Integer(0) } else { HostValue.Bool(false) }),
     }
+    if row.peer != bus.LOCAL && (id == POSITION || id == QUEUE || id == UNQUEUE) {
+        return Ok(if id == UNQUEUE { HostValue.Bool(false) } else { HostValue.Integer(0) })
+    }
+    let slot = row.index
     if id == POSITION { return Ok(HostValue.Integer(queue.position(slot) as i64)) }
     if id == UNQUEUE { return Ok(HostValue.Bool(queue.leave(slot))) }
     if id == SEND || id == REMOVE {
         var encoded: [u8; >..] = []
-        if !presentation.to_text(m, b, &mut encoded)? || encoded.len() == 0 || encoded.len() > 2048 || !utf8.valid(&encoded) {
+        if !presentation.to_text(m, b, &mut encoded)? || encoded.len() == 0 || encoded.len() > 32773 || !utf8.valid(&encoded) {
             return Err(error("invalid player message"))
         }
-        return Ok(HostValue.Bool(if id == SEND { players.send(slot, &encoded) } else { players.kick(slot, &encoded) }))
+        return Ok(HostValue.Bool(bus.player_text(&row, &encoded, id == REMOVE)))
     }
     let value = lua.value_bytes(m, b)?
-    let backend = match config.backend(value) { Some(i) => i, None => return Err(error("unknown backend")) }
+    let backend = match managed.destination(value) { Some(i) => i, None => return Err(error("unknown backend")) }
     if id == QUEUE { return Ok(HostValue.Integer(queue.enter(slot, backend) as i64)) }
-    Ok(HostValue.Bool(players.move_to(slot, backend)))
+    Ok(HostValue.Bool(bus.move_player(&row, "", backend, "extension", 0, value)))
 }
 
 fn host(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, out: &mut [u8; >..]) -> Result<lua.Step, lua.Error> {

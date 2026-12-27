@@ -84,13 +84,41 @@ member's peer table, with the same `owners` entry on each proxy that routes
 players to this game. Use a single owner per world. A node may both export
 its own games and request other games from peers.
 
+## Use one replicated configuration
+
+With [`cluster.configuration = true`](cluster-configuration.md#shared-settings),
+keep `managed_servers`, `service_groups` and `templates` identical on all
+peers. Put the launch command and working directory in the shared definition.
+Use `rift.peer` to select the local `cluster.services` policy. For the
+`survival` server above, give every peer the same `managed_servers.survival`
+table and set the service policy like this.
+
+```lua
+if rift.peer == "bravo" then
+    config.cluster.services = { exports = { "survival" } }
+else
+    config.cluster.services = { owners = { survival = "bravo" } }
+end
+```
+
+Declare `owners` on **every** consumer of a plain named export. Without
+that mapping a named game with no `hosts` list is a local managed server.
+For a group or mobile game, the shared `hosts` list determines where it
+can run. The listed hosts must opt in under `cluster.services.groups`.
+Ingress peers validate the shared launch settings and retain only routing
+information. They receive no local worker or instance messaging login.
+The replicated Lua file reaches every member, so keep secrets out of
+launch arguments and environment values in that file.
+
 ## Scale a group across hosts
 
 Suppose `alpha` accepts player traffic and `bravo` and `charlie` can each run
 two arenas. Include all three identities in the cluster. In the following
 Lua module, `config` already contains the listener, peer and certificate
 settings for this machine. Use the same ordered `hosts` and scaling policy
-everywhere. Give only the game hosts a template and a working directory.
+everywhere. This example uses separate configurations. For a replicated
+configuration, move `config.templates` and all `arena` assignments outside
+the host condition.
 
 ```lua
 local name = config.cluster.peer
@@ -99,7 +127,8 @@ local arena = {
         { peer = "bravo",   address = "10.20.0.12", port_range = { 25600, 25601 } },
         { peer = "charlie", address = "10.20.0.13", port_range = { 25600, 25601 } },
     },
-    placement = "spread",
+    nodes = { labels = { "games" } },
+    placement = "least_memory",
     balance = "least_players",
     scaling = {
         min_instances = 0,
@@ -114,7 +143,10 @@ config.service_groups = { arena = arena }
 config.cluster.services = { wait_timeout_ms = 150000 }
 if name == "bravo" or name == "charlie" then
     config.cluster.services.groups = { arena = { controllers = { "alpha" } } }
-    config.cluster.services.capacity = { max_instances = 2, memory_mb = 3072 }
+    config.cluster.services.labels = { "games" }
+    config.cluster.services.capacity = {
+        max_instances = 2, memory_mb = 3072, min_free_disk_mb = 1024,
+    }
     config.templates = { match = { directory = "assets/seed", server_jar = "assets/server.jar" } }
     config.managed_state = "state/instances.json"
     arena.template = "match"
@@ -127,7 +159,7 @@ return config
 
 Ports are inclusive. Rift takes one slot from each host in order, then
 repeats until it reaches the slot limit. Shorter ranges drop out as they
-fill. In this example the first four slots have these permanent owners.
+fill. The first four slots in this example start with these assignments.
 
 | Member | Owner | Game endpoint |
 | --- | --- | --- |
@@ -139,7 +171,7 @@ fill. In this example the first four slots have these permanent owners.
 Use distinct peer names and literal private or loopback IPs. Write IPv6
 addresses without brackets. Each endpoint must be unique. A group can span
 up to 255 hosts. If you set `scaling.max_instances`, allow at least one
-slot per host. The total limit of 256 backends includes unregistered slots.
+slot per host. The total limit of 512 backends includes unregistered slots.
 Keep the group name, effective slot layout, placement, balance and scaling
 or initial instance settings identical across peers. A different layout or policy
 produces `not_exported` for that group. Use [the same queue configuration
@@ -169,10 +201,32 @@ join starts an arena without installing any game in alpha's directory.
 Route players to `arena` to use the whole group. A numbered destination
 such as `arena-2` selects only that registered member. Both
 [`least_players` and `fill`](managed-servers.md#route-and-scale-service-groups)
-count player reservations across peers. When another instance is needed,
-`placement = "spread"` (the default) prefers the reachable host with the
-fewest allocated games. Use `"pack"` to fill the busiest host first.
-Ties follow slot order. Each owner checks capacity again before accepting a new hold.
+count player reservations across peers.
+
+Use `hosts` to define the available endpoints. The optional group field
+`nodes` filters those endpoints for new registrations and incoming moves.
+All participants must agree on the selector and placement policy.
+
+```lua
+arena.nodes = { names = { "bravo", "charlie" }, labels = { "games", "ssd" } }
+arena.placement = "least_memory"
+```
+
+This group needs both labels and one of the listed names. Omit either
+filter, or use `nodes = { "charlie" }` for names alone. Each host advertises
+up to 32 unique labels in `cluster.services.labels`. Each label is at most
+32 ASCII characters, starts with a letter or digit and can contain letters,
+digits, underscores, dots and hyphens. Reloading a host's labels affects
+new placements. Existing games stay on their host.
+
+| Group `placement` | Choice among reachable, eligible hosts |
+| --- | --- |
+| `"least_memory"` | Most memory left for new games. Rift uses the smaller of the remaining budget and measured available memory. This is the default with `nodes`. |
+| `"fewest_instances"` or `"spread"` | Fewest allocated games. The default without `nodes` is `"spread"`. |
+| `"pack"` | Most allocated games. |
+
+Memory ties favor the host with fewer allocations. Remaining ties follow
+slot order. Each owner checks capacity again before accepting a new hold.
 When proxies race for a last place, the group route can try another member.
 The owner's capacity limit also applies to queue bypasses.
 
@@ -186,22 +240,29 @@ single owner throughout. Other hosts can accept new players during an
 outage. Scaling replaces lost disposable capacity on healthy hosts. Persistent groups avoid automatic scale-down while an owner is unreachable. An existing persistent world stays on its original host until you explicitly move or restore it.
 
 For manual membership replace `scaling` with `instances = 0` or the desired
-initial count. A controller can then register games with `create`.
+initial count. On the first startup, game hosts discover the other owners
+before placing the requested count. Startup with saved state restores the
+recorded memberships, including removals. A controller can register more
+games with `create`.
 
 ### Limit allocations on an owner
 
-Set either or both limits in `cluster.services.capacity` on each game host.
-`max_instances` allows 1 through 256 local allocations and `memory_mb` sets
-the total reservation in MiB. An omitted limit is uncapped. The example
-above reserves 1536 MiB per game, leaving space for two games per host.
+Set `cluster.services.capacity` on each game host. `max_instances` caps the
+number of local allocations and `memory_mb` caps total reservations in MiB.
+Both limits are optional. The example above reserves 1536 MiB per game,
+leaving space for two games per host.
+
+`min_free_disk_mb` sets the free space required on the filesystem containing
+the configuration directory. The default is 1024 MiB. Set it to zero to
+disable this check. Reloading the disk threshold affects new registrations
+and incoming moves. A full host can still serve existing games.
 
 The limits cover **all locally managed games** on that host. A named game
 always counts. A group slot counts while registered, including when stopped
 or asleep, or while reserved during a cooldown. A retiring game keeps its
 charge until it stops and finishes any pending deletion. Removing a member
-releases its allocation. The initial registrations of a manual group and
-any saved registrations must fit at startup. Automatic minimums can use
-other hosts with free capacity.
+releases its allocation. Saved registrations must fit the configured
+budget at startup. Automatic minimums can use other hosts with free capacity.
 
 Set `reservation_mb` on the owner's game or group to include JVM and plugin
 overhead. The default uses the configured Java heap or 1024 MiB for a
@@ -215,7 +276,27 @@ If a host cannot fit a new game, it reports the unregistered slot as
 `blocked` and rejects new allocations. The group can use another host.
 Check `allocated_instances`, `allocated_mb`, `instance_limit` and
 `memory_limit_mb` under `rift admin groups` on a reachable peer. A zero
-limit in the response means no cap was configured.
+limit in the response means no cap was configured. Check `matches_nodes`,
+`low_disk` and `can_create` to see whether a new registration can fit.
+`create` reports the reasons when no host qualifies.
+
+### Read host measurements
+
+`rift admin nodes` and **Host scheduling** in the dashboard show the
+latest host reports. Each host samples once every two seconds at most.
+
+| Field | Meaning |
+| --- | --- |
+| `memory_total_mb`, `memory_available_mb` | Physical memory and the amount available to new processes. Linux reads `MemAvailable`. Windows uses the available physical memory reported by the OS. |
+| `memory_headroom_mb` | MiB available for a new reservation after both memory checks. Keep setting a budget for games whose heaps grow gradually. |
+| `cpus`, `load`, `load_per_cpu` | CPUs available to Rift, one-minute load average and average load per CPU. |
+| `disk_total_mb`, `disk_free_mb` | Filesystem capacity and space available to the service account. |
+| `warnings` | Load greater than one process per CPU or free disk below the host's threshold. High load alone does not block placement. |
+
+Unavailable measurements are `null`. For example, macOS reports total
+memory and load. On that platform placement uses the configured memory
+budget. Windows omits load. An offline host's last report is informational
+and cannot qualify it for new work.
 
 ## Configuration rules
 
@@ -223,8 +304,9 @@ limit in the response means no cap was configured.
 | --- | --- |
 | `exports` | A dense list of unique, case-sensitive names from this host's `managed_servers`. Every authenticated member may request these games. Other games stay private. |
 | `owners` | Maps an existing plain backend name to a configured peer name. Each name has one owner. Use `hosts` inside a service group for its generated members. |
-| `groups` | Maps each hosted group or mobile named server to a table with an optional dense `controllers` list of unique remote peer names. Omit this setting on a proxy with no local group slots. |
-| `capacity` | Optional [host-wide budget](#limit-allocations-on-an-owner) with `max_instances` and `memory_mb`. |
+| `groups` | Maps hosted groups and named games to tables with optional dense `controllers` lists of unique remote peer names. |
+| `labels` | Host labels for [group selectors](#placement-and-scaling). |
+| `capacity` | Optional [host limits](#limit-allocations-on-an-owner) with `max_instances`, `memory_mb` and `min_free_disk_mb`. |
 | `wait_timeout_ms` | The requesting proxy's maximum wait for readiness after reserving capacity. Defaults to 120000 ms. Accepts 1 through 86400000. Leave room for the owner's startup timeout and a refresh. |
 
 An exported backend may use a literal loopback address, a private IPv4 address
@@ -279,8 +361,9 @@ permission or clears a committed admission.
 ## Inspect and operate
 
 With the [admin interface](admin.md) enabled, run `rift admin cluster`.
-Each entry in `services` has the server name, owner, status, joined
-`players` and total `reservations`. The owner reports combined demand.
+Each entry in `services` has a stable routing slot (`name`), its current
+`instance_name` and `instance_id`, owner, status, joined `players` and
+total `reservations`. The owner reports combined demand.
 A requesting proxy reports its own counts. Subtract joined players from
 reservations to find pending connections. For distributed groups,
 `owner_players` and `owner_reservations` include other proxies' demand.
@@ -318,8 +401,11 @@ rift admin group mode arena active
 Omit the peer from `create` to choose a host automatically. Omit it from
 `group stop` or `group start` to target all owners. That requires reachability
 and control on every host. A group stop drains occupied games. A single
-member stop, restart or removal requires an empty game. In these commands
-`stop arena` targets the first slot and `group stop arena` drains the group.
+member stop, restart or removal requires an empty game. Use the current
+instance name from `rift admin servers` for commands targeting a game.
+A replacement can have a new name even when it uses its predecessor's
+endpoint. For example, `stop arena-5` stops one replacement while
+`group stop arena` drains the whole group.
 
 Requests are asynchronous. Inspect `operation` and `result` per host in
 `groups` or per slot in `cluster`. A request moves from `queued` to `sent`
@@ -329,9 +415,32 @@ can cancel a queued request (`cancelled`) or leave a sent request with
 an `unknown` outcome. Each host acts independently. Check actual state on
 each owner before retrying. Rift never replays a lost operation.
 
-Use `logs` and `console` on the owner. The [backup interface](backups.md)
-can also operate on controlled peers. Operators may perform local lifecycle
-actions on the owner even when no other peer has a controller grant.
+### Read logs and send console commands
+
+The owner and any explicitly authorized controller can handle the commands
+below. In the dashboard open **Console** and select the game and host.
+
+```sh
+rift admin logs arena-2
+rift admin console arena-2 say The next match starts in five minutes
+```
+
+`logs` reads the last 16 KiB of the game log. `console` queues one UTF-8
+line of up to 511 bytes on a running game. Grant the operator `logs`,
+`console` or both and restrict the operator to the relevant groups.
+The `servers` permission alone grants neither operation.
+
+For a plain named export such as `survival`, add
+`groups = { survival = { controllers = { "alpha" } } }` beside `exports`
+on the owner. A controller with the `servers` operator grant can also
+start, stop or restart that export. Only grant control to trusted peers.
+The owner checks the authenticated peer, game definition and current
+instance before dispatch.
+If a command times out, check game state before retrying. Rift never
+automatically replays a lost command.
+
+The [backup interface](backups.md) can also operate on controlled peers.
+Operators can use the owner's local interface without a controller grant.
 
 ## Maintain a game host
 
@@ -361,14 +470,16 @@ rift admin node plan --spread 10
   Check `schedule_result` for the latest request on this controller. A
   disconnect can leave the result `unknown`. Verify the live schedule when
   the host reconnects.
-- `node plan` simulates moves against configured memory reservations and
-  host budgets. It lists up to 20 suggestions, with commands and the number
-  of players to drain first. The default spread is 20 percentage points.
-  Hosts without a memory budget or a fresh report are listed in `notes`.
+- `node plan` uses the greater of the configured memory usage percentage
+  and measured physical memory usage. It simulates up to 20 moves in order,
+  honoring selectors, cordons, free slots, memory and disk limits. Each
+  suggestion includes a command and the number of players to drain first.
+  The default spread is 20 percentage points. Check `notes` for offline
+  hosts and hosts without either a budget or a memory measurement.
   The plan makes no changes. Each actual move checks capacity again.
 
 The HTTP resources `GET /api/nodes` and `GET /api/nodes/plan` return the
-same reports. Use `POST /api/command` for the commands above. Service
+same reports. Use `GET /api/nodes/plan?spread=10` to set a target spread. Use `POST /api/command` for the commands above. Service
 schedules survive restarts with a registration file or database.
 
 ## Move a game
@@ -445,9 +556,10 @@ managed_servers = {
 },
 ```
 
-On the ingress-only proxy omit `directory`, `command` and `reservation_mb`,
-leaving the `hosts` array. Put `services = {}` inside its cluster settings.
-On both game hosts put this block in the cluster settings instead.
+With separate configurations, leave only the `hosts` array on the
+ingress-only proxy. With a replicated configuration, keep the full
+definition on every peer. In both cases set `services = {}` on the ingress
+and use this block on both game hosts.
 
 ```lua
 services = {

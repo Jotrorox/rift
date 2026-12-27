@@ -25,6 +25,8 @@ import time
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
+from network_gyr import world
+
 from minecraft import Client, PROTOCOLS, empty_chat_update, login_start, read_varint, status, string, varint
 
 SECRET = b"a test secret"
@@ -129,6 +131,7 @@ class Backend:
         while (packet := peer.receive()) != (finish, b""):
             if packet[0] == 0:
                 self.settings.append(packet[1])
+        peer.send(PROTOCOLS[protocol]["join"], world(protocol, 42)[0])
         # In play: 0x7e says who this is, 0x7f echoes, 0x7d closes.
         while True:
             packet_id, body = peer.receive()
@@ -185,6 +188,11 @@ class Player:
                 break
             self.registry = body
         self.client.send(finish)
+        # This fixture sends a complete world after its synthetic registry.
+        # Specialized backends have their own packet assertions.
+        if self.registry and self.registry.startswith(b"registry of "):
+            packet_id, body = self.client.receive()
+            assert packet_id == self.ids["join"] and body == world(self.protocol, 42)[0], (packet_id, body[:100])
 
     def where(self):
         self.client.send(0x7E)
@@ -258,6 +266,9 @@ def configuration(*backends, extra=""):
     return f"""
 local seen = 0
 return {{
+    authentication = {{allow_offline_hooks = true}},
+    translation = {{detect = false}},
+    server_list = false,
     listeners = {{ public = "127.0.0.1:0" }},
     backends = {{ {listed} }},
     routes = {{ public = {{ ["localhost"] = "{backends[0].name}" }} }},
@@ -338,7 +349,8 @@ def check_fallback(binary):
 def check_hooks(binary):
     lobby, games = Backend("lobby"), Backend("games")
     hooks = """
-    on_route = function(c)
+    rate_limit = false,
+    on_handshake = function(c)
         seen = seen + 1
         assert(c.listener == "public" and c.peer_ip == "127.0.0.1")
         if c.host == "games.example" then return "games" end
@@ -387,7 +399,7 @@ def check_hooks(binary):
         assert status(port, hostname="games.example")["description"] == "games"
     lobby.close()
     games.close()
-    print("ok: on_route, on_login, status by hostname, 100 players at once")
+    print("ok: on_handshake, on_login, status by hostname, 100 players at once")
 
 
 def check_forwarding(binary):

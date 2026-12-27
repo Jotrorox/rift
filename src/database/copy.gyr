@@ -34,7 +34,7 @@ fn copy_plan(l: &mut Launch) {
     var d = DEFAULT
     d.backend = Backend.SQLite
     d.path = COPY.file
-    let disk = Start { settings: d, check: false, source: false, url: [] }
+    let disk = Start { settings: d, check: false, strict: false, source: false, url: [] }
     if COPY.to_file {
         l.destination = Some(disk)
     } else {

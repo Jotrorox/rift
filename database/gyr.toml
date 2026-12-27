@@ -12,6 +12,7 @@ queue = 4
 tls = { connections = 1 }
 
 [deps]
+process_guard = { path = "../process_guard" }
 sqlite = { lib = "sqlite" }
 postgres = { lib = "postgres" }
 mysql = { lib = "mysql" }

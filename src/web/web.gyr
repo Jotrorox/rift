@@ -5,6 +5,7 @@ const APP: [u8] = comptime io.read_bytes("src/web/index.html")
 const PAGE: [u8] = comptime io.read_bytes("src/web/status.html")
 const STYLE: [u8] = comptime io.read_bytes("src/web/app.css")
 const EDITORS: [u8] = comptime io.read_bytes("src/web/editors.js")
+const ACCESS: [u8] = comptime io.read_bytes("src/web/access.js")
 const SCRIPT: [u8] = comptime io.read_bytes("src/web/app.js")
 const POLL: [u8] = comptime io.read_bytes("src/web/status.js")
 const PORTAL: [u8] = comptime io.read_bytes("src/web/portal.svg")
@@ -21,6 +22,7 @@ pub fn asset(path: &[u8], public: bool) -> Option<Asset> {
     if str.eq(path, "/rift.svg") { return Some(Asset { mime: "image/svg+xml", content: &LOGO }) }
     if public && str.eq(path, "/status.js") { return Some(Asset { mime: "text/javascript; charset=utf-8", content: &POLL }) }
     if !public && str.eq(path, "/editors.js") { return Some(Asset { mime: "text/javascript; charset=utf-8", content: &EDITORS }) }
+    if !public && str.eq(path, "/access.js") { return Some(Asset { mime: "text/javascript; charset=utf-8", content: &ACCESS }) }
     if !public && str.eq(path, "/app.js") { return Some(Asset { mime: "text/javascript; charset=utf-8", content: &SCRIPT }) }
     None
 }

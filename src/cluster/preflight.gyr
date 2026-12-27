@@ -1,0 +1,101 @@
+use config
+use crypto.sha256
+use fmt
+use lua
+use os.file
+use os.socket
+use raft
+use raft.disk
+
+pub fn check_listener() -> Option<socket.SocketAddr> { config.address(&NEXT.listen) }
+pub fn check_directory() -> &[u8] { &NEXT.store }
+pub fn check_witness() -> bool { NEXT.id != 0 && raft.has(NEXT.witnesses, NEXT.id) }
+
+// Use the same order-independent digest as the cluster vote. An empty
+// section name deliberately includes local paths, settings and addresses.
+pub fn local_digest(m: &mut lua.VM, t: lua.HostValue, name: &[u8]) -> Result<[u8; 32], lua.Error> {
+    let mark = lua.value_mark(m)
+    let v = lua.get_field(m, t, name)?
+    var budget: [usize; 1] = [262144]
+    var pairs: [[u8; 32]; >..<] = []
+    var digest: [u8; 32] = [0; 32]
+    let is_cluster = equal_bytes(name, "cluster")
+    let ok = digest_value(m, v, if is_cluster { "local_cluster" } else { "" }, 0, &mut budget, &mut pairs, &mut digest)?
+    lua.release_values(m, mark)?
+    if !ok {
+        var e = lua.Error { line: 0, message: [] }
+        e.message.extend("configuration section is too deep, cyclic or large")
+        return Err(e)
+    }
+    if is_cluster {
+        var state = sha256.new()
+        sha256.update(&mut state, &digest)
+        sha256.update(&mut state, &NEXT.identity)
+        sha256.update(&mut state, &NEXT.token)
+        return Ok(sha256.finish(&mut state))
+    }
+    Ok(digest)
+}
+
+// Keep the report independent of rapidly changing indexes. A fresh report
+// only needs to reach disk when one of the conditions below changes.
+pub fn check_health(out: &mut [u8; >..]) -> bool {
+    if LIVE.name.len() == 0 { return true }
+    var ok = true
+    if LIVE.store.len() != 0 {
+        if !allocated(LIVE.id) || !recent_quorum() || LEADER == 0 {
+            out.extend("rift: error: cluster peer is not participating in a live quorum\n")
+            ok = false
+        }
+        if pending_restart() || !configuration_ready() {
+            out.extend("rift: error: cluster configuration is pending installation or restart\n")
+            ok = false
+        }
+        if !templates_ready() {
+            out.extend("rift: error: cluster template synchronization is incomplete\n")
+            ok = false
+        }
+        if LEADER != LIVE.id && OBSERVED_INDEX > APPLIED && OBSERVED_INDEX - APPLIED > 1000 {
+            out.extend("rift: warning: this peer is over 1000 entries behind the leader\n")
+        }
+    }
+    for i, peer in LIVE.members {
+        if retired(peer.id) { continue }
+        if !LINKS[i].inbound || !LINKS[i].outbound {
+            fmt.push(out, "rift: error: cluster peer {} is unreachable or refused this peer\n", &peer.name)
+            ok = false
+        } else if LEADER == LIVE.id && peer.id <= SLOTS && LAST_LOG > MATCHED[peer.id] &&
+            LAST_LOG - MATCHED[peer.id] > 1000 {
+            fmt.push(out, "rift: warning: cluster peer {} is over 1000 entries behind the leader\n", &peer.name)
+        }
+    }
+    ok
+}
+
+pub fn monitoring() -> bool { LIVE.name.len() > 0 }
+pub fn active_address() -> Option<socket.SocketAddr> { config.address(&LIVE.listen) }
+
+// Never call disk.open for a missing lock. Its normal startup path can
+// initialize a fresh store, and a preflight must leave one untouched.
+pub fn check_checkpoint(running: bool) -> bool {
+    let lock = fmt.text(n = 2100, "{}/raft.lock", &NEXT.store)
+    let state = fmt.text(n = 2100, "{}/raft.state", &NEXT.store)
+    if missing(lock.bytes()) && missing(state.bytes()) {
+        return NEXT.bootstrap || bad("missing checkpoint, bootstrap this group or restore its raft.state and raft.lock")
+    }
+    if !file.is_file(lock.bytes()) || !file.is_file(state.bytes()) || file.is_link(lock.bytes()) || file.is_link(state.bytes()) {
+        return bad("storage_path requires both raft.lock and raft.state")
+    }
+    var store = match disk.open(&NEXT.store, NEXT.group_id, NEXT.id, SLOTS) {
+        Ok(s) => s,
+        Err(disk.Error.Busy) => return running || bad("cluster storage is held by another controller"),
+        Err(_) => return bad("cannot open the existing cluster storage lock"),
+    }
+    var node = raft.new()
+    let restored = disk.start(&mut store, &mut node, 1, false)
+    let closed = disk.close(store)
+    if restored.is_err() || closed.is_err() { return bad("corrupt or incompatible Raft checkpoint") }
+    if NEXT.bootstrap && !NEXT.configuration { return bad("bootstrap requires an empty storage_path, disable it to reopen this group") }
+    fmt.println("rift: cluster checkpoint validated")
+    true
+}

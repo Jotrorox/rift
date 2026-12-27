@@ -2,6 +2,8 @@
 // into the queue and wake it. A later callback never sees session pointers
 // or a Lua handle owned by a different invocation.
 use auth
+use bus
+use cluster
 use config
 use encoding.json
 use exec.event
@@ -11,9 +13,12 @@ use players
 use str
 
 const MAX_EVENTS: usize = 128
+// Retain the close notification for every open menu even when ordinary
+// click events fill the input queue. Keep one FIFO to preserve ordering.
+const EVENT_SLOTS: usize = MAX_EVENTS + MAX_SCREENS
 const MAX_EVENT_BYTES: usize = 24576
 struct Notice { plugin: usize, menu: bool, data: [u8; ..MAX_EVENT_BYTES] }
-static var EVENTS: [Notice; MAX_EVENTS] = [Notice { plugin: 0, menu: false, data: [] }; MAX_EVENTS]
+static var EVENTS: [Notice; EVENT_SLOTS] = [Notice { plugin: 0, menu: false, data: [] }; EVENT_SLOTS]
 static var HEAD: usize = 0
 static var COUNT: usize = 0
 static var OWNER: u32 = 0
@@ -25,6 +30,10 @@ fn event_prefix(out: &mut [u8; >..], slot: usize) {
     let p = &players.SLOTS[slot]
     out.extend("{\"name\":")
     quote(out, &p.name)
+    if cluster.local_name().len() > 0 {
+        out.extend(",\"peer\":")
+        quote(out, cluster.local_name())
+    }
     out.extend(",\"uuid\":")
     quote(out, &auth.dashed(&p.uuid))
     out.extend(",\"connection_id\":")
@@ -36,16 +45,16 @@ fn event_prefix(out: &mut [u8; >..], slot: usize) {
     out.extend(",\"protocol\":")
     str.push_i32(out, p.protocol)
     out.extend(",\"server\":")
-    if p.backend < config.NBACKENDS { quote(out, &config.BACKENDS[p.backend].name) } else { out.extend("\"\"") }
+    if p.backend < config.NBACKENDS { quote(out, config.instance(p.backend)) } else { out.extend("\"\"") }
     out.extend(",\"listener\":")
     if p.listener < config.NLISTENERS { quote(out, &config.LISTENERS[p.listener].name) } else { out.extend("\"\"") }
     out.extend(",\"peer_ip\":")
     quote(out, &p.peer)
 }
 
-fn enqueue(plugin: usize, menu: bool, data: &[u8]) -> bool {
-    if COUNT == MAX_EVENTS || data.len() > MAX_EVENT_BYTES { return false }
-    let item = &mut EVENTS[(HEAD + COUNT) % MAX_EVENTS]
+fn enqueue(plugin: usize, menu: bool, data: &[u8], closing: bool = false) -> bool {
+    if COUNT == EVENT_SLOTS || (!closing && COUNT >= MAX_EVENTS) || data.len() > MAX_EVENT_BYTES { return false }
+    let item = &mut EVENTS[(HEAD + COUNT) % EVENT_SLOTS]
     item.plugin = plugin
     item.menu = menu
     item.data.clear()
@@ -84,6 +93,7 @@ pub fn as_lua(m: &mut lua.VM, v: json.Value, depth: usize) -> Result<HostValue, 
 // captured by the instance it replaced. Preserve every other owner's
 // pending events in FIFO order, including across a ring wrap.
 pub fn retire_owner(owner: usize) {
+    retire_remote(owner)
     if NSCREENS > 0 {
         for slot in 0..players.limit() {
             if !owns_screen(slot) || screen_owner(slot) != owner { continue }
@@ -92,9 +102,9 @@ pub fn retire_owner(owner: usize) {
     }
     var kept: usize = 0
     for i in 0..COUNT {
-        let prior = (HEAD + i) % MAX_EVENTS
+        let prior = (HEAD + i) % EVENT_SLOTS
         if EVENTS[prior].plugin == owner { continue }
-        let to = (HEAD + kept) % MAX_EVENTS
+        let to = (HEAD + kept) % EVENT_SLOTS
         if prior != to { EVENTS[to] = EVENTS[prior] }
         kept += 1
     }
@@ -106,7 +116,7 @@ pub fn event_owner() -> usize { if COUNT > 0 { EVENTS[HEAD].plugin } else { 0 } 
 pub fn receive(m: &mut lua.VM) -> Result<(HostValue, bool), lua.Error> {
     if COUNT == 0 { return Ok((HostValue.Nil, false)) }
     let item = &EVENTS[HEAD]
-    HEAD = (HEAD + 1) % MAX_EVENTS
+    HEAD = (HEAD + 1) % EVENT_SLOTS
     COUNT -= 1
     let value = match json.parse(&item.data, &mut NODES) {
         Ok(v) => as_lua(m, v, 0)?,
@@ -163,43 +173,43 @@ pub fn host(m: &mut lua.VM, req: lua.Request, out: &mut [u8; >..]) -> Result<lua
         if absent(reply) { return lua.raise_values(m, "invalid text, message or language", out) }
         return lua.resume_values(m, &[reply], out)
     }
-    let name = match lua.value_bytes(m, first) {
-        Ok(s) => s,
-        Err(_) => return lua.raise_values(m, "expected a player name or UUID", out),
+    let target = match first {
+        HostValue.Integer(id) => if id > 0 { bus.by_connection(id as u64) } else { None },
+        _ => match lua.value_bytes(m, first) {
+            Ok(name) => bus.target_row(name),
+            Err(_) => return lua.raise_values(m, "expected a player name, UUID or connection ID", out),
+        },
     }
-    let slot = match players.find(name) {
-        Some(i) => i,
-        None => return lua.resume_values(m, &[HostValue.Bool(false)], out),
-    }
-    let ok = match req.id {
-        210 => {
-            let third = if req.count > 2 { lua.arg_value(m, 2)? } else { HostValue.Nil }
-            custom_tab(slot, m, second, third)?
-        }
-        211 | 212 => req.count == 2 && begin_screen(slot, m, second, req.id == 211)?,
+    let p = match target { Some(p) => p, None => return lua.resume_values(m, &[HostValue.Bool(false)], out) }
+    let third = if req.count > 2 { lua.arg_value(m, 2)? } else { HostValue.Nil }
+    let ok = if req.count > 3 { false } else if p.peer == bus.LOCAL {
+        let own = screen_owner(p.index) == 0
+        lua_draw(m, p.index, req.id, req.count, second, third, own)?
+    } else { remote_lua(m, &p, req.id, req.count, second, third)? }
+    lua.resume_values(m, &[HostValue.Bool(ok)], out)
+}
+
+fn lua_draw(m: &mut lua.VM, slot: usize, op: u32, count: usize, second: HostValue, third: HostValue, own: bool) -> Result<bool, lua.Error> {
+    match op {
+        210 => custom_tab(slot, m, second, third),
+        211 | 212 => Ok(count == 2 && begin_screen(slot, m, second, op == 211)?),
         213 | 214 => {
-            let id: &[u8] = if absent(second) { "" } else {
-                match lua.value_bytes(m, second) {
-                    Ok(raw) => raw,
-                    Err(_) => return lua.raise_values(m, "expected an optional screen ID", out),
-                }
-            }
-            req.count <= 2 && stop_screen(slot, req.id == 213, id)
+            let id: &[u8] = if absent(second) { "" } else { lua.value_bytes(m, second)? }
+            // A close without a menu ID is intentionally global. Named
+            // closes and dialog clears belong to the origin that drew it.
+            Ok(count <= 2 && (own || op == 213 && id.len() == 0) && stop_screen(slot, op == 213, id))
         }
-        215 | 216 => req.count == 2 && show_title(m, slot, second, req.id == 215)?,
+        215 | 216 => Ok(count == 2 && show_title(m, slot, second, op == 215)?),
         217 => {
-            let opts = if req.count > 2 { lua.arg_value(m, 2)? } else { HostValue.Nil }
             let key = lua.value_bytes(m, second)?
-            req.count <= 3 && set_bar(m, slot, key, opts)?
+            set_bar(m, slot, key, third)
         }
         218 => {
-            let patch = if req.count == 3 { lua.arg_value(m, 2)? } else { HostValue.Nil }
             let key = lua.value_bytes(m, second)?
-            patch_menu(m, slot, key, patch)?
+            Ok(own && count == 3 && patch_menu(m, slot, key, third)?)
         }
-        _ => return lua.raise_values(m, "unknown presentation function", out),
+        _ => Ok(false),
     }
-    lua.resume_values(m, &[HostValue.Bool(ok)], out)
 }
 
 // Explicit conversions for logs, command responses and composed components.

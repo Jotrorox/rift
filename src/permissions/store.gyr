@@ -3,16 +3,16 @@
 use str
 use os.clock
 
-const GROUPS: usize = 512
-const USERS: usize = 16384
-const NODES: usize = 8192
+const GROUPS: usize = 1024
+const USERS: usize = 61440
+const NODES: usize = 32768
 const TRACKS: usize = 64
 const ACCESS: usize = 256
 const NO: usize = 65535
 const MAX_NAME: usize = 64
 const MAX_TEXT: usize = 256
 const MAX_CONTEXT: usize = 384
-const BUCKETS: usize = 8192
+const BUCKETS: usize = 16384
 
 type Name = [u8; ..MAX_NAME]
 type Text = [u8; ..MAX_TEXT]

@@ -18,15 +18,16 @@ const TREE_BYTES: usize = 256 * 1024 * 1024
 const TREE_BLOCK: usize = 512 * 1024
 const TREE_COUNT: usize = 1024
 struct Folder {
-    name: [u8; ..255], start: usize, len: usize, revision: u64,
+    name: [u8; ..255], len: usize, revision: u64,
     installed: u64, retry: u64,
 }
-const NO_FOLDER: Folder = Folder { name: [], start: 0, len: 0, revision: 0, installed: 0, retry: 0 }
+const NO_FOLDER: Folder = Folder { name: [], len: 0, revision: 0, installed: 0, retry: 0 }
 static var TREES: [Folder; TREE_COUNT] = [NO_FOLDER; TREE_COUNT]
-// Bounded pages keep each allocation within Gyr's array length limit.
-// The final pages are reserved for the in-flight, unpublished prefix.
-const TREE_PAGES: usize = (TREE_BYTES + managed.TREE_LIMIT) / TREE_BLOCK
-static var TREE_DATA: [[u8; TREE_BLOCK]; TREE_PAGES] = [[0; TREE_BLOCK]; TREE_PAGES]
+// Each committed folder owns one mapping. The in-flight prefix stays
+// separate until its hash, format and base revision all validate. Publishing
+// swaps owners, without moving any of the other templates.
+static var TREE_DATA: Option<mem.Rows<u8>> = None
+static var TREE_UPLOAD: Option<mem.Buffer<u8>> = None
 static var TREE_USED: usize = 0
 static var FOLDERS: usize = 0
 static var PARTIAL: usize = 0
@@ -56,41 +57,52 @@ pub fn templates_ready() -> bool {
     true
 }
 
-fn read_tree(start: usize, n: usize, buf: &mut [u8; >..]) {
-    var pos = start
-    while pos < start + n {
-        let offset = pos % TREE_BLOCK
-        let len = (start + n - pos).min(TREE_BLOCK - offset)
-        buf.extend(&TREE_DATA[pos / TREE_BLOCK][offset..offset + len])
-        pos += len
-    }
+fn take_tree_rows() -> mem.Rows<u8> {
+    let owned = TREE_DATA
+    TREE_DATA = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
 }
 
-fn write_tree(start: usize, data: &[u8]) {
-    for k, b in data {
-        let pos = start + k
-        TREE_DATA[pos / TREE_BLOCK][pos % TREE_BLOCK] = b
-    }
+fn take_tree_upload() -> mem.Buffer<u8> {
+    let owned = TREE_UPLOAD
+    TREE_UPLOAD = None
+    match owned { Some(data) => data, None => mem.empty<u8>() }
 }
 
-fn publish_folder(i: usize, name: &[u8], data: &[u8], revision: u64, local: bool) {
-    if i < FOLDERS {
-        let start = TREES[i].start
-        let removed = TREES[i].len
-        for j in start + removed..TREE_USED {
-            TREE_DATA[(j - removed) / TREE_BLOCK][(j - removed) % TREE_BLOCK] = TREE_DATA[j / TREE_BLOCK][j % TREE_BLOCK]
-        }
-        for j in 0..FOLDERS { if TREES[j].start > start { TREES[j].start -= removed } }
-        TREE_USED -= removed
-    } else { FOLDERS += 1 }
+// Allocation failure while applying an already committed command must
+// stop this replica, never let one machine vote to discard a valid write.
+fn append_tree(buf: &mut mem.Buffer<u8>, data: &[u8]) {
+    let at = mem.len(buf)
+    if mem.try_extend_zeroed(buf, data.len()).is_err() { fatal("cannot allocate replicated template storage") }
+    let dst = mem.values_mut(buf)
+    for i, b in data { dst[at + i] = b }
+}
+
+fn commit_folder(i: usize, name: &[u8], image: &mut mem.Buffer<u8>, revision: u64, local: bool) {
+    let n = mem.len(image)
+    var rows = take_tree_rows()
+    if i == mem.count(&rows) && mem.add_row(&mut rows).is_err() {
+        TREE_DATA = Some(rows)
+        fatal("cannot allocate the replicated template directory")
+    }
+    mem.swap_row(&mut rows, i, image)
+    TREE_DATA = Some(rows)
+    if i < FOLDERS { TREE_USED -= TREES[i].len } else { FOLDERS += 1 }
     TREES[i] = NO_FOLDER
     TREES[i].name.extend(name)
-    TREES[i].start = TREE_USED
-    TREES[i].len = data.len()
+    TREES[i].len = n
     TREES[i].revision = revision
     if local { TREES[i].installed = revision }
-    write_tree(TREE_USED, data)
-    TREE_USED += data.len()
+    TREE_USED += n
+}
+
+// A restored or seeded folder borrows a larger input image. Retain only
+// the bytes of this folder once the caller has validated the envelope.
+fn publish_folder(i: usize, name: &[u8], data: &[u8], revision: u64, local: bool) {
+    var image = mem.empty<u8>()
+    append_tree(&mut image, data)
+    commit_folder(i, name, &mut image, revision, local)
+    let _ = mem.release(image)
 }
 
 fn template_part(r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
@@ -98,11 +110,17 @@ fn template_part(r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
     let offset = r.read_u64be()?
     let part = r.rest()
     if token == 0 || part.len() == 0 || part.len() > TREE_BLOCK { return Err(bytes.Error.Length) }
-    if offset == 0 { UPLOAD = token; PARTIAL = 0 }
+    if offset == 0 {
+        let _ = mem.release(take_tree_upload())
+        UPLOAD = token
+        PARTIAL = 0
+    }
     if UPLOAD != token || offset != PARTIAL as u64 || part.len() > managed.TREE_LIMIT - PARTIAL {
         return Ok(REFUSED_WRITE)
     }
-    write_tree(TREE_BYTES + PARTIAL, part)
+    var image = take_tree_upload()
+    append_tree(&mut image, part)
+    TREE_UPLOAD = Some(image)
     PARTIAL += part.len()
     Ok(APPLIED_WRITE)
 }
@@ -117,40 +135,52 @@ fn template_install(origin: usize, r: &mut bytes.Reader) -> Result<Outcome, byte
     UPLOAD = 0
     let i = tree_index(name)
     let old = if i < FOLDERS { TREES[i].len } else { 0 }
+    var image = take_tree_upload()
+    // The format validator uses bytes.Reader, which needs a RAM view.
+    // The mapping itself becomes the published row on success.
     var assembled: [u8; >..] = []
-    read_tree(TREE_BYTES, PARTIAL, &mut assembled)
+    assembled.extend(mem.values(&image))
     let valid = i != TREE_COUNT && base == template_revision(name) &&
         TREE_USED - old + PARTIAL <= TREE_BYTES && equal_bytes(&sha256.digest_of(&assembled), hash) &&
         managed.check_template(&assembled).is_ok()
     if valid {
-        publish_folder(i, name, &assembled, base + 1, origin == LIVE.id && SENDING == token)
+        commit_folder(i, name, &mut image, base + 1, origin == LIVE.id && SENDING == token)
     }
+    let _ = mem.release(image)
     PARTIAL = 0
     Ok(if valid { APPLIED_WRITE } else { REFUSED_WRITE })
 }
 
 fn template_image(buf: &mut [u8; >..], portable: bool) {
+    let rows = take_tree_rows()
     put_number(buf, FOLDERS as u64)
     for i in 0..FOLDERS {
         let tree = &TREES[i]
         bus.put_string(buf, &tree.name)
         put_number(buf, tree.revision)
         put_number(buf, tree.len as u64)
-        read_tree(tree.start, tree.len, buf)
+        buf.extend(mem.row(&rows, i))
     }
+    TREE_DATA = Some(rows)
     if portable {
         put_number(buf, 0)
         put_number(buf, 0)
     } else {
         put_number(buf, UPLOAD)
         put_number(buf, PARTIAL as u64)
-        read_tree(TREE_BYTES, PARTIAL, buf)
+        if PARTIAL != 0 {
+            let image = take_tree_upload()
+            buf.extend(mem.values(&image))
+            TREE_UPLOAD = Some(image)
+        }
     }
 }
 
 fn restore_templates(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
     let count = r.read_u64be()?
     if count > TREE_COUNT as u64 { return Err(bytes.Error.Length) }
+    let _ = mem.release_rows(take_tree_rows())
+    let _ = mem.release(take_tree_upload())
     TREE_USED = 0
     FOLDERS = 0
     for i in 0..count as usize {
@@ -169,7 +199,12 @@ fn restore_templates(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.E
         return Err(bytes.Error.Length)
     }
     PARTIAL = staged as usize
-    write_tree(TREE_BYTES, r.read_bytes(PARTIAL)?)
+    if PARTIAL != 0 {
+        let prefix = r.read_bytes(PARTIAL)?
+        var image = mem.empty<u8>()
+        append_tree(&mut image, prefix)
+        TREE_UPLOAD = Some(image)
+    }
     Ok(())
 }
 
@@ -291,12 +326,14 @@ pub fn finished_template_sync(name: &[u8], ok: bool) {
     }
 }
 
-// Never borrow the moving packed image while local filesystem operations
+// Never borrow a mapped folder while local filesystem operations
 // yield. A newer revision can commit while this one is being installed.
 async fn materialize(i: usize) {
     let folder = TREES[i]
     var data: [u8; >..] = []
-    read_tree(folder.start, folder.len, &mut data)
+    let rows = take_tree_rows()
+    data.extend(mem.row(&rows, i))
+    TREE_DATA = Some(rows)
     APPLYING = folder.name
     let ok = await managed.install_template(&folder.name, &data)
     APPLYING.clear()

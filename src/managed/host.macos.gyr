@@ -17,9 +17,27 @@ extern "C" {
     fn statvfs(folder: &u8, data: &mut [u64; 32]) -> i32
 }
 
-fn free_space(folder: &[u8]) -> u64 {
-    let cpath = match sys.cpath(folder) { Ok(v) => v, Err(_) => return 0 }
+fn disk_space(folder: &[u8]) -> (u64, u64) {
+    let cpath = match sys.cpath(folder) { Ok(v) => v, Err(_) => return (0, 0) }
     var data: [u64; 32] = [0; 32]
-    if statvfs(sys.first(&cpath), &mut data) != 0 { return 0 }
-    space_bytes(data[1], data[3] & 0xffffffff)
+    if statvfs(sys.first(&cpath), &mut data) != 0 { return (0, 0) }
+    (space_bytes(data[1], data[2] & 0xffffffff), space_bytes(data[1], data[3] & 0xffffffff))
+}
+
+extern "C" {
+    fn sysctlbyname(name: &u8, old: &mut u64, size: &mut usize, value: usize, n: usize) -> i32
+    fn getloadavg(load: &mut f64, n: i32) -> i32
+}
+
+fn read_machine(r: &mut Resources) {
+    var memory: u64 = 0
+    var size: usize = 8
+    let name = "hw.memsize\0"
+    if sysctlbyname(&name[0], &mut memory, &mut size, 0, 0) == 0 && size == 8 {
+        r.memory_total_mb = (memory / MIB) as usize
+    }
+    var load: f64 = 0.0
+    if getloadavg(&mut load, 1) == 1 { r.load_milli = (load * 1000.0 + 0.5) as usize }
+    // Darwin has no equivalent of Linux MemAvailable. Free pages omit
+    // reclaimable cache and would deny healthy hosts new registrations.
 }

@@ -25,6 +25,15 @@ static void probe(const rift_string_t *arg, rift_decision_t *ret) {
     uint64_t expiry = 4294967400ULL;
     bool ok, changed = true;
 
+    if (rift_string_eq(arg, "membership-size")) {
+        rift_string_list_t names;
+        rift_plugin_permissions_groups(&id, &names);
+        size_t bytes = 0;
+        for (size_t i = 0; i < names.len; ++i) bytes += names.ptr[i].len;
+        rift_decision_message_fmt(ret, "groups %zu bytes %zu", names.len, bytes);
+        rift_string_list_free(&names);
+        return;
+    }
     if (rift_string_eq(arg, "groups")) {
         rift_string_list_t names;
         rift_plugin_permissions_groups(&id, &names);

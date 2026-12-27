@@ -15,20 +15,21 @@
     ["files", "Files", "files", "M3 5h7l2 3h9v12H3z M3 11h18"],
     ["backups", "Backups", "backups", "M3 4h18v5H3z M5 9v11h14V9 M10 13h4"],
     ["plugins", "Plugins", "read plugins execute logs", "M4 13V5h7v3a2 2 0 0 0 4 0V5h5v6h-2a2 2 0 0 0 0 4h2v5H4z"],
-    ["perms", "Permissions", "perms", "M12 2l8 3v6c0 5-5 9-8 11-3-2-8-6-8-11V5z M8 12l3 3 5-6"],
+    ["extensions", "Extensions", "extensions", "M4 5h16v14H4z M4 9h16 M8 13l2 2-2 2 M13 17h3"],
+    ["perms", "Permissions", "perms config", "M12 2l8 3v6c0 5-5 9-8 11-3-2-8-6-8-11V5z M8 12l3 3 5-6"],
     ["bus", "Messages", "bus", "M3 4h18v13H9l-5 4v-4H3z M7 9h10 M7 13h6"],
-    ["cluster", "Cluster", "cluster", "M9 3h6v5H9z M3 16h6v5H3z M15 16h6v5h-6z M6 16v-4h12v4 M12 8v4"],
+    ["cluster", "Cluster", "cluster read", "M9 3h6v5H9z M3 16h6v5H3z M15 16h6v5h-6z M6 16v-4h12v4 M12 8v4"],
     ["definitions", "Definitions", "config", "M4 3h16v18H4z M4 9h16 M10 9v12 M14 13h3 M14 17h3"],
-    ["config", "Configuration", "config", "M8 6l-6 6 6 6 M16 6l6 6-6 6 M14 3l-4 18"],
+    ["config", "Configuration", "config deploy", "M8 6l-6 6 6 6 M16 6l6 6-6 6 M14 3l-4 18"],
     ["directory", "Player history", "audit", "M3 4h13v6M3 4v16h8M7 8h5M7 12h3M20 16a5 5 0 1 1-10 0 5 5 0 1 1 10 0M15 13v3l2 1"],
     ["audit", "Audit log", "audit", "M5 3h14v18H5z M9 8h6 M9 12h6 M9 16h4"],
     ["actions", "Operations", "maintenance drain transfer shutdown reload", "M3 7h7 M14 7h7 M3 17h3 M10 17h11 M14 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M10 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0"],
   ];
   let token = "", grants = new Set(), current = "", serial = 0, generation = 0;
-  let scoped = false;
+  let scoped = false, apiDisabled = false, webHook = false;
   let dirty = false, inFlight = false, activeServer = "", timer;
   const tableSize = 80;
-  let remoteOffset = 0;
+  let remoteOffset = 0, playerOffset = 0;
   let playerQuery = "", metricQuery = "", backupServer = "", followLogs = false, readLogs = null;
   let transitioning = false, lastResult = "", followUntil = 0;
   const menu = $("#menu");
@@ -168,9 +169,10 @@
     generation++;
     serial++;
     token = ""; grants.clear(); current = ""; dirty = false; activeServer = ""; inFlight = false;
-    scoped = false;
+    scoped = apiDisabled = webHook = false;
     editors.reset();
-    playerQuery = ""; metricQuery = ""; backupServer = ""; readLogs = null; remoteOffset = 0;
+    accessViews.reset();
+    playerQuery = ""; metricQuery = ""; backupServer = ""; readLogs = null; remoteOffset = playerOffset = 0;
     followLogs = false; transitioning = false; lastResult = ""; followUntil = 0;
     if (modal.open) modal.close();
     for (const item of [view, $("nav"), failure, notice, $("#operator"), $("#title"), $("#updated")]) item.replaceChildren();
@@ -199,6 +201,9 @@
       throw new DOMException("Unauthorized", "AbortError");
     }
     const result = type.includes("application/json") ? JSON.parse(text) : text;
+    if (route === "access" && response.status === 404 && result.api === false) {
+      return {name: "Extension console", permissions: ["extensions"], api: false, on_http: true};
+    }
     if (!response.ok) throw Object.assign(Error(result.error || "Request failed (" + response.status + ")."), {status: response.status});
     return result;
   }
@@ -206,6 +211,8 @@
   async function refreshAccess() {
     const access = await request("access");
     grants = new Set(access.permissions);
+    webHook = access.on_http === true;
+    apiDisabled = access.api === false;
     scoped = Array.isArray(access.groups);
     $("#operator").replaceChildren(access.name, scoped && el("small", "scope",
       access.groups.length ? access.groups.join(", ") : "No groups") || "");
@@ -223,7 +230,8 @@
     else await render();
   }
   function readNav() {
-    const allowed = pages.filter(([id, , roles]) => enabled(roles) && !(scoped && ["plugins", "directory"].includes(id)));
+    const allowed = pages.filter(([id, , roles]) => enabled(roles) && (id !== "extensions" || webHook) &&
+      !(scoped && ["plugins", "directory", "cluster"].includes(id)));
     const links = allowed.map(([id, name,, shape]) => {
       const a = el("a", "", glyph(shape), name);
       a.href = "#" + id;
@@ -347,13 +355,19 @@
       ...(!scoped ? [tool("Message everyone", "broadcast", "message")] : []),
       tool("Kick a player", "kick", "player reason"),
     ];
-    const data = await request("status");
-    const search = field("Find player", {type: "search", placeholder: "Search by name, UUID or server", required: false, value: playerQuery});
+    const search = field("Find player", {type: "search", placeholder: "Search by name, UUID or server",
+      required: false, maxLength: 36, value: playerQuery});
     const results = el("div");
+    const page = (offset, query) => request("players?offset=" + offset + "&limit=" + tableSize +
+      (query.trim() ? "&q=" + encodeURIComponent(query.trim()) : ""));
+    const data = await page(playerOffset, search.value);
+    const local = !playerOffset && !search.value.trim() && !data.next_offset;
     async function move(player) {
+      const {backends} = await request("status");
+      if (!results.isConnected) return;
       const select = el("select");
       select.setAttribute("aria-label", "Destination");
-      for (const b of data.backends) {
+      for (const b of backends) {
         if (b.name !== player.server && b.available) select.add(new Option(b.name, b.name));
       }
       if (!select.length) throw Error("No other servers are available.");
@@ -366,19 +380,54 @@
         kick ? "Kick" : "Send", field(kick ? "Reason" : "Message", {maxLength: 2048}), kick);
       if (text) await act(op + (player ? " #" + player.connection_id : "") + " " + text);
     }
-    function list() {
-      playerQuery = search.value;
-      const q = playerQuery.trim().toLowerCase();
-      const matches = data.players.filter(p => [p.name,p.uuid,p.server].join(" ").toLowerCase().includes(q));
-      results.replaceChildren(table(["Name", "Server", "Protocol", "Joined", ""], matches,
-        q ? "No players match this search." : "No players are online.", p => [
+    function list(rows, next) {
+      const sheet = table(["Name", "Server", "Protocol", "Joined", ""], rows,
+        playerQuery.trim() ? "No players match this search." : "No players are online.", p => [
         el("div", "", p.name, el("small", "", p.uuid)), p.server, String(p.protocol), date(p.since),
         group(has("transfer") && button("Transfer", () => move(p)), has("console") && button("Message", () => send("message", p)),
           has("console") && button("Kick", () => send("kick", p), "danger")),
-      ]));
+      ]);
+      if (!playerOffset && !next) return results.replaceChildren(sheet);
+      function open(offset) { playerOffset = offset; return render(); }
+      const back = button("Previous", () => open(Math.max(0, playerOffset - tableSize)));
+      const forward = button("Next", () => open(next));
+      back.disabled = !playerOffset;
+      forward.disabled = !next;
+      const range = rows.length ? number(playerOffset + 1) + "–" + number(playerOffset + rows.length) : "End of list";
+      results.replaceChildren(el("div", "stack", group(back, el("span", "muted", range), forward), sheet));
     }
-    search.oninput = list;
-    list();
+    // Keep an entire small roster searchable immediately. On large networks
+    // run only one server search at a time and discard obsolete responses.
+    let delay, searching = false, change = 0;
+    async function lookup() {
+      delay = null;
+      if (searching || !results.isConnected) return;
+      const revision = change;
+      searching = true;
+      try {
+        const found = await page(0, search.value);
+        if (revision === change && results.isConnected) list(found.players, found.next_offset);
+      } catch (e) {
+        if (revision === change && results.isConnected) { results.replaceChildren(); problem(e); }
+      } finally {
+        searching = false;
+        if (revision !== change && !delay) lookup();
+      }
+    }
+    search.oninput = () => {
+      playerOffset = 0;
+      playerQuery = search.value;
+      if (local) {
+        const q = search.value.trim().toLowerCase();
+        return list(data.players.filter(p => [p.name, p.uuid, p.server].some(s => s.toLowerCase().includes(q))));
+      }
+      change++;
+      clearTimeout(delay);
+      failure.textContent = "";
+      results.replaceChildren(el("p", "muted", "Searching…"));
+      delay = setTimeout(lookup, 200);
+    };
+    list(data.players, data.next_offset);
     return [el("div", "tools", search, !scoped && has("console") && button("Message everyone", () => send("broadcast"))), results];
   }
 
@@ -457,17 +506,25 @@
     if (mode) await act("move " + name + " " + peer + (mode === "copy" ? "" : " " + mode));
   }
   function hostControls(fleet) {
-    const hosts = table(["Host", "Scheduling", "Instances", "Memory", "Templates", ""], fleet.nodes, "", h => {
+    const hosts = table(["Host", "Scheduling", "Instances", "Memory", "Resources", "Templates", ""], fleet.nodes, "", h => {
       const queued = h.schedule_result === "pending";
       const error = ["refused", "unknown"].includes(h.schedule_result);
       const schedule = (verb, label, detail) => button(label,
         () => act("node " + verb + " " + h.name, detail && [label + " " + h.name + "?", detail, label]));
       return [
-        el("div", "", h.name, el("small", "", h.state)),
+        el("div", "", h.name, el("small", "", h.state),
+          h.labels?.length > 0 && el("small", "", h.labels.join(" · "))),
         el("div", "", tag(h.drained ? "Drained" : h.schedule, h.schedule === "active" ? "" : "attention"),
           (queued || error) && el("small", error ? "warning" : "", h.schedule_result)),
         number(h.instances) + (h.max_instances ? " / " + number(h.max_instances) : ""),
-        number(h.allocated_mb) + (h.memory_mb ? " / " + number(h.memory_mb) : "") + " MiB",
+        el("div", "", number(h.allocated_mb) + (h.memory_mb ? " / " + number(h.memory_mb) : "") + " MiB reserved",
+          h.memory_total_mb != null && el("small", "", number(h.memory_total_mb) + " MiB total"),
+          h.memory_available_mb != null && el("small", "", number(h.memory_available_mb) + " MiB available"),
+          h.memory_headroom_mb != null && el("small", "", number(h.memory_headroom_mb) + " MiB for new games")),
+        el("div", "", h.cpus != null && el("small", "", number(h.cpus) + " CPUs" +
+          (h.load_per_cpu == null ? "" : " · " + h.load_per_cpu.toFixed(2) + " load per CPU")),
+          h.disk_free_mb != null && el("small", "", number(h.disk_free_mb) + " MiB disk free"),
+          ...(h.warnings || []).map(w => el("small", "warning", w))),
         el("div", "", ...h.templates.map(t => el("small", "", t.name + " · " + t.cache))),
         h.can_control && !queued && group(
           h.schedule === "active" && schedule("cordon", "Cordon", "New games will be placed on other hosts."),
@@ -482,6 +539,7 @@
       const preview = await command("node plan --spread " + spread.valueAsNumber);
       result.replaceChildren(el("p", "muted", "Memory spread " + preview.spread_percent + "% now · " +
         preview.planned_spread_percent + "% after the proposed moves"),
+        ...preview.notes.map(note => el("p", "muted", note)),
         table(["Server", "From", "To", "Memory", "Players", ""], preview.moves, "No moves proposed.", move => [
           move.server, move.from, move.to, number(move.memory_mb) + " MiB", move.players,
           !move.players && button("Move", () => moveGame(move.server, move.to, move.from)),
@@ -540,7 +598,7 @@
       const canStop = control && running && !server.reservations && !server.players;
       const canStart = control && !host?.paused && (stopped || (server.remote && server.state === "blocked"));
       const controls = group(
-        !server.remote && enabled("logs console") && button("Console", () => { activeServer = name; return navigate("console"); }),
+        (!server.remote || server.can_control) && enabled("logs console") && button("Console", () => { activeServer = name; return navigate("console"); }),
         has("files") && button("Files", () => editors.showFiles(name)),
         has("backups") && (server.remote || server.storage === "persistent") && button("Backups", () => { backupServer = name; return navigate("backups"); }),
         manage && moving(server) && server.move.phase !== "committing" &&
@@ -703,12 +761,12 @@
     };
     const tools = el("div", "tools");
     if (enabled("read servers")) {
-      const local = (await request("servers")).servers.filter(s => !s.remote);
-      if (!local.length) return [el("p", "empty", "No managed processes have a console.")];
+      const targets = (await request("servers")).servers.filter(s => !s.remote || s.can_control);
+      if (!targets.length) return [el("p", "empty", "No managed processes have a console.")];
       const select = el("select");
       select.setAttribute("aria-label", "Managed server");
-      for (const server of local) select.add(new Option(server.name, server.name));
-      if (local.some(s => s.name === activeServer)) select.value = activeServer;
+      for (const server of targets) select.add(new Option(server.remote ? server.name + " · " + server.owner : server.name, server.name));
+      if (targets.some(s => s.name === activeServer)) select.value = activeServer;
       activeServer = select.value;
       select.onchange = () => { activeServer = select.value; render(); };
       tools.append(select);
@@ -770,6 +828,7 @@
       el("div", "", c.name, el("small", "", (c.engine === "luajit" ? "LuaJIT" : "Wasm") + (c.version ? " · " + c.version : ""))),
       el("div", "", tag(c.status || (c.running ? "Running" : "Stopped"), c.running ? "" : "attention"),
         c.retry_ms > 0 && el("small", "", "Retry in " + number(c.retry_ms) + " ms"),
+        c.cluster_warning && el("small", "warning", "This plugin has not declared cluster support."),
         c.last_error && el("small", "warning", c.last_error)), number(c.callbacks), number(c.failures),
       group(button("Details", () => inspect(c, false)), enabled("logs plugins") && button("Logs", () => inspect(c, true)),
         has("plugins") && button("Restart", () => act("plugins restart " + c.name, [
@@ -786,6 +845,43 @@
       block("HTTP extensions", table(["Route"], data.http.map(id =>
         [el("code", "", "/api/plugins/" + id + "/")]), "No HTTP extensions registered.")),
     ].filter(Boolean);
+  }
+  async function extensions() {
+    const method = field("HTTP method", {value: "GET", maxLength: 32, placeholder: "GET"});
+    const path = field("Extension path", {value: "/ext/", maxLength: 4096, placeholder: "/ext/status"});
+    const body = el("textarea", "mono");
+    body.rows = 7;
+    body.setAttribute("aria-label", "Request body");
+    body.spellcheck = false;
+    const output = el("div", "stack extension-reply");
+    output.setAttribute("aria-live", "polite");
+    const run = button("Send request", async () => {
+      const verb = method.value.trim().toUpperCase();
+      const raw = path.value.trim();
+      const url = new URL(raw, location.origin);
+      if (!/^\/ext(?:[/?]|$)/.test(raw) || !/^\/ext(?:\/|$)/.test(url.pathname) ||
+          url.origin !== location.origin || url.hash) throw Error("Enter an /ext path on this web server.");
+      if (!/^[A-Z][A-Z0-9._-]*$/.test(verb)) throw Error("Enter an HTTP method.");
+      const read = verb === "GET" || verb === "HEAD";
+      if (read && body.value) throw Error("Clear the request body to use GET or HEAD.");
+      if (new TextEncoder().encode(body.value).length > 262144) throw Error("The request body exceeds 256 KiB.");
+      const stamp = generation;
+      const response = await fetch(url.pathname + url.search, {
+        method: verb, headers: {Authorization: "Bearer " + token}, body: read ? undefined : body.value,
+        credentials: "omit", mode: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(20000),
+      });
+      const reply = await response.text();
+      if (stamp !== generation || !output.isConnected) return;
+      if (apiDisabled && response.status === 401) { clearSession("Check the web token and try again."); return; }
+      // Never execute a handler's HTML or parse its response as markup.
+      output.replaceChildren(group(tag(String(response.status), response.ok ? "" : "attention"),
+        el("span", "mono", response.headers.get("Content-Type") || "No content type")), code(reply || "No response body."));
+    }, "primary");
+    return [apiDisabled && el("p", "muted", "The operator API is off. Rift will check your token when you send a request."),
+      block("Lua HTTP extension", el("div", "stack extension-console",
+        el("div", "request-line", el("label", "editor-label", "Method", method),
+          el("label", "editor-label", "Path and query", path)),
+        el("label", "editor-label", "Request body · 256 KiB maximum", body), group(run))), output].filter(Boolean);
   }
   function tool(label, prefix, hint) {
     const refresh = ["perms", "bus", "cluster", "plugins run"].includes(prefix);
@@ -899,23 +995,7 @@
     const data = await request("perms");
     const [nodes, registry] = data.ready ? await Promise.all([request("perms/backends"), request("perms/registered")]) :
       [{backends: []}, {registered: []}];
-    const details = el("div", "stack");
-    const inspect = (name, nodes) => {
-      if (!nodes.length) return "0";
-      return button("View " + number(nodes.length), () => {
-        const content = table(["Type", "Key", "Value", "Context", "Expires", "Source"], nodes, "", node => [
-          node.kind, node.group || node.key || ("Priority " + node.priority), node.text ?? String(node.value),
-          node.contexts ? JSON.stringify(node.contexts) : "All", node.expires_at ? date(node.expires_at) : "Never", node.source,
-        ]);
-        details.replaceChildren(block("Nodes for " + name, content, button("Close", () => details.replaceChildren())));
-        details.scrollIntoView({block: "center"});
-      });
-    };
-    const groupTable = table(["Group", "Display name", "Weight", "Nodes"], Object.entries(data.groups),
-      "No groups configured.", ([name, g]) => [name, g.display_name || "—", g.weight, inspect(name, g.nodes)]);
-    const userTable = table(["User", "Primary group", "Nodes"], Object.entries(data.users), "No user overrides.",
-      ([id, u]) => [u.name || id, u.primary_group || "—", inspect(u.name || id, u.nodes)]);
-    const tracks = Object.entries(data.tracks).map(([name,t]) => [name, t.groups.join(", ")]);
+    const editable = has("config") && data.ready;
     const destinations = table(["Server", "Restricted", "Permission", "Groups", "Allow", "Deny"],
       Object.entries(data.access), "No destination rules configured.", ([name, rule]) => [
         name, rule.restricted ? "Yes" : "No", rule.permission || "—", rule.groups.join(", ") || "—",
@@ -924,26 +1004,21 @@
     const summary = facts([["Store", data.replicated ? "Replicated" : "Local"], ["Revision", number(data.revision)],
       ["Groups", number(Object.keys(data.groups).length)], ["Users", number(Object.keys(data.users).length)]]);
     return [summary, !data.ready && el("p", "warning", "Permission synchronization is pending. These records may be stale."),
-      tool("Permission command", "perms", "listgroups"),
-      data.ready && bulkEditor(),
-      block("Groups", groupTable), block("Users", userTable), details,
-      block("Tracks", table(["Track", "Groups"], tracks, "No promotion tracks.")),
+      ...accessViews.panels(data, registry),
+      editable && bulkEditor(),
+      editable && tool("Permission command", "perms", "listgroups"),
       block("Destination rules", destinations),
       block("Connected backends", table(["Principal", "Client", "Revision", "Last seen", "Requests"], nodes.backends,
         "No backends have announced a permission client.", b => [el("div", "", b.principal, el("small", "", b.server)),
           b.client_version || "—", tag(number(b.revision), b.stale ? "attention" : ""),
           b.last_seen ? date(b.last_seen) : "—", number(b.requests)]),
-        data.ready && button("Force sync", async () => {
+        editable && button("Force sync", async () => {
           if (!await ask("Refresh permission clients?", "Request a fresh snapshot from every connected backend.", "Force sync")) return;
           await request("perms/sync", "POST", "{}");
           notify("Permission refresh requested.");
           await render();
         })),
-      block("Registered permissions", table(["Permission", "Plugin", "Backend", "Default"], registry.registered,
-        "No permissions registered by backends.", r => [el("div", "", r.node, el("small", "", r.description)),
-          r.plugin || "—", r.owner, r.default])),
-      block("Recent changes", table(["Revision", "Time", "Actor", "Command"], data.changes.reverse(),
-        "No changes recorded.", e => [e.revision, date(e.time), e.actor, el("code", "", e.command)]))].filter(Boolean);
+    ].filter(Boolean);
   }
   async function bus() {
     const [data, subscriptions, streams] = await Promise.all([request("bus"), command("bus subscriptions"), command("bus streams")]);
@@ -960,7 +1035,7 @@
   }
   function deployment(c, local) {
     const changed = local && c.revision && local !== c.revision;
-    const label = c.conflict || changed ? "Local changes" : c.failed ? "Installation failed" :
+    const label = c.pending_restart ? "Restart required" : c.conflict || changed ? "Local changes" : c.failed ? "Installation failed" :
       c.ready ? "Up to date" : c.index ? "Installing" : "Awaiting first revision";
     const content = el("div", "stack", facts([
       ["Committed revision", fingerprint(c.revision)], ["Log index", number(c.index)],
@@ -988,11 +1063,15 @@
     const state = data.state;
     const total = data.remote_players;
     const offset = Math.min(remoteOffset, Math.floor(Math.max(0, total - 1) / tableSize) * tableSize);
-    const remote = total ? await command(`cluster players ${offset} ${tableSize}`) : [];
+    const remote = total && has("cluster") ? await command(`cluster players ${offset} ${tableSize}`) : [];
     remoteOffset = offset;
     const sections = [facts([["This peer", data.peer], ["Role", data.role], ["Players", number(data.players)],
       ["Leader", state.leader || "—"]])];
-    if (state.enabled) {
+    if (state.enabled && !has("cluster")) {
+      sections.push(block("Consensus", facts([["Quorum", state.ready ? "Ready" : "Waiting"],
+        ["Term", number(state.term)], ["Applied", number(state.applied)]])));
+    }
+    if (state.enabled && has("cluster")) {
       const writable = state.ready && !state.changing && !data.witness;
       const change = (verb, p, title, detail) => button(title, () => act("cluster " + verb + " " + p.name,
         [title + " " + p.name + "?", detail, title]), verb === "remove" ? "danger" : "");
@@ -1043,7 +1122,7 @@
         el("div", "", s.name, s.group && el("small", "", s.group)), s.owner, s.status,
         number(s.owner_players ?? s.players), number(s.owner_reservations ?? s.reservations), operation(s) || "—",
       ])));
-    sections.push(block("Remote players", table(["Name", "Peer", "Server", "UUID"], remote, "No remote players.",
+    if (has("cluster")) sections.push(block("Remote players", table(["Name", "Peer", "Server", "UUID"], remote, "No remote players.",
       p => [p.name, p.peer, p.server, el("code", "", p.uuid)], {
         offset, total, open: start => { remoteOffset = start; return render(); },
       })), tool("Cluster command", "cluster", "state"));
@@ -1080,11 +1159,14 @@
     return [form, results];
   }
   async function audit() {
-    const {events} = await request("audit");
-    return [table(["Time", "Operator", "Action", "Target", "Result"], events.reverse().map(e => [
+    const {events, unrecorded_denials: omitted} = await request("audit");
+    const rows = table(["Time", "Operator", "Action", "Target", "Result"], events.reverse().map(e => [
       date(e.time), e.actor, e.action.replaceAll("_", " "), e.target || "—",
       e.status < 300 ? tag("Accepted") : tag("Rejected · " + e.status, "attention"),
-    ]), "No recent operator actions.")];
+    ]), "No recent operator actions.");
+    if (!omitted) return [rows];
+    const count = number(omitted) + (omitted === 1 ? " additional failed sign-in" : " additional failed sign-ins");
+    return [el("p", "muted", count + " omitted on this peer since startup. Rift records one per minute."), rows];
   }
   async function operations() {
     const panels = [];
@@ -1107,6 +1189,11 @@
     return panels;
   }
   async function configuration() {
+    if (!has("config")) {
+      const history = await request("history");
+      return [block("Revision history", table(["Revision", "Archived", "Size"], history.revisions,
+        "No previous deployments.", item => [el("code", "", item.revision), date(item.time), bytes(item.bytes)]))];
+    }
     const [active, history] = await Promise.all([request("config"), request("history")]);
     const shared = active.cluster?.enabled;
     const editor = el("textarea");
@@ -1128,9 +1215,9 @@
       if (!await ask("Apply this configuration?", detail, submit)) return;
       editor.readOnly = true;
       try {
-        await request("config", "PUT", editor.value, active.revision);
+        const saved = await request("config", "PUT", editor.value, active.revision);
         dirty = false;
-        notify(shared ? "Configuration committed and applied locally." : "Configuration saved and reloaded.");
+        notify(saved.pending_restart ? saved.message : shared ? "Configuration committed and applied locally." : "Configuration saved and reloaded.");
         await refreshAccess();
       } finally { editor.readOnly = false; }
     }, "primary");
@@ -1153,12 +1240,12 @@
         if (!await ask("Restore " + short + "?", shared ?
           "Publish this revision to every peer and discard unsaved edits." :
           "Replace the current configuration and any unsaved edits with this version.", "Restore", null, true)) return;
-        await request("config/rollback", "POST", id, active.revision);
+        const saved = await request("config/rollback", "POST", id, active.revision);
         dirty = false;
-        notify("Revision restored.");
+        notify(saved.pending_restart ? saved.message : "Revision restored.");
         await refreshAccess();
       }, "danger");
-      return [el("code", "", short), date(item.time), bytes(item.bytes), id === active.revision ? "Current" : group(review, restore)];
+      return [el("code", "", short), date(item.time), bytes(item.bytes), id === active.revision ? "Current" : group(review, has("deploy") && restore)];
     });
     return [
       ...(shared ? [deployment(active.cluster, active.revision)] : []),
@@ -1169,12 +1256,15 @@
     ];
   }
 
+  const accessViews = window.createRiftAccess({el, block, table, field, button, group, code, tag, facts,
+    request, render, has, notify, ask, date, number, problem});
+  delete window.createRiftAccess;
   const editors = window.createRiftEditors({el, glyph, button, field, ask, group, block, table, bytes, notify, problem,
     fingerprint, request, navigate, render, refreshAccess, has,
     mark: value => { dirty = value; }, edited: () => dirty, ticket: () => serial});
   delete window.createRiftEditors;
   const views = {overview, players, directory, metrics, servers, backups, files: editors.files, definitions: editors.definitions,
-    console: consoleView, plugins, perms: permissions,
+    console: consoleView, plugins, extensions, perms: permissions,
     bus, cluster, config: configuration, audit, actions: operations};
   $("#host").textContent = location.host;
   $("#login").onsubmit = async e => {
@@ -1214,6 +1304,7 @@
     if (token && !document.hidden && current === "console" && followLogs && readLogs) readLogs();
     if (!token || inFlight || document.hidden || modal.open || view.contains(document.activeElement)) return;
     if (current === "plugins" && $(".plugin-inspector:not(:empty)")) return;
+    if (current === "players" && playerQuery.trim()) return;
     if (ticks % 5 && !transitioning && Date.now() >= followUntil) return;
     if (["overview", "servers", "players", "metrics", "backups", "plugins", "cluster"].includes(current)) render(true);
   }, 2000);

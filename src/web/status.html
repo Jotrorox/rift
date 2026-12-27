@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Network status · Rift</title>
+  <title>Network status · {{title}}</title>
   <link rel="icon" type="image/svg+xml" href="/rift.svg">
   <link rel="stylesheet" href="/app.css">
   <script defer src="/status.js"></script>
@@ -12,7 +12,7 @@
 <body>
   <main id="status">
     <div class="public">
-      <div class="brand"><img src="/rift.svg" alt="" width="30" height="33">Rift</div>
+      <div class="brand"><img src="/rift.svg" alt="" width="30" height="33"><span id="brand">{{title}}</span></div>
       <p class="muted" id="host"></p>
       <section class="summary">
         <div>
@@ -21,14 +21,31 @@
         </div>
         <img src="/portal.svg" alt="" width="165" height="201">
       </section>
-      <dl>
+      <div id="incident" role="status" class="warning">{{notice}}</div>
+      <dl id="overview">
         <div><dt>Players online</dt><dd id="players">—</dd></div>
         <div><dt>Available servers</dt><dd id="available">—</dd></div>
         <div><dt>Uptime</dt><dd id="uptime">—</dd></div>
       </dl>
+      <section id="servers" hidden>
+        <h2>Servers</h2>
+        <ul class="status-rows" id="server-list"></ul>
+      </section>
+      <section id="listeners" hidden>
+        <h2>Listeners</h2>
+        <ul class="status-rows" id="listener-list"></ul>
+      </section>
+      <section id="metrics" hidden>
+        <h2>Proxy traffic</h2>
+        <dl id="counters"></dl>
+      </section>
       <footer>
         <span id="checked" class="muted"></span>
-        <a href="/status">Status JSON</a>
+        <div class="status-links">
+          <span id="links"></span>
+          <a id="prometheus" href="/metrics" hidden>Metrics</a>
+          <a href="/status">Status JSON</a>
+        </div>
       </footer>
       <noscript>See the status JSON for current network information.</noscript>
     </div>

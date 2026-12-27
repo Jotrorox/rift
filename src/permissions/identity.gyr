@@ -1,3 +1,5 @@
+use auth
+use cluster
 use fmt
 use logger
 use players
@@ -47,6 +49,20 @@ fn user(s: &State, player: &[u8]) -> usize {
             cursor = s.names.next[i] as usize
         }
     }
+    NO
+}
+
+// Only the session owner binds a login name to a UUID. Resolve a remote
+// name against the current roster for reads, without adding an alias to
+// the store or using a cached grant for a prior holder of that name.
+fn query_user(s: &State, player: &[u8]) -> usize {
+    let cached = user(s, player)
+    if cluster.count() == 0 || !valid_username(player) || players.find(player).is_some() { return cached }
+    let row = match cluster.find_remote(player) { Some(p) => p, None => return cached }
+    if !cluster.serving_peer(row.peer) { return NO }
+    let account = user(s, &auth.dashed(&row.uuid))
+    if account != NO { return account }
+    if cached != NO && s.users[cached - GROUPS].uuid.len() == 0 { return cached }
     NO
 }
 

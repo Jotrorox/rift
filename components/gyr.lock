@@ -6,5 +6,9 @@ name = "component_io"
 path = "protocol"
 
 [[dep]]
+name = "process_guard"
+path = "../process_guard"
+
+[[dep]]
 name = "wasm"
 lib = "wasm"

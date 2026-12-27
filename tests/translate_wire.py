@@ -15,6 +15,7 @@ import threading
 import time
 
 from minecraft import Client, PROTOCOLS, login_start, read_varint, status, string, varint
+from network_gyr import world
 from proxy import Backend, offline, proxy
 
 
@@ -165,6 +166,8 @@ class VersionedBackend(Backend):
                 peer.send(3)
                 while (reply := peer.receive()) != (3, b""):
                     assert reply[0] == 0, reply
+                # The mining animation below is specific to survival mode.
+                peer.send(PROTOCOLS[protocol]["join"], world(protocol, 42, modern_mode=0)[0])
                 peer.send(*warning(protocol))
                 peer.send(*motion(protocol))
                 peer.send(19 if protocol == 769 else 18, b"\0\0\2" + stack(protocol) * 2 + b"\0")
@@ -245,6 +248,7 @@ def network(binary, *servers, detect=False, enabled=True, clients=None, override
     initial = f"network = {{ initial = {{ {names} }} }}," if fallback else ""
     config = f"""
     return {{
+        server_list = false,
         listeners = {{ public = "127.0.0.1:0" }},
         backends = {{ {", ".join(entries)} }},
         routes = {{ public = "{servers[0].name}" }},
@@ -413,6 +417,8 @@ def play_modern(client, version, backend, switched=False):
         assert b"minecraft:timeline" not in categories
     assert client.receive() == (3, b"")
     client.send(3)
+    packet, data = client.receive()
+    assert packet == PROTOCOLS[version]["join"] and data[:4] == struct.pack(">i", 42), (version, packet, data[:16])
     assert client.receive() == warning(version)
     assert client.receive() == motion(version)
     if version == 774 and backend.version < 774:

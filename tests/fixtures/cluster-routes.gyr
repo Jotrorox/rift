@@ -4,6 +4,7 @@ use bytes
 use fmt
 use hal.timer
 use os
+use os.clock
 use os.file
 use os.socket
 use os.stdio
@@ -11,7 +12,7 @@ use quic
 use quic.peers
 use str
 
-const ALPN: [u8] = "rift-cluster/5"
+const ALPN: [u8] = "rift-cluster/6"
 const TOKEN: [u8] = comptime io.read_bytes("token")
 const MEMBERSHIP: [u8] = comptime io.read_bytes("membership")
 const PORTS: [u8] = comptime io.read_bytes("ports")
@@ -142,6 +143,7 @@ async fn hold(c: &quic.Connection, st: &mut quic.Stream) -> bool {
         }
     }
     HOLDING += 1
+    if HOLDING == 16 { let _ = stdio.write_out("holding\n") }
     while WAITING < 16 {
         if quic.poll(c).is_err() { return false }
         await timer.after(2.ms())
@@ -155,6 +157,9 @@ async fn hold(c: &quic.Connection, st: &mut quic.Stream) -> bool {
 async fn fragmented(i: usize, c: &quic.Connection) -> bool {
     let n = PORTS.len() / 2
     if n >= 32 && i < 16 {
+        // These slots all retain their reservations until the second
+        // cohort starts. Spread the initial datagrams across turns.
+        await timer.after(((i * 8) as u64).ms())
         var st = match quic.open_stream(c) { Ok(s) => s, Err(_) => return false }
         let ok = await hold(c, &mut st)
         quic.close_stream(st)
@@ -163,20 +168,61 @@ async fn fragmented(i: usize, c: &quic.Connection) -> bool {
     if n >= 32 && i >= n - 16 {
         while HOLDING < 16 { await timer.after(2.ms()) }
         WAITING += 1
-    } else if i + 1 != n { return true }
+        if WAITING == 16 { let _ = stdio.write_out("contended\n") }
+    } else if i + 1 != n {
+        // These neighbors have no bulk request. Stagger their presence
+        // checks instead of sending a second synchronized burst.
+        await timer.after((((i * 43) % 800) as u64).ms())
+        return true
+    }
     var answer: [u8; 2] = [0; 2]
     (await peers.request(c, 2, &LARGE[0..131072], &mut answer, 5.s())).unwrap_or(0) == 2 && answer[1] == 0
 }
 
+// A split roster used to share its prefix code with snapshot blocks.
+// Interleave a presence request and finish with an epoch-only roster.
+// Then test the same path for a subscription split inside its subject.
+async fn fragments(c: &quic.Connection) -> bool {
+    var answer: [u8; 2] = [0; 2]
+    let roster: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1]
+    let item: [u8; 15] = [0, 0, 0, 0, 0, 0, 0, 1, 0, 3, 97, 46, 98, 0, 0]
+    (await peers.request(c, 22, &roster[0..5], &mut answer, 5.s())).unwrap_or(0) == 2 && answer[1] == 1 &&
+        await probe(c) &&
+        (await peers.request(c, 2, &roster[5..8], &mut answer, 5.s())).unwrap_or(0) == 2 && answer[1] == 1 &&
+        (await peers.request(c, 23, &item[0..11], &mut answer, 5.s())).unwrap_or(0) == 2 && answer[1] == 1 &&
+        (await peers.request(c, 1, &item[11..15], &mut answer, 5.s())).unwrap_or(0) == 2 && answer[1] == 1 &&
+        (await peers.request(c, 1, "", &mut answer, 5.s())).unwrap_or(0) == 2 && answer[1] == 1
+}
+
+// Match Rift's staggered 1.4–1.8 s mesh advertisements while waiting
+// at a barrier. Check the barrier independently so all senders start
+// promptly without hundreds of unnecessary RPCs during the bulk test.
+async fn wait_stage(i: usize, c: &quic.Connection, reconnect: bool) -> bool {
+    let interval = 1400000 + ((i * 16381 + 11443) % 50000) as u64 * 8
+    var next = clock.monotonic_us() + interval
+    while !(if reconnect { RECONNECT } else { PRESSURE }) {
+        await timer.after(10.ms())
+        if clock.monotonic_us() >= next {
+            if !await probe(c) { return false }
+            next = clock.monotonic_us() + interval
+        }
+    }
+    true
+}
+
 async fn exercise(i: usize, id: &peers.Identity) {
-    // Limit simultaneous handshake bursts, without serializing RPCs.
-    await timer.after(((i * 12) as u64).ms())
+    // Keep at most eight cold dials in flight, as the voting peers do.
+    // Timed staggering alone can release an entire batch together when
+    // the test host is busy. The replacement barrier still holds every
+    // original connection and every replacement open at the same time.
+    while i >= TESTED + 8 { await timer.after(10.ms()) }
     if PORTS.len() == 2 {
         let c = match await dial(id) {
             Some(c) => c,
             None => { fail(i + 2, "boundary authentication"); return }
         }
         var answer: [u8; 2] = [0; 2]
+        if !await fragments(&c) { fail(i + 2, "roster or interest fragments") }
         let n = (await peers.request(&c, 2, &LARGE[0..LIMIT], &mut answer, 8.s())).unwrap_or(0)
         if n != 2 || answer[1] != 0 || !await probe(&c) { fail(i + 2, "exact payload limit") }
         if (await peers.request(&c, 2, &LARGE, &mut answer, 8.s())).is_ok() || await probe(&c) {
@@ -191,19 +237,13 @@ async fn exercise(i: usize, id: &peers.Identity) {
     }
     if !await probe(&old) { fail(i + 2, "initial presence") }
     TESTED += 1
-    while !PRESSURE {
-        await timer.after(150.ms())
-        if !await probe(&old) { fail(i + 2, "initial session lost") }
-    }
+    if !await wait_stage(i, &old, false) { fail(i + 2, "initial session lost") }
     // Invalid epoch zero produces a negative application acknowledgment
     // without killing this authenticated route. This message exceeds both
     // the initial read buffer and the retained capacity threshold.
     if !await fragmented(i, &old) || !await probe(&old) { fail(i + 2, "fragmented roster") }
     FINISHED += 1
-    while !RECONNECT {
-        await timer.after(300.ms())
-        if !await probe(&old) { fail(i + 2, "presence before reconnect") }
-    }
+    if !await wait_stage(i, &old, true) { fail(i + 2, "presence before reconnect") }
     // Keep the first session live until the second peer hello completes.
     // The superseded handler must never tear down its replacement.
     await timer.after(((i * 5) as u64).ms())
@@ -222,7 +262,7 @@ async fn exercise(i: usize, id: &peers.Identity) {
 #[pool(dynamic, stack = peers)]
 async fn task(i: usize, server: bool) {
     let name = fmt.text(n = 32, "p{}", 1001 + i)
-    let info = fmt.text(n = 48, "{{\"slot\":{},\"witness\":{}}}", i + 2, false)
+    let info = fmt.text(n = 64, "{{\"slot\":{},\"witness\":{},\"permissions\":\"\"}}", i + 2, false)
     let secrets: [peers.Secret; 1] = [peers.Secret { name: "membership", value: &MEMBERSHIP }]
     let id = peers.Identity { alpn: &ALPN, name: name.bytes(), token: &TOKEN, secrets: &secrets, metadata: info.bytes() }
     if server {
@@ -248,6 +288,7 @@ async fn main() {
     let _ = stdio.write_out("authenticated\n")
     // Let the parent inspect the full live roster before replacing it.
     while !file.exists("observed") { await timer.after(20.ms()) }
+    let _ = stdio.write_out("pressure\n")
     PRESSURE = true
     while FINISHED != count { await timer.after(20.ms()) }
     let _ = stdio.write_out("transferred\n")

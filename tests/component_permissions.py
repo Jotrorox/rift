@@ -9,7 +9,7 @@ import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from permissions_gyr import lua, proxy
+from permissions_gyr import Console, lua, proxy
 from proxy import Backend
 from script_gyr import check
 
@@ -31,10 +31,14 @@ def source(allow=None, large=False):
     if large:
         groups["member"]["permissions"].update({f"large.node.{i}": True for i in range(1000)})
     return "return " + lua({
+        "authentication": {"allow_offline_hooks": True},
         "listeners": {"main": "127.0.0.1:0"},
         "backends": {"test": "127.0.0.1:29666"},
         "routes": {"main": "test"},
-        "web": {"listen": "127.0.0.1:0", "token_env": "RIFT_WEB_TOKEN"},
+        "web": {
+            "listen": "127.0.0.1:0", "token_env": "RIFT_WEB_TOKEN",
+            "operators": {"inspector": {"token_env": "RIFT_INSPECTOR", "permissions": ["perms", "execute"]}},
+        },
         "components": {"ranker": component},
         "permissions": {
             "file": "permissions.json",
@@ -59,6 +63,7 @@ def membership(console, *expected):
 
 def exercise(binary, guest, root):
     os.environ["RIFT_WEB_TOKEN"] = secrets.token_urlsafe(32)
+    os.environ["RIFT_INSPECTOR"] = secrets.token_urlsafe(32)
     path = root / "rift.lua"
     shutil.copyfile(guest, root / "permissions.wasm")
     check(binary, path, source(), "linking failed")
@@ -70,6 +75,10 @@ def exercise(binary, guest, root):
     with proxy(binary, path) as admin:
         state = admin.request()
         assert not state["changes"] and not nodes(admin, "probe.init"), state
+        inspector = Console(admin.port, os.environ["RIFT_INSPECTOR"])
+        assert json.loads(run(inspector, "directory")) == state["groups"]
+        assert run(inspector, "grant").startswith("error ")
+        assert not nodes(admin, "probe.use")
         assert json.loads(run(admin, "directory")) == state["groups"]
         membership(admin)
         for arg in ("locked", "invalid", "badnode", "badctx", "expired", "unknown"):
@@ -127,6 +136,36 @@ def exercise(binary, guest, root):
         assert len(image) > 65535
         total = sum(i * b for i, b in enumerate(image, 1)) & 0xFFFFFFFF
         assert run(admin, "directory") == f"bytes {len(image)} sum {total}"
+    # 1023 maximal names plus default and their length prefixes exceed
+    # the 65535-byte IPC frame even though all are valid memberships.
+    settings = source(READS + WRITES).removeprefix("return ")
+    path.write_text("local config = " + settings + """
+local groups, parents = {}, {}
+for i = 1, 1023 do
+    local name = string.rep('x', 60) .. string.format('%%04d', i)
+    groups[name], parents[i] = {}, name
+end
+config.permissions = {groups=groups, users={["%s"]={inherits=parents}}}
+return config
+""" % UUID)
+    expected = f"groups 1024 bytes {1023 * 64 + len('default')}"
+    with proxy(binary, path) as admin:
+        assert run(admin, "membership-size") == expected
+    if binary.with_name("rift-luajit" + binary.suffix).is_file() or os.getenv("RIFT_LUAJIT"):
+        plugin = root / "plugins" / "ranker"
+        plugin.mkdir(parents=True)
+        (plugin / "init.lua").write_text("""
+rift.command("permprobe", {console=true, run=function()
+    local groups = rift.permissions.groups("%s")
+    return "groups " .. #groups .. " bytes " .. #table.concat(groups)
+end})
+""" % UUID)
+        path.write_text(path.read_text().replace("return config", """
+config.components.ranker = {path="plugins/ranker/init.lua", trusted=true}
+return config
+"""))
+        with proxy(binary, path) as admin:
+            assert run(admin, "membership-size") == expected
     print("ok: WIT permission grants, audit, inheritance, expiry, context edits, restart and large directory")
 
 
@@ -144,10 +183,8 @@ async def clustered(nodes, guest, backend):
     leader = await elect(nodes)
     await committed(nodes, 1)
     others = [n for n in nodes if n is not leader]
-    error = run(console(others[0]), "grant")
-    assert error.startswith("error ") and "leader" in error, error
     for revision, op in enumerate(("grant", "join", "meta", "scoped"), 2):
-        assert run(console(leader), op) == "changed", op
+        assert run(console(others[revision % len(others)]), op) == "changed", op
         await committed(nodes, revision)
     for node in nodes:
         admin = console(node)
@@ -163,7 +200,7 @@ async def clustered(nodes, guest, backend):
     await committed(others, 6)
     for node in others:
         membership(console(node))
-    print("ok: WIT permission replication, follower rejection, promotion and actor audit")
+    print("ok: WIT permission replication, follower writes, promotion and actor audit")
 
 
 def main():

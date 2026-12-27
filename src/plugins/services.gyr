@@ -3,8 +3,10 @@
 // publications disabled until activation.
 use bus
 use cluster
+use collections.vec
 use os.clock
 use component_io as ipc
+use plugin_frames.tx
 use config
 use encoding.hex
 use exec.event
@@ -17,45 +19,44 @@ use str
 use str.utf8
 
 fn reply(i: usize, ok: bool, value: usize, text: &[u8]) -> bool {
-    ipc.start(&mut TX[i], ipc.REPLY)
-    ipc.put(&mut TX[i], if ok { 1 } else { 0 })
-    ipc.number(&mut TX[i], value as u32)
-    ipc.bytes(&mut TX[i], text)
-    !TX[i].bad
+    ipc.start(tx(i), ipc.REPLY)
+    ipc.put(tx(i), if ok { 1 } else { 0 })
+    ipc.number(tx(i), value as u32)
+    ipc.bytes(tx(i), text)
+    !tx(i).bad
 }
 
 fn result(i: usize, yes: bool) -> bool { reply(i, true, if yes { 1 } else { 0 }, "") }
 
-fn lookup(target: &[u8]) -> Option<usize> {
-    if let Some(slot) = players.find(target) {
-        if players.SLOTS[slot].joined { return Some(slot) }
-    }
-    if let Some(id) = str.parse_u64(target) {
-        for j in 0..players.limit() {
-            if players.SLOTS[j].joined && players.SLOTS[j].id == id { return Some(j) }
-        }
-    }
-    None
+fn online_backend(target: &[u8]) -> [u8; ..32] {
+    match bus.target_row(target) { Some(p) => p.backend, None => [] }
 }
 
-fn detail(f: &mut ipc.Frame, j: usize) {
-    let p = &players.SLOTS[j]
+fn detail(f: &mut ipc.Frame, p: &bus.Online, lua_plugin: bool) {
     var uuid: [u8; 32] = [0; 32]
     let _ = hex.encode(&p.uuid, &mut uuid)
     ipc.wide(f, p.id)
     ipc.number(f, p.protocol as u32)
     ipc.bytes(f, &p.name)
     ipc.bytes(f, &uuid)
-    ipc.bytes(f, server(p.backend))
-    ipc.bytes(f, &p.peer)
-    ipc.bytes(f, &p.locale)
-    ipc.bytes(f, players.language(p))
-    let current = server(p.backend)
-    if permissions.visible("", "", &p.name, current) { ipc.bytes(f, "") } else {
-        let rule = permissions.meta(&p.name, "rift.visible-to", current)
-        ipc.bytes(f, &rule)
+    ipc.bytes(f, &p.backend)
+    if p.peer == bus.LOCAL {
+        let local = &players.SLOTS[p.index]
+        ipc.bytes(f, &local.peer)
+        ipc.bytes(f, &p.locale)
+        ipc.bytes(f, players.language(local))
+        ipc.bytes(f, &bus.player_rule(p))
+        write_properties(f, players.properties(p.index))
+    } else {
+        let row = cluster.remote(p.index).unwrap()
+        let info = cluster.details(&row)
+        ipc.bytes(f, &row.ip)
+        ipc.bytes(f, &p.locale)
+        ipc.bytes(f, &info.language)
+        ipc.bytes(f, &cluster.remote_rule(&row))
+        write_properties(f, cluster.remote_properties(p.index))
     }
-    write_properties(f, j)
+    if lua_plugin { ipc.bytes(f, if p.peer == bus.LOCAL { cluster.local_name() } else { cluster.peer_name(p.peer) }) }
 }
 
 fn player_record(f: &mut ipc.Frame, index: usize) {
@@ -79,59 +80,52 @@ fn player_history(i: usize, op: u8, target: &[u8], r: &mut ipc.Reader) -> bool {
     if op == ipc.HISTORY_GET {
         let index = match history.lookup(target) { Some(j) => j, None => return result(i, false) }
         let _ = result(i, true)
-        player_record(&mut TX[i], index)
+        player_record(tx(i), index)
     } else {
         let matches = history.search(target, limit)
         let _ = reply(i, true, matches.len(), "")
-        for index in &matches { player_record(&mut TX[i], index) }
+        for index in &matches { player_record(tx(i), index) }
     }
-    !TX[i].bad
-}
-
-static var MATCHES: [usize; players.MAX] = [0; players.MAX]
-
-fn order(n: usize) {
-    var gap = n / 2
-    while gap > 0 {
-        for i in gap..n {
-            var j = i
-            let id = MATCHES[i]
-            while j >= gap && str.cmp(&players.SLOTS[id].name, &players.SLOTS[MATCHES[j - gap]].name) == str.Ordering.Less {
-                MATCHES[j] = MATCHES[j - gap]
-                j -= gap
-            }
-            MATCHES[j] = id
-        }
-        gap /= 2
-    }
+    !tx(i).bad
 }
 
 fn directory(i: usize, op: u8, target: &[u8]) -> bool {
     if op == ipc.LOOKUP {
-        let j = match lookup(target) { Some(j) => j, None => return result(i, false) }
+        let p = match bus.target_row(target) { Some(p) => p, None => return result(i, false) }
         let _ = result(i, true)
-        detail(&mut TX[i], j)
-        return !TX[i].bad
+        detail(tx(i), &p, LIVE[i].luajit)
+        return !tx(i).bad
     }
-    var n: usize = 0
-    var names_size: usize = 10
-    for j in 0..players.limit() {
-        let p = &players.SLOTS[j]
-        if !p.joined { continue }
+    let backend = if op == ipc.NAMES || target.len() == 0 { bus.ALL_PLAYERS } else {
+        match bus.player_scope(target) { Some(to) => to, None => return reply(i, false, 0, "unknown server") }
+    }
+    // A component response is one bounded private-pipe frame. Keep only
+    // the selected rows, and fail explicitly if the answer cannot fit.
+    var rows: [usize; >..] = []
+    var names: [[u8; ..16]; >..] = []
+    var size: usize = 8
+    for j in 0..players.limit() + cluster.count() {
+        let p = match bus.online_row(j) { Some(p) => p, None => continue }
         if op == ipc.NAMES {
             if p.name.len() < target.len() || !str.eq_ignore_case(&p.name[0..target.len()], target) { continue }
-            if names_size + p.name.len() + 2 > ipc.LIMIT { break }
-            names_size += p.name.len() + 2
-        } else if target.len() != 0 && !config.equal(server(p.backend), target) { continue }
-        MATCHES[n] = j
-        n += 1
+            size += p.name.len() + 2
+            names.push(p.name)
+        } else {
+            if !bus.in_server(&p.backend, backend) { continue }
+            size += 44
+            rows.push(j)
+        }
+        if size > ipc.LIMIT { return reply(i, false, 0, "too many players for one reply") }
     }
-    if op == ipc.NAMES { order(n) }
-    let _ = reply(i, true, n, "")
-    for k in 0..n {
-        let p = &players.SLOTS[MATCHES[k]]
-        if op == ipc.NAMES { ipc.bytes(&mut TX[i], &p.name) } else { detail(&mut TX[i], MATCHES[k]) }
-        if TX[i].bad { return reply(i, false, 0, "too many players for one reply") }
+    let _ = reply(i, true, names.len() + rows.len(), "")
+    if op == ipc.NAMES {
+        vec.sort(&mut names, fn(a: [u8; ..16], b: [u8; ..16]) -> bool { str.less(&a, &b) })
+        for name in &names { ipc.bytes(tx(i), &name) }
+        return !tx(i).bad
+    }
+    for j in &rows {
+        detail(tx(i), &bus.online_row(j).unwrap(), LIVE[i].luajit)
+        if tx(i).bad { return reply(i, false, 0, "too many players for one reply") }
     }
     true
 }
@@ -177,17 +171,16 @@ pub fn background(m: &mut lua.VM) {
     }
 }
 
-fn worker_clock(i: usize, r: &ipc.Reader) -> bool {
-    if !ipc.done(&RX[i], r) { return false }
-    ipc.start(&mut TX[i], ipc.REPLY)
-    ipc.wide(&mut TX[i], clock.monotonic_us() / 1000)
-    ipc.put(&mut TX[i], if cluster.job_leader() { 1 } else { 0 })
-    ipc.bytes(&mut TX[i], cluster.local_name())
+fn worker_clock(i: usize, r: &ipc.Reader, f: &ipc.Frame) -> bool {
+    if !ipc.done(f, r) { return false }
+    ipc.start(tx(i), ipc.REPLY)
+    ipc.wide(tx(i), clock.monotonic_us() / 1000)
+    ipc.put(tx(i), if cluster.job_leader() { 1 } else { 0 })
+    ipc.bytes(tx(i), cluster.local_name())
     true
 }
 
-async fn service(i: usize, r: &mut ipc.Reader) -> bool {
-    let f = &RX[i]
+async fn service(i: usize, r: &mut ipc.Reader, f: &ipc.Frame, actor: &[u8] = "") -> bool {
     let op = ipc.byte(f, r)
     if i >= MAX {
         let owner = i % MAX
@@ -195,34 +188,31 @@ async fn service(i: usize, r: &mut ipc.Reader) -> bool {
             ipc.CLOCK | ipc.HAS | ipc.META | ipc.PERMISSION_CALL | ipc.TEXT_RENDER |
                 ipc.TEXT_PLAIN | ipc.TEXT_LEGACY | ipc.TEXT_MINI => {}
             ipc.STORE_CALL | ipc.OUTBOUND_HTTP | ipc.BUS_CALL | ipc.LEASE => {
-                if !available(owner) || JOB_STATE[owner] != JobState.Running {
+                if !available(owner) || JOB_STATE[i] != JobState.Running {
                     return reply(i, false, 0, "operation requires an active worker")
                 }
             }
             _ => return reply(i, false, 0, "operation unavailable in a background worker"),
         }
     }
-    if op == ipc.OUTBOUND_HTTP { return await outbound_http(i, r) }
-    if op == ipc.CLOCK { return worker_clock(i, r) }
-    if op == ipc.LEASE { return await plugin_lease(i, r) }
-    if op == ipc.STORE_CALL { return await store_call(i, r) }
+    if op == ipc.OUTBOUND_HTTP { return await outbound_http(i, r, f) }
+    if op == ipc.CLOCK { return worker_clock(i, r, f) }
+    if op == ipc.LEASE { return await plugin_lease(i, r, f) }
+    if op == ipc.STORE_CALL { return await store_call(i, r, f) }
     if op == ipc.DEFER { return ipc.done(f, r) && defer_hook(i) }
     if op == ipc.RESOLVE { return resolve_hook(i, r) }
-    if op == ipc.PERMISSION_CALL { return permission_call(i, r) }
+    if op == ipc.PERMISSION_CALL { return await permission_call(i, r, f, actor) }
     if op == ipc.SERVER_CALL { return server_call(i, r) }
-    if op == ipc.BUS_CALL { return await bus_call(i, r) }
-    if op == ipc.SUBMIT_JOB {
-        let bytes = ipc.read(f, r)
-        return ipc.done(f, r) && submit_job(i, bytes)
-    }
+    if op == ipc.BUS_CALL { return await bus_call(i, r, f) }
     if op == ipc.UNSUBSCRIBE {
         let handle = ipc.read_wide(f, r)
         return ipc.done(f, r) && result(i, unsubscribe(i, handle))
     }
     let target = ipc.read(f, r)
     if op == ipc.HISTORY_GET || op == ipc.HISTORY_SEARCH { return player_history(i, op, target, r) }
-    let data = match op {
-        ipc.NAMES | ipc.LIST | ipc.LOOKUP | ipc.BROADCAST | ipc.CLEAR_DIALOG => "",
+    let data: &[u8] = match op {
+        ipc.NAMES | ipc.LIST | ipc.LOOKUP | ipc.CLEAR_DIALOG => "",
+        ipc.BROADCAST => if !ipc.done(f, r) { ipc.read(f, r) } else { "" },
         _ => ipc.read(f, r),
     }
     let extra = match op {
@@ -248,11 +238,9 @@ async fn service(i: usize, r: &mut ipc.Reader) -> bool {
         return reply(i, true, 0, &converted)
     }
     if op == ipc.NAMES || op == ipc.LIST || op == ipc.LOOKUP { return directory(i, op, target) }
-    let slot = lookup(target)
-    let backend = match slot { Some(j) => server(players.SLOTS[j].backend), None => "" }
-    if op == ipc.HAS { return result(i, permissions.has(target, data, backend)) }
+    if op == ipc.HAS { return result(i, permissions.has(target, data, &online_backend(target))) }
     if op == ipc.META {
-        let value = permissions.meta(target, data, backend)
+        let value = permissions.meta(target, data, &online_backend(target))
         return reply(i, true, 0, &value)
     }
     if !available(i) { return reply(i, false, 0, "action requires an active component") }
@@ -267,14 +255,21 @@ async fn service(i: usize, r: &mut ipc.Reader) -> bool {
     }
     if op == ipc.BROADCAST {
         if target.len() == 0 || target.len() > 32773 { return reply(i, false, 0, "invalid message length") }
-        return reply(i, true, players.broadcast(target), "")
+        let filter = if data.len() == 0 { bus.ALL_PLAYERS } else {
+            match bus.player_scope(data) { Some(j) => j, None => return reply(i, false, 0, "unknown server") }
+        }
+        return reply(i, true, bus.broadcast_text(target, filter), "")
     }
-    let j = match slot { Some(j) => j, None => return result(i, false) }
+    let row = match bus.target_row(target) { Some(p) => p, None => return result(i, false) }
     if data.len() > 32773 || extra.len() > 32773 { return reply(i, false, 0, "oversized value") }
+    if op == ipc.SEND || op == ipc.KICK_PLAYER { return result(i, bus.player_text(&row, data, op == ipc.KICK_PLAYER)) }
+    if op == ipc.MOVE {
+        let to = match bus.destination(data) { Some(to) => to, None => return result(i, false) }
+        return result(i, bus.move_player(&row, "", to, "extension", 0, data))
+    }
+    if row.peer != bus.LOCAL { return result(i, presentation.remote_component(&row, i + 1, op, data, extra, &times)) }
+    let j = row.index
     let ok = match op {
-        ipc.SEND => data.len() > 0 && players.send(j, data),
-        ipc.KICK_PLAYER => data.len() > 0 && players.kick(j, data),
-        ipc.MOVE => match config.backend(data) { Some(to) => players.move_to(j, to), None => false },
         ipc.SHOW_MENU | ipc.SHOW_DIALOG | ipc.PATCH_MENU | ipc.BOSS_BAR => await display(i, op, j),
         ipc.ACTION_BAR => presentation.action_bar(j, data),
         ipc.TITLE => (data.len() > 0 || extra.len() > 0) && presentation.title(j, data, extra, times[0], times[1], times[2]),

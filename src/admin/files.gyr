@@ -2,6 +2,7 @@
 // scope checks. No request path or body is copied into the audit log.
 use cluster
 use config
+use control
 use encoding.url
 use http
 use managed
@@ -22,8 +23,8 @@ fn file_roots(who: &Actor, out: &mut [u8; >..]) {
     out.extend(",\"servers\":[")
     var first = true
     for i in 0..config.NBACKENDS {
-        let name = &config.BACKENDS[i].name
-        if !managed.listed(i) || !allows_server(who, name) { continue }
+        let name = managed.instance_name(i)
+        if !managed.listed(i) || managed.delegated(i) && !managed.can_control(i) || !allows_server(who, name) { continue }
         if !first { out.push(b',') }
         quote(out, name)
         first = false
@@ -47,6 +48,7 @@ fn file_failure(reply: &mut mem.Buffer<u8>, status: u16) -> u16 {
 async fn operate_file(who: &Actor, req: &http.MessageHead, body: &mem.Buffer<u8>, reply: &mut mem.Buffer<u8>, binary: &mut bool) -> u16 {
     if who.grants & FILES == 0 { return file_failure(reply, 403) }
     if cluster.is_witness() { return fail(reply, 409, "A witness cannot manage files.") }
+    if !control.READY { return file_failure(reply, 503) }
     let raw = &req.path[FILES_PATH.len()..req.path.len()]
     var decoded: [u8; 1100] = [0; 1100]
     let n = match url.decode(raw, &mut decoded) { Ok(n) => n, Err(_) => return file_failure(reply, 400) }
@@ -61,7 +63,7 @@ async fn operate_file(who: &Actor, req: &http.MessageHead, body: &mem.Buffer<u8>
     } else if config.equal(kind, "servers") {
         let (name, relative) = str.split_once(rest, b'/').unwrap_or((rest, ""))
         if !allows_server(who, name) { return file_failure(reply, 403) }
-        i = config.backend(name).unwrap_or(config.NONE)
+        i = managed.resolve_instance(name).unwrap_or(config.NONE)
         if i >= config.NBACKENDS { return file_failure(reply, 404) }
         if relative.len() > 1023 { return file_failure(reply, 400) }
         path.extend(relative)

@@ -54,16 +54,12 @@ fn remote_player(name: &[u8]) -> Option<cluster.Remote> {
 }
 
 fn server(name: &[u8]) -> Option<usize> {
-    if let Some(i) = config.backend(name) { return Some(i) }
-    for i in 0..config.NBACKENDS {
-        if str.eq_ignore_case(name, &config.BACKENDS[i].name) { return Some(i) }
-    }
-    None
+    managed.destination(name, true)
 }
 
 fn sorted_servers(list: &mut [usize; >..]) {
     for i in 0..config.NBACKENDS { list.push(i) }
-    vec.sort(list, fn(a: usize, b: usize) -> bool { str.less(&config.BACKENDS[a].name, &config.BACKENDS[b].name) })
+    vec.sort(list, fn(a: usize, b: usize) -> bool { str.less(config.instance(a), config.instance(b)) })
 }
 
 fn servers(out: &mut [u8; >..]) -> bool {
@@ -72,14 +68,14 @@ fn servers(out: &mut [u8; >..]) -> bool {
     sorted_servers(&mut list)
     for k, i in list {
         if k != 0 { names.extend(", ") }
-        names.extend(&config.BACKENDS[i].name)
+        names.extend(config.instance(i))
     }
     utf(out, &names)
 }
 
 fn address(index: usize, out: &mut [u8; >..]) -> bool {
     let backend = &config.BACKENDS[index]
-    if !utf(out, &backend.name) { return false }
+    if !utf(out, config.instance(index)) { return false }
     if config.BACKEND_HOSTS[index].len() != 0 {
         if !utf(out, &config.BACKEND_HOSTS[index]) { return false }
     } else {
@@ -93,7 +89,7 @@ fn address(index: usize, out: &mut [u8; >..]) -> bool {
 
 fn public(slot: usize) -> bool {
     let p = &players.SLOTS[slot]
-    p.joined && p.backend < config.NBACKENDS && permissions.visible("", "", &p.name, &config.BACKENDS[p.backend].name)
+    p.joined && p.backend < config.NBACKENDS && permissions.visible("", "", &p.name, config.instance(p.backend))
 }
 
 fn player_list(target: &[u8], count: bool, out: &mut [u8; >..]) -> bool {
@@ -102,7 +98,7 @@ fn player_list(target: &[u8], count: bool, out: &mut [u8; >..]) -> bool {
         if !utf(out, "ALL") { return false }
     } else {
         to = match server(target) { Some(i) => i, None => return false }
-        if !utf(out, &config.BACKENDS[to].name) { return false }
+        if !utf(out, config.instance(to)) { return false }
     }
     var list: [[u8; ..16]; >..] = []
     // Counting across cluster peers never needs a copy of the directory.
@@ -124,7 +120,7 @@ fn player_list(target: &[u8], count: bool, out: &mut [u8; >..]) -> bool {
     }
     for i in 0..cluster.count() {
         if let Some(p) = cluster.remote(i) {
-            if to != config.NONE && !str.eq_ignore_case(&p.backend, &config.BACKENDS[to].name) { continue }
+            if to != config.NONE && !str.eq_ignore_case(&p.backend, config.instance(to)) { continue }
             if cluster.remote_visible(&p, "", "") && !include(p.name) { return false }
         }
     }
@@ -155,7 +151,7 @@ fn rift_servers(target: &[u8], out: &mut [u8; >..]) -> bool {
             if !utf(out, &group) { return false }
         } else {
             to = match server(target) { Some(i) => i, None => return false }
-            if !utf(out, &config.BACKENDS[to].name) { return false }
+            if !utf(out, config.instance(to)) { return false }
         }
     }
     var counts: [usize; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
@@ -178,7 +174,7 @@ fn rift_servers(target: &[u8], out: &mut [u8; >..]) -> bool {
         if managed.owns(i) || managed.delegated(i) {
             if !managed.running(i) { continue }
         } else if !control.HEALTHY[i] { continue }
-        if !utf(&mut entries, &config.BACKENDS[i].name) || !utf(&mut entries, &name) { return false }
+        if !utf(&mut entries, config.instance(i)) || !utf(&mut entries, &name) { return false }
         if !utf(&mut entries, control.label(i)) { return false }
         put_int(&mut entries, counts[i])
         let maximum = policy.capacity(i)
@@ -324,7 +320,7 @@ fn message(target: &[u8], text: &[u8], kick: bool, raw: bool) {
 
 fn transfer(slot: usize, target: &[u8]) {
     if let Some(i) = server(target) {
-        if i != players.SLOTS[slot].backend && control.available(i) { let _ = players.move_to(slot, i) }
+        if i != players.SLOTS[slot].backend && control.available(i) { let _ = players.transfer_from(slot, i, "bungeecord", &managed.route_name(i, target)) }
     }
 }
 
@@ -338,7 +334,7 @@ fn request(slot: usize, data: &[u8], out: &mut [u8; >..]) -> bool {
     var argument: [u8; >..] = []
     if !wire.read_mutf(data, &mut r, &mut op) || op.len() > 32 || !utf(out, &op) { return false }
     if r.at == data.len() {
-        if equal(&op, "GetServer") { return utf(out, &config.BACKENDS[here].name) }
+        if equal(&op, "GetServer") { return utf(out, config.instance(here)) }
         if equal(&op, "GetServers") { return servers(out) }
         if equal(&op, "IP") || equal(&op, "UUID") { return local_identity(slot, equal(&op, "IP"), out) }
         return false
@@ -365,7 +361,7 @@ fn request(slot: usize, data: &[u8], out: &mut [u8; >..]) -> bool {
             if let Some(i) = named_player(&target) {
                 let p = &players.SLOTS[i]
                 if !utf(out, &p.name) { return false }
-                if equal(&op, "GetPlayerServer") { return utf(out, &config.BACKENDS[p.backend].name) }
+                if equal(&op, "GetPlayerServer") { return utf(out, config.instance(p.backend)) }
                 return local_identity(i, equal(&op, "IPOther"), out)
             }
             if let Some(p) = remote_player(&target) {
@@ -381,7 +377,7 @@ fn request(slot: usize, data: &[u8], out: &mut [u8; >..]) -> bool {
     if equal(&op, "ConnectOther") {
         if let Some(i) = named_player(&target) { transfer(i, &argument) } else if target.len() <= 16 {
             if let Some(i) = server(&argument) {
-                let _ = cluster.action("transfer", &target, &config.BACKENDS[i].name)
+                let _ = cluster.action("transfer.bungee", &target, &managed.route_name(i, &argument))
             }
         }
     } else if equal(&op, "RiftInGroup") {
@@ -389,7 +385,7 @@ fn request(slot: usize, data: &[u8], out: &mut [u8; >..]) -> bool {
         if let Some(i) = named_player(&target) {
             let p = &players.SLOTS[i]
             if !utf(out, &p.name) || !utf(out, &argument) { return false }
-            member = permissions.in_group(&p.name, &argument, &config.BACKENDS[p.backend].name)
+            member = permissions.in_group(&p.name, &argument, config.instance(p.backend))
         } else if let Some(p) = remote_player(&target) {
             if !utf(out, &p.name) || !utf(out, &argument) { return false }
             member = permissions.in_group(&p.name, &argument, &p.backend)

@@ -41,7 +41,7 @@ pub static var REJECTIONS: u64 = 0
 fn room(to: usize) -> bool {
     if cluster.queues_enabled() { return cluster.queue_room(to) }
     let n = managed.admission_limit(to)
-    n == 0 || players.count(to) + PENDING[to] + cluster.remote_count(&config.BACKENDS[to].name) < n
+    n == 0 || players.count(to) + PENDING[to] + cluster.remote_count(config.instance(to)) < n
 }
 
 fn scoped(prefix: &[u8], to: usize) -> [u8; ..96] {
@@ -55,7 +55,7 @@ fn scoped(prefix: &[u8], to: usize) -> [u8; ..96] {
 fn current(slot: usize) -> [u8; ..32] {
     let b = players.SLOTS[slot].backend
     var name: [u8; ..32] = []
-    if b < config.NBACKENDS { name = config.BACKENDS[b].name }
+    if b < config.NBACKENDS { name = config.instance_label(b) }
     name
 }
 
@@ -181,7 +181,7 @@ fn dispatch() {
         let slot = heads[i]
         if slot == players.MAX || TICKETS[slot].dispatched { continue }
         if let Some(to) = managed.choose(i) {
-            if control.available(to) && room(to) && players.move_to(slot, i) {
+            if control.available(to) && room(to) && players.transfer_from(slot, i, "queue") {
                 TICKETS[slot].dispatched = true
             }
         }

@@ -73,6 +73,10 @@ fn control_result(p: &Principal, subject: &[u8], req: json.Value, ok: bool) {
         _ => "name",
     }
     audit(p, subject, ok, req.get(field).as_str().unwrap_or(""))
+    control_event(op, ok)
+}
+
+fn control_event(op: &[u8], ok: bool) {
     let event = fmt.text(n = 96, "{{\"command\":\"{}\",\"ok\":{}}}", op, ok)
     config.emit_event("control", event.bytes())
 }

@@ -3,15 +3,18 @@
 // the late result from being delivered to the next owner of that slot.
 use component_io as ipc
 use config
+use managed
 use exec.event
+use fmt
+use os.clock
 use permissions
 use players
 use queue
 use str
 use str.utf8
 
-pub struct Answer { pub handled: bool, pub failed: bool, pub backend: usize, pub text: [u8; ..1024] }
-const EMPTY: Answer = Answer { handled: false, failed: false, backend: config.NONE, text: [] }
+pub struct Answer { pub handled: bool, pub failed: bool, pub backend: usize, pub generation: u64, pub text: [u8; ..1024] }
+const EMPTY: Answer = Answer { handled: false, failed: false, backend: config.NONE, generation: 0, text: [] }
 const FAILED: Answer = Answer { failed: true, ..EMPTY }
 
 struct Decision { action: u8, value: [u8; ..1024] }
@@ -19,90 +22,41 @@ const PASS: Decision = Decision { action: ipc.CONTINUE, value: [] }
 const REJECT: Decision = Decision { action: ipc.FAIL, value: [] }
 static var ANSWERS: [Decision; MAX] = [PASS; MAX]
 
-const CAPACITY: usize = 64
-enum Status { Free, Working, Pending, Active, Deferring, Deferred, Resolved, Done }
-struct Request {
-    state: Status, serial: u64, caller: u32, owner: usize, result: Decision, job: u64, deadline: u32,
-}
-const UNUSED: Request = Request { state: Status.Free, serial: 0, caller: 0, owner: MAX, result: PASS, job: 0, deadline: 0 }
-static var REQUESTS: [Request; CAPACITY] = [UNUSED; CAPACITY]
-static var QUEUE: [ipc.Frame; CAPACITY] = [ipc.EMPTY; CAPACITY]
-static var SERIAL: u64 = 0
-static var WAITING: u32 = 0
-
-fn available(i: usize) -> bool {
-    if i == MAX { return !CLOSING && LUA_OWNER != 0 }
-    PUBLISHED[i] && !stopping(i) && WANTED[i] == ATTEMPT[i] && WORKERS[i].state == State.Running
-}
-
-fn acquire(i: usize, who: u32) -> Option<usize> {
-    if !available(i) { return None }
-    // Let observers use the lower half. Player decisions prefer the upper
-    // half so a deferred decision still has room to enqueue its job.
-    let limit = if who == 0 { CAPACITY / 2 } else { CAPACITY }
-    for index in 0..limit {
-        let k = if who == 0 { index } else { CAPACITY - 1 - index }
-        if REQUESTS[k].state != Status.Free { continue }
-        SERIAL += 1
-        REQUESTS[k] = Request { owner: i, serial: SERIAL, state: Status.Pending, caller: who, ..UNUSED }
-        event.wake_set(if i == MAX { LUA_OWNER } else { WORKERS[i].task })
-        return Some(k)
-    }
-    None
-}
-
-// Do not drop a valid login just because other sessions filled the mailbox.
-// A deadline bounds the wait even if a slow guest keeps accepting new work.
-async fn reserve(i: usize, deadline: u32) -> Option<usize> {
+// A full mailbox misses its deadline immediately. Wait only for workers
+// that are still coming up or are between restart attempts.
+async fn reserve(i: usize, deadline: u32, kind: usize) -> Option<usize> {
+    let since = clock.monotonic_us()
     while (deadline -% event.now()) as i32 > 0 {
         if !available(i) && (i == MAX || !PUBLISHED[i] || stopping(i) ||
-            (WORKERS[i].state == State.Stopped && ATTEMPT[i] == WANTED[i])) { return None }
+            (WORKERS[i].state == State.Stopped && ATTEMPT[i] == WANTED[i])) { call_metric(i, kind, since, ERROR); return None }
         if let Some(k) = acquire(i, event.me()) {
             REQUESTS[k].deadline = deadline
+            REQUESTS[k].since = since
             return Some(k)
         }
+        if available(i) { call_metric(i, kind, since, TIMEOUT); return None }
         WAITING |= event.me()
         event.schedule(deadline)
         await event.pending()
     }
+    call_metric(i, kind, since, TIMEOUT)
     None
 }
 
 async fn answered(k: usize, deadline: u32) -> bool {
+    REQUESTS[k].deadline = deadline
+    if !submit(k) { return false }
     while REQUESTS[k].state != Status.Done {
-        if REQUESTS[k].state == Status.Pending || held(REQUESTS[k].state) {
+        if (k >= LOCAL_SLOTS && REQUESTS[k].tag == ipc.CALL) ||
+            REQUESTS[k].state == Status.Pending || held(REQUESTS[k].state) {
             if (deadline -% event.now()) as i32 <= 0 { return false }
             event.schedule(deadline)
         }
-        // Ordinary active calls are bounded by the worker's own deadline.
+        // A persistent callback may finish after its caller timed out.
+        // Its serial prevents a late result reaching a reused slot.
         await event.pending()
     }
-    true
-}
-
-fn release(k: usize) {
-    if REQUESTS[k].job != 0 {
-        config.COMPONENTS[REQUESTS[k].owner].jobs_pending -= 1
-        REQUESTS[k].job = 0
-    }
-    REQUESTS[k].state = Status.Free
-    if WAITING != 0 { event.wake_set(WAITING); WAITING = 0 }
-}
-
-fn next(i: usize) -> Option<usize> {
-    var at = CAPACITY
-    for k in 0..CAPACITY {
-        let q = &REQUESTS[k]
-        if q.owner == i && q.state == Status.Pending && (at == CAPACITY || q.serial < REQUESTS[at].serial) { at = k }
-    }
-    if at == CAPACITY { None } else { Some(at) }
-}
-
-fn copy(i: usize, k: usize) {
-    REQUESTS[k].state = Status.Active
-    TX[i].bad = false
-    TX[i].end = QUEUE[k].end
-    for j in 2..QUEUE[k].end { TX[i].data[j] = QUEUE[k].data[j] }
+    !REQUESTS[k].expired
 }
 
 fn large(action: u8) -> bool {
@@ -142,34 +96,52 @@ fn decision(i: usize, r: &mut ipc.Reader) -> bool {
     true
 }
 
-fn deliver(k: usize, d: Decision) {
+fn set_answer(k: usize, d: Decision) {
+    REQUESTS[k].action = if d.value.len() == 0 || save_packet(k, &d.value) { d.action } else { ipc.FAIL }
+}
+
+fn wake_caller(k: usize) {
     let q = &mut REQUESTS[k]
-    if q.caller == 0 { release(k); return }
-    q.result = d
+    if held(q.state) { BOXES[q.owner].deferred -= 1 }
+    if q.owner < MAX && q.tag == ipc.CALL &&
+        ((q.deadline -% event.now()) as i32 <= 0 ||
+            (q.state == Status.Active && WORKERS[q.owner].timed_out)) { q.expired = true }
     q.state = Status.Done
     event.wake_set(q.caller)
 }
 
+fn deliver(k: usize, d: Decision) {
+    if REQUESTS[k].caller == 0 { release(k); return }
+    if REQUESTS[k].state == Status.Pending { unlink(k); discard_packet(k) }
+    if REQUESTS[k].state == Status.Resolved { discard_packet(k) }
+    set_answer(k, d)
+    wake_caller(k)
+}
+
 fn complete(i: usize, k: usize, serial: u64) {
     if REQUESTS[k].serial != serial { return }
+    // A protected Lua error leaves the worker alive. Fail this ticket
+    // immediately, discarding any resolution made inside the failed call.
+    if ANSWERS[i].action == ipc.FAIL && held(REQUESTS[k].state) {
+        deliver(k, REJECT)
+        return
+    }
     if REQUESTS[k].state == Status.Deferring { REQUESTS[k].state = Status.Deferred; return }
     if REQUESTS[k].state == Status.Resolved {
-        let d = REQUESTS[k].result
-        deliver(k, d)
+        wake_caller(k)
         return
     }
     if REQUESTS[k].state != Status.Active { return }
     // A status, HTTP response or completion can be larger than an ordinary hook decision.
-    // Reuse the now-consumed outbound frame while its reservation is live.
-    if large(ANSWERS[i].action) {
-        QUEUE[k].end = RX[i].end
-        for j in 8..RX[i].end { QUEUE[k].data[j] = RX[i].data[j] }
+    if large(ANSWERS[i].action) && !save_packet(k, &RX[i].data[0..RX[i].end]) {
+        deliver(k, REJECT)
+        return
     }
     deliver(k, ANSWERS[i])
 }
 
 fn abandon(i: usize) {
-    for k in 0..CAPACITY {
+    for k in first(i)..first(i) + BOXES[i].used {
         let q = &REQUESTS[k]
         if q.owner == i && q.state != Status.Free && q.state != Status.Done { deliver(k, REJECT) }
     }
@@ -181,13 +153,28 @@ fn close(guard: Reservation) {
     release(slot)
 }
 
+pub struct Details {
+    pub id: u64, pub peer_port: u16, pub local_ip: [u8; ..47], pub local_port: u16,
+    pub source: usize, pub success: bool,
+}
+pub const NO_DETAILS: Details = Details {
+    id: 0, peer_port: 0, local_ip: [], local_port: 0, source: config.NONE, success: false,
+}
+
+pub fn endpoint(ip: &[u8], port: u16) -> [u8; ..64] {
+    var out: [u8; ..64] = []
+    if str.find(ip, b':').is_some() { out.extend(fmt.text(n = 64, "[{}]:{}", ip, port).bytes()) } else { out.extend(fmt.text(n = 64, "{}:{}", ip, port).bytes()) }
+    out
+}
+
 pub struct Context {
+    pub details: Details,
     pub kind: usize, pub slot: usize, pub listener: usize, pub protocol: i32, pub target: usize,
     pub name: &[u8], pub uuid: &[u8], pub host: &[u8], pub ip: &[u8], pub line: &[u8],
 }
 
 fn server(index: usize) -> &[u8] {
-    if index < config.NBACKENDS { &config.BACKENDS[index].name } else { "" }
+    if index < config.NBACKENDS { config.instance(index) } else { "" }
 }
 
 fn lookup_slot(ctx: &Context) -> usize {
@@ -198,7 +185,7 @@ fn lookup_slot(ctx: &Context) -> usize {
 
 fn header(f: &mut ipc.Frame, ctx: &Context, canonical: &[u8]) {
     let slot = lookup_slot(ctx)
-    if slot == config.NONE { snapshot(f, ctx, canonical, 0, "", ""); return }
+    if slot == config.NONE { snapshot(f, ctx, canonical, ctx.details.id, "", ""); return }
     let p = &players.SLOTS[slot]
     snapshot(f, ctx, canonical, p.id, server(p.backend), players.language(p))
 }
@@ -215,7 +202,7 @@ fn snapshot(f: &mut ipc.Frame, ctx: &Context, canonical: &[u8], id: u64, current
     ipc.bytes(f, &uuid)
     ipc.bytes(f, config.trim_host(ctx.host))
     ipc.bytes(f, ctx.ip)
-    ipc.bytes(f, current)
+    ipc.bytes(f, if ctx.kind == ipc.SWITCH { server(ctx.details.source) } else { current })
     let backend = if ctx.kind == ipc.ROUTE { config.route(ctx.listener, ctx.host).unwrap_or(config.NONE) } else { ctx.target }
     ipc.bytes(f, server(backend))
     ipc.bytes(f, language)
@@ -229,21 +216,32 @@ fn snapshot(f: &mut ipc.Frame, ctx: &Context, canonical: &[u8], id: u64, current
         ipc.bytes(f, &ctx.line[word..ctx.line.len()])
         ipc.number(f, position as u32)
     } else { ipc.bytes(f, ctx.line) }
+    if ctx.kind == ipc.SWITCH { ipc.put(f, if ctx.details.success { 1 } else { 0 }) }
+    if ctx.kind == ipc.ROUTE {
+        ipc.bytes(f, &endpoint(ctx.ip, ctx.details.peer_port))
+        ipc.number(f, ctx.details.peer_port as u32)
+        ipc.bytes(f, &endpoint(&ctx.details.local_ip, ctx.details.local_port))
+        ipc.bytes(f, &ctx.details.local_ip)
+        ipc.number(f, ctx.details.local_port as u32)
+    }
 }
 
 async fn ask(i: usize, ctx: &Context, canonical: &[u8]) -> Decision {
     let deadline = queue_deadline(i, ctx.kind)
-    let slot = match await reserve(i, deadline) {
+    let slot = match await reserve(i, deadline, ctx.kind) {
         Some(k) => k,
-        None => return failed_decision(i, (deadline -% event.now()) as i32 <= 0),
+        None => return failed_decision(i, available(i) || (deadline -% event.now()) as i32 <= 0),
     }
     let guard = Reservation { slot: slot }
-    header(&mut QUEUE[slot], ctx, canonical)
-    if QUEUE[slot].bad { close(guard); return REJECT }
-    if !await answered(slot, deadline) { close(guard); return failed_decision(i, true) }
-    let d = REQUESTS[slot].result
+    header(&mut QUEUE[LOCAL_SLOTS], ctx, canonical)
+    if !await answered(slot, deadline) {
+        let bad = REQUESTS[slot].bad
+        close(guard)
+        return failed_decision(i, !bad)
+    }
+    let d = read_answer(slot)
     close(guard)
-    if d.action == ipc.FAIL { failed_decision(i, WORKERS[i].timed_out) } else { d }
+    if d.action == ipc.FAIL { failed_decision(i, false) } else { d }
 }
 
 fn answer(ctx: &Context, d: &Decision) -> Answer {
@@ -253,8 +251,8 @@ fn answer(ctx: &Context, d: &Decision) -> Answer {
         return Answer { handled: true, text: d.value, ..EMPTY }
     }
     if d.action == ipc.SERVER && (kind == ipc.COMMAND || kind == ipc.ROUTE || kind == ipc.INITIAL || kind == ipc.KICK) {
-        let backend = match config.backend(&d.value) { Some(j) => j, None => return FAILED }
-        return Answer { handled: true, backend: backend, ..EMPTY }
+        let backend = match managed.destination(&d.value) { Some(j) => j, None => return FAILED }
+        return Answer { handled: true, backend: backend, generation: managed.requested_id(backend, &d.value), ..EMPTY }
     }
     if kind == ipc.COMMAND && ctx.slot < players.limit() {
         var a = Answer { handled: true, ..EMPTY }
@@ -263,7 +261,7 @@ fn answer(ctx: &Context, d: &Decision) -> Answer {
             return a
         }
         if d.action == ipc.QUEUE {
-            let backend = match config.backend(&d.value) { Some(j) => j, None => return FAILED }
+            let backend = match managed.destination(&d.value) { Some(j) => j, None => return FAILED }
             if queue.enter(ctx.slot, backend) == 0 { a.text.extend("Could not join this queue.") }
             return a
         }
@@ -287,6 +285,20 @@ async fn registered(ctx: &Context) -> Answer {
 
 pub async fn dispatch(ctx: &Context, backend_command_only: bool = false) -> Answer {
     if ORDER.len() == 0 { return EMPTY }
+    // Capture the immutable event fields while the session still exists.
+    // Lifecycle observers never suspend the player or another plugin.
+    if ctx.kind == ipc.JOIN || ctx.kind == ipc.SWITCH || ctx.kind == ipc.LEAVE {
+        for i in &ORDER {
+            if !requested(i, ctx.kind) { continue }
+            let k = match acquire(i, 0) {
+                Some(k) => k,
+                None => { observer_metric(i, ctx.kind, false); config.FAILURES += 1; continue }
+            }
+            header(&mut QUEUE[LOCAL_SLOTS], ctx, "")
+            accepted(k)
+        }
+        return EMPTY
+    }
     var current: Context = ctx
     // A registered command belongs to its owner. Only commands still bound
     // for the backend reach components that opted in to chat moderation.

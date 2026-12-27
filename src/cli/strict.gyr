@@ -1,0 +1,202 @@
+// Configuration and state decoders have already run in check-only mode.
+// Probe host resources without creating a database, lock or operator store.
+use admin
+use bus
+use cluster
+use config
+use database
+use fmt
+use managed
+use os
+use os.file
+use os.path
+use os.socket
+use os.socket.udp
+use os.sys
+use os.temp
+use permissions
+use script
+use str
+
+fn bind_probe(name: &[u8], addr: socket.SocketAddr, datagram: bool) -> bool {
+    if admin.strict_bind_held(addr, datagram) { return true }
+    if datagram {
+        match udp.bind(addr) {
+            Ok(s) => { udp.close(s); return true }
+            Err(e) => fmt.eprintln("rift: error: {} cannot bind UDP {}: {}", name, addr, os.strerror(e)),
+        }
+    } else {
+        match socket.listen(addr) {
+            Ok(l) => { l.close(); return true }
+            Err(e) => fmt.eprintln("rift: error: {} cannot bind TCP {}: {}", name, addr, os.strerror(e)),
+        }
+    }
+    false
+}
+
+fn ports() -> bool {
+    var ok = true
+    let witness = cluster.check_witness()
+    let names: [&[u8]; 3] = ["admin", "web", "status"]
+    for i in 0..3 {
+        if let Some(a) = admin.check_service(i) {
+            if !bind_probe(names[i], a, false) { ok = false }
+        }
+    }
+    let peer = cluster.check_listener()
+    if let Some(a) = peer {
+        if !bind_probe("cluster.listen", a, true) { ok = false }
+        if !admin.has_owner() { fmt.println("rift: cluster peer connectivity can only be checked while this controller is running") }
+    }
+    if !witness {
+        for i in 0..config.NLISTENERS {
+            if !bind_probe(&config.LISTENERS[i].name, config.LISTENERS[i].addr, false) { ok = false }
+        }
+        if let Some(a) = config.METRICS {
+            if !bind_probe("metrics", a, false) { ok = false }
+        }
+        if let Some(a) = bus.check_listener() {
+            if !bind_probe("messaging.listen", a, true) { ok = false }
+            if let Some(b) = peer {
+                if config.overlaps(a, b) {
+                    fmt.eprintln("rift: error: messaging.listen and cluster.listen overlap on UDP {}", a)
+                    ok = false
+                }
+            }
+        }
+    }
+    ok
+}
+
+fn probe_directory(folder: &[u8]) -> bool {
+    let dir: &[u8] = if folder.len() == 0 { "." } else { folder }
+    let meta = match file.stat(dir) { Ok(m) => m, Err(_) => return false }
+    if meta.kind != file.Kind.Dir || file.readonly(&meta) { return false }
+    var name: [u8; >..] = []
+    let f = match temp.create_file_in(dir, ".rift-check-", &mut name) { Ok(f) => f, Err(_) => return false }
+    let closed = file.close(f)
+    file.remove(&name).is_ok() && closed.is_ok()
+}
+
+// SQLite and managed_state create their missing ancestors at startup.
+// Probe the nearest existing parent without making the missing directories.
+fn writable_parent(name: &[u8], recursive: bool) -> bool {
+    var dir = path.dirname(name)
+    if recursive {
+        while dir.len() > 0 {
+            match file.lstat(dir) {
+                Ok(_) => break,
+                Err(e) => if e.code != sys.ENOENT { return false },
+            }
+            let parent = path.dirname(dir)
+            if parent.len() == dir.len() { return false }
+            dir = parent
+        }
+    }
+    probe_directory(dir)
+}
+
+fn writable_file(name: &[u8], lock: bool, busy_ok: bool) -> bool {
+    let meta = match file.lstat(name) { Ok(m) => m, Err(e) => return e.code == sys.ENOENT }
+    if meta.kind != file.Kind.File || file.readonly(&meta) { return false }
+    let f = match file.open_with(name, sys.O_RDWR | sys.O_NONBLOCK, 0) { Ok(f) => f, Err(_) => return false }
+    let ok = !lock || busy_ok || file.try_lock(&f).unwrap_or(false)
+    file.close(f).is_ok() && ok
+}
+
+fn check_file(label: &[u8], name: &[u8], create_parents: bool, busy_ok: bool) -> bool {
+    var side: [u8; >..<] = []
+    side.extend(name)
+    side.extend(".lock")
+    if !writable_parent(name, create_parents) || !writable_file(name, false, false) || !writable_file(&side, true, busy_ok) {
+        fmt.eprintln("rift: error: {} cannot write or lock {}", label, name)
+        return false
+    }
+    fmt.println("rift: {} checked ({})", label, name)
+    true
+}
+
+fn same_file(a: &[u8], b: &[u8]) -> bool {
+    if str.eq(a, b) { return true }
+    var x: [u8; >..] = []
+    var y: [u8; >..] = []
+    if path.canonicalize(&mut x, path.dirname(a)).is_err() || path.canonicalize(&mut y, path.dirname(b)).is_err() { return false }
+    str.eq(&x, &y) && str.eq(path.basename(a), path.basename(b))
+}
+
+fn check_records() -> bool {
+    if admin.check_service(0).is_none() && admin.check_service(1).is_none() { return true }
+    let folder = admin.record_path("")
+    match file.lstat(&folder) {
+        Err(e) => return e.code == sys.ENOENT && writable_parent(&folder, false),
+        Ok(m) => if m.kind != file.Kind.Dir || !probe_directory(&folder) { return false },
+    }
+    writable_file(&admin.record_path("audit.jsonl"), false, false) &&
+        writable_file(&admin.record_path("audit.previous.jsonl"), false, false)
+}
+
+fn store_overlap(a: &[u8], b: &[u8], sqlite: bool) -> bool {
+    if same_file(a, b) { return true }
+    let sides: [&[u8]; 4] = [".lock", "-wal", "-shm", "-journal"]
+    var side: [u8; >..<] = []
+    for extension in sides {
+        side.clear()
+        side.extend(a)
+        side.extend(extension)
+        if same_file(&side, b) { return true }
+        if !sqlite { break }
+    }
+    side.clear()
+    side.extend(b)
+    side.extend(".lock")
+    same_file(a, &side)
+}
+
+fn stores() -> bool {
+    let names: [&[u8]; 5] = [
+        managed.check_state_file(), permissions.check_store_file(), script.check_store_file(),
+        bus.check_storage(), bus.check_changes(),
+    ]
+    let labels: [&[u8]; 5] = [
+        if database.enabled() { "SQLite database" } else { "managed_state" },
+        "permissions.file", "storage.path", "messaging.storage_path", "permission changes journal",
+    ]
+    var ok = true
+    for i in 0..names.len() {
+        let name = names[i]
+        if name.len() == 0 { continue }
+        for j in 0..i {
+            if names[j].len() > 0 && store_overlap(names[j], name, j == 0 && database.enabled()) {
+                fmt.eprintln("rift: error: {} and {} must use different files", labels[j], labels[i])
+                ok = false
+            }
+        }
+        let busy_ok = admin.has_owner() || (i == 0 && managed.check_standby())
+        if !check_file(labels[i], name, i == 0, busy_ok) { ok = false }
+    }
+    if database.enabled() && names[0].len() == 0 { fmt.println("rift: instance database connection and records checked") }
+    if database.permissions() { fmt.println("rift: permission database records checked") }
+    if !check_records() {
+        fmt.eprintln("rift: error: cannot initialize or write operator records beside the configuration file")
+        ok = false
+    }
+    let dir = cluster.check_directory()
+    if dir.len() > 0 {
+        if !probe_directory(dir) {
+            fmt.eprintln("rift: error: cluster.storage_path is not writable: {}", dir)
+            ok = false
+        }
+        if !cluster.check_checkpoint(admin.has_owner()) { ok = false }
+    }
+    ok
+}
+
+pub fn strict_check() -> bool {
+    var ok = admin.strict_reload()
+    if !cluster.strict_configuration() { ok = false }
+    if !stores() { ok = false }
+    if !managed.check_limits() { ok = false }
+    if !ports() { ok = false }
+    if ok { fmt.println("rift: strict checks passed") }
+    ok
+}

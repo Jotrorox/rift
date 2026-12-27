@@ -20,6 +20,7 @@ use network
 use os.socket.tcp
 use permissions
 use players
+use plugins
 use policy
 use presentation
 use proxyproto
@@ -31,6 +32,8 @@ use str.utf8
 use wire
 
 enum Phase { Status, Login, Config, Finishing, Play }
+
+struct Attempt { source: usize, target: usize, cause: players.Cause }
 
 struct Player {
     trace: logger.Trace,
@@ -53,17 +56,32 @@ struct Player {
     slot: usize,
     negotiated: bool,
     admitted: bool,
+    identified: bool,
     forced: bool,    // true only in a privileged transfer preflight
+    cause: players.Cause,
+    attempt: Option<Attempt>,
     signed_chat: bool,
     playing: bool,
+    announced: bool,    // first usable world delivered on this client connection
     switch_reason: [u8; ..1024],
     failure: [u8; ..1024],
 }
 
 fn in_play(p: &Player) -> bool { match p.phase { Phase.Play => true, _ => false } }
 
+// Gyr limits an individual dynamic pool to 1 GiB. Keep a second arena
+// for busy proxies. Both execute exactly the same connection state machine.
 #[pool(dynamic, stack = sessions)]
 pub async fn run(sock: tcp.TcpStream, listener: usize, id: u64) {
+    await serve_player(sock, listener, id)
+}
+
+#[pool(dynamic, stack = overflow)]
+pub async fn overflow(sock: tcp.TcpStream, listener: usize, id: u64) {
+    await serve_player(sock, listener, id)
+}
+
+async fn serve_player(sock: tcp.TcpStream, listener: usize, id: u64) {
     var c = link.of(sock)
     var body = mem.empty<u8>()
     var props = mem.empty<u8>()
@@ -72,12 +90,20 @@ pub async fn run(sock: tcp.TcpStream, listener: usize, id: u64) {
         protocol: 0, ids: ids.NONE, phase: Phase.Status, listener: listener,
         host: [], port: 0, peer: [], peer_port: 0, name: [], uuid: [0; 16], world_id: [0; 16],
         key: [], key_start: 0, key_end: 0, settings: [], brand: [],
-        slot: config.NONE, negotiated: false, admitted: false, forced: false, signed_chat: policy.CURRENT.signed_chat, playing: false, switch_reason: [], failure: [],
+        slot: config.NONE, negotiated: false, admitted: false, identified: false, forced: false, cause: players.Cause.Command, attempt: None, signed_chat: policy.CURRENT.signed_chat, playing: false, announced: false, switch_reason: [], failure: [],
     }
     if let Some(ticket) = await admit_address(&mut p, &mut c) {
-        if let Some((target, routed)) = await route(&mut p, &mut c, &mut body, &mut props, ticket) {
-            await admitted(&mut p, &mut c, &mut body, target, routed)
+        if let Some((target, routed, generation)) = await route(&mut p, &mut c, &mut body, &mut props, ticket) {
+            await admitted(&mut p, &mut c, &mut body, target, routed, generation)
+            await report_transfer(&mut p, false)
             await depart(&p)
+        } else if p.identified && config.ON_LEAVE {
+            // A rejected login may never own a directory slot. Its identity
+            // must not be resolved by name to a different live connection.
+            var q = connection(&p, &c, script.Ask.Leave)
+            q.name = p.name
+            q.uuid = auth.dashed(&p.uuid)
+            await script.disconnected(q)
         }
         admission.end(ticket)
     }
@@ -145,14 +171,17 @@ fn handshake(p: &mut Player, packet: &[u8]) -> Option<i32> {
     if r.bad || wire.left(packet, &r) != 0 { None } else { Some(next) }
 }
 
-fn route_question(p: &Player) -> script.Question {
-    var q = script.Question { ask: script.Ask.Route, listener: p.listener, protocol: p.protocol,
-        host: [], ip: p.peer, name: [], uuid: [] }
+fn connection(p: &Player, c: &Link, ask: script.Ask) -> script.Question {
+    let local = tcp.local_addr(&c.sock).unwrap_or(config.LISTENERS[p.listener].addr)
+    let details = plugins.Details { id: p.trace.id, peer_port: p.peer_port, local_ip: proxyproto.display(local.ip),
+        local_port: local.port, ..plugins.NO_DETAILS }
+    var q = script.Question { ask: ask, listener: p.listener, protocol: p.protocol,
+        details: details, ip: p.peer, ..script.NO_QUESTION }
     q.host.extend(config.trim_host(&p.host))
     q
 }
 
-async fn deny(p: &Player, c: &mut Link, key: &[u8], text: &[u8]) -> Option<(usize, bool)> {
+async fn deny(p: &Player, c: &mut Link, key: &[u8], text: &[u8]) -> Option<(usize, bool, u64)> {
     if wire.equal(key, "login.rate") {
         logger.rejected(&p.trace, "login", "login_rate_limited", text)
     } else if wire.equal(key, "login.full") || wire.equal(key, "cluster.max_players") {
@@ -164,8 +193,26 @@ async fn deny(p: &Player, c: &mut Link, key: &[u8], text: &[u8]) -> Option<(usiz
     None
 }
 
+// Check the global context after the verified UUID has been bound to
+// the login name. A server-specific grant cannot open the whole proxy.
+fn maintenance_blocks(p: &Player) -> bool {
+    let gate = &policy.CURRENT.maintenance_permission
+    control.MAINTENANCE && (gate.len() == 0 || !permissions.has(&p.name, gate, ""))
+}
+
 // Only a successful login hands a reserved player and a route to the play loop.
-async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &mut mem.Buffer<u8>, ticket: usize) -> Option<(usize, bool)> {
+async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &mut mem.Buffer<u8>, ticket: usize) -> Option<(usize, bool, u64)> {
+    var target = config.NONE
+    var generation: u64 = 0
+    if config.ON_ROUTE {
+        let a = await script.ask(connection(p, c, script.Ask.Route))
+        if a.failed || a.text.len() > 0 {
+            if a.failed { logger.failed(&p.trace, "on_route", "script_error", "Other", "The route hook failed.") } else { logger.rejected(&p.trace, "on_route", "route_denied", &a.text) }
+            return None
+        }
+        target = a.backend
+        generation = a.generation
+    }
     let ms = policy.CURRENT.handshake_ms as u64
     match await with_timeout(ms.ms(), link.next(c, body, 280)) {
         Ok(Ok(_)) => {}
@@ -189,22 +236,22 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
             stats.RATE_LIMITED += 1
             return await deny(p, c, "login.rate", "Too many login attempts. Please wait a moment.")
         }
-        if control.DRAINING || control.MAINTENANCE {
+        if control.DRAINING || control.MAINTENANCE && policy.CURRENT.maintenance_permission.len() == 0 {
             return await deny(p, c, "login.maintenance", "The network is undergoing maintenance.")
         }
     }
-    var target = config.route(p.listener, &p.host).unwrap_or(config.NONE)
-    var override = false
-    if config.ON_ROUTE {
-        let a = await script.ask(route_question(p))
+    var override = target != config.NONE
+    if !override { target = config.route(p.listener, &p.host).unwrap_or(config.NONE) }
+    if config.ON_HANDSHAKE {
+        let a = await script.ask(connection(p, c, script.Ask.Handshake))
         if a.failed || a.text.len() > 0 {
-            if a.failed { logger.failed(&p.trace, "on_route", "script_error", "Other", "The route hook failed.") } else { logger.rejected(&p.trace, "on_route", "route_denied", &a.text) }
+            if a.failed { logger.failed(&p.trace, "on_handshake", "script_error", "Other", "The handshake hook failed.") } else { logger.rejected(&p.trace, "on_handshake", "route_denied", &a.text) }
             if login {
                 if a.failed { await kick(p, c, "login.route", "The proxy could not choose a server.") } else { await kick(p, c, "", &a.text) }
             }
             return None
         }
-        if a.backend != config.NONE { target = a.backend; override = true }
+        if a.backend != config.NONE { target = a.backend; generation = a.generation; override = true }
     }
     p.trace.backend = target
     if !login {
@@ -236,9 +283,10 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
     } else {
         p.uuid = auth.offline_uuid(&p.name)
     }
+    p.identified = true
     let uuid = auth.dashed(&p.uuid)
     if next == 3 { await cluster.await_release(&p.name, p.uuid, &uuid) }
-    if control.DRAINING || control.MAINTENANCE { return await deny(p, c, "login.maintenance", "The network is undergoing maintenance.") }
+    if control.DRAINING { return await deny(p, c, "login.maintenance", "The network is undergoing maintenance.") }
     if cluster.admission_partitioned() { return await deny(p, c, cluster.partition_key(), cluster.partition_message()) }
     if !cluster.access_ready() { return await deny(p, c, "login.unavailable", "Network permissions are still synchronizing.") }
     if players.RESERVED >= policy.maximum() { return await deny(p, c, "login.full", "The network is full.") }
@@ -277,7 +325,12 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
         players.release(p.slot)
         return await deny(p, c, "login.permissions", "The proxy could not load your permissions.")
     }
-    Some((target, override))
+    if control.DRAINING || maintenance_blocks(p) {
+        cluster.depart(p.slot)
+        players.release(p.slot)
+        return await deny(p, c, "login.maintenance", "The network is undergoing maintenance.")
+    }
+    Some((target, override, generation))
 }
 
 async fn depart(p: &Player) {
@@ -286,8 +339,8 @@ async fn depart(p: &Player) {
     // directory write can delay a transferred player's reconnect.
     let _ = queue.leave(p.slot)
     cluster.depart(p.slot)
+    if config.ON_LEAVE { let _ = await script.hook(script.Ask.Leave, p.slot, at, "session_closed") }
     if players.SLOTS[p.slot].joined {
-        if config.ON_LEAVE { let _ = await script.hook(script.Ask.Leave, p.slot, at, "") }
         await history.seen(p.slot)
         managed.release(at, true)
         bus.player("leave", p.slot, config.NONE)

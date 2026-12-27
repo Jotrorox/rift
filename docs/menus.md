@@ -7,8 +7,8 @@ No backend plugin is required.
 
 ## A server selector
 
-This example assumes the configuration defines `survival` and `creative`
-backends. A player can open the selector with `/choose`.
+Enable [player hooks](lua.md#hooks) and define `survival` and `creative`
+backends in `rift.lua`. A player can open the selector with `/choose`.
 
 ```lua
 rift.command("choose", function(p)
@@ -112,6 +112,12 @@ slots do not fire button actions.
 The handler receives a table containing `name`, `uuid`, `protocol`,
 `listener`, `server`, `peer_ip`, `menu`, `kind` and optional `state`.
 Anvils also supply `text`. The handler is an observer and returns no value.
+
+A menu can target a player connected to another peer. The session owner
+checks the window, state and click before sending the event to the Lua
+interpreter or plugin that opened it. Only that owner can patch the menu.
+Reloading it or losing the peer connection retires the screen. A
+`head.player` button can use a signed skin from any connected peer.
 
 | `kind` | Additional fields |
 | --- | --- |

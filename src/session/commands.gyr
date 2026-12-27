@@ -4,6 +4,7 @@ use config
 use control
 use exec.full.with_timeout
 use fmt
+use hal.timer
 use link
 use link.{Fault, Link}
 use managed
@@ -61,9 +62,19 @@ fn servers(p: &Player, c: &mut Link) -> Result<(), Fault> {
     out.extend("Servers: ")
     var count: usize = 0
     for i in 0..config.NBACKENDS {
-        if !access(p, i) || !managed.registered(i) { continue }
+        if !access(p, i) { continue }
+        let name = config.instance(i)
+        let group = managed.group_name(i)
+        if group.len() > 0 && managed.group_base(i) == i && !config.equal(name, &group) && managed.routable(i) {
+            if count > 0 { out.extend(", ") }
+            out.extend(&group)
+            count += 1
+        }
+        if group.len() > 0 && !managed.slot_active(i) {
+            if !config.equal(name, &group) || !managed.routable(i) { continue }
+        } else if !managed.registered(i) { continue }
         if count > 0 { out.extend(", ") }
-        out.extend(&config.BACKENDS[i].name)
+        out.extend(name)
         count += 1
     }
     if count == 0 { out.extend("none available") }
@@ -71,11 +82,7 @@ fn servers(p: &Player, c: &mut Link) -> Result<(), Fault> {
 }
 
 fn target(name: &[u8]) -> Option<usize> {
-    if let Some(i) = config.backend(name) { return Some(i) }
-    for i in 0..config.NBACKENDS {
-        if str.eq_ignore_case(name, &config.BACKENDS[i].name) { return Some(i) }
-    }
-    None
+    managed.destination(name, true)
 }
 
 fn wait_line(p: &Player, c: &mut Link, name: &[u8]) -> Result<(), Fault> {
@@ -94,7 +101,7 @@ fn wait_line(p: &Player, c: &mut Link, name: &[u8]) -> Result<(), Fault> {
     tell(p, c, "", line.bytes())
 }
 
-enum Command { Pass, Handled, Reattach, Move(usize) }
+enum Command { Pass, Handled, Reattach, Move(usize, u64) }
 
 struct Recipient {
     slot: usize,
@@ -105,16 +112,19 @@ struct Recipient {
 
 fn recipient(p: &Player, name: &[u8]) -> Option<Recipient> {
     if name.len() == 0 || name.len() > 16 { return None }
+    let current = config.instance(players.SLOTS[p.slot].backend)
     let who = if let Some(i) = players.find(name) {
         let local = &players.SLOTS[i]
         if !local.joined || local.backend >= config.NBACKENDS { return None }
-        Recipient { slot: i, name: local.name, server: config.BACKENDS[local.backend].name, protocol: local.protocol }
+        if !permissions.visible(&p.name, current, &local.name, config.instance(local.backend)) { return None }
+        Recipient { slot: i, name: local.name, server: config.instance_label(local.backend), protocol: local.protocol }
     } else {
         let other = match cluster.find_remote(name) { Some(other) => other, None => return None }
+        // Only the owner has the target's live contexts. Use its published
+        // visibility rule here and in the player's command suggestions.
+        if !cluster.remote_visible(&other, &p.name, current) { return None }
         Recipient { slot: config.NONE, name: other.name, server: other.backend, protocol: other.protocol }
     }
-    let current = &config.BACKENDS[players.SLOTS[p.slot].backend].name
-    if !permissions.visible(&p.name, current, &who.name, &who.server) { return None }
     Some(who)
 }
 
@@ -129,11 +139,11 @@ fn send_player(p: &Player, c: &mut Link, server: &[u8], name: &[u8]) -> Result<(
         }
     }
     let to = target(server).unwrap_or(config.NONE)
-    if str.eq_ignore_case(server, &who.server) {
+    if str.eq_ignore_case(server, &who.server) && !managed.group_alias(to, server) {
         let msg = fmt.text(n = 128, "{} is already on {}.", &who.name, &who.server)
         return tell(p, c, "", msg.bytes())
     }
-    var available = control.available(to) && control.available(managed.group_base(to)) && managed.routable(to)
+    var available = control.available(to) && control.available(managed.group_base(to)) && managed.routable(to, managed.requested_id(to, server))
     if available {
         let version = policy.CURRENT.versions[to]
         if version != 0 && !translate.accepts(policy.clients(to), who.protocol, version) { available = false }
@@ -142,13 +152,13 @@ fn send_player(p: &Player, c: &mut Link, server: &[u8], name: &[u8]) -> Result<(
         let msg = fmt.text(n = 1100, "Cannot send {} to {}. The server is unavailable.", &who.name, server)
         return tell(p, c, "", msg.bytes())
     }
-    let dest = &config.BACKENDS[to].name
+    let dest = managed.route_name(to, server)
     let ok = if who.slot == config.NONE {
-        cluster.action("transfer.force", &who.name, dest)
+        cluster.action("transfer.force", &who.name, &dest)
     } else {
-        players.command_transfer(who.slot, to)
+        players.command_transfer(who.slot, to, &dest)
     }
-    let message = if ok { fmt.text(n = 128, "Sending {} to {}.", &who.name, dest) } else { fmt.text(n = 128, "Could not send {} to {}.", &who.name, dest) }
+    let message = if ok { fmt.text(n = 128, "Sending {} to {}.", &who.name, &dest) } else { fmt.text(n = 128, "Could not send {} to {}.", &who.name, &dest) }
     tell(p, c, "", message.bytes())
 }
 
@@ -161,28 +171,57 @@ fn server_command(p: &Player, c: &mut Link, args: &[u8]) -> Result<Command, Faul
     } else if let Some(player) = name {
         if words.next().is_some() { tell(p, c, "", "Use /server <server> <player>.")? } else { send_player(p, c, server, player)? }
     } else if let Some(to) = target(server) {
-        return Ok(Command.Move(to))
+        return Ok(Command.Move(to, managed.requested_id(to, server)))
     } else { servers(p, c)? }
     Ok(Command.Handled)
 }
 
-fn builtin(p: &Player, c: &mut Link, s: &[u8]) -> Result<Command, Fault> {
+fn player_permission_attempt(p: &Player, c: &mut Link, args: &[u8]) -> Result<(), Fault> {
+    let current = players.SLOTS[p.slot].backend
+    var response: [u8; >..] = []
+    let _ = permissions.command(&p.name, config.instance(current), args, &mut response)
+    if cluster.permission_response_revision() == permissions.revision() { tell(p, c, "", &response)? }
+    Ok(())
+}
+
+async fn player_permission(p: &Player, c: &mut Link, args: &[u8]) -> Result<(), Fault> {
+    if !cluster.permissions_enabled() || permissions.read_only(args) { return player_permission_attempt(p, c, args) }
+    for _ in 0..32 {
+        if !await cluster.permission_begin() { return tell(p, c, "", "Permission quorum unavailable.") }
+        let attempt = player_permission_attempt(p, c, args)
+        let rev = cluster.permission_response_revision()
+        let proposed = rev != permissions.revision()
+        let outcome = await cluster.permission_finish()
+        attempt?
+        if outcome == cluster.PermissionResult.Applied {
+            if proposed {
+                let message = fmt.text(n = 96, "Updated permissions at revision {}.", rev)
+                tell(p, c, "", message.bytes())?
+            }
+            return Ok(())
+        }
+        if outcome != cluster.PermissionResult.Retry {
+            return tell(p, c, "", "Could not confirm the permission change. Check the log before retrying.")
+        }
+        await timer.after(10.ms())
+    }
+    tell(p, c, "", "Concurrent permission changes. Retry the command.")
+}
+
+async fn builtin(p: &Player, c: &mut Link, s: &[u8]) -> Result<Command, Fault> {
     let line = str.trim(s)
     let cut = str.find(line, b' ').unwrap_or(line.len())
     let name = &line[0..cut]
     let args = str.trim(&line[cut..line.len()])
-    let current = players.SLOTS[p.slot].backend
     if str.eq_ignore_case(name, "server") {
         return server_command(p, c, args)
     } else if str.eq_ignore_case(name, "hub") || str.eq_ignore_case(name, "lobby") {
         var to = policy.hub()
         if to == config.NONE { to = config.route(p.listener, &p.host).unwrap_or(config.NONE) }
         if to == config.NONE { to = 0 }
-        return Ok(Command.Move(to))
+        return Ok(Command.Move(to, 0))
     } else if str.eq_ignore_case(name, "perms") {
-        var response: [u8; >..] = []
-        let _ = permissions.command(&p.name, &config.BACKENDS[current].name, args, &mut response)
-        tell(p, c, "", &response)?
+        (await player_permission(p, c, args))?
     } else if str.eq_ignore_case(name, "queue") {
         wait_line(p, c, args)?
     } else { return Ok(Command.Pass) }
@@ -194,7 +233,7 @@ async fn handle(p: &Player, c: &mut Link, command: bool, signed: bool, line: &[u
     // signatures belongs to the backend and can only be moderated.
     var kind = if command { script.Ask.BackendCommand } else { script.Ask.Chat }
     if command && !signed {
-        let decision = builtin(p, c, line)?
+        let decision = (await builtin(p, c, line))?
         match decision {
             Command.Pass => {}
             _ => return Ok(decision),
@@ -208,7 +247,7 @@ async fn handle(p: &Player, c: &mut Link, command: bool, signed: bool, line: &[u
         return Ok(Command.Handled)
     }
     if a.text.len() > 0 { tell(p, c, "", &a.text)? }
-    if a.backend != config.NONE { return Ok(Command.Move(a.backend)) }
+    if a.backend != config.NONE { return Ok(Command.Move(a.backend, a.generation)) }
     Ok(if a.handled || a.text.len() > 0 { Command.Handled } else { Command.Pass })
 }
 
@@ -225,8 +264,14 @@ fn actions(p: &Player, c: &mut Link, b: &mut Link, t: &mut translate.Route) -> R
                 disconnect(p, c, "", &data)?
                 return Ok(Flow.Close)
             }
-            players.Action.Move(to) => return Ok(Flow.Move(to, false)),
-            players.Action.CommandTransfer(to) => return Ok(Flow.Move(to, true)),
+            players.Action.Move(to, cause) => {
+                if data.len() > 0 && managed.destination(&data) != Some(to) { continue }
+                return Ok(Flow.Move(to, false, cause, managed.requested_id(to, &data)))
+            }
+            players.Action.CommandTransfer(to) => {
+                if data.len() > 0 && managed.destination(&data) != Some(to) { continue }
+                return Ok(Flow.Move(to, true, players.Cause.Command, managed.requested_id(to, &data)))
+            }
             players.Action.ToClient => link.queue(c, &data)?,
             players.Action.ToBackend(at) => {
                 if at == players.SLOTS[p.slot].backend { translate.queue(t, b, &data, false, translate.PLAY)? }

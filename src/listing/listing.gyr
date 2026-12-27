@@ -159,7 +159,7 @@ pub async fn serve(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, route
     if config.ON_STATUS && await script.status(q.listener, q.protocol, &q.host, &q.ip, q.backend, control.MAINTENANCE,
         players.count(config.NONE) + cluster.count(), policy.maximum(), body, trace) {
         if link.queue(c, mem.values(body)).is_err() { return }
-    } else if presentation.has_status() {
+    } else if presentation.has_status() || (config.PATH.len() == 0 && !config.DIRECT_BACKEND_STATUS) {
         if !local_status(q, c) { return }
     } else if !await upstream(q, c, body, routed, trace) {
         logger.failed(trace, "status", "no_eligible_backend", "Unavailable", "No server could answer the status request.")

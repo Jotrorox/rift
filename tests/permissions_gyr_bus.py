@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise permission snapshots over QUIC, leader writes and Raft recovery.
+"""Exercise permission snapshots over QUIC, follower writes and Raft recovery.
 
     python -m pip install aioquic==1.2.0
     python tests/permissions_gyr_bus.py --binary ./rift
@@ -93,25 +93,21 @@ async def elect(nodes, previous=""):
     return leader
 
 
-async def concurrent_grants(writer, peers, revision):
-    # The leader may commit the first proposal before the second arrives.
-    # Every acknowledged image must have its own revision in either case.
-    actions = [f"perms user {ID} permission set grant.{i}" for i in range(2)]
-    admin = console(writer)
-    results = await asyncio.gather(*(asyncio.to_thread(admin.request, line, None) for line in actions))
-    accepted = {i for i, reply in enumerate(results) if reply.get("ok")}
-    assert accepted, results
-    revision += len(accepted)
-    await committed(peers, revision)
-    for i, action in enumerate(actions):
-        if i not in accepted:
-            assert "one at a time" in results[i]["error"], results
-            writer.command(action)
-            revision += 1
-            await committed(peers, revision)
-    for n in peers:
-        for i in range(2):
-            assert n.command(f"perms check {ID} grant.{i}").endswith(" = true")
+async def concurrent_grants(peers, revision):
+    # Race several sockets per member through a checkpoint boundary.
+    # Every reply must name a distinct commit and every edit must survive.
+    keys = [f"grant.{i}" for i in range(72)]
+    for start in range(0, len(keys), 9):
+        actions = [f"perms user {ID} permission set {key}" for key in keys[start:start + 9]]
+        replies = await asyncio.gather(*(asyncio.to_thread(peers[i % len(peers)].command, line)
+                                         for i, line in enumerate(actions)))
+        assert set(replies) == {f"Updated permissions at revision {revision + i + 1}."
+                                for i in range(len(actions))}, replies
+        revision += len(actions)
+        await committed(peers, revision)
+    for node in peers:
+        rows = node.command(f"perms compiled {ID}")["entries"]
+        assert set(keys) <= {row["key"] for row in rows if row["v"]}
     return revision
 
 
@@ -138,7 +134,6 @@ async def raft(nodes, backend):
         await ready(node)
     leader = await elect(nodes)
     followers = [n for n in nodes if n is not leader]
-    assert "leader" in str(followers[0].command(f"perms user {ID} promote ranks", ok=False)).lower()
     assert "UUID" in str(leader.command("perms user Offline promote ranks", ok=False))
     blocked = Player(leader.game, "Denied", 774)
     assert blocked.kicked
@@ -148,8 +143,10 @@ async def raft(nodes, backend):
         assert not player.kicked and player.where() == "lobby"
         player.command("perms check Builder chat.read")
         assert b"do not have permission" in player.message()
-        result = leader.command(f"perms user {NAME} promote ranks")
-        assert "Queued permission revision 2" in result, result
+        await eventually(lambda: followers[0].command("cluster players"),
+                         lambda rows: any(row["name"] == NAME for row in rows))
+        result = followers[0].command(f"perms user {NAME} promote ranks")
+        assert "Updated permissions at revision 2" in result, result
         await committed(nodes, 2)
         assert leader.command("perms check Builder build.place").endswith(" = true")
         assert leader.command("perms compiled Builder")["uuid"] == offline(NAME).hex
@@ -162,19 +159,26 @@ async def raft(nodes, backend):
                 assert item == node.command(f"perms compiled {ID}")
         leader.command("reload")
         assert leader.command("perms")["revision"] == 2
-        old = leader.config.read_text()
-        leader.config.write_text(old.replace("chat.read", "chat.changed"))
-        leader.command("reload", ok=False)
-        leader.config.write_text(old)
-        assert leader.command("perms check Builder chat.read").endswith(" = true")
+        editor = followers[0]
+        old = editor.config.read_text()
+        editor.config.write_text(old.replace("chat.read", "chat.changed"))
+        editor.command("reload")
+        await committed(nodes, 3)
+        for node in nodes:
+            assert node.command(f"perms check {ID} chat.changed").endswith(" = true")
+            assert node.command(f"perms check {ID} chat.read").endswith(" = undefined")
+            assert node.command(f"perms check {ID} build.place").endswith(" = true")
+            assert node.command("perms")["changes"][-1]["actor"] == "system:config"
+        editor.command("reload")
+        assert editor.command("perms")["revision"] == 3
         # A LuckPerms input is available only at proposal time. Peers must
         # receive the parsed grants rather than rerunning the import.
         lp = leader.root / "grant.json"
         lp.write_text(json.dumps({"users": {ID: {"nodes": [{"key": "play.team"}]}}}))
-        result = leader.command("perms import grant.json")
-        assert "Queued permission revision 3" in result, result
+        result = followers[1].command("perms import grant.json")
+        assert "Updated permissions at revision 4" in result, result
         lp.unlink()
-        await committed(nodes, 3)
+        await committed(nodes, 4)
         for node in nodes:
             assert node.command(f"perms check {ID} play.team").endswith(" = true")
     finally:
@@ -182,9 +186,10 @@ async def raft(nodes, backend):
     original = leader.config.read_text()
     leader.stop()
     writer = await elect(followers, leader.name)
-    result = writer.command(f"perms user {ID} permission set build.delete false")
-    assert "Queued permission revision 4" in result, result
-    await committed(followers, 4)
+    via = next(n for n in followers if n is not writer)
+    result = via.command(f"perms user {ID} permission set build.delete false")
+    assert "Updated permissions at revision 5" in result, result
+    await committed(followers, 5)
     # Force a checkpoint while the original leader is down.
     for i in range(70):
         assert writer.command(f"cluster set marker rev-{i}")["queued"]
@@ -192,13 +197,14 @@ async def raft(nodes, backend):
             await eventually(lambda: writer.command("cluster get marker"), lambda s: s["value"] == f"rev-{i}")
     leader.start(original.replace("bootstrap = true", "bootstrap = false"))
     await ready(leader)
-    await committed(nodes, 4)
+    await committed(nodes, 5)
     for node in nodes:
+        assert node.command(f"perms check {ID} chat.changed").endswith(" = true")
         assert node.command(f"perms check {ID} build.delete").endswith(" = false")
         assert node.command(f"perms check {ID} build.place").endswith(" = true")
         assert node.command(f"perms check {ID} play.team").endswith(" = true")
     writer = await elect(nodes)
-    revision = await concurrent_grants(writer, nodes, 4)
+    revision = await concurrent_grants(nodes, 5)
     writer.command(f"perms user {ID} permission settemp grant.temporary true 4s")
     await committed(nodes, revision + 1)
     deadlines = set()

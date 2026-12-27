@@ -9,6 +9,19 @@ use players
 use str
 
 #[test]
+fn operator_read_scope_uses_parsed_operation() {
+    assert(perms_load("return {permissions={}}"))
+    assert(permissions.read_only("USER Alice permission check chat.read"))
+    assert(permissions.read_only("trace Alice chat.read"))
+    assert(permissions.read_only("bulk users value false delete --dry-run"))
+    assert(!permissions.read_only("bulk users value \"--dry-run\" delete"))
+    assert(!permissions.read_only("bulk users delete"))
+    assert(!permissions.read_only("user Alice permission set chat.read"))
+    assert(!permissions.read_only("sync"))
+    assert(!permissions.read_only("export grants.json"))
+}
+
+#[test]
 fn backend_inventory_fits_every_configured_server() {
     assert(perms_load("return {permissions={}}"))
     for i in 0..config.MAX_BACKENDS {

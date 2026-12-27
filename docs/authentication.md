@@ -53,7 +53,8 @@ can reject a login before the encryption exchange. Changing
 | `bungeecord` | Legacy hostname forwarding without a shared token. Restrict the backend to a trusted network. |
 | `off` | Default for offline tests. Online authentication requires a forwarding mode. |
 
-The Velocity and BungeeGuard modes require a secret of 1–1,024 bytes.
+The Velocity and BungeeGuard modes require a secret of 1–1,024 bytes
+without ASCII control characters. Omit any trailing newline.
 The default variable name is `RIFT_FORWARDING_SECRET`. BungeeGuard
 requires a UTF-8 token. Choose a long random value and give all
 participating servers the same value. To change an environment variable
@@ -80,12 +81,18 @@ a name. Keep offline deployments on a trusted network. The first offline
 backend can use a different UUID convention, but transfers must preserve
 the UUID already shown to the client.
 
-The test suite can direct session lookups to
-`RIFT_TEST_SESSION_URL=http://127.0.0.1:PORT/PATH`. This replaces the
-external identity check with a local test service and prints a startup
-warning. Leave the variable **unset** in a deployment. The standard tests
-use generated keys, an independent encrypted client and a synthetic
-session response. They do not contact a player's account.
+Player hooks, commands, context providers and remote login decisions require
+`authentication.online_mode = true`. For local development with synthetic
+users, `authentication.allow_offline_hooks = true` explicitly allows unverified
+names when every game listener binds to loopback. Keep that setting off
+behind a public relay. Route, handshake, status and HTTP callbacks work
+without a player identity.
+
+Only the `rift-session-test` executable built by `make session-test` can direct
+session lookups to `RIFT_TEST_SESSION_URL=http://127.0.0.1:PORT/PATH`.
+It prints a startup warning and uses the loopback verifier. Release builds
+reject this override. The standard tests use generated keys, an independent
+encrypted client and a synthetic session response.
 
 ## Signed chat
 

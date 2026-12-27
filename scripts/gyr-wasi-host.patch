@@ -1,0 +1,188 @@
+--- a/context.gyr
++++ b/context.gyr
+@@ -84,9 +84,9 @@
+ 
+ pub struct Context {
+     sockets: [P2Socket; >..], packets: [P2Packet; >..],
+-    http_messages: [HttpMessage; >..], http_fields: [HttpEntry; >..], http_groups: usize, http_pending: usize, http_request: usize,
++    http_messages: [HttpMessage; >..<], http_fields: [HttpEntry; >..<], http_groups: usize, http_pending: usize, http_request: usize,
+     args: [u8; >..], env: [u8; >..], argc: usize, envc: usize,
+-    fds: [Fd; 128], nodes: [Node; >..], entries: [Entry; >..], data: [u8; >..],
++    fds: [Fd; 128], nodes: [Node; >..<], entries: [Entry; >..], data: [u8; >..<],
+     storage: usize, io_limit: usize, io: usize, now: u64, exited: bool, code: u32, pub signal: u32,
+ }
+ 
+--- a/p2_files.gyr
++++ b/p2_files.gyr
+@@ -30,6 +30,7 @@
+     for h in p.handles {
+         if h.fd == fd && (h.kind == P2_DESCRIPTOR || h.kind == P2_DIRECTORY || h.kind == P2_INPUT || h.kind == P2_OUTPUT || h.kind == P2_TCP) { return }
+     }
++    host_release(fd)
+     c.fds[fd] = CLOSED
+ }
+ fn fs_type(k: u8) -> u8 {
+@@ -114,6 +115,7 @@
+         mem[a[1] + 1] = if str.eq(op, "get-flags") { h.flags as u8 } else { fs_type(c.nodes[ino].kind) }
+         return Ok(wasm.UNIT)
+     }
++    if HOST_FDS[h.fd].kind != 0 { return host_file(c, p, vm, i, op, a) }
+     if directory_stream { return directory_item(c, p, vm, i, a[1]) }
+     if str.ends_with(op, "-at") { return fs_at(c, p, vm, h, op, a) }
+     if str.eq(op, "read") { return fs_read(c, p, vm, h.fd, a) }
+@@ -342,6 +344,7 @@
+     args[j + 1] = names.len()
+     if link || rename {
+         let other = p.handles[p2_handle(p, a[j + 2], P2_DESCRIPTOR)?]
++        if HOST_FDS[other.fd].kind != 0 { return fs_err(m, a[j + 5], 1, DENIED) }
+         args[j + 2] = other.fd
+         args[j + 3] = names.len()
+         lift_text(c, p, m, a[j + 3], a[j + 4], &mut names)?
+--- a/p2_http.gyr
++++ b/p2_http.gyr
+@@ -175,14 +175,17 @@
+ }
+ fn http_node(c: &mut Context, body: &[u8]) -> Result<usize, wasm.Error> {
+     ensure(c)
+-    if c.nodes.len() >= MAX_NODES { return Err(wasm.Error.Limit) }
+-    let ino = c.nodes.len()
++    // Reuse a released body slot even if an open file or retained
++    // response prevents trimming the end of the inode table.
++    var ino = c.nodes.len()
++    for j in 3..c.nodes.len() { if c.nodes[j].kind == 0 { ino = j; break } }
++    if ino >= MAX_NODES { return Err(wasm.Error.Limit) }
+     let data = http_store(c, body)?
+     var n = node(FILE, c.now)
+     n.base = data.start
+     n.capacity = body.len()
+     n.len = body.len()
+-    c.nodes.push(n)
++    if ino == c.nodes.len() { c.nodes.push(n) } else { c.nodes[ino] = n }
+     Ok(ino)
+ }
+ 
+@@ -466,7 +469,26 @@
+     for i, r in c.http_messages {
+         if !r.available { continue }
+         if str.eq(method, part(&c.data, r.custom)) && str.eq_ignore_case(scheme, part(&c.data, r.other)) &&
+-            str.eq_ignore_case(authority, part(&c.data, r.authority)) && str.eq(path, part(&c.data, r.path)) { return Ok(i) }
++            str.eq_ignore_case(authority, part(&c.data, r.authority)) && str.eq(path, part(&c.data, r.path)) {
++            return reserve_provider(c, i)
++        }
++    }
++    if HOST_NETWORK && method.len() <= 16 && authority.len() <= 264 && path.len() <= 2048 &&
++        (str.eq(scheme, "http") || str.eq(scheme, "https")) {
++        // Copy request fields before growing the context's own HTTP arena.
++        var verb: [u8; ..16] = []
++        var host: [u8; ..264] = []
++        var target: [u8; ..2048] = []
++        verb.extend(method)
++        host.extend(authority)
++        target.extend(path)
++        let secure = str.eq(scheme, "https")
++        let empty: [HttpField; ..1] = []
++        http_response(c, &HttpResponse { method: &verb, scheme: if secure { "https" } else { "http" },
++            authority: &host, path: &target, headers: &empty, trailers: &empty, status: 200, body: "" })?
++        let id = c.http_messages.len() - 1
++        c.http_messages[id].provider = Some(0xffffffff)
++        return Ok(id)
+     }
+     Ok(NONE)
+ }
+@@ -478,7 +500,7 @@
+     let req = p.handles[slot].fd
+     let msg = c.http_messages[req]
+     http_release(p, slot)?
+-    let id = http_destination(c, &msg)?
++    let id = if msg.aborted { NONE } else { http_destination(c, &msg)? }
+     zero(m, a[3], 40)
+     if id == NONE || msg.aborted {
+         m[a[3]] = 1
+--- a/p2_sockets.gyr
++++ b/p2_sockets.gyr
+@@ -72,10 +72,15 @@
+ 
+ fn new_socket(c: &mut Context, p: &mut Preview, kind: u8, family: usize) -> Result<wasm.Value, wasm.Error> {
+     if family > 1 { return Err(wasm.Error.Host) }
+-    if c.sockets.len() >= MAX_NODES { return Err(wasm.Error.Limit) }
++    var slot = c.sockets.len()
++    if HOST_NETWORK {
++        for j, socket in c.sockets { if socket.kind == 0 { slot = j; break } }
++    }
++    if slot >= MAX_NODES { return Err(wasm.Error.Limit) }
+     let value = p2_resource(p, kind, NONE, 0)?
+-    p.handles[value.bits as usize - 1].extra = c.sockets.len()
+-    c.sockets.push(P2Socket { kind: kind, family: family, state: SOCK_UNBOUND, port: 0, wildcard: false, remote: 0, pending: [], backlog: 16, opts: [0, 7200000000000, 75000000000, 9, 64, 65536, 65536] })
++    p.handles[value.bits as usize - 1].extra = slot
++    let fresh = P2Socket { kind: kind, family: family, state: SOCK_UNBOUND, port: 0, wildcard: false, remote: 0, pending: [], backlog: 16, opts: [0, 7200000000000, 75000000000, 9, 64, 65536, 65536] }
++    if slot == c.sockets.len() { c.sockets.push(fresh) } else { c.sockets[slot] = fresh }
+     Ok(value)
+ }
+ fn local_port(c: &Context, kind: u8, family: usize, port: usize) -> usize {
+@@ -114,6 +119,7 @@
+     1
+ }
+ fn p2_dns(c: &mut Context, p: &mut Preview, m: &mut [u8], op: &[u8], a: &[usize; 16]) -> Result<wasm.Value, wasm.Error> {
++    if HOST_NETWORK { return host_dns(c, p, m, op, a) }
+     if str.eq(op, "resolve-addresses") {
+         _ = p2_handle(p, a[0], P2_NET)?
+         var buf: [u8; >..] = []
+@@ -163,6 +169,7 @@
+             if child.kind == P2_POLL && child.fd == a[0] { return Err(wasm.Error.Host) }
+             if h.kind == P2_UDP && (child.kind == P2_DGRAM_IN || child.kind == P2_DGRAM_OUT) && child.extra == id { return Err(wasm.Error.Host) }
+         }
++        host_drop_socket(h)
+         p.handles[i].kind = 0
+         if h.kind == P2_TCP || h.kind == P2_UDP {
+             c.sockets[id].kind = 0
+@@ -174,10 +181,12 @@
+     let op = sock_method(name)
+     if str.eq(op, "subscribe") { return p2_resource(p, P2_POLL, a[0], 0) }
+     if kind == P2_RESOLVE { return p2_dns(c, p, m, op, a) }
++    if HOST_NETWORK && (input || output) { return host_datagram(c, p, vm, i, op, a) }
+     if input || output { return udp_transfer(c, p, vm, i, op, a) }
+     let s = c.sockets[id]
+     if str.eq(op, "address-family") { return Ok(wasm.i32_value(s.family as i32)) }
+     if str.eq(op, "is-listening") { return Ok(wasm.i32_value(if s.state == ACCEPTING { 1 } else { 0 })) }
++    if HOST_NETWORK { return host_socket(c, p, m, i, op, a) }
+     if str.eq(op, "start-bind") || str.eq(op, "start-connect") {
+         _ = p2_handle(p, a[1], P2_NET)?
+         let dst = a[14]
+@@ -301,7 +310,14 @@
+         if (h.kind == P2_DGRAM_IN || h.kind == P2_DGRAM_OUT) && h.extra == id { return p2_fail(m, dst, 4, 6) }
+     }
+     if a[1] > 1 { return Err(wasm.Error.Host) }
+-    if a[1] == 1 {
++    if HOST_NETWORK {
++        HOST_PEERS[id] = EMPTY_ADDR
++        if a[1] == 1 {
++            let addr = match host_address(a, s.family) { Some(v) => v, None => return p2_fail(m, dst, 4, 3) }
++            if addr.port == 0 { return p2_fail(m, dst, 4, 3) }
++            HOST_PEERS[id] = addr
++        }
++    } else if a[1] == 1 {
+         let addr = parse_address(a, s.family)
+         if addr == 1 { return p2_fail(m, dst, 4, 1) }
+         if addr != 0 || a[3] == 0 { return p2_fail(m, dst, 4, 3) }
+--- a/p2_stream.gyr
++++ b/p2_stream.gyr
+@@ -20,6 +20,7 @@
+ }
+ 
+ fn p2_poll(c: &mut Context, p: &mut Preview, vm: &mut wasm.VM, name: &[u8], a: &[usize; 16]) -> Result<wasm.Value, wasm.Error> {
++    if HOST_NETWORK { return host_poll(c, p, vm, name, a) }
+     if !str.eq(name, "poll") {
+         let slot = p2_handle(p, a[0], P2_POLL)?
+         let t = p.handles[slot].pos
+@@ -97,6 +98,11 @@
+     let ino = c.fds[h.fd].ino
+     let node = c.nodes[ino]
+     if node.shutdown & (if input { 1 } else { 2 }) != 0 { return stream_failure(p, mem, out, wide, true) }
++    if HOST_FDS[h.fd].kind != 0 { return host_stream(c, p, vm, slot, name, a) }
++    if splice {
++        let source_fd = p.handles[p2_handle(p, a[1], P2_INPUT)?].fd
++        if source_fd < MAX_FDS && HOST_FDS[source_fd].kind != 0 { return host_stream(c, p, vm, slot, name, a) }
++    }
+     if input {
+         let off = stream_offset(c, &h)
+         let n = a[1].min(node.len - off.min(node.len))

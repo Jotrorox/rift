@@ -95,7 +95,7 @@ fn ping(m: &mut lua.VM, rt: &Runtime, i: usize) -> Result<Invocation, lua.Error>
     put(m, ctx, "host", &q.host)?
     put(m, ctx, "hostname", config.trim_host(&q.host))?
     put(m, ctx, "peer_ip", &q.ip)?
-    if s.target < config.NBACKENDS { put(m, ctx, "backend", &config.BACKENDS[s.target].name)? }
+    if s.target < config.NBACKENDS { put(m, ctx, "backend", config.instance(s.target))? }
     lua.set_field(m, ctx, "protocol", HostValue.Integer(q.protocol as i64))?
     lua.set_field(m, ctx, "online", HostValue.Integer(presentation.visible_count(PINGS[i].online) as i64))?
     lua.set_field(m, ctx, "max_players", HostValue.Integer(PINGS[i].maximum as i64))?
@@ -136,7 +136,7 @@ pub async fn status(listener: usize, protocol: i32, host: &[u8], ip: &[u8], back
     if !decided && plugins.enabled(ipc.STATUS) {
         if ASKS[i].a.failed { PATCH[i] = presentation.NO_OVERRIDE }
         let ctx = plugins.Context {
-            kind: ipc.STATUS, slot: config.NONE, listener: listener, protocol: protocol, target: backend,
+            kind: ipc.STATUS, details: plugins.NO_DETAILS, slot: config.NONE, listener: listener, protocol: protocol, target: backend,
             name: "", uuid: "", ip: ip, host: host, line: "",
         }
         decided = await plugins.status(&ctx, &PINGS[i], &mut PATCH[i])
@@ -178,7 +178,7 @@ pub async fn suggest(slot: usize, input: &[u8], result: &mut config.Suggestions)
     let i = await query_slot(revision)
     if i >= QUERIES { return true }
     let p = &players.SLOTS[slot]
-    let q = Question { ask: Ask.Suggest, listener: p.listener, protocol: p.protocol, host: p.host, ip: p.peer, name: p.name, uuid: auth.dashed(&p.uuid) }
+    let q = Question { ask: Ask.Suggest, details: plugins.NO_DETAILS, listener: p.listener, protocol: p.protocol, host: p.host, ip: p.peer, name: p.name, uuid: auth.dashed(&p.uuid) }
     let guard = Reservation { slot: i }
     WORDS[i].values.clear()
     submit(i, q, slot, config.NONE, line)
@@ -186,7 +186,7 @@ pub async fn suggest(slot: usize, input: &[u8], result: &mut config.Suggestions)
     if config.REVISION != revision { close(guard); return true }
     if ASKS[i].a.handled { result.values = WORDS[i].values } else if !ASKS[i].a.failed && plugins.enabled(ipc.SUGGEST) {
         let ctx = plugins.Context {
-            kind: ipc.SUGGEST, slot: slot, listener: q.listener, protocol: q.protocol, target: config.NONE,
+            kind: ipc.SUGGEST, details: plugins.NO_DETAILS, slot: slot, listener: q.listener, protocol: q.protocol, target: config.NONE,
             name: &q.name, uuid: &q.uuid, ip: &q.ip, host: &q.host, line: line,
         }
         await plugins.suggest(&ctx, result)

@@ -11,6 +11,7 @@ import tempfile
 import threading
 
 from admin_gyr import EXECUTOR, OBSERVER, WEB, configuration, run
+from admin_parity import HTTP, ROTATED, SUPERVISOR, USER, source as operator_source
 from bus_gyr import network
 from cluster_configuration import applied, source
 from managed_groups import configs, wait_count, wait_for_slots
@@ -92,9 +93,46 @@ def access(binary):
             permissions={"read","servers","console","logs","audit","transfer","drain","backups","files"}''')
         source = source.replace("operators = {", 'operators = { trace={token_env="RIFT_EXECUTOR",permissions={"logs"}},')
         source = source.replace('public = "lobby"', 'public = {["*"]="red", ["blue.test"]="blue"}')
-        with run(binary, root, source) as proxy:
+        with run(binary, root, source) as proxy, ExitStack() as visitors:
+            for name, host in (("GuestOne", "localhost"), ("GuestTwo", "blue.test")):
+                player = visitors.enter_context(closing(Player(proxy.ports["listening"], name, 774, host)))
+                assert not player.kicked, player.kicked
+            assert {p["name"]: p["server"] for p in proxy.http("/api/players")["players"]} == {
+                "GuestOne": "red", "GuestTwo": "blue"}
+            matches = proxy.http("/api/players?q=gUeSt&limit=1", OBSERVER)
+            assert [row["name"] for row in matches["players"]] == ["GuestOne"] and "next_offset" not in matches
+            assert proxy.http("/api/players?q=blue", OBSERVER) == {"players": []}
+            assert proxy.http("/api/players?q=guest&offset=1", OBSERVER) == {"players": []}
+            for query in ("q=a&q=b", "q=%ff", "q=" + "a" * 97):
+                proxy.http("/api/players?" + query, OBSERVER, expected=400)
             exercise("access", proxy.ports["web"], viewer=OBSERVER, logs=EXECUTOR)
             assert proxy.command("plugins status guard")["restarts"] == 1
+
+
+def parity(binary):
+    with tempfile.TemporaryDirectory() as directory, run(binary, Path(directory), operator_source()) as proxy:
+        changes = [
+            {"op": "create_group", "name": "staff", "weight": 4},
+            {"op": "create_group", "name": "senior", "weight": 10},
+            {"op": "set_track", "name": "ranks", "groups": ["default", "staff", "senior"]},
+        ]
+        for subject, node in [
+            ({"group": "default"}, {"kind": "permission", "key": "example.*", "value": False}),
+            ({"group": "staff"}, {"kind": "inherit", "group": "default", "value": True}),
+            ({"group": "staff"}, {"kind": "permission", "key": "example.use", "value": True,
+                                  "contexts": {"server": "lobby"}}),
+            ({"group": "staff"}, {"kind": "meta", "key": "color", "value": "blue"}),
+            ({"group": "senior"}, {"kind": "inherit", "group": "staff", "value": True}),
+            ({"user": USER}, {"kind": "inherit", "group": "senior", "value": True}),
+        ]:
+            changes.append({"op": "set_node", "subject": subject, "node": node})
+        proxy.http("/api/perms/apply", method="POST", body=json.dumps({"change": {"op": "batch", "changes": changes}}))
+        assert proxy.save(proxy.source + "-- dashboard test\n", proxy.cli("config")["revision"])["applied"]
+        exercise("parity", proxy.ports["web"], status=proxy.ports["status"], reader=ROTATED,
+                 editor=EXECUTOR, deployer=SUPERVISOR, extension=HTTP)
+        proxy.path.write_text(proxy.source.replace("  web = {", "  web = {api=false,"))
+        assert proxy.command("reload")["ok"]
+        exercise("extensionOnly", proxy.ports["web"], extension=HTTP)
 
 
 def services(binary):
@@ -163,7 +201,7 @@ def backups(binary):
 
 
 if __name__ == "__main__":
-    suites = (basic, access, cluster, services, backups)
+    suites = (basic, parity, access, cluster, services, backups)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("rift"))
     parser.add_argument("--only", choices=[f.__name__ for f in suites])

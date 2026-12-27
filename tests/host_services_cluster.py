@@ -154,8 +154,7 @@ async def test(nodes, server):
     await ready(nodes[0])
     first = await active(nodes)
     nonleader = next(n for n in nodes if n is not first)
-    assert nonleader.command("plugins run permedit") == "denied"
-    assert first.command("plugins run permedit") == "queued/2"
+    assert nonleader.command("plugins run permedit") == "queued/2"
     for node in nodes:
         state = await eventually(lambda n=node: n.command("perms"), lambda p: p["revision"] == 2)
         assert state["changes"][-1]["actor"] == "lua:operator:admin"

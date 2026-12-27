@@ -6,10 +6,11 @@ the player list that opens with Tab in a game. Both settings live in
 
 ## Multiplayer menu
 
-Without `server_list`, Rift asks the routed backend for its status. An
-optional `status_cache = { ttl_ms = 1000 }` reuses backend replies. Adding
-`server_list` makes the proxy answer locally, even when the backend is down.
-This also bypasses the backend status cache.
+Rift answers locally by default, even when the backend is down. Customize
+the local reply with `server_list`. Set `server_list = false` to ask the
+routed backend instead. In that mode `status_cache = { ttl_ms = 1000 }`
+reuses backend replies. In the two-address command, use `--backend-status`
+for passthrough.
 
 ```lua
 rift.config.server_list = {
@@ -116,8 +117,11 @@ header and footer, it suppresses replacements from backends.
 With `players = "network"`, Rift adds players from other backends, including
 cluster peers. The UUID prevents duplicates when the backend already lists
 someone. Rift keeps the backend's game mode, latency and listed state for
-entries the backend owns. Extra entries can include the player's profile
-properties when available locally. Peer summaries carry a name and UUID.
+entries the backend owns. For other entries, the session's peer supplies
+the tab order, prefix, suffix, group and authenticated profile properties.
+This preserves signatures for skins and capes. An offline login has no
+authenticated properties. Visibility checks apply before Rift adds an
+entry or counts it in a header.
 
 With `players = "group"`, only other instances of the viewer's service group
 contribute entries. A viewer on a static backend sees the backend's own list.
@@ -146,7 +150,8 @@ same server, the backend still controls which players it lists.
 
 A script can override one player's header, footer or both. Unset fields
 inherit from the configuration. The override follows the player between
-servers until cleared or disconnected.
+servers until cleared or disconnected. Enable [player hooks](lua.md#hooks)
+to register the following commands.
 
 ```lua
 rift.command("score", function(p)

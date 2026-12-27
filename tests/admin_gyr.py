@@ -30,6 +30,7 @@ VARIABLES = {
 
 def configuration(lobby=25566, games=25567, extra=""):
     return f"""return {{
+  authentication = {{allow_offline_hooks = true}},
   listeners = {{ public = "127.0.0.1:0" }},
   backends = {{ lobby = "127.0.0.1:{lobby}", games = "127.0.0.1:{games}" }},
   routes = {{ public = "lobby" }},
@@ -617,7 +618,7 @@ def players(binary, root):
     try:
         source = configuration(lobby.port, games.port).replace("return {", """return {
           limits = { max_players = 1 },
-          status_cache = { ttl_ms = 30000 },
+          server_list = false, status_cache = { ttl_ms = 30000 },
           permissions = { access = { games = { permission = "games.enter" } } },
         """)
         with run(binary, root, source) as p:

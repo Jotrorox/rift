@@ -110,6 +110,7 @@ fn observer(m: &mut lua.VM, source: Source) -> Result<Invocation, lua.Error> {
             Ok(Invocation.Chain(MESSAGE, t))
         }
         Source.Screen => {
+            presentation.process_draw(m)
             if !presentation.pending() { return Ok(Invocation.Pass) }
             let owner = presentation.event_owner()
             let (t, menu) = presentation.receive(m)?
@@ -180,5 +181,5 @@ async fn poll(m: &mut lua.VM, rt: &mut Runtime) -> bool {
         }
         if PUBLISH_WAITER != 0 { event.wake_set(PUBLISH_WAITER); return true }
     }
-    sessions || bus.pending() || presentation.pending() || plugins.extension_pending() || config.notices() || permission_work()
+    sessions || bus.pending() || presentation.pending() || presentation.draw_pending() || plugins.extension_pending() || config.notices() || permission_work()
 }

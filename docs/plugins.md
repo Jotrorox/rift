@@ -7,12 +7,33 @@ Choose how each plugin runs in `rift.lua`.
 * A WebAssembly component runs in a separate `rift-component` process.
   Install the runner next to `rift` when using WebAssembly.
 * A [trusted LuaJIT plugin](plugins-lua.md) runs in its own LuaJIT 2.1
-  process. Only this option requires an installed LuaJIT executable.
+  process. Releases include the `rift-luajit` executable.
   Trusted plugins can perform ordinary OS and file operations.
 
 The two persistent runtimes share the same supervisor, per-plugin store,
 operator commands, [recovery policies](#operations-and-recovery) and
 [capability settings](#filesystem-environment-and-network).
+
+## Player identity
+
+Player commands and the hooks `login`, `initial-server`, `before-transfer`,
+`command`, `suggest`, `join`, `after-transfer`, `disconnect`, `chat` and
+`kick` require `authentication.online_mode = true`. Configure forwarding
+as in the [online example](../examples/online.lua). A persistent plugin
+with an empty hook list also requires online mode. Rift rejects an invalid
+registration without retrying it. A rejected reload leaves the previous
+plugin running.
+
+Without online mode, register non-player hooks explicitly. Route, status,
+HTTP, timers, messages and events remain available. Both `rift check`
+and `rift check --strict` warn when persistent plugins are configured
+offline. Changing online mode requires a proxy restart, which also
+reinitializes every persistent plugin.
+
+For local tests only, set `authentication = {allow_offline_hooks = true}`.
+All game listeners must be on loopback. This allows unverified identities
+to reach player hooks and commands. The local examples below use this
+setting. Changing it on reload replaces persistent plugin processes.
 
 ## Guest SDKs
 
@@ -51,6 +72,7 @@ local welcome = rift.plugin("welcome")
 welcome.enable(settings.greeting)
 
 return {
+    authentication = { allow_offline_hooks = true },
     listeners = { public = "127.0.0.1:25565" },
     backends = { lobby = "127.0.0.1:25566" },
     routes = { public = "lobby" },
@@ -136,6 +158,7 @@ names and traps on nine-character names. Use it only on a test deployment.
 
 ```lua
 return {
+    authentication = { allow_offline_hooks = true },
     listeners = { public = "127.0.0.1:25565" },
     backends = { lobby = "127.0.0.1:25566" },
     routes = { public = "lobby" },
@@ -180,10 +203,12 @@ A table accepts the following keys.
 | `version` | Optional label of up to 64 ASCII letters, digits or `-._+` used in inventory and events |
 | `config_json` | A UTF-8 JSON string passed to `init`, up to 16 KiB, default `"{}"` |
 | `http` | Expose the guest’s explicitly registered HTTP hook to authorized operators. Defaults to `false` |
-| `background` | Start a separate process to run this component’s background jobs. Defaults to `false` |
+| `background` | `false` by default. Set `true` for one worker or choose [worker count and queue capacity](#background-jobs) in a table |
+| `cluster` | Set `true` or `"aware"` when the plugin supports a separate instance on each peer. The default is `false` |
 | `allow` | Optional list of exact `interface.function` import names. Omitting it enables the default set. An empty table permits none |
 | `env` | Array of up to 16 environment variable names to pass through the plugin API |
-| `network` | Array of up to 16 exact HTTP method and URL pairs |
+| `network` | Up to 16 exact HTTP method and URL pairs, or `true` for unrestricted host access |
+| `filesystem` | Up to 16 live [WASI directory grants](#filesystem-environment-and-network). Empty by default |
 | `hot_reload` | With `true`, send settings-only changes to `reload` on a running primary. Incompatible with `background` |
 | `restart` | `"never"` (default), `"on-failure"` or `"always"` |
 | `restart_ms`, `restart_max_ms`, `restart_reset_ms` | Initial delay, maximum delay and stable run duration before resetting the delay. Defaults are 1000, 60000 and 60000 ms. Each accepts 1–600000 ms |
@@ -206,8 +231,16 @@ them, list every import the component uses, including its ordinary imports.
 The two directory imports also require explicit grants. Grant only the
 capabilities the installed plugin needs.
 
+When clustering is enabled, Rift warns about each persistent plugin
+that has no cluster awareness declaration. The inventory includes
+`cluster_warning`. Declaring awareness clears the warning. It does
+not change placement. Use leader timers or leases when only one peer
+should perform an action.
+
 ## Filesystem, environment and network
 
+Run `rift check` to review each persistent plugin's runtime and grants.
+The report omits local paths, route URLs and environment values.
 The default Wasm environment is empty and has no filesystem preopens.
 To expose files, create a regular `plugins/NAME` directory under the
 configuration directory. Put settings in its `config` subdirectory.
@@ -247,27 +280,58 @@ files = {
   Host, connection and framing headers are controlled by Rift. Only an
   active instance can send a request. The caller's deadline still applies.
 
+### Live host access
+
+A Wasm component can opt into live WASI preopens. For example,
+`filesystem = {"data", "/srv/rift/uploads"}` makes both directories
+available to the primary and every worker. Choose each grant carefully.
+
+| Grant | WASI path | Access |
+| --- | --- | --- |
+| `"data"` | `/data` | Read and write the plugin's own data directory directly, replacing its snapshot |
+| `"host"` | `/host` | Read the entire Rift configuration directory, including any secrets and other plugins' files |
+| An existing absolute directory | The supplied path | Read and write this directory and its descendants. It must stay outside the plugin installation and cannot contain the configuration root |
+
+Live preopens reflect concurrent changes. They permit reads during
+initialization and writes only after activation. Writes are immediately
+visible and cannot be rolled back if a later call fails. Avoid sharing a
+writable directory with untrusted processes. Rift rejects parent traversal
+and symbolic links under a preopen.
+
+`network = true` allows arbitrary HTTP and HTTPS destinations through
+the request API. For Wasm it also enables real WASI DNS, TCP and UDP
+sockets, including listening for incoming connections. This exposes
+private services reachable from the proxy. Use exact routes when a
+plugin needs only a few HTTP operations. The default WASI socket
+environment stays isolated from the host network.
+
 Files and environment variables stay local to each peer. Use the private
 store for small values that need replication.
 
 ## Component lifecycle and services
 
 Each component has one persistent primary process and can opt into a
-second process for background jobs. Both run `rift-component` with a
-cleared environment and private pipes. The runner serializes calls to each
+pool of background processes. Each runs `rift-component` with a cleared
+environment and private pipes. The runner serializes calls to each
 instance. A Wasm invocation has at most five million instructions and 128
 host callbacks. Its default execution budget is 500 ms. The proxy allows
 five seconds for initialization and one second per subsequent exchange
 by default. A deployment with distributed configuration or durable cluster
 storage allows at least 5.5 seconds by default for replicated operations.
 
-A shared queue has 64 slots. Player calls wait up to one second by default.
-Status and completion queries have a 250 ms queue deadline. Set
+Each persistent plugin can queue 1024 calls in addition to its active
+callback and deferred decisions. A full queue drops observers and applies
+`on_timeout` immediately to player decisions. Other plugins continue
+accepting work. Each plugin reserves additional space for menu close
+notifications from up to 256 open screens. Player calls wait up to one
+second by default. Status and completion queries have a 250 ms deadline.
+A call's deadline includes the time spent waiting in its queue. Set
 `deadlines = {login = 1500, command = 500, work = 3000}` to override
 individual limits. The keys `route`, `login`, `initial_server`,
 `before_transfer`, `chat`, `command`, `kick`, `status`, `suggest`, `reload`
-and `shutdown` accept 1–10000 ms. The keys `http`, `init` and `work` accept
-1–60000 ms. The proxy checks player, server and UI arguments before acting
+and `shutdown` accept 1–10000 ms. The keys `http` and `init` accept
+1–60000 ms. The `work` deadline accepts 1–300000 ms and defaults to
+30000 ms. The proxy checks player, server and UI arguments before acting
 on them.
 
 The guest's `init` returns the commands and hooks to register. Register
@@ -283,6 +347,10 @@ Chat, kick, HTTP and generic events require explicit registration.
 | Background notifications | `message`, `timer`, `event` |
 | Background jobs | `work-init`, `work`, `job-done` |
 | Lifecycle | `init`, `reload`, `shutdown` |
+
+Join, after-transfer and disconnect callbacks receive a snapshot of the
+session in their plugin's queue. The player's session can continue or
+close while a plugin handles the notification.
 
 A component command or alias starts with a lowercase ASCII letter or digit
 and can also contain hyphens and underscores. Each name is at most 32 bytes.
@@ -342,9 +410,9 @@ contract. See [text conversion](text.md) for MiniMessage output.
 
 Only an active primary can edit permissions or manage servers. Permission
 changes use the [configured permission store](permissions.md) and identify
-the component in the audit log. Send edits to the leader when permissions
-are replicated. In that mode, a successful write means the leader queued
-the edit. Wait for the new revision before relying on its effects.
+the component in the audit log. Any serving proxy can submit a replicated
+edit. The component receives a successful result after local application.
+Check the change log before retrying a request with an uncertain outcome.
 The JSON `servers.control` interface accepts specific
 [operations and arguments](plugins-c.md#managed-servers). A write through
 `control` also requires the corresponding direct action grant.
@@ -378,6 +446,12 @@ joined identities and connection details, including the `visible-to` node
 for hidden players. Check that node before sharing a name with another
 player. `players.get` and `players.list` include authenticated profile
 properties with their optional signatures. Offline profiles have none.
+
+The directory includes online players on connected peers. The session
+owner renders messages, titles, bars, tab headers, menus and dialogs in
+the client's protocol. Menu and dialog events return to the component
+that opened the screen, even if the session owner has no copy of that
+component. Restarting a component retires the screens it opened.
 
 Use `players.lookup` with a name or UUID for a remembered player, including
 one who has left. `players.search` takes a case-insensitive name prefix
@@ -435,18 +509,21 @@ work that can finish after the current hook returns. Include
 Rift runs `work-init` with the same configuration JSON during startup,
 validation and component restart. A failed initialization rejects startup.
 
-The primary calls `background.run(bytes)` to submit up to 16 KiB of binary
-data. A successful submission returns a handle scoped to that component.
-The background instance processes jobs in submission order with `work`.
-The primary receives the handle and the result through `job-done`,
-serialized with other callbacks. Output can be up to 16 KiB, including
-an application error. Both instances have the same per-call limits.
+Set `background = {workers = 4, capacity = 128}` to run a pool. Choose
+1–16 processes and 1–1024 waiting jobs. The defaults are one process
+and 1024 waiting jobs. Each worker may run one additional job. Completed
+results wait separately for the primary to process them. A backlog of
+1024 results pauses workers until the primary catches up. A full
+queue, a disabled pool or a pool with no running workers returns an
+error to the submitter. Each outstanding payload consumes memory, so
+choose a lower capacity for large jobs.
 
-The queue accepts up to eight outstanding jobs per component, including
-results waiting for `job-done`. Jobs use the shared observer slots, leaving
-at least half the request queue for commands, decisions and other calls
-with a waiting client. A full queue or a disabled or stopped worker returns
-an error to the submitter.
+The primary calls `background.run(bytes)` with up to 4 MiB of binary
+data. A successful submission returns a handle scoped to that component.
+Workers pick up queued jobs in submission order and call `work`. Jobs
+can finish out of order when several workers run. The primary receives
+the handle and the result through `job-done`, serialized with other
+callbacks. Output can be up to 4 MiB, including an application error.
 
 Workers have separate memory. A worker can check `background.is-worker()`
 and use permitted logging, metadata, text conversion and permission
@@ -454,12 +531,14 @@ queries. Active jobs can use the owner's private store and authorized
 network and bus requests. Player actions, permission edits, subscriptions,
 timers and further job submissions belong to the primary.
 
-A trap or missed deadline stops the worker and returns errors for
-outstanding work. With `restart = "never"`, the primary continues serving
-callbacks. Use `plugins restart NAME` to recover both instances. When
-automatic recovery is enabled the supervisor restarts the pair. An
-unchanged plugin keeps its worker and pending jobs on reload. A replacement
-discards pending work and cannot receive old completions.
+A trap or missed deadline stops the affected worker and reports an error
+for its current job. Other workers continue. Accepted jobs keep their
+place in the queue while a worker is restarting. If every worker stops
+and no retries remain, the primary receives errors for the queued jobs
+and continues serving other callbacks. With `restart = "never"`,
+use `plugins restart NAME` to restart the primary and pool. An unchanged
+plugin keeps its workers and pending jobs on reload. A replacement discards
+pending work and cannot receive old completions.
 
 The [job fixture](../components/tests/jobs.wasm) illustrates the callback
 sequence. For a test deployment, give it `http = true`, `background = true`
@@ -475,7 +554,9 @@ The primary can call `background.defer()` once during `login`,
 `initial-server`, `before-transfer`, `chat`, a player's `command`, or
 `kick`. Keep the ticket and return a valid decision such as `continue`.
 Rift ignores that return value while the ticket is outstanding. Each
-component may hold eight tickets. Timers work with or without a job worker.
+component may hold up to 4096 tickets. Timers work with or without a job
+worker. A timeout, restart, replacement or shutdown invalidates the ticket.
+Reloads that keep the same plugin instance preserve its pending decisions.
 
 Call `background.resolve(ticket, decision)` on the same primary, for
 example from `timer` or `job-done`. If submitting a job fails, resolve
@@ -545,9 +626,16 @@ The lifecycle feed `rift.events.plugins` reports `started`, `reloaded`,
 carries `plugin`, `version` and `restarts`. A request includes the actor and
 a failure includes the reason.
 
+The Prometheus endpoint reports `rift_plugin_up` and
+`rift_plugin_restarts_total` by plugin. Inspect `rift_plugin_calls_total`
+by plugin, hook and outcome. Waited calls report `ok`, `error` or
+`timeout`. Observer admission reports `queued` or `dropped`. The
+`rift_plugin_call_seconds` histogram includes queue and deferred decision
+time for waited calls and measures `work` and `job-done` separately.
+
 ## Test and regenerate the fixtures
 
-Run the tests with the built executables together. Both checked-in
+Run the tests with the built executables together. All checked-in
 components are ready to use and need no SDK or external WebAssembly runtime.
 
 ```sh
@@ -560,8 +648,9 @@ For a quick check on any supported host, pass `--smoke` to the second
 command. It starts the worker, checks a status response and login decisions,
 runs a command and shuts the proxy down through the operator API.
 
-After changing the [guard](../components/tests/guard.wat) or
-[job](../components/tests/jobs.wat) fixture, regenerate both binaries with
+After changing the [guard](../components/tests/guard.wat),
+[job](../components/tests/jobs.wat) or [host](../components/tests/host.wat)
+fixture, regenerate the binaries with
 `wasm-tools` from the repository root.
 
 ```sh
@@ -577,7 +666,8 @@ world networked {
 WIT
 wasm-tools component embed wit components/tests/guard.wat -w core -o build/guard-core.wasm
 wasm-tools component embed build/jobs-wit components/tests/jobs.wat -w networked -o build/jobs-core.wasm
-for guest in guard jobs
+wasm-tools component embed wit components/tests/host.wat -w plugin -o build/host-core.wasm
+for guest in guard jobs host
 do
     wasm-tools component new "build/$guest-core.wasm" | wasm-tools strip -a -o "components/tests/$guest.wasm"
     wasm-tools validate "components/tests/$guest.wasm"

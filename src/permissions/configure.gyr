@@ -1,5 +1,6 @@
 // Configuration is an immutable layer over changes made by operators.
 // Parse it into the inactive store so a failed reload changes no grants.
+use collections.vec
 use config
 use database
 use fmt
@@ -89,27 +90,56 @@ fn strings(m: &mut lua.VM, t: HostValue, dest: &mut [Name; ..32], players: bool)
     Ok(true)
 }
 
-fn access_rules(s: &mut State, m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
-    if nil(t) { return Ok(true) }
+// Lua tables with the same keys can iterate differently on each peer.
+// Assign owner IDs and node slots in a stable order before the configured
+// image is fingerprinted. Preserve array positions, including mixed
+// inheritance lists. Explicit nodes and track members use array_size.
+struct RuleField { name: Text, value: HostValue, numbered: bool, position: i64 }
+
+fn ordered_rules(m: &mut lua.VM, t: HostValue, limit: usize, out: &mut [RuleField; >..<],
+    parents: bool = false) -> Result<bool, lua.Error> {
     if !table(m, t) { return Ok(false) }
     var k = HostValue.Nil
     while let Some((key, value)) = lua.table_next(m, t, k)? {
         k = key
-        let dest = match string_value(m, key) { Some(t) => t, None => return Ok(false) }
+        if out.len() == limit { return Ok(false) }
+        if let HostValue.Integer(i) = key {
+            if !parents { return Ok(false) }
+            let name = match string_value(m, value) { Some(s) => s, None => return Ok(false) }
+            out.push(RuleField { name: name, value: HostValue.Bool(true), numbered: true, position: i })
+        } else {
+            let name = match string_value(m, key) { Some(s) => s, None => return Ok(false) }
+            out.push(RuleField { name: name, value: value, numbered: false, position: 0 })
+        }
+    }
+    let count = out.len()
+    vec.sort(&mut out[0..count], fn(a: RuleField, b: RuleField) -> bool {
+        if a.numbered != b.numbered { a.numbered } else if a.numbered { a.position < b.position } else { str.less(&a.name, &b.name) }
+    })
+    Ok(true)
+}
+
+fn access_rules(s: &mut State, m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    if nil(t) { return Ok(true) }
+    var rules: [RuleField; >..<] = []
+    if !ordered_rules(m, t, ACCESS, &mut rules)? { return Ok(false) }
+    for rule in &rules {
+        let dest = rule.name
+        let value = rule.value
         if !valid_name(&dest) || s.access.len() == ACCESS || config.backend(&dest).is_none() { return Ok(false) }
         for i in 0..s.access.len() { if str.eq_ignore_case(&s.access[i].destination, &dest) { return Ok(false) } }
         if !fields(m, value, "permission groups allow deny")? { return Ok(false) }
         var a = Access { destination: normalized(&dest), restricted: false, permission: [], groups: [], allow: [], deny: [] }
-        let rule = lua.get_field(m, value, "permission")?
-        if !nil(rule) {
-            let name = match string_value(m, rule) { Some(t) => t, None => return Ok(false) }
+        let permission = lua.get_field(m, value, "permission")?
+        if !nil(permission) {
+            let name = match string_value(m, permission) { Some(t) => t, None => return Ok(false) }
             if !valid_node(&name) || str.ends_with(&name, "*") { return Ok(false) }
             a.permission = lower_text(&name)
         }
         let groups = lua.get_field(m, value, "groups")?
         let allow = lua.get_field(m, value, "allow")?
         let deny = lua.get_field(m, value, "deny")?
-        a.restricted = !nil(groups) || !nil(allow) || !nil(rule)
+        a.restricted = !nil(groups) || !nil(allow) || !nil(permission)
         if !strings(m, groups, &mut a.groups, false)? || !strings(m, allow, &mut a.allow, true)? ||
             !strings(m, deny, &mut a.deny, true)? { return Ok(false) }
         s.access.push(a)
@@ -179,31 +209,30 @@ fn configured_node(s: &mut State, owner: usize, kind: u8, key: &[u8], m: &mut lu
         } else { value = lua.get_field(m, v, "value")? }
     }
     if !set_value(m, value, &mut n) { return Ok(false) }
-    let old = node_index(s, &n)
-    if old != NO {
+    let bucket = slot_bucket(s, &n, n.owner)
+    if SLOTS[bucket] != 0 {
+        let old = SLOTS[bucket] as usize - 1
         // Never delete a persisted grant by shadowing it in a reload.
         if s.nodes[old].source != CONFIG { return Ok(false) }
         if kind != PARENT || n.allow == s.nodes[old].allow { return Ok(false) }
         // A block wins over the positive edge with identical contexts.
         n.allow = false
+        s.nodes[old] = n
+    } else {
+        if s.nodes.len() == NODES { return Ok(false) }
+        s.nodes.push(n)
+        SLOTS[bucket] = s.nodes.len() as u16
     }
-    Ok(put(s, n))
+    Ok(true)
 }
 
 fn read_mapping(s: &mut State, owner: usize, kind: u8, m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     if nil(t) { return Ok(true) }
-    if !table(m, t) { return Ok(false) }
-    var k = HostValue.Nil
-    while let Some((key, value)) = lua.table_next(m, t, k)? {
-        k = key
-        if let HostValue.Integer(_) = key {
-            if kind != PARENT { return Ok(false) }
-            let name = match string_value(m, value) { Some(s) => s, None => return Ok(false) }
-            if !configured_node(s, owner, kind, &name, m, HostValue.Bool(true))? { return Ok(false) }
-        } else {
-            let name = match string_value(m, key) { Some(s) => s, None => return Ok(false) }
-            if !configured_node(s, owner, kind, &name, m, value)? { return Ok(false) }
-        }
+    var rules: [RuleField; >..<] = []
+    let limit = if kind == PARENT { NODES * 2 } else { NODES }
+    if !ordered_rules(m, t, limit, &mut rules, kind == PARENT)? { return Ok(false) }
+    for rule in &rules {
+        if !configured_node(s, owner, kind, &rule.name, m, rule.value)? { return Ok(false) }
     }
     Ok(true)
 }
@@ -242,12 +271,12 @@ fn config_nodes(s: &mut State, owner: usize, m: &mut lua.VM, t: HostValue) -> Re
 
 fn subjects(s: &mut State, m: &mut lua.VM, t: HostValue, groups: bool) -> Result<bool, lua.Error> {
     if nil(t) { return Ok(true) }
-    if !table(m, t) { return Ok(false) }
+    var rules: [RuleField; >..<] = []
+    if !ordered_rules(m, t, if groups { GROUPS } else { USERS }, &mut rules)? { return Ok(false) }
     var seen: [bool; USERS] = [false; USERS]
-    var k = HostValue.Nil
-    while let Some((key, value)) = lua.table_next(m, t, k)? {
-        k = key
-        let label = match string_value(m, key) { Some(t) => t, None => return Ok(false) }
+    for rule in &rules {
+        let label = rule.name
+        let value = rule.value
         var owner = NO
         if groups {
             if !fields(m, value, "weight display_name permissions inherits prefix suffix meta nodes")? { return Ok(false) }
@@ -285,11 +314,11 @@ fn subjects(s: &mut State, m: &mut lua.VM, t: HostValue, groups: bool) -> Result
 
 fn config_tracks(s: &mut State, m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     if nil(t) { return Ok(true) }
-    if !table(m, t) { return Ok(false) }
-    var k = HostValue.Nil
-    while let Some((key, value)) = lua.table_next(m, t, k)? {
-        k = key
-        let label = match string_value(m, key) { Some(t) => t, None => return Ok(false) }
+    var rules: [RuleField; >..<] = []
+    if !ordered_rules(m, t, TRACKS, &mut rules)? { return Ok(false) }
+    for rule in &rules {
+        let label = rule.name
+        let value = rule.value
         if !valid_name(&label) { return Ok(false) }
         let count = array_size(m, value, 64)?
         if count == NO { return Ok(false) }
@@ -344,6 +373,7 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
             s.revision = s.revision.max(active.revision)
         }
     }
+    build_slots(s)
     s.report_contexts = []
     s.limits = DEFAULT_LIMITS
     let extensions = lua.get_field(m, t, "extensions")?

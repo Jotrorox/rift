@@ -68,7 +68,7 @@ fn search_json(o: &Options, out: &mut [u8; >..]) {
 fn active_context(name: &[u8]) -> Option<Context> {
     if let Some(slot) = players.find(name) {
         let p = &players.SLOTS[slot]
-        if p.joined && p.backend < config.NBACKENDS { return player_context(name, &config.BACKENDS[p.backend].name) }
+        if p.joined && p.backend < config.NBACKENDS { return player_context(name, config.instance(p.backend)) }
     }
     Some(GLOBAL)
 }
@@ -218,7 +218,9 @@ fn compiled_view(s: &State, name: &[u8], query: &[u8], out: &mut [u8; >..]) -> u
     if !compiled(name, &mut subject) { return 404 }
     out.extend("{\"subject\":")
     out.extend(&subject)
-    out.extend(",\"contexts\":")
+    out.extend(",\"ranks\":{\"0\":\"user\"")
+    group_ranks(s, out)
+    out.extend("},\"contexts\":")
     write_contexts(out, &ctx)
     out.extend(",\"contexts_from\":")
     quote(out, if query.len() == 0 { "proxy" } else { "query" })

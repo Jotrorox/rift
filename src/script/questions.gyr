@@ -7,10 +7,11 @@ use plugins
 use exec.event
 use players
 
-pub enum Ask { Route, Login, Initial, Join, Leave, Transfer, Switch, Chat, BackendCommand, Command, Kick, Status, Suggest }
+pub enum Ask { Route, Handshake, Login, Initial, Join, Leave, Transfer, Switch, Chat, BackendCommand, Command, Kick, Status, Suggest }
 
 pub struct Question {
     pub ask: Ask,
+    pub details: plugins.Details,
     pub listener: usize,
     pub protocol: i32,
     pub host: [u8; ..255],
@@ -21,6 +22,7 @@ pub struct Question {
 
 pub struct Answer {
     pub backend: usize,
+    pub generation: u64,
     pub text: [u8; ..1024],
     pub handled: bool,
     pub failed: bool,
@@ -34,8 +36,8 @@ struct Slot {
     state: u8, turn: u64, who: u32,
     q: Question, player: usize, target: usize, line: [u8; ..2048], a: Answer,
 }
-const NO_QUESTION: Question = Question { ask: Ask.Route, listener: 0, protocol: 0, host: [], ip: [], name: [], uuid: [] }
-const NO_ANSWER: Answer = Answer { backend: config.NONE, text: [], handled: false, failed: false }
+pub const NO_QUESTION: Question = Question { details: plugins.NO_DETAILS, ask: Ask.Route, listener: 0, protocol: 0, host: [], ip: [], name: [], uuid: [] }
+const NO_ANSWER: Answer = Answer { backend: config.NONE, generation: 0, text: [], handled: false, failed: false }
 const FAILURE: Answer = Answer { failed: true, ..NO_ANSWER }
 static var ASKS: [Slot; SLOTS] = [Slot { state: FREE, turn: 0, who: 0, q: NO_QUESTION, player: config.NONE, target: config.NONE, line: [], a: NO_ANSWER }; SLOTS]
 static var TURN: u64 = 0
@@ -81,6 +83,7 @@ fn submit(i: usize, q: Question, player: usize, target: usize, line: &[u8]) {
 fn event_for(ask: Ask) -> usize {
     match ask {
         Ask.Route => ROUTE,
+        Ask.Handshake => HANDSHAKE,
         Ask.Login => LOGIN,
         Ask.Initial => INITIAL,
         Ask.Join => JOIN,
@@ -119,6 +122,7 @@ async fn enqueue(q: Question, player: usize, target: usize, line: &[u8]) -> Answ
         let redirected = a.backend != config.NONE && (kind == LOGIN || kind == TRANSFER)
         if a.failed || (a.handled && !redirected) { return a }
     }
+    if kind == HANDSHAKE { return a }
     // A registered command belongs to its owner. Unhandled backend
     // commands go through chat moderation with the command context.
     if kind == COMMAND && LIVE_HOOKS[CHAT] != 0 && !config.command(command_name(line)) {
@@ -131,11 +135,11 @@ async fn enqueue(q: Question, player: usize, target: usize, line: &[u8]) -> Answ
         let ctx = plugins.Context {
             kind: kind, slot: player, listener: q.listener, protocol: q.protocol,
             name: &q.name, uuid: &q.uuid, host: &q.host, ip: &q.ip,
-            target: to, line: line,
+            target: to, line: line, details: q.details,
         }
         let result = await plugins.dispatch(&ctx, q.ask == Ask.BackendCommand)
         if result.failed || result.handled {
-            return Answer { failed: result.failed, handled: result.handled, backend: result.backend, text: result.text }
+            return Answer { failed: result.failed, handled: result.handled, backend: result.backend, generation: result.generation, text: result.text }
         }
     }
     // No interpreter reservation or component request spans a network wait.
@@ -155,9 +159,15 @@ pub async fn login(player: usize, backend: usize) -> Answer {
     await hook(Ask.Initial, player, backend, "")
 }
 
-pub async fn hook(ask: Ask, player: usize, backend: usize, line: &[u8]) -> Answer {
+pub async fn disconnected(q: Question) {
+    let _ = await enqueue(q, config.NONE, config.NONE, "session_closed")
+}
+
+pub async fn hook(ask: Ask, player: usize, backend: usize, line: &[u8],
+    source: usize = config.NONE, success: bool = false) -> Answer {
     if player >= players.limit() || !players.SLOTS[player].active { return FAILURE }
     let p = &players.SLOTS[player]
-    let q = Question { ask: ask, listener: p.listener, protocol: p.protocol, host: p.host, ip: p.peer, name: p.name, uuid: auth.dashed(&p.uuid) }
+    let details = plugins.Details { source: source, success: success, ..plugins.NO_DETAILS }
+    let q = Question { ask: ask, details: details, listener: p.listener, protocol: p.protocol, host: p.host, ip: p.peer, name: p.name, uuid: auth.dashed(&p.uuid) }
     await enqueue(q, player, backend, line)
 }

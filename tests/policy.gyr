@@ -57,10 +57,10 @@ fn validated_policy_keeps_order_and_rejects_bad_reload() {
 fn players_and_pending_transfers_leave_runtime_io_capacity() {
     assert(policy.CONNECTIONS * 2 + policy.STAGING + 1024 <= wake.OPS_MAX)
     assert(policy.CONNECTIONS <= players.MAX)
-    assert(parse("return {limits={max_players=16384,max_connections=16384,max_connections_per_address=16384}}"))
-    assert(!parse("return {limits={max_players=16385}}"))
-    assert(!parse("return {limits={max_connections=16385}}"))
-    assert(!parse("return {limits={max_connections_per_address=16385}}"))
+    assert(parse("return {limits={max_players=32768,max_connections=32768,max_connections_per_address=32768}}"))
+    assert(!parse("return {limits={max_players=32769}}"))
+    assert(!parse("return {limits={max_connections=32769}}"))
+    assert(!parse("return {limits={max_connections_per_address=32769}}"))
 }
 
 #[test]
@@ -68,14 +68,14 @@ fn shared_queues_can_exceed_local_capacity() {
     config.NBACKENDS = 1
     config.BACKENDS[0].name = []
     config.BACKENDS[0].name.extend("one")
-    assert(!parse("return {queue={max_waiting=16385}}"))
-    assert(!parse("return {cluster={queues=false},queue={capacity={one=16385}}}"))
-    assert(!parse("return {cluster={queues=true},queue={max_waiting=4177921}}"))
-    assert(!parse("return {cluster={queues=true},queue={capacity={one=4177921}}}"))
-    assert(parse("return {cluster={queues=true},backends={one={capacity=4177920}},queue={max_waiting=4177920}}"))
-    assert(policy.capacity(0) == 4177920 && policy.CURRENT.queue_limit == 4177920)
-    assert(parse("return {cluster={queues=true},queue={capacity={one=4177920}}}"))
-    assert(policy.capacity(0) == 4177920)
+    assert(!parse("return {queue={max_waiting=32769}}"))
+    assert(!parse("return {cluster={queues=false},queue={capacity={one=32769}}}"))
+    assert(!parse("return {cluster={queues=true},queue={max_waiting=8355841}}"))
+    assert(!parse("return {cluster={queues=true},queue={capacity={one=8355841}}}"))
+    assert(parse("return {cluster={queues=true},backends={one={capacity=8355840}},queue={max_waiting=8355840}}"))
+    assert(policy.capacity(0) == 8355840 && policy.CURRENT.queue_limit == 8355840)
+    assert(parse("return {cluster={queues=true},queue={capacity={one=8355840}}}"))
+    assert(policy.capacity(0) == 8355840)
 }
 
 #[test]

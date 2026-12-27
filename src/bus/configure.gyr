@@ -2,7 +2,6 @@ use config
 use fmt
 use lua
 use lua.HostValue
-use os.env
 use os.socket
 use quic
 use str
@@ -10,26 +9,26 @@ use crypto.sha256
 use crypto.hkdf
 
 const SCRIPTS: usize = 32
-const CAPACITY: usize = 128
+const CAPACITY: usize = 1024
 const PAYLOAD: usize = 1048576
-const CONNECTIONS: usize = 128
-const STREAMS: usize = 64
+const CONNECTIONS: usize = 1024
+const STREAMS: usize = 128
 const MAX_PATH: usize = 2048
 
-struct Filter { subject: [u8; ..SUBJECT], queue: [u8; ..NAME], local: bool }
+struct Filter { subject: [u8; ..SUBJECT], queue: [u8; ..QUEUE_NAME], local: bool }
 const NO_FILTER: Filter = Filter { subject: [], queue: [], local: false }
 
 struct Settings {
     listen: [u8; ..255], advertise: [u8; ..255], server_name: [u8; ..255], certificate: [u8; ..MAX_PATH], key: [u8; ..MAX_PATH],
     ca: [u8; ..MAX_PATH], alternates: [[u8; ..255]; ..ALTERNATES],
     principals: [Principal; ..IDENTITIES], subscriptions: [Filter; ..SCRIPTS],
-    capacity: usize, payload: usize, clients: usize, per_user: usize, per_addr: usize,
+    capacity: usize, subjects: usize, subscriptions_max: usize, payload: usize, clients: usize, per_user: usize, per_addr: usize,
     streams: usize, handshake_ms: usize, io_ms: usize,
     storage: [u8; ..MAX_PATH], changes: [u8; ..MAX_PATH], retained: [Retention; ..STORES], replicated: bool,
 }
 const DEFAULT: Settings = Settings {
     listen: [], advertise: [], server_name: [], certificate: [], key: [], ca: [], alternates: [], principals: [], subscriptions: [],
-    capacity: 0, payload: 0, clients: 0, per_user: 0, per_addr: 0, streams: 0,
+    capacity: 0, subjects: 0, subscriptions_max: 0, payload: 0, clients: 0, per_user: 0, per_addr: 0, streams: 0,
     handshake_ms: 0, io_ms: 0, storage: [], changes: [], retained: [], replicated: false,
 }
 static var LIVE: Settings = DEFAULT
@@ -129,9 +128,9 @@ fn principals(m: &mut lua.VM, list: HostValue) -> Result<bool, lua.Error> {
             !setting(m, item, "token_env", &mut variable, false)? {
             return Ok(bad("each principal needs a valid name and token_env"))
         }
-        var token: [u8; 1024] = [0; 1024]
-        let n = env.get(&variable, &mut token).unwrap_or(0)
-        if n < 32 || n > token.len() { return Ok(bad("a principal token is missing or outside 32 to 1024 bytes")) }
+        var token: [u8; 1025] = [0; 1025]
+        let n = config.credential(&variable, &mut token).unwrap_or(0)
+        if n < 32 || n > 1024 { return Ok(bad("a principal token is missing or outside 32 to 1024 bytes")) }
         for b in &token[0..n] { if b < 32 || b == 127 { return Ok(bad("control character in a principal token")) } }
         p.token = sha256.digest_of(&token[0..n])
         for j in 0..NEXT.principals.len() {
@@ -157,7 +156,7 @@ fn filters(m: &mut lua.VM, list: HostValue) -> Result<bool, lua.Error> {
         var scope: [u8; ..16] = []
         if NEXT.subscriptions.len() == SCRIPTS || !setting(m, item, "subject", &mut f.subject, false)? ||
             !setting(m, item, "queue", &mut f.queue, true)? || !setting(m, item, "scope", &mut scope, true)? ||
-            !valid_subject(&f.subject, true) || (f.queue.len() > 0 && !valid_name(&f.queue)) {
+            !valid_subject(&f.subject, true) || !valid_queue(&f.queue) {
             return Ok(bad("invalid subscription, or more than 32 subscriptions"))
         }
         f.local = str.eq(&scope, "local")
@@ -178,7 +177,8 @@ fn same_settings(a: &Settings, b: &Settings) -> bool {
     for i in 0..a.alternates.len() { if !str.eq(&a.alternates[i], &b.alternates[i]) { return false } }
     if !str.eq(&a.advertise, &b.advertise) || !str.eq(&a.server_name, &b.server_name) ||
         !same_retention(a, b) || !str.eq(&a.changes, &b.changes) || !str.eq(&a.listen, &b.listen) || !str.eq(&a.certificate, &b.certificate) || !str.eq(&a.key, &b.key) ||
-        a.capacity != b.capacity || a.payload != b.payload || a.clients != b.clients || a.per_user != b.per_user ||
+        a.capacity != b.capacity || a.subjects != b.subjects || a.subscriptions_max != b.subscriptions_max ||
+        a.payload != b.payload || a.clients != b.clients || a.per_user != b.per_user ||
         a.per_addr != b.per_addr || a.streams != b.streams || a.handshake_ms != b.handshake_ms || a.io_ms != b.io_ms ||
         a.principals.len() != b.principals.len() || a.subscriptions.len() != b.subscriptions.len() { return false }
     for i in 0..a.principals.len() {
@@ -196,14 +196,16 @@ fn same_settings(a: &Settings, b: &Settings) -> bool {
 }
 
 fn read_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
-    let known: [&[u8]; 22] = [
+    let known: [&[u8]; 24] = [
         "ca", "failover", "delegated",
         "listen", "advertise", "advertise_server_name", "certificate", "private_key", "principals", "subscriptions", "subscription_capacity",
-        "max_payload_bytes", "max_connections", "max_connections_per_principal", "max_connections_per_address",
+        "max_subject_bytes", "max_subscriptions", "max_payload_bytes", "max_connections", "max_connections_per_principal", "max_connections_per_address",
         "max_streams_per_connection", "handshake_timeout_ms", "io_timeout_ms", "storage_path", "changes_path", "streams", "replicated_streams",
     ]
     if !fields(m, t, &known, "messaging")? || !filters(m, lua.get_field(m, t, "subscriptions")?)? { return Ok(false) }
     if !number(m, t, "subscription_capacity", &mut NEXT.capacity, CAPACITY)? ||
+        !number(m, t, "max_subject_bytes", &mut NEXT.subjects, SUBJECT)? ||
+        !number(m, t, "max_subscriptions", &mut NEXT.subscriptions_max, SUBSCRIPTIONS)? ||
         !number(m, t, "max_payload_bytes", &mut NEXT.payload, PAYLOAD)? ||
         !number(m, t, "max_connections", &mut NEXT.clients, CONNECTIONS)? ||
         !number(m, t, "max_connections_per_principal", &mut NEXT.per_user, CONNECTIONS)? ||
@@ -252,12 +254,14 @@ fn read_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
 pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     // Keep the large ACL tables in zero-initialized memory until needed.
     NEXT = DEFAULT
-    NEXT.capacity = 64
+    NEXT.capacity = CAPACITY
+    NEXT.subjects = SUBJECT
+    NEXT.subscriptions_max = SUBSCRIPTIONS
     NEXT.payload = PAYLOAD
-    NEXT.clients = 64
-    NEXT.per_user = 16
-    NEXT.per_addr = 32
-    NEXT.streams = 16
+    NEXT.clients = CONNECTIONS
+    NEXT.per_user = 256
+    NEXT.per_addr = 256
+    NEXT.streams = STREAMS
     NEXT.handshake_ms = 5000
     NEXT.io_ms = 30000
     let table = lua.get_field(m, t, "messaging")?
@@ -266,8 +270,12 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         HostValue.Bool(false) => {}
         _ => if !read_settings(m, table)? { return Ok(false) },
     }
+    if NEXT.subscriptions.len() > NEXT.subscriptions_max { return Ok(bad("max_subscriptions is below the script subscription count")) }
+    for filter in &NEXT.subscriptions {
+        if filter.subject.len() > NEXT.subjects { return Ok(bad("subscription exceeds max_subject_bytes")) }
+    }
     if !validate_instances() || !changes_settings(m, t, table)? { return Ok(false) }
-    if INITIALIZED && !same_settings(&LIVE, &NEXT) { return Ok(bad("changing messaging settings requires a restart")) }
+    if INITIALIZED && !same_settings(&LIVE, &NEXT) && !config.require_restart(config.RESTART_MESSAGING) { return Ok(bad("changing messaging settings requires a restart")) }
     Ok(true)
 }
 

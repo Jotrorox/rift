@@ -93,5 +93,5 @@ pub fn rejected(t: &Trace, stage: &[u8], failure: &[u8], message: &[u8]) {
 
 pub fn attached(t: &Trace) {
     if LEVEL < DEBUG || t.backend >= config.NBACKENDS { return }
-    debug(fmt.text(n = 192, "connection {} joined backend {}", t.id, &config.BACKENDS[t.backend].name).bytes())
+    debug(fmt.text(n = 192, "connection {} joined backend {}", t.id, config.instance(t.backend)).bytes())
 }

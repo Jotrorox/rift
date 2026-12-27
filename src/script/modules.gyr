@@ -239,7 +239,7 @@ fn merge(m: &mut lua.VM, dest: HostValue, source: HostValue) -> Result<(), lua.E
     Ok(())
 }
 
-fn load(m: &mut lua.VM, rt: &mut Runtime, source: &[u8], out: &mut [u8; >..]) -> Result<bool, lua.Error> {
+fn load(m: &mut lua.VM, rt: &mut Runtime, source: &[u8], out: &mut [u8; >..], as_peer: &[u8] = "") -> Result<bool, lua.Error> {
     if !utf8.valid(source) { return Ok(bad("the configuration must be UTF-8")) }
     var limits = lua.DEFAULT_LIMITS
     limits.steps = 2000000
@@ -268,7 +268,10 @@ fn load(m: &mut lua.VM, rt: &mut Runtime, source: &[u8], out: &mut [u8; >..]) ->
         lua.set_field(m, rt.root, name, empty)?
     }
     var peer: [u8; 65] = [0; 65]
-    if let Some(n) = env.get("RIFT_PEER", &mut peer) {
+    if as_peer.len() != 0 {
+        rt.variant = true
+        put(m, rt.api, "peer", as_peer)?
+    } else if let Some(n) = env.get("RIFT_PEER", &mut peer) {
         if n == 0 || n > 64 { return Ok(bad("RIFT_PEER must contain 1 to 64 bytes")) }
         put(m, rt.api, "peer", &peer[0..n])?
     }
@@ -289,7 +292,11 @@ fn load(m: &mut lua.VM, rt: &mut Runtime, source: &[u8], out: &mut [u8; >..]) ->
     if !lua.same_value(m, rt.root, lua.get_field(m, rt.api, "config")?)? {
         return Ok(bad("assign fields of rift.config instead of replacing it"))
     }
-    if !read_config(m, rt)? { return Ok(false) }
+    // Declarative commands and hooks are covered by the returned table.
+    // Capture only direct registrations before parsing that table.
+    let registrations = registration_hash(rt)
+    if as_peer.len() != 0 { return cluster.verify_variant(m, rt.root, as_peer, registrations) }
+    if !read_config(m, rt, registrations)? { return Ok(false) }
     lua.release_values(m, mark)?
     rt.loading = false
     lua.set_step_limit(m, 150000)

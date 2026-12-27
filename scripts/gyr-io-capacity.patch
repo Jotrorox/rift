@@ -5,7 +5,7 @@
  
  // The most operations in flight at once; one more is Err(EMFILE).
 -pub const OPS_MAX: usize = 12288
-+pub const OPS_MAX: usize = 40960
++pub const OPS_MAX: usize = 81920
  
  // The user data of wait_fd's arm (no slot, no waker).
  pub const WAIT_FD: u64 = 0x4000_0000_0000_0000
@@ -18,7 +18,7 @@
 -static var NEXT: [u16; 12288] = [0; 12288]
 +static var STATE: [u8; OPS_MAX] = [0; OPS_MAX]
 +static var RES: [i32; OPS_MAX] = [0; OPS_MAX]
-+static var NEXT: [u16; OPS_MAX] = [0; OPS_MAX]
++static var NEXT: [u32; OPS_MAX] = [0; OPS_MAX]
  static var FREE_AT: u32 = 0
  static var USED: u32 = 0
  static var FLYING: u32 = 0
@@ -31,11 +31,47 @@
 -static var LINKED: [bool; 12288] = [false; 12288]
 -static var WAKER: [u8; 12288] = [0; 12288]
 +static var OWNER: [usize; OPS_MAX] = [0; OPS_MAX]
-+static var AFTER: [u16; OPS_MAX] = [0; OPS_MAX]
++static var AFTER: [u32; OPS_MAX] = [0; OPS_MAX]
 +static var LINKED: [bool; OPS_MAX] = [false; OPS_MAX]
 +static var WAKER: [u8; OPS_MAX] = [0; OPS_MAX]
  static var FIRST: u32 = 0
  static var LAST: u32 = 0
+ 
+@@ -206,7 +206,7 @@
+     if FIRST == 0 {
+         FIRST = s as u32 + 1
+     } else {
+-        AFTER[LAST as usize - 1] = s as u16 + 1
++        AFTER[LAST as usize - 1] = s as u32 + 1
+     }
+     LAST = s as u32 + 1
+ }
+@@ -223,7 +223,7 @@
+     FIRST = 0
+     while at != 0 {
+         let s = at as usize - 1
+-        at = AFTER[s] as u32
++        at = AFTER[s]
+         LINKED[s] = false
+         let owner = OWNER[s]
+         let w = WAKER[s]
+@@ -254,7 +254,7 @@
+     var s: u32 = 0
+     if FREE_AT != 0 {
+         s = FREE_AT - 1
+-        FREE_AT = NEXT[s as usize] as u32
++        FREE_AT = NEXT[s as usize]
+     } else if (USED as usize) < OPS_MAX {
+         s = USED
+         USED += 1
+@@ -277,7 +277,7 @@
+         FLYING -= 1
+     }
+     STATE[s] = FREE
+-    NEXT[s] = FREE_AT as u16
++    NEXT[s] = FREE_AT
+     FREE_AT = s as u32 + 1
+ }
  
 --- a/os/iocp/iocp.gyr
 +++ b/os/iocp/iocp.gyr
@@ -44,7 +80,7 @@
  const POLLRDNORM: i16 = 0x0100
  const POLLWRNORM: i16 = 0x0010
 -const WAIT_SLOT: usize = 12288   // wait_fd's poll (no slot of the table)
-+const WAIT_SLOT: usize = 40960   // wait_fd's poll (no slot of the table)
++const WAIT_SLOT: usize = 81920   // wait_fd's poll (no slot of the table)
  
  // A wait with no deadline still ends after a day, and the executor goes
  // round again.
@@ -68,3 +104,33 @@
  
  const SETUP_CQSIZE: u32 = 8
  const FEAT_SINGLE_MMAP: u32 = 1
+--- a/exec/full/start.host.gyr
++++ b/exec/full/start.host.gyr
+@@ -13,12 +13,19 @@
+ 
+ fn clock_start() { wake.start() }
+ 
++static var WAITED: bool = false
++
+ // The timer queue, once a round: the armed deadline that has come raises
+ // the alarm, which expires the queue. Then the instances of dynamic pools
+ // whose operations have completed are polled.
+ fn timer_queue() {
+     event.alarm_due()
+     if event.take_fired() { event.expire() }
++    // A busy timer or a continuously woken pool can prevent idle() from
++    // running for many rounds. Keep descriptor completions moving even
++    // then, without polling the kernel twice after a blocking wait.
++    if !WAITED && wake.armed() { wake.wait(0) }
++    WAITED = false
+     if event.instances() { wake.poll_ready() }
+ }
+ 
+@@ -46,6 +53,7 @@
+             host.end(0)
+         }
+     }
++    WAITED = true
+     wake.wait(t)
+ }
+ 

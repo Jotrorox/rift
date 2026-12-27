@@ -269,9 +269,18 @@ async def replicated_state(nodes, backend):
                              lambda s: s["value"] == f"revision-{i}")
     for node in followers:
         await eventually(lambda: node.command("cluster get greeting"), lambda s: s["value"] == "revision-69")
+    lag = f'rift_cluster_replication_lag{{peer="{leader.name}"}}'
+    link = f'rift_cluster_peer_up{{peer="{leader.name}",role="voter"}}'
+    metrics = await eventually(writer.metrics, lambda m: m.get(lag, 0) > 0 and m.get(link) == 0)
+    samples = metrics["rift_cluster_proposal_seconds_count"]
+    assert samples > 0 and samples == metrics['rift_cluster_proposal_seconds_bucket{le="+Inf"}']
+    assert metrics['rift_cluster_operations_total{kind="kv",outcome="ok"}'] > 0
+    assert metrics["rift_cluster_commit_index"] >= metrics["rift_cluster_raft_applied"]
+    assert metrics["rift_cluster_lease"] == 1
     leader.start(directory_source(leader, nodes, backend, False))
     await ready(leader)
     await eventually(lambda: leader.command("cluster get greeting"), lambda s: s["value"] == "revision-69")
+    await eventually(writer.metrics, lambda m: m.get(lag) == 0 and m.get(link) == 1)
     assert leader.command("cluster delete greeting")["queued"]
     for node in nodes:
         await eventually(lambda: node.command("cluster get greeting"), lambda s: s["value"] is None)
@@ -479,7 +488,7 @@ async def shared_queues(nodes, lobby, games):
         # survive in the same compaction image. A later high-priority ticket
         # overtakes an earlier normal-priority one after both have committed.
         leader = next(n for n in nodes if n.command("cluster")["state"]["leader"] == n.name)
-        assert "Queued" in leader.command(f"perms user {offline('Second')} meta set queue_priority 8")
+        assert "Updated permissions at revision" in leader.command(f"perms user {offline('Second')} meta set queue_priority 8")
         for peer in nodes:
             await eventually(lambda: peer.command("perms"), lambda p: p["revision"] == 2)
         await queues_ready(nodes, 3)
@@ -553,7 +562,7 @@ async def last_owner_queue(nodes, lobby, games):
     """Keep the live voter at slot 255 and exercise rank changes across rotations."""
     node, = nodes
     members = high_slot_members(nodes)
-    seats = CLUSTER_MEMBERS * 16384
+    seats = CLUSTER_MEMBERS * 32768
     learners = ", ".join(json.dumps(m.name) for m in members[:-1])
     priorities = [(i * 13) % 7 - 3 for i in range(25)]
     users = ", ".join(f'["{offline(f"Queue{i}")}"] = {{meta = {{queue_priority = "{priority}"}}}}'

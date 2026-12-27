@@ -66,6 +66,7 @@ class Backend:
         self.login_ban, self.config_ban = login_ban, config_ban
         self.login_fail, self.login_stall = login_fail, login_stall
         self.on_login = None
+        self.before_join = None
         self.listener = socket.socket()
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(("127.0.0.1", port))
@@ -144,6 +145,8 @@ class Backend:
                     record["brands"].append(body)
                 elif packet_id != 7:
                     raise AssertionError(f"{self.name}: unexpected configuration packet {packet_id:#x}")
+            if self.before_join:
+                self.before_join()
             peer.send(0x30, join_game(self.entity_id))
             peer.send(0x18, string("rift:joined") + string(self.name))
             record["ready"] = True

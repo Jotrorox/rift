@@ -51,7 +51,7 @@ static var CATALOG: [[Snapshot; ..KEEP_MAX]; MAX + 1] = [[]; MAX + 1]
 
 fn backup_name(i: usize) -> &[u8] {
     if i == MAX { return &ORPHAN_NAME }
-    &config.BACKENDS[i].name
+    instance_name(i)
 }
 
 fn schedule_groups(m: &mut lua.VM, group_list: lua.HostValue, d: &mut BackupPolicy) -> Result<(), lua.Error> {
@@ -112,11 +112,11 @@ fn check_backups(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
     }
     if CONFIGURED {
         for i in 0..MAX {
-            if BACKUP.scheduled[i] != d.scheduled[i] { return Err(invalid("changing backup groups requires a restart", "")) }
+            if BACKUP.scheduled[i] != d.scheduled[i] && !config.require_restart(config.RESTART_MANAGED) { return Err(invalid("changing backup groups requires a restart", "")) }
         }
     }
     if CONFIGURED && (!s3.same(&NEXT_S3, &S3) || !config.equal(&d.directory, &BACKUP.directory) || d.keep != BACKUP.keep || d.interval != BACKUP.interval ||
-        d.bytes != BACKUP.bytes || d.files != BACKUP.files || d.flush_ms != BACKUP.flush_ms || d.save_commands != BACKUP.save_commands) {
+        d.bytes != BACKUP.bytes || d.files != BACKUP.files || d.flush_ms != BACKUP.flush_ms || d.save_commands != BACKUP.save_commands) && !config.require_restart(config.RESTART_MANAGED) {
         return Err(invalid("changing backups requires a restart", ""))
     }
     Ok(())
@@ -175,7 +175,7 @@ fn backup_row(i: usize, out: &mut [u8; >..]) {
 }
 
 fn archived_slot(name: &[u8]) -> usize {
-    if let Some(i) = config.backend(name) {
+    if let Some(i) = resolve_instance(name) {
         if owns(i) || distributed(i) || delegated(i) || LIVE[i].name.len() != 0 { return i }
     }
     if BACKUP.directory.len() == 0 || name.len() == 0 || name.len() > 32 || !str.is_alnum(name[0]) { return config.NONE }

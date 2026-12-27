@@ -14,6 +14,10 @@ name = "lua"
 lib = "lua"
 
 [[dep]]
+name = "process_guard"
+path = "process_guard"
+
+[[dep]]
 name = "quic"
 lib = "quic"
 
@@ -28,8 +32,8 @@ sha256 = "fb7d0eb89bec925831660b442801be7a767ff98de8edbe6529e59f998ec3e8ea"
 
 [[read]]
 path = "THIRD_PARTY_NOTICES"
-size = 3043
-sha256 = "79797eb7398c7786ac8236e5b1afa007f6b5e7d1fa53718c3a30d696955e107c"
+size = 3247
+sha256 = "8c24d520050ddfc4b053cc064f079d19ea6ae234058d421f276983d8a9aeb324"
 
 [[read]]
 path = "VERSION"
@@ -38,8 +42,8 @@ sha256 = "0653d78fc91bad233cd3a1c68b155d4698acae9d9b7640786e647b2cb426f35d"
 
 [[read]]
 path = "components/src/bridge.lua"
-size = 41340
-sha256 = "ffc8f6541fc78539fd2a629a907b1a3945872ba769adb5580511b16c9721dcd7"
+size = 43222
+sha256 = "478e0aad587ce319efc542b49f34c0ca37c728de7a9a6442b5cda5305e3edfe6"
 
 [[read]]
 path = "data/translation/clocks.nbt"
@@ -117,24 +121,29 @@ size = 1064
 sha256 = "642b937f7ed6bda84b41c91313f10e876739ab9e0659c58f80651aa88e9838ca"
 
 [[read]]
+path = "src/web/access.js"
+size = 26762
+sha256 = "0fcd730d8d941df33746ff1ebc7e1d5d9b6102671cab4b1ffcea168cf1bad5fc"
+
+[[read]]
 path = "src/web/app.css"
-size = 16019
-sha256 = "7bbd98223a19191dddb28c28e96885f9984f4c73b04967709b3f6838c4a2c373"
+size = 20386
+sha256 = "41cd04fa8f728d523adc62667e754caeabc74a2b7daee3219d90c048ded4a1f5"
 
 [[read]]
 path = "src/web/app.js"
-size = 73310
-sha256 = "44344c48dc3de81537a8046823ca227a82d7f1bf6003ed01a8a81d2965feeaf0"
+size = 78965
+sha256 = "d84264d11cf6c4dfd8a70422b456d66da23cac3ba962ded4e49ce36f3c124263"
 
 [[read]]
 path = "src/web/editors.js"
-size = 25948
-sha256 = "9e71b628e79659bcf5c36350320be49027ec0e5da0458c9104c4252df727e8b9"
+size = 26002
+sha256 = "91db65ccdcd506014bc7bbe1d7537e3920681c348d57fb3fd84cae48f526f7b9"
 
 [[read]]
 path = "src/web/index.html"
-size = 2587
-sha256 = "fb063ce7167a6d0910d16370fb8029482e470914c855959861357f0445ee4597"
+size = 2630
+sha256 = "a28e7d5931a28192f1c6c0db53436700032f00296da1c88da2f350a6c3c09252"
 
 [[read]]
 path = "src/web/portal.svg"
@@ -148,15 +157,15 @@ sha256 = "b8e760fcc331333012abf92123d868b1b277e96f26a3c85aed18b418c0faab81"
 
 [[read]]
 path = "src/web/status.html"
-size = 1290
-sha256 = "2e0133c3edc326dd1cc428972cff5657d82a254ce00e60d5c1724a6f50922af1"
+size = 1949
+sha256 = "a04da696fcb3d8ba10184cd86ea371fc491e443218886250a009f59410bf6fa1"
 
 [[read]]
 path = "src/web/status.js"
-size = 2108
-sha256 = "e755af673e200148bffa4f7617ef4911c539d0699d5d15d5ca15effcd1e9a1ca"
+size = 5127
+sha256 = "3eb8778428a5e050bbe5867f6711b88c0b5836e86e113dfcfacc98b66acea7e9"
 
 [[read]]
 path = "wit/rift-plugin.wit"
-size = 22860
-sha256 = "fc8f7c4c12a77aaaffdc41352bdbf59e66e221f0f14093453b7040963eb6e600"
+size = 22829
+sha256 = "937c0bd80cd7ae8b275d79f0197534fb77c5276c7127397123cf30b01e4e0f90"

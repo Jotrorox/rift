@@ -143,6 +143,7 @@ def main():
         with process([str(server)], directories[0], "server.log", server=True) as one:
             wait_ready(one, lambda: status_ready(ports[0], PROTOCOL), directories[0] / "server.log")
             config = f"""return {{
+                server_list = false,
                 listeners = {{ public = "127.0.0.1:0" }},
                 backends = {{
                     one = {{ address = "127.0.0.1:{ports[0]}", version = {PROTOCOL} }},

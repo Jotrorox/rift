@@ -13,12 +13,14 @@ for configuration, version aliases and how older clients display newer content.
 
 ## Run locally
 
-Start with `rift`. The distribution includes two optional Gyr workers.
-Keep `rift-component` beside the proxy for WebAssembly or trusted LuaJIT plugins and
-`rift-database` for SQL storage. From a source checkout, first run
-`make build` with Git, Make, a C11 toolchain, Meson, Ninja and `patch` installed.
-The build fetches the [pinned Gyr revision](gyr.version) or uses a local
-checkout containing it. See [installation](docs/install.md) for all targets.
+Start with `rift`. Keep `rift-component` beside the proxy for WebAssembly,
+`rift-luajit` for trusted LuaJIT plugins and `rift-database` for SQL storage.
+From a source checkout, first run
+`make build` with Python 3.11 or newer, Git, Make, a C11 toolchain, Meson,
+Ninja, curl, tar and patch installed. The first build fetches the
+[pinned Gyr revision](gyr.version) and a checksum-verified LuaJIT source
+archive. See [installation](docs/install.md#build-from-source) for offline
+inputs and cross-compilation.
 
 Start with a private, offline-mode Java Edition backend listening on
 `127.0.0.1:25566`. In an empty working directory with Rift on your path,
@@ -39,11 +41,15 @@ and forwarding](docs/authentication.md) and restrict access to all backend
 ports.** The proxy itself needs neither Java nor a separately installed Lua
 runtime. Individual game servers can have their own runtime requirements.
 
+Use `rift dev` for a disposable dashboard, broker and client credentials.
 For a short local test, skip the file and give both addresses directly.
 
 ```sh
 ./rift 127.0.0.1:25565 127.0.0.1:25566 'games.localhost=127.0.0.1:25567'
 ```
+
+By default Rift answers menu pings locally and discovers the backend's
+protocol before login. Use `--backend-status` to relay menu pings in this mode.
 
 ## Route a network
 
@@ -52,6 +58,8 @@ and `./rift --watch`. The configuration is a Lua table.
 
 ```lua
 return {
+    -- This example permits the ping command for unverified local users.
+    authentication = { allow_offline_hooks = true },
     listeners = { public = "127.0.0.1:25565" },
     backends = {
         lobby = "127.0.0.1:25566",

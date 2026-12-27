@@ -577,7 +577,8 @@ def configuration(scenario, backend, init_iterations, limit=16384):
     routes = {{ public = {policy} }},
     translation = {{ detect = false }}, -- The backend is a byte fixture that answers no status request.
     metrics = "127.0.0.1:0",
-    limits = {{ max_connections = {limit}, max_connections_per_address = {limit} }},
+    server_list = false,
+    limits = {{ max_connections = {limit}, max_connections_per_address = {limit}, max_players = {limit} }},
     {hook}
     {cache}
 }}

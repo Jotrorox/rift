@@ -15,18 +15,16 @@ static var LUA_BOUND: bool = false
 static var LUA_CURSOR: usize = 0
 pub static var PLAYERS_REVISION: u64 = 0
 
-// One synchronous publication may match all 256 slots on 255 brokers.
-// A local peer marker and slot each fit in one byte. The largest one-based
-// index is 65280. Only queue groups use the hash chains, and only buckets
-// touched by this publication have to be cleared.
-struct Choice { peer: u8, slot: u8, next: u16, bucket: u16 }
-const LOCAL: usize = PEERS
-const CHOICES: usize = (PEERS + 1) * SUBSCRIPTIONS
-static var SELECTED: [Choice; ..CHOICES] = []
-static var GROUP_HEADS: [u16; 65536] = [0; 65536]
+// A publication may reach every subscription across the entire mesh.
+// Grow the selection with the number of matches. Only queue groups use
+// hash chains, and only buckets touched by this publication need clearing.
+struct Choice { peer: u8, slot: u16, next: u32, bucket: u16 }
+pub const LOCAL: usize = PEERS
+static var GROUP_HEADS: [u32; 65536] = [0; 65536]
 
-fn select_member(rows: &mem.Rows<RemoteInterest>, peer: usize, slot: usize, group: &[u8], served: u64) {
-    var c = Choice { peer: peer as u8, slot: slot as u8, next: 0, bucket: 0 }
+fn select_member(rows: &mem.Rows<RemoteInterest>, filters: &[Pattern], selected: &mut [Choice; >..],
+    peer: usize, slot: usize, group: &[u8], served: u64) -> bool {
+    var c = Choice { peer: peer as u8, slot: slot as u16, next: 0, bucket: 0 }
     if group.len() != 0 {
         let b = str.hash(group) as usize % 65535 + 1
         c.bucket = b as u16
@@ -34,12 +32,12 @@ fn select_member(rows: &mem.Rows<RemoteInterest>, peer: usize, slot: usize, grou
         var link = c.next
         while link != 0 {
             let i = link as usize - 1
-            let previous = SELECTED[i]
+            let previous = selected[i]
             let host = previous.peer as usize
             let index = previous.slot as usize
             let (same, last) = if host == LOCAL {
-                let old = &SUBS[index].interest
-                (str.eq(group, &old.filter.queue), old.served)
+                let old = &filters[index]
+                (str.eq(group, &old.queue[0..old.queue_len as usize]), SUBS[index].interest.served)
             } else {
                 let old = &mem.row(rows, host)[index]
                 (str.eq(group, &old.queue[0..old.queue_len as usize]), old.served)
@@ -48,16 +46,44 @@ fn select_member(rows: &mem.Rows<RemoteInterest>, peer: usize, slot: usize, grou
                 // Local subscriptions are visited first. Rotate within
                 // that tier, using remote workers only if no local matches.
                 if (host != LOCAL || peer == LOCAL) && last > served {
-                    SELECTED[i].peer = c.peer
-                    SELECTED[i].slot = c.slot
+                    selected[i].peer = c.peer
+                    selected[i].slot = c.slot
                 }
-                return
+                return true
             }
             link = previous.next
         }
-        GROUP_HEADS[b] = (SELECTED.len() + 1) as u16
     }
-    SELECTED.push(c)
+    if !selected.try_reserve(1) { return false }
+    selected.push(c)
+    if c.bucket != 0 { GROUP_HEADS[c.bucket as usize] = selected.len() as u32 }
+    true
+}
+
+fn matches(rows: &mem.Rows<RemoteInterest>, filters: &[Pattern], subject: &[u8], selected: &mut [Choice; >..]) -> bool {
+    for i in 0..USED {
+        let s = &SUBS[i]
+        if s.interest.id == 0 || s.slow { continue }
+        let item = &filters[i]
+        if covers(&item.subject[0..item.subject_len as usize], subject) &&
+            !select_member(rows, filters, selected, LOCAL, i, &item.queue[0..item.queue_len as usize], s.interest.served) {
+            return false
+        }
+    }
+    if CONNECTED > 0 && federated(subject) {
+        for peer in 0..mem.count(rows) {
+            if !REMOTE[peer].online { continue }
+            let items = mem.row(rows, peer)
+            for i in 0..items.len() {
+                let item = &items[i]
+                if covers(&item.subject[0..item.subject_len as usize], subject) &&
+                    !select_member(rows, filters, selected, peer, i, &item.queue[0..item.queue_len as usize], item.served) {
+                    return false
+                }
+            }
+        }
+    }
+    true
 }
 
 fn deliver_choice(rows: &mut mem.Rows<RemoteInterest>, c: Choice, id: usize) -> bool {
@@ -92,30 +118,15 @@ fn publish_as(subject: &[u8], payload: &[u8], reply: &[u8], principal: &[u8]) ->
     }
     if USED == 0 && CONNECTED == 0 { return Some(0) }
     var rows = take_interests()
-    SELECTED.clear()
-    for i in 0..USED {
-        let s = &SUBS[i]
-        if s.interest.id != 0 && !s.slow && covers(&s.interest.filter.subject, subject) {
-            select_member(&rows, LOCAL, i, &s.interest.filter.queue, s.interest.served)
-        }
-    }
-    if CONNECTED > 0 && federated(subject) {
-        for peer in 0..mem.count(&rows) {
-            if !REMOTE[peer].online { continue }
-            let items = mem.row(&rows, peer)
-            for i in 0..items.len() {
-                let item = &items[i]
-                if covers(&item.subject[0..item.subject_len as usize], subject) {
-                    select_member(&rows, peer, i, &item.queue[0..item.queue_len as usize], item.served)
-                }
-            }
-        }
-    }
-    if SELECTED.len() == 0 { INTERESTS = Some(rows); return Some(0) }
-    let id = store(subject, reply, principal, payload)
+    let filters = take_patterns()
+    var selected: [Choice; >..] = []
+    let ok = matches(&rows, mem.values(&filters), subject, &mut selected)
+    PATTERNS = Some(filters)
+    if ok && selected.len() == 0 { INTERESTS = Some(rows); return Some(0) }
+    let id = if ok { store(subject, reply, principal, payload) } else { 0 }
     var count: usize = 0
-    for i in 0..SELECTED.len() {
-        let c = SELECTED[i]
+    for i in 0..selected.len() {
+        let c = selected[i]
         if c.bucket != 0 { GROUP_HEADS[c.bucket as usize] = 0 }
         if id != 0 && deliver_choice(&mut rows, c, id) { count += 1 }
     }
@@ -136,6 +147,7 @@ pub fn host_publish(subject: &[u8], payload: &[u8], reply: &[u8], caller: &[u8] 
 }
 
 pub fn publish(subject: &[u8], payload: &[u8], reply: &[u8]) -> usize {
+    if subject.len() > LIVE.subjects || reply.len() > LIVE.subjects { return 0 }
     publish_as(subject, payload, reply, "").unwrap_or(0)
 }
 
@@ -159,11 +171,11 @@ pub fn bind() {
 // Registrations from an active plugin belong to this VM generation. An
 // identical configured subscription already feeds this callback queue.
 pub fn subscribe_script(subject: &[u8], group: &[u8]) -> bool {
-    if !LUA_BOUND || !valid_subject(subject, true) || (group.len() > 0 && !valid_name(group)) { return false }
+    if !LUA_BOUND || subject.len() > LIVE.subjects || !valid_subject(subject, true) || !valid_queue(group) { return false }
     var n: usize = 0
     for i in 0..USED {
         if !SUBS[i].script || SUBS[i].interest.id == 0 { continue }
-        let filter = &SUBS[i].interest.filter
+        let filter = filter_at(i)
         if str.eq(subject, &filter.subject) && str.eq(group, &filter.queue) { return true }
         if SUBS[i].dynamic { n += 1 }
     }
@@ -181,11 +193,13 @@ pub fn unbind() {
     LUA_BOUND = false
 }
 
-fn next_script() -> Option<usize> {
-    if !LUA_BOUND || USED == 0 { return None }
-    for i in 0..USED {
-        let s = (i + LUA_CURSOR) % USED
-        if SUBS[s].script && SUBS[s].messages.size != 0 { return Some(s) }
+fn next_script() -> Option<(usize, usize)> {
+    if !LUA_BOUND { return None }
+    let n = SCRIPTS_IN_USE.len()
+    for i in 0..n {
+        let cursor = (i + LUA_CURSOR) % n
+        let slot = SCRIPTS_IN_USE[cursor]
+        if SUBS[slot].messages.size != 0 { return Some((slot, cursor + 1)) }
     }
     None
 }
@@ -212,10 +226,11 @@ fn message_table(m: &mut lua.VM, id: usize, filter: &Filter) -> Result<lua.HostV
 }
 
 pub fn receive(m: &mut lua.VM) -> Result<lua.HostValue, lua.Error> {
-    let i = match next_script() { Some(v) => v, None => return Ok(lua.HostValue.Nil) }
-    LUA_CURSOR = i + 1
+    let (i, cursor) = match next_script() { Some(v) => v, None => return Ok(lua.HostValue.Nil) }
+    LUA_CURSOR = cursor
     let id = pop(&mut SUBS[i].messages).unwrap()
-    let result = message_table(m, id, &SUBS[i].interest.filter)
+    let filter = filter_at(i)
+    let result = message_table(m, id, &filter)
     release(id)
     result
 }

@@ -2,6 +2,8 @@
 // callback or its private payload. Write the target version's slot format
 // directly, so a client may use menus on a backend of a different version.
 use auth
+use bus
+use cluster
 use fmt.float
 use lua
 use lua.HostValue
@@ -159,9 +161,9 @@ fn skull(m: &mut lua.VM, v: HostValue, protocol: i32, out: &mut [u8; >..]) -> Re
     if !absent(player) {
         if !absent(texture) || !absent(signature) { return Ok(false) }
         let name = match lua.value_bytes(m, player) { Ok(s) => s, Err(_) => return Ok(false) }
-        if let Some(slot) = players.find(name) {
-            let p = &players.SLOTS[slot]
-            return Ok(skull_tag(out, protocol, &p.name, &p.uuid, players.properties(slot)))
+        if let Some(p) = bus.target_row(name) {
+            let data = if p.peer == bus.LOCAL { players.properties(p.index) } else { cluster.remote_properties(p.index) }
+            return Ok(skull_tag(out, protocol, &p.name, &p.uuid, data))
         }
         if name.len() == 0 || name.len() > 36 { return Ok(false) }
         return Ok(skull_tag(out, protocol, "", &[0; 16], ""))

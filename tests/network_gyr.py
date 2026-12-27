@@ -84,7 +84,7 @@ def nether_codec(protocol):
     return registry, b"\x0a\0\0" + registry[start:stop]
 
 
-def world(protocol, entity, source=None):
+def world(protocol, entity, source=None, *, modern_mode=1):
     """Return a destination Join Game and its exact expected Respawn."""
     source = source or protocol
     # 1.14 has no hashed seed. A 1.15 client requires an eight-byte field.
@@ -117,7 +117,7 @@ def world(protocol, entity, source=None):
         return join, spawn + modes + b"\0\1\0" + suffix
     join += b"\0\1" + OVERWORLD + bytes([20, 2, 2, 0, 1, 0])
     join += (OVERWORLD if protocol < 766 else b"\0") + OVERWORLD + seed
-    join += bytes([1, 0 if protocol == 777 else 255, 0, 1, 0, 0])
+    join += bytes([modern_mode, 0 if protocol == 777 else 255, 0, 1, 0, 0])
     join += b"\x3f" if protocol >= 768 else b""
     join += bytes((protocol >= 776) + (protocol >= 766))
     return join, None
@@ -467,7 +467,7 @@ def check(binary, protocols, backend_protocol=None):
                 spec = f"{{address={spec},version={backend.expected_protocol}}}"
             addresses.append(f"{key}={spec}")
         config = directory / "rift.lua"
-        config.write_text(COMMANDS + "return {listeners={public='127.0.0.1:" + str(port)
+        config.write_text(COMMANDS + "return {authentication={allow_offline_hooks=true},listeners={public='127.0.0.1:" + str(port)
                           + "'},backends={" + ",".join(addresses) + "},routes={public='lobby'},"
                           + "translation={enabled=true,detect=false},"
                           + "network={hubs={'lobby'},bungeecord=true}}")

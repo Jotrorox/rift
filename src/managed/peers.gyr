@@ -31,11 +31,11 @@ pub const NO_DEMAND: Demand = Demand { reservations: 0, players: 0 }
 struct Delegation {
     route: usize, reply: u64, fresh_until: u64, status: u8,
     active: bool, control: bool, granted: bool, paused: bool, others: Demand, waiting: usize, op: Operation,
-    usage: HostUsage, dev: bool,
+    usage: HostUsage, dev: bool, matches: bool, reservation_mb: usize,
 }
 const LOCAL: Delegation = Delegation {
     route: 0, reply: 0, fresh_until: 0, status: UNREACHABLE,
-    active: false, control: false, granted: false, paused: false, others: NO_DEMAND, waiting: 0, op: IDLE_OP, usage: UNBOUNDED, dev: false,
+    active: false, control: false, granted: false, paused: false, others: NO_DEMAND, waiting: 0, op: IDLE_OP, usage: UNBOUNDED, dev: false, matches: false, reservation_mb: 0,
 }
 static var REMOTE: [Delegation; MAX] = [LOCAL; MAX]
 static var CHANGES: [u64; bus.PEERS] = [0; bus.PEERS]
@@ -58,6 +58,7 @@ pub fn private_game(a: socket.SocketAddr) -> bool {
 // separately checks membership, credentials and delegated destinations.
 fn read_exports(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
     NEXT_HOST = UNBOUNDED
+    NEXT_LABELS = []
     NEXT_EXPORT = [false; MAX]
     let cluster = lua.get_field(m, root, "cluster")?
     if missing(cluster) { return Ok(()) }
@@ -65,6 +66,8 @@ fn read_exports(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
     let services = lua.get_field(m, cluster, "services")?
     if missing(services) { return Ok(()) }
     read_capacity(m, services)?
+    let labels = lua.get_field(m, services, "labels")?
+    NEXT_LABELS = read_labels(m, labels)?
     let exports = lua.get_field(m, services, "exports")?
     if missing(exports) { return Ok(()) }
     let n = count_array(m, exports, MAX, "cluster.services.exports")?
@@ -88,6 +91,18 @@ pub fn candidate_plain(i: usize) -> bool {
 pub fn delegate(i: usize, peer: usize, wait_ms: u64) {
     REMOTE[i].route = peer + 1
     WAIT_MS = wait_ms
+}
+
+static var OWNER_NAMES: [[u8; ..64]; bus.PEERS] = [[]; bus.PEERS]
+
+pub fn note_owner(peer: usize, name: &[u8]) {
+    OWNER_NAMES[peer] = []
+    OWNER_NAMES[peer].extend(name)
+}
+
+fn remote_owner(i: usize) -> &[u8] {
+    if distributed(i) { return &LIVE[i].place.owner }
+    &OWNER_NAMES[REMOTE[i].route - 1]
 }
 
 pub fn delegated(i: usize) -> bool { i < MAX && REMOTE[i].route != 0 }
@@ -246,15 +261,23 @@ fn vacancy(i: usize) -> u8 {
 // Break ties by slot order and account for speculative demand that
 // has not reached the owner yet. Headroom is checked again on admission.
 fn choose_open(g: Group, tried: &[bool; MAX], scaling: bool) -> Option<usize> {
+    var headroom: [usize; config.CLUSTER_MEMBERS] = [0; config.CLUSTER_MEMBERS]
     var counts: [usize; config.CLUSTER_MEMBERS] = [0; config.CLUSTER_MEMBERS]
     var seen: [bool; config.CLUSTER_MEMBERS] = [false; config.CLUSTER_MEMBERS]
     for j in g.first..g.first + g.slots {
         let route = REMOTE[j].route
         if !seen[route] {
-            counts[route] = owner_usage(j).instances
+            let u = owner_usage(j)
+            headroom[route] = memory_headroom(u)
+            counts[route] = u.instances
             seen[route] = true
         }
-        if delegated(j) && remote_status(j) == VACANT && demand(j).reservations != 0 { counts[route] += 1 }
+        if delegated(j) && remote_status(j) == VACANT && demand(j).reservations != 0 {
+            counts[route] += 1
+            if headroom[route] != UNKNOWN {
+                headroom[route] -= owner_cost(j).min(headroom[route])
+            }
+        }
     }
     var selected = config.NONE
     for j in g.first..g.first + g.slots {
@@ -264,7 +287,11 @@ fn choose_open(g: Group, tried: &[bool; MAX], scaling: bool) -> Option<usize> {
         if selected == config.NONE { selected = j; continue }
         let current = counts[REMOTE[j].route]
         let best = counts[REMOTE[selected].route]
-        if (if g.pack { current > best } else { current < best }) { selected = j }
+        if g.placement == LEAST_MEMORY {
+            let free = headroom[REMOTE[j].route]
+            let previous = headroom[REMOTE[selected].route]
+            if free > previous || free == previous && current < best { selected = j }
+        } else if (if g.placement == PACK { current > best } else { current < best }) { selected = j }
     }
     if selected == config.NONE { None } else { Some(selected) }
 }

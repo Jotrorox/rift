@@ -101,7 +101,7 @@ pub fn stop_for_move(i: usize) -> u8 {
 pub fn stage_move(i: usize, spare: usize, peer: &[u8], port: u16) -> bool {
     if !moving(i) || owns(i) || !local_launch(i) || !persistent(i) || !mobile(i) || OWNER == i || CLOSING ||
         SCHEDULE != AVAILABLE || SERVERS[i].reservations != 0 || !world_offline(i) || CLEAN_PENDING[i] ||
-        !room_on_host(host_usage(), LIVE[i].reservation_mb) { return false }
+        !matches_node(i, peer, &LABELS) || !room_on_host(host_usage(), LIVE[i].reservation_mb) { return false }
     if spare != i {
         if !owns(spare) || !moving(spare) || OWNER == spare || charged(spare) || !world_offline(spare) ||
             group_base(i) != group_base(spare) || SERVERS[spare].state != State.Stopped { return false }

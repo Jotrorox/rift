@@ -3,6 +3,7 @@
 Pass a string to send plain text. Use markup for styling, a message key
 for localization or a vanilla component table for explicit component
 fields. A command that returns styled text wraps the result in `message`.
+To try these commands, enable [player hooks](lua.md#hooks) in `rift.lua`.
 
 ```lua
 rift.command("hello", function(p)

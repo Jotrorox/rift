@@ -99,9 +99,9 @@ def check_config(nodes, first, cfg):
         alpha.check(consumer.replace(old, new), False)
     for invalid in ("0.0.0.0", "192.0.2.1", "localhost", "::", "2001:db8::1", "10.0.0.1:42"):
         alpha.check(consumer.replace(f"address='{HOST}'", f"address='{invalid}'"), False)
-    for invalid in ("memory_mb=-1", "max_instances=0", "memory_mb=0", "max_instances=257", "unknown=1024"):
+    for invalid in ("memory_mb=-1", "max_instances=0", "memory_mb=0", "max_instances=513", "unknown=1024"):
         bravo.check(host.replace(EXPORT, EXPORT + f",capacity={{{invalid}}}"), False)
-    for threshold, valid in ((65536, True), (255 * 16384, True), (255 * 16384 + 1, False)):
+    for threshold, valid in ((65536, True), (255 * 32768, True), (255 * 32768 + 1, False)):
         scaling = f"scaling={{capacity_per_instance=5,queue_threshold={threshold}}}"
         alpha.check(consumer.replace("instances=0", scaling), valid)
     bravo.check(host.replace("template='game'", "template='game',reservation_mb=0"), False)
@@ -158,9 +158,8 @@ def manual(nodes, first, lobby):
     assert [h["peer"] for h in hosts] == list(HOSTS)
     assert all(h["slots"] == 2 and not h["active"] and h["can_control"] and h["can_create"] for h in hosts)
     assert json.loads((alpha.root / "alpha.json").read_text())["slots"] == []
-    # Controllers can operate groups without receiving console, backup,
-    # template or arbitrary command access. A game peer cannot control
-    # another host unless explicitly listed there.
+    # The control grant belongs to the ingress only. A game peer cannot
+    # operate another host merely because both host the same group.
     online(bravo, "inactive", "arena-2")
     for line in ("create arena charlie", "group stop arena charlie", "group stop arena"):
         bravo.command(line, ok=False)
@@ -182,7 +181,13 @@ def manual(nodes, first, lobby):
     alpha.command("restart arena-2")
     operation(alpha, "arena-2", "restart")
     until(lambda: server(charlie, "arena-2"), lambda s: s["state"] == "running" and s["pid"] != pid)
-    for line in ("console arena-2 stop", "logs arena-2", "backup arena-2", "restore arena-2",
+    online(bravo, "running", "arena-2")
+    for line in ("console arena-2 stop", "logs arena-2"):
+        bravo.command(line, ok=False)
+    assert "queued" in alpha.command("console arena-2 say hello from ingress")
+    until(lambda: alpha.command("logs arena-2"), lambda text: "received say hello from ingress" in text)
+    for line in ("console arena-2", "logs arena-2 extra", "console arena-2 " + "x" * 512,
+                 "console arena-2 say no\nstop", "backup arena-2", "restore arena-2",
                  "remove arena-2 extra", "create arena-2", "group stop arena-2"):
         alpha.command(line, ok=False)
     alpha.command("stop arena-2")
@@ -309,22 +314,26 @@ def automatic(nodes, first, lobby):
     assert next(b for b in alpha.command("status")["backends"] if b["name"] == "arena")["available"]
     assert not group(alpha)["hosts"][0]["reachable"]
     with closing(login(alpha, "Away", "arena")) as live:
-        assert live.where() == "arena-2"
-        demand(charlie, 1, name="arena-2")
-        pid = server(charlie, "arena-2")["pid"]
+        replacement = live.where()
+        assert replacement not in SLOTS
+        row = server(charlie, replacement)
+        assert row["slot"] == "arena-2" and row["instance_id"] > len(SLOTS)
+        demand(charlie, 1, name=row["slot"])
+        pid = row["pid"]
         bravo.start(cfg[bravo])
         online(alpha, "available", "arena")
-        assert live.where() == "arena-2"
-        assert server(charlie, "arena-2")["pid"] == pid
+        assert live.where() == replacement
+        assert server(charlie, replacement)["pid"] == pid
         crash(alpha)
-        demand(charlie, 1, name="arena-2", timeout=1)
+        demand(charlie, 1, name=row["slot"], timeout=1)
     # A missing ingress retires only its own holds. Allocation returns to
     # zero when the lease expires.
     wait_count(charlie, 0)
     alpha.start(cfg[alpha])
     wait_for_slots(alpha, "available")
     with closing(login(alpha, "Retry", "arena")) as retry:
-        assert retry.where() == "arena"
+        assert retry.where() not in SLOTS
+        assert server(bravo, retry.where())["slot"] == "arena"
     wait_count(alpha, 0)
     print("ok parallel zero-to-four allocation, per-game capacity, host outage, lease expiry and scale-in", flush=True)
 
@@ -439,8 +448,9 @@ def pressure(nodes, first, lobby):
         wait_count(alpha, 1)
         online(alpha, "available", released)
         with closing(login(alpha, "Reused", "arena")) as replacement:
-            assert SLOTS.index(replacement.where()) % 2 == SLOTS.index(released) % 2
-            assert replacement.where() != winners[1].where()
+            chosen = replacement.where()
+            assert chosen != released and chosen != winners[1].where()
+            assert SLOTS.index(server(alpha, chosen)["slot"]) % 2 == SLOTS.index(released) % 2
     wait_count(alpha, 0)
     until(lambda: group(alpha), lambda g: all(h["allocated_mb"] == 0 for h in g["hosts"]))
     # Minimums must be able to move to a cheaper eligible host, even
@@ -454,7 +464,7 @@ def pressure(nodes, first, lobby):
     online(alpha, "running", "arena-2")
     wait_count(alpha, 1)
     with closing(login(alpha, "Warm", "arena")) as warm:
-        assert warm.where() == "arena-2"
+        assert server(charlie, warm.where())["slot"] == "arena-2"
         rejected(alpha, "Full", "arena")
         assert group(alpha)["hosts"][0]["allocated_instances"] == 0
     print("ok concurrent placement, safe reuse and an automatic minimum away from a full host", flush=True)

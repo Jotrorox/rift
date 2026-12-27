@@ -70,7 +70,8 @@ def wait_ready(proxy, proc):
     def ready():
         assert proc.poll() is None, proxy.log.read_text()
         try:
-            proxy.request()
+            if proxy.request(endpoint="/api/status")["admission"] == "startup":
+                return False
             with socket.create_connection(("127.0.0.1", proxy.front), timeout=1):
                 return True
         except (OSError, http.client.HTTPException):
@@ -110,6 +111,7 @@ def check_directory(owner, root, backend):
     server = Backend("lobby")
     try:
         extra = """
+        authentication={allow_offline_hooks=true},
         on_join=function(ctx)
           local dir = rift.players
           local entry = assert(dir.lookup(ctx.uuid))

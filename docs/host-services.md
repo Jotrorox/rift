@@ -5,15 +5,17 @@ requests through Rift. A callback has access to these services without direct
 file or socket access. Load a module during setup, then call its methods from
 a hook, a timer, a job or another running callback.
 
-This configuration records visits, reports local population once a minute and
-stores the status of the latest delivery. The receiver listens on loopback.
-In production, use an HTTPS endpoint you control.
+This configuration records visits, reports the network player count once a
+minute and stores the status of the latest delivery. The loopback example
+allows unverified test players. In production, configure [online authentication
+and forwarding](authentication.md) and use an HTTPS endpoint you control.
 
 ```lua
 local store = require("rift.store")
 local http = require("rift.http")
 
 return {
+    authentication = { allow_offline_hooks = true },
     listeners = { entry = "127.0.0.1:25565" },
     backends = { lobby = "127.0.0.1:25566" },
     routes = { entry = "lobby" },
@@ -134,7 +136,7 @@ rift.every("heartbeat", 30000, function(ctx)
     rift.publish("jobs.heartbeat", (ctx.peer or "solo") .. " " .. ctx.term)
 end)
 
-rift.every("local_count", 30000, { scope = "peer" }, function(ctx)
+rift.every("network_count", 30000, { scope = "peer" }, function(ctx)
     print(ctx.job, rift.players.count())
 end)
 ```

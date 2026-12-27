@@ -32,7 +32,7 @@ fn add_grants(m: &mut lua.VM, t: HostValue, field: &[u8], write: bool, limits: &
     Ok(n)
 }
 
-fn read_limits(m: &mut lua.VM, t: HostValue, d: &mut Spec) -> Result<(), lua.Error> {
+fn read_limits(m: &mut lua.VM, t: HostValue, d: &mut Spec, local: bool) -> Result<(), lua.Error> {
     let spec = &mut d.limits
     match lua.get_field(m, t, "isolation")? {
         HostValue.Nil => {}
@@ -49,12 +49,12 @@ fn read_limits(m: &mut lua.VM, t: HostValue, d: &mut Spec) -> Result<(), lua.Err
             }
         }
     }
-    if spec.isolate && process.landlock_abi().unwrap_or(0) < 3 {
+    if local && spec.isolate && process.landlock_abi().unwrap_or(0) < 3 {
         return Err(invalid("isolation requires Linux with Landlock ABI 3 or later", &d.name))
     }
     let limits = lua.get_field(m, t, "limits")?
     if missing(limits) { return Ok(()) }
-    if !CGROUPS { return Err(invalid("server limits require Linux cgroup v2", &d.name)) }
+    if local && !CGROUPS { return Err(invalid("server limits require Linux cgroup v2", &d.name)) }
     fields(m, limits, "cgroup memory_mb pids")?
     let root = value(m, limits, "cgroup", "")?
     if root.len() == 0 || root[0] != b'/' || root.len() > 900 { return Err(invalid("limits.cgroup must be an absolute delegated parent", &d.name)) }

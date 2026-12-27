@@ -23,19 +23,21 @@ const LOST_OWNER: u8 = 16
 
 struct Relocation {
     ticket: u64, base: u64, phase: u8, options: u8, ready: u8, mode: u8, failure: u8, cleanup: u8,
+    instance: [u8; ..32], serial: u64, spare_serial: u64,
     name: [u8; ..32], spare: [u8; ..32], source: [u8; ..64], target: [u8; ..64],
     controller: [u8; ..64], backup: [u8; ..128], contract: [u8; 32],
     old_port: u16, port: u16, files: u64, copied: u64, reused: u64, matched: u64,
 }
 const NO_RELOCATION: Relocation = Relocation {
+    instance: [], serial: 0, spare_serial: 0,
     ticket: 0, base: 0, phase: 0, options: 0, ready: 0, mode: 0, failure: 0, cleanup: 0, name: [], spare: [], source: [], target: [],
     controller: [], backup: [], contract: [0; 32], old_port: 0, port: 0, files: 0, copied: 0, reused: 0, matched: 0,
 }
 
 struct Assignment {
-    name: [u8; ..32], owner: [u8; ..64], port: u16, revision: u64, mode: u8, active: bool,
+    name: [u8; ..32], owner: [u8; ..64], port: u16, serial: u64, revision: u64, mode: u8, active: bool,
 }
-const NO_ASSIGNMENT: Assignment = Assignment { name: [], owner: [], port: 0, revision: 0, mode: 0, active: false }
+const NO_ASSIGNMENT: Assignment = Assignment { name: [], owner: [], port: 0, serial: 0, revision: 0, mode: 0, active: false }
 static var ASSIGNMENTS: [Assignment; ..GAMES] = []
 static var LAYOUT: u64 = 0
 static var JOB_MOVE: Relocation = NO_RELOCATION
@@ -66,6 +68,9 @@ fn write_move(buf: &mut [u8; >..], job: &Relocation) {
     buf.push(job.cleanup)
     bus.put_string(buf, &job.name)
     bus.put_string(buf, &job.spare)
+    bus.put_string(buf, &job.instance)
+    put_number(buf, job.serial)
+    put_number(buf, job.spare_serial)
     bus.put_string(buf, &job.source)
     bus.put_string(buf, &job.target)
     bus.put_string(buf, &job.controller)
@@ -91,6 +96,9 @@ fn read_move(r: &mut bytes.Reader) -> Result<Relocation, bytes.Error> {
     job.cleanup = r.read_u8()?
     read_label(r, &mut job.name)?
     read_label(r, &mut job.spare)?
+    read_label(r, &mut job.instance)?
+    job.serial = r.read_u64be()?
+    job.spare_serial = r.read_u64be()?
     read_label(r, &mut job.source)?
     read_label(r, &mut job.target)?
     read_label(r, &mut job.controller)?
@@ -119,10 +127,10 @@ fn assignment_index(name: &[u8]) -> usize {
     ASSIGNMENTS.len()
 }
 
-fn set_assignment(name: [u8; ..32], owner: [u8; ..64], port: u16, active: bool, mode: u8) {
+fn set_assignment(name: [u8; ..32], owner: [u8; ..64], port: u16, serial: u64, active: bool, mode: u8) {
     let index = assignment_index(&name)
     if index == ASSIGNMENTS.len() { ASSIGNMENTS.push(NO_ASSIGNMENT) }
-    ASSIGNMENTS[index] = Assignment { name: name, owner: owner, port: port, active: active, mode: mode, revision: LAYOUT }
+    ASSIGNMENTS[index] = Assignment { name: name, owner: owner, port: port, serial: serial, active: active, mode: mode, revision: LAYOUT }
 }
 
 fn sender_name(job: &Relocation) -> &[u8] {
@@ -204,8 +212,8 @@ fn apply_relocation(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
             if grouped && assignment_index(&job.spare) == ASSIGNMENTS.len() { required += 1 }
             if required > GAMES { JOB_MOVE.phase = COPY_FAILED; return Ok(()) }
             LAYOUT += 1
-            set_assignment(job.name, job.target, job.port, true, job.mode)
-            if grouped { set_assignment(job.spare, job.source, job.old_port, false, 0) }
+            set_assignment(job.name, job.target, job.port, job.serial, true, job.mode)
+            if grouped { set_assignment(job.spare, job.source, job.old_port, job.spare_serial, false, 0) }
             JOB_MOVE.phase = COMMITTED
             MAP_CHANGED = true
         }
@@ -224,6 +232,7 @@ fn placement_image(buf: &mut [u8; >..], portable: bool) {
         bus.put_string(buf, &a.owner)
         put_port(buf, a.port)
         put_number(buf, a.revision)
+        put_number(buf, a.serial)
         buf.push(a.mode)
         buf.push(if a.active { 1 } else { 0 })
     }
@@ -241,6 +250,7 @@ fn restore_placements(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
         read_label(r, &mut a.owner)?
         a.port = r.read_u16be()?
         a.revision = r.read_u64be()?
+        a.serial = r.read_u64be()?
         a.mode = r.read_u8()?
         let active = r.read_u8()?
         if a.port == 0 || a.revision == 0 || a.revision > LAYOUT || a.mode > 15 || active > 1 ||

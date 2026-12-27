@@ -118,12 +118,12 @@ def frame(opcode, *fields):
     return struct.pack(">I", len(body)) + body
 
 
-async def read_frame(reader):
+async def read_frame(reader, timeout=5):
     async def read():
         size = int.from_bytes(await reader.readexactly(4), "big")
         assert 0 < size <= 1_114_112, size
         return await reader.readexactly(size)
-    return await asyncio.wait_for(read(), 5)
+    return await asyncio.wait_for(read(), timeout)
 
 
 def unpack_message(body):
@@ -143,10 +143,11 @@ async def send_one(bus, request):
     return await read_frame(reader)
 
 
-async def subscribe(bus, pattern, group="", local=False):
+async def subscribe(bus, pattern, group="", local=False, *, timeout=5):
     reader, writer = await bus.create_stream()
     writer.write(frame(6, string(pattern), string(group), b"\x01" if local else b""))
-    assert await read_frame(reader) == OK
+    result = await read_frame(reader, timeout=timeout)
+    assert result == OK, (pattern[:40], result[:128])
     return reader, writer
 
 
@@ -181,6 +182,7 @@ class Proxy:
     def source(self, *, cluster="", subscriptions="", callback="", extra="", backend=25566):
         return f"""
 return {{
+  authentication = {{allow_offline_hooks = true}},
   listeners = {{ public = "{HOST}:{self.game}" }},
   backends = {{ lobby = "{HOST}:{backend}" }},
   routes = {{ public = "lobby" }},
@@ -282,17 +284,17 @@ return {{
                            headers={"Authorization": "Bearer " + self.env["RIFT_ADMIN_TOKEN"]})
             response = client.getresponse()
             assert response.status == 200
-            return {key: int(count) for key, count in (line.split() for line in
+            return {key: float(count) if "." in count else int(count) for key, count in (line.rsplit(" ", 1) for line in
                     response.read().decode().splitlines() if line.startswith(("rift_bus_", "rift_cluster_")))}
         finally:
             client.close()
 
     @asynccontextmanager
-    async def client(self, variable="RIFT_TEST_BUS"):
+    async def client(self, variable="RIFT_TEST_BUS", *, idle_timeout=6):
         # aioquic.connect binds a dual-stack wildcard. macOS can assign it
         # a port owned by an IPv4 wildcard socket, which then gets our replies.
         cfg = QuicConfiguration(is_client=True, alpn_protocols=[ALPN], server_name=HOST,
-                                cafile=str(self.root / "ca.pem"), idle_timeout=6)
+                                cafile=str(self.root / "ca.pem"), idle_timeout=idle_timeout)
         transport, client = await asyncio.get_running_loop().create_datagram_endpoint(
             lambda: QuicConnectionProtocol(QuicConnection(configuration=cfg)),
             local_addr=(HOST, 0), family=socket.AF_INET)

@@ -36,7 +36,7 @@ def main():
     BUILD.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="admission-", dir=BUILD) as folder:
         project = Path(folder)
-        for directory in ("src", "components/protocol", "database/protocol", "data"):
+        for directory in ("src", "process_guard", "components/protocol", "database/protocol", "data"):
             shutil.copytree(ROOT / directory, project / directory,
                             ignore=shutil.ignore_patterns("tests", ".gyr", "build", "__pycache__"))
         for name in ("gyr.toml", "LICENSE", "THIRD_PARTY_NOTICES", "VERSION", "examples/rift.lua",

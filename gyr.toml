@@ -14,9 +14,10 @@ queue = 8
 data = "3072 MiB"
 tls = { connections = 32 }
 # Every player's task lives here. The space is reserved, and used as it fills.
-stacks = { sessions = "1024 MB", listeners = "512 KB", managed = "2 MB", plugins = "32 MB", messaging = "1 MB", subscriptions = "8 MB", operators = "8 MB", peers = "192 MB", lookups = "1 MB" }
+stacks = { sessions = "1024 MB", overflow = "1024 MB", listeners = "1 MB", managed = "4 MB", plugins = "128 MB", messaging = "8 MB", streams_a = "320 MB", streams_b = "320 MB", streams_c = "320 MB", streams_d = "320 MB", operators = "8 MB", peers = "192 MB", lookups = "1 MB" }
 
 [deps]
+process_guard = { path = "process_guard" }
 lua = { lib = "lua" }
 quic = { lib = "quic" }
 raft = { lib = "raft" }

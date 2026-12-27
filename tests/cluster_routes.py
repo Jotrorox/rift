@@ -147,6 +147,9 @@ def exercise(root, args, count, backend):
                 # All replacement TLS handshakes have finished. The first
                 # generation remains live until application introductions.
                 assert all_up and up == count
+                assert "transferred" in markers, log.read_text()
+                if count >= 32:
+                    assert {"holding", "contended"} <= markers, log.read_text()
                 (root / "introduce").touch()
             if all_up and "replaced" in markers:
                 if stable is None:

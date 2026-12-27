@@ -13,6 +13,7 @@ use os.clock
 use os.socket.tcp
 use permissions
 use players
+use plugins
 use policy
 use queue
 use str
@@ -100,6 +101,7 @@ pub fn render_for(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) {
     metric(out, "rift_draining", if control.DRAINING { 1 } else { 0 })
     managed.metrics(out, visible)
     permissions.metrics(out)
+    plugins.metrics(out)
     bus.metrics(out)
     cluster.metrics(out)
     for i in 0..config.NBACKENDS {

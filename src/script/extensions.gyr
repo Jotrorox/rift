@@ -1,12 +1,24 @@
 // Console and HTTP invocations are explicit registrations. The authenticated
 // actor is separate from player identity, so a console operator never acquires
 // a player's UUID, server, locale or callback-local permissions.
+use admin
 use config
 use lua
 use lua.HostValue
 use plugins
 use presentation
+use str
 use str.utf8
+
+// The slash distinguishes the configuration callback from every legal
+// plugin id. Keep it rooted with the other HTTP callbacks across GC.
+fn register_web(m: &mut lua.VM, rt: &mut Runtime, t: HostValue) -> Result<bool, lua.Error> {
+    let v = lua.get_field(m, t, "on_http")?
+    if is_nil(v) { return Ok(true) }
+    if !is_function(m, v) { return Ok(bad("on_http must be a function")) }
+    lua.set_field(m, rt.http, plugins.WEB_HOOK, v)?
+    Ok(true)
+}
 
 fn register_http(m: &mut lua.VM, rt: &mut Runtime, key: HostValue, callback: HostValue) -> Result<(), lua.Error> {
     if !rt.loading { return Err(error("register HTTP handlers during configuration")) }
@@ -74,18 +86,40 @@ fn http_callback(m: &mut lua.VM, rt: &Runtime, call: &plugins.Extension) -> Resu
     put(m, ctx, "method", call.method)?
     put(m, ctx, "path", call.path)?
     put(m, ctx, "query", call.query)?
-    put(m, ctx, "body", call.body)?
+    if config.equal(call.name, plugins.WEB_HOOK) {
+        let input = match plugins.web_input(call.slot) { Some(v) => v, None => return Err(error("expired HTTP request")) }
+        let context = match admin.http_context(m, call.actor, input.digest)? {
+            Some(v) => v,
+            None => return Err(error("expired HTTP operator")),
+        }
+        let headers = lua.new_table(m)?
+        var entries = str.split(input.headers, 0)
+        while let Some(key) = entries.next() {
+            if key.len() == 0 { break }
+            let mark = lua.value_mark(m)
+            put(m, headers, key, entries.next().unwrap_or(""))?
+            lua.release_values(m, mark)?
+        }
+        lua.set_field(m, ctx, "headers", headers)?
+        lua.set_field(m, ctx, "context", context)?
+        put(m, ctx, "body", input.body)?
+    } else {
+        put(m, ctx, "body", call.body)?
+    }
     Ok(Invocation.Single(Reply.Http, callback, ctx))
 }
 
 fn http_result(m: &mut lua.VM, v: HostValue, slot: usize) -> Result<(), lua.Error> {
     if is_nil(v) { plugins.extension_http(slot, 0, "", ""); return Ok(()) }
+    let site = plugins.web_input(slot).is_some()
     if !is_table(m, v) {
+        if site { return Err(error("on_http must return nil or a response table")) }
         plugins.extension_http(slot, 200, "text/plain", lua.value_bytes(m, v)?)
         return Ok(())
     }
     var status: u32 = 200
-    var mime: &[u8] = "text/plain"
+    var mime: &[u8] = if site { "text/plain; charset=utf-8" } else { "text/plain" }
+    var has_body = false
     var body: &[u8] = ""
     var prev = HostValue.Nil
     while let Some((key, item)) = lua.table_next(m, v, prev)? {
@@ -100,8 +134,10 @@ fn http_result(m: &mut lua.VM, v: HostValue, slot: usize) -> Result<(), lua.Erro
             mime = lua.value_bytes(m, item)?
         } else if config.equal(name, "body") {
             body = lua.value_bytes(m, item)?
+            has_body = true
         } else { return Err(error("unknown HTTP response field")) }
     }
+    if site && !has_body { return Err(error("on_http requires a response body")) }
     plugins.extension_http(slot, status, mime, body)
     Ok(())
 }

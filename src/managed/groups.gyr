@@ -32,24 +32,35 @@ pub fn missed_admission(i: usize) -> bool {
     !room(i)
 }
 
-// A group occupies consecutive slots, named "arena", "arena-2", ... .
-// Addressing the first name balances over all active members. Addressing
-// a numbered member directly bypasses balancing, never admission checks.
+// A group occupies consecutive slots. Its routing alias balances over
+// active members. A numbered instance bypasses balancing and still
+// passes through every admission check.
 pub fn choose(i: usize) -> Option<usize> { choose_except(i, &[false; MAX]) }
 
 // Health and command completion need an answer about the routing name.
 // They must neither register a game nor require its first host to be up.
-pub fn routable(i: usize) -> bool {
-    if !distributed(i) { return eligible(i) }
-    if group_base(i) == i { return choose(i).is_some() }
-    slot_active(i) && eligible(i)
+pub fn routable(i: usize, generation: u64 = 0) -> bool {
+    if i >= config.NBACKENDS { return false }
+    if generation != 0 { return instance_id(i) == generation && slot_active(i) && eligible(i) }
+    let g = LIVE[i].group
+    if g.slots == 0 { return eligible(i) }
+    if g.first != i { return slot_active(i) && eligible(i) }
+    if distributed(i) { return choose(i).is_some() }
+    for j in i..i + g.slots {
+        if eligible(j) && !control.drained(j) { return true }
+    }
+    false
 }
 
 // Owner status is a snapshot. A different proxy can win the last seat
 // between selection and a fresh reservation. Retry only other members
 // of this same group, never the explicitly addressed numbered endpoint.
-pub fn choose_except(i: usize, tried: &[bool; MAX]) -> Option<usize> {
+pub fn choose_except(i: usize, tried: &[bool; MAX], generation: u64 = 0, current: usize = config.NONE) -> Option<usize> {
     if i >= config.NBACKENDS || CLOSING { return None }
+    if generation != 0 {
+        if tried[i] || instance_id(i) != generation || !slot_active(i) || !eligible(i) { return None }
+        return Some(i)
+    }
     let g = LIVE[i].group
     let across = distributed(i)
     if !across || i != g.first {
@@ -65,10 +76,13 @@ pub fn choose_except(i: usize, tried: &[bool; MAX]) -> Option<usize> {
         if tried[j] || !eligible(j) || control.drained(j) { continue }
         // Use the capacity already available before waking another host.
         if across && !slot_active(j) && total_demand(j).reservations == 0 { continue }
-        if selected == config.NONE {
+        // A transfer can only enter a different game. Keep the current
+        // member as a fallback solely to report a same-server request.
+        if selected == config.NONE || selected == current {
             selected = j
             continue
         }
+        if j == current { continue }
         let busy = total_demand(j).reservations
         let best = total_demand(selected).reservations
         let free = room(j)
@@ -107,12 +121,21 @@ fn free_slot(j: usize) -> bool {
 }
 
 fn free_member(g: Group) -> Option<usize> {
-    for j in g.first..g.first + g.slots { if owns(j) && free_slot(j) { return Some(j) } }
-    None
+    var selected = config.NONE
+    var best: u64 = 0
+    for j in g.first..g.first + g.slots {
+        if !owns(j) || !free_slot(j) { continue }
+        if let Some(serial) = next_serial(j) {
+            if selected == config.NONE || serial < best { selected = j; best = serial }
+        }
+    }
+    if selected == config.NONE { None } else { Some(selected) }
 }
 
 fn register(i: usize, start: bool) -> bool {
-    if !owns(i) || !free_slot(i) || paused(i) || !persist(i, Change.Add) { return false }
+    if !owns(i) || !free_slot(i) || paused(i) { return false }
+    let id = match next_serial(i) { Some(v) => v, None => return false }
+    if !bind_instance(i, id, true) { return false }
     activate(i, start)
     instance_event(i, "created")
     let g = LIVE[i].group

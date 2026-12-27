@@ -24,6 +24,7 @@ for name, node in pairs(nodes) do
     if name ~= rift.peer then peers[name] = "{HOST}:" .. node.peer end
 end
 return {{
+  authentication = {{allow_offline_hooks = true}},
   listeners = {{ public = "{HOST}:" .. me.game }},
   backends = {{ lobby = "{HOST}:25566" }},
   routes = {{ public = "lobby" }},

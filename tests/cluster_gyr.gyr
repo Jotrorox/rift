@@ -8,7 +8,7 @@ fn cluster_settings(source: &[u8]) -> bool {
     lua.init(&mut m, &lua.DEFAULT_LIMITS).unwrap()
     let _ = lua.exec_values(&mut m, source, &mut out).unwrap()
     let t = lua.result_value(&mut m, 0).unwrap()
-    let valid = cluster.configure(&mut m, t).unwrap_or(false)
+    let valid = cluster.configure(&mut m, t, [0; 32]).unwrap_or(false)
     lua.close(&mut m, &mut out).unwrap()
     valid
 }

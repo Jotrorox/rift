@@ -40,6 +40,8 @@ def wait(condition, message, timeout=6):
 def config(ports, extra="", target="lobby"):
     backends = ", ".join(f"{name} = '127.0.0.1:{port}'" for name, port in ports.items())
     return f"""return {{
+        authentication = {{allow_offline_hooks=true}},
+        translation = {{detect=false}}, server_list = false,
         listeners = {{ public = "127.0.0.1:0" }}, metrics = "127.0.0.1:0",
         backends = {{ {backends} }}, routes = {{ public = "{target}" }},
         {extra}
@@ -166,7 +168,7 @@ def check_cli(binary):
                      (listen, dest, "--translation", "off", "--translation", "auto"),
                      (listen, dest, "--max-connections", "1", "--max-connections", "2"),
                      (listen, dest, "--metrics", "127.0.0.1:0", "--metrics", "127.0.0.1:0"),
-                     (listen, dest, "--max-connections", "16385"),
+                     (listen, dest, "--max-connections", "32769"),
                      (listen, dest, "*..test=" + dest),
                      (listen, dest, "test.=" + dest, "TEST=" + dest)):
             assert "rift: error" in cli(*args, ok=False)
@@ -174,7 +176,7 @@ def check_cli(binary):
         assert "distinct ignoring case" in cli("check", ok=False)
         path.write_text(config({"lobby": 25566}).replace("127.0.0.1:0", listen))
         assert "overlaps" in cli("check", ok=False)
-        for option in ("limits={max_players=0}", "limits={max_connections=16385}",
+        for option in ("limits={max_players=0}", "limits={max_connections=32769}",
                        "proxy_protocol={trusted_proxies={'192.0.2.1/24'}}",
                        "proxy_protocol={trusted_proxies={'localhost'}}",
                        "health={unhealthy_threshold=0}", "queue={capacity={unknown=1}}",
@@ -420,42 +422,42 @@ def check_world_deadlines(binary):
 
 def check_topology(binary):
     with servers("lobby", "last") as (_, ports):
-        def topology(count, listeners=64):
+        def topology(count, listeners=128):
             bindings = ",".join(f"p{i}='127.0.0.1:0'" for i in range(listeners))
             routes = ",".join(f"p{i}='lobby'" for i in range(listeners))
             slots = {"lobby": ports["lobby"]}
-            slots.update({f"spare{i}": ports["lobby"] for i in range(min(count, 255) - 1)})
-            if count >= 256:
+            slots.update({f"spare{i}": ports["lobby"] for i in range(min(count, 511) - 1)})
+            if count >= 512:
                 slots["last"] = ports["last"]
-            if count > 256:
+            if count > 512:
                 slots["overflow"] = ports["last"]
             backends = ",".join(f"{key}='127.0.0.1:{port}'" for key, port in slots.items())
-            return (f"return {{listeners={{{bindings}}},routes={{{routes}}},"
+            return (f"return {{server_list=false, translation={{detect=false}},listeners={{{bindings}}},routes={{{routes}}},"
                     f"backends={{{backends}}},metrics='127.0.0.1:0'}}")
 
-        with running(binary, topology(255), watch=True) as r:
-            wait(lambda: r.text().count("listening on 127.0.0.1:") == 64,
-                 "did not bind all 64 listeners")
+        with running(binary, topology(511), watch=True) as r:
+            wait(lambda: r.text().count("listening on 127.0.0.1:") == 128,
+                 "did not bind all 128 listeners")
             bound = re.findall(r"listening on 127\.0\.0\.1:(\d+)", r.text())
-            assert len(set(bound)) == 64, bound
+            assert len(set(bound)) == 128, bound
             for port in bound:
                 assert status(int(port))["description"] == "lobby"
             r.port = int(bound[-1])
             player = r.player("HighSlot")
             assert player.where() == "lobby"
             # Reload preserves existing indices, forcing the appended destination
-            # into slot 256 independently of Lua table iteration order.
-            r.change(topology(256))
+            # into slot 512 independently of Lua table iteration order.
+            r.change(topology(512))
             player.command("server last")
             player.moved()
             assert player.where() == "last"
-            r.change(topology(257), valid=False)
-            r.change(topology(256, 65), valid=False)
+            r.change(topology(513), valid=False)
+            r.change(topology(512, 129), valid=False)
             assert player.where() == "last"
             player.command("server lobby")
             player.moved()
             assert player.where() == "lobby"
-    print("ok: 64 bound listeners, 256 backend slots, high-slot transfers and rejected overflow")
+    print("ok: 128 bound listeners, 512 backend slots, high-slot transfers and rejected overflow")
 
 
 def check_limits(binary):

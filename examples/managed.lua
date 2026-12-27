@@ -24,7 +24,7 @@ return {
             -- Optional on Linux and macOS. Leave the game running for
             -- up to a minute while the proxy restarts.
             -- keep_running = true,
-            -- keep_timeout_ms = 60000,
+            -- keep_timeout_ms = 60000, -- Omit to keep the game running indefinitely.
         },
     },
 

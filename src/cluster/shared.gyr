@@ -92,7 +92,8 @@ fn remember_outcome(token: &[u8], result: Outcome) {
 fn stage_shared(origin: usize, token: &[u8], data: &[u8]) -> bool {
     if !active_leader() || !allocated(origin) ||
         token.len() != 16 || data.len() < 1 || data.len() > SHARED_MAX ||
-        data[0] < PLAYER_RECORD || data[0] > TEMPLATE_INSTALL ||
+        data[0] < PLAYER_RECORD || data[0] > REGISTRY ||
+        data[0] == REGISTRY && !registry_source(origin, &data[1..data.len()]) ||
         witness(origin) && data[0] != RECORD_AUDIT { return false }
     if STAGE_TERM != TERM {
         STAGE_TERM = TERM
@@ -184,6 +185,7 @@ fn apply_shared(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
         PLAYER_LANGUAGE => history.apply_language(r)?,
         TEMPLATE_PART => template_part(r)?,
         TEMPLATE_INSTALL => template_install(origin, r)?,
+        REGISTRY => apply_registry(r)?,
         STORE_LUA => script.apply_store(r)?,
         STORE_PRIVATE => apply_private_store(r)?,
         RECORD_AUDIT => apply_audit(origin, r)?,
@@ -208,6 +210,7 @@ fn shared_image(buf: &mut [u8; >..], portable: bool) {
     private_image(buf)
     audit_image(buf, portable)
     template_image(buf, portable)
+    registry_image(buf)
     if !portable { SHARED_LOG_BYTES = 0 }
 }
 
@@ -227,6 +230,7 @@ fn restore_shared(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Erro
     restore_private(r)?
     restore_audit(r, portable)?
     restore_templates(r, portable)?
+    restore_registry(r, portable)?
     SHARED_LOG_BYTES = 0
     Ok(())
 }

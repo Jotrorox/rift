@@ -2,6 +2,7 @@
 // actions are bound to an exact live session, even for name-based lookups.
 use auth
 use cluster
+use bytes
 use collections.vec
 use config
 use control
@@ -12,16 +13,18 @@ use permissions
 use players
 use str
 
-struct Online {
-    name: [u8; ..16], uuid: [u8; 16], backend: [u8; ..32], locale: [u8; ..32],
-    id: u64, protocol: i32, index: usize, peer: usize,
+pub struct Online {
+    pub name: [u8; ..16], pub uuid: [u8; 16], pub backend: [u8; ..32], pub locale: [u8; ..32],
+    pub id: u64, pub protocol: i32, pub index: usize, pub peer: usize,
 }
 
-fn online_row(index: usize) -> Option<Online> {
+// An Online row is a synchronous, ephemeral lookup. Never keep its index
+// over an await. Remote requests are fenced by epoch, connection and UUID.
+pub fn online_row(index: usize) -> Option<Online> {
     if index < players.limit() {
         let p = &players.SLOTS[index]
         if !p.joined || p.backend >= config.NBACKENDS { return None }
-        return Some(Online { name: p.name, uuid: p.uuid, backend: config.BACKENDS[p.backend].name, locale: p.locale,
+        return Some(Online { name: p.name, uuid: p.uuid, backend: config.instance_label(p.backend), locale: p.locale,
             id: p.id, protocol: p.protocol, index: index, peer: LOCAL })
     }
     let i = index - players.limit()
@@ -30,20 +33,40 @@ fn online_row(index: usize) -> Option<Online> {
         id: p.id, protocol: p.protocol, index: i, peer: p.peer })
 }
 
-fn by_connection(id: u64) -> Option<Online> {
+// Local slots can have holes. Remote indices are dense, so an unfiltered
+// page can skip a large offset without decoding every preceding row.
+pub fn roster_start(offset: usize, unfiltered: bool) -> (usize, usize) {
+    let local = players.count(config.NONE)
+    if !unfiltered || offset < local { return (0, offset) }
+    (players.limit() + (offset - local).min(cluster.count()), 0)
+}
+
+pub fn by_connection(id: u64) -> Option<Online> {
     if id == 0 { return None }
     for i in 0..players.limit() {
-        if let Some(row) = online_row(i) { if row.id == id { return Some(row) } }
+        if players.SLOTS[i].id == id && players.SLOTS[i].joined { return online_row(i) }
     }
     if let Some(i) = cluster.remote_connection(id) { return online_row(players.limit() + i) }
     None
 }
 
-fn target_row(target: &[u8]) -> Option<Online> {
-    if let Some(i) = players.find(target) { return online_row(i) }
+pub fn target_row(target: &[u8]) -> Option<Online> {
+    if str.starts_with(target, "#") { return by_connection(str.parse_u64(&target[1..target.len()]).unwrap_or(0)) }
+    if let Some(i) = players.find(target) {
+        if let Some(row) = online_row(i) { return Some(row) }
+    }
     if let Some(i) = cluster.remote_index(target) { return online_row(players.limit() + i) }
     by_connection(str.parse_u64(target).unwrap_or(0))
 }
+
+pub fn player_visible(viewer: &[u8], server: &[u8], row: &Online) -> bool {
+    if viewer.len() != 0 && str.eq_ignore_case(viewer, &row.name) { return true }
+    if row.peer == LOCAL { return permissions.visible(viewer, server, &row.name, &row.backend) }
+    if let Some(p) = cluster.remote(row.index) { return cluster.remote_visible(&p, viewer, server) }
+    false
+}
+
+pub fn player_rule(row: &Online) -> [u8; ..256] { listing(row).rule }
 
 fn nullable(out: &mut [u8; >..], s: &[u8]) {
     if s.len() > 0 { quote(out, s) } else { out.extend("null") }
@@ -88,26 +111,53 @@ fn player_json(out: &mut [u8; >..], p: &Online) {
     fmt.push(out, ",\"listed\":{},\"protocol\":{}}}", view.public, p.protocol)
 }
 
-fn destination(name: &[u8]) -> Option<usize> {
-    if let Some(i) = config.backend(name) { return Some(i) }
-    for i in 0..config.NBACKENDS {
-        if str.eq_ignore_case(name, server_name(i)) { return Some(i) }
-    }
-    None
+pub fn destination(name: &[u8]) -> Option<usize> {
+    managed.destination(name, true)
 }
 
-fn server_filter(req: json.Value) -> Option<usize> {
-    if !req.has("server") { return Some(config.NONE) }
-    destination(req.get("server").as_str().unwrap_or(""))
+// A numbered replacement can occupy the first group slot. Preserve
+// whether the caller chose the group alias or the current occupant.
+pub struct PlayerScope { pub backend: usize, group: bool }
+pub const ALL_PLAYERS: PlayerScope = PlayerScope { backend: config.NONE, group: false }
+
+pub fn player_scope(name: &[u8]) -> Option<PlayerScope> {
+    let i = match destination(name) { Some(i) => i, None => return None }
+    Some(PlayerScope { backend: i, group: managed.group_alias(i, name) })
 }
 
-fn in_scope(i: usize, filter: usize) -> bool {
-    filter == config.NONE || filter == i || filter == managed.group_base(i)
+fn server_filter(req: json.Value) -> Option<PlayerScope> {
+    if !req.has("server") { return Some(ALL_PLAYERS) }
+    player_scope(req.get("server").as_str().unwrap_or(""))
 }
 
-fn in_server(name: &[u8], filter: usize) -> bool {
-    if filter == config.NONE { return true }
+fn scope_name(filter: PlayerScope) -> &[u8] {
+    if filter.group { &config.BACKENDS[filter.backend].name } else { server_name(filter.backend) }
+}
+
+fn in_scope(i: usize, filter: PlayerScope) -> bool {
+    filter.backend == config.NONE || filter.backend == i || filter.group && filter.backend == managed.group_base(i)
+}
+
+pub fn in_server(name: &[u8], filter: PlayerScope) -> bool {
+    if filter.backend == config.NONE || str.eq(name, server_name(filter.backend)) { return true }
+    if !filter.group { return false }
     match config.backend(name) { Some(i) => in_scope(i, filter), None => false }
+}
+
+fn count_by_peer(filter: PlayerScope, peers: &mut [usize; PEERS]) -> usize {
+    if filter.backend == config.NONE { return players.count(config.NONE) + cluster.add_player_counts("", peers) }
+    if !filter.group { return players.count(filter.backend) + cluster.add_player_counts(server_name(filter.backend), peers) }
+    var n: usize = 0
+    for i in 0..config.NBACKENDS {
+        if in_scope(i, filter) { n += players.count(i) + cluster.add_player_counts(server_name(i), peers) }
+    }
+    n
+}
+
+pub fn player_count(filter: PlayerScope) -> usize {
+    if filter.backend == config.NONE { return players.count(config.NONE) + cluster.count() }
+    var peers: [usize; PEERS] = [0; PEERS]
+    count_by_peer(filter, &mut peers)
 }
 
 fn known(req: json.Value, keys: &[&[u8]]) -> bool {
@@ -152,22 +202,12 @@ fn next_offset(p: &RosterPage, out: &mut [u8; >..]) {
     if p.more { fmt.push(out, "{}", p.start + p.count) } else { out.extend("null") }
 }
 
-fn roster(out: &mut [u8; >..], p: &mut RosterPage, filter: usize, prefix: &[u8], budget: usize) {
+fn roster(out: &mut [u8; >..], p: &mut RosterPage, filter: PlayerScope, prefix: &[u8], budget: usize) {
     out.push(b'[')
     var row: [u8; >..<] = []
-    let local = players.limit()
-    let total = local + cluster.count()
-    var i: usize = 0
-    while i < total {
-        // Local slots can have holes. Remote indices are dense, so an
-        // unfiltered page can skip a large offset without decoding rows.
-        if i == local && filter == config.NONE && prefix.len() == 0 && p.seen < p.start {
-            i += (p.start - p.seen).min(total - i)
-            if i == total { break }
-            p.seen = p.start
-        }
-        let index = i
-        i += 1
+    let (start, remaining) = roster_start(p.start, filter.backend == config.NONE && prefix.len() == 0)
+    p.seen = p.start - remaining
+    for index in start..players.limit() + cluster.count() {
         let player = match online_row(index) { Some(v) => v, None => continue }
         if !str.starts_with(&player.name, prefix) || !in_server(&player.backend, filter) || skip_row(p) { continue }
         if p.more { break }
@@ -255,12 +295,46 @@ fn status(req: json.Value, out: &mut [u8; >..]) -> bool {
 // Keep the last published rule per occupied slot. A general tab refresh
 // (for example a locale change) must not manufacture a visibility event.
 static var LAST_LISTING: [Listing; players.MAX] = [PRIVATE; players.MAX]
+static var LAST_RANK: [u64; players.MAX] = [0; players.MAX]
+
+// Tab order and formatting depend on the session owner's permission
+// contexts. A change to a rank alone must refresh the remote tab without
+// emitting a spurious visibility event or retaining a second permission tree.
+pub fn write_rank(slot: usize, out: &mut [u8; >..]) {
+    let p = &players.SLOTS[slot]
+    let rank = permissions.tab_name(&p.name, server_name(p.backend))
+    var weight: [u8; 4] = [0; 4]
+    bytes.set_i32be(&mut weight, 0, rank.weight)
+    out.extend(&weight)
+    put_string(out, &rank.prefix)
+    put_string(out, &rank.suffix)
+    put_string(out, &rank.group)
+}
+
+fn rank_changed(slot: usize) -> bool {
+    if cluster.local_name().len() == 0 { return false }
+    var data: [u8; >..] = []
+    write_rank(slot, &mut data)
+    let hash = str.hash(&data)
+    if LAST_RANK[slot] == hash { return false }
+    LAST_RANK[slot] = hash
+    true
+}
 
 // A private row with no resolvable key (for example during a partition)
 // stays private. An empty key alone cannot express this distinction.
+pub const LIST_PRIVATE: u8 = 1
+pub const LIST_DETAILS: u8 = 2
+pub const LIST_ONLINE: u8 = 4
+pub const LIST_RANK: u8 = 8
+pub const LIST_FLAGS: u8 = LIST_PRIVATE | LIST_DETAILS | LIST_ONLINE | LIST_RANK
+
 pub fn write_listing(slot: usize, out: &mut [u8; >..]) {
     let v = &LAST_LISTING[slot]
-    out.push(if v.public { 0 } else { 1 })
+    var flags = LIST_DETAILS | LIST_RANK
+    if players.SLOTS[slot].online { flags |= LIST_ONLINE }
+    if !v.public { flags |= LIST_PRIVATE }
+    out.push(flags)
     if !v.public { put_string(out, &v.rule) }
 }
 
@@ -293,8 +367,10 @@ fn player_event(action: &[u8], p: &Online, previous: usize, rule: &[u8], prior: 
 pub fn player(action: &[u8], slot: usize, previous: usize) {
     let p = match online_row(slot) { Some(p) => p, None => return }
     PLAYERS_REVISION += 1
+    if players.SLOTS[slot].online && !str.eq(action, "switch") { cluster.profile_changed(slot) }
     let before = LAST_LISTING[slot]
     let view = if str.eq(action, "leave") { before } else { listing(&p) }
+    if str.eq(action, "leave") { LAST_RANK[slot] = 0 } else { let _ = rank_changed(slot) }
     LAST_LISTING[slot] = view
     player_event(action, &p, previous, &view.rule, &before.rule)
     if str.eq(action, "switch") && !str.eq(&before.rule, &view.rule) {
@@ -308,7 +384,11 @@ pub fn visibility(slot: usize) {
     let p = match online_row(slot) { Some(p) => p, None => return }
     let before = LAST_LISTING[slot]
     let view = listing(&p)
-    if before.public == view.public && str.eq(&view.rule, &before.rule) { return }
+    let changed = rank_changed(slot)
+    if before.public == view.public && str.eq(&view.rule, &before.rule) {
+        if changed { PLAYERS_REVISION += 1 }
+        return
+    }
     LAST_LISTING[slot] = view
     PLAYERS_REVISION += 1
     player_event("visibility", &p, config.NONE, &view.rule, &before.rule)

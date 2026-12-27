@@ -10,7 +10,7 @@ use players
 use str
 use wire
 
-const MAX_SCREENS: usize = 256
+pub const MAX_SCREENS: usize = 256
 const BODY_LIMIT: usize = 65536
 const VALUES_LIMIT: usize = 24576
 const ACTIONS: usize = 64
@@ -22,6 +22,7 @@ struct Input { name: Part, kind: u8 }
 struct Screen {
     owner: usize,
     plugin: usize,
+    origin: Origin,
     menu: bool,
     serial: u64,
     delivered: bool,
@@ -41,7 +42,7 @@ struct Screen {
     text: [u8; ..1024],
 }
 const NONE_OPEN: Screen = Screen {
-    owner: 0, plugin: 0, menu: false, serial: 0, delivered: false, dirty: false,
+    owner: 0, plugin: 0, origin: LOCAL_ORIGIN, menu: false, serial: 0, delivered: false, dirty: false,
     packets: [], definition: [], redraw: 0, values: [], id: BLANK, state: BLANK,
     buttons: [], fields: [], window: 0, version: 0, anvil: false, typing: false, text: [],
 }
@@ -135,7 +136,7 @@ fn discard_screen(slot: usize, reason: &[u8]) {
             out.extend(",\"reason\":")
             quote(&mut out, reason)
             out.push(b'}')
-            let _ = enqueue(s.plugin, true, &out)
+            let _ = screen_event(s, true, &out, true)
         }
         RETIRED[slot] |= 1 << (s.window - 101)
         if !equal(reason, "player") { CREATIVE_UNTIL[slot] = clock.monotonic_us() + 1000000 }
@@ -196,6 +197,7 @@ fn prepare_screen(slot: usize, m: &mut lua.VM, value: HostValue, menu: bool, pat
     SERIAL +%= 1
     let s = &mut SCREENS[index]
     s.plugin = 0
+    s.origin = LOCAL_ORIGIN
     s.serial = SERIAL
     s.delivered = false
     s.dirty = true
@@ -217,6 +219,7 @@ fn prepare_screen(slot: usize, m: &mut lua.VM, value: HostValue, menu: bool, pat
         if patch {
             let previous = &SCREENS[OPEN[slot] - 1]
             s.plugin = previous.plugin
+            s.origin = previous.origin
             if !reopen && player.protocol >= 756 {
                 s.window = previous.window
                 s.delivered = previous.delivered

@@ -130,14 +130,16 @@ also prints the resident size of the proxy at the start and after each wave.
 
 ```sh
 make stress
-python3 tests/stress.py --binary ./rift --players 16384 --waves 2 --rounds 2 --source-port 12000 --dual
+python3 tests/stress.py --binary ./rift --players 32768 --waves 1 --rounds 3 --source-port 1024 --dual
 ```
 
 The test defaults to 1,024 players in two waves. Each process needs a
 file descriptor limit of at least twice the player count plus room for
 listeners and metrics. The driver and the proxy also use local source
 ports. The full-capacity example binds the driver's IPv4 connections starting
-at port 12000, skipping occupied ports. It needs at least 16,384 free ports.
+at port 1024, skipping occupied ports. It needs at least 32,768 free ports
+and over 131,072 open files system-wide. Use a smaller count on a host
+where either limit is too low.
 Choose a range outside the host's automatic allocation range. The `--dual`
 option splits outgoing connections from Rift between IPv4 and IPv6 loopback
 backends to reduce pressure on the ephemeral port range. It requires both
@@ -146,3 +148,27 @@ zero active sessions, closed connections in `TIME_WAIT` can still occupy
 local ports. Let these clear between large runs, especially when the driver,
 proxy and fixture share a host. Run this workload on an isolated test machine.
 The server fixture uses offline login and small echo packets.
+
+## Concurrent broker connections
+
+To check the [broker](messaging.md#broker-limits), install the QUIC test
+dependencies and run the following command. The driver temporarily sets
+the fixture's per-address and per-principal limits to 1,024. It authenticates
+every client, holds 128 unfinished requests open on a single connection,
+checks the reserved byte count and publishes through every connection.
+It also fills the configured subscription limit, sends maximum-length subjects
+and reply addresses, and verifies overflow rejection and slot reuse. The
+full run needs enough memory for the client and proxy to hold 65,536 live
+QUIC streams. Omit both options for a smaller check.
+
+```sh
+python3 tests/broker_capacity.py --binary ./rift --connections 1024 --subscriptions 65536
+```
+
+To hold more unfinished messages, add `--pending-clients N`. The driver
+opens 128 streams on each of those clients and completes the messages
+in batches after the proxy reports the expected number of reserved bytes.
+This option increases the frame timeout to two minutes when N exceeds one.
+Allow enough memory for both endpoints and use a quiet machine. The two
+workloads run in sequence, so the unfinished messages are released before
+the subscription test starts.

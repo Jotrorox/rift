@@ -21,7 +21,7 @@ async fn all_backups(who: &Actor, reply: &mut mem.Buffer<u8>) -> u16 {
     var count: usize = 0
     var ok = true
     for i in 0..config.NBACKENDS {
-        let name = &config.BACKENDS[i].name
+        let name = config.instance(i)
         if !allows_server(who, name) { continue }
         mem.clear(&mut row)
         let code: u16 = if managed.delegated(i) {
@@ -80,7 +80,7 @@ async fn backup_route(who: &Actor, op: &[u8], args: &[u8], read: bool, reply: &m
     } else { managed.BACKUP_STATUS }
     let here = !read && action == managed.BACKUP_STATUS && config.equal(options, "--from-here")
     if action == managed.BACKUP_STATUS && options.len() != 0 && !here { return fail(reply, 400, "Use backups [NAME [--from-here]].") }
-    let i = config.backend(name).unwrap_or(config.NONE)
+    let i = managed.resolve_instance(name).unwrap_or(config.NONE)
     var result = mem.empty<u8>()
     let code = if !here && i < config.NBACKENDS && managed.delegated(i) {
         await cluster.remote_backup(i, action, options, &mut result)

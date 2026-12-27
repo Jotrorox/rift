@@ -363,7 +363,7 @@ async def dynamic(nodes, backend):
     a.command("reload")
     marker(a, "durable")
     await wait_value([a, w, d], "durable")
-    assert "Queued" in a.command(f"perms user {offline('Second')} meta set queue_priority 8")
+    assert "Updated permissions at revision" in a.command(f"perms user {offline('Second')} meta set queue_priority 8")
     for n in (a, w, d):
         await eventually(lambda: n.command("perms"), lambda p: p["revision"] == 2)
     for n in (a, w, d):

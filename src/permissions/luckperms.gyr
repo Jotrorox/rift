@@ -2,6 +2,7 @@
 // including --replace, so skipping a denial cannot silently broaden grants.
 use config
 use encoding.flate
+use cluster
 use encoding.json
 use fmt
 use os.file
@@ -125,7 +126,17 @@ fn unescape(raw: &[u8]) -> Option<Text> {
 
 fn append_import(s: &mut State, n: Node, report: &mut Imported) -> bool {
     for i in 0..SCRATCH.contexts.len() {
-        if !put(s, Node { ctx: SCRATCH.contexts[i], ..n }) { return false }
+        let imported = Node { ctx: SCRATCH.contexts[i], ..n }
+        let bucket = slot_bucket(s, &imported, imported.owner)
+        if SLOTS[bucket] == 0 {
+            if s.nodes.len() == NODES { return false }
+            s.nodes.push(imported)
+            SLOTS[bucket] = s.nodes.len() as u16
+        } else {
+            let at = SLOTS[bucket] as usize - 1
+            if s.nodes[at].source == CONFIG { return false }
+            s.nodes[at] = imported
+        }
         report.nodes += 1
     }
     true
@@ -236,6 +247,7 @@ fn import_json(s: &mut State, bytes: &[u8], replace: bool, report: &mut Imported
     let doc = match json.parse(bytes, &mut TAPE) { Ok(d) => d, Err(_) => return false }
     if !json.is_object(doc) || (!json.has(doc, "groups") && !json.has(doc, "users") && !json.has(doc, "tracks")) { return false }
     if replace { drop_source(s, IMPORT) }
+    build_slots(s)
     let at = now()
     if !import_subjects(s, json.get(doc, "groups"), true, at, report) ||
         !import_subjects(s, json.get(doc, "users"), false, at, report) { return false }
@@ -455,6 +467,6 @@ fn upload(raw: &[u8], replace: bool, actor: &[u8], out: &mut [u8; >..]) -> u16 {
     IMPORTS +%= 1
     fmt.push(out, "{{\"revision\":{},\"ops\":{},\"groups\":{},\"users\":{},\"tracks\":{},",
         s.revision, EFFECTS.len(), s.groups.len(), s.users.len(), s.tracks.len())
-    fmt.push(out, "\"nodes\":{},\"expired\":{},\"queued\":{}}}", report.nodes, report.expired, s.replicated && EFFECTS.len() > 0)
+    fmt.push(out, "\"nodes\":{},\"expired\":{},\"queued\":{}}}", report.nodes, report.expired, s.replicated && !cluster.confirming_permissions() && EFFECTS.len() > 0)
     200
 }

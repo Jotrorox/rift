@@ -3,6 +3,7 @@ use bus
 use config
 use control
 use fmt
+use managed
 use players
 use str
 use wire
@@ -157,11 +158,21 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
         if !set(args, "") { return false }
     } else if equal_bytes(verb, "maintenance") && (equal_bytes(args, "on") || equal_bytes(args, "off")) {
         if !propose("control.maintenance", args) { return false }
-    } else if (equal_bytes(verb, "cordon") || equal_bytes(verb, "uncordon")) && config.backend(args).is_some() && bus.valid_name(args) {
+    } else if (equal_bytes(verb, "cordon") || equal_bytes(verb, "uncordon")) && bus.valid_name(args) {
+        if !control.READY { return false }
+        let i = match managed.destination(args) { Some(i) => i, None => return false }
+        let id = managed.requested_id(i, args)
+        let on = equal_bytes(verb, "cordon")
+        if id == 0 && managed.group_base(i) != i || id != 0 && on && !managed.slot_active(i) { return false }
+        // The slot exists before the registry is recovered. Fence a
+        // concrete target so a delayed commit cannot drain its successor.
         var key: [u8; ..64] = []
         key.extend("control.cordon.")
-        key.extend(args)
-        if !propose(&key, if equal_bytes(verb, "cordon") { "on" } else { "off" }) { return false }
+        key.extend(&config.BACKENDS[i].name)
+        var setting: [u8; ..24] = []
+        setting.extend(if on { "on" } else { "off" })
+        if id != 0 { setting.extend(fmt.text(n = 24, ":{}", id).bytes()) }
+        if !propose(&key, &setting) { return false }
     } else { return false }
     out.extend("{\"queued\":true}")
     true

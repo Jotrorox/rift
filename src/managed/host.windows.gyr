@@ -17,13 +17,27 @@ extern "C" {
     fn GetDiskFreeSpaceExW(folder: &u16, available: &mut u64, total: &mut u64, free: &mut u64) -> i32
 }
 
-fn free_space(folder: &[u8]) -> u64 {
-    let cpath = match sys.cpath(folder) { Ok(v) => v, Err(_) => return 0 }
+fn disk_space(folder: &[u8]) -> (u64, u64) {
+    let cpath = match sys.cpath(folder) { Ok(v) => v, Err(_) => return (0, 0) }
     var wide: [u16; 1024] = [0; 1024]
-    if MultiByteToWideChar(65001, 8, sys.first(&cpath), -1, &mut wide[0], 1024) <= 0 { return 0 }
+    if MultiByteToWideChar(65001, 8, sys.first(&cpath), -1, &mut wide[0], 1024) <= 0 { return (0, 0) }
     var available: u64 = 0
     var total: u64 = 0
     var free: u64 = 0
-    if GetDiskFreeSpaceExW(&wide[0], &mut available, &mut total, &mut free) == 0 { return 0 }
-    available
+    if GetDiskFreeSpaceExW(&wide[0], &mut available, &mut total, &mut free) == 0 { return (0, 0) }
+    (total, available)
+}
+
+// MEMORYSTATUSEX starts with two DWORDs followed by seven ULONGLONGs.
+extern "C" {
+    fn GlobalMemoryStatusEx(status: &mut [u64; 8]) -> i32
+}
+
+fn read_machine(r: &mut Resources) {
+    var status: [u64; 8] = [0; 8]
+    status[0] = 64
+    if GlobalMemoryStatusEx(&mut status) != 0 {
+        r.memory_total_mb = (status[1] / MIB) as usize
+        r.memory_available_mb = (status[2] / MIB) as usize
+    }
 }

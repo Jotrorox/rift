@@ -3,6 +3,7 @@
 use component_io as ipc
 use fmt
 use os.env
+use process_guard
 use os.file
 use os.stdio
 use str
@@ -53,6 +54,7 @@ fn captured(c: &mut wasi.Context) -> Result<(), wasm.Error> {
 
 static var ENVIRONMENT: [[u8; ..8256]; ..16] = []
 static var NETWORK: [u8; ..4096] = []
+static var UNRESTRICTED: bool = false
 
 fn fail(msg: &[u8]) -> u8 {
     ipc.start(&mut OUT, ipc.FAIL)
@@ -77,6 +79,7 @@ fn load(path: &[u8], out: &mut [u8; >..]) -> bool {
 }
 
 fn main() -> u8 {
+    process_guard.harden()
     var flag: [u8; 24] = [0; 24]
     let mode = env.arg(1, &mut flag).unwrap_or(0)
     WORKER = mode == 6 && str.eq(&flag[0..6], "--work")
@@ -107,7 +110,12 @@ fn main() -> u8 {
     if routes.len() > 4096 { return fail("network grants exceed 4096 bytes") }
     NETWORK.extend(routes)
     let timeout = ipc.read_number(&IN, &mut r)
-    if timeout == 0 || timeout > 60000 { return fail("invalid worker timeout") }
+    if timeout == 0 || timeout > 300000 { return fail("invalid worker timeout") }
+    UNRESTRICTED = ipc.byte(&IN, &mut r) == 1
+    DIRECT_DATA = ipc.byte(&IN, &mut r) == 1
+    let mounts = ipc.read(&IN, &mut r)
+    if mounts.len() > 4096 { return fail("invalid filesystem grants") }
+    MOUNTS.extend(mounts)
     POLICY.timeout_ns = (if timeout <= 1000 { timeout.min(500) } else { timeout - 100 }) as u64 * 1000000
     loop {
         let key = ipc.read(&IN, &mut r)
