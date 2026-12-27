@@ -203,9 +203,51 @@ async function definitionTest(w, $) {
   console.log("PASS structured template and display definitions, preview, discard, save, deletion and rollback");
 }
 
+const roles = {
+  operator: "overview players metrics servers console files backups plugins perms bus cluster definitions config directory audit actions".split(" "),
+  viewer: "overview players metrics servers plugins".split(" "),
+};
+
+// jsdom cannot measure overflow. Exercise the embedded stylesheet in a
+// clean browser profile, including visually hidden table headers on phones.
+async function layoutTest(executablePath) {
+  const { chromium } = require("playwright-core");
+  const browser = await chromium.launch({executablePath});
+  const origin = "http://127.0.0.1:" + config.web;
+  try {
+    const page = await browser.newPage();
+    const errors = [];
+    page.on("pageerror", e => errors.push(e.message));
+    await page.route("**/*", route => new URL(route.request().url()).origin === origin
+      ? route.continue() : route.abort());
+    await page.goto(origin);
+    for (const width of [320, 390, 820, 1440]) {
+      await page.setViewportSize({width, height: 900});
+      for (const [role, sections] of Object.entries(roles)) {
+        await page.locator("#token").fill(config[role]);
+        await page.locator("#login button").click();
+        await page.locator("#workspace").waitFor();
+        for (const section of sections) {
+          const menu = page.locator("#menu");
+          if (await menu.isVisible()) await menu.click();
+          await page.locator('nav a[href="#' + section + '"]').click();
+          await page.waitForFunction(id => location.hash === "#" + id &&
+            document.querySelector("#updated").textContent.startsWith("Updated ") &&
+            !document.querySelector("#refresh").disabled, section);
+          assert.equal(await page.locator("#failure").textContent(), "");
+          const actual = await page.evaluate(() => document.documentElement.scrollWidth);
+          assert.equal(actual, width, role + " " + section + " overflows at " + width + "px");
+        }
+        await page.locator("#leave").click();
+        await page.locator("#gate").waitFor();
+      }
+      console.log("PASS operator and viewer sections at " + width + "px in Chromium");
+    }
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+}
+
 async function consoleTest(w, $) {
-  const operator = "overview players metrics servers console files backups plugins perms bus cluster definitions config directory audit actions".split(" ");
-  const viewer = "overview players metrics servers plugins".split(" ");
   const clean = () => {
     assert.equal(w.localStorage.length, 0);
     assert.equal(w.sessionStorage.length, 0);
@@ -225,7 +267,7 @@ async function consoleTest(w, $) {
     assert.equal($("nav a[aria-current=page]").hash, "#" + name);
     clean();
   };
-  for (const [role, pages] of [["operator", operator], ["viewer", viewer]]) {
+  for (const [role, pages] of Object.entries(roles)) {
     assert.equal($("#gate").hidden, false);
     $("#token").value = config[role];
     await $("#login").onsubmit({preventDefault() {}});
@@ -469,6 +511,7 @@ async function statusTest(w, $) {
 
 (async () => {
   if (config.suite === "basic") {
+    if (process.env.RIFT_TEST_CHROMIUM) await layoutTest(process.env.RIFT_TEST_CHROMIUM);
     await visit(config.web, "/app.js", consoleTest);
     await visit(config.status, "/status.js", statusTest);
   } else {

@@ -118,8 +118,8 @@ sha256 = "642b937f7ed6bda84b41c91313f10e876739ab9e0659c58f80651aa88e9838ca"
 
 [[read]]
 path = "src/web/app.css"
-size = 16007
-sha256 = "b496ccce2600df4f81a39bc2a90b1d85b28bf1f64abf8466ec4de619f883053f"
+size = 16019
+sha256 = "7bbd98223a19191dddb28c28e96885f9984f4c73b04967709b3f6838c4a2c373"
 
 [[read]]
 path = "src/web/app.js"

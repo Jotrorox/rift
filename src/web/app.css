@@ -305,7 +305,7 @@ dialog .actions { margin-top: 1.5rem; justify-content: flex-end }
   dd { font-size: 1.3rem }
   .sheet { border-radius: 7px }
   table, tbody, tr { display: block }
-  thead { position: absolute; clip-path: inset(50%); height: 1px; overflow: hidden }
+  thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
   tbody tr { padding: .8rem 1rem; border-bottom: 1px solid var(--line) }
   tbody tr:last-child { border-bottom: 0 }
   td { display: flex; padding: .18rem 0; gap: .8rem; justify-content: space-between; max-width: none; text-align: right; border: 0 }

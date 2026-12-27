@@ -66,7 +66,8 @@ jobs:
           ulimit -n 8192
           make -o build PYTHON=python capacity
           npm ci --prefix tests/dashboard --ignore-scripts --no-audit --no-fund
-          python tests/dashboard.py --binary ./rift
+          chrome=$(command -v google-chrome)
+          RIFT_TEST_CHROMIUM="$chrome" python tests/dashboard.py --binary ./rift
       - name: Package and verify the native programs
         run: |
           python scripts/package.py --binary rift --component rift-component --database rift-database --host "${{ matrix.host }}"

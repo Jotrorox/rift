@@ -92,6 +92,12 @@ make fmt-check docs-check check test quic
 | `make integration` | Two real Pumpkin processes, eight client versions and four simultaneous players switching servers and recovering from a crash |
 | `make fmt` | Apply the pinned Gyr formatter to all Gyr projects and the native tests |
 
+Set `RIFT_TEST_CHROMIUM` to the absolute path of a Chromium or Chrome
+executable when running `make dashboard` to include layout checks. The
+test opens each operator and viewer section in a temporary browser
+profile at 320, 390, 820 and 1440 pixels wide. Linux x86-64 CI runs
+these checks against the embedded dashboard.
+
 To exercise the full 256 MiB aggregate retention limit, run
 `python3 tests/cluster_capacity.py --binary ./rift --journal-mib 256`.
 Use `--mesh-size 3` through `--mesh-size 255` to choose the number of local
