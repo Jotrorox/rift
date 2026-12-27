@@ -1,7 +1,9 @@
 use admin
+use cluster
 use config
 use control
 use fmt
+use logger
 use exec.event
 use hal.host.Errno
 use hal.timer
@@ -21,6 +23,13 @@ pub fn serve_http(l: socket.TcpListener, service: usize) -> bool {
     }
 }
 
+fn busy(sock: &tcp.TcpStream, which: usize, id: u64) {
+    stats.REJECTED += 1
+    var t = logger.trace(id, which)
+    if let Ok(peer) = tcp.peer_addr(sock) { logger.address(&mut t, peer) }
+    logger.rejected(&t, "admission", "capacity_exhausted", "The connection limit was reached.")
+}
+
 #[pool(dynamic, stack = listeners)]
 async fn accept(var l: socket.TcpListener, which: usize, http: bool) {
     if http { await admin.serve(l, which); return }
@@ -33,23 +42,24 @@ async fn accept(var l: socket.TcpListener, which: usize, http: bool) {
         match incoming {
             Some(Ok(s)) => {
                 stats.CONNECTIONS += 1
+                let id = cluster.connection_id(stats.CONNECTIONS)
                 if stats.ACTIVE >= policy.CURRENT.max_connections as u64 || control.DRAINING {
-                    stats.REJECTED += 1
+                    busy(&s, which, id)
                     s.close()
                     continue
                 }
                 stats.ACTIVE += 1
-                match spawn session.run(s, which) {
+                match spawn session.run(s, which, id) {
                     Ok(_) => {}
-                    Err(busy) => {
+                    Err(unused) => {
                         stats.ACTIVE -= 1
-                        stats.REJECTED += 1
-                        busy.sock.close()
+                        busy(&unused.sock, which, id)
+                        unused.sock.close()
                     }
                 }
             }
             Some(Err(e)) => {
-                fmt.eprintln("rift: warning: accept failed: {}", os.strerror(e))
+                logger.warn(fmt.text(n = 1024, "accept failed: {}", os.strerror(e)).bytes())
                 await timer.after(100.ms())
             }
             None => break,
@@ -70,20 +80,15 @@ async fn listen(addr: socket.SocketAddr) -> Option<socket.TcpListener> {
 }
 
 pub async fn bind() -> bool {
-    if let Some(m) = config.METRICS {
-        let l = match await listen(m) { Some(l) => l, None => return false }
-        fmt.eprintln("rift: metrics on {}", socket.local_addr(&l).unwrap())
-        admin.metrics_listener(l)
-    }
     for i in 0..config.NLISTENERS {
         let l = match await listen(config.LISTENERS[i].addr) { Some(l) => l, None => return false }
         let on = socket.local_addr(&l).unwrap()
         control.BOUND[i] = Some(on)
         let r = config.LISTENERS[i].route
         if r == config.NONE {
-            fmt.eprintln("rift: listening on {} -> by hostname", on)
+            logger.info(fmt.text(n = 1024, "listening on {} -> by hostname", on).bytes())
         } else {
-            fmt.eprintln("rift: listening on {} -> {}", on, config.BACKENDS[r].addr)
+            logger.info(fmt.text(n = 1024, "listening on {} -> {}", on, config.BACKENDS[r].addr).bytes())
         }
         match spawn accept(l, i, false) {
             Ok(_) => control.listening(),

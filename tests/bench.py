@@ -72,8 +72,8 @@ async def fixture_server(callback):
         raise
 
 
-def handshake(port, state=2):
-    body = b"\0" + varint(47) + string(HOSTNAME) + struct.pack(">H", port) + varint(state)
+def handshake(port, state=2, host=HOSTNAME):
+    body = b"\0" + varint(47) + string(host) + struct.pack(">H", port) + varint(state)
     return varint(len(body)) + body
 
 
@@ -560,7 +560,7 @@ def idle_metrics(port):
         time.sleep(0.005)
 
 
-def configuration(scenario, backend, init_iterations, limit=5120):
+def configuration(scenario, backend, init_iterations, limit=16384):
     policy = '"backend"' if scenario == "rift" else f'{{ ["{HOSTNAME}"] = "backend" }}'
     initialization = ""
     if scenario == "lua_init":
@@ -585,8 +585,15 @@ def configuration(scenario, backend, init_iterations, limit=5120):
 
 
 @contextmanager
-def proxy_for(binary, directory, scenario, backend, init_iterations, limit=5120):
+def proxy_for(binary, directory, scenario, backend, init_iterations, limit=16384, *, alternate=None):
     source = configuration(scenario, backend, init_iterations, limit)
+    if alternate:
+        # Split the stress fixture across IPv4 and IPv6. macOS otherwise
+        # runs out of ephemeral source ports before 16,384 backend sockets.
+        assert scenario == "rift"
+        source = source.replace("backends = {", f'backends = {{ second = "[::1]:{alternate}",')
+        source = source.replace('public = "backend"',
+                                f'public = {{ ["{HOSTNAME}"] = "backend", ["v6.test"] = "second" }}')
     config = directory / f"{scenario}.lua"
     config.write_text(source)
     log = directory / f"{scenario}.log"

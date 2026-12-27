@@ -138,6 +138,15 @@ fn source_name(source: u8) -> &flash [u8] {
     if source == CONFIG { "config" } else if source == IMPORT { "import" } else { "store" }
 }
 
+fn node_source(n: &Node) -> [u8; ..71] {
+    var value: [u8; ..71] = []
+    if n.source == PLUGIN {
+        value.extend("plugin:")
+        value.extend(&n.plugin)
+    } else { value.extend(source_name(n.source)) }
+    value
+}
+
 fn kind_name(kind: u8) -> &flash [u8] {
     if kind == PERM { "permission" } else if kind == PARENT { "inherit" } else if kind == PREFIX { "prefix" } else if kind == SUFFIX { "suffix" } else { "meta" }
 }
@@ -165,7 +174,7 @@ fn write_node(n: &Node, out: &mut [u8; >..]) {
         str.push_u64(out, n.exp)
     }
     out.extend(",\"source\":")
-    quote(out, source_name(n.source))
+    quote(out, &node_source(n))
     out.push(b'}')
 }
 
@@ -234,6 +243,8 @@ fn change_json(a: &Change, out: &mut [u8; >..]) {
     quote(out, &a.actor)
     out.extend(",\"command\":")
     quote(out, &a.line)
+    if a.reason.len() > 0 { out.extend(",\"reason\":"); quote(out, &a.reason) }
+    if a.event.len() > 0 { out.extend(",\"event\":"); out.extend(&a.event) }
     out.push(b'}')
 }
 

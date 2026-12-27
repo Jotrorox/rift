@@ -19,6 +19,7 @@ static var STREAM_COUNT: usize = 0
 static var STREAM_TERM: u64 = 0
 static var STREAM_LAST: u64 = 0
 static var STREAM_LOG_BYTES: usize = 0
+static var STREAM_COMPACT_AT: usize = 2 * BLOCK
 
 pub fn stream_leader() -> usize {
     if bus.replicated_streams() && recent_quorum() { LEADER } else { 0 }
@@ -109,6 +110,6 @@ fn apply_stream_request(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
         let _ = stream_reply(origin, key, &reply)
     }
     STREAM_LOG_BYTES += data.len()
-    if STREAM_LOG_BYTES >= 2 * 1024 * 1024 { COMPACT_NOW = true }
+    if STREAM_LOG_BYTES >= STREAM_COMPACT_AT { COMPACT_NOW = true }
     Ok(())
 }

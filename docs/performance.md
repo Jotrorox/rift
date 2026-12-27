@@ -71,6 +71,37 @@ sizes and plugin callbacks all affect live results. Use the
 [monitoring guide](monitoring.md) and a representative game workload to
 set admission limits.
 
+## Compare Rift and Velocity
+
+The [comparison harness](../tests/compare_velocity.py) runs fresh proxy
+processes in alternating order against the same loopback Minecraft
+fixture. Use Python 3.11 or newer and a Java runtime compatible with the
+[pinned Velocity build](../tests/velocity.json). The smoke run used JDK 25.
+The download helper verifies the jar's length and SHA-256 on both fetches
+and cache hits.
+
+```sh
+make build
+python3 scripts/fetch_velocity.py
+python3 tests/compare_velocity.py --binary ./rift \
+  --velocity-jar build/velocity/velocity-4.2.0-30.jar \
+  --workers 1 --trials 3 --require-success --report build/velocity.json
+```
+
+Use `--java /path/to/java` to select the runtime and `--work-dir` with
+a new directory to retain the proxy configurations and logs. A trial
+includes warm-up, bursts of logins and a sustained workload over
+established connections. Check the successful logins and verified echoes
+before comparing latency or throughput. `--require-success` exits with
+an error if measured requests fail. Process CPU and resident memory
+samples require Linux `/proc`.
+
+The fixture uses offline protocol 47. Rift runs on one executor, so keep
+`--workers 1` for the one-worker comparison. This measurement excludes
+world simulation, online verification, compression and translation. Keep
+the report with the executable hashes, runtime versions and workload
+settings when comparing revisions.
+
 ## Shared terrain
 
 When two or more players are on the same backend, Rift can reuse a
@@ -99,16 +130,18 @@ also prints the resident size of the proxy at the start and after each wave.
 
 ```sh
 make stress
-python3 tests/stress.py --binary ./rift --players 5120 --waves 3 --rounds 5
+python3 tests/stress.py --binary ./rift --players 16384 --waves 2 --rounds 2 --source-port 12000 --dual
 ```
 
 The test defaults to 1,024 players in two waves. Each process needs a
 file descriptor limit of at least twice the player count plus room for
 listeners and metrics. The driver and the proxy also use local source
-ports. On systems with a narrow ephemeral range, reserve a free range for
-the driver with `--source-port 30520`. For 5,120 players this example uses
-loopback ports 30520 through 35639. Check that the chosen range is free and
-outside the host's automatic allocation range. Even after the proxy reports
+ports. The full-capacity example binds the driver's IPv4 connections starting
+at port 12000, skipping occupied ports. It needs at least 16,384 free ports.
+Choose a range outside the host's automatic allocation range. The `--dual`
+option splits outgoing connections from Rift between IPv4 and IPv6 loopback
+backends to reduce pressure on the ephemeral port range. It requires both
+address families. Even after the proxy reports
 zero active sessions, closed connections in `TIME_WAIT` can still occupy
 local ports. Let these clear between large runs, especially when the driver,
 proxy and fixture share a host. Run this workload on an isolated test machine.

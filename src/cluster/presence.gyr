@@ -1,0 +1,189 @@
+// An owner renews against the majority leader. Count a renewal from the
+// start of the round trip, never from a delayed reply. Owners stop serving
+// strictly before a leader can release their seats. No clock synchronization
+// or persistent wall-clock deadlines are needed.
+use bus
+use bytes
+use control
+use os.clock
+use players
+use policy
+use quic
+use quic.peers
+use raft
+
+const PRESENCE: u8 = 7
+const EXPIRE_OWNER: u8 = 12
+const PING_US: u64 = 200000
+static var RENEWED: u64 = 0
+static var LEADER_CONTACT: u64 = 0
+static var FENCED: bool = false
+static var FENCE_RETRY: u64 = 0
+static var LEASE_TERM: u64 = 0
+static var SEEN: [u64; OWNERS] = [0; OWNERS]
+static var EXPIRING: [u64; OWNERS] = [0; OWNERS]
+static var EXPIRED: u64 = 0
+
+pub fn partition_message() -> &[u8] {
+    if LIVE.partition_message.len() > 0 { return &LIVE.partition_message }
+    "This proxy lost contact with the rest of the network. Reconnect in a moment."
+}
+
+pub fn partition_key() -> &[u8] {
+    if LIVE.partition_message.len() == 0 { "cluster.partition_message" } else { "" }
+}
+
+pub fn admission_partitioned() -> bool {
+    coordinated() && REGISTERED && !leased()
+}
+
+fn leased() -> bool {
+    !FENCED && REGISTERED && EPOCHS[LIVE.id] == BOOT && RENEWED != 0 &&
+        clock.monotonic_us() - RENEWED < LIVE.timeout / 2
+}
+
+pub fn partitioned() -> bool {
+    if !coordinated() || !REGISTERED { return false }
+    if FENCED || EPOCHS[LIVE.id] != BOOT { return true }
+    // Leave at least a quarter of the timeout between disconnecting local
+    // sessions and releasing their claims anywhere else in the group.
+    let deadline = LIVE.timeout / 2 + LIVE.grace.min(LIVE.timeout / 4)
+    RENEWED != 0 && clock.monotonic_us() - RENEWED >= deadline
+}
+
+fn reset_owner() {
+    // Drop old intents and in-flight batches together. A delayed packet
+    // bears the old epoch and cannot rematerialize a fenced seat.
+    FLIGHT.clear()
+    TRANSMITTED.clear()
+    FIRST = 0
+    CHANGED = 0
+    for i in 0..players.MAX { DESIRED[i] = EMPTY_INTENT }
+    BOOT = 0
+    RENEWED = 0
+    FENCED = false
+    REGISTERED = false
+}
+
+fn check_owner() {
+    if !partitioned() { return }
+    if EPOCHS[LIVE.id] != 0 && EPOCHS[LIVE.id] != BOOT {
+        fatal("another process assumed this proxy's queue identity")
+    }
+    FENCED = true
+    if players.RESERVED == 0 {
+        if recent_quorum() { reset_owner() }
+        return
+    }
+    let now = clock.monotonic_us()
+    if now < FENCE_RETRY { return }
+    FENCE_RETRY = now + 100000
+    for slot in 0..players.limit() {
+        if players.SLOTS[slot].active {
+            let _ = players.kick(slot, partition_message())
+            players.wake(slot)
+        }
+    }
+}
+
+fn owner_changed(id: usize) {
+    SEEN[id] = clock.monotonic_us()
+    EXPIRING[id] = 0
+    STAGED[id] = NO_PROPOSAL
+}
+
+fn submit_expiry(node: &mut raft.Node) {
+    if raft.leader(node) != LIVE.id || raft.term(node) != TERM || !active_leader() { return }
+    let now = clock.monotonic_us()
+    if LEASE_TERM != TERM {
+        // A newly elected leader grants every existing owner a full
+        // renewal interval, including owners that have yet to reconnect.
+        LEASE_TERM = TERM
+        for id in 1..OWNERS { SEEN[id] = now; EXPIRING[id] = 0 }
+    }
+    for id in 1..OWNERS {
+        if id == LIVE.id || !allocated(id) || EPOCHS[id] == 0 || EXPIRING[id] != 0 ||
+            now - SEEN[id] < LIVE.timeout { continue }
+        var packet: [u8; 10] = [0; 10]
+        packet[0] = EXPIRE_OWNER
+        packet[1] = id as u8
+        bytes.set_u64be(&mut packet, 2, EPOCHS[id])
+        EXPIRING[id] = raft.propose(node, &packet).unwrap_or(0)
+    }
+}
+
+fn apply_expiry(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let owner = r.read_u8()? as usize
+    let epoch = r.read_u64be()?
+    if !coordinated() || owner == 0 || owner >= OWNERS || epoch == 0 || !r.is_done() {
+        return Err(bytes.Error.Tag)
+    }
+    // A restart racing this command may already have registered a newer
+    // owner. Expiry is a compare-and-clear, never a blind deletion.
+    if EPOCHS[owner] == epoch {
+        begin_owner(owner, 0)
+        if owner != LIVE.id {
+            let peer = route_index(owner)
+            clear_players(peer)
+            players.refresh()
+            ENDPOINTS[peer] = NO_HANDOFF_DESTINATION
+        }
+        EXPIRED += 1
+        peer_event("peer_expired", owner, epoch)
+    }
+    Ok(())
+}
+
+fn admits_players() -> bool {
+    if !control.READY || control.DRAINING || control.MAINTENANCE || is_witness() ||
+        !allocated(LIVE.id) || !configuration_ready() || players.RESERVED >= policy.maximum() { return false }
+    if LIVE.store.len() != 0 && !recent_quorum() { return false }
+    !coordinated() || owner_ready()
+}
+
+// The response advertises a public Minecraft endpoint only while that
+// peer accepts joins. Witnesses participate in owner renewal as leaders.
+fn presence_reply(peer: usize, request: &[u8], reply: &mut [u8; ..SERVICE_REPLY]) -> bool {
+    if request.len() != 16 { return false }
+    let id = LIVE.members[peer].id
+    let epoch = bytes.get_u64be(request, 8)
+    let leading = active_leader()
+    let grant = epoch != 0 && EPOCHS[id] == epoch && allocated(id) && leading &&
+        bytes.get_u64be(request, 0) == TERM && EXPIRING[id] == 0 && id != EDIT.retiring
+    if grant { SEEN[id] = clock.monotonic_us() }
+    // A rejoining voter can reach us before the reverse QUIC route has
+    // redialled. Bit 1 only asks it to give our heartbeat time to arrive.
+    // It does not confer a lease, a vote or permission to serve reads.
+    reply.push(if grant { 3 } else if leading { 2 } else { 0 })
+    if admits_players() { reply.extend(&LIVE.public_address) }
+    true
+}
+
+async fn check_presence(peer: usize, route: &mut peers.Route) -> bool {
+    let now = clock.monotonic_us()
+    if now < ENDPOINTS[peer].next { return true }
+    ENDPOINTS[peer].next = now + PING_US
+    let remote_id = LIVE.members[peer].id
+    let remote_name = LIVE.members[peer].name
+    let term = TERM
+    let epoch = BOOT
+    var request: [u8; 16] = [0; 16]
+    bytes.set_u64be(&mut request, 0, term)
+    bytes.set_u64be(&mut request, 8, epoch)
+    let kind = peers.Kind { code: PRESENCE, class: peers.Class.Control }
+    var buf: [u8; 265] = [0; 265]
+    let n = (await peers.call(route, kind, &request, &mut buf, 1.s())).unwrap_or(0)
+    if n < 2 || buf[1] > 3 || !equal_bytes(&remote_name, &LIVE.members[peer].name) || retired(remote_id) { return false }
+    if buf[1] & 2 != 0 && voter(remote_id) { LEADER_CONTACT = now }
+    if buf[1] & 1 != 0 && term == TERM && remote_id == LEADER && epoch != 0 && epoch == BOOT &&
+        EPOCHS[LIVE.id] == epoch && !partitioned() && clock.monotonic_us() - now < LIVE.timeout / 2 {
+        RENEWED = now
+    }
+    ENDPOINTS[peer].address.clear()
+    if n > 2 {
+        if transfer_address(&buf[2..n]).is_none() { return false }
+        ENDPOINTS[peer].address.extend(&buf[2..n])
+    }
+    ENDPOINTS[peer].at = now
+    true
+}

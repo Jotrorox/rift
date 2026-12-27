@@ -310,8 +310,8 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     let section = lua.get_field(m, t, "permissions")?
     var filename: [u8; ..1024] = []
     if !nil(section) {
-        if !fields(m, section, "file groups users tracks access report_contexts")? {
-            return Ok(bad("expected file, groups, users, tracks, access or report_contexts"))
+        if !fields(m, section, "file groups users tracks access report_contexts contexts limits sweep_interval_ms")? {
+            return Ok(bad("invalid permission store setting"))
         }
         let f = lua.get_field(m, section, "file")?
         if !nil(f) {
@@ -335,12 +335,28 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         if !restore(s) { return Ok(bad("permission store cannot be read or is invalid")) }
         if !active.replicated {
             if same_path && active.loaded && !s.loaded { return Ok(bad("permission store disappeared on disk")) }
+            // A reload does not write the file. Preserve in-memory audit
+            // entries for prior reloads while the file remains unchanged.
+            if same_path && active.loaded && s.loaded && equal(&s.backing, &active.backing) && s.revision <= active.revision {
+                s.log.clear()
+                for i in 0..active.log.len() { s.log.push(active.log[i]) }
+            }
             s.revision = s.revision.max(active.revision)
         }
     }
     s.report_contexts = []
+    s.limits = DEFAULT_LIMITS
+    let extensions = lua.get_field(m, t, "extensions")?
+    let extension_groups = if nil(extensions) { HostValue.Nil } else { lua.get_field(m, extensions, "groups")? }
+    if !subjects(s, m, extension_groups, true)? { return Ok(bad("invalid extensions.groups definition")) }
     if !nil(section) {
-        let report = lua.get_field(m, section, "report_contexts")?
+        if !read_limits(s, m, section)? { return Ok(bad("invalid permission limits or sweep_interval_ms")) }
+        var report = lua.get_field(m, section, "report_contexts")?
+        let contexts = lua.get_field(m, section, "contexts")?
+        if !nil(contexts) {
+            if !nil(report) || !fields(m, contexts, "external")? { return Ok(bad("expected a single external context allowlist")) }
+            report = lua.get_field(m, contexts, "external")?
+        }
         if !strings(m, report, &mut s.report_contexts, false)? { return Ok(bad("invalid report_contexts allowlist")) }
         for i in 0..s.report_contexts.len() {
             let key = &s.report_contexts[i]
@@ -350,6 +366,7 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
             }
         }
         let groups = lua.get_field(m, section, "groups")?
+        if !nil(extension_groups) && !nil(groups) { return Ok(bad("define groups in permissions.groups or extensions.groups")) }
         if !subjects(s, m, groups, true)? { return Ok(bad("invalid group definition")) }
         let users = lua.get_field(m, section, "users")?
         if !subjects(s, m, users, false)? { return Ok(bad("invalid user definition")) }
@@ -358,7 +375,13 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         let access = lua.get_field(m, section, "access")?
         if !access_rules(s, m, access)? { return Ok(bad("invalid backend access rule")) }
     }
+    let network = lua.get_field(m, t, "network")?
+    if !nil(network) {
+        let access = lua.get_field(m, network, "access")?
+        if !access_rules(s, m, access)? { return Ok(bad("invalid or duplicate network.access rule")) }
+    }
     if !active.replicated && !bind_online(s) { return Ok(bad("cannot bind online players to this permission store")) }
+    if !within_limits(s) { return Ok(bad("store exceeds the configured permission limits")) }
     if s.revision == 18446744073709551615 { return Ok(bad("revision exhausted")) }
     s.revision += 1
     Ok(true)

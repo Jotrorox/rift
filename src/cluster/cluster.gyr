@@ -35,6 +35,9 @@ pub fn snapshot(out: &mut [u8; >..]) {
     out.extend(",\"peer\":")
     quoted(out, &LIVE.name)
     role_json(out, LIVE.id)
+    fmt.push(out, ",\"max_players\":{},\"admission_slots\":{},\"peer_timeout_ms\":{},\"partitioned\":{}", LIVE.max_players, SEATS, LIVE.timeout / 1000, partitioned())
+    out.extend(",\"public_address\":")
+    quoted(out, &LIVE.public_address)
     out.extend(",\"players\":")
     str.push_u32(out, (count() + players.count(config.NONE)) as u32)
     out.extend(",\"peers\":[")
@@ -47,6 +50,8 @@ pub fn snapshot(out: &mut [u8; >..]) {
         out.extend("{\"name\":")
         quoted(out, &LIVE.members[i].name)
         role_json(out, LIVE.members[i].id)
+        fmt.push(out, ",\"accepts_transfers\":{},\"public_address\":", can_receive(i))
+        quoted(out, &ENDPOINTS[i].address)
         out.extend(",\"connected\":")
         out.extend(if link.inbound && link.outbound { "true" } else { "false" })
         fmt.push(out, ",\"inbound\":{},\"outbound\":{}", link.inbound, link.outbound)
@@ -112,7 +117,9 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
     let rest = &line[8..line.len()]
     let (verb, args) = str.split_once(rest, b' ').unwrap_or((rest, ""))
     let (target, value) = str.split_once(args, b' ').unwrap_or((args, ""))
-    if membership_action(verb) {
+    if equal_bytes(verb, "leave") && args.len() > 0 {
+        if !leave_peer(args) { return false }
+    } else if membership_action(verb) {
         if !change_membership(rest, LIVE.id) { return false }
     } else if equal_bytes(verb, "message") || equal_bytes(verb, "transfer") || equal_bytes(verb, "kick") {
         if !action(verb, target, value) { return false }

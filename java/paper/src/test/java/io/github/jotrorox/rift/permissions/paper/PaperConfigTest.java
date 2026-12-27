@@ -6,7 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.jotrorox.rift.permissions.client.OfflinePolicy;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.bukkit.configuration.file.YamlConfiguration;
@@ -54,6 +56,37 @@ class PaperConfigTest {
         IllegalArgumentException missing = assertThrows(IllegalArgumentException.class,
                 () -> PaperConfig.load(new YamlConfiguration(), FOLDER, name -> null));
         assertTrue(missing.getMessage().contains("RIFT_BUS_ADDRESS"), missing.getMessage());
+    }
+
+    @Test
+    void offlinePoliciesAndAlternatePeersResolveInThePluginFolder() throws Exception {
+        YamlConfiguration yaml = new YamlConfiguration();
+        yaml.loadFromString("""
+                bus:
+                  address: "one:7443, two:7443"
+                register_permissions: true
+                offline_policy: last_snapshot
+                snapshot_file: data/subjects.json
+                """);
+        PaperConfig config = PaperConfig.load(yaml, FOLDER, RIFT::get);
+        assertEquals("one", config.host());
+        assertEquals(List.of(new PaperConfig.Address("two", 7443)), config.peers());
+        assertTrue(config.registerPermissions());
+        assertEquals(OfflinePolicy.lastSnapshot(FOLDER.resolve("data/subjects.json")), config.offlinePolicy());
+        yaml.loadFromString("offline_policy: fallback_file");
+        config = PaperConfig.load(yaml, FOLDER, RIFT::get);
+        assertFalse(config.registerPermissions());
+        assertEquals(OfflinePolicy.fallbackFile(FOLDER.resolve("fallback.json")), config.offlinePolicy());
+        yaml.loadFromString("offline_policy: ignore");
+        assertThrows(IllegalArgumentException.class, () -> PaperConfig.load(yaml, FOLDER, RIFT::get));
+    }
+
+    @Test
+    void registryLabelsUseUtf8ByteLimits() {
+        assertNull(PermissionRegistrar.label("   ", 64));
+        assertEquals("a b", PermissionRegistrar.label("a\nb", 3));
+        assertEquals("a", PermissionRegistrar.label("a🌊b", 4));
+        assertEquals("a🌊", PermissionRegistrar.label("a🌊b", 5));
     }
 
     @Test

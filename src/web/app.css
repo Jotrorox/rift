@@ -210,6 +210,40 @@ pre {
 pre.logs { background: #102d39; color: #d7ede9; min-height: 13rem }
 textarea { min-height: 23rem; height: 46svh; padding: 1.15rem; display: block }
 .stack, #dialog-fields { display: grid; gap: 1rem; grid-template-columns: minmax(0,1fr) }
+.scope { display: block; font-size: .79rem; font-weight: 500; line-height: 1.24 }
+.file-tools { justify-content: space-between }
+.file-tools select { max-width: 24rem }
+.workspace-folders { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 1.7rem }
+.file-panel:empty { display: none }
+.file-panel h3 { overflow-wrap: anywhere }
+.file-list input[type=search] { flex: 1 1 10rem; max-width: 19rem }
+.file-name { overflow-wrap: anywhere; text-align: left; font-weight: 580; min-width: 0 }
+.file-name svg { color: var(--muted) }
+.breadcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; overflow-wrap: anywhere }
+.breadcrumbs button { padding: .3rem .1rem; overflow-wrap: anywhere; font-weight: 500 }
+.file-editor { min-height: 20rem; height: 56svh }
+.sections { gap: .4rem }
+.sections button[aria-current] { background: var(--light); color: var(--accent); border-color: var(--accent) }
+.definition-form { padding: clamp(1rem, 3vw, 2rem); background: var(--paper); border: 1px solid var(--line); border-radius: 9px }
+.definition-grid { display: grid; align-items: start; gap: 1.25rem 1.5rem; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+.definition-form .wide { grid-column: 1 / -1 }
+.editor-label { display: block; font-weight: 550; font-size: .94rem; min-width: 0 }
+.editor-label small { margin-left: .5rem; font-weight: 450; font-size: .82rem }
+.editor-label textarea { margin-top: .35rem; min-height: 4.5rem; height: auto; font-weight: 400; padding: .65rem .75rem }
+.editor-extra { display: flex; align-items: end; gap: .8rem; flex-wrap: wrap }
+.editor-extra label { flex: 1 1 18rem }
+.editor-extra select { width: auto }
+.editor-extra select[aria-label$="format"] { align-self: start; margin-top: 1.75rem }
+.toggle { display: inline-flex; gap: .6rem; align-items: center; cursor: pointer }
+.toggle input { width: 1.05rem; height: 1.05rem; margin: 0; accent-color: var(--accent) }
+.scaling, .advanced, .save-row { padding-top: 1.25rem; border-top: 1px solid var(--line) }
+.scaling .definition-grid, .advanced .editor-label { margin-top: 1rem }
+.advanced summary { cursor: pointer; font-weight: 580; color: var(--accent) }
+.save-row { margin-top: .25rem }
+@media (min-width: 1320px) {
+  .workspace-folders:has(.file-panel:not(:empty)) { grid-template-columns: minmax(0, 1fr) minmax(23rem, .95fr) }
+  .file-panel { position: sticky; top: 1.5rem }
+}
 dialog {
   width: min(94vw, 32rem);
   max-height: 90svh;
@@ -245,6 +279,9 @@ dialog .actions { margin-top: 1.5rem; justify-content: flex-end }
   .summary img { right: 0 }
 }
 @media (max-width: 650px) {
+  .definition-grid { grid-template-columns: minmax(0, 1fr) }
+  .editor-extra select[aria-label$="format"] { margin-top: 0 }
+  .workspace-folders .file-panel { grid-area: 1 / 1 }
   #gate, #status { padding: 1.25rem 1rem }
   .login { display: block; max-width: 27rem; min-height: 0; border-radius: 14px }
   .landscape { height: clamp(8rem, 24svh, 13rem); background-size: cover; background-position: center 42% }

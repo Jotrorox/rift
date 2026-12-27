@@ -43,7 +43,7 @@ class Backend:
         self.name, self.threshold, self.forwarding = name, threshold, forwarding
         self.session_seconds = session_seconds
         self.players, self.settings, self.forwarded, self.handshakes = [], [], [], []
-        self.protocols = []
+        self.protocols, self.login_starts = [], []
         self.refuse = None
         self.bad_profile = None
         self.login_queries = None
@@ -93,6 +93,7 @@ class Backend:
         _, body = peer.receive()
         body = io.BytesIO(body)
         name = body.read(read_varint(body)).decode()
+        self.login_starts.append(body.read())
         if self.refuse:
             peer.send(0, string('{"text":"%s"}' % self.refuse))
             return

@@ -78,7 +78,9 @@ permissions = {
 
 Group and user definitions accept `permissions`, `inherits`, `prefix`,
 `suffix`, `meta` and `nodes`. Use `nodes` for several variants of one key.
-Each entry has a `kind` and optional `contexts` and `expires_at` (Unix seconds).
+Define static groups in either `permissions.groups` or `extensions.groups`.
+Use one table for the whole configuration. Each entry has a `kind` and
+optional `contexts` and `expires_at` (Unix seconds).
 A permission uses `key` and a boolean `value`. An inheritance edge uses
 `group` and a boolean `value`. Metadata uses `key` and a string or integer
 `value`. Prefixes and suffixes use `text` and an optional integer `priority`
@@ -124,6 +126,7 @@ replace live contexts. Use `global` alone to request an empty set. Custom
 contexts and `world` can be supplied explicitly or evaluated by a consumer of
 the compiled subject. To accept live custom values from selected backends,
 configure [`permissions.report_contexts`](permissions-backends.md#report-custom-contexts).
+The same allowlist can be written as `permissions.contexts.external`.
 A custom context array means **all** listed values.
 `server`, `group`, `world`, `dimension` and `gamemode` each take a single value.
 
@@ -132,8 +135,18 @@ contexts. Initial login has no current backend. Put an entry grant on the
 user globally or on the source server. A matching `deny` name or UUID always
 refuses entry. A match in `allow`, any listed permission group, or the named
 `permission` is sufficient. Omitting all three positive selectors leaves the
-destination public. Setting `allow = {}` alone closes it. Network access
-rules apply independently.
+destination public. Setting `allow = {}` alone closes it. You can also put
+these rules under `network.access`. Define each destination in only one
+of the two tables. A managed group's rules apply to its members in addition
+to any individual destination rules.
+
+A managed group in development mode also requires `rift.group.NAME.dev`
+for normal entry, including direct routes to a member. Set
+`network.server_permission` to require a specific grant for
+`/server DESTINATION`. The privileged `/server DESTINATION PLAYER`
+form requires `rift.command.server.others` even when targeting yourself.
+It bypasses normal destination access and the development gate. The
+backend must still be available and transfer hooks can reject the move.
 
 The queue reads `queue_priority.DESTINATION` and falls back to
 `queue_priority`. The `rift.queue.bypass` and `rift.queue.bypass.DESTINATION`
@@ -157,8 +170,11 @@ user USER info
 user USER permission set KEY [true|false] [key=value ...]
 user USER permission settemp KEY true|false DURATION [key=value ...]
 user USER permission unset KEY [key=value ...]
+user USER permission unsettemp KEY [key=value ...]
+user USER permission check KEY [key=value ...]
 user USER parent add|deny|remove|set GROUP [key=value ...]
 user USER parent addtemp GROUP DURATION [key=value ...]
+user USER parent removetemp GROUP [key=value ...]
 user USER parent switchprimarygroup GROUP
 user USER meta set KEY VALUE [key=value ...]
 user USER meta settemp KEY VALUE DURATION [key=value ...]
@@ -170,7 +186,7 @@ user USER clear [key=value ...]
 
 group GROUP create [WEIGHT [DISPLAY NAME]]
 group GROUP setweight WEIGHT
-group GROUP setdisplayname DISPLAY NAME
+group GROUP setdisplayname [DISPLAY NAME]
 group GROUP listmembers [key=value ...]
 group GROUP delete
 track TRACK create [GROUP ...]
@@ -181,8 +197,12 @@ user USER promote|demote TRACK [key=value ...]
 
 listgroups
 listtracks
-search KEY
-log [--since REVISION] [--actor NAME] [--limit N]
+search KEY_OR_PATTERN
+bulk [all|users|groups] FILTERS ACTIONS [--dry-run]
+registered
+backends
+sync
+log [--since REVISION] [--actor NAME] [--subject SUBJECT] [--limit N]
 doctor
 sweep
 ```
@@ -196,13 +216,58 @@ replaces memberships with the same contexts. A track's insert position
 starts at one. Promotions move one direct membership on the selected track
 and context set. Multiple matching memberships require manual cleanup.
 
+`user USER info` shows the primary group, current contexts, active groups,
+resolved prefix and suffix, and the user's direct nodes. `listgroups`
+orders groups by descending weight, then by name. Omit the display name
+in `setdisplayname` to clear it.
+
 Players need the verb-specific grant, for example `rift.perms.check`,
 `rift.perms.group.create` or `rift.perms.user.permission.set`. A player
 granting a positive permission or parent must also hold it in the target
-contexts or have `rift.perms.escalate`. Treat broad edit grants and
+contexts or have `rift.perms.escalate`. Missing context keys take their
+values from the actor's current contexts. Explicit destination values
+take precedence. Treat broad edit grants and
 `rift.perms.*` as administrative access. File import and export are restricted
 to operators. The CLI and web API use the separate operator capability
 `perms`.
+
+### Bulk edits
+
+The first command previews a move of the workshop's stored build grants
+to a new destination and removes their expiration in the preview. Check the
+results before running the second command to apply the edit.
+
+```sh
+./rift admin perms bulk users kind permission source store key 'build.%' context server=workshop set-context server=studio permanent --dry-run
+./rift admin perms bulk users kind permission source store key 'build.%' context server=workshop set-context server=studio permanent
+```
+
+Filters are combined. An omitted filter matches everything. Use
+`subject user:NAME` or `subject group:NAME` for one subject. The remaining
+filters are `kind KIND`, `key PATTERN`, `value TEXT`, `source SOURCE` and
+`context KEY=VALUE`. Sources include `config`, `store`, `import` and
+`plugin:NAME`. Patterns match the entire key, ignoring ASCII case. A `%`
+matches any number of characters, `_` matches one, and `\` escapes the
+next character. Prefix and suffix keys are their priorities. Repeated
+`context` filters describe the **exact** context set. Use `context global`
+for the empty set.
+
+Actions include `delete`, `set-value true|false` on permission or inheritance
+nodes, `set-context KEY=VALUE`, `set-context global`, `set-source SOURCE`,
+`set-expiry DURATION` and `permanent`. Repeating `set-context` supplies the
+whole replacement set. A moved node replaces a runtime node occupying its
+destination. A configured node anywhere in the edit blocks the entire
+transaction. The JSON preview lists before and after values. Moving to a
+new slot can remove one node and add another, so the count can exceed the
+number of selected slots.
+
+`registered` shows each backend's advertised nodes, defaults and descriptions.
+In-game tab completion also uses those nodes. It suggests only authorized
+verbs, limits player suggestions to visible names and returns at most 100
+candidates for a single request.
+`backends` shows announced revisions, client versions and recent activity.
+`doctor` includes stale clients. Use `sync` to request a refresh even if the
+permission revision has stayed the same.
 
 ## Persistence and interchange
 
@@ -223,8 +288,20 @@ Lua definitions own their configured entries. Commands can add new grants
 to configured subjects. Remove a configured entry in Lua before modifying
 that entry with commands. Keep backups of both the Lua config and the store.
 The last 128 changes include the revision, time, actor and command.
-`doctor` reports expired nodes and missing groups. `sweep` deletes expired
-runtime and imported nodes. Expiry itself requires no sweep.
+`doctor` reports expired nodes, missing groups, groups with no active
+memberships or track entries, and extension commands whose permissions
+are neither registered nor covered by active positive grants.
+For local stores, `rift check` and startup also warn about Lua commands that
+have no matching grant. The warning identifies the command and omits the
+permission value. A replicated store learns its runtime grants during
+log replay, so use `doctor` after quorum is ready.
+
+An expired grant stops working immediately. A background sweep removes
+expired runtime and imported nodes every 60 seconds by default. Set
+`permissions.sweep_interval_ms` from 1,000 through 86,400,000 to change
+the interval. Replicated stores sweep on the leader. A sweep that removes
+nodes produces a change with actor `system` and reason `expired`. Use
+`sweep` to clean up immediately. Configured entries remain owned by Lua.
 
 Deleting a group removes its definition. Existing memberships, track entries
 and access references remain inactive until a group of that name exists
@@ -292,7 +369,8 @@ The extra inspection methods return ordinary Lua tables.
 | Method | Result |
 | --- | --- |
 | `p.groups()` | An array of group names, weights and display names |
-| `p.track(name)` | An ordered array of group names |
+| `p.track(name)` | An ordered array of group names with track methods, or `nil` for an unknown track |
+| `p.meta(player, contexts)` | Primary group, prefix, suffix and a `meta` map for explicit contexts. Omit the table for the player's current contexts |
 | `p.compiled(player)`, `p.compiled_group(name)` | The resolved subject, including inherited rules, contexts, ranks and expirations |
 | `p.nodes("user", player)`, `p.nodes("group", name)` | Direct nodes with their source, settings and optional expiration |
 | `p.profile(player, server)` | Primary group, prefix, suffix and a `meta` map |
@@ -323,7 +401,207 @@ and 4,096 entries per subject. Oversized subjects fail closed. Store and
 import files are limited to 16 MiB and the JSON parser's 327,680-node budget.
 A single imported node can expand to at most 256 combinations.
 
+Set positive integer limits in `permissions.limits` to bound individual
+subjects or the whole store. For example, `limits = {user_nodes = 128,
+parents = 8, batch = 32}` limits each user to 128 direct nodes, limits
+each user or group to eight direct inheritance nodes, and allows 32
+subjects per backend batch. A lower limit that conflicts with existing
+records rejects the reload and leaves the current configuration active.
+
+| Key | Maximum | Default |
+| --- | ---: | ---: |
+| `groups`, including `default` | 512 | 512 |
+| `group_nodes`, `user_nodes`, `parents` per subject | 8192 | 8192 |
+| `tracks` | 64 | 64 |
+| `contexts` per node | 32 | 32 |
+| `compiled_entries` per compiled subject | 4096 | 4096 |
+| `batch` subjects per backend request | 256 | 16 |
+
+## HTTP resources
+
+All paths below start with `/api/perms/`. Use an unscoped operator with
+the `perms` capability. Witnesses cannot serve these requests. Send JSON
+objects up to 1 MiB, except for LuckPerms imports. GET resources also accept
+HEAD. Filters on `users`, `search` and `audit` accept `limit` from 1 to 1000
+with a default of 100.
+
+| Path | Methods and parameters |
+| --- | --- |
+| `revision`, `registered`, `backends` | GET for the revision and resync counter, advertised defaults or backend inventory |
+| `users` | GET with optional `q` and `group` |
+| `users/ID` | GET, or PATCH with `primary_group` as a group name or `null` |
+| `users/ID/compiled` | GET with optional context pairs such as `?server=lobby&region=hill&region=park` |
+| `groups` | GET, or POST with `name`, optional `weight` and `display_name` |
+| `groups/NAME` | GET, PATCH with `weight` or `display_name`, or DELETE |
+| `users/ID/nodes`, `groups/NAME/nodes` | GET, PUT a node, or DELETE all direct nodes, optionally restricted to an exact `contexts` object |
+| `users/ID/nodes/SLOT`, `groups/NAME/nodes/SLOT` | GET, PUT a replacement node or DELETE. URL-encode the returned `id` as one path segment |
+| `tracks`, `tracks/NAME` | GET either. PUT `{"groups":["default","helper"]}` or DELETE a named track |
+| `tracks/NAME/promote`, `tracks/NAME/demote` | POST with `user` and optional `contexts` |
+| `search` | GET with exact `node`, pattern `like`, `kind`, `subjects` or `source` |
+| `audit` | GET with optional exclusive `since` revision, `actor` or `subject` such as `user:Alice` |
+| `trace` | POST with `user`, `node` and optional `contexts` to see the decision, winner and rejected candidates |
+| `apply`, `bulk` | POST a [typed change](#typed-changes) or a bulk filter and patch |
+| `sync` | POST `{}` to request a cache refresh |
+| `import` | POST LuckPerms JSON or gzip up to 16 MiB. Add `?replace=true` to replace previous imports |
+| `export` | GET LuckPerms JSON, optionally with `?gzip=true` |
+
+### Typed changes
+
+`POST /api/perms/apply` accepts a `change` plus an optional audit `reason`
+and `dry_run` flag. HTTP always uses the authenticated operator. A batch
+applies one to 256 operations in order as one transaction. Operations can
+refer to subjects created earlier in the batch. Authorization uses the
+committed grants throughout. Nested batches are invalid.
+
+```json
+{
+  "reason": "Open the workshop",
+  "dry_run": true,
+  "change": {
+    "op": "batch",
+    "changes": [
+      {"op": "create_group", "name": "apprentice", "weight": 5},
+      {"op": "set_node", "subject": {"group": "apprentice"},
+       "node": {"kind": "permission", "key": "workshop.enter", "value": true}},
+      {"op": "set_node", "subject": {"user": "Alice"},
+       "node": {"kind": "inherit", "group": "apprentice", "value": true}}
+    ]
+  }
+}
+```
+
+A `subject` contains exactly one `user` or `group`. A node has the same
+fields as the configured [node entries](#configure-the-store). Runtime
+nodes default to `source: "store"`. Use absolute Unix seconds for
+`expires_at`. The table lists the fields alongside `op`.
+
+| Operation | Fields |
+| --- | --- |
+| `set_node` | `subject`, `node` |
+| `unset_node` | `subject`, `kind`, `key`, optional `contexts` |
+| `clear_subject` | `subject`, optional exact `contexts` |
+| `create_group` | `name`, optional `weight` and `display_name` |
+| `delete_group`, `delete_track` | `name` |
+| `set_weight`, `set_display_name` | `group`, then `weight` or `display_name` |
+| `set_primary_group` | `user`, `group` or `null` to clear |
+| `set_track` | `name`, ordered `groups` |
+| `promote`, `demote` | `user`, `track`, optional `contexts` |
+| `bulk` | `filter`, `patch` |
+| `batch` | `changes` |
+
+When acting for a player, each operation needs its corresponding command
+grant. Setting an expiring permission, inheritance or metadata node uses
+`permission.settemp`, `parent.addtemp` or `meta.settemp` under the
+`rift.perms.user.` or `rift.perms.group.` prefix. Typed prefix and suffix
+writes always use `meta.setprefix` and `meta.setsuffix`. Replacing a track
+uses `rift.perms.track.edit`. Rift checks each operation in a batch against
+the grants the player held before the batch began.
+
+`POST /api/perms/bulk` accepts the following shorter form.
+
+```json
+{
+  "dry_run": true,
+  "filter": {"subjects": "users", "kind": "permission", "key_like": "build.%",
+             "source": "store", "contexts": {"server": "workshop"}},
+  "patch": {"contexts": {"server": "studio"}, "permanent": true}
+}
+```
+
+Filters accept `subjects`, `subject`, `kind`, `key_like`, `value` as text,
+`source` and `contexts`. Patch fields are `delete`, boolean `value`,
+`contexts`, `expires_at`, `permanent` and `source`. Unknown fields fail the
+request. The preview gives the current `revision`, `count` and a list of
+`ops`. Pass that revision number as `if_revision` on an apply or bulk write to get
+HTTP 409 if another edit landed since the preview. A write returns `revision`, `changed`, an integer `ops` count,
+`changed_users`, `changed_groups` and `queued`. A queued proposal still
+needs a quorum. A no-op keeps the revision unchanged.
+
+### Messaging and change delivery
+
+The [messaging API](messaging.md) uses the following `rift.perms.` subjects.
+Grant the exact publish subject for each write, handshake or registration.
+A wildcard read grant alone cannot invoke those operations.
+
+| Subject suffix | Request |
+| --- | --- |
+| `revision` | `{}` for the number, or `{"watch":true}` for revision, next expiration, process start and resync counter |
+| `hello` | `server`, `client_version` and last seen `revision`. Returns protocol version, limits, allowed external contexts and time |
+| `register` | `permissions` array of `node`, `default`, optional `description` and `plugin`. Set `append: true` to update only the named entries |
+| `subject.get`, `subject.batch` | `uuid` for a single compiled subject or `uuids` up to the advertised batch limit. The batch subject wraps the array with its revision |
+| `group.get`, `groups.get` | `name` for one compiled group. Use `{}` for the directory, or `typed: true` for direct group records. Pass up to 64 `names` to include `permissions: true` |
+| `apply` | Same body as the HTTP typed request, plus the optional player `actor` UUID |
+| `command` | `line` and optional player `actor` UUID, or `args` and optional `actor_uuid` |
+| `context` | A [live context report](permissions-backends.md#report-custom-contexts) |
+| `sync` | `{}` from a principal with `control` |
+
+A `server.NAME` principal can act only for a currently joined player on
+that backend. Omit the actor only for an explicitly trusted `control`
+principal. For a tokenized command, send the arguments after `/perms` as
+an array of strings. Its reply includes a Minecraft text `component`
+along with `accepted`, `revision` and `text`. A command denial sets
+`accepted` to false. An invalid actor fails the entire request.
+Registrations describe backend defaults for discovery. They grant no
+permissions. A replacement is atomic and limited to 4096 entries per
+principal and 8192 in total. Both inventory and registration are local to a
+running proxy.
+
+With subscribe grants, `rift.perms.update` delivers live changes and
+`rift.perms.changes` retains them for pull and acknowledgement. Each peer
+keeps its own change journal. Use `messaging.changes_path` to choose the
+file or set it to `false` for memory only. A change includes `revision`,
+`at`, `actor`, optional `reason`, affected `groups` and `changed` users,
+and `ops` with `before` and `after` values. A large change can set
+`ops_truncated` or `subjects_truncated`. Refetch the relevant store views
+when detail is incomplete. `rift.perms.update.UUID` carries the refreshed
+compiled subject for a changed undashed UUID and primes listening clients
+before the proxy forwards a backend login. `rift.perms.update.resync`
+announces a forced refresh with the current revision and resync counter.
+
 ## Edit permissions from Lua
+
+Use a subject handle for named methods, a [typed change](#typed-changes)
+for a batch, or a command array for an existing operator command.
+All three paths check the caller and share one write budget.
+
+### Subject methods
+
+Obtain handles during a callback. Each method resolves the subject against
+the current store. The following example assumes a group named `helper`.
+
+```lua
+local p = require("rift.permissions")
+local user = p.user("Alice")
+user:add_parent("helper", { expires_in = 86400, reason = "Trial day" })
+user:set("build.place", true, { contexts = { server = "workshop" } })
+local grant = user:nodes()
+user:unset("build.place", { server = "workshop" })
+
+local ranks = p.track("ranks", true)
+ranks:set({ "default", "helper" })
+```
+
+| Handle | Methods |
+| --- | --- |
+| `p.user(id)` and `p.group(name)` | `:set(key, boolean)`, `:unset(key)`, `:add_parent(group)`, `:remove_parent(group)`, `:set_prefix(priority, text)`, `:set_suffix(priority, text)`, `:unset_prefix(priority)`, `:unset_suffix(priority)`, `:set_meta(key, value)`, `:unset_meta(key)`, `:clear()`, `:nodes()` |
+| User | `:set_primary_group(name)`, with `nil` to clear |
+| Group | `:create({weight=10, display_name="Helper"})`, `:exists()`, `:set_weight(number)`, `:set_display_name(text)`, `:delete()` |
+| Track | `:set(group_names)`, `:promote(user)`, `:demote(user)`, `:groups()` |
+
+Pass `true` as the second argument to `p.track` to get an empty handle for
+an unknown track. Only `:set` writes its definition. Use `:groups()` to
+refresh the list after an edit.
+
+Node writes take an optional final table with `contexts` and `reason`.
+When setting a node, supply either `expires_in` in seconds or an absolute
+`expires_at`. An unset, clear, promotion or demotion also accepts a bare
+context table. Calling `:clear()` selects all contexts and `:clear({})`
+selects global entries.
+
+### Typed edits and command arrays
+
+`p.apply({change = operation, reason = "..."})` accepts typed operations
+and atomic batches. The callback supplies the actor automatically.
 
 `p.apply(arguments)` runs one [permission mutation](#commands) during a
 callback. Supply an array of individual arguments, beginning with `user`,
@@ -370,3 +648,35 @@ revision to commit before issuing another change. The permission log
 records the submitted arguments with an actor such as `lua:player:…`,
 `lua:operator:…`, `lua:job:…` or `lua:timer`. Job labels retain the first
 56 bytes of the name.
+
+## Observe changes and provide custom contexts
+
+Register callbacks while loading the configuration.
+
+```lua
+local p = require("rift.permissions")
+p.contexts.provide("region", function(player)
+    if player.server == "workshop" then return {"east", "hill"} end
+end)
+p.on_change(function(change)
+    if change.kind == "permission" and change.key == "workshop.enter" then
+        print(change.revision, change.actor, change.subject, change.key)
+    end
+end)
+```
+
+Up to 16 custom providers run at join and on backend switches before the
+corresponding player hooks. Each receives `name`, `uuid` and `server` and
+returns a string, a list of strings or `nil`. Built-in context keys are
+reserved. Results belong to the current session and backend. A successful
+reload discards old values and reevaluates providers for joined players.
+
+`on_change` runs after a commit with the revision, time (`at`), actor,
+optional reason, subject such as `group:helper`, kind, key and before/after
+values. A missing side is `nil`. A callback can use `p.apply` with the
+configuration author's privileges. Those edits are audited as
+`lua:permission_change` and do not recursively invoke the handler.
+Rift queues up to 256 notifications with up to 64 per commit. Use the
+durable change stream for independent consumers. You can also supply
+`context_providers` and `on_permission_change` in the configuration table
+or under `extensions`.

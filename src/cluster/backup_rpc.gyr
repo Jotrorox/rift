@@ -1,0 +1,54 @@
+// Fixed operation codes and an exact placement contract keep a controller
+// from issuing arbitrary commands on the owner or affecting another slot.
+use bytes
+use config
+use managed
+use mem
+
+const BACKUP_RPC: u8 = 12
+
+fn backup_message(peer: usize, packet: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    if packet.len() < 35 || packet.len() > 194 { return 400 }
+    let end = 34 + packet[1] as usize
+    if end > packet.len() || end > 66 || packet.len() - end > 128 { return 400 }
+    let i = config.backend(&packet[34..end]).unwrap_or(config.NONE)
+    if i >= GAMES || service_role(i) != EXPORT || !controlled_by(i, peer) ||
+        !equal_bytes(&packet[2..34], managed.service_contract(i)) { return 403 }
+    var options: [u8; ..128] = []
+    options.extend(&packet[end..packet.len()])
+    var text: [u8; >..] = []
+    let ok = managed.backup_operation(i, packet[0], &options, &mut text)
+    if ok && packet[0] == managed.BACKUP_CREATE { bytes.set_u64be(mem.values_mut(reply), 2, managed.requested_backup(i)) }
+    if text.len() > FILE_ANSWER_MAX - FILE_RESULT || mem.try_extend(reply, &text).is_err() { return 503 }
+    if ok { 200 } else { 400 }
+}
+
+pub async fn remote_backup(i: usize, action: u8, options: &[u8], result: &mut mem.Buffer<u8>) -> u16 {
+    if managed.copy_status(i, action, result) { return 200 }
+    let role = service_role(i)
+    if role == 0 || role == EXPORT || !managed.can_control(i) { return 403 }
+    if options.len() > 128 { return 400 }
+    let name = &config.BACKENDS[i].name
+    var msg: [u8; ..194] = []
+    msg.push(action)
+    msg.push(name.len() as u8)
+    msg.extend(managed.service_contract(i))
+    msg.extend(name)
+    msg.extend(options)
+    var request = mem.empty<u8>()
+    var answer = mem.empty<u8>()
+    let sent = mem.try_extend(&mut request, &msg).is_ok() && await file_call(role as usize - 1, BACKUP_RPC, &request, &mut answer)
+    var status: u16 = 503
+    if sent && mem.len(&answer) >= FILE_RESULT {
+        status = bytes.get_u16be(mem.values(&answer), 0)
+        if status == 200 && action == managed.BACKUP_CREATE {
+            let id = bytes.get_u64be(mem.values(&answer), 2)
+            if id != 0 { copy_new(i, role as usize - 1, id) }
+        }
+        if status == 200 && action == managed.BACKUP_FORGET { managed.copy_forget(i, options) }
+        if mem.try_extend(result, &mem.values(&answer)[FILE_RESULT..mem.len(&answer)]).is_err() { status = 503 }
+    }
+    let _ = mem.release(request)
+    let _ = mem.release(answer)
+    status
+}

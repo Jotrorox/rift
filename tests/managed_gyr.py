@@ -10,6 +10,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, ExitStack, suppress
 import http.client
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,28 @@ def child(mode, delay, literal):
     for line in sys.stdin:
         text = line.rstrip()
         print("received " + text, flush=True)
+        if text in ("save-off", "save-all flush", "save-on"):
+            with Path("save-commands").open("a") as commands:
+                print(text, file=commands)
+            if text == "save-all flush":
+                if Path("ignore-flush").exists():
+                    print("[12:34:56 INFO]: <Player> Saved the game", flush=True)
+                    print("[12:34:56 INFO]: [Server] System chat: Saved the game", flush=True)
+                    print("[12:34:56 INFO]: [Player INFO]: Saved the game", flush=True)
+                    print("received say Saved the world", flush=True)
+                elif Path("pumpkin-flush").exists():
+                    print("Saved the wor", end="", flush=True)
+                    time.sleep(.08)
+                    print("ld", flush=True)
+                    # The real game prints its confirmation before the
+                    # chunk scheduler creates and then updates the region.
+                    time.sleep(.15)
+                    region = Path("r.0.-1.mca")
+                    region.write_bytes(b"partial")
+                    time.sleep(.35)
+                    region.write_bytes(b"diamond")
+                else:
+                    print("[12:34:56 INFO]: System chat: \x1b[32mSaved the game\x1b[0m", flush=True)
         if text == "stop" and mode != "stubborn":
             Path("stopped").write_text(str(os.getpid()))
             break
@@ -608,7 +631,7 @@ def check_backups(binary, root):
         proxy.request("backup lobby", success=False)
         proxy.request("start lobby")
         proxy.wait("lobby", "running")
-        proxy.request("backup lobby", success=False)
+        assert proxy.state("lobby")["backup_eligible"]
         proxy.request("stop lobby")
         proxy.wait("lobby", "stopped")
         assert proxy.state("lobby")["backup_eligible"]
@@ -647,8 +670,18 @@ def check_backups(binary, root):
         # A digest mismatch must leave the entire live tree untouched.
         archive = store / f"{earlier}.rfb"
         data = archive.read_bytes()
-        assert b"world-marker-2" in data
-        archive.write_bytes(data.replace(b"world-marker-2", b"world-marker-9"))
+        digest = sha256(b"world-marker-2").hexdigest()
+        obj = store / "objects" / digest[:2] / digest
+        assert data.startswith(b"RIFTBK02") and len(data) < 4096 and obj.read_bytes() == b"world-marker-2"
+        assert snapshot["snapshots"][0]["changed_bytes"] == len(b"world-marker-3")
+        old_hash = sha256(b"world-marker-1").hexdigest()
+        assert not (store / "objects" / old_hash[:2] / old_hash).exists()
+        obj.write_bytes(b"world-marker-9")
+        proxy.request("restore lobby " + earlier)
+        wait_job(proxy, "lobby", failed=True)
+        assert marker.read_text() == "world-marker-3"
+        obj.write_bytes(b"world-marker-2")
+        archive.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
         proxy.request("restore lobby " + earlier)
         wait_job(proxy, "lobby", failed=True)
         assert marker.read_text() == "world-marker-3" and not list(root.glob(".rift-restore-*"))
@@ -668,8 +701,11 @@ def check_backups(binary, root):
         if os.name == "posix":
             (live / "link").symlink_to(proxy.path)
             proxy.request("backup lobby")
-            wait_job(proxy, "lobby", failed=True)
+            current = wait_job(proxy, "lobby")
+            assert current["skipped"] == ["link"] and current["snapshots"][0]["skipped"] == 1
             (live / "link").unlink()
+            snapshot = current
+            latest, earlier = (entry["id"] for entry in snapshot["snapshots"])
         assert not list(store.glob(".rift-write-*"))
         assert sorted(path.stem for path in store.glob("*.rfb")) == [earlier, latest]
 
@@ -681,10 +717,123 @@ def check_backups(binary, root):
         assert backup_status(proxy, "lobby")["snapshots"] == snapshot["snapshots"]
         proxy.request("restore lobby " + earlier)
         wait_job(proxy, "lobby")
-        assert marker.read_text() == "world-marker-2"
+        assert marker.read_text() == ("world-marker-3" if os.name == "posix" else "world-marker-2")
         with closing(proxy.player("Rejoined")) as player:
             assert player.where() == "lobby"
     print("ok: stopped backups, retention, verified restore, interruption recovery and safe failure")
+
+
+def check_live_backups(binary, root):
+    base = free_range(3)
+    game = root / "live"
+    game.mkdir()
+    level = game / "level.dat"
+    level.write_bytes(b"initial")
+    opts = f"""managed_servers={{lobby={{directory='live', {command()}}}}},
+        backups={{directory='archive',interval_ms=0,flush_timeout_ms=2400,keep=7}}"""
+    proxy = Proxy(binary, root, base, f"lobby='127.0.0.1:{base + 2}'", "lobby", opts)
+    commands = game / "save-commands"
+    with proxy.running():
+        with closing(proxy.player("Present")) as player:
+            assert player.where() == "lobby"
+            pid = proxy.state("lobby")["pid"]
+            proxy.request("backup lobby")
+            first = wait_job(proxy, "lobby")["snapshots"][0]
+            assert first["live"] and first["flushed"] and first["owner"] == "local"
+            await_condition(lambda: commands.read_text().endswith("save-on\n"))
+            assert commands.read_text().splitlines() == ["save-off", "save-all flush", "save-on"]
+            assert proxy.state("lobby")["pid"] == pid and player.where() == "lobby"
+            proxy.request("restore lobby", success=False)
+            (game / "ignore-flush").touch()
+            proxy.request("backup lobby")
+            failed = wait_job(proxy, "lobby", failed=True)
+            assert "not confirmed" in failed["last_error"] and failed["snapshots"] == [first]
+            await_condition(lambda: commands.read_text().splitlines().count("save-on") == 2)
+            (game / "ignore-flush").unlink()
+            (game / "pumpkin-flush").touch()
+            (game / "pumpkin.toml").write_text('[world.chunk]\ntype = "anvil"\n')
+            proxy.request("backup lobby")
+            pumpkin, previous = wait_job(proxy, "lobby")["snapshots"]
+            assert pumpkin["live"] and pumpkin["flushed"] and previous == first
+            digest = sha256(b"diamond").hexdigest()
+            assert (root / "archive/lobby/objects" / digest[:2] / digest).read_bytes() == b"diamond"
+            await_condition(lambda: commands.read_text().splitlines().count("save-on") == 3)
+            (game / "pumpkin.toml").write_text('[world.chunk]\ntype = "linear"\n')
+            proxy.request("backup lobby")
+            failed = wait_job(proxy, "lobby", failed=True)
+            assert "did not settle" in failed["last_error"] and failed["snapshots"] == [pumpkin, first]
+            await_condition(lambda: commands.read_text().splitlines().count("save-on") == 4)
+            proxy.request("backups forget lobby " + pumpkin["id"])
+            assert wait_job(proxy, "lobby")["snapshots"] == [first]
+            (game / "pumpkin-flush").unlink()
+            if os.name == "posix":
+                # Abort after a successful flush, while walking the game.
+                # New objects must roll back without touching older content.
+                objects = root / "archive/lobby/objects"
+                before = set(objects.glob("*/*"))
+                (game / "unsafe:name").write_bytes(b"unsafe")
+                level.write_bytes(b"temporary")
+                proxy.request("backup lobby")
+                failed = wait_job(proxy, "lobby", failed=True)
+                assert failed["snapshots"] == [first]
+                await_condition(lambda: commands.read_text().splitlines().count("save-on") == 5)
+                assert set(objects.glob("*/*")) == before
+                assert not list(objects.parent.glob(".rift-*-*"))
+                (game / "unsafe:name").unlink()
+        await_condition(lambda: proxy.state("lobby")["reservations"] == 0)
+        level.write_bytes(b"later")
+        proxy.request("restore lobby " + first["id"])
+        wait_job(proxy, "lobby")
+        assert proxy.wait("lobby", "running")["pid"] != pid
+        assert level.read_bytes() == b"initial"
+        proxy.request("stop lobby")
+        proxy.wait("lobby", "stopped")
+        proxy.request("backup lobby")
+        latest = wait_job(proxy, "lobby")["snapshots"][0]
+        proxy.request("backups forget lobby " + first["id"])
+        assert wait_job(proxy, "lobby")["snapshots"] == [latest]
+    # An unregistered server's repository remains manageable without a
+    # launch specification or permission to write a live world.
+    proxy.path.write_text(proxy.source.replace("managed_servers={lobby={directory='live', " + command() + "}},", ""))
+    with proxy.running():
+        retired, = proxy.request(endpoint="/api/backups")["servers"]
+        assert retired["name"] == "lobby" and retired["snapshots"] == [latest]
+        assert backup_status(proxy, "lobby")["snapshots"] == [latest]
+        proxy.request("backups forget lobby all")
+        assert wait_job(proxy, "lobby")["snapshots"] == []
+        assert not proxy.request(endpoint="/api/backups")["servers"]
+        assert not list((root / "archive/lobby/objects").glob("*/*"))
+    print("ok: live backup, failed flush recovery, connected player, automatic restart and forget")
+
+
+def check_backup_space(binary, root):
+    base = free_range(3)
+    game = root / "live"
+    game.mkdir()
+    opts = f"""managed_servers={{lobby={{directory='live', {command()}}}}},
+        backups={{directory='archive',interval_ms=0,max_bytes=1099511627776,save_commands=false}}"""
+    proxy = Proxy(binary, root, base, f"lobby='127.0.0.1:{base + 2}'", "lobby", opts)
+    with proxy.running():
+        proxy.request("start lobby")
+        proxy.wait("lobby", "running")
+        proxy.request("backup lobby")
+        first, = wait_job(proxy, "lobby")["snapshots"]
+        assert first["live"] and not first["flushed"]
+        assert not (game / "save-commands").exists()
+        if os.name == "posix":
+            # A sparse file exercises the capacity check without reserving
+            # physical blocks or asking the backup worker to read it.
+            space = os.statvfs(root)
+            size = space.f_bavail * space.f_frsize + (2 << 30)
+            if size < (1 << 40) - (1 << 20):
+                with (game / "sparse").open("wb") as stream:
+                    stream.truncate(size)
+                proxy.request("backup lobby")
+                failed = wait_job(proxy, "lobby", failed=True)
+                assert "256 MiB" in failed["last_error"], failed
+                assert failed["snapshots"] == [first]
+                assert proxy.state("lobby")["state"] == "running"
+    print("ok: live backup without save commands and disk-space preflight")
 
 
 def check_scheduled_backup(binary, root):
@@ -757,7 +906,9 @@ def check_kept(binary, root):
             assert folder.stat().st_mode & 0o077 == session.stat().st_mode & 0o077 == 0
             original = session.read_bytes()
             keeper_refuses(proxy, other)
-            proxy.request("backup lobby", success=False)
+            proxy.request("backup lobby")
+            assert wait_job(proxy, "lobby")["snapshots"][0]["flushed"]
+            await_condition(lambda: (live / "save-commands").read_text().endswith("save-on\n"))
             assert proxy.state("lobby")["pid"] == first["pid"]
         assert not (live / "stopped").exists()
         with socket.create_connection(("127.0.0.1", base + 2), timeout=1):
@@ -817,9 +968,9 @@ def check_kept(binary, root):
             assert (live / "stopped").read_text() == str(final["pid"])
             assert not session.exists()
             proxy.request("backup lobby")
-            assert len(wait_job(proxy, "lobby")["snapshots"]) == 1
-            snapshot, = (root / "archive/lobby").glob("*.rfb")
-            assert b"RIFTKP01" not in snapshot.read_bytes()
+            assert len(wait_job(proxy, "lobby")["snapshots"]) == 2
+            assert not any(b"RIFTKP01" in path.read_bytes()
+                           for path in (root / "archive/lobby/objects").glob("*/*"))
     finally:
         if session.exists():
             await_condition(lambda: not session.exists(), timeout=8)
@@ -836,13 +987,17 @@ def check_keeper_expiry(binary, root):
         (root / name).mkdir()
         addresses.append(f"{name}='127.0.0.1:{base + offset}'")
         timeout = 450 if name == "timeout" else 3500
-        specs.append(f"""{name}={{directory='{name}',keep_running=true,keep_timeout_ms=1500,
+        lease = 1000 if name == "ordinary" else 1500
+        specs.append(f"""{name}={{directory='{name}',keep_running=true,keep_timeout_ms={lease},
                          start_timeout_ms={timeout},restart_retries=0,autostart=true,{command(name)}}}""")
     proxy = Proxy(binary, root, base, ",".join(addresses), names[0], "managed_servers={" + ",".join(specs) + "}")
     try:
         with proxy.running(crash=True):
             ordinary, stubborn = (proxy.wait(name, "running") for name in names[:2])
             assert proxy.wait("timeout", "failed")["restart_exhausted"]
+            # A healthy controller must keep even the shortest lease live.
+            time.sleep(1.1)
+            assert proxy.state("ordinary")["pid"] == ordinary["pid"]
         for port in (base + 2, base + 3):
             with socket.create_connection(("127.0.0.1", port), timeout=1):
                 pass
@@ -872,7 +1027,7 @@ def main():
     if args.child:
         return child(args.child, args.delay, args.literal)
     for check in (check_named, check_abandoned_login, check_failure, check_scaling, check_group_capacity, check_group_versions, check_storage, check_recovery,
-                  check_backups, check_scheduled_backup, check_kept, check_keeper_expiry):
+                  check_backups, check_live_backups, check_backup_space, check_scheduled_backup, check_kept, check_keeper_expiry):
         with tempfile.TemporaryDirectory(prefix="rift-managed-") as work:
             check(args.binary.resolve(), Path(work))
     return 0

@@ -222,7 +222,9 @@ item stacks in its inventory. The server sees a 1.21.8 connection.
 The [Gyr translator](../src/translate/translate.gyr) receives complete,
 decompressed packets. A [route](../src/translate/route.gyr) keeps separate
 state for each conversion, including request IDs, inventory state and
-entity types. A pending transfer has its own route, so a failed handover
+entity types. Matching protocols need no conversion storage. For different
+protocols, Rift allocates space for the route's actual steps and releases
+it when the route closes. A pending transfer has its own route, so a failed handover
 does not overwrite the current world's state. A conversion can emit zero,
 one or several packets. Replies travel back through the appropriate stages.
 Rift validates the conversion before queuing the output and applies each

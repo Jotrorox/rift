@@ -10,6 +10,7 @@ use control
 use database
 use exec.event
 use fmt
+use logger
 use hal.timer
 use gateway
 use health
@@ -59,8 +60,11 @@ async fn supervise() {
         await event.pending()
     }
     let until = clock.monotonic_us() + policy.CURRENT.shutdown_ms as u64 * 1000
-    fmt.eprintln("rift: draining {} connection(s)", stats.ACTIVE)
+    logger.info(fmt.text(n = 1024, "draining {} connection(s)", stats.ACTIVE).bytes())
+    if control.READY { config.emit_event("lifecycle", "{\"state\":\"draining\"}") }
+    cluster.begin_drain(until)
     while stats.ACTIVE > 0 && !control.forced() && clock.monotonic_us() < until {
+        cluster.drain_tick()
         await timer.after(25.ms())
     }
     await cluster.shutdown(until)
@@ -75,6 +79,7 @@ async fn main() {
     if managed.keeper_mode() { os.exit(await managed.keeper()) }
     let args = cli.parse()
     if let cli.Action.Admin = args.action { os.exit(await admin.cli()) }
+    if !logger.init() { os.exit(1) }
     control.STARTED = clock.realtime_ns() / 1000000000
     if args.path.len() != 0 {
         if !file.is_file(&args.path) {
@@ -82,11 +87,18 @@ async fn main() {
             os.exit(1)
         }
         if let cli.Action.Check = args.action { script.CHECK_ONLY = true; database.CHECK_ONLY = true }
-        if let cli.Action.Recover(_) = args.action { script.CHECK_ONLY = true; database.CHECK_ONLY = true }
+        if let cli.Action.Recover(plan) = args.action {
+            script.CHECK_ONLY = true
+            database.CHECK_ONLY = true
+            if plan.archive.len() != 0 { cluster.restoring_archive() }
+        }
         spawn script.run(args.path)
         if !await script.configured() { database.shutdown(); os.exit(1) }
         if let cli.Action.Recover(plan) = args.action {
             database.shutdown()
+            if plan.archive.len() != 0 {
+                os.exit(if cluster.restore_archive(&plan.archive, &plan.destination, &plan.group) { 0 } else { 1 })
+            }
             os.exit(if cluster.recover(&plan.destination, &plan.group) { 0 } else { 1 })
         }
         if let cli.Action.Check = args.action {
@@ -101,7 +113,7 @@ async fn main() {
         }
     }
     let witness = cluster.is_witness()
-    if !witness && !config.ONLINE { fmt.eprintln("rift: warning: offline identities are not authenticated") }
+    if !witness && !config.ONLINE { logger.warn("offline identities are not authenticated") }
     if !await admin.start(&args.path) || !cluster.start() {
         await control.close_listeners()
         database.shutdown()
@@ -131,6 +143,7 @@ async fn main() {
         }
     }
     control.READY = true
+    config.emit_event("lifecycle", "{\"state\":\"ready\"}")
     event.wake()
     if !witness {
         spawn health.run()

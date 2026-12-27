@@ -16,6 +16,42 @@ async fn wait(condition: impl Fn() -> bool) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--managed") {
+        use rift_permissions::wire::{PermissionDefault, RegisteredPermission};
+        use std::{env, io, net::TcpListener};
+        let port: u16 = env::var("RIFT_SERVER_PORT").unwrap().parse().unwrap();
+        let _socket = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let config = Config::load(Path::new(".")).unwrap();
+        assert_eq!(config.server, "pumpkin");
+        assert_eq!(config.group.as_deref(), Some("pumpkin"));
+        assert_eq!(config.address, env::var("RIFT_BUS_ADDRESS").unwrap());
+        assert_eq!(config.addresses.len(), 1);
+        assert_eq!(
+            format!("{},{}", config.address, config.addresses[0]),
+            env::var("RIFT_BUS_ADDRESSES").unwrap()
+        );
+        assert!(env::var_os("RIFT_ADMIN_TOKEN").is_none());
+        let client = Client::start(config).unwrap();
+        wait(|| client.is_available()).await;
+        let entry = RegisteredPermission {
+            node: "managed.pumpkin".into(),
+            description: Some("Managed probe".into()),
+            default: PermissionDefault::False,
+            plugin: Some("sdk".into()),
+        };
+        assert_eq!(client.permissions().register(&[entry]).await.unwrap(), 1);
+        tokio::task::spawn_blocking(|| {
+            for line in io::stdin().lines() {
+                if line.as_deref().is_err() || line.as_deref().is_ok_and(|s| s == "stop") {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        client.close();
+        return;
+    }
     let id = Uuid::parse_str(&std::env::args().nth(1).expect("player uuid")).unwrap();
     let client = Client::start(Config::load(Path::new(".")).unwrap()).unwrap();
     let ctx = ContextSet::new();

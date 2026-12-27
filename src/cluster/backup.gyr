@@ -1,0 +1,178 @@
+// The portable archive is a self-contained, checksummed application image.
+// It has no transport credentials, local Raft journal or live admissions.
+// A follower waits for its own random marker to be committed *and applied*
+// before serializing on the same executor turn as the application state.
+use bus
+use bytes
+use control
+use crypto.sha256
+use fmt
+use hal.timer
+use mem
+use os.clock
+use os.file
+use os.path
+use os.sys
+use permissions
+use raft.disk
+
+const BACKUP_BARRIER: u8 = 13
+const ARCHIVE_MAGIC: [u8] = "RIFT-CLUSTER-1"
+static var BARRIER: [u8; 16] = [0; 16]
+static var BARRIER_UNTIL: u64 = 0
+static var BARRIER_AT: u64 = 0
+static var RESTORING: bool = false
+static var EXPORTING: bool = false
+
+pub fn restoring_archive() { RESTORING = true }
+
+fn accept_barrier(id: usize, token: &[u8]) -> bool {
+    if !allocated(id) || token.len() != 16 || !active_leader() || REQUESTS.len() == 64 { return false }
+    var entry: [u8; ..CHANGE] = []
+    entry.push(BACKUP_BARRIER)
+    entry.push(id as u8)
+    entry.extend(token)
+    REQUESTS.push(entry)
+    true
+}
+
+fn apply_barrier(data: &[u8], index: u64) -> Result<(), bytes.Error> {
+    if data.len() != 17 || data[0] == 0 || data[0] as usize > SLOTS { return Err(bytes.Error.Tag) }
+    if data[0] as usize == LIVE.id && BARRIER_UNTIL != 0 && equal_bytes(&data[1..17], &BARRIER) { BARRIER_AT = index }
+    Ok(())
+}
+
+async fn read_barrier() -> bool {
+    let start = clock.monotonic_us()
+    if start < BARRIER_UNTIL || !recent_quorum() { return false }
+    BARRIER_UNTIL = start + 8000000
+    BARRIER_AT = 0
+    sys.random(&mut BARRIER)
+    let token = BARRIER
+    var retry: u64 = 0
+    while equal_bytes(&token, &BARRIER) && clock.monotonic_us() < BARRIER_UNTIL && !control.DRAINING && allocated(LIVE.id) {
+        if BARRIER_AT != 0 && APPLIED >= BARRIER_AT { BARRIER_UNTIL = 0; return true }
+        let now = clock.monotonic_us()
+        if now >= retry && recent_quorum() {
+            retry = now + 500000
+            // A snapshot can cover our first marker without replaying it.
+            // Reissuing the same no-op is safe across elections and gaps.
+            if LEADER == LIVE.id {
+                let _ = accept_barrier(LIVE.id, &BARRIER)
+            } else {
+                let _ = bus.send_action(route_index(LEADER), "backup.barrier", "", &BARRIER)
+            }
+        }
+        await timer.after(5.ms())
+    }
+    // A previous waiter may resume after a new export has begun.
+    if equal_bytes(&token, &BARRIER) { BARRIER_UNTIL = 0 }
+    false
+}
+
+fn capture_archive(index: u64, out: &mut mem.Buffer<u8>) -> bool {
+    var image: [u8; >..] = []
+    image.extend(&ARCHIVE_MAGIC)
+    bus.put_string(&mut image, &LIVE.group)
+    put_number(&mut image, index)
+    image.extend(&LIVE.portable)
+    write_payload(&mut image, true)
+    image.len() <= MAX_IMAGE && mem.try_extend(out, &image).is_ok()
+}
+
+async fn write_archive(dest: &[u8], image: &[u8]) -> bool {
+    let f = match file.open_with(dest, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, 0x180) {
+        Ok(f) => f,
+        Err(_) => return false,
+    }
+    // The image is independent of the live log from here on. Return to
+    // the executor between blocks so large exports do not starve leases.
+    var hash = sha256.new()
+    var at: usize = 0
+    while at < image.len() && !control.CLOSING {
+        let end = (at + BLOCK).min(image.len())
+        let part = &image[at..end]
+        sha256.update(&mut hash, part)
+        if (await file.write_async(&f, part, at as u64)).is_err() { break }
+        at = end
+        if at < image.len() { await timer.after(1.ms()) }
+    }
+    // The final digest is also a completion marker. Interrupted or partial
+    // writes always fail import, and retries never overwrite an old export.
+    let digest = sha256.finish(&mut hash)
+    let wrote = at == image.len() && (await file.write_sync_async(&f, &digest, at as u64)).is_ok()
+    let closed = file.close(f).is_ok()
+    if !wrote || !closed { let _ = file.remove(dest); return false }
+    let folder = path.dirname(dest)
+    sync_directory(if folder.len() == 0 { "." } else { folder })
+}
+
+pub async fn backup(dest: &[u8], out: &mut mem.Buffer<u8>) -> bool {
+    if EXPORTING || LIVE.store.len() == 0 || dest.len() == 0 || dest.len() >= sys.PATH_MAX || !missing(dest) { return false }
+    if !await read_barrier() { return false }
+    EXPORTING = true
+    let index = APPLIED
+    var image = mem.empty<u8>()
+    let ok = capture_archive(index, &mut image) && await write_archive(dest, mem.values(&image))
+    let size = mem.len(&image) + 32
+    let _ = mem.release(image)
+    EXPORTING = false
+    if !ok { return false }
+    var reply: [u8; >..] = []
+    fmt.push(&mut reply, "{{\"ok\":true,\"applied\":{},\"bytes\":{},\"file\":", index, size)
+    quoted(&mut reply, dest)
+    reply.push(b'}')
+    mem.try_extend(out, &reply).is_ok()
+}
+
+fn read_archive(f: &file.File, data: &mut [u8; >..]) -> bool {
+    let n = file.size(f).unwrap_or(0)
+    if n < 32 || n > MAX_IMAGE as u64 + 32 || !data.try_reserve(n as usize) { return false }
+    var chunk: [u8; 16384] = [0; 16384]
+    while data.len() < n as usize {
+        let used = chunk.len().min(n as usize - data.len())
+        if file.read_exact_at(f, &mut chunk[0..used], data.len() as u64).is_err() { return false }
+        data.extend(&chunk[0..used])
+    }
+    file.size(f).unwrap_or(0) == n
+}
+
+fn decode_archive(data: &[u8], group: &[u8]) -> Result<(), bytes.Error> {
+    if data.len() < 32 { return Err(bytes.Error.Length) }
+    let n = data.len() - 32
+    let body = &data[0..n]
+    if !equal_bytes(&sha256.digest_of(body), &data[n..data.len()]) { return Err(bytes.Error.Tag) }
+    var r = bytes.reader(body)
+    if !equal_bytes(r.read_bytes(ARCHIVE_MAGIC.len())?, &ARCHIVE_MAGIC) { return Err(bytes.Error.Tag) }
+    let original = bus.read_string(&mut r)?
+    let applied = r.read_u64be()?
+    if !bus.valid_name(original) || equal_bytes(original, group) || applied == 0 ||
+        !equal_bytes(r.read_bytes(32)?, &LIVE.portable) { return Err(bytes.Error.Tag) }
+    read_payload(&mut r, true)?
+    fmt.println("Backup source {} at committed index {}.", original, applied)
+    Ok(())
+}
+
+// Every section is decoded into its own store. Drop the archive array
+// before encoding the replacement group's checkpoint on the same stack.
+fn import_archive(source: &[u8], group: &[u8]) -> bool {
+    if !file.is_file(source) { return bad("backup must be a readable regular file") }
+    let f = match file.open(source) { Ok(f) => f, Err(_) => return bad("cannot open backup") }
+    var data: [u8; >..] = []
+    let ok = read_archive(&f, &mut data)
+    if file.close(f).is_err() || !ok { return bad("invalid or unreadable backup file") }
+    LIVE = NEXT
+    initial_membership()
+    permissions.commit()
+    bus.commit()
+    if decode_archive(&data, group).is_err() {
+        return bad("invalid backup, incompatible permission, deployment or stream settings, or unchanged group")
+    }
+    true
+}
+
+pub fn restore_archive(source: &[u8], dest: &[u8], group: &[u8]) -> bool {
+    if !disk.SUPPORTED || NEXT.store.len() == 0 { return bad("restore requires a supported Raft storage_path") }
+    if !bus.valid_name(group) || !missing(dest) { return bad("use a valid group and a new destination directory") }
+    import_archive(source, group) && publish_survivor(dest, group, true)
+}

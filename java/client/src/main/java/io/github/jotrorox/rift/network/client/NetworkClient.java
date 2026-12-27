@@ -11,6 +11,7 @@ import io.github.jotrorox.rift.network.NetworkPlayer;
 import io.github.jotrorox.rift.network.NetworkTimeoutException;
 import io.github.jotrorox.rift.network.RiftNetwork;
 import io.github.jotrorox.rift.network.ServerInfo;
+import io.github.jotrorox.rift.network.ServerReport;
 import io.github.jotrorox.rift.network.Subscription;
 import io.github.jotrorox.rift.messaging.Json;
 import java.nio.charset.StandardCharsets;
@@ -76,42 +77,94 @@ public final class NetworkClient implements RiftNetwork {
 
     @Override
     public CompletableFuture<List<ServerInfo>> servers() {
-        return ask(SERVERS, Map.of(), Wire::servers);
+        return ask(SERVERS, Map.of(), NetworkCodec::servers);
     }
 
     @Override
     public CompletableFuture<List<ServerInfo>> servers(String serverOrGroup) {
-        return ask(SERVERS, Map.of("server", name(serverOrGroup, "serverOrGroup")), Wire::servers);
+        return ask(SERVERS, Map.of("server", name(serverOrGroup, "serverOrGroup")), NetworkCodec::servers);
+    }
+
+    @Override
+    public CompletableFuture<List<ServerInfo>> servers(String serverOrGroup, int offset, int limit) {
+        return ask(SERVERS, page(serverOrGroup, offset, limit), NetworkCodec::servers);
     }
 
     @Override
     public CompletableFuture<List<NetworkPlayer>> players() {
-        return ask(PLAYERS, Map.of(), Wire::players);
+        return ask(PLAYERS, Map.of(), NetworkCodec::players);
     }
 
     @Override
     public CompletableFuture<List<NetworkPlayer>> players(String serverOrGroup) {
-        return ask(PLAYERS, Map.of("server", name(serverOrGroup, "serverOrGroup")), Wire::players);
+        return ask(PLAYERS, Map.of("server", name(serverOrGroup, "serverOrGroup")), NetworkCodec::players);
+    }
+
+    @Override
+    public CompletableFuture<List<NetworkPlayer>> players(String serverOrGroup, int offset, int limit) {
+        return ask(PLAYERS, page(serverOrGroup, offset, limit), NetworkCodec::players);
+    }
+
+    private static Json.Obj page(String server, int offset, int limit) {
+        if (offset < 0 || limit < 1) throw new IllegalArgumentException("Invalid directory page");
+        Map<String, Json> fields = new LinkedHashMap<>();
+        if (server != null) fields.put("server", new Json.Str(name(server, "serverOrGroup")));
+        fields.put("offset", Json.Num.of(offset));
+        fields.put("limit", Json.Num.of(limit));
+        return new Json.Obj(fields);
     }
 
     @Override
     public CompletableFuture<Optional<NetworkPlayer>> player(UUID uuid) {
-        return ask(PLAYER, Map.of("player", Wire.hex(uuid)), Wire::optionalPlayer);
+        return ask(PLAYER, Map.of("player", NetworkCodec.hex(uuid)), NetworkCodec::optionalPlayer);
     }
 
     @Override
     public CompletableFuture<Optional<NetworkPlayer>> player(String name) {
-        return ask(PLAYER, Map.of("player", name(name, "name")), Wire::optionalPlayer);
+        return ask(PLAYER, Map.of("player", name(name, "name")), NetworkCodec::optionalPlayer);
+    }
+
+    @Override
+    public CompletableFuture<Optional<NetworkPlayer>> player(long connectionId) {
+        return ask(PLAYER, new Json.Obj(Map.of("connection_id", NetworkCodec.session(connectionId))),
+                NetworkCodec::optionalPlayer);
     }
 
     @Override
     public CompletableFuture<Boolean> connect(UUID player, String server) {
-        return ask(CONNECT, Map.of("player", Wire.hex(player), "server", name(server, "server")), Wire::bool);
+        return ask(CONNECT, Map.of("player", NetworkCodec.hex(player), "server", name(server, "server")), NetworkCodec::bool);
     }
 
     @Override
     public CompletableFuture<Boolean> connectToGroup(UUID player, String group) {
-        return ask(CONNECT, Map.of("player", Wire.hex(player), "server", name(group, "group")), Wire::bool);
+        return ask(CONNECT, Map.of("player", NetworkCodec.hex(player), "group", name(group, "group")), NetworkCodec::bool);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> connect(long connectionId, String server) {
+        return connectSession(connectionId, "server", server);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> connectToGroup(long connectionId, String group) {
+        return connectSession(connectionId, "group", group);
+    }
+
+    private CompletableFuture<Boolean> connectSession(long connectionId, String key, String target) {
+        return ask(CONNECT, new Json.Obj(Map.of("connection_id", NetworkCodec.session(connectionId),
+                key, new Json.Str(name(target, key)))), NetworkCodec::bool);
+    }
+
+    @Override
+    public CompletableFuture<ServerReport> reportState(String state, Map<String, String> properties, boolean draining) {
+        Map<String, Json> values = new LinkedHashMap<>();
+        Map.copyOf(properties).forEach((key, value) -> values.put(key, new Json.Str(value)));
+        Json.Obj fields = new Json.Obj(Map.of(
+                "state", state == null ? Json.Null.INSTANCE : new Json.Str(state),
+                "properties", new Json.Obj(values),
+                "replace", new Json.Bool(true),
+                "draining", new Json.Bool(draining)));
+        return ask("rift.server.state", fields, NetworkCodec::report);
     }
 
     @Override
@@ -131,10 +184,14 @@ public final class NetworkClient implements RiftNetwork {
     private <T> CompletableFuture<T> ask(String subject, Map<String, String> fields, Function<Json, T> data) {
         Map<String, Json> members = new LinkedHashMap<>();
         fields.forEach((key, value) -> members.put(key, new Json.Str(value)));
-        byte[] payload = new Json.Obj(members).toString().getBytes(StandardCharsets.UTF_8);
+        return ask(subject, new Json.Obj(members), data);
+    }
+
+    private <T> CompletableFuture<T> ask(String subject, Json.Obj fields, Function<Json, T> data) {
+        byte[] payload = fields.toString().getBytes(StandardCharsets.UTF_8);
         return send(subject, payload, requestTimeout).thenApply(message -> {
             try {
-                Json.Obj reply = Wire.object(Json.parse(message.text()));
+                Json.Obj reply = NetworkCodec.object(Json.parse(message.text()));
                 if (reply.get("ok") instanceof Json.Bool ok && ok.value()) {
                     return data.apply(reply.get("data"));
                 }

@@ -5,8 +5,8 @@ use config
 use crypto.sha256
 use crypto.hkdf
 use encoding.hex
-use encoding.json
 use fmt
+use logger
 use mem
 use os.clock
 use os.dir
@@ -44,6 +44,7 @@ fn hash(source: &[u8]) -> [u8; 64] {
 }
 
 fn known_revision(id: &[u8]) -> bool {
+    if cluster.distributed() && cluster.archived_source(id).is_some() { return true }
     for h in HISTORY { if hkdf.ct_eq(id, &h.id) { return true } }
     false
 }
@@ -62,7 +63,7 @@ fn retain(rev: Revision, prune: bool) {
     if HISTORY.len() == KEEP {
         let evicted = HISTORY.pop().unwrap()
         if prune && file.remove(&source_path(&evicted.id)).is_err() {
-            fmt.eprintln("rift: warning: cannot prune an archived configuration")
+            logger.warn("cannot prune an archived configuration")
         }
     }
     HISTORY.push(rev)
@@ -125,13 +126,20 @@ fn read_source(path: &[u8], out: &mut [u8; >..]) -> bool {
     ok && utf8.valid(out)
 }
 
+fn read_revision(id: &[u8], out: &mut [u8; >..]) -> bool {
+    if cluster.distributed() {
+        if let Some(data) = cluster.archived_source(id) { out.extend(data); return true }
+    }
+    read_source(&source_path(id), out) && hkdf.ct_eq(&hash(out), id)
+}
+
 fn config_json(out: &mut [u8; >..], id: &[u8]) -> u16 {
     var source: [u8; >..] = []
     if id.len() == 0 {
         if !read_source(&config.PATH, &mut source) { return error(out, 503, "Cannot read the active configuration file.") }
     } else {
         if !known_revision(id) { return error(out, 404, "Unknown configuration revision.") }
-        if !read_source(&source_path(id), &mut source) || !str.eq(&hash(&source), id) {
+        if !read_revision(id, &mut source) {
             return error(out, 409, "The archived source is missing or has changed.")
         }
     }
@@ -149,11 +157,17 @@ fn config_json(out: &mut [u8; >..], id: &[u8]) -> u16 {
 
 fn history_json(out: &mut [u8; >..]) {
     out.extend("{\"revisions\":[")
-    for i, h in HISTORY {
-        if i > 0 { out.push(b',') }
+    var comma = false
+    for h in HISTORY {
+        // Explicit adoption preserves an unpublished hand edit locally.
+        // Never distribute that file as if it were a validated deployment.
+        if cluster.distributed() && cluster.archived_source(&h.id).is_some() { continue }
+        if comma { out.push(b',') }
+        comma = true
         let line = fmt.text(n = 160, "{{\"revision\":\"{}\",\"time\":{},\"bytes\":{}}}", &h.id, h.time / 1000000000, h.bytes)
         out.extend(line.bytes())
     }
+    if cluster.distributed() { cluster.archived_json(out, comma) }
     out.extend("]}")
 }
 
@@ -169,30 +183,38 @@ fn audit_target(raw: &[u8]) -> &[u8] {
 
 // Only known operations and sanitized target identifiers reach disk.
 // Never write received headers, command arguments, Lua or chat text.
-fn record(who: &Actor, operation: &[u8], target: &[u8], status: u16) -> bool {
+fn record(who: &[u8], operation: &[u8], target: &[u8], status: u16) -> bool {
+    let text = fmt.text(n = 256, "{{\"time\":{},\"actor\":\"{}\",\"action\":\"{}\",\"target\":\"{}\",\"status\":{}}}\n",
+        clock.realtime_ns() / 1000000000, who, operation, audit_target(target), status)
+    let sent = cluster.enqueue_audit(text.bytes())
+    if STORE.len() == 0 && !init_records(&config.PATH) { return false }
     let path = location("audit.jsonl")
     if file.is_link(&path) { return false }
     if let Ok(info) = file.lstat(&path) {
         if info.kind != file.Kind.File { return false }
         if info.size >= AUDIT_LIMIT && file.rename(&path, &location("audit.previous.jsonl")).is_err() { return false }
     }
-    let text = fmt.text(n = 256, "{{\"time\":{},\"actor\":\"{}\",\"action\":\"{}\",\"target\":\"{}\",\"status\":{}}}\n",
-        clock.realtime_ns() / 1000000000, &who.name, operation, audit_target(target), status)
     var f = match file.open_with(&path, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND, 0x180) {
         Ok(f) => f,
         Err(_) => return false,
     }
     let ok = file.write(&mut f, text.bytes()).is_ok()
-    file.close(f).is_ok() && ok
+    let closed = file.close(f).is_ok()
+    closed && ok && sent
 }
 
 fn audit(who: &Actor, operation: &[u8], target: &[u8], status: u16) {
-    if !record(who, operation, target, status) {
-        fmt.eprintln("rift: warning: cannot write operator audit log")
+    record_service(&who.name, operation, target, status)
+}
+
+pub fn record_service(actor: &[u8], operation: &[u8], target: &[u8], status: u16) {
+    if !record(actor, operation, target, status) {
+        logger.error("cannot write operator audit log")
     }
 }
 
-fn audit_json(out: &mut [u8; >..]) -> u16 {
+fn audit_json(out: &mut [u8; >..], actor: &[u8] = "") -> u16 {
+    if cluster.persistent() { cluster.audit_json(out, actor); return 200 }
     let path = location("audit.jsonl")
     if !file.exists(&path) { out.extend("{\"events\":[]}"); return 200 }
     let info = match file.lstat(&path) { Ok(s) => s, Err(_) => return error(out, 503, "Cannot read the audit log.") }
@@ -207,13 +229,11 @@ fn audit_json(out: &mut [u8; >..]) -> u16 {
     out.extend("{\"events\":[")
     var start: usize = 0
     var first = true
-    var nodes: [json.Node; 20] = [json.NODE; 20]
     for i in 0..n {
         if buf[i] != b'\n' { continue }
         let line = &buf[start..i]
         start = i + 1
-        if let Ok(v) = json.parse(line, &mut nodes) {
-            if !json.is_object(v) { continue }
+        if cluster.audit_matches(line, actor) {
             if !first { out.push(b',') }
             first = false
             out.extend(line)
@@ -226,7 +246,7 @@ fn audit_json(out: &mut [u8; >..]) -> u16 {
 // A peer installing a replicated revision also gets a local rollback
 // point. The initiating web editor has already staged its own archive.
 pub fn archive_source(source: &[u8]) -> bool {
-    if SAVING { return true }
+    if SAVING || cluster.distributed() && cluster.recognized(source) { return true }
     if STORE.len() == 0 && !init_records(&config.PATH) { return false }
     let id = hash(source)
     if file.write_atomic_mode(&source_path(&id), source, 0x180).is_err() { return false }
@@ -249,13 +269,13 @@ fn prepare_edit(tag: &[u8], body: &mut mem.Buffer<u8>, rollback: bool, staged: &
         var archived: [u8; >..] = []
         let requested = mem.values(body)
         if !known_revision(requested) { return fail(reply, 404, "Unknown configuration revision.") }
-        if !read_source(&source_path(requested), &mut archived) || !hkdf.ct_eq(&hash(&archived), requested) {
+        if !read_revision(requested, &mut archived) {
             return fail(reply, 409, "The archived source is missing or has changed.")
         }
         mem.clear(body)
         if mem.try_extend(body, &archived).is_err() { return 503 }
     }
-    if !hkdf.ct_eq(&old, mem.values(body)) {
+    if !cluster.distributed() && !hkdf.ct_eq(&old, mem.values(body)) {
         if file.write_atomic_mode(&source_path(&id), &old, 0x180).is_err() {
             return fail(reply, 503, "Cannot archive the current configuration.")
         }

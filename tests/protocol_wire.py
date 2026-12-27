@@ -7,14 +7,16 @@ pre-configuration login, version-specific acknowledgements and disconnects.
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 import random
+import re
 import socket
-import subprocess
+import tempfile
 import time
 import uuid
 
-from minecraft import Client, PROTOCOLS, ROOT, login_start, string, varint
+from minecraft import Client, PROTOCOLS, ROOT, login_start, process, string, varint, wait_ready
 
 PLAYER_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 PAYLOAD = random.Random(2026).randbytes(40000) + b"Minecraft compression" * 4000
@@ -120,23 +122,19 @@ def invalid_transition(listener, port, protocol, case):
 
 
 def check(binary):
-    with socket.socket() as backend:
+    with socket.socket() as backend, tempfile.TemporaryDirectory() as raw:
         backend.bind(("127.0.0.1", 0))
         backend.listen()
         backend.settimeout(10)
-        proxy = subprocess.Popen(
-            # The backend is a byte fixture: it answers no status request, which
-            # is how Rift would ask a server for its version.
-            [str(binary), "127.0.0.1:0", f"127.0.0.1:{backend.getsockname()[1]}", "--translation", "off"],
-            stderr=subprocess.PIPE, text=True,
-        )
-        try:
-            # Startup warnings may precede the listener line.
-            ready = proxy.stderr.readline()
-            while ready.startswith("rift: warning: "):
-                ready = proxy.stderr.readline()
-            assert ready.startswith("rift: listening on "), ready
-            port = int(ready.split(" -> ")[0].rsplit(":", 1)[1])
+        # Every deliberate backend close is a structured failure. A pipe
+        # read only at startup would fill and block the proxy mid-session.
+        log = Path(raw) / "proxy.log"
+        command = [str(binary), "127.0.0.1:0", f"127.0.0.1:{backend.getsockname()[1]}", "--translation", "off"]
+        with process(command, log.parent, log.name) as proxy:
+            def listener():
+                return re.search(r"rift: listening on 127\.0\.0\.1:(\d+)", log.read_text())
+            wait_ready(proxy, listener, log, timeout=10)
+            port = int(listener()[1])
             with ThreadPoolExecutor(max_workers=1) as pool:
                 for protocol in VERSIONS:
                     for threshold in (-1, 0, 64, 256):
@@ -149,14 +147,10 @@ def check(binary):
             print("PASS: rejected 20 malformed, repeated or out-of-order phase transitions.")
             print(f"PASS: {len(VERSIONS) * 4} wire sessions, {len(VERSIONS)} protocol versions, four compression thresholds; "
                   "Python zlib verified both directions and state-correct disconnects.")
-        finally:
-            proxy.terminate()
-            try:
-                proxy.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proxy.kill()
-                proxy.wait()
-            proxy.stderr.close()
+        events = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
+        lost = [e for e in events if e["failure"] == "backend_disconnected"]
+        assert len(lost) == len(VERSIONS) * 4
+        assert len({e["connection_id"] for e in lost}) == len(lost)
 
 
 if __name__ == "__main__":

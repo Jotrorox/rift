@@ -1,0 +1,41 @@
+// A remote actor's connection owner supplies the same active contexts
+// that a local request would use. The proxy consumes them during exactly
+// one synchronous operation, never across an executor yield or an edit.
+use config
+use players
+use str
+
+struct ActorProof { id: [u8; ..32], server: [u8; ..32], ctx: Context }
+const NO_ACTOR: ActorProof = ActorProof { id: [], server: [], ctx: GLOBAL }
+static var ACTOR_PROOF: ActorProof = NO_ACTOR
+
+pub fn actor_context(slot: usize, out: &mut [u8; >..]) -> bool {
+    if !ready() || slot >= players.limit() { return false }
+    let p = &players.SLOTS[slot]
+    if !p.joined || p.backend >= config.NBACKENDS { return false }
+    let ctx = match player_context(&p.name, &config.BACKENDS[p.backend].name) { Some(c) => c, None => return false }
+    out.extend(&ctx.text)
+    true
+}
+
+pub fn begin_actor(id: &[u8], server: &[u8], context: &[u8]) -> bool {
+    if ACTOR_PROOF.id.len() != 0 || server.len() == 0 || server.len() > 32 || context.len() > MAX_CONTEXT { return false }
+    let player = match uuid(id) { Some(v) => v, None => return false }
+    let base = match server_context(server) { Some(v) => v, None => return false }
+    var ctx = GLOBAL
+    var fields = str.fields(context)
+    while let Some(pair) = fields.next() { if !add_pair(&mut ctx, pair) { return false } }
+    if !subset(&base, &ctx) || !equal(&ctx.text, context) { return false }
+    ACTOR_PROOF.id = player
+    ACTOR_PROOF.server.extend(server)
+    ACTOR_PROOF.ctx = ctx
+    true
+}
+
+pub fn remote_actor(id: &[u8], server: &[u8]) -> bool {
+    if ACTOR_PROOF.id.len() == 0 || !equal(server, &ACTOR_PROOF.server) { return false }
+    if let Some(player) = uuid(id) { return equal(&player, &ACTOR_PROOF.id) }
+    false
+}
+
+pub fn end_actor() { ACTOR_PROOF = NO_ACTOR }

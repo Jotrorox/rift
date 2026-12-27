@@ -1,6 +1,7 @@
 // Adapt Rift's own Prometheus samples to JSON so the operator API and the
 // scraper report exactly the same counters and labels. Duration sums
 // can have a fractional part with up to six decimal places.
+use config
 use stats
 use str
 
@@ -57,10 +58,10 @@ fn sample(line: &[u8], out: &mut [u8; >..]) -> bool {
     true
 }
 
-fn metrics_json(reply: &mut [u8; >..]) -> u16 {
+fn metrics_json(reply: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) -> u16 {
     var out: [u8; >..] = []
     var text: [u8; >..] = []
-    stats.render(&mut text)
+    stats.render_for(&mut text, visible)
     out.extend("{\"time\":")
     str.push_u64(&mut out, timestamp())
     out.extend(",\"samples\":[")

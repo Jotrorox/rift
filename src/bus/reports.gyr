@@ -1,0 +1,82 @@
+use config
+use control
+use crypto.hkdf
+use encoding.json
+use fmt
+use logger
+use managed
+use str
+
+const SERVER_STATE: &[u8] = "rift.server.state"
+
+// The payload can contain private game data. Log only the authenticated
+// caller, even for malformed requests and one-way publications.
+fn report_refused(p: &Principal, subject: &[u8]) {
+    if str.eq(subject, SERVER_STATE) {
+        let caller: &[u8] = if p.name.len() == 0 { "local" } else { &p.name }
+        logger.warn(fmt.text(n = 144, "refused rift.server.state from {}", caller).bytes())
+    }
+}
+
+// A server login is bound to the exact backend. It never inherits control
+// of siblings in its group, even if its own name is also the routing name.
+fn server_state(p: &Principal, req: json.Value, out: &mut [u8; >..]) -> bool {
+    let own = str.starts_with(&p.name, "server.") && p.name.len() > 7
+    if !own && !p.control { return false }
+    var name: &[u8] = if own { &p.name[7..p.name.len()] } else { "" }
+    if req.has("server") {
+        let target = match req.get("server").as_str() { Some(v) => v, None => return false }
+        if own && !config.equal(name, target) { return false }
+        name = target
+    }
+    let i = match config.backend(name) { Some(j) => j, None => return false }
+    if !managed.registered(i) { return false }
+    if managed.delegated(i) {
+        if !own || !remote_login(i) || !str.eq(&p.name, &INSTANCES[i].name) ||
+            req.raw().len() > 16384 || !control.update_report(i, req, false, true) { return false }
+        // Bind a queued report to this launch and ACL. An owner that has
+        // restarted the game discards the old report even on the same link.
+        var forwarded: [u8; >..] = []
+        forwarded.extend(&VERIFIERS[i])
+        forwarded.extend(req.raw())
+        if !send_action(ROUTES[i] - 1, "server.report", name, &forwarded) { return false }
+    }
+    if !control.update_report(i, req, false) { return false }
+    let base = managed.group_base(i)
+    let effective = control.drained(i) || (base != i && control.CORDON[base]) || managed.slot_paused(i)
+    control.report_body(i, false, effective, out)
+    true
+}
+
+pub fn relayed_report(name: &[u8], body: &[u8]) -> bool {
+    if body.len() <= 32 || body.len() > 16416 { return false }
+    let i = match config.backend(name) { Some(j) => j, None => return false }
+    if !ISSUED[i] || !managed.owns(i) || LIVE.alternates.len() == 0 ||
+        !hkdf.ct_eq(&VERIFIERS[i], &body[0..32]) { return true }
+    publish_report(&INSTANCES[i], &body[32..body.len()])
+}
+
+fn publish_report(p: &Principal, body: &[u8]) -> bool {
+    if receive_report(p, body) { return true }
+    report_refused(p, SERVER_STATE)
+    false
+}
+
+fn receive_report(p: &Principal, body: &[u8]) -> bool {
+    if body.len() > 16384 { return false }
+    var document: [u8; ..16384] = []
+    document.extend(body)
+    var tape: [json.Node; 160] = [json.NODE; 160]
+    let req = match json.parse(&document, &mut tape) { Ok(v) => v, Err(_) => return false }
+    var ignored: [u8; >..] = []
+    server_state(p, req, &mut ignored)
+}
+
+// Lua and host-authorized components have no implicit server identity.
+fn local_report(payload: &[u8], reply: &[u8]) -> usize {
+    var p = ANONYMOUS
+    p.control = true
+    if reply.len() == 0 { return if publish_report(&p, payload) { 1 } else { 0 } }
+    if !valid_subject(reply, false) || !str.starts_with(reply, "_INBOX.") || str.starts_with(reply, DECISION_PREFIX) { return 0 }
+    if service_publish(&p, SERVER_STATE, payload, reply) { 1 } else { 0 }
+}

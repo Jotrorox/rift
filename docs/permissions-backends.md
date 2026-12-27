@@ -7,6 +7,9 @@ Both include the backend name, its optional service group, world, dimension
 and game mode in each check. By default, custom context calculators only
 affect the local backend. You can share selected keys with the proxy.
 
+Use the [Java API](network-java.md) or [Rust and C clients](permissions-clients.md)
+to integrate another server. The clients all speak the proxy's native messaging protocol.
+
 ## Connect a backend
 
 1. Configure [profile forwarding](authentication.md) so the proxy and game
@@ -24,8 +27,9 @@ affect the local backend. You can share selected keys with the proxy.
      publish = {
        "rift.perms.revision", "rift.perms.subject.get",
        "rift.perms.groups.get", "rift.perms.group.get",
-       "rift.perms.command",
+       "rift.perms.hello", "rift.perms.command",
      },
+     subscribe = { "rift.perms.update", "rift.perms.update.>" },
    },
    ```
 
@@ -42,13 +46,25 @@ affect the local backend. You can share selected keys with the proxy.
 | `RIFT_SERVER_NAME` | `server` | `server` | `lobby` |
 | `RIFT_SERVER_GROUP` | `group` | `group` | `lobbies` (optional) |
 | `RIFT_BUS_ADDRESS` | `bus.address` | `address` | `127.0.0.1:7443` |
+| `RIFT_BUS_ADDRESSES` | `bus.address` (comma-separated) | `addresses` (TOML array) | `east:7443,west:7443` |
 | `RIFT_BUS_SERVER_NAME` | `bus.server_name` | `server_name` | `rift.internal` (defaults to the host) |
 | `RIFT_BUS_CERT` | `bus.certificate` | `ca` | `/srv/lobby/ca.pem` |
 | `RIFT_BUS_TOKEN` | `bus.token_env` | `token_env` | The setting names the variable containing the secret |
 
-[Managed servers](managed-servers.md) receive their name and group from
-Rift. Supply the connection settings and secret separately in the backend's
-launch environment. The supervisor clears the proxy environment.
+A comma-separated `RIFT_BUS_ADDRESSES` takes precedence over `RIFT_BUS_ADDRESS`.
+[Managed instances](managed-servers.md) can request a per-launch bus login
+with `messaging = { preset = "backend" }` in their launch configuration.
+Rift passes the server name, group, assigned `RIFT_SERVER_PORT`, endpoints,
+TLS name, token and absolute path to the public PEM directly to the child.
+Leave the matching plugin settings unset so each instance uses its own
+identity. When the broker uses a CA-issued certificate, set
+`messaging.ca` on the proxy to the issuing CA's public PEM. This lets
+Pumpkin verify the certificate chain with the same trust root as Paper.
+The proxy copies only public certificates into `rift-bus.pem`.
+
+For a configured `server.NAME` principal, `preset = "backend"` also supplies
+the permission grants, network requests and `rift.server.state`. Use the
+explicit lists above to limit access. A preset does not confer control rights.
 
 ### Restrict the grants
 
@@ -57,6 +73,19 @@ launch environment. The supervisor clears the proxy environment.
 - `rift.perms.groups.get` provides group weights for the Paper tab list and
   the Vault group directory. `rift.perms.group.get` lets Vault read group
   rules and metadata.
+- `rift.perms.hello` reports the client's loaded revision. Subscribe to
+  `rift.perms.update` and `rift.perms.update.>` for changes and forced
+  resynchronization. Polling still works with only the two read grants.
+- `rift.perms.register` allows plugin permission discovery. Enable
+  `register_permissions: true` in Paper or `register_permissions = true`
+  in Pumpkin. Paper announces plugin declarations. Pumpkin looks up command
+  nodes and checks seen while running. The registry tracks descriptions,
+  declaring plugins and default policies separately from grants.
+- `rift.perms.apply` accepts typed mutations and dry runs. A player actor
+  must be on the calling server and authorized for the operation. Without
+  a player, this requires `control = true`. The control-only `rift.perms.sync`
+  requests a refresh from every replica. Give these exact subjects only to
+  callers that need them.
 - Omit `rift.perms.command` on read-only deployments. This subject requires
   a literal grant. A wildcard grant never enables it. A `server.NAME`
   principal may only act for a player currently on that backend at the
@@ -219,9 +248,11 @@ if let Some(perms) = service(context).await {
 ```
 
 The service also exposes `revision`, `is_available`, `subject`, `contexts`,
-`add_context_calculator` and `command`. Keep the calculator handle alive
-while registered. Callbacks run during checks and must be fast and thread-safe.
-Building without either feature gives a standalone asynchronous QUIC client.
+`add_context_calculator`, `refresh_contexts` and `command`. Keep the calculator
+handle alive while registered. Callbacks run during checks and must be fast
+and thread-safe. Call `perms.permissions()` to obtain the shared
+[Rust permission service](permissions-clients.md#rust-permissions) for typed
+mutations and change listeners. The provider owns its network runtime.
 
 ## Refresh and outages
 
@@ -233,23 +264,62 @@ request and splits oversized batches. A subject that cannot fit on its own
 is denied. Set `messaging.max_payload_bytes` large enough for the largest
 compiled subject. The default request timeout is 5,000 ms.
 
-The default `offline_policy = "deny"` denies checks with no usable snapshot.
-`last_snapshot` keeps previously loaded rules in memory while offline. It
-still honors absolute expiry times, but it can miss revocations until the
-connection recovers. Neither plugin persists snapshots to disk. A successful
-write response indicates acceptance. In a replicated store a change can
-still be pending. Review the committed revision and audit log.
+Choose `offline_policy` in the plugin configuration. Both plugins resolve
+relative paths from their own data directories.
+
+| Policy | Behavior during an outage |
+| --- | --- |
+| `deny` (default) | Deny checks without a usable snapshot. |
+| `last_snapshot` | Read `snapshot_file` (default `replica.json`) on startup and keep it current as snapshots change and at shutdown. |
+| `fallback_file` | Load emergency rules from `fallback_file` (default `fallback.json`) at startup. A missing or malformed file fails setup. |
+
+A disk snapshot contains one revision and a list of compiled subjects.
+The clients ignore unreadable caches, mixed revisions and duplicate UUIDs.
+They remove inactive entries after ten minutes while connected. The format is
+shared with the Rust and C clients. Give each running plugin its own file.
+
+For example, set `offline_policy: fallback_file` in Paper or
+`offline_policy = "fallback_file"` in Pumpkin. Save the following JSON as
+`fallback.json` to allow every player to use spawn while the proxy is away.
+
+```json
+{
+  "groups": [{
+    "name": "default",
+    "nodes": [{"kind": "permission", "key": "essentials.spawn", "value": true}]
+  }],
+  "users": [{
+    "uuid": "0123456789abcdef0123456789abcdef",
+    "nodes": [{"kind": "permission", "key": "helpdesk.reply", "value": true}]
+  }]
+}
+```
+
+These files contain permission data. Protect them like server configuration.
+Offline rules honor absolute expiry times, but a client can miss revocations
+until it reconnects. A successful write response indicates acceptance. In a
+replicated store a change can still be pending. Review the committed revision
+and audit log.
 
 ## Verify the integrations
 
 Build the proxy and Java jars first. Install the [QUIC test dependencies](development.md).
-The following commands exercise both Java jars and the standalone Pumpkin
-client. They use ephemeral certificates, loopback backends and a temporary proxy.
+The following commands exercise both Java jars, the standalone Pumpkin
+client, the Rust SDK and the C ABI. They use ephemeral certificates, loopback
+backends and temporary proxies. The supervisor issues real per-instance logins.
+The first broker rejects these credentials so each client must try the next
+advertised endpoint. The Java suite also checks player packets, all typed
+permission edits, managed instance events and leadership transfer between
+three proxies. Build `rift-component` next to `rift` to include the Wasm
+component inventory, logs, restart and lifecycle notifications.
 
 ```sh
+cargo test --locked --manifest-path sdk/backend/Cargo.toml --workspace
+cargo build --locked --manifest-path sdk/backend/Cargo.toml --workspace
+cargo build --locked --manifest-path sdk/backend/Cargo.toml -p rift-permissions-client --example backend
 cargo test --locked --manifest-path adapters/pumpkin/Cargo.toml
 cargo build --locked --manifest-path adapters/pumpkin/Cargo.toml --no-default-features --example probe
-python3 tests/permissions_backends.py --binary ./rift --java \
+python3 tests/permissions_backends.py --binary ./rift --java --sdk sdk/backend/target/debug \
   --pumpkin adapters/pumpkin/target/debug/examples/probe
 ```
 

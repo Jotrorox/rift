@@ -1,0 +1,65 @@
+// Access changes are committed by the permission authority, never through
+// an ordinary producer grant. Each peer journals its own copy, including
+// when the application's other streams are served by the Raft leader.
+use cluster
+use config
+use logger
+use lua
+use lua.HostValue
+use os.clock
+use permissions
+use str
+
+static var CHANGE_RULE: Retention = DEFAULT_RETENTION
+static var CHANGE_REVISION: u64 = 0
+
+fn changes_settings(m: &mut lua.VM, root: HostValue, table: HostValue) -> Result<bool, lua.Error> {
+    if !INITIALIZED {
+        CHANGE_RULE.name.clear()
+        CHANGE_RULE.name.extend(CHANGES)
+        var subject: [u8; ..SUBJECT] = []
+        subject.extend(CHANGES)
+        CHANGE_RULE.subjects.clear()
+        CHANGE_RULE.subjects.push(subject)
+    }
+    if NEXT.listen.len() > 0 {
+        match lua.get_field(m, table, "changes_path")? {
+            HostValue.Bool(false) => {}
+            HostValue.Nil => {
+                var name: [u8; >..] = []
+                permissions.changes_candidate_path(&mut name)
+                if name.len() == 0 && !nil(lua.get_field(m, root, "permissions")?) && config.PATH.len() > 0 {
+                    name.extend(&config.PATH)
+                    name.extend(".perms.changes")
+                }
+                if name.len() > MAX_PATH { return Ok(bad("permission changes path is too long")) }
+                NEXT.changes.extend(&name)
+            }
+            _ => if !path(m, table, "changes_path", &mut NEXT.changes)? { return Ok(bad("invalid changes_path")) },
+        }
+        if NEXT.changes.len() > 0 && str.eq(&NEXT.storage, &NEXT.changes) {
+            return Ok(bad("messaging storage_path and changes_path must use separate files"))
+        }
+    }
+    if !INITIALIZED && !restore(&NEXT, true) { return Ok(bad("unreadable or corrupt permission changes journal")) }
+    Ok(true)
+}
+
+pub fn permission_update(payload: &[u8], revision: u64) -> bool {
+    // Revisions can restart when an in-memory permission store is recreated.
+    // The local stream sequence remains monotonic across those restarts.
+    if cluster.permissions_enabled() && revision != 0 && revision <= CHANGE_REVISION { return true }
+    let _ = publish("rift.perms.update", payload, "")
+    config.emit_event("permissions", payload)
+    if storage_failed(CHANGES_SLOT) || payload.len() > PAYLOAD ||
+        !make_room(CHANGES_SLOT, &CHANGE_RULE, CHANGES.len() + payload.len() + OVERHEAD) { return false }
+    append_record(CHANGES_SLOT, CHANGES, "", clock.realtime_ns() / 1000000, payload)
+    CHANGE_REVISION = revision
+    if !persist(CHANGES_SLOT, 10, "", "") {
+        FAILED[1] = true
+        logger.error("permission changes journal disabled after a write failure")
+        return false
+    }
+    let _ = publish(CHANGES, payload, "")
+    true
+}

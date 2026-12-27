@@ -1,7 +1,6 @@
-// Only these imports can be linked. WASI has no preopens or inherited host
-// environment. The proxy also validates each request before applying it.
+// Imports are linked against explicit host capabilities. The proxy
+// validates operations again before applying them.
 use component_io as ipc
-use fmt
 use os.clock
 use str
 use wasm
@@ -36,7 +35,7 @@ fn supported(explicit: bool) -> u64 {
         match f.id {
             rift.PERMISSIONS_SET | rift.PERMISSIONS_SET_META | rift.PERMISSIONS_ADD_GROUP | rift.PERMISSIONS_REMOVE_GROUP |
                 rift.SERVERS_CREATE | rift.SERVERS_REMOVE | rift.SERVERS_START | rift.SERVERS_STOP | rift.SERVERS_DOWNLOAD | rift.SERVERS_CONTROL |
-                rift.BUS_REQUEST | rift.BUS_STREAM_PUBLISH => if explicit { mask |= rift.grant(f.id) },
+                rift.META_DATA_DIR | rift.META_CONFIG_DIR | rift.BUS_REQUEST | rift.BUS_STREAM_PUBLISH => if explicit { mask |= rift.grant(f.id) },
             rift.PLAYERS_GET | rift.PLAYERS_LIST | rift.PLAYERS_NAMES | rift.PLAYERS_MESSAGE |
                 rift.PLAYERS_LOOKUP | rift.PLAYERS_SEARCH | rift.PLAYERS_SET_LANGUAGE |
                 rift.PLAYERS_BROADCAST | rift.PLAYERS_TRANSFER | rift.PLAYERS_KICK |
@@ -211,11 +210,16 @@ fn response(kind: u8, w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.
 
 fn serve(id: u32, p: &wasi.Instance, app: &wasi.App, w: &mut wasi.Writer) -> Result<(), wasm.Error> {
     if WORKER {
-        // This instance owns no store, timers, subscriptions or players.
+        // Work jobs may use their owner’s private store and metadata.
         // Foreign imports needed by the primary may be linked, but work
         // cannot invoke them, even during module initialization.
         match id {
             rift.LOG_LOG | rift.META_NAME | rift.META_VERSION | rift.META_API | rift.META_CLOCK | rift.META_TIME |
+                rift.META_DATA_DIR | rift.META_CONFIG_DIR |
+                rift.TEXT_RENDER | rift.TEXT_PLAIN | rift.TEXT_TO_LEGACY | rift.TEXT_TO_MINI |
+                rift.PERMISSIONS_HAS | rift.PERMISSIONS_META | rift.PERMISSIONS_GROUPS | rift.PERMISSIONS_LIST_GROUPS |
+                rift.BUS_REQUEST | rift.BUS_STREAM_PUBLISH |
+                rift.STORE_GET | rift.STORE_SET | rift.STORE_DELETE | rift.STORE_INCREMENT | rift.STORE_LIST |
                 rift.BACKGROUND_IS_WORKER | rift.BACKGROUND_RUN => {}
             _ => return Err(wasm.Error.Host),
         }
@@ -226,14 +230,10 @@ fn serve(id: u32, p: &wasi.Instance, app: &wasi.App, w: &mut wasi.Writer) -> Res
         rift.LOG_LOG => {
             let level = wasi.case(wasi.item(args, 0)?)?
             let text = wasi.text(wasi.item(args, 1)?)?
-            var line: [u8; ..1024] = []
-            for c in text {
-                if line.len() == 1024 { break }
-                line.push(if c < 32 || c == 127 { b' ' } else { c })
-            }
-            fmt.eprintln("rift: component {} [{}] {}", &NAME, level, &line)
-            Ok(())
+            log_line(level, text)
         }
+        rift.META_DATA_DIR => wasi.set_text(w, reply, "/data"),
+        rift.META_CONFIG_DIR => option(w, reply, "/config"),
         rift.META_VERSION => wasi.set_text(w, reply, &RELEASE),
         rift.META_NAME => wasi.set_text(w, reply, &NAME),
         rift.META_API => wasi.set_text(w, reply, "0.3.0"),

@@ -14,7 +14,7 @@ for configuration, version aliases and how older clients display newer content.
 ## Run locally
 
 Start with `rift`. The distribution includes two optional Gyr workers.
-Keep `rift-component` beside the proxy for WebAssembly plugins and
+Keep `rift-component` beside the proxy for WebAssembly or trusted LuaJIT plugins and
 `rift-database` for SQL storage. From a source checkout, first run
 `make build` with Git, Make, a C11 toolchain, Meson, Ninja and `patch` installed.
 The build fetches the [pinned Gyr revision](gyr.version) or uses a local
@@ -65,9 +65,13 @@ return {
 Use `/server games` to transfer, `/hub` to return, or `/queue games` to
 wait in your current world. The destination completes its login before Rift
 lets go of your current backend. An unsuccessful edit leaves the previous
-configuration active. Listener changes need a restart.
+configuration active. New Minecraft listening addresses need a restart.
+Web, admin, public status and metrics addresses can change during reload.
 
 ## Guides
+
+Browse the [searchable documentation](https://jotrorox.github.io/rift/docs/)
+or use the guides included with every archive.
 
 | Goal | Start here |
 | --- | --- |
@@ -75,10 +79,10 @@ configuration active. Listener changes need a restart.
 | Admit public traffic | [Authentication](docs/authentication.md), [hardening](docs/hardening.md), [deployment](docs/deployment.md) |
 | Operate the proxy | [Admin CLI](docs/admin.md), [dashboard and HTTP API](docs/http.md), [monitoring](docs/monitoring.md), [operations](docs/operations.md) |
 | Run game processes | [Managed servers](docs/managed-servers.md), [Git templates and game downloads](docs/templates.md), [distributed service groups](docs/managed-peers.md) |
-| Keep state and recover worlds | [SQL storage and standby](docs/database.md), [local snapshots](docs/backups.md), [S3](docs/backups.md#mirror-snapshots-to-s3) |
+| Keep state and recover worlds | [Shared state](docs/shared-data.md), [SQL storage and standby](docs/database.md), [live snapshots](docs/backups.md), [S3](docs/backups.md#mirror-snapshots-to-s3) |
 | Coordinate multiple proxies | [Messaging and replicated streams](docs/messaging.md), [membership and recovery](docs/clustering.md), [shared configuration](docs/cluster-configuration.md) |
-| Extend a network | [Lua services, jobs and leases](docs/host-services.md), [remote policy decisions](docs/remote-decisions.md), [C, Go and Rust plugin SDKs](docs/plugins.md#guest-sdks), [WIT interface](wit/rift-plugin.wit) |
-| Connect backend plugins | [Java client](docs/network-java.md), [permissions](docs/permissions.md), [Paper and Pumpkin adapters](docs/permissions-backends.md) |
+| Extend a network | [Lua services, jobs and leases](docs/host-services.md), [LuaJIT workers](docs/plugins-lua.md), [remote policy decisions](docs/remote-decisions.md), [C, Go and Rust plugin SDKs](docs/plugins.md#guest-sdks), [WIT interface](wit/rift-plugin.wit) |
+| Connect backend plugins | [Java client](docs/network-java.md), [Rust and C clients](docs/permissions-clients.md), [permissions](docs/permissions.md), [Paper and Pumpkin adapters](docs/permissions-backends.md) |
 | Customize the client | [Server and tab lists](docs/server-list.md), [text](docs/text.md), [inventory menus](docs/menus.md), [dialogs](docs/dialogs.md) |
 | Build and verify Rift | [Installation](docs/install.md), [architecture and tests](docs/development.md), [performance](docs/performance.md) |
 
@@ -88,6 +92,9 @@ configuration active. Listener changes need a restart.
 make check test                 # Gyr tests and independent Python socket suites
 make matrix                     # All 1,722 cross-version paths with world data
 make quic                       # Requires tests/requirements-quic.txt
+make dashboard                  # Exercise the live dashboard and scoped accounts
+make sdk-backend                # Rust and C backend clients against a running proxy
+make site                       # Build the searchable docs with Node.js 24+
 make integration                # Runs two Pumpkin servers from a verified download
 python3 tests/pumpkin.py --binary ./rift --all-transfers  # Recovery on all 42 versions
 make package                    # Archive and SHA-256 digest under dist/

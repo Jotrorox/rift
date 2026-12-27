@@ -1,0 +1,172 @@
+// Each stream owns a compact offset table and a byte ring. A row is mapped
+// on first use and follows the configured limits. Empty streams allocate no
+// message storage. The executor never yields while it holds a mapped view.
+use bytes
+use mem
+
+const SLOT_BYTES: usize = 20
+const OVERHEAD: usize = 32
+const AGGREGATE: usize = 256 * 1024 * 1024
+
+struct Record {
+    subject: [u8; ..SUBJECT], reply: [u8; ..SUBJECT],
+    time: u64, offset: usize, size: usize,
+}
+
+struct Journal {
+    first: u64, next: u64, written: usize, size: usize, occupied: usize,
+    slots: usize, consumers: [Consumer; ..CONSUMERS],
+}
+const BLANK: Journal = Journal { first: 0, next: 0, written: 0, size: 0, occupied: 0, slots: 0, consumers: [] }
+static var LOG: [Journal; STORES + 1] = [BLANK; STORES + 1]
+static var RINGS: Option<mem.Rows<u8>> = None
+
+fn take_data() -> mem.Rows<u8> {
+    let owned = RINGS
+    RINGS = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
+
+fn reset_journal(index: usize, rule: &Retention) {
+    var rows = take_data()
+    if index < mem.count(&rows) {
+        var old = mem.empty<u8>()
+        mem.swap_row(&mut rows, index, &mut old)
+        let _ = mem.release(old)
+    }
+    RINGS = Some(rows)
+    let s = &mut LOG[index]
+    s.first = 1
+    s.next = 1
+    s.written = 0
+    s.size = 0
+    s.occupied = 0
+    s.slots = rule.records
+    s.consumers.clear()
+}
+
+fn materialize(index: usize, rule: &Retention) -> bool {
+    var rows = take_data()
+    while mem.count(&rows) <= index {
+        if mem.add_row(&mut rows).is_err() { RINGS = Some(rows); return false }
+    }
+    if mem.row(&rows, index).len() == 0 {
+        var data = mem.empty<u8>()
+        if mem.try_extend_zeroed(&mut data, rule.records * SLOT_BYTES + rule.size).is_err() {
+            let _ = mem.release(data)
+            RINGS = Some(rows)
+            return false
+        }
+        mem.swap_row(&mut rows, index, &mut data)
+        let _ = mem.release(data)
+    }
+    RINGS = Some(rows)
+    true
+}
+
+fn write_ring(ring: &mut [u8], offset: usize, data: &[u8]) -> usize {
+    let front = data.len().min(ring.len() - offset)
+    for i in 0..front { ring[offset + i] = data[i] }
+    for i in front..data.len() { ring[i - front] = data[i] }
+    (offset + data.len()) % ring.len()
+}
+
+fn read_label(ring: &[u8], offset: usize, n: usize, out: &mut [u8; ..SUBJECT]) -> usize {
+    let front = n.min(ring.len() - offset)
+    out.extend(&ring[offset..offset + front])
+    if front < n { out.extend(&ring[0..n - front]) }
+    (offset + n) % ring.len()
+}
+
+fn record_at(index: usize, sequence: u64) -> Record {
+    let slots = LOG[index].slots
+    let at = (sequence as usize % slots) * SLOT_BYTES
+    let rows = take_data()
+    let data = mem.row(&rows, index)
+    let ring = &data[slots * SLOT_BYTES..data.len()]
+    var item = Record {
+        subject: [], reply: [], time: bytes.get_u64be(data, at),
+        offset: bytes.get_u32be(data, at + 8) as usize, size: bytes.get_u32be(data, at + 12) as usize,
+    }
+    let mid = read_label(ring, item.offset, bytes.get_u16be(data, at + 16) as usize, &mut item.subject)
+    item.offset = read_label(ring, mid, bytes.get_u16be(data, at + 18) as usize, &mut item.reply)
+    RINGS = Some(rows)
+    item
+}
+
+fn append_record(index: usize, subject: &[u8], reply: &[u8], timestamp: u64, payload: &[u8]) {
+    let s = &mut LOG[index]
+    let at = (s.next as usize % s.slots) * SLOT_BYTES
+    var rows = take_data()
+    var owned = mem.empty<u8>()
+    mem.swap_row(&mut rows, index, &mut owned)
+    {
+        let data = mem.values_mut(&mut owned)
+        bytes.set_u64be(data, at, timestamp)
+        bytes.set_u32be(data, at + 8, s.written as u32)
+        bytes.set_u32be(data, at + 12, payload.len() as u32)
+        bytes.set_u16be(data, at + 16, subject.len() as u16)
+        bytes.set_u16be(data, at + 18, reply.len() as u16)
+        let ring = &mut data[s.slots * SLOT_BYTES..data.len()]
+        s.written = write_ring(ring, s.written, subject)
+        s.written = write_ring(ring, s.written, reply)
+        s.written = write_ring(ring, s.written, payload)
+    }
+    mem.swap_row(&mut rows, index, &mut owned)
+    let _ = mem.release(owned)
+    RINGS = Some(rows)
+    s.size += payload.len()
+    s.occupied += subject.len() + reply.len() + payload.len() + OVERHEAD
+    s.next += 1
+}
+
+fn record_body(index: usize, r: &Record, out: &mut [u8; >..]) {
+    put_string(out, &r.subject)
+    put_string(out, &r.reply)
+    let rows = take_data()
+    let data = mem.row(&rows, index)
+    let ring = &data[LOG[index].slots * SLOT_BYTES..data.len()]
+    let front = r.size.min(ring.len() - r.offset)
+    out.extend(&ring[r.offset..r.offset + front])
+    if front < r.size { out.extend(&ring[0..r.size - front]) }
+    RINGS = Some(rows)
+}
+
+fn advance_consumer(c: &mut Consumer, first: u64) {
+    c.cursor = c.cursor.max(first)
+    var expired: usize = 0
+    while expired < c.pending.len() && c.pending[expired].sequence < first { expired += 1 }
+    if expired == 0 { return }
+    var keep: [Delivery; ..PENDING] = []
+    for i in expired..c.pending.len() { keep.push(c.pending[i]) }
+    c.pending = keep
+}
+
+// Never evict another stream to satisfy a publication. Decide the full set
+// of evictions first so refusal leaves cursors and deliveries unchanged.
+fn make_room(index: usize, rule: &Retention, needed: usize) -> bool {
+    let s = &mut LOG[index]
+    if needed > rule.size || s.next >= MAX_SEQUENCE { return false }
+    var used = s.occupied + needed
+    var payload = s.size
+    var first = s.first
+    while s.next - first >= rule.records as u64 || used > rule.size {
+        let item = record_at(index, first)
+        used -= item.size + item.subject.len() + item.reply.len() + OVERHEAD
+        payload -= item.size
+        first += 1
+    }
+    if index != CHANGES_SLOT {
+        var total = used
+        for j in 0..STORES { if j != index { total += LOG[j].occupied } }
+        if total > AGGREGATE { return false }
+    }
+    if !materialize(index, rule) { return false }
+    if first != s.first {
+        for i in 0..s.consumers.len() { advance_consumer(&mut s.consumers[i], first) }
+        s.first = first
+        s.size = payload
+        s.occupied = used - needed
+    }
+    true
+}

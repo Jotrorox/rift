@@ -13,12 +13,12 @@ use raft
 
 const TIMEOUT_US: u64 = 3000000
 struct Intent {
-    id: u64, active: u8, pending: u8, ticket: u8, priority: i32, bypass: bool,
+    id: u64, active: u16, pending: u16, ticket: u16, priority: i32, bypass: bool, cap_bypass: bool,
     version: u64, ack: u64, request: u64, queue_until: u64, reserve_until: u64,
     dirty: bool, identity: Identity, claim_until: u64,
 }
 const EMPTY_INTENT: Intent = Intent {
-    id: 0, active: 0, pending: 0, ticket: 0, priority: 0, bypass: false,
+    id: 0, active: 0, pending: 0, ticket: 0, priority: 0, bypass: false, cap_bypass: false,
     version: 0, ack: 0, request: 0, queue_until: 0, reserve_until: 0, dirty: false,
     identity: UNCLAIMED, claim_until: 0,
 }
@@ -40,7 +40,7 @@ static var CLEAN_AT: u64 = 0
 static var STAGED: [Proposal; OWNERS] = [NO_PROPOSAL; OWNERS]
 
 pub fn queues_enabled() -> bool { LIVE.queues }
-fn owner_ready() -> bool { REGISTERED && EPOCHS[LIVE.id] == BOOT && recent_quorum() }
+fn owner_ready() -> bool { leased() && recent_quorum() }
 
 fn mark(slot: usize) {
     let d = &mut DESIRED[slot]
@@ -71,7 +71,7 @@ pub fn queue_enter(slot: usize, group: usize, priority: i32, limit: usize) -> bo
         limit != LIVE.queue_limit || WAITING[group + 1] >= limit { return false }
     prepare(slot)
     if DESIRED[slot].pending != 0 { return false }
-    DESIRED[slot].ticket = (group + 1) as u8
+    DESIRED[slot].ticket = (group + 1) as u16
     DESIRED[slot].priority = priority
     mark(slot)
     DESIRED[slot].request = DESIRED[slot].version
@@ -131,18 +131,24 @@ pub async fn reserve(slot: usize, to: usize, group: usize, capacity: usize, bypa
     if slot >= players.MAX || to >= config.NBACKENDS || group >= config.NBACKENDS ||
         !players.SLOTS[slot].active || capacity != LIVE.limits[to] || group + 1 != LIVE.groups[to] as usize { return false }
     if capacity == 0 { return true }
-    if !owner_ready() || (!bypass && (OCCUPIED[to + 1] >= capacity ||
+    let id = players.SLOTS[slot].id
+    let until = clock.monotonic_us() + TIMEOUT_US
+    // A follower can be applying another owner's batch between our login
+    // and reservation. A short gap in its quorum evidence is not evidence
+    // of a full backend. Recheck the slot and the lease after yielding.
+    while leased() && !recent_quorum() && clock.monotonic_us() < until { await timer.after(5.ms()) }
+    if !players.SLOTS[slot].active || players.SLOTS[slot].id != id || !owner_ready() ||
+        clock.monotonic_us() >= until || (!bypass && (OCCUPIED[to + 1] >= capacity ||
         (WAITING[group + 1] > 0 && !queue_turn(slot)))) { return false }
     prepare(slot)
     if DESIRED[slot].pending != 0 { return false }
-    let id = players.SLOTS[slot].id
-    let until = clock.monotonic_us() + TIMEOUT_US
-    DESIRED[slot].pending = (to + 1) as u8
+    DESIRED[slot].pending = (to + 1) as u16
     DESIRED[slot].reserve_until = until
     DESIRED[slot].bypass = bypass
     mark(slot)
     let request = DESIRED[slot].version
-    while DESIRED[slot].ack < request && DESIRED[slot].reserve_until == until && clock.monotonic_us() < until {
+    while (DESIRED[slot].ack < request || !owner_ready()) && DESIRED[slot].reserve_until == until &&
+        clock.monotonic_us() < until {
         await timer.after(5.ms())
     }
     if DESIRED[slot].id != id || DESIRED[slot].reserve_until != until { return false }
@@ -167,7 +173,7 @@ pub fn joined(slot: usize, to: usize) {
     if !LIVE.queues || slot >= players.MAX || to >= config.NBACKENDS || DESIRED[slot].id == 0 { return }
     prepare(slot)
     let d = &mut DESIRED[slot]
-    d.active = if LIVE.limits[to] == 0 { 0 } else { (to + 1) as u8 }
+    d.active = if LIVE.limits[to] == 0 { 0 } else { (to + 1) as u16 }
     d.pending = 0
     d.ticket = 0
     d.request = 0
@@ -223,13 +229,14 @@ fn batch() {
         var item: [u8; ITEM] = [0; ITEM]
         bytes.set_u16be(&mut item, 0, slot as u16)
         bytes.set_u64be(&mut item, 2, d.id)
-        item[10] = d.active
-        item[11] = d.pending
-        item[12] = d.ticket
-        bytes.set_i32be(&mut item, 13, d.priority)
-        item[17] = if d.bypass { 1 } else { 0 }
-        for i in 0..12 { item[18 + i] = d.identity.name[i] }
-        for i in 0..16 { item[30 + i] = d.identity.uuid[i] }
+        bytes.set_u16be(&mut item, 10, d.active)
+        bytes.set_u16be(&mut item, 12, d.pending)
+        bytes.set_u16be(&mut item, 14, d.ticket)
+        bytes.set_i32be(&mut item, 16, d.priority)
+        item[20] = if d.bypass { 1 } else { 0 }
+        if d.cap_bypass { item[20] |= 2 }
+        for i in 0..12 { item[21 + i] = d.identity.name[i] }
+        for i in 0..16 { item[33 + i] = d.identity.uuid[i] }
         FLIGHT.extend(&item)
         TRANSMITTED.push(SentSlot { slot: slot, version: d.version })
     }
@@ -258,7 +265,7 @@ fn acknowledge_admission() {
 }
 
 fn stage_batch(owner: usize, data: &[u8]) -> bool {
-    if !coordinated() || !active_leader() || !allocated(owner) || owner == EDIT.retiring ||
+    if !coordinated() || !active_leader() || !allocated(owner) || owner == EDIT.retiring || EXPIRING[owner] != 0 ||
         witness(owner) || !valid_batch(owner, data) { return false }
     if bytes.get_u64be(data, 2) != EPOCHS[owner] { return true }
     if data[0] == CHANGES && bytes.get_u64be(data, 10) != BATCHES[owner] + 1 { return true }
@@ -276,7 +283,7 @@ fn stage_batch(owner: usize, data: &[u8]) -> bool {
 fn owner_tick() {
     let now = clock.monotonic_us()
     expire_waits(now)
-    if !recent_quorum() { return }
+    if !recent_quorum() || FENCED { return }
     if BOOT == 0 {
         var seed: [u8; 8] = [0; 8]
         sys.random(&mut seed)
@@ -292,6 +299,8 @@ fn owner_tick() {
             REGISTERED = true
             FLIGHT.clear()
         }
+        if LEADER == LIVE.id { RENEWED = now }
+        if !leased() { return }
         if FLIGHT.len() == 0 && CHANGED != 0 { batch() }
     }
     if FLIGHT.len() == 0 || now < RETRY_AT { return }
@@ -304,11 +313,12 @@ fn owner_tick() {
 }
 
 fn submit_admission(node: &mut raft.Node) {
-    if !is_witness() { owner_tick() }
+    submit_expiry(node)
+    if !is_witness() { check_owner(); owner_tick() }
     for i in 1..OWNERS {
         let s = &mut STAGED[i]
         if s.packet.len() == 0 { continue }
-        if !allocated(i) || i == EDIT.retiring || s.term != raft.term(node) ||
+        if !allocated(i) || i == EDIT.retiring || EXPIRING[i] != 0 || s.term != raft.term(node) ||
             LIVE.id != raft.leader(node) || (s.index != 0 && s.index <= APPLIED) {
             s.packet.clear()
             continue
@@ -325,13 +335,16 @@ fn submit_admission(node: &mut raft.Node) {
 // observes an empty gateway. Allow that release to reach the log before
 // leaving a healthy group, without extending the operator's drain deadline.
 pub async fn shutdown(until: u64) {
-    while services_draining() && !control.forced() && clock.monotonic_us() < until {
+    drain_summary()
+    while (awaiting_successor() || services_draining()) && !control.forced() && clock.monotonic_us() < until {
         await timer.after(10.ms())
     }
     if !coordinated() || !REGISTERED { return }
     let end = until.min(clock.monotonic_us() + TIMEOUT_US)
     while CHANGED != 0 || FLIGHT.len() != 0 {
-        if control.forced() || !owner_ready() || clock.monotonic_us() >= end { return }
+        // Leadership may be changing as this peer hands off. Give the
+        // new leader time to commit the final departure batch.
+        if control.forced() || partitioned() || clock.monotonic_us() >= end { return }
         await timer.after(10.ms())
     }
 }

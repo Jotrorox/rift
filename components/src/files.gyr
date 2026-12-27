@@ -1,0 +1,220 @@
+// WASI snapshots. Mount only each plugin's config and data subdirectories.
+// Config is frozen even if the guest asks for write flags. Publish changed
+// data after a successful call, never while checking or preparing a guest.
+use crypto.sha256
+use os.dir
+use os.file
+use os.path
+use os.sys
+use str
+use str.utf8
+use wasm
+use wasm.wasi
+use wasm.wasi.mount
+
+const MAX_FILE: usize = 1048576
+const MAX_BYTES: usize = 4194304
+static var ROOT: [u8; ..960] = []
+static var DATA_ROOT: [u8; ..1024] = []
+static var HAS_DATA: bool = false
+static var HAS_CONFIG: bool = false
+static var FILES: [wasi.SnapshotEntry; ..256] = []
+struct Snapshot {
+    name: [u8; ..512], directory: bool, hash: [u8; 32],
+}
+static var PREVIOUS: [Snapshot; ..256] = []
+static var NEXT: [Snapshot; ..256] = []
+
+fn safe_name(value: &[u8]) -> bool {
+    if value.len() == 0 || value.len() > 255 || !utf8.valid(value) { return false }
+    if value[value.len() - 1] == b'.' || value[value.len() - 1] == b' ' { return false }
+    for c in value {
+        if c < 32 || c == 127 || c == b'/' || c == b'\\' || c == b':' { return false }
+    }
+    let stem = &value[0..str.find(value, b'.').unwrap_or(value.len())]
+    if str.eq_ignore_case(stem, "nul") || str.eq_ignore_case(stem, "con") ||
+        str.eq_ignore_case(stem, "aux") || str.eq_ignore_case(stem, "prn") { return false }
+    if stem.len() == 4 && str.is_digit(stem[3]) &&
+        (str.eq_ignore_case(&stem[0..3], "com") || str.eq_ignore_case(&stem[0..3], "lpt")) { return false }
+    true
+}
+
+fn directory(path_: &[u8]) -> bool {
+    match file.lstat(path_) { Ok(m) => m.kind == file.Kind.Dir, Err(_) => false }
+}
+
+fn seed(c: &mut wasi.Context, name: &[u8], readonly: bool) -> bool {
+    var base: [u8; >..] = []
+    path.join(&mut base, &ROOT, &name[1..name.len()])
+    if !directory(&base) { return false }
+    if str.eq(name, "/data") { DATA_ROOT.extend(&base) }
+    let fd = match wasi.preopen(c, name) { Ok(fd) => fd, Err(_) => return false }
+    var walk = match dir.walk(&base) { Ok(w) => w, Err(_) => return false }
+    var count: usize = 0
+    var total: usize = 0
+    let ok = loop {
+        let entry = match dir.walk_next(&mut walk) { Ok(Some(e)) => e, Ok(None) => break true, Err(_) => break false }
+        let full = dir.walk_path(&walk)
+        if count == 256 || !safe_name(dir.walk_name(&walk)) || full.len() > base.len() + 513 { break false }
+        count += 1
+        var guest: [u8; ..512] = []
+        for b in &full[base.len() + 1..full.len()] { guest.push(if b == b'\\' { b'/' } else { b }) }
+        if entry.kind == dir.Kind.Dir {
+            if wasi.seed_dir(c, fd, &guest).is_err() { break false }
+        } else if entry.kind == dir.Kind.File {
+            let stat = match file.lstat(full) { Ok(s) => s, Err(_) => break false }
+            if stat.kind != file.Kind.File || stat.size > MAX_FILE as u64 { break false }
+            total += stat.size as usize
+            if total > MAX_BYTES || mount.load(c, fd, &guest, full, MAX_FILE).is_err() { break false }
+        } else { break false }
+    }
+    let _ = dir.walk_close(walk)
+    ok && (!readonly || wasi.freeze(c, fd).is_ok())
+}
+
+fn catalog(c: &wasi.Context) -> bool {
+    if !wasi.snapshot_entries(c, "/data", &mut FILES) { return false }
+    NEXT.clear()
+    var total: usize = 0
+    for entry in &FILES {
+        var segments = str.split(&entry.path, b'/')
+        while let Some(part) = segments.next() { if !safe_name(part) { return false } }
+        if DATA_ROOT.len() + entry.path.len() + 1 > 1023 { return false }
+        var snap = Snapshot { name: entry.path, directory: entry.directory, hash: [0; 32] }
+        if !snap.directory {
+            let data = match wasi.output_file(c, "/data", &snap.name) { Ok(s) => s, Err(_) => return false }
+            total += data.len()
+            if data.len() > MAX_FILE || total > MAX_BYTES { return false }
+            snap.hash = sha256.digest_of(data)
+        }
+        NEXT.push(snap)
+    }
+    true
+}
+
+fn setup_files(c: &mut wasi.Context) -> bool {
+    if !HAS_DATA && !HAS_CONFIG { return true }
+    if !directory(path.dirname(&ROOT)) || !directory(&ROOT) { return false }
+    if HAS_CONFIG && !seed(c, "/config", true) { return false }
+    if HAS_DATA {
+        if !seed(c, "/data", WORKER) || !catalog(c) { return false }
+        PREVIOUS = NEXT
+    }
+    true
+}
+
+fn recorded(items: &[Snapshot], name: &[u8]) -> Option<usize> {
+    for k in 0..items.len() { if str.eq(&items[k].name, name) { return Some(k) } }
+    None
+}
+
+// Recheck each parent each time a file is published. A changed destination
+// belongs to a newer instance or an operator and must not be overwritten.
+fn destination(guest: &[u8], out: &mut [u8; >..]) -> bool {
+    if !directory(path.dirname(&ROOT)) || !directory(&ROOT) || !directory(&DATA_ROOT) { return false }
+    out.extend(&DATA_ROOT)
+    out.push(b'/')
+    for b in guest {
+        if b == b'/' && !directory(out) { return false }
+        out.push(b)
+    }
+    true
+}
+
+fn unmodified(full: &[u8], previous: &Snapshot) -> bool {
+    if previous.directory { return directory(full) }
+    let info = match file.lstat(full) { Ok(s) => s, Err(_) => return false }
+    if info.kind != file.Kind.File || info.size > MAX_FILE as u64 { return false }
+    var data: [u8; >..] = []
+    if file.read_to(full, &mut data).is_err() { return false }
+    str.eq(&sha256.digest_of(&data), &previous.hash)
+}
+
+fn missing(full: &[u8]) -> bool {
+    match file.lstat(full) { Err(e) => e.code == sys.ENOENT, Ok(_) => false }
+}
+
+fn known_children(full: &[u8], guest: &[u8]) -> bool {
+    var folder = match dir.open(full) { Ok(d) => d, Err(_) => return false }
+    var name: [u8; 256] = [0; 256]
+    let ok = loop {
+        let entry = match dir.next(&mut folder, &mut name) {
+            Ok(Some(e)) => e,
+            Ok(None) => break true,
+            Err(_) => break false,
+        }
+        if guest.len() + 1 + entry.len > 512 { break false }
+        var child: [u8; ..512] = []
+        child.extend(guest)
+        child.push(b'/')
+        child.extend(&name[0..entry.len])
+        if recorded(&PREVIOUS, &child).is_none() { break false }
+    }
+    let _ = dir.close(folder)
+    ok
+}
+
+// Check the full write set before changing anything. An operator edit to a
+// later file must not cause earlier files in this snapshot to be published.
+// Check again at each mutation to catch further changes during publication.
+fn can_publish() -> bool {
+    for old in &PREVIOUS {
+        if let Some(k) = recorded(&NEXT, &old.name) {
+            if old.directory == NEXT[k].directory && str.eq(&old.hash, &NEXT[k].hash) { continue }
+        }
+        var target: [u8; >..] = []
+        if !destination(&old.name, &mut target) || !unmodified(&target, old) { return false }
+        if old.directory && !known_children(&target, &old.name) { return false }
+    }
+    for item in &NEXT {
+        if recorded(&PREVIOUS, &item.name).is_some() { continue }
+        // A newly created directory is checked before any of its children.
+        if let Some(end) = str.rfind(&item.name, b'/') {
+            let parent = match recorded(&PREVIOUS, &item.name[0..end]) { Some(k) => k, None => continue }
+            if !PREVIOUS[parent].directory { continue }
+        }
+        var target: [u8; >..] = []
+        if !destination(&item.name, &mut target) || !missing(&target) { return false }
+    }
+    true
+}
+
+fn validate_files(c: &wasi.Context) -> Result<(), wasm.Error> {
+    if !HAS_DATA || WORKER { return Ok(()) }
+    if !catalog(c) { return Err(wasm.Error.Limit) }
+    if !can_publish() { return Err(wasm.Error.Host) }
+    Ok(())
+}
+
+fn save_files(c: &wasi.Context) -> Result<(), wasm.Error> {
+    if !HAS_DATA || WORKER { return Ok(()) }
+    validate_files(c)?
+    // Remove children before their parent. Never remove an unknown file
+    // or a directory with other contents.
+    for offset in 0..PREVIOUS.len() {
+        let old = &PREVIOUS[PREVIOUS.len() - 1 - offset]
+        if let Some(k) = recorded(&NEXT, &old.name) { if NEXT[k].directory == old.directory { continue } }
+        var target: [u8; >..] = []
+        if !destination(&old.name, &mut target) || !unmodified(&target, old) { return Err(wasm.Error.Host) }
+        let result = if old.directory { dir.remove(&target) } else { file.remove(&target) }
+        if result.is_err() { return Err(wasm.Error.Host) }
+    }
+    for item in &NEXT {
+        var target: [u8; >..] = []
+        let existing = recorded(&PREVIOUS, &item.name)
+        if let Some(k) = existing {
+            let old = &PREVIOUS[k]
+            if old.directory == item.directory && str.eq(&old.hash, &item.hash) { continue }
+        }
+        if !destination(&item.name, &mut target) { return Err(wasm.Error.Host) }
+        let replacing = match existing { Some(k) => PREVIOUS[k].directory == item.directory, None => false }
+        if replacing {
+            if !unmodified(&target, &PREVIOUS[existing.unwrap()]) { return Err(wasm.Error.Host) }
+        } else if !missing(&target) { return Err(wasm.Error.Host) }
+        if item.directory {
+            if dir.create(&target).is_err() { return Err(wasm.Error.Host) }
+        } else if mount.save(c, "/data", &item.name, &target, MAX_FILE).is_err() { return Err(wasm.Error.Host) }
+    }
+    PREVIOUS = NEXT
+    Ok(())
+}

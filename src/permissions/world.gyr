@@ -2,17 +2,51 @@
 // it. Slot reuse, disconnects and server changes cannot leak old contexts.
 use config
 use encoding.json
+use lua
+use lua.HostValue
 use os.clock
 use players
 use str
 use str.utf8
 
-struct Report { id: u64, backend: usize, dimension: Text, mode: [u8; ..16], custom: Context, deadline: u64 }
-const NO_REPORT: Report = Report { id: 0, backend: 0, dimension: [], mode: [], custom: GLOBAL, deadline: 0 }
+struct Report { id: u64, backend: usize, dimension: Text, mode: [u8; ..16], custom: Context, deadline: u64, provided: Context }
+const NO_REPORT: Report = Report { id: 0, backend: 0, dimension: [], mode: [], custom: GLOBAL, deadline: 0, provided: GLOBAL }
 static var REPORTS: [Report; players.MAX] = [NO_REPORT; players.MAX]
 static var REPORTING: bool = false
 static var NEXT_REPORT: u64 = 0
 static var REPORT_CHANGED: bool = false
+static var PROVIDERS: bool = false
+
+pub fn provider_key(key: &[u8]) -> bool {
+    valid_name(key) && !reserved(&normalized(key))
+}
+
+pub fn provider_policy(enabled: bool) {
+    if PROVIDERS {
+        for i in 0..players.limit() { REPORTS[i].provided = GLOBAL }
+        players.refresh()
+    }
+    PROVIDERS = enabled
+}
+
+pub fn provide(m: &mut lua.VM, slot: usize, id: u64, backend: usize, values: HostValue) -> Result<bool, lua.Error> {
+    if !PROVIDERS || slot >= players.limit() { return Ok(false) }
+    let p = &players.SLOTS[slot]
+    if !p.joined || p.backend != backend || p.id != id { return Ok(false) }
+    var ctx = GLOBAL
+    if !lua_contexts(m, values, &mut ctx)? { return Ok(false) }
+    var pairs = str.fields(&ctx.text)
+    while let Some(pair) = pairs.next() {
+        let (key, _) = str.split_once(pair, b'=').unwrap()
+        if reserved(key) { return Ok(false) }
+    }
+    bind_report(slot)
+    if !equal(&ctx.text, &REPORTS[slot].provided.text) {
+        REPORTS[slot].provided = ctx
+        players.refresh()
+    }
+    Ok(true)
+}
 
 fn bind_report(slot: usize) {
     let p = &players.SLOTS[slot]
@@ -116,8 +150,9 @@ pub fn world(name: &[u8], dimension: &[u8], mode: &[u8]) {
     let old_mode = r.mode
     // The session resets the world before publishing a backend switch.
     // Rejoining the old backend must not revive the previous report.
-    if mode.len() == 0 && dimension.len() == 0 && r.deadline != 0 {
+    if mode.len() == 0 && dimension.len() == 0 && (r.deadline != 0 || r.provided.count != 0) {
         r.deadline = 0
+        r.provided = GLOBAL
         players.refresh()
     }
     r.dimension = []
@@ -140,8 +175,9 @@ pub fn gamemode(name: &[u8], mode: &[u8]) {
 }
 
 fn player_context(player: &[u8], server: &[u8]) -> Option<Context> {
+    if remote_actor(player, server) { return Some(ACTOR_PROOF.ctx) }
     var ctx = match server_context(server) { Some(c) => c, None => return None }
-    if (!WORLD_SCOPED && NEXT_REPORT == 0) || !REPORTING || server.len() == 0 { return Some(ctx) }
+    if (!WORLD_SCOPED && NEXT_REPORT == 0 && !PROVIDERS) || !REPORTING || server.len() == 0 { return Some(ctx) }
     if let Some(slot) = players.find(player) {
         let p = &players.SLOTS[slot]
         let r = &REPORTS[slot]
@@ -149,6 +185,7 @@ fn player_context(player: &[u8], server: &[u8]) -> Option<Context> {
             str.eq_ignore_case(&config.BACKENDS[p.backend].name, server) {
             if r.mode.len() != 0 && !add_context(&mut ctx, "gamemode", &r.mode) { return None }
             if r.dimension.len() != 0 && !add_context(&mut ctx, "dimension", &r.dimension) { return None }
+            if PROVIDERS && !merge(&mut ctx, &r.provided) { return None }
             if r.deadline != 0 && clock.monotonic_us() < r.deadline && !merge(&mut ctx, &r.custom) { return None }
         }
     }

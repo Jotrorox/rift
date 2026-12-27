@@ -15,7 +15,7 @@ const TEMPLATE: [u8] = comptime io.read_bytes("examples/rift.lua")
 const LICENSE: [u8] = comptime io.read_bytes("LICENSE")
 const NOTICES: [u8] = comptime io.read_bytes("THIRD_PARTY_NOTICES")
 const VERSION: [u8] = comptime io.read_bytes("VERSION")
-pub struct Recovery { pub destination: [u8; ..1024], pub group: [u8; ..1024] }
+pub struct Recovery { pub archive: [u8; ..1024], pub destination: [u8; ..1024], pub group: [u8; ..1024] }
 pub enum Action { Start, Check, Admin, Recover(Recovery) }
 pub struct Arguments { pub action: Action, pub path: [u8; ..1024], pub watch: bool }
 
@@ -26,6 +26,7 @@ fn help() {
     stdio.out("  rift check [FILE]                      Validate the configuration and exit\n")
     stdio.out("  rift LISTEN BACKEND [HOST=BACKEND...]  Route directly without a file\n")
     stdio.out("  rift database copy (--from FILE | --to FILE) [--replace] [CONFIG]\n")
+    stdio.out("  rift cluster restore FILE BACKUP DEST NEW_GROUP\n")
     stdio.out("  rift cluster recover FILE DEST NEW_GROUP --i-understand-data-loss\n")
     stdio.out("  rift admin --help                      Manage a running proxy\n")
     stdio.out("  rift --version | --license | --help\n\n")
@@ -122,7 +123,7 @@ fn direct(addr: &[u8]) {
             if limit_set { fail("repeated --max-connections") }
             limit_set = true
             let n = str.parse_u32(&argument(i)).unwrap_or(0)
-            if n == 0 || n > policy.CONNECTIONS as u32 { fail("max-connections must be between 1 and 5120") }
+            if n == 0 || n > policy.CONNECTIONS as u32 { fail("max-connections must be between 1 and 16384") }
             policy.CURRENT.max_connections = n as usize
             i += 1
         } else {
@@ -175,11 +176,21 @@ pub fn parse() -> Arguments {
     if wire.equal(&first, "--license") { stdio.out(&LICENSE); stdio.out("\n"); stdio.out(&NOTICES); os.exit(0) }
     if wire.equal(&first, "admin") { a.action = Action.Admin; return a }
     if wire.equal(&first, "cluster") {
+        if env.count() >= 3 && wire.equal(&argument(2), "restore") {
+            if env.count() != 7 && (env.count() != 8 || !wire.equal(&argument(7), "--i-understand-data-loss")) {
+                fail("use rift cluster restore FILE BACKUP DEST NEW_GROUP")
+            }
+            a.path = argument(3)
+            let source = argument(4)
+            if source.len() == 0 { fail("missing cluster backup file") }
+            a.action = Action.Recover(Recovery { archive: source, destination: argument(5), group: argument(6) })
+            return a
+        }
         if env.count() != 7 || !wire.equal(&argument(2), "recover") || !wire.equal(&argument(6), "--i-understand-data-loss") {
             fail("use rift cluster recover FILE DEST NEW_GROUP --i-understand-data-loss after fencing the old cluster")
         }
         a.path = argument(3)
-        a.action = Action.Recover(Recovery { destination: argument(4), group: argument(5) })
+        a.action = Action.Recover(Recovery { archive: [], destination: argument(4), group: argument(5) })
         return a
     }
     if str.eq(&first, "database") { database_copy(&mut a); return a }

@@ -1,0 +1,12 @@
+// Emit only at the source. Relayed messages must not trigger the same local
+// observer a second time when a peer also sees the underlying Raft change.
+use bus
+
+pub fn emit_event(kind: &[u8], payload: &[u8]) {
+    var subject: [u8; ..255] = []
+    if kind.len() == 0 || kind.len() > 243 { return }
+    subject.extend("rift.events.")
+    subject.extend(kind)
+    local_event(&subject, payload)
+    let _ = bus.publish(&subject, payload, "")
+}

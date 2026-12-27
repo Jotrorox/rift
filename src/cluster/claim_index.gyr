@@ -1,0 +1,62 @@
+// Lookup remains independent of the number of sessions in the network.
+// Hash collisions are resolved against the complete packed name or UUID.
+use players
+use str
+use wire
+
+const SEATS: usize = SLOTS * players.MAX
+const BUCKETS: usize = SEATS
+struct ClaimIndex { heads: [u32; BUCKETS], next: [u32; SEATS] }
+const EMPTY_CLAIMS: ClaimIndex = ClaimIndex { heads: [0; BUCKETS], next: [0; SEATS] }
+static var NAMES: ClaimIndex = EMPTY_CLAIMS
+static var UUIDS: ClaimIndex = EMPTY_CLAIMS
+
+fn bucket(value: &[u8]) -> usize { str.hash(value) as usize % BUCKETS }
+
+fn duplicate(identity: &Identity) -> bool {
+    var link = NAMES.heads[bucket(&identity.name)]
+    while link != 0 {
+        let i = link as usize - 1
+        if wire.equal(&identity.name, &IMAGE.seats[i].identity.name) { return true }
+        link = NAMES.next[i]
+    }
+    link = UUIDS.heads[bucket(&identity.uuid)]
+    while link != 0 {
+        let i = link as usize - 1
+        if wire.equal(&identity.uuid, &IMAGE.seats[i].identity.uuid) { return true }
+        link = UUIDS.next[i]
+    }
+    false
+}
+
+fn insert_claim(i: usize) {
+    if !LIVE.claims { return }
+    let identity = &IMAGE.seats[i].identity
+    let name = bucket(&identity.name)
+    let uuid = bucket(&identity.uuid)
+    NAMES.next[i] = NAMES.heads[name]
+    NAMES.heads[name] = (i + 1) as u32
+    UUIDS.next[i] = UUIDS.heads[uuid]
+    UUIDS.heads[uuid] = (i + 1) as u32
+}
+
+fn unlink_claim(table: &mut ClaimIndex, key: usize, seat: usize) {
+    var previous: u32 = 0
+    var link = table.heads[key]
+    while link != 0 {
+        let i = link as usize - 1
+        if i == seat {
+            if previous == 0 { table.heads[key] = table.next[i] } else { table.next[previous as usize - 1] = table.next[i] }
+            return
+        }
+        previous = link
+        link = table.next[i]
+    }
+}
+
+fn erase_claim(i: usize) {
+    if !LIVE.claims { return }
+    let identity = &IMAGE.seats[i].identity
+    unlink_claim(&mut NAMES, bucket(&identity.name), i)
+    unlink_claim(&mut UUIDS, bucket(&identity.uuid), i)
+}

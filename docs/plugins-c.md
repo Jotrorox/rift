@@ -146,8 +146,9 @@ including any embedded zeros.
 - `rift_bus_request(subject, data, len, timeout_ms, &reply, &err)` waits for
   the first binary reply. Free the `rift_bytes_t` with `rift_bytes_free(&reply)`.
   The timeout must be positive. Rift caps it at 400 ms and the time left
-  in the hook. A component cannot wait on its own subscription or call a
-  built-in service subject.
+  in the hook. A component cannot wait on its own subscription. For built-in
+  subjects only the [network API](messaging-subjects.md#network-api) accepts
+  requests, with additional player grants for lookup, listing and transfer.
 - `rift_bus_stream_publish(subject, data, len, &sequence, &err)` writes to
   exactly one matching [retained stream](messaging.md#retained-streams).
   The result is a `uint64_t` sequence number. A timeout can occur after

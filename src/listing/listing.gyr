@@ -6,6 +6,7 @@ use control
 use exec.full.with_timeout
 use link
 use link.Link
+use logger
 use mem
 use os.clock
 use players
@@ -131,7 +132,7 @@ async fn fetch(q: &Query, c: &mut Link, body: &mut mem.Buffer<u8>) -> bool {
 
 // Use the login selection order but do not wake managed servers for a ping.
 // A missing hostname route still has no default, even with fallback enabled.
-async fn upstream(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed: bool) -> bool {
+async fn upstream(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed: bool, trace: &mut logger.Trace) -> bool {
     if q.backend >= config.NBACKENDS { return false }
     let options = policy.order(q.backend, true, routed)
     let revision = config.REVISION
@@ -139,20 +140,31 @@ async fn upstream(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed
     for i in 0..options.len() {
         if revision != config.REVISION { return false }
         q.backend = options[i]
-        if (await with_timeout(ms.ms(), fetch(q, c, body))).unwrap_or(false) { return true }
+        trace.backend = q.backend
+        match await with_timeout(ms.ms(), fetch(q, c, body)) {
+            Ok(true) => return true,
+            Ok(false) => logger.attempt(trace, "status", "status_error", "Unavailable", "The backend did not return a valid status."),
+            Err(_) => logger.attempt(trace, "status", "status_timeout", "TimedOut", "The backend status request timed out."),
+        }
     }
     false
 }
 
-pub async fn serve(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed: bool) {
-    if (await link.next(c, body, 1)).is_err() || !wire.equal(mem.values(body), &[0]) { return }
+pub async fn serve(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed: bool, trace: &mut logger.Trace) {
+    if (await link.next(c, body, 1)).is_err() || !wire.equal(mem.values(body), &[0]) {
+        logger.failed(trace, "status", "status_error", "InvalidData", "Invalid status request.")
+        return
+    }
     stats.PINGS += 1
     if config.ON_STATUS && await script.status(q.listener, q.protocol, &q.host, &q.ip, q.backend, control.MAINTENANCE,
-        players.count(config.NONE) + cluster.count(), policy.maximum(), body) {
+        players.count(config.NONE) + cluster.count(), policy.maximum(), body, trace) {
         if link.queue(c, mem.values(body)).is_err() { return }
     } else if presentation.has_status() {
         if !local_status(q, c) { return }
-    } else if !await upstream(q, c, body, routed) { return }
+    } else if !await upstream(q, c, body, routed, trace) {
+        logger.failed(trace, "status", "no_eligible_backend", "Unavailable", "No server could answer the status request.")
+        return
+    }
     if (await link.flush(c)).is_err() || (await link.next(c, body, 9)).is_err() { return }
     if mem.len(body) == 9 && mem.values(body)[0] == 1 { let _ = await link.send(c, mem.values(body)) }
 }

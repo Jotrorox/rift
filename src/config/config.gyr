@@ -1,10 +1,15 @@
 // Configuration shared by network tasks. The Lua owner replaces these values
 // as one synchronous operation, never yielding with a partial table.
 use os.socket
+use raft
 use str
 
-pub const MAX_LISTENERS: usize = 16
-pub const MAX_BACKENDS: usize = 64
+// One-based Raft slots include the local peer. Keep every route table
+// and host placement limit on the same bound as the voting masks.
+pub const CLUSTER_MEMBERS: usize = raft.MEMBERS_MAX
+pub const MAX_LISTENERS: usize = 64
+pub const MAX_BACKENDS: usize = 256
+pub static ALL_BACKENDS: [bool; MAX_BACKENDS] = [true; MAX_BACKENDS]
 pub const MAX_HOSTS: usize = 256
 pub const MAX_COMMANDS: usize = 64
 pub const NONE: usize = 65535

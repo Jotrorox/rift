@@ -5,6 +5,7 @@ plugins {
 
 dependencies {
     implementation(project(":client"))
+    testImplementation(project(":test"))
     for (api in listOf("com.github.MilkBowl:VaultAPI:1.7.1", "me.clip:placeholderapi:2.12.3")) {
         compileOnly(api) { isTransitive = false }
         testImplementation(api) { isTransitive = false }

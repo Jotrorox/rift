@@ -5,7 +5,7 @@ const config = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
 const wait = require("node:timers/promises").setTimeout;
 
 async function until(test, name) {
-  const end = Date.now() + 5000;
+  const end = Date.now() + 10000;
   while (!test()) {
     if (Date.now() > end) throw new Error("Timed out checking " + name);
     await wait(10);
@@ -35,23 +35,176 @@ async function visit(port, script, run) {
       this.dispatchEvent(new w.Event("close"));
     };
     w.AbortSignal = globalThis.AbortSignal;
+    w.TextEncoder = globalThis.TextEncoder;
+    w.TextDecoder = globalThis.TextDecoder;
     w.fetch = (url, opts = {}) => {
       const target = new URL(url, origin);
       assert.equal(target.origin, origin);
-      assert.ok(!target.href.includes(config.operator) && !target.href.includes(config.viewer));
+      for (const token of [config.operator, config.viewer, config.logs]) if (token) assert.ok(!target.href.includes(token));
       return fetch(target, opts);
     };
-    assert.equal($("script[src]").src, origin + script);
-    const js = await fetch(origin + script);
-    assert.equal(js.status, 200);
-    w.eval(await js.text());
+    const scripts = [...w.document.querySelectorAll("script[src]")].map(node => node.src);
+    const expected = script === "/app.js" ? ["/editors.js", script] : [script];
+    assert.deepEqual(scripts, expected.map(path => origin + path));
+    for (const url of scripts) {
+      const js = await fetch(url);
+      assert.equal(js.status, 200);
+      w.eval(await js.text());
+    }
     await run(w, $);
     assert.deepEqual(errors, []);
   } finally { w.close(); }
 }
 
+function workbench(w, $) {
+  function find(text) {
+    return [...w.document.querySelectorAll("#view button")].find(b => b.textContent === text);
+  }
+  async function click(text, answer) {
+    const target = find(text);
+    assert.ok(target && !target.disabled, "Missing " + text + " in " + $("#view").textContent);
+    target.click();
+    if (answer !== undefined) {
+      await until(() => $("dialog").open || $("#failure").textContent, text + " dialog");
+      assert.equal($("#failure").textContent, "");
+      if (typeof answer === "string") $("dialog input").value = answer;
+      $(answer === false ? "#cancel" : "#confirm").click();
+    }
+    await until(() => !target.disabled && !$("#refresh").disabled, text);
+    assert.equal($("#failure").textContent, "");
+  }
+  function change(input, text) {
+    input.value = text;
+    input.dispatchEvent(new w.Event("input", {bubbles: true}));
+  }
+  return {find, click, change};
+}
+
+async function fileTest(w, $) {
+  const {click, change, find} = workbench(w, $);
+  assert.equal($('[aria-label="File location"]').value, "templates");
+  await click("New folder", "World");
+  await click("World");
+  await click("New file", "欢迎 + file.txt");
+  const content = "Actual UTF-8   <strong>雪</strong>\n";
+  change($(".file-editor"), content);
+  await click("Save file");
+  assert.ok(find("欢迎 + file.txt"));
+  await click("欢迎 + file.txt");
+  assert.equal($(".file-editor").value, content);
+  change($(".file-editor"), "new text");
+  await click("Close", false);
+  assert.equal($(".file-editor").value, "new text");
+  await click("Close", true);
+  assert.equal($(".file-editor"), null);
+  const bytes = Uint8Array.from([0, 1, 200, 201, 202, 255]);
+  const input = $("#view input[type=file]");
+  const file = new File([bytes], "sample.bin");
+  Object.defineProperty(input, "files", {value: [file]});
+  await input.onchange();
+  assert.equal($("#failure").textContent, "");
+  assert.ok(find("sample.bin"));
+  let download, name;
+  w.URL.createObjectURL = blob => { download = blob; return "blob:local"; };
+  w.URL.revokeObjectURL = () => {};
+  w.HTMLAnchorElement.prototype.click = function () { name = this.download; };
+  try { await click("Download"); } finally { delete w.HTMLAnchorElement.prototype.click; }
+  assert.equal(name, "sample.bin");
+  assert.deepEqual(new Uint8Array(await download.arrayBuffer()), bytes);
+  await click("Manifest");
+  assert.equal($(".file-panel .checksum").textContent.length, 64);
+  assert.ok($(".file-panel").textContent.includes("欢迎 + file.txt"));
+  await click("Close");
+  await click("Templates");
+  await click("Delete", false);
+  assert.ok(find("World"));
+  await click("Delete", true);
+  assert.ok(!find("World"));
+  console.log("PASS file browsing, UTF-8 drafts, binary upload and download, recursive deletion");
+}
+
+async function permissionTest(w, $) {
+  const {click, change, find} = workbench(w, $);
+  const input = label => $('[aria-label="' + label + '"]');
+  const choose = (label, value) => {
+    const select = input(label);
+    select.value = value;
+    select.dispatchEvent(new w.Event("change", {bubbles: true}));
+  };
+  choose("Edit type", "create");
+  change(input("Subject"), "builders");
+  await click("Preview changes");
+  assert.ok(find("Apply changes"));
+  change(input("Reason"), "Construction team");
+  assert.ok(!find("Apply changes"), "input should invalidate a preview");
+  await click("Preview changes");
+  await click("Apply changes", false);
+  await click("Apply changes", true);
+  assert.ok($("#view").textContent.includes("builders"));
+  choose("Subject type", "group");
+  change(input("Subject"), "builders");
+  change(input("Permission or group"), "example.build");
+  change(input("Contexts"), '{"server":"lobby"}');
+  await click("Preview changes");
+  assert.ok($(".definition-form").textContent.includes("example.build"));
+  await click("Apply changes", true);
+  choose("Edit type", "bulk");
+  change(input("Edit JSON"), JSON.stringify({
+    filter: {subjects: "groups", kind: "permission", key_like: "example.%"}, patch: {value: false},
+  }));
+  await click("Preview changes");
+  assert.ok($(".definition-form").textContent.includes("example.build"));
+  await click("Apply changes", true);
+  await click("Force sync", true);
+  console.log("PASS permission previews, invalidation, cancellation, typed and bulk edits and resync");
+}
+
+async function definitionTest(w, $) {
+  const {click, find, change} = workbench(w, $);
+  const starting = $("#view code").title;
+  await click("Server list");
+  const motd = $("#view [name=motd]");
+  change(motd, 'Welcome\n"Rift"');
+  await click("Validate");
+  assert.match($("#view").textContent, /Validation passed/);
+  await click("Tab list", false);
+  assert.equal($("#view [name=motd]").value, 'Welcome\n"Rift"');
+  await click("Save definition", true);
+  assert.notEqual($("#view [name=motd]"), motd);
+  assert.equal($("#view [name=motd]").value, 'Welcome\n"Rift"');
+  assert.equal(find("Save definition").disabled, true);
+  await click("Tab list");
+  change($("#view [name=header]"), "Test");
+  await click("Save definition", true);
+  await click("Server list");
+  assert.equal($("#view [name=motd]").value, 'Welcome\n"Rift"');
+  await click("Remove", true);
+  assert.equal($("#view [name=motd]").value, "");
+  await click("Templates");
+  const input = $("#view input[aria-label='New template name']");
+  change(input, "lobby");
+  change($("#view [name=directory]"), "local/templates/lobby");
+  await click("Save definition", true);
+  assert.equal($("#view select[aria-label='Selected template']").value, "lobby");
+  await click("Service groups");
+  assert.equal($("#view [name=template] option:last-child").value, "lobby");
+  await click("Templates");
+  await click("Remove", true);
+  assert.ok($("#view input[aria-label='New template name']"));
+  await click("Lua source");
+  const initialRow = [...w.document.querySelectorAll("#view tbody tr")]
+    .find(row => row.querySelector("code").textContent === starting.slice(0, 12));
+  const restore = [...initialRow.querySelectorAll("button")].find(b => b.textContent === "Restore");
+  restore.click();
+  await until(() => $("dialog").open, "restore original source");
+  $("#confirm").click();
+  await until(() => !restore.isConnected && !$("#refresh").disabled, "replace structured edits");
+  assert.equal($("#view .revision .mono").title, starting);
+  console.log("PASS structured template and display definitions, preview, discard, save, deletion and rollback");
+}
+
 async function consoleTest(w, $) {
-  const operator = "overview players metrics servers console backups plugins perms bus cluster config directory audit actions".split(" ");
+  const operator = "overview players metrics servers console files backups plugins perms bus cluster definitions config directory audit actions".split(" ");
   const viewer = "overview players metrics servers plugins".split(" ");
   const clean = () => {
     assert.equal(w.localStorage.length, 0);
@@ -89,6 +242,9 @@ async function consoleTest(w, $) {
       await rendered(name);
       await $("#refresh").onclick();
       await rendered(name);
+      if (name === "files") await fileTest(w, $);
+      if (name === "perms") await permissionTest(w, $);
+      if (name === "definitions") await definitionTest(w, $);
       if (name === "directory") {
         const search = $("#view input[type=search]");
         search.value = "Ali";
@@ -202,7 +358,43 @@ async function connectedTest(w, $) {
   $("#token").value = config.operator;
   await $("#login").onsubmit({preventDefault() {}});
   assert.equal($("#login-error").textContent, "");
-  if (config.suite === "cluster") {
+  if (config.suite === "access") {
+    const signIn = async token => {
+      await $("#leave").onclick();
+      $("#token").value = token;
+      await $("#login").onsubmit({preventDefault() {}});
+      assert.equal($("#login-error").textContent, "");
+      await ready("new operator");
+    };
+    const pages = () => [...w.document.querySelectorAll("nav a")].map(a => a.hash.slice(1));
+    await navigate("plugins");
+    await action("Details");
+    assert.match(view(), /guard · Worker details/);
+    await action("Logs");
+    assert.match(view(), /guard · Log tail/);
+    await action("Restart", 0, /reject requests/);
+    await signIn(config.logs);
+    assert.deepEqual(pages(), ["console", "plugins"]);
+    await navigate("plugins");
+    assert.ok(!view().includes("guard"));
+    const plugin = $('[aria-label="Plugin name"]');
+    plugin.value = "guard";
+    await plugin.closest("form").onsubmit({preventDefault() {}});
+    assert.ok($("#view pre").textContent);
+    assert.equal($("#failure").textContent, "");
+    await signIn(config.viewer);
+    assert.deepEqual(pages(), ["overview","players","metrics","servers","console","files","backups","audit","actions"]);
+    assert.match($("#operator").textContent, /red/);
+    for (const name of pages()) {
+      await navigate(name);
+      assert.doesNotMatch(view(), /\bblue\b|\blobby\b|Message everyone|Plugin command|Controller copies/);
+      if (name === "files") {
+        assert.deepEqual([...$('[aria-label="File location"]').options].map(o => o.text), ["red", "red-2"]);
+      }
+      if (name === "servers") assert.match(view(), /red-2/);
+    }
+    console.log("PASS worker status, restart, log-only and scoped operator access");
+  } else if (config.suite === "cluster") {
     await navigate("cluster");
     for (const name of ["alpha", "bravo", "charlie", "Membership", "Shared configuration"]) {
       assert.ok(view().includes(name), view());

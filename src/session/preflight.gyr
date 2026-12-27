@@ -7,6 +7,7 @@ use exec.full.join
 use hal.timer
 use link
 use link.Link
+use logger
 use mem
 use players
 use policy
@@ -39,11 +40,11 @@ async fn cancelled(slot: usize) {
 // continue changing in the original player until the actual handover.
 fn snapshot(p: &Player) -> Player {
     Player {
-        started: p.started,
+        trace: p.trace,
         protocol: p.protocol, ids: p.ids, phase: Phase.Login, listener: p.listener,
         host: p.host, port: p.port, peer: p.peer, peer_port: p.peer_port, name: p.name,
         uuid: p.uuid, world_id: p.world_id, key: p.key, key_start: p.key_start, key_end: p.key_end,
-        settings: p.settings, brand: p.brand, slot: p.slot, negotiated: false, admitted: false, playing: false, switch_reason: [], failure: [],
+        settings: p.settings, brand: p.brand, slot: p.slot, negotiated: false, admitted: false, forced: false, signed_chat: p.signed_chat, playing: false, switch_reason: [], failure: [],
     }
 }
 
@@ -87,13 +88,14 @@ async fn current(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.R
 async fn finish_transfer(p: &mut Player, c: &mut Link, fresh: &mut translate.Route, body: &mut mem.Buffer<u8>,
     staged: &mem.Buffer<u8>, candidate: &Player, flow: Flow,
     result: Result<(Link, Reservation), Failure>) -> Result<Link, Failure> {
+    var denied = false
     match result {
         Ok((next, lease)) => {
             let usable = match flow { Flow.Continue => true, Flow.Lost => true, _ => false }
-            if usable && in_play(p) && access(p, lease.to) {
+            if usable && in_play(p) && access(candidate, lease.to) {
                 mem.clear(body)
                 if wire.append(body, mem.values(staged)) {
-                    joined(p, lease, fresh, false)
+                    await joined(p, lease, fresh, false)
                     return Ok(next)
                 }
             }
@@ -101,8 +103,12 @@ async fn finish_transfer(p: &mut Player, c: &mut Link, fresh: &mut translate.Rou
             close(lease)
             reason(p, "The transfer could not be completed.")
         }
-        Err(_) => { p.failure = candidate.failure }
+        Err(failure) => {
+            p.failure = candidate.failure
+            if let Failure.Denied = failure { denied = true }
+        }
     }
+    if let Flow.Continue = flow { logger.switch_failed(&candidate.trace, &p.failure, denied) }
     queue.failure(p.slot)
     match flow {
         Flow.Continue => {
@@ -120,9 +126,11 @@ async fn replacement(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut transla
     fresh: &mut translate.Route, body: &mut mem.Buffer<u8>, flow: Flow) -> Result<Link, Failure> {
     if let Flow.Reconfigure = flow { return Err(Failure.Reconfigure) }
     var end = flow
-    if let Flow.Move(to) = flow {
+    if let Flow.Move(to, forced) = flow {
         var staged = mem.empty<u8>()
         var candidate = snapshot(p)
+        candidate.forced = forced
+        candidate.trace.backend = to
         STAGE[p.slot] = Progress.Pending
         let (old, prepared) = await join(current(p, c, b, t, body), prepare(&mut candidate, fresh, &mut staged, to))
         STAGE[p.slot] = Progress.Idle

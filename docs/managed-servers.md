@@ -57,8 +57,8 @@ Paths in configuration are relative to the Lua file unless absolute. The child r
 | `start_timeout_ms` | `120000` | Time to prepare files, start the child and open the port |
 | `stop_command` | `"stop"` | One line written to the child's stdin on shutdown |
 | `stop_timeout_ms` | `30000` | Grace period before Rift forcibly terminates the child |
-| `keep_running` | `false` | Keep a named persistent server online for a proxy restart on Linux or macOS |
-| `keep_timeout_ms` | `60000` | Maximum time without a proxy heartbeat, from 1000 to 600000 ms. Requires `keep_running = true`. |
+| `keep_running` | `false` | Keep a persistent or disposable game running during proxy restarts on Linux or macOS |
+| `keep_timeout_ms` | `60000` | Maximum time without a proxy heartbeat, from 1000 to 86400000 ms. Requires `keep_running = true`. |
 | `restart_retries` | `3` | Retry budget after a failed launch, timeout or unexpected exit, from 0 to 100 |
 | `restart_delay_ms` | `5000` | Time between retry attempts |
 | `env` | `{}` | Up to 112 explicitly supplied string or integer values |
@@ -74,14 +74,14 @@ Rift checks that the port is free before launch and uses TCP acceptance as the r
 
 ## Keep a world online during a proxy restart
 
-On Linux and macOS, add these two fields to a named server that uses persistent storage. The [survival example](../examples/managed.lua) includes them as comments.
+On Linux and macOS, add these fields to a named persistent server or to a group using persistent or disposable storage. Ephemeral storage cannot be kept because a new temporary directory is created for each start. The [survival example](../examples/managed.lua) includes them as comments.
 
 ```lua
 keep_running = true,
 keep_timeout_ms = 60000,
 ```
 
-This setting leaves startup on demand unless you also set `autostart = true`. Each kept world gets a separate Rift process called a keeper. It owns the game process, continues writing `rift-server.log` and keeps the console open. An ordinary proxy shutdown leaves a ready world running. Players disconnect from the proxy and can reconnect when the replacement starts.
+This setting leaves startup on demand unless you also set `autostart = true`. Each kept world gets a separate Rift process called a keeper. It owns the game process, continues writing `rift-server.log` and keeps the console open. An ordinary proxy shutdown leaves a ready world running. Use `./rift admin shutdown all` for a full local shutdown including kept games. To keep manually created group members and their stop settings, configure `managed_state` or the database. Players disconnect from the proxy and can reconnect when the replacement starts.
 
 1. Restart the proxy with the same configuration, account and directory before the timeout. The replacement automatically reconnects even when `autostart` is off. Check `servers` for `state = running`, `reattached = true` and the original game PID.
 2. To stop the world deliberately, run `./rift admin stop survival` and wait for `state = stopped`. Do this before changing the launch command, environment, paths, port, timeouts, confinement settings or keeping policy. The usual idle stop, restart, backup and restore controls still apply.
@@ -159,7 +159,7 @@ Here the slots are `arena`, `arena-2`, `arena-3` and `arena-4`. Routing to `aren
 
 Use the group's `version` and [translation rules](translation.md#choosing-which-clients-to-translate) to select client protocols for every member. For example, `version = "1.21.11", translation = "newer"` allows that release and newer clients. A reload applies changed rules to new arrivals. Players already in a world keep their negotiated protocols.
 
-The port range is inclusive. The default group directory is `servers/{name}`. A custom directory must contain `{name}`. Rift reserves the complete range at configuration time, or only the configured `max_instances` when scaling. Static backends and all reserved group slots together can occupy 64 slots. Generated names must stay within 32 bytes and be unique.
+The port range is inclusive. The default group directory is `servers/{name}`. A custom directory must contain `{name}`. Rift reserves the complete range at configuration time, or only the configured `max_instances` when scaling. Static backends and all reserved group slots together can occupy 256 slots. Generated names must stay within 32 bytes and be unique.
 
 - Use `instances` for a manually managed group. It defaults to one registered member and may be zero. Use `create` and `remove` to change membership. Without a template, Rift creates the directory and launches the supplied command.
 - Use `scaling` instead of `instances` for automatic membership. The minimum defaults to one and may be zero. A zero-minimum group with `start_on_connect` can wake for its first player.
@@ -167,7 +167,7 @@ The port range is inclusive. The default group directory is `servers/{name}`. A 
 - `capacity_per_instance` is required for scaling. The proxy uses it for admission unless you set an explicit queue capacity. The scaler targets 80 percent occupancy by default, rounded up to whole places. For 20 places at 80 percent, 17 reservations call for two instances.
 - `queue_threshold` defaults to one. Once that many players are waiting, their queue also counts towards demand. The scaler adds `spare_instances` to the required count and clamps the result between the minimum and maximum. It changes one member per cooldown, default 5000 ms, and retires only an idle member. A paused group stops scaling.
 
-Set `managed_state = "state/instances.json"` at the configuration root to persist registrations, manual group pauses, disabled members and pending disposable removals. Rift holds an exclusive lock beside the snapshot and atomically saves each intended change before acting. A restart restores registrations and can finish interrupted removals. Named servers always start from configuration. An [instance database](database.md) can persist the same registrations in place of `managed_state`. Without either store, group membership resets to configuration.
+Set `managed_state = "state/instances.json"` at the configuration root to persist registrations, group pauses and development mode, host scheduling, disabled members and pending disposable removals. Rift holds an exclusive lock beside the snapshot and atomically saves each intended change before acting. A restart restores registrations and can finish interrupted removals. Named servers start from configuration, with [committed placements](managed-peers.md#move-a-game) applied before launch. An [instance database](database.md) can persist the same registrations in place of `managed_state`. Without either store, group membership resets to configuration.
 
 If the snapshot is unreadable, inconsistent or refers to different names or ports, Rift rejects it. Restore a compatible snapshot or, with Rift stopped and after checking any pending removals, move it aside to start from configuration. Directory data has its own lifecycle independent of this snapshot.
 
@@ -188,15 +188,21 @@ Enable the commented `admin` setting in either example and give the proxy and CL
 ./rift admin remove arena-2
 ./rift admin group stop arena
 ./rift admin group start arena
+./rift admin group mode arena dev
+./rift admin group mode arena active
 ```
 
 Changes are asynchronous. Inspect `servers` or `groups` for completion, process state, player and reservation counts, retry exhaustion, last errors and retiring instances. A manual stop disables automatic wake until `start`. A group stop prevents new joins and lets occupied instances drain. A group start enables and starts registered members.
+
+Development mode freezes automatic creation and removal, including scale-up on demand. Existing players stay connected. New arrivals need `rift.group.arena.dev` for any member of `arena`, including direct joins, fallbacks and transfers. An authorized `/server DESTINATION PLAYER` can override this gate. Operators can still create members, remove empty members and start or stop games manually. The mode is independent of the group pause. Starting a paused group leaves its development setting in place.
 
 Rift merges standard output and error into `rift-server.log` in each configured directory, rotates at 32 MiB and retains one previous generation. `logs` returns the last 16 KiB of the current file. A console line can contain up to 511 bytes. Limit access to the console and logs since a server or plugin can print sensitive data.
 
 When metrics are enabled, `rift_managed_running` and `rift_managed_reservations` are per-backend gauges. `rift_managed_starting` and `rift_managed_failed` count registered instances in those states.
 
-Reload keeps active launches and reservations intact. Restart Rift to change managed definitions or the registration path. During proxy shutdown, Rift drains client sessions first. By default it then requests stops in parallel, forcibly terminates overdue children and reaps them. A ready server with `keep_running = true` remains under its keeper's supervision for the configured restart window.
+Reload keeps running processes and reservations intact. You can tune scaling thresholds, cooldowns and balancing, change compatible group launch settings for the next start, or update templates, Git sources and software downloads. Existing persistent directories keep their contents. An active install, copy or lifecycle transition can block a conflicting edit. Retry after it completes.
+
+Keep slot identities, port ranges, storage, paths, keeper settings, resource reservations and isolation rules stable. Changing these, changing a named server’s launch command or moving the registration store requires a restart. A kept game must first be stopped before changing its launch binding. During proxy shutdown, Rift drains client sessions first. By default it then requests stops in parallel, forcibly terminates overdue children and reaps them. A ready server with `keep_running = true` remains under its keeper's supervision for the configured restart window.
 
 ## Optional Linux restrictions
 

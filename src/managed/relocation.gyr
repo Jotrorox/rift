@@ -1,0 +1,225 @@
+// An endpoint is obtained exclusively from the validated local topology.
+// A staged receiver has no launch authority until its placement commits.
+use bus
+use config
+use fmt
+use lua
+use os.file
+use os.path
+use os.socket
+use proxyproto
+
+pub const MOVE_REJECTED: u8 = 0
+pub const MOVE_WAIT: u8 = 1
+pub const MOVE_READY: u8 = 2
+pub const MOVE_START: u8 = 4
+pub const MOVE_DISABLED: u8 = 8
+
+static var BLOCK_MOVE: [bool; MAX] = [false; MAX]
+static var PREVIOUS_ADDRESS: [socket.SocketAddr; MAX] = [NO_ENDPOINTS.addr; MAX]
+static var RESUME: [u8; MAX] = [0; MAX]
+static var PLACEMENT_REVISION: [u64; MAX] = [0; MAX]
+const MAX_MOVE_DETAILS: usize = 1024
+static var MOVE_DETAILS: [[u8; ..MAX_MOVE_DETAILS]; MAX] = [[]; MAX]
+static var CLEAN_NAME: [[u8; ..1024]; MAX] = [[]; MAX]
+static var CLEAN_PENDING: [bool; MAX] = [false; MAX]
+static var CLEAN_REMOVED: [bool; MAX] = [false; MAX]
+
+pub fn moving(i: usize) -> bool { i < MAX && BLOCK_MOVE[i] }
+
+pub fn moving_group(i: usize) -> bool {
+    if i >= MAX { return false }
+    let g = LIVE[i].group
+    if g.slots == 0 { return moving(i) }
+    for j in g.first..g.first + g.slots { if moving(j) { return true } }
+    false
+}
+
+pub fn move_status(i: usize, details: &[u8]) {
+    MOVE_DETAILS[i] = []
+    if details.len() <= MAX_MOVE_DETAILS { MOVE_DETAILS[i].extend(details) }
+}
+
+pub fn lock_slot(i: usize) { BLOCK_MOVE[i] = true }
+
+pub fn release_slot(i: usize, aborted: bool) {
+    if i >= MAX || !moving(i) { return }
+    BLOCK_MOVE[i] = false
+    if aborted {
+        if PREVIOUS_ADDRESS[i].port != 0 { new_address(i, PREVIOUS_ADDRESS[i]) }
+        if owns(i) && RESUME[i] != 0 {
+            SERVERS[i].disabled = RESUME[i] & MOVE_DISABLED != 0
+            if RESUME[i] & MOVE_START != 0 { request_start(i) }
+        }
+    }
+    PREVIOUS_ADDRESS[i] = NO_ENDPOINTS.addr
+    RESUME[i] = 0
+}
+
+fn new_address(i: usize, addr: socket.SocketAddr) {
+    config.BACKENDS[i].addr = addr
+    config.BACKEND_HOSTS[i] = []
+    config.BACKEND_HOSTS[i].extend(&proxyproto.display(addr.ip))
+    LIVE[i].address = []
+    LIVE[i].address.extend(socket.display_socket_addr(&addr).bytes())
+}
+
+fn selected_address(i: usize, peer: &[u8], port: u16) -> Option<socket.SocketAddr> {
+    if !distributed(i) || port == 0 { return None }
+    let group = LIVE[i].group
+    if group.slots > 0 {
+        for j in group.first..group.first + group.slots {
+            let at = &ENDPOINTS[j]
+            if config.equal(&at.home, peer) && at.addr.port == port { return Some(at.addr) }
+        }
+    } else {
+        for host in &ENDPOINTS[i].hosts {
+            if config.equal(&host.peer, peer) && host.first == port as usize {
+                return Some(socket.SocketAddr { ip: host.ip, port: port })
+            }
+        }
+    }
+    None
+}
+
+pub fn stop_for_move(i: usize) -> u8 {
+    if !owns(i) || !moving(i) || !persistent(i) || !mobile(i) || OWNER == i || CLOSING { return MOVE_REJECTED }
+    let s = &mut SERVERS[i]
+    if !s.active || s.removing || s.reservations != 0 || now_ms() < RECOVER_UNTIL[i] { return MOVE_REJECTED }
+    if RESUME[i] == 0 {
+        if s.stopping { return MOVE_REJECTED }
+        RESUME[i] = MOVE_READY
+        if s.disabled { RESUME[i] |= MOVE_DISABLED }
+        if s.start || s.state == State.Starting || s.state == State.Running { RESUME[i] |= MOVE_START }
+        request_stop(i, false)
+    }
+    if s.pid != 0 || s.stopping || s.state == State.Stopping || s.state == State.Starting { return MOVE_WAIT }
+    if !world_offline(i) || !port_free(i) { return MOVE_REJECTED }
+    RESUME[i]
+}
+
+pub fn stage_move(i: usize, spare: usize, peer: &[u8], port: u16) -> bool {
+    if !moving(i) || owns(i) || !local_launch(i) || !persistent(i) || !mobile(i) || OWNER == i || CLOSING ||
+        SCHEDULE != AVAILABLE || SERVERS[i].reservations != 0 || !world_offline(i) || CLEAN_PENDING[i] ||
+        !room_on_host(host_usage(), LIVE[i].reservation_mb) { return false }
+    if spare != i {
+        if !owns(spare) || !moving(spare) || OWNER == spare || charged(spare) || !world_offline(spare) ||
+            group_base(i) != group_base(spare) || SERVERS[spare].state != State.Stopped { return false }
+    }
+    let addr = match selected_address(i, peer, port) { Some(a) => a, None => return false }
+    for j in 0..config.NBACKENDS {
+        if j != i && j != spare && owns(j) && config.BACKENDS[j].addr.port == port { return false }
+    }
+    for j in 0..config.NLISTENERS { if config.LISTENERS[j].addr.port == port { return false } }
+    if PREVIOUS_ADDRESS[i].port == 0 { PREVIOUS_ADDRESS[i] = config.BACKENDS[i].addr }
+    new_address(i, addr)
+    port_free(i)
+}
+
+// An operator-supplied copy must be a real directory at the configured
+// path. A template's identity must match this name. Never adopt another
+// game's marker or replace a marker when opening it failed.
+pub fn accept_existing(i: usize) -> bool {
+    if !moving(i) || PREVIOUS_ADDRESS[i].port == 0 || !world_offline(i) { return false }
+    let folder = &LIVE[i].directory
+    let meta = match file.lstat(folder) { Ok(m) => m, Err(_) => return false }
+    if meta.kind != file.Kind.Dir { return false }
+    let name = match file_path(folder, ".rift-instance") { Ok(p) => p, Err(_) => return false }
+    if !absent(&name) && !owned(i) {
+        let current = config.BACKENDS[i].addr
+        new_address(i, PREVIOUS_ADDRESS[i])
+        let old = owned(i)
+        new_address(i, current)
+        if !old { return false }
+    }
+    bind_restored(i, folder).is_ok()
+}
+
+pub fn placement_version(i: usize) -> u64 { PLACEMENT_REVISION[i] }
+pub fn configured_owner(i: usize) -> &[u8] { &ENDPOINTS[i].home }
+
+// Never delete arbitrary configured folders. Rename an owned, offline
+// directory out of the installation path before releasing the name, so
+// asynchronous cleanup can never remove a later deployment.
+pub fn retire_source(i: usize, version: u64) -> bool {
+    if !owns(i) || !moving(i) || !world_offline(i) || !owned(i) || CLEAN_PENDING[i] ||
+        !config.equal(path.basename(&LIVE[i].directory), &LIVE[i].name) { return false }
+    let suffix = fmt.text(n = 56, ".rift-retired-{}", version)
+    CLEAN_NAME[i] = LIVE[i].directory
+    CLEAN_NAME[i].extend(suffix.bytes())
+    if !absent(&CLEAN_NAME[i]) || file.rename(&LIVE[i].directory, &CLEAN_NAME[i]).is_err() { return false }
+    withdraw_identity(i)
+    CLEAN_REMOVED[i] = false
+    CLEAN_PENDING[i] = true
+    true
+}
+
+async fn finish_retirement(i: usize) {
+    if !CLEAN_PENDING[i] { return }
+    CLEAN_REMOVED[i] = (await remove_tree(&CLEAN_NAME[i], true)).is_ok()
+    if !CLEAN_REMOVED[i] { record(i, "old world retained after move") }
+    CLEAN_PENDING[i] = false
+}
+
+pub fn retirement_result(i: usize) -> Option<bool> {
+    if CLEAN_PENDING[i] { None } else { Some(CLEAN_REMOVED[i]) }
+}
+
+pub fn install_placement(i: usize, who: &[u8], port: u16, route: usize, version: u64, active: bool, mode: u8) -> bool {
+    if version <= PLACEMENT_REVISION[i] { return true }
+    let addr = match selected_address(i, who, port) { Some(a) => a, None => return false }
+    if route == 0 && !local_launch(i) { return false }
+    let dev = owner_dev(i)
+    let stopped = paused(i)
+    let g = LIVE[i].group
+    if g.slots != 0 {
+        SERVERS[pause_slot(g)].dev = false
+        SERVERS[pause_slot(g)].paused = false
+    }
+    if owns(i) && route != 0 { withdraw_identity(i); request_stop(i, true) }
+    bus.drop_remote_login(i)
+    EXPORTED[i] = route == 0
+    REMOTE[i] = LOCAL
+    REMOTE[i].route = route
+    LIVE[i].place.owner = []
+    LIVE[i].place.owner.extend(who)
+    new_address(i, addr)
+    PLACEMENT_REVISION[i] = version
+    let s = &mut SERVERS[i]
+    s.active = route == 0 && active
+    s.disabled = mode & MOVE_DISABLED != 0
+    s.start = s.active && !s.disabled && mode & MOVE_START != 0
+    s.retry_at = 0
+    s.attempts = 0
+    if g.slots != 0 {
+        SERVERS[pause_slot(g)].dev = dev
+        SERVERS[pause_slot(g)].paused = stopped
+        SERVERS[g.first].scale_at = now_ms() + g.cooldown_ms as u64
+    }
+    if route != 0 { let _ = changed(i) }
+    true
+}
+
+pub fn save_placements() -> bool { STARTUP == 0 || persist(config.NONE, Change.Current) }
+
+// A reload always parses home addresses first. Overlay the committed
+// assignments only after checking that all configured homes are intact.
+fn stage_placements() -> Result<(), lua.Error> {
+    for i in 0..config.NBACKENDS {
+        if !same_topology(i) {
+            return Err(invalid("changing game host endpoints requires a restart", &config.BACKENDS[i].name))
+        }
+        if PLACEMENT_REVISION[i] == 0 { continue }
+        let addr = match config.address(&LIVE[i].address) { Some(a) => a, None => return Err(invalid("invalid assignment", "")) }
+        config.BACKENDS[i].addr = addr
+        config.BACKEND_HOSTS[i] = []
+        config.BACKEND_HOSTS[i].extend(&proxyproto.display(addr.ip))
+        NEXT[i].address = LIVE[i].address
+        NEXT[i].place.owner = LIVE[i].place.owner
+    }
+    Ok(())
+}
+
+pub fn verify_move(i: usize) -> bool {
+    moving(i) && PREVIOUS_ADDRESS[i].port != 0 && within_budget() && world_offline(i) && port_free(i) && owned(i)
+}

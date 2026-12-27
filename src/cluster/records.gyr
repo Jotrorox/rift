@@ -1,0 +1,97 @@
+// The operator trail is ordered by commit index. Keep only the sanitized
+// JSON records emitted by the admin server. No source, credentials, command
+// arguments or chat payloads are added here.
+use bus
+use bytes
+use encoding.json
+use str
+
+const AUDIT_RECORDS: usize = 1024
+const AUDIT_BYTES: usize = 256
+const AUDIT_BATCH: usize = 64
+const AUDIT_MAX_ID: u64 = 9223372036854775807
+static var EVENTS: [[u8; ..AUDIT_BYTES]; AUDIT_RECORDS] = [[]; AUDIT_RECORDS]
+static var EVENT_HEAD: usize = 0
+static var EVENT_COUNT: usize = 0
+
+// Logical allocation numbers survive restarts and are never reused in a
+// group. An acknowledgement must outlive both the visible audit window
+// and the short-lived shared request receipts.
+static var AUDITED: [u64; ALLOCATION_LIMIT + 1] = [0; ALLOCATION_LIMIT + 1]
+
+fn reset_audit_sequences() { AUDITED = [0; ALLOCATION_LIMIT + 1] }
+
+pub fn audit_matches(line: &[u8], actor: &[u8]) -> bool {
+    var nodes: [json.Node; 20] = [json.NODE; 20]
+    let value = match json.parse(line, &mut nodes) { Ok(v) => v, Err(_) => return false }
+    if !json.is_object(value) || !value.get("actor").is_string() || !value.get("action").is_string() { return false }
+    actor.len() == 0 || equal_bytes(value.get("actor").as_str().unwrap_or(""), actor)
+}
+
+fn retain_audit(line: &[u8]) -> Result<(), bytes.Error> {
+    let record = str.trim(line)
+    if record.len() > AUDIT_BYTES || !audit_matches(record, "") { return Err(bytes.Error.Tag) }
+    EVENTS[EVENT_HEAD].clear()
+    EVENTS[EVENT_HEAD].extend(record)
+    EVENT_COUNT = (EVENT_COUNT + 1).min(AUDIT_RECORDS)
+    EVENT_HEAD = (EVENT_HEAD + 1) % AUDIT_RECORDS
+    Ok(())
+}
+
+fn apply_audit(origin: usize, r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
+    let serial = r.read_u8()? as usize
+    let first = r.read_u64be()?
+    let count = r.read_u8()? as usize
+    if serial == 0 || count == 0 || count > AUDIT_BATCH || first == 0 ||
+        first > AUDIT_MAX_ID - count as u64 + 1 { return Err(bytes.Error.Length) }
+    if serial != SERIALS[origin] || first > AUDITED[serial] + 1 { return Ok(REFUSED_WRITE) }
+    for i in 0..count {
+        let line = bus.read_string(r)?
+        let id = first + i as u64
+        if id <= AUDITED[serial] { continue }
+        retain_audit(line)?
+        AUDITED[serial] = id
+    }
+    if !r.is_done() { return Err(bytes.Error.Length) }
+    Ok(APPLIED_WRITE)
+}
+
+fn audit_record(k: usize) -> &[u8] {
+    &EVENTS[(EVENT_HEAD + AUDIT_RECORDS - EVENT_COUNT + k) % AUDIT_RECORDS]
+}
+
+pub fn audit_json(out: &mut [u8; >..], actor: &[u8]) {
+    out.extend("{\"events\":[")
+    var comma = false
+    for i in 0..EVENT_COUNT {
+        let line = audit_record(i)
+        if actor.len() != 0 && !audit_matches(line, actor) { continue }
+        if comma { out.push(b',') }
+        comma = true
+        out.extend(line)
+    }
+    out.extend("]}")
+}
+
+fn audit_image(buf: &mut [u8; >..], portable: bool) {
+    put_number(buf, EVENT_COUNT as u64)
+    for i in 0..EVENT_COUNT { bus.put_string(buf, audit_record(i)) }
+    if portable { return }
+    for i in 1..ALLOCATION_LIMIT + 1 { put_number(buf, AUDITED[i]) }
+}
+
+fn restore_audit(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
+    let n = r.read_u64be()?
+    if n > AUDIT_RECORDS as u64 { return Err(bytes.Error.Length) }
+    EVENT_HEAD = 0
+    EVENT_COUNT = 0
+    for _ in 0..n as usize { retain_audit(bus.read_string(r)?)? }
+    reset_audit_sequences()
+    if portable { return Ok(()) }
+    for i in 1..ALLOCATION_LIMIT + 1 {
+        let id = r.read_u64be()?
+        if id > AUDIT_MAX_ID || i > LEDGER.len() && id != 0 { return Err(bytes.Error.Tag) }
+        AUDITED[i] = id
+    }
+    Ok(())
+}

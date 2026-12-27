@@ -23,7 +23,8 @@ local function settings()
 end
 local cfg = settings()
 cfg.backends.games = "{HOST}:{games.port}"
-cfg.network = {{bungeecord = true}}
+cfg.network = {{bungeecord = true, access = {{games = {{allow = {{"Carol"}}}}}}}}
+cfg.permissions = {{users = {{Alice = {{permissions = {{["rift.command.server.others"] = true}}}}}}}}
 cfg.translation = {{detect = false}}
 rift.command("who", {{run = function(p) return p.name end, suggest = "players"}})
 return cfg
@@ -46,6 +47,29 @@ def directory(record, alice, carol):
     # players on the other two proxy processes.
     alice.send(14, varint(52) + string("/who c"))
     assert alice.receive() == (15, varint(52) + bytes([5, 1, 1]) + string("Carol") + b"\0")
+
+
+def privileged_transfer(alice, bob, node):
+    def at(server):
+        return any(p["name"] == "Bob" and p["server"] == server for p in node.command("cluster players"))
+
+    alice.send(14, varint(53) + string("/server games b"))
+    assert alice.receive() == (15, varint(53) + bytes([14, 1, 1]) + string("Bob") + b"\0")
+    bob.command("server games")
+    bob.until("message", b"cannot join")
+    bob.probe("lobby")
+    alice.command("server games bOb")
+    alice.until("message", b"Sending Bob to games")
+    bob.joined("games")
+    bob.probe("games")
+    eventually(lambda: at("games"), "privileged remote transfer")
+    bob.command("server lobby")
+    bob.joined("lobby")
+    eventually(lambda: at("lobby"), "return from remote transfer")
+    # The exception must have ended on the receiving peer.
+    bob.command("server games")
+    bob.until("message", b"cannot join")
+    bob.probe("lobby")
 
 
 def forward(record, destination, same_server):
@@ -94,10 +118,16 @@ def check(binary):
             clients.append(client)
         for node in nodes:
             eventually(lambda: len(node.command("cluster players")) == 2, "remote player list")
+        # All three processes accepted their first player. Their public IDs
+        # identify different owners and survive exact JSON number conversion.
+        ids = [node.command("players")["players"][0]["connection_id"] for node in nodes]
+        assert all(0 < value < 2**53 for value in ids)
+        assert {value >> 45 for value in ids} == {1, 2, 3}
 
-        alice, _, carol = clients
+        alice, bob, carol = clients
         record = connection(lobby, "Alice")
         directory(record, alice, carol)
+        privileged_transfer(alice, bob, nodes[0])
         send(record, fields("ConnectOther", "cARoL", "games"))
         carol.joined("games")
         carol.probe("games")

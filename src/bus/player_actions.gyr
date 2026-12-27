@@ -1,0 +1,183 @@
+// An authorization decision is made on the request peer and the owning
+// peer checks the session and current backend again before posting a move.
+// Every move goes through the ordinary transfer hook and routing policy.
+use bytes
+use cluster
+use config
+use control
+use encoding.json
+use managed
+use network
+use players
+use presentation
+use str
+use str.utf8
+
+fn move_local(slot: usize, source: &[u8], to: usize) -> bool {
+    if slot >= players.limit() || !players.SLOTS[slot].joined { return false }
+    let at = players.SLOTS[slot].backend
+    if source.len() > 0 && !str.eq(source, server_name(at)) { return false }
+    network.allowed(slot, to) && players.move_to(slot, to)
+}
+
+pub fn receive_move(slot: usize, body: &[u8]) -> Result<bool, bytes.Error> {
+    var r = bytes.reader(body)
+    let source = read_string(&mut r)?
+    let name = read_string(&mut r)?
+    if !r.is_done() || source.len() > 32 { return Err(bytes.Error.Length) }
+    let to = match config.backend(name) { Some(i) => i, None => return Ok(false) }
+    Ok(move_local(slot, source, to))
+}
+
+fn transfer(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
+    let connect = str.eq(subject, "rift.network.connect")
+    let operator = str.eq(subject, "rift.control.transfer")
+    let group = connect && req.has("group")
+    if req.len() != 2 { return false }
+    let key = if operator { "backend" } else if group { "group" } else { "server" }
+    let server = req.get(key).as_str().unwrap_or("")
+    let to = match destination(server) { Some(i) => i, None => return false }
+    if group && !str.eq_ignore_case(server, &managed.group_name(to)) { return false }
+    if !control.available(to) { return false }
+    let target = req.get(if connect { "player" } else { "target" }).as_str().unwrap_or("")
+    let by_id = req.has("connection_id")
+    let id = req.get("connection_id").as_u64().unwrap_or(0)
+    if (by_id && id == 0) || (!by_id && (target.len() == 0 || target.len() > 36)) { return false }
+    let selected = if by_id { by_connection(id) } else { target_row(target) }
+    var source: &[u8] = ""
+    if connect && !p.players {
+        if !str.starts_with(&p.name, "server.") || p.name.len() <= 7 { return false }
+        source = &p.name[7..p.name.len()]
+        if selected.is_none() || !str.eq(source, &selected.unwrap().backend) { return false }
+    }
+    var ok = false
+    if let Some(row) = selected {
+        if row.peer == LOCAL { ok = move_local(row.index, source, to) } else {
+            var data: [u8; >..] = []
+            put_string(&mut data, source)
+            put_string(&mut data, server_name(to))
+            ok = cluster.action_at(row.index, "player.move", &data)
+        }
+    }
+    if !operator { audit(p, subject, ok, if by_id { req.get("connection_id").raw() } else { target }) }
+    boolean(out, ok)
+    true
+}
+
+static var COMPONENT_BUFFER: [u8; 32768] = [0; 32768]
+
+fn read_text(v: json.Value, rich: bool, optional: bool, out: &mut [u8; >..]) -> bool {
+    if optional && (!v.exists() || v.is_null()) { return true }
+    let text = if v.is_string() {
+        match v.text(&mut COMPONENT_BUFFER) { Some(s) => s, None => return false }
+    } else if rich && (v.is_object() || v.is_array()) { v.raw() } else { return false }
+    if text.len() == 0 { return optional }
+    if !utf8.valid(text) || text.len() > (if rich { 32768 } else { 2048 }) { return false }
+    out.extend(if rich { "json:" } else { "plain:" })
+    out.extend(text)
+    !rich || presentation.valid_component(out)
+}
+
+fn timing(req: json.Value, key: &[u8], fallback: u16) -> Option<u16> {
+    let v = req.get(key)
+    if !v.exists() || v.is_null() { return Some(fallback) }
+    let n = v.as_u64().unwrap_or(1201)
+    if n > 1200 { return None }
+    Some(n as u16)
+}
+
+// Hand off sources rather than pre-rendered packets. The actual owner
+// knows the current client language, play phase and protocol version.
+const CHAT: u8 = 0
+const BAR: u8 = 1
+const TITLE: u8 = 2
+const KICK: u8 = 3
+
+pub fn receive_text(slot: usize, body: &[u8]) -> Result<bool, bytes.Error> {
+    var r = bytes.reader(body)
+    let kind = r.read_u8()?
+    let scope = read_string(&mut r)?
+    let text = read_string(&mut r)?
+    if text.len() > 32773 || (text.len() == 0 && kind != TITLE) || scope.len() > 32 { return Err(bytes.Error.Length) }
+    if slot >= players.limit() || !players.SLOTS[slot].joined { return Ok(false) }
+    if scope.len() > 0 {
+        let filter = match config.backend(scope) { Some(i) => i, None => return Ok(false) }
+        if !in_scope(players.SLOTS[slot].backend, filter) { return Ok(false) }
+    }
+    if kind == TITLE {
+        let sub = read_string(&mut r)?
+        let a = r.read_u16be()? as i32
+        let b = r.read_u16be()? as i32
+        let c = r.read_u16be()? as i32
+        if !r.is_done() || sub.len() > 32773 || text.len() + sub.len() == 0 { return Err(bytes.Error.Length) }
+        return Ok(presentation.title(slot, text, sub, a * 50, b * 50, c * 50))
+    }
+    if !r.is_done() { return Err(bytes.Error.Length) }
+    match kind {
+        CHAT | KICK => Ok(players.component(slot, text, kind == KICK)),
+        BAR => Ok(presentation.action_bar(slot, text)),
+        _ => Err(bytes.Error.Tag),
+    }
+}
+
+fn present(row: &Online, data: &[u8]) -> bool {
+    if row.peer == LOCAL { receive_text(row.index, data).unwrap_or(false) } else {
+        cluster.action_at(row.index, "player.present", data)
+    }
+}
+
+fn message(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
+    let rich = str.ends_with(subject, "-json")
+    let op = if rich { &subject[13..subject.len() - 5] } else { &subject[13..subject.len()] }
+    let broadcast = str.eq(op, "broadcast")
+    let kind = match op { "title" => TITLE, "action-bar" => BAR, "kick" => KICK, _ => CHAT }
+    let target = req.get("target").as_str().unwrap_or("")
+    let id = req.get("connection_id").as_u64().unwrap_or(0)
+    var scope = config.NONE
+    if broadcast {
+        if !known(req, &["text", "server"]) { return false }
+        scope = match server_filter(req) { Some(i) => i, None => return false }
+    } else {
+        if req.has("connection_id") {
+            if id == 0 || req.has("target") { return false }
+        } else if target.len() == 0 || target.len() > 36 || str.eq(target, "ALL") { return false }
+        if kind == TITLE {
+            if !known(req, &["target", "connection_id", "title", "subtitle", "fade_in", "stay", "fade_out"]) { return false }
+        } else if req.len() != 2 { return false }
+    }
+    let field = if kind == TITLE { "title" } else if kind == KICK { "reason" } else { "text" }
+    var text: [u8; >..] = []
+    if !read_text(req.get(field), rich, kind == TITLE, &mut text) { return false }
+    var data: [u8; >..] = []
+    data.push(kind)
+    put_string(&mut data, server_name(scope))
+    put_string(&mut data, &text)
+    if kind == TITLE {
+        var sub: [u8; >..] = []
+        if !read_text(req.get("subtitle"), rich, true, &mut sub) || text.len() + sub.len() == 0 { return false }
+        put_string(&mut data, &sub)
+        let keys: [&[u8]; 3] = ["fade_in", "stay", "fade_out"]
+        let defaults: [u16; 3] = [10, 70, 20]
+        for i in 0..3 {
+            let ticks = match timing(req, keys[i], defaults[i]) { Some(v) => v, None => return false }
+            data.push((ticks >> 8) as u8)
+            data.push(ticks as u8)
+        }
+    }
+    if broadcast {
+        var n: u32 = 0
+        for i in 0..players.limit() + cluster.count() {
+            if let Some(row) = online_row(i) {
+                if in_server(&row.backend, scope) && present(&row, &data) { n += 1 }
+            }
+        }
+        audit(p, subject, true, server_name(scope))
+        str.push_u32(out, n)
+        return true
+    }
+    let selected = if id != 0 { by_connection(id) } else { target_row(target) }
+    let ok = match selected { Some(row) => present(&row, &data), None => false }
+    audit(p, subject, ok, if id == 0 { target } else { req.get("connection_id").raw() })
+    boolean(out, ok)
+    true
+}

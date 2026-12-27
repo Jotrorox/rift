@@ -20,6 +20,7 @@ type Text = [u8; ..MAX_TEXT]
 const CONFIG: u8 = 0
 const STORE: u8 = 1
 const IMPORT: u8 = 2
+const PLUGIN: u8 = 3
 
 const PERM: u8 = 0
 const PARENT: u8 = 1
@@ -57,6 +58,7 @@ struct Node {
     ctx: Context,
     exp: u64,
     source: u8,
+    plugin: Name,
 }
 
 struct Track { name: Name, groups: [Name; ..64], source: u8 }
@@ -68,15 +70,20 @@ struct Access {
     allow: [Name; ..32],
     deny: [Name; ..32],
 }
+const EVENT_BYTES: usize = 12288
 struct Change {
     revision: u64,
     time: u64,
     actor: Name,
     line: [u8; ..1024],
+    reason: Text,
+    event: [u8; ..EVENT_BYTES],
 }
+const NO_CHANGE: Change = Change { revision: 0, time: 0, actor: [], line: [], reason: [], event: [] }
 
 struct State {
     path: [u8; ..1024],
+    limits: Limits,
     // Fingerprint of the last successfully read or committed backing image.
     loaded: bool,
     backing: [u8; 32],
@@ -94,7 +101,7 @@ struct State {
     revision: u64,
 }
 
-const EMPTY: State = State { path: [], loaded: false, backing: [0; 32], replicated: false, baseline: [0; 32],
+const EMPTY: State = State { path: [], limits: EMPTY_LIMITS, loaded: false, backing: [0; 32], replicated: false, baseline: [0; 32],
     groups: [], users: [], names: BLANK_INDEX, ids: BLANK_INDEX,
     nodes: [], tracks: [], access: [], report_contexts: [], log: [], revision: 0 }
 static var STATES: [State; 2] = [EMPTY; 2]
@@ -106,6 +113,7 @@ fn now() -> u64 { clock.realtime_ns() / 1000000000 }
 
 fn fresh(s: &mut State) {
     s.path.clear()
+    s.limits = DEFAULT_LIMITS
     s.loaded = false
     s.backing = [0; 32]
     s.replicated = false
@@ -127,6 +135,7 @@ fn fresh(s: &mut State) {
 
 fn copy_state(dst: &mut State, src: &State) {
     dst.path = src.path
+    dst.limits = src.limits
     dst.loaded = src.loaded
     dst.backing = src.backing
     dst.replicated = src.replicated
@@ -191,7 +200,7 @@ fn lower_text(s: &[u8]) -> Text {
     text
 }
 
-fn valid_node(key: &[u8]) -> bool {
+pub fn valid_node(key: &[u8]) -> bool {
     if key.len() == 0 || key.len() > MAX_TEXT { return false }
     var segment = false
     for i, c in key {
@@ -244,7 +253,7 @@ fn ensure_group(s: &mut State, name: &[u8], source: u8) -> usize {
 }
 
 fn node(owner: usize, kind: u8, source: u8) -> Node {
-    Node { owner: owner, kind: kind, key: [], allow: true, priority: 0, text: [], ctx: GLOBAL, exp: 0, source: source }
+    Node { owner: owner, kind: kind, key: [], allow: true, priority: 0, text: [], ctx: GLOBAL, exp: 0, source: source, plugin: [] }
 }
 
 fn node_index(s: &State, n: &Node) -> usize {

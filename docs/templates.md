@@ -56,6 +56,14 @@ Rift performs a shallow fetch in a private directory. It exports ordinary files 
 
 A successful sync replaces the entire checkout under `template_storage/NAME`. Edit the repository itself. Failed fetches keep the last published tree. Rift refuses to replace an unrecognized directory. Retain the ownership marker when moving or restoring data, and keep the configured absolute checkout path unchanged.
 
+With [distributed configuration](cluster-configuration.md), the leader
+fetches Git sources for the group. Install Git and configure credentials
+on each serving peer that can become leader. Other members install the
+committed files under their own `template_storage` paths. A peer can
+catch up after a restart without access to the repository. See
+[publishing templates](shared-data.md#publishing-templates) for size
+limits and concurrent changes.
+
 ## Choose a server jar
 
 Use one of `server_jar = "assets/server.jar"` for a file or `software = { ... }` for a download. The default launcher runs `java -Xms1024M -Xmx1024M -jar server.jar nogui`. A managed server's `memory_mb` changes both heap sizes.
@@ -95,7 +103,18 @@ Poll `templates` or `GET /api/templates` until `job` becomes `idle`, then check 
 - A running [Lua hook](lua.md#runtime-api) can call `rift.servers.sync("network")` or `rift.servers.download("hub", true)`. The optional boolean requests a refresh.
 - [Messaging](messaging.md) offers `rift.control.templates`, `rift.control.sync` and `rift.control.download`. A successful mutation returns whether Rift accepted the job.
 
-Each [game host](managed-peers.md) maintains its own checkouts and cache. Run the commands on every host that prepares instances. Pin commits and jars to use identical inputs everywhere. Changing a Git or software definition requires restarting Rift. Existing persistent worlds retain their files. New instances and the next ephemeral run use the updated assets.
+Each [game host](managed-peers.md) maintains its own software cache. Run
+downloads on each host that prepares instances. With
+`cluster.configuration = true`, one Git sync publishes the checkout to
+all serving peers. Otherwise sync each host independently. Pin commits
+and jars to use identical inputs everywhere.
+
+Reload compatible Git and software changes when the installer is idle.
+Changing a Git ref leaves the previous files in place and marks the
+checkout as unsynced until the new selection is fetched. A running
+server keeps its directory. Moving that directory requires a restart.
+Existing persistent worlds retain their files. New instances and the
+next ephemeral run use the updated assets.
 
 ## Generated settings
 

@@ -3,6 +3,7 @@
 // message IDs use zero as a sentinel. Pages come from BSS on first use and
 // then from a free list. The pool bounds all subscribers' memory together.
 use bytes
+use config
 use exec.event
 use mem
 use os.sys
@@ -11,7 +12,7 @@ const PAGE_SIZE: usize = 2048
 const PAGES: usize = 8192
 const MESSAGES: usize = 2048
 const SUBSCRIPTIONS: usize = 256
-pub const PEERS: usize = 8
+pub const PEERS: usize = config.CLUSTER_MEMBERS - 1
 
 struct Page { bytes: [u8; PAGE_SIZE], next: usize }
 static var DATA: [Page; PAGES + 1] = [Page { bytes: [0; PAGE_SIZE], next: 0 }; PAGES + 1]

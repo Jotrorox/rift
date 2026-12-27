@@ -1,0 +1,286 @@
+// Read-only management views share the production compiler and resolver.
+// A node id is stable across reloads, edits to other slots and reindexing.
+use config
+use fmt
+use players
+use str
+
+fn slot_id(n: &Node, out: &mut [u8; >..]) {
+    out.extend(kind_name(n.kind))
+    out.push(b':')
+    for c in storage_key(n) {
+        if c == b'%' { out.extend("%25") } else if c == b'@' { out.extend("%40") } else { out.push(c) }
+    }
+    if n.ctx.count != 0 {
+        out.push(b'@')
+        for c in n.ctx.text {
+            if c == b' ' { out.push(b';') } else if c == b'%' { out.extend("%25") } else if c == b';' { out.extend("%3B") } else { out.push(c) }
+        }
+    }
+}
+
+fn identified(n: &Node, out: &mut [u8; >..]) {
+    var id: [u8; >..] = []
+    slot_id(n, &mut id)
+    out.extend("\"id\":")
+    quote(out, &id)
+    out.extend(",\"node\":")
+    write_node(n, out)
+}
+
+fn own_nodes(s: &State, owner: usize, out: &mut [u8; >..]) {
+    var cursor = first(owner)
+    out.extend(",\"nodes\":[")
+    var comma = false
+    while cursor != 0 {
+        if comma { out.push(b',') }
+        comma = true
+        out.push(b'{')
+        identified(&s.nodes[cursor - 1], out)
+        out.push(b'}')
+        cursor = NEXT[cursor - 1] as usize
+    }
+    out.push(b']')
+}
+
+fn search_json(o: &Options, out: &mut [u8; >..]) {
+    let s = current()
+    out.extend("{\"holders\":[")
+    var count: usize = 0
+    var more = false
+    for i in 0..s.nodes.len() {
+        let n = &s.nodes[i]
+        if !matches_node(&o.search, n) || (o.exact.len() != 0 && !equal(&o.exact, &storage_key(n))) { continue }
+        if count == o.limit { more = true; break }
+        if count > 0 { out.push(b',') }
+        count += 1
+        out.extend("{\"subject\":")
+        subject_json(s, n.owner, out)
+        out.extend(",\"name\":")
+        quote(out, label(s, n.owner))
+        out.push(b',')
+        identified(n, out)
+        out.push(b'}')
+    }
+    fmt.push(out, "],\"truncated\":{}}}", more)
+}
+
+fn active_context(name: &[u8]) -> Option<Context> {
+    if let Some(slot) = players.find(name) {
+        let p = &players.SLOTS[slot]
+        if p.joined && p.backend < config.NBACKENDS { return player_context(name, &config.BACKENDS[p.backend].name) }
+    }
+    Some(GLOBAL)
+}
+
+fn positive_parent(s: &State, owner: usize, key: &[u8]) -> bool {
+    var cursor = first(owner)
+    while cursor != 0 {
+        let n = &s.nodes[cursor - 1]
+        if n.kind == PARENT && n.allow && equal(&n.key, key) { return true }
+        cursor = NEXT[cursor - 1] as usize
+    }
+    false
+}
+
+fn user_label(s: &State, i: usize, out: &mut [u8; >..]) {
+    let u = &s.users[i]
+    out.extend("{\"uuid\":")
+    quote(out, &u.uuid)
+    out.extend(",\"name\":")
+    quote(out, &u.name)
+    let target = subject_key(s, GROUPS + i)
+    let online = match players.find(target) { Some(slot) => players.SLOTS[slot].joined, None => false }
+    fmt.push(out, ",\"online\":{}", online)
+}
+
+fn list_users(s: &State, o: &Options, out: &mut [u8; >..]) {
+    // Keep only the first requested page, sorted by name and then UUID.
+    var indices: [usize; ..1000] = []
+    var more = false
+    for i in 0..s.users.len() {
+        let u = &s.users[i]
+        if o.query.len() != 0 && !str.contains(&lower_text(&u.name), &o.query) && !str.starts_with(&u.uuid, &o.query) { continue }
+        if o.group.len() != 0 && !positive_parent(s, GROUPS + i, &o.group) { continue }
+        let name = lower_text(label(s, GROUPS + i))
+        var lo: usize = 0
+        var hi = indices.len()
+        while lo < hi {
+            let at = (lo + hi) / 2
+            let key = lower_text(label(s, GROUPS + indices[at]))
+            if str.less(&key, &name) { lo = at + 1 } else { hi = at }
+        }
+        if indices.len() == o.limit {
+            more = true
+            if lo >= o.limit { continue }
+            let _ = indices.pop()
+        }
+        var k = indices.len()
+        indices.push(i)
+        while k > lo { indices[k] = indices[k - 1]; k -= 1 }
+        indices[k] = i
+    }
+    out.extend("{\"users\":[")
+    for pos, i in indices {
+        if pos != 0 { out.push(b',') }
+        user_label(s, i, out)
+        out.extend(",\"groups\":[")
+        var cursor = first(GROUPS + i)
+        var comma = false
+        while cursor != 0 {
+            let n = &s.nodes[cursor - 1]
+            cursor = NEXT[cursor - 1] as usize
+            if n.kind != PARENT || n.ctx.count != 0 || !n.allow { continue }
+            if comma { out.push(b',') }
+            comma = true
+            quote(out, &n.key)
+        }
+        out.extend("]}")
+    }
+    fmt.push(out, "],\"truncated\":{}}}", more)
+}
+
+fn member_tracks(s: &State, owner: usize, out: &mut [u8; >..]) {
+    out.extend(",\"tracks\":[")
+    var comma = false
+    for i in 0..s.tracks.len() {
+        let t = &s.tracks[i]
+        for j in 0..t.groups.len() {
+            if owner < GROUPS {
+                if !equal(&s.groups[owner].name, &t.groups[j]) { continue }
+            } else if !positive_parent(s, owner, &t.groups[j]) { continue }
+            if comma { out.push(b',') }
+            comma = true
+            quote(out, &t.name)
+            break
+        }
+    }
+    out.push(b']')
+}
+
+fn group_label(g: &Group, out: &mut [u8; >..]) {
+    out.extend("{\"name\":")
+    quote(out, &g.name)
+    fmt.push(out, ",\"weight\":{},\"display_name\":", g.weight)
+    if g.display.len() == 0 { out.extend("null") } else { quote(out, &g.display) }
+}
+
+fn list_groups(s: &State, out: &mut [u8; >..]) {
+    fmt.push(out, "{{\"revision\":{},\"groups\":[", s.revision)
+    for i in 0..s.groups.len() {
+        if i > 0 { out.push(b',') }
+        group_label(&s.groups[i], out)
+        out.extend(",\"parents\":[")
+        var count: usize = 0
+        var comma = false
+        var cursor = first(i)
+        while cursor != 0 {
+            let n = &s.nodes[cursor - 1]
+            cursor = NEXT[cursor - 1] as usize
+            count += 1
+            if n.kind != PARENT { continue }
+            if comma { out.push(b',') }
+            comma = true
+            write_node(n, out)
+        }
+        fmt.push(out, "],\"nodes\":{}", count)
+        member_tracks(s, i, out)
+        out.push(b'}')
+    }
+    out.extend("]}")
+}
+
+fn track_resource(s: &State, name: &[u8], out: &mut [u8; >..]) -> u16 {
+    let one = name.len() != 0
+    if !one { fmt.push(out, "{{\"revision\":{},\"tracks\":[", s.revision) }
+    for i in 0..s.tracks.len() {
+        let t = &s.tracks[i]
+        if one && !str.eq_ignore_case(name, &t.name) { continue }
+        if !one && i > 0 { out.push(b',') }
+        out.extend("{\"name\":")
+        quote(out, &t.name)
+        out.extend(",\"groups\":")
+        track_json(t, out)
+        out.push(b'}')
+        if one { return 200 }
+    }
+    if one { return 404 }
+    out.extend("]}")
+    200
+}
+
+fn compiled_view(s: &State, name: &[u8], query: &[u8], out: &mut [u8; >..]) -> u16 {
+    var ctx = GLOBAL
+    if query.len() == 0 {
+        ctx = match active_context(name) { Some(c) => c, None => return 400 }
+    } else if !query_context(query, &mut ctx) { return 400 }
+    var subject: [u8; >..] = []
+    if !compiled(name, &mut subject) { return 404 }
+    out.extend("{\"subject\":")
+    out.extend(&subject)
+    out.extend(",\"contexts\":")
+    write_contexts(out, &ctx)
+    out.extend(",\"contexts_from\":")
+    quote(out, if query.len() == 0 { "proxy" } else { "query" })
+    out.extend(",\"meta\":")
+    meta_view(s, &ctx, out)
+    out.extend(",\"groups\":[")
+    var comma = false
+    var included: [bool; GROUPS] = [false; GROUPS]
+    for i in 0..SCRATCH.entries.len() {
+        let e = &SCRATCH.entries[i]
+        if e.index != NO || !subset(&e.ctx, &ctx) || included[e.owner] { continue }
+        if comma { out.push(b',') }
+        comma = true
+        included[e.owner] = true
+        quote(out, &s.groups[e.owner].name)
+    }
+    out.extend("]}")
+    200
+}
+
+fn subject_resource(p: &Resource, query: &[u8], options: &Options, out: &mut [u8; >..]) -> u16 {
+    let s = current()
+    if equal(&p.collection, "tracks") {
+        if p.action.len() != 0 { return 404 }
+        return track_resource(s, &p.id, out)
+    }
+    let users = equal(&p.collection, "users")
+    if p.id.len() == 0 {
+        if users { list_users(s, options, out) } else { list_groups(s, out) }
+        return 200
+    }
+    if users && equal(&p.action, "compiled") { return compiled_view(s, &p.id, query, out) }
+    let owner = if users { user(s, &p.id) } else { group(s, &p.id) }
+    if owner == NO { return 404 }
+    if equal(&p.action, "nodes") {
+        if p.slot.len() != 0 {
+            let index = locate_node(s, owner, &p.slot)
+            if index == NO { return 404 }
+            out.push(b'{')
+            identified(&s.nodes[index], out)
+            out.push(b'}')
+            return 200
+        }
+        out.extend("{\"subject\":")
+        subject_json(s, owner, out)
+    } else if p.action.len() != 0 { return 404 } else {
+        if users {
+            let index = owner - GROUPS
+            let ctx = match active_context(&p.id) { Some(v) => v, None => return 400 }
+            if !compile_subject(s, owner, now()) { return 409 }
+            user_label(s, index, out)
+            out.extend(",\"contexts\":")
+            write_contexts(out, &ctx)
+            out.extend(",\"primary_group\":")
+            let primary = &s.users[index].primary
+            if primary.len() == 0 { out.extend("null") } else { quote(out, primary) }
+            out.extend(",\"effective_primary_group\":")
+            quote(out, &s.groups[PRIMARY].name)
+        } else { group_label(&s.groups[owner], out) }
+        member_tracks(s, owner, out)
+    }
+    own_nodes(s, owner, out)
+    fmt.push(out, ",\"revision\":{}}}", s.revision)
+    200
+}

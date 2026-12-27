@@ -1,4 +1,5 @@
 use fmt
+use logger
 use players
 use str
 
@@ -125,7 +126,7 @@ fn bind_identity(s: &mut State, name: &[u8], id: [u8; ..32], by_id: usize, by_na
     if by_name != NO && by_name != owner {
         if s.users[by_name - GROUPS].uuid.len() == 0 {
             if !merge_alias(s, by_name, owner) {
-                fmt.eprintln("rift: conflicting permission grants on '{}' and UUID '{}'", name, &id)
+                logger.warn(fmt.text(n = 1024, "conflicting permission grants on '{}' and UUID '{}'", name, &id).bytes())
                 return false
             }
             owner = remove_alias(s, by_name, owner)

@@ -1,0 +1,326 @@
+// The leader commits a folder in bounded pieces followed by one publish
+// command. Partial trees are never visible to file readers or installers.
+// A snapshot taken mid-upload contains the staged prefix and its token.
+use bus
+use bytes
+use control
+use crypto.sha256
+use fmt
+use logger
+use hal.timer
+use managed
+use mem
+use os.clock
+use os.path
+use os.sys
+
+const TREE_BYTES: usize = 256 * 1024 * 1024
+const TREE_BLOCK: usize = 512 * 1024
+const TREE_COUNT: usize = 1024
+struct Folder {
+    name: [u8; ..255], start: usize, len: usize, revision: u64,
+    installed: u64, retry: u64,
+}
+const NO_FOLDER: Folder = Folder { name: [], start: 0, len: 0, revision: 0, installed: 0, retry: 0 }
+static var TREES: [Folder; TREE_COUNT] = [NO_FOLDER; TREE_COUNT]
+// Bounded pages keep each allocation within Gyr's array length limit.
+// The final pages are reserved for the in-flight, unpublished prefix.
+const TREE_PAGES: usize = (TREE_BYTES + managed.TREE_LIMIT) / TREE_BLOCK
+static var TREE_DATA: [[u8; TREE_BLOCK]; TREE_PAGES] = [[0; TREE_BLOCK]; TREE_PAGES]
+static var TREE_USED: usize = 0
+static var FOLDERS: usize = 0
+static var PARTIAL: usize = 0
+static var UPLOAD: u64 = 0
+static var SENDING: u64 = 0
+static var APPLYING: [u8; ..255] = []
+
+fn tree_index(name: &[u8]) -> usize {
+    for i in 0..FOLDERS { if equal_bytes(name, &TREES[i].name) { return i } }
+    FOLDERS
+}
+
+pub fn template_revision(name: &[u8]) -> u64 {
+    let i = tree_index(name)
+    if i == FOLDERS { return 0 }
+    TREES[i].revision
+}
+
+pub fn template_ready(name: &[u8]) -> bool {
+    let i = tree_index(name)
+    i == FOLDERS || TREES[i].installed == TREES[i].revision
+}
+
+pub fn templates_ready() -> bool {
+    if is_witness() { return true }
+    for i in 0..FOLDERS { if TREES[i].installed == 0 { return false } }
+    true
+}
+
+fn read_tree(start: usize, n: usize, buf: &mut [u8; >..]) {
+    var pos = start
+    while pos < start + n {
+        let offset = pos % TREE_BLOCK
+        let len = (start + n - pos).min(TREE_BLOCK - offset)
+        buf.extend(&TREE_DATA[pos / TREE_BLOCK][offset..offset + len])
+        pos += len
+    }
+}
+
+fn write_tree(start: usize, data: &[u8]) {
+    for k, b in data {
+        let pos = start + k
+        TREE_DATA[pos / TREE_BLOCK][pos % TREE_BLOCK] = b
+    }
+}
+
+fn publish_folder(i: usize, name: &[u8], data: &[u8], revision: u64, local: bool) {
+    if i < FOLDERS {
+        let start = TREES[i].start
+        let removed = TREES[i].len
+        for j in start + removed..TREE_USED {
+            TREE_DATA[(j - removed) / TREE_BLOCK][(j - removed) % TREE_BLOCK] = TREE_DATA[j / TREE_BLOCK][j % TREE_BLOCK]
+        }
+        for j in 0..FOLDERS { if TREES[j].start > start { TREES[j].start -= removed } }
+        TREE_USED -= removed
+    } else { FOLDERS += 1 }
+    TREES[i] = NO_FOLDER
+    TREES[i].name.extend(name)
+    TREES[i].start = TREE_USED
+    TREES[i].len = data.len()
+    TREES[i].revision = revision
+    if local { TREES[i].installed = revision }
+    write_tree(TREE_USED, data)
+    TREE_USED += data.len()
+}
+
+fn template_part(r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
+    let token = r.read_u64be()?
+    let offset = r.read_u64be()?
+    let part = r.rest()
+    if token == 0 || part.len() == 0 || part.len() > TREE_BLOCK { return Err(bytes.Error.Length) }
+    if offset == 0 { UPLOAD = token; PARTIAL = 0 }
+    if UPLOAD != token || offset != PARTIAL as u64 || part.len() > managed.TREE_LIMIT - PARTIAL {
+        return Ok(REFUSED_WRITE)
+    }
+    write_tree(TREE_BYTES + PARTIAL, part)
+    PARTIAL += part.len()
+    Ok(APPLIED_WRITE)
+}
+
+fn template_install(origin: usize, r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
+    let token = r.read_u64be()?
+    let base = r.read_u64be()?
+    let name = bus.read_string(r)?
+    let hash = r.read_bytes(32)?
+    if token == 0 || !managed.valid_template_name(name) || !r.is_done() { return Err(bytes.Error.Tag) }
+    if token != UPLOAD { return Ok(REFUSED_WRITE) }
+    UPLOAD = 0
+    let i = tree_index(name)
+    let old = if i < FOLDERS { TREES[i].len } else { 0 }
+    var assembled: [u8; >..] = []
+    read_tree(TREE_BYTES, PARTIAL, &mut assembled)
+    let valid = i != TREE_COUNT && base == template_revision(name) &&
+        TREE_USED - old + PARTIAL <= TREE_BYTES && equal_bytes(&sha256.digest_of(&assembled), hash) &&
+        managed.check_template(&assembled).is_ok()
+    if valid {
+        publish_folder(i, name, &assembled, base + 1, origin == LIVE.id && SENDING == token)
+    }
+    PARTIAL = 0
+    Ok(if valid { APPLIED_WRITE } else { REFUSED_WRITE })
+}
+
+fn template_image(buf: &mut [u8; >..], portable: bool) {
+    put_number(buf, FOLDERS as u64)
+    for i in 0..FOLDERS {
+        let tree = &TREES[i]
+        bus.put_string(buf, &tree.name)
+        put_number(buf, tree.revision)
+        put_number(buf, tree.len as u64)
+        read_tree(tree.start, tree.len, buf)
+    }
+    if portable {
+        put_number(buf, 0)
+        put_number(buf, 0)
+    } else {
+        put_number(buf, UPLOAD)
+        put_number(buf, PARTIAL as u64)
+        read_tree(TREE_BYTES, PARTIAL, buf)
+    }
+}
+
+fn restore_templates(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
+    let count = r.read_u64be()?
+    if count > TREE_COUNT as u64 { return Err(bytes.Error.Length) }
+    TREE_USED = 0
+    FOLDERS = 0
+    for i in 0..count as usize {
+        let name = bus.read_string(r)?
+        let rev = r.read_u64be()?
+        let n = r.read_u64be()?
+        if !managed.valid_template_name(name) || tree_index(name) != i || rev == 0 || rev == 0xffffffffffffffff ||
+            n > managed.TREE_LIMIT as u64 || n > (TREE_BYTES - TREE_USED) as u64 { return Err(bytes.Error.Length) }
+        let data = r.read_bytes(n as usize)?
+        managed.check_template(data)?
+        publish_folder(i, name, data, rev, false)
+    }
+    UPLOAD = r.read_u64be()?
+    let staged = r.read_u64be()?
+    if staged > managed.TREE_LIMIT as u64 || (staged == 0) != (UPLOAD == 0) || portable && staged != 0 {
+        return Err(bytes.Error.Length)
+    }
+    PARTIAL = staged as usize
+    write_tree(TREE_BYTES, r.read_bytes(PARTIAL)?)
+    Ok(())
+}
+
+async fn publish_tree(source: &[u8], name: &[u8], token: u64,
+    image: &mut mem.Buffer<u8>, command: &mut mem.Buffer<u8>) -> bool {
+    let base = template_revision(name)
+    if (await managed.capture_template(source, image)).is_err() { return false }
+    let hash = sha256.digest_of(mem.values(image))
+    var header: [u8; 17] = [0; 17]
+    header[0] = TEMPLATE_PART
+    bytes.set_u64be(&mut header, 1, token)
+    var offset: usize = 0
+    while offset < mem.len(image) {
+        bytes.set_u64be(&mut header, 9, offset as u64)
+        let end = (offset + TREE_BLOCK).min(mem.len(image))
+        mem.clear(command)
+        if mem.try_extend(command, &header).is_err() || mem.try_extend(command, &mem.values(image)[offset..end]).is_err() { return false }
+        if (await write_data(mem.values(command))).status != ACCEPTED_WRITE { return false }
+        offset = end
+    }
+    var publish: [u8; ..306] = []
+    header[0] = TEMPLATE_INSTALL
+    bytes.set_u64be(&mut header, 9, base)
+    publish.extend(&header)
+    publish.push(0)
+    publish.push(name.len() as u8)
+    publish.extend(name)
+    publish.extend(&hash)
+    (await write_data(&publish)).status == ACCEPTED_WRITE
+}
+
+pub async fn publish_template(source: &[u8]) -> bool {
+    if !distributed() { return true }
+    let name = path.basename(source)
+    if SENDING != 0 || !recent_quorum() || !managed.valid_template_name(name) ||
+        !template_ready(name) || equal_bytes(name, &APPLYING) { return false }
+    var random: [u8; 8] = [0; 8]
+    sys.random(&mut random)
+    SENDING = bytes.get_u64be(&random, 0).max(1)
+    var image = mem.empty<u8>()
+    var command = mem.empty<u8>()
+    let ok = await publish_tree(source, name, SENDING, &mut image, &mut command)
+    let _ = mem.release(command)
+    let _ = mem.release(image)
+    SENDING = 0
+    ok
+}
+
+// One installer per peer. Match the response to the request, then wait
+// for that committed revision locally. An unrelated file manager change
+// must not complete a Git sync. Keep the last response for reconnections.
+struct TemplateFetch { term: u64, name: [u8; ..255], token: [u8; 16], done: bool, revision: u64 }
+const NO_FETCH: TemplateFetch = TemplateFetch { term: 0, name: [], token: [0; 16], done: false, revision: 0 }
+static var FETCH_REQUESTS: [TemplateFetch; bus.PEERS] = [NO_FETCH; bus.PEERS]
+static var FETCH_TOKEN: [u8; 16] = [0; 16]
+static var FETCH_TERM: u64 = 0
+static var FETCH_REVISION: u64 = 0
+static var FETCH_RETRY: u64 = 0
+
+pub fn request_template(name: &[u8]) -> bool {
+    if !distributed() || !recent_quorum() || LEADER == LIVE.id || witness(LEADER) { return false }
+    FETCH_TERM = TERM
+    FETCH_REVISION = 0
+    FETCH_RETRY = clock.monotonic_us() + 2000000
+    sys.random(&mut FETCH_TOKEN)
+    bus.send_action(route_index(LEADER), "template.sync", name, &FETCH_TOKEN)
+}
+
+pub fn waiting_for_template(name: &[u8]) -> bool {
+    if FETCH_TERM == 0 || FETCH_TERM != TERM { return false }
+    if FETCH_REVISION == 0 && clock.monotonic_us() >= FETCH_RETRY && recent_quorum() {
+        FETCH_RETRY = clock.monotonic_us() + 2000000
+        let _ = bus.send_action(route_index(LEADER), "template.sync", name, &FETCH_TOKEN)
+    }
+    true
+}
+
+pub fn fetched_template(name: &[u8]) -> bool {
+    FETCH_REVISION != 0 && template_revision(name) >= FETCH_REVISION && template_ready(name)
+}
+
+fn template_result(peer: usize, token: &[u8], data: &[u8]) -> bool {
+    if LIVE.members[peer].id != LEADER || FETCH_TERM != TERM || data.len() != 8 || !equal_bytes(token, &FETCH_TOKEN) { return false }
+    FETCH_REVISION = bytes.get_u64be(data, 0)
+    if FETCH_REVISION == 0 { FETCH_TERM = 0 }
+    true
+}
+
+fn reply_template(peer: usize, request: &TemplateFetch) -> bool {
+    var data: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut data, 0, request.revision)
+    bus.send_action(peer, "template.result", &request.token, &data)
+}
+
+fn sync_template(peer: usize, name: &[u8], token: &[u8]) -> bool {
+    if !distributed() || !active_leader() || is_witness() || !serving_peer(peer) ||
+        !managed.valid_template_name(name) || token.len() != 16 { return false }
+    let request = &mut FETCH_REQUESTS[peer]
+    if request.term == TERM && equal_bytes(&request.token, token) {
+        return equal_bytes(&request.name, name) && (!request.done || reply_template(peer, request))
+    }
+    request.term = TERM
+    request.name.clear()
+    request.name.extend(name)
+    for i in 0..16 { request.token[i] = token[i] }
+    request.revision = 0
+    request.done = !managed.queue_source_sync(name)
+    !request.done || reply_template(peer, request)
+}
+
+pub fn finished_template_sync(name: &[u8], ok: bool) {
+    if LEADER != LIVE.id { return }
+    for peer in 0..LIVE.members.len() {
+        let request = &mut FETCH_REQUESTS[peer]
+        if request.term != TERM || request.done || !equal_bytes(&request.name, name) { continue }
+        request.done = true
+        request.revision = if ok { template_revision(name) } else { 0 }
+        let _ = reply_template(peer, request)
+    }
+}
+
+// Never borrow the moving packed image while local filesystem operations
+// yield. A newer revision can commit while this one is being installed.
+async fn materialize(i: usize) {
+    let folder = TREES[i]
+    var data: [u8; >..] = []
+    read_tree(folder.start, folder.len, &mut data)
+    APPLYING = folder.name
+    let ok = await managed.install_template(&folder.name, &data)
+    APPLYING.clear()
+    let k = tree_index(&folder.name)
+    if k == FOLDERS || TREES[k].revision != folder.revision { return }
+    if ok {
+        TREES[k].installed = folder.revision
+        TREES[k].retry = 0
+    } else {
+        if TREES[k].retry == 0 { logger.warn(fmt.text(n = 512, "cannot install replicated template {}, retrying", &folder.name).bytes()) }
+        TREES[k].retry = clock.monotonic_us() + 1000000
+    }
+}
+
+#[pool(1)]
+async fn template_worker() {
+    while !control.CLOSING && !retired(LIVE.id) {
+        if SENDING == 0 && !is_witness() && recent_quorum() {
+            for i in 0..FOLDERS {
+                if i < FOLDERS && TREES[i].installed != TREES[i].revision && clock.monotonic_us() >= TREES[i].retry {
+                    await materialize(i)
+                }
+            }
+        }
+        await timer.after(25.ms())
+    }
+}

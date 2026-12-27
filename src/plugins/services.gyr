@@ -2,6 +2,8 @@
 // init and validation may register subscriptions, with player writes and
 // publications disabled until activation.
 use bus
+use cluster
+use os.clock
 use component_io as ipc
 use config
 use encoding.hex
@@ -152,7 +154,7 @@ async fn display(i: usize, op: u8, slot: usize) -> bool {
 
 pub fn background(m: &mut lua.VM) {
     if REFRESH { bind(LUA_LISTENER) }
-    for i in 0..COUNT {
+    for i in &ORDER {
         let w = &mut WORKERS[i]
         if w.screen == 0 { continue }
         if w.slot < players.limit() && players.SLOTS[w.slot].joined && players.SLOTS[w.slot].id == w.player {
@@ -175,9 +177,35 @@ pub fn background(m: &mut lua.VM) {
     }
 }
 
+fn worker_clock(i: usize, r: &ipc.Reader) -> bool {
+    if !ipc.done(&RX[i], r) { return false }
+    ipc.start(&mut TX[i], ipc.REPLY)
+    ipc.wide(&mut TX[i], clock.monotonic_us() / 1000)
+    ipc.put(&mut TX[i], if cluster.job_leader() { 1 } else { 0 })
+    ipc.bytes(&mut TX[i], cluster.local_name())
+    true
+}
+
 async fn service(i: usize, r: &mut ipc.Reader) -> bool {
     let f = &RX[i]
     let op = ipc.byte(f, r)
+    if i >= MAX {
+        let owner = i % MAX
+        match op {
+            ipc.CLOCK | ipc.HAS | ipc.META | ipc.PERMISSION_CALL | ipc.TEXT_RENDER |
+                ipc.TEXT_PLAIN | ipc.TEXT_LEGACY | ipc.TEXT_MINI => {}
+            ipc.STORE_CALL | ipc.OUTBOUND_HTTP | ipc.BUS_CALL | ipc.LEASE => {
+                if !available(owner) || JOB_STATE[owner] != JobState.Running {
+                    return reply(i, false, 0, "operation requires an active worker")
+                }
+            }
+            _ => return reply(i, false, 0, "operation unavailable in a background worker"),
+        }
+    }
+    if op == ipc.OUTBOUND_HTTP { return await outbound_http(i, r) }
+    if op == ipc.CLOCK { return worker_clock(i, r) }
+    if op == ipc.LEASE { return await plugin_lease(i, r) }
+    if op == ipc.STORE_CALL { return await store_call(i, r) }
     if op == ipc.DEFER { return ipc.done(f, r) && defer_hook(i) }
     if op == ipc.RESOLVE { return resolve_hook(i, r) }
     if op == ipc.PERMISSION_CALL { return permission_call(i, r) }
@@ -227,14 +255,15 @@ async fn service(i: usize, r: &mut ipc.Reader) -> bool {
         let value = permissions.meta(target, data, backend)
         return reply(i, true, 0, &value)
     }
-    if WORKERS[i].state != State.Running || CLOSING { return reply(i, false, 0, "action requires an active component") }
+    if !available(i) { return reply(i, false, 0, "action requires an active component") }
     if op == ipc.SET_LANGUAGE {
         if !history.valid_language(data) { return reply(i, false, 0, "invalid player language") }
-        return result(i, history.set_language(target, data))
+        return result(i, await history.change_language(target, data))
     }
     if op == ipc.PUBLISH {
         if !bus.valid_subject(target, false) || (extra.len() > 0 && !bus.valid_subject(extra, false)) { return reply(i, false, 0, "invalid subject") }
-        return reply(i, true, bus.publish(target, data, extra), "")
+        if !network_access(i % MAX, target) { return reply(i, false, 0, "network operation requires the matching player import") }
+        return reply(i, true, bus.host_publish(target, data, extra, &LIVE[i % MAX].name), "")
     }
     if op == ipc.BROADCAST {
         if target.len() == 0 || target.len() > 32773 { return reply(i, false, 0, "invalid message length") }

@@ -1,6 +1,13 @@
 ;; A standalone Component Model fixture. Its primary handles HTTP and
 ;; logins. Its worker echoes binary jobs and exercises error paths.
 (module
+  (import "wasi:http/types@0.2.12" "[constructor]fields" (func $fields (result i32)))
+  (import "wasi:http/types@0.2.12" "[constructor]outgoing-request" (func $request (param i32) (result i32)))
+  (import "wasi:http/types@0.2.12" "[method]outgoing-request.set-authority" (func $auth (param i32 i32 i32 i32) (result i32)))
+  (import "wasi:http/types@0.2.12" "[method]outgoing-request.set-scheme" (func $scheme (param i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi:http/outgoing-handler@0.2.12" "handle" (func $handle (param i32 i32 i32 i32)))
+  (import "wasi:http/types@0.2.12" "[method]future-incoming-response.get" (func $get (param i32 i32)))
+  (import "wasi:http/types@0.2.12" "[method]incoming-response.status" (func $code (param i32) (result i32)))
   (import "rift:plugin/background@0.3.0" "run" (func $run (param i32 i32 i32)))
   (import "rift:plugin/background@0.3.0" "is-worker" (func $worker (result i32)))
   (import "rift:plugin/players@0.3.0" "message" (func $message (param i32 i32 i32 i32 i32 i32)))
@@ -91,9 +98,22 @@
     end
     local.get $status local.get $at i32.const 1024 local.get $at i32.sub call $reply)
 
+  ;; Return the status of GET http://AUTHORITY/ or zero on a WASI denial.
+  (func $fetch (param $ptr i32) (param $len i32) (result i32) (local $req i32)
+    call $fields call $request local.set $req
+    local.get $req i32.const 1 local.get $ptr local.get $len call $auth if unreachable end
+    local.get $req i32.const 1 i32.const 0 i32.const 0 i32.const 0 call $scheme if unreachable end
+    local.get $req i32.const 0 i32.const 0 i32.const 1200 call $handle
+    i32.const 1200 i32.load8_u if i32.const 0 return end
+    i32.const 1208 i32.load i32.const 1300 call $get
+    i32.const 1324 i32.load call $code)
   (func (export "rift:plugin/handler@0.3.0#http") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
     call $worker if unreachable end
     local.get 1 i32.const 4 i32.eq if
+      ;; POST /fetch uses the request body as the authority.
+      local.get 3 i32.const 6 i32.eq if
+        i32.const 200 local.get 6 local.get 7 call $fetch i64.extend_i32_u call $number return
+      end
       ;; POST /binary supplies non-UTF-8 data. Other POSTs echo the body.
       local.get 3 i32.const 7 i32.eq if i32.const 640 local.set 6 i32.const 3 local.set 7 end
       local.get 6 local.get 7 i32.const 160 call $run

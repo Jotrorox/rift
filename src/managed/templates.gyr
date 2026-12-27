@@ -223,7 +223,14 @@ fn read_inventory(m: &mut lua.VM, root: HostValue, templates: HostValue) -> Resu
             read_package(m, software, checked_name(m, key)?)?
         }
     }
-    if CONFIGURED && !same_inventory() { return Err(invalid("changing Git or download definitions requires a restart", "")) }
+    if CONFIGURED && !same_inventory() {
+        for i in 0..TASKS {
+            if FETCH[i].state != Fetch.Idle || FETCH[i].waiting != 0 { return Err(invalid("template installation is still in progress", "")) }
+        }
+        for i in 0..MAX {
+            if COPYING[i] || SERVERS[i].state == State.Starting { return Err(invalid("template provisioning is still in progress", "")) }
+        }
+    }
     Ok(())
 }
 

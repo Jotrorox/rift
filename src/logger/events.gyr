@@ -1,0 +1,97 @@
+// The socket owner and its temporary backend logins share one trace.
+// Keep denial text and peer addresses out of the diagnostic formatter.
+use config
+use fmt
+use os.clock
+use os.socket
+use str.utf8
+use wire
+
+pub struct Trace {
+    pub id: u64,
+    pub listener: usize,
+    pub started: u64,
+    pub peer: [u8; ..64],
+    pub backend: usize,
+}
+
+pub fn trace(id: u64, listener: usize) -> Trace {
+    Trace { id: id, listener: listener, started: clock.monotonic_us(), peer: [], backend: config.NONE }
+}
+
+pub fn address(t: &mut Trace, peer: socket.SocketAddr) {
+    t.peer.clear()
+    t.peer.extend(fmt.text(n = 64, "{}", peer).bytes())
+}
+
+fn quoted(out: &mut [u8; >..], value: &[u8]) {
+    out.push(b'"')
+    wire.put_escaped(out, value)
+    out.push(b'"')
+}
+
+fn record(t: &Trace, event: &[u8], stage: &[u8], failure: &[u8], kind: &[u8], message: &[u8], suppressed: u64) {
+    var out: [u8; >..] = []
+    fmt.push(&mut out, "{{\"event\":\"{}\",\"timestamp_unix_ms\":{},\"connection_id\":{},\"listener\":",
+        event, clock.realtime_ns() / 1000000, t.id)
+    quoted(&mut out, &config.LISTENERS[t.listener].name)
+    out.extend(",\"peer\":")
+    quoted(&mut out, &t.peer)
+    if t.backend < config.NBACKENDS {
+        let dest = &config.BACKENDS[t.backend]
+        out.extend(",\"backend\":")
+        quoted(&mut out, &dest.name)
+        fmt.push(&mut out, ",\"backend_address\":\"{}\"", dest.addr)
+    } else { out.extend(",\"backend\":null,\"backend_address\":null") }
+    fmt.push(&mut out, ",\"duration_ms\":{},\"stage\":\"{}\",\"failure\":",
+        (clock.monotonic_us() - t.started) / 1000, stage)
+    quoted(&mut out, failure)
+    out.extend(",\"error_kind\":")
+    if kind.len() == 0 { out.extend("null") } else { quoted(&mut out, kind) }
+    if suppressed > 0 { fmt.push(&mut out, ",\"suppressed\":{}", suppressed) }
+    out.extend(",\"message\":")
+    let n = utf8.valid_up_to(&message[0..message.len().min(2048)])
+    quoted(&mut out, &message[0..n])
+    out.push(b'}')
+    fmt.eprintln("{}", &out)
+}
+
+pub fn failed(t: &Trace, stage: &[u8], failure: &[u8], kind: &[u8], message: &[u8]) {
+    record(t, "connection_failed", stage, failure, kind, message, 0)
+}
+
+pub fn attempt(t: &Trace, stage: &[u8], failure: &[u8], kind: &[u8], message: &[u8]) {
+    record(t, "backend_attempt_failed", stage, failure, kind, message, 0)
+}
+
+pub fn switch_failed(t: &Trace, message: &[u8], denied: bool) {
+    let kind: &[u8] = if denied { "PermissionDenied" } else { "Unavailable" }
+    record(t, "backend_switch_failed", "transfer", "transfer_failed", kind, message, 0)
+}
+
+pub fn status_hook_failed(t: &Trace) {
+    record(t, "status_hook_failed", "on_status", "script_error", "Other", "The server list hook failed. Trying the next status source.", 0)
+}
+
+// All admission counters live on the executor. A burst can skip logging,
+// never admission accounting. Carry the omitted count into the next line.
+static var WINDOW: u64 = 0
+static var WRITTEN: usize = 0
+static var SUPPRESSED: u64 = 0
+
+pub fn rejected(t: &Trace, stage: &[u8], failure: &[u8], message: &[u8]) {
+    let now = clock.monotonic_us()
+    if WRITTEN == 0 || now - WINDOW >= 1000000 {
+        WINDOW = now
+        WRITTEN = 0
+    }
+    if WRITTEN == 20 { SUPPRESSED += 1; return }
+    WRITTEN += 1
+    record(t, "connection_rejected", stage, failure, "", message, SUPPRESSED)
+    SUPPRESSED = 0
+}
+
+pub fn attached(t: &Trace) {
+    if LEVEL < DEBUG || t.backend >= config.NBACKENDS { return }
+    debug(fmt.text(n = 192, "connection {} joined backend {}", t.id, &config.BACKENDS[t.backend].name).bytes())
+}

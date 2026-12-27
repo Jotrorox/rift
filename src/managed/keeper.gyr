@@ -1,6 +1,7 @@
 // The same executable can own one world in a detached session. It receives
 // only its launch parameters through an inherited, unlinked descriptor.
 // The game never sees the controller's session key or the proxy environment.
+use bus
 use bytes
 use config
 use crypto.sha256
@@ -17,7 +18,8 @@ use os.temp
 use str
 
 const KEEPER_MODE: &[u8] = "--rift-keeper"
-const BOOT_VERSION: &[u8] = "RIFTKP01"
+const BOOT_VERSION: &[u8] = "RIFTKP04"
+static var KEEPER_GROUP: [u8; ..32] = []
 const BOOT_CAP: usize = 32768
 static var BOOT: [u8; BOOT_CAP] = [0; BOOT_CAP]
 static var CLAIMING: usize = 0
@@ -117,13 +119,26 @@ fn validate_owner(i: usize) -> Result<(), Errno> {
     // A changed definition (including turning keeping off) must not
     // expose a live world to a second launch, backup or restore.
     if LIVE[i].policy.keep_ms == 0 || session(i).is_none() { return Err(CONFLICT) }
+    // A manually created game can outlive a controller that has no
+    // registration database. A saved stop or retirement always wins.
+    if SERVERS[i].disabled || SERVERS[i].removing || paused(i) || !owns(i) { return Err(CONFLICT) }
+    if !SERVERS[i].active { activate(i, true) }
     SERVERS[i].start = true
     Ok(())
 }
 
-fn claim(i: usize) -> Result<file.File, Errno> {
+async fn claim(i: usize) -> Result<file.File, Errno> {
     private_folder(i)?
     let lock = exclusive(i, "controller.lock")?
+    if !owns(i) && PLACEMENT_REVISION[i] != 0 && LIVE[i].policy.keep_ms != 0 && owner_present(i).unwrap_or(false) {
+        SERVERS[i].stopping = true
+        SERVERS[i].state = State.Stopping
+        SERVERS[i].deadline = now_ms() + 2000
+        let stopped = await reconnect(i)
+        SERVERS[i].stopping = false
+        SERVERS[i].state = State.Stopped
+        if !stopped { let _ = file.close(lock); return Err(CONFLICT) }
+    }
     match validate_owner(i) {
         Ok(_) => Ok(lock),
         Err(e) => { let _ = file.close(lock); Err(e) }
@@ -149,6 +164,17 @@ fn encode_boot(i: usize) -> Result<usize, bytes.Error> {
     var w = bytes.writer(&mut BOOT)
     bytes.write_bytes(&mut w, BOOT_VERSION)?
     put_item(&mut w, &d.name)?
+    put_item(&mut w, &group_name(i))?
+    if bus.instance_enabled(i) {
+        put_item(&mut w, bus.instance_address())?
+        put_item(&mut w, bus.instance_host())?
+        put_item(&mut w, bus.instance_addresses())?
+    } else {
+        put_item(&mut w, "")?
+        put_item(&mut w, "")?
+        put_item(&mut w, "")?
+    }
+    bytes.write_u8(&mut w, if d.policy.storage == Storage.Disposable { 1 } else { 0 })?
     put_item(&mut w, &d.address)?
     put_item(&mut w, &d.directory)?
     put_item(&mut w, &d.recipe.name)?
@@ -172,6 +198,16 @@ fn decode_boot(data: &[u8]) -> Result<(), bytes.Error> {
     var r = bytes.reader(data)
     if !str.eq(bytes.read_bytes(&mut r, 8)?, BOOT_VERSION) { return Err(bytes.Error.Tag) }
     get_item(&mut r, &mut d.name)?
+    get_item(&mut r, &mut KEEPER_GROUP)?
+    get_item(&mut r, &mut KEEPER_BUS)?
+    get_item(&mut r, &mut KEEPER_TLS)?
+    get_item(&mut r, &mut KEEPER_ENDPOINTS)?
+    if KEEPER_GROUP.len() > 0 && !valid_name(&KEEPER_GROUP) { return Err(bytes.Error.Tag) }
+    match bytes.read_u8(&mut r)? {
+        0 => {}
+        1 => { d.policy.storage = Storage.Disposable }
+        _ => return Err(bytes.Error.Tag),
+    }
     get_item(&mut r, &mut d.address)?
     get_item(&mut r, &mut d.directory)?
     get_item(&mut r, &mut d.recipe.name)?
@@ -189,7 +225,7 @@ fn decode_boot(data: &[u8]) -> Result<(), bytes.Error> {
     d.limits.memory_mb = bytes.read_u32be(&mut r)? as usize
     d.limits.pids = bytes.read_u32be(&mut r)? as usize
     if bytes.remaining(&r) != 0 || !valid_name(&d.name) || !path.is_native_abs(&d.directory) ||
-        d.directory.len() > 960 || d.policy.keep_ms < 1000 || d.policy.keep_ms > 600000 ||
+        d.directory.len() > 960 || d.policy.keep_ms < 1000 || d.policy.keep_ms > DAY ||
         d.policy.start_ms == 0 || d.policy.start_ms > DAY || d.policy.stop_ms == 0 || d.policy.stop_ms > DAY ||
         d.env_start < 2 || d.env_start > d.argv.len() || d.argv[0] == 0 || d.argv[d.env_start - 1] != 0 ||
         d.stop.len() < 2 || d.stop[d.stop.len() - 1] != 10 { return Err(bytes.Error.Tag) }

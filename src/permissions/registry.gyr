@@ -1,0 +1,288 @@
+// Backend inventory and advertised defaults are advisory. They never add a
+// grant to a subject or change the resolver's answer for an undefined node.
+use encoding.json
+use fmt
+use str
+
+const MAX_BACKENDS: usize = 128
+const MAX_REGISTERED: usize = 8192
+const MAX_PER_BACKEND: usize = 4096
+struct Backend {
+    principal: Name, server: Name, client: Text, revision: u64,
+    hello_at: u64, seen: u64, requests: u64,
+}
+struct Registration { owner: Name, node: Text, description: Text, default_value: [u8; ..8], plugin: Name }
+static var BACKENDS: [Backend; ..MAX_BACKENDS] = []
+static var REGISTERED: [Registration; ..MAX_REGISTERED] = []
+static var CANDIDATES: [Registration; ..MAX_PER_BACKEND] = []
+static var ORDER: [u16; ..MAX_REGISTERED] = []
+static var RESYNC: u64 = 0
+
+pub fn resync() -> u64 { RESYNC }
+
+pub fn force_sync(out: &mut [u8; >..]) {
+    RESYNC +%= 1
+    fmt.push(out, "{{\"revision\":{},\"resync\":{}}}", revision(), RESYNC)
+}
+
+fn backend_index(name: &[u8]) -> usize {
+    for i in 0..BACKENDS.len() { if equal(&BACKENDS[i].principal, name) { return i } }
+    NO
+}
+
+pub fn backend_seen(name: &[u8]) {
+    if !valid_name(name) { return }
+    var i = backend_index(name)
+    if i == NO {
+        var entry = Backend { principal: [], server: [], client: [], revision: 0, hello_at: 0, seen: 0, requests: 0 }
+        entry.principal.extend(name)
+        if str.starts_with(name, "server.") { entry.server.extend(&name[7..name.len()]) }
+        if BACKENDS.len() == MAX_BACKENDS {
+            i = 0
+            for j in 1..MAX_BACKENDS { if BACKENDS[j].seen < BACKENDS[i].seen { i = j } }
+            BACKENDS[i] = entry
+        } else { i = BACKENDS.len(); BACKENDS.push(entry) }
+    }
+    BACKENDS[i].seen = now()
+    BACKENDS[i].requests +%= 1
+}
+
+pub fn hello(name: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
+    if !ready() || !json_fields(req, "server revision client_version") { return false }
+    let i = backend_index(name)
+    let server = req.get("server").as_str().unwrap_or("")
+    if i == NO || !valid_name(server) || (str.starts_with(name, "server.") && !equal(&name[7..name.len()], server)) { return false }
+    let client = match json_text(req.get("client_version")) { Some(v) => v, None => return false }
+    if client.len() == 0 { return false }
+    let rev = match req.get("revision").as_u64() { Some(v) => v, None => return false }
+    let b = &mut BACKENDS[i]
+    b.server = []
+    b.server.extend(server)
+    b.client = client
+    b.revision = rev
+    b.hello_at = now()
+    fmt.push(out, "{{\"revision\":{},\"protocol\":1,\"now\":{},\"resync\":{},\"limits\":", revision(), b.hello_at, RESYNC)
+    write_limits(&STATES[LIVE].limits, out)
+    out.extend(",\"external_contexts\":")
+    write_names(&STATES[LIVE].report_contexts, out)
+    out.push(b'}')
+    true
+}
+
+pub fn backend_directory(out: &mut [u8; >..]) {
+    fmt.push(out, "{{\"revision\":{},\"resync\":{},\"backends\":[", revision(), RESYNC)
+    for i in 0..BACKENDS.len() {
+        let b = &BACKENDS[i]
+        if i != 0 { out.push(b',') }
+        out.extend("{\"principal\":")
+        quote(out, &b.principal)
+        out.extend(",\"server\":")
+        quote(out, &b.server)
+        fmt.push(out, ",\"revision\":{},\"hello_at\":{},\"last_seen\":{},\"requests\":{},\"stale\":{},\"client_version\":",
+            b.revision, b.hello_at, b.seen, b.requests, b.hello_at == 0 || b.revision != revision())
+        quote(out, &b.client)
+        out.push(b'}')
+    }
+    out.extend("]}")
+}
+
+fn print_backends(out: &mut [u8; >..], stale_only: bool) {
+    for i in 0..BACKENDS.len() {
+        let b = &BACKENDS[i]
+        let stale = b.hello_at == 0 || b.revision != revision()
+        if stale_only && !stale { continue }
+        if out.len() > 0 { out.push(10) }
+        fmt.push(out, "{} server={} revision={} last_seen={} requests={} client={}", &b.principal, &b.server, b.revision, b.seen, b.requests, &b.client)
+        if b.hello_at == 0 { out.extend(" [stale] No hello received.") } else if stale { fmt.push(out, " [stale] Run /perms sync to refresh to revision {}.", revision()) }
+    }
+    if BACKENDS.len() == 0 && !stale_only { out.extend("No backends have contacted the permission service.") }
+}
+
+fn valid_default(value: &[u8]) -> bool {
+    equal(value, "true") || equal(value, "false") || equal(value, "op") || equal(value, "not_op") ||
+        (value.len() == 4 && str.starts_with(value, "op:") && value[3] >= b'0' && value[3] <= b'4')
+}
+
+fn parse_registration(name: &[u8], v: json.Value) -> Option<Registration> {
+    if !json_fields(v, "node description default plugin") { return None }
+    let key = v.get("node").as_str().unwrap_or("")
+    let default_value = v.get("default")
+    let fallback: &[u8] = if json.is_bool(default_value) { default_value.raw() } else { default_value.as_str().unwrap_or("") }
+    if !valid_node(key) || !valid_default(fallback) { return None }
+    var r = Registration { owner: [], node: lower_text(key), description: [], default_value: [], plugin: [] }
+    r.owner.extend(name)
+    r.default_value.extend(fallback)
+    let plugin = v.get("plugin")
+    if json.exists(plugin) && !json.is_null(plugin) {
+        let label = match json_text(plugin) { Some(t) => t, None => return None }
+        if label.len() > MAX_NAME { return None }
+        r.plugin.extend(&label)
+    }
+    let description = v.get("description")
+    if json.exists(description) && !json.is_null(description) {
+        r.description = match json_text(description) { Some(t) => t, None => return None }
+    }
+    Some(r)
+}
+
+fn before_registration(a: &Registration, b: &Registration) -> bool {
+    if !equal(&a.node, &b.node) { return str.less(&a.node, &b.node) }
+    str.less(&a.owner, &b.owner)
+}
+
+fn order_registry() {
+    ORDER.clear()
+    for i in 0..REGISTERED.len() {
+        var lo: usize = 0
+        var hi = i
+        while lo < hi {
+            let at = (lo + hi) / 2
+            if before_registration(&REGISTERED[ORDER[at] as usize], &REGISTERED[i]) { lo = at + 1 } else { hi = at }
+        }
+        ORDER.push(i as u16)
+        for j in (lo..i).rev() { ORDER[j + 1] = ORDER[j] }
+        ORDER[lo] = i as u16
+    }
+}
+
+fn candidate_slot(key: &[u8]) -> usize {
+    var at = (str.hash(key) as usize) & (SLOT_BUCKETS - 1)
+    while SLOTS[at] != 0 && !equal(&CANDIDATES[SLOTS[at] as usize - 1].node, key) { at = (at + 1) & (SLOT_BUCKETS - 1) }
+    at
+}
+
+pub fn register(name: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
+    if !valid_name(name) { return false }
+    let list = if json.is_array(req) { req } else { req.get("permissions") }
+    if !json.is_array(list) || json.len(list) > MAX_PER_BACKEND { return false }
+    if !json.is_array(req) && !json_fields(req, "permissions append") { return false }
+    let append = req.get("append")
+    if json.exists(append) && !json.is_bool(append) { return false }
+    let adding = append.as_bool().unwrap_or(false)
+    CANDIDATES.clear()
+    SLOTS = [0; SLOT_BUCKETS]
+    var it = json.iter(list)
+    while let Some(item) = it.next() {
+        let entry = match parse_registration(name, item) { Some(v) => v, None => return false }
+        let k = candidate_slot(&entry.node)
+        if SLOTS[k] != 0 { return false }
+        CANDIDATES.push(entry)
+        SLOTS[k] = CANDIDATES.len() as u16
+    }
+    var remove: [bool; MAX_REGISTERED] = [false; MAX_REGISTERED]
+    var owned: usize = 0
+    var retained: usize = 0
+    for i in 0..REGISTERED.len() {
+        let r = &REGISTERED[i]
+        if equal(&r.owner, name) {
+            if !adding || SLOTS[candidate_slot(&r.node)] != 0 { remove[i] = true; continue }
+            owned += 1
+        }
+        retained += 1
+    }
+    if retained + CANDIDATES.len() > MAX_REGISTERED || owned + CANDIDATES.len() > MAX_PER_BACKEND { return false }
+    var keep: usize = 0
+    for i in 0..REGISTERED.len() {
+        if remove[i] { continue }
+        if i != keep { REGISTERED[keep] = REGISTERED[i] }
+        keep += 1
+    }
+    while REGISTERED.len() > keep { let _ = REGISTERED.pop() }
+    for i in 0..CANDIDATES.len() { REGISTERED.push(CANDIDATES[i]) }
+    order_registry()
+    fmt.push(out, "{{\"registered\":{}}}", CANDIDATES.len())
+    true
+}
+
+pub fn registered(out: &mut [u8; >..]) {
+    out.extend("{\"registered\":[")
+    for i in 0..ORDER.len() {
+        let r = &REGISTERED[ORDER[i] as usize]
+        if i != 0 { out.push(b',') }
+        out.extend("{\"owner\":")
+        quote(out, &r.owner)
+        out.extend(",\"node\":")
+        quote(out, &r.node)
+        out.extend(",\"default\":")
+        quote(out, &r.default_value)
+        out.extend(",\"description\":")
+        quote(out, &r.description)
+        out.extend(",\"plugin\":")
+        quote(out, &r.plugin)
+        out.push(b'}')
+    }
+    out.extend("]}")
+}
+
+fn directory_command(a: &Args, out: &mut [u8; >..]) -> bool {
+    if a.spans.len() != 1 { return fail(out, reason(Issue.Syntax)) }
+    if is(a, 0, "registered") {
+        for i in 0..ORDER.len() {
+            let r = &REGISTERED[ORDER[i] as usize]
+            if i != 0 { out.push(10) }
+            fmt.push(out, "{} [{} {}] default={} {}", &r.node, &r.owner, &r.plugin, &r.default_value, &r.description)
+        }
+        if ORDER.len() == 0 { out.extend("No registered permission nodes.") }
+    } else {
+        if is(a, 0, "sync") {
+            RESYNC +%= 1
+            fmt.push(out, "Requested resynchronization at revision {} (generation {}).", revision(), RESYNC)
+            if BACKENDS.len() == 0 { out.push(10) }
+        }
+        print_backends(out, false)
+    }
+    true
+}
+
+// The compact array is retained for existing proxy consumers. A requested
+// selection returns the revision and the filtered, typed group records.
+pub fn typed_groups(req: json.Value, out: &mut [u8; >..]) -> bool {
+    if !ready() || !json_fields(req, "names permissions typed") { return false }
+    let names = req.get("names")
+    let explicit = json.exists(names)
+    let nodes = req.get("permissions")
+    let typed = req.get("typed")
+    if json.exists(typed) && !json.is_bool(typed) { return false }
+    if json.exists(nodes) && !json.is_bool(nodes) { return false }
+    if !explicit && !json.exists(nodes) && !typed.as_bool().unwrap_or(false) { return group_directory(out) }
+    if explicit && (!json.is_array(names) || json.len(names) > 64) { return false }
+    let permissions = nodes.as_bool().unwrap_or(false)
+    if permissions && !explicit { return false }
+    let s = current()
+    var selected: [bool; GROUPS] = [false; GROUPS]
+    if explicit {
+        var it = json.iter(names)
+        while let Some(value) = it.next() {
+            let name = value.as_str().unwrap_or("")
+            if !valid_name(name) { return false }
+            let i = group(s, name)
+            if i != NO { selected[i] = true }
+        }
+    }
+    fmt.push(out, "{{\"revision\":{},\"groups\":[", revision())
+    var comma = false
+    for i in 0..s.groups.len() {
+        if explicit && !selected[i] { continue }
+        if comma { out.push(b',') }
+        comma = true
+        let g = &s.groups[i]
+        out.extend("{\"name\":")
+        quote(out, &g.name)
+        fmt.push(out, ",\"weight\":{}", g.weight)
+        if g.display.len() > 0 { out.extend(",\"display_name\":"); quote(out, &g.display) }
+        out.extend(",\"nodes\":[")
+        var cursor = first(i)
+        var added = false
+        while cursor != 0 {
+            let n = &s.nodes[cursor - 1]
+            cursor = NEXT[cursor - 1] as usize
+            if !permissions && n.kind == PERM { continue }
+            if added { out.push(b',') }
+            added = true
+            write_node(n, out)
+        }
+        out.extend("]}")
+    }
+    out.extend("]}")
+    true
+}

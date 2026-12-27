@@ -1,0 +1,166 @@
+--- a/src/roots.c
++++ b/src/roots.c
+@@ -32,14 +32,14 @@
+ #define ROOTS_MAX 128           /* roots and locations per function */
+ #define ROOTS_MAX_BLOCKS 4096
+ #define ROOTS_MAX_TEMPS 16384
+-#define ROOTS_MAX_SUMMARY 64    /* entries per summary list */
+-#define ROOTS_MAX_ALIAS 4096    /* the alias list's: pairs of roots, so it grows with the square */
+-#define ROOTS_MAX_INSTANCES 32  /* root patterns per function */
++#define ROOTS_MAX_SUMMARY 128    /* entries per summary list */
++#define ROOTS_MAX_ALIAS 8192    /* the alias list's: pairs of roots, so it grows with the square */
++#define ROOTS_MAX_INSTANCES 64  /* root patterns per function */
+ #define ROOTS_MAX_LOCALS 1024   /* local declarations per function */
+-#define ROOTS_MAX_EVENTS 4096   /* static truncations and escapes */
++#define ROOTS_MAX_EVENTS 16384   /* static truncations and escapes */
+ #define ROOTS_MAX_PARAMS 32
+ #define ROOTS_MAX_LAMBDA 8      /* local fn bodies expanded in each other */
+-#define ROOTS_MAX_TEV 64        /* truncations per block, for T3 */
++#define ROOTS_MAX_TEV 128        /* truncations per block, for T3 */
+ #define ROOTS_MAX_FNVALS 256    /* functions used as values */
+ #define ROOTS_MAX_DEC_TABLE 4096  /* modules, files a cache entry names (docs/cache.md §3.3) */
+ #define ROOTS_MAX_DEC_INST 65536  /* specialisations a function's entry records */
+--- a/src/stacks.h
++++ b/src/stacks.h
+@@ -19,10 +19,10 @@
+  * it reported. */
+ int stacks_check(struct program *p);
+ 
+-#define DS_MAX_STACKS 64      /* data stacks per program */
++#define DS_MAX_STACKS 96      /* data stacks per program */
+ #define DS_HOST_REGION_MAX (1u << 30)  /* the span of a host's array view (docs/host.md §13.1) */
+ #define DS_HOST_RESERVE_MAX (1ull << 40) /* a host's reservation of one checked stack */
+-#define DS_MAX_VALUES 512     /* growing arrays per program */
++#define DS_MAX_VALUES 1024     /* growing arrays per program */
+ #define DS_MAX_FN_VALUES 64   /* growing arrays per function */
+ #define DS_INF UINT32_MAX     /* an unbounded count or size */
+ #define DS_RET 63             /* bit of a function's result in ds_pushed() */
+--- a/src/events.h
++++ b/src/events.h
+@@ -16,7 +16,7 @@
+ #define EV_MAX_TASKS 64        /* task contexts: a task per spawn site */
+ #define EV_MAX_WAITS 512       /* registrations in the whole program */
+ #define EV_MAX_DEPTH 32        /* calls and futures followed into */
+-#define EV_MAX_WORK 16000000   /* instructions visited, each round */
++#define EV_MAX_WORK 64000000   /* instructions visited, each round */
+ #define EV_MAX_MEM 1024        /* places a reference is stored into */
+ #define EV_MAX_ROUNDS 4        /* walks of every task while a stored reference changes */
+ 
+--- a/src/resolve.h
++++ b/src/resolve.h
+@@ -118,7 +118,7 @@
+ /* [target] and [flash] of gyr.toml (docs/manifest.md §13, docs/flash.md
+  * §2), read with the rest of gyr.toml by comptime_run(). */
+ #define CFG_MAX_CLOCKS 8
+-#define CFG_MAX_PINNED 8
++#define CFG_MAX_PINNED 16
+ #define CFG_CONTAINER_MAX 512   /* [run] container's bytes with its NUL (docs/host.md §10) */
+ #define THREADS_MAX_PROGS 16     /* #[thread] fns of a program (docs/threads.md §1) */
+ #define THREADS_MAX_SLOTS 1024   /* [threads] max at most (docs/threads.md §5.1) */
+--- a/src/ir.h
++++ b/src/ir.h
+@@ -442,7 +442,7 @@
+ 	uint32_t ninto;
+ };
+ 
+-#define IR_MAX_DS 64   /* data stacks: DS_MAX_STACKS (stacks.h) */
++#define IR_MAX_DS 96   /* data stacks: DS_MAX_STACKS (stacks.h) */
+ 
+ struct ir_program {
+ 	arena a;
+--- a/src/guard.h
++++ b/src/guard.h
+@@ -18,7 +18,7 @@
+ #include <stdio.h>
+ 
+ #define GUARD_MAX_CORES 4
+-#define GUARD_MAX_DATA 64       /* data stacks with a guard (DS_MAX_STACKS) */
++#define GUARD_MAX_DATA 96       /* data stacks with a guard (DS_MAX_STACKS) */
+ #define GUARD_MAX_ROWS (GUARD_MAX_CORES + GUARD_MAX_DATA + 5)
+ #define GUARD_MAX_REGIONS 16    /* a unit's regions (MF_MAX_PROTECT) */
+ 
+--- a/src/stacks.c
++++ b/src/stacks.c
+@@ -2035,7 +2035,7 @@
+ 	for (uint32_t v = 0; v < S->ng; v++) {
+ 		if (find(S, v) != v)
+ 			continue;
+-		uint64_t used = 0;
++		uint8_t used[DS_MAX_STACKS] = {0};
+ 		uint8_t mine = 1;
+ 		for (uint32_t m = 0; m < S->ng; m++) {
+ 			if (find(S, m) != v)
+@@ -2044,13 +2044,13 @@
+ 				mine = 2;
+ 			for (uint32_t w = 0; w < S->ng; w++)
+ 				if (vs_get(&S->adj[m], w) && S->colour[find(S, w)] >= 0)
+-					used |= UINT64_C(1) << S->colour[find(S, w)];
++					used[S->colour[find(S, w)]] = 1;
+ 		}
+ 		for (int c = 0; c < DS_MAX_STACKS; c++)
+ 			if (kind[c] && kind[c] != mine)
+-				used |= UINT64_C(1) << c;
++				used[c] = 1;
+ 		int c = 0;
+-		while (c < DS_MAX_STACKS && (used >> c & 1))
++		while (c < DS_MAX_STACKS && used[c])
+ 			c++;
+ 		if (c == DS_MAX_STACKS) {
+ 			if (!warned)
+--- a/src/ir_lower.c
++++ b/src/ir_lower.c
+@@ -1605,6 +1605,44 @@
+ 	}
+ }
+ 
++/* A mutable RAM static can use the IR's implicit zero fill. Recognise
++ * only fixed arrays of literal zeros, including repeats of fully specified
++ * structs. In particular a bounded array also stores its length. */
++static int literal_zero(struct node *x, struct type *t)
++{
++	x = unparen(x);
++	if (!x || !t || x->val)
++		return 0;
++	uint64_t u;
++	int64_t n;
++	if (x->kind == N_INT)
++		return t->kind == TY_INT && !(t->flags & (INT_FIXED | INT_VAR)) &&
++		       int_literal(x, &u) == 0 && !u;
++	if (x->kind == N_BOOL)
++		return t->kind == TY_BOOL && x->op == TOK_KW_FALSE;
++	if (x->kind == N_ARRAY_REPEAT)
++		return t->kind == TY_ARRAY && t->sub == ARR_FIXED &&
++		       literal_int(x->b, &n) && n > 0 && (uint64_t)n == t->len &&
++		       literal_zero(x->a, t->a);
++	if (x->kind != N_STRUCT_LIT || t->kind != TY_STRUCT || variant_enum(x->a))
++		return 0;
++	struct node *s = struct_node(t);
++	uint32_t fields = 0;
++	for (uint32_t i = 0; s && i < s->n; i++) {
++		struct node *f = s->list[i];
++		if (f->kind != N_FIELD)
++			continue;
++		struct node *init = NULL;
++		for (uint32_t j = 0; j < x->n; j++)
++			if (x->list[j]->name == f->name)
++				init = x->list[j]->a;
++		if (!init || !literal_zero(init, field_type(t, f)))
++			return 0;
++		fields++;
++	}
++	return fields && fields == x->n;
++}
++
+ static struct ir_static *static_of(struct lower *L, struct decl *d)
+ {
+ 	struct ir_static *s = find_glob(L, d);
+@@ -1620,6 +1658,9 @@
+ 	s->region = (uint8_t)power_static_region(L->p, d);   /* docs/power.md §4 */
+ 	s->sp = d->sp;
+ 	add_glob(L, d, s);
++	if (L->p->host_mf && s->var && s->space == IRS_RAM && d->ty->kind == TY_ARRAY &&
++	    x && x->c && literal_zero(x->c, d->ty))
++		return s;  /* leave init NULL: zero-filled */
+ 	if (x && x->c && !is_seq(d->ty))  /* a sequential one starts empty: zeros */
+ 		s->init = fold(L, x->c, d->ty);
+ 	ref_statics(L, s, s->init, d->ty, 0);

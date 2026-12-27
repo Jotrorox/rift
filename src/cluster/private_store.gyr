@@ -1,0 +1,74 @@
+// The canonical image belongs to a plugin name, independent of which
+// runtime or physical worker slot happens to run it here. A worker changing
+// an older image loses the compare-and-swap and recomputes from this copy.
+use bus
+use bytes
+use crypto.sha256
+use plugins
+
+const PRIVATE_STORES: usize = 128
+const PRIVATE_BYTES: usize = 65537
+struct PrivateStore { name: [u8; ..128], data: [u8; ..PRIVATE_BYTES] }
+static var PRIVATE: [PrivateStore; PRIVATE_STORES] = [PrivateStore { name: [], data: [] }; PRIVATE_STORES]
+static var PRIVATE_COUNT: usize = 0
+
+fn private_index(name: &[u8]) -> usize {
+    for i in 0..PRIVATE_COUNT {
+        if equal_bytes(name, &PRIVATE[i].name) { return i }
+    }
+    PRIVATE_COUNT
+}
+
+pub fn private_store(name: &[u8]) -> &[u8] {
+    let i = private_index(name)
+    if i == PRIVATE_COUNT { return "" }
+    &PRIVATE[i].data
+}
+
+fn private_set(i: usize, name: &[u8], data: &[u8]) {
+    if i == PRIVATE_COUNT {
+        PRIVATE_COUNT += 1
+        PRIVATE[i].name.clear()
+        PRIVATE[i].name.extend(name)
+    }
+    PRIVATE[i].data.clear()
+    PRIVATE[i].data.extend(data)
+}
+
+fn apply_private_store(r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
+    let name = bus.read_string(r)?
+    let expected = r.read_bytes(32)?
+    let data = r.rest()
+    if !plugins.valid_private_image(name, data) { return Err(bytes.Error.Tag) }
+    if !equal_bytes(expected, &sha256.digest_of(private_store(name))) {
+        return Ok(Outcome { status: WRITE_CONFLICT, value: 0 })
+    }
+    let i = private_index(name)
+    if i == PRIVATE_STORES { return Ok(REFUSED_WRITE) }
+    private_set(i, name, data)
+    Ok(APPLIED_WRITE)
+}
+
+fn private_image(buf: &mut [u8; >..]) {
+    buf.push(PRIVATE_COUNT as u8)
+    for i in 0..PRIVATE_COUNT {
+        bus.put_string(buf, &PRIVATE[i].name)
+        put_number(buf, PRIVATE[i].data.len() as u64)
+        buf.extend(&PRIVATE[i].data)
+    }
+}
+
+fn restore_private(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let count = r.read_u8()? as usize
+    if count > PRIVATE_STORES { return Err(bytes.Error.Length) }
+    PRIVATE_COUNT = 0
+    for i in 0..count {
+        let name = bus.read_string(r)?
+        let len = r.read_u64be()?
+        if len > PRIVATE_BYTES as u64 { return Err(bytes.Error.Length) }
+        let data = r.read_bytes(len as usize)?
+        if private_index(name) != i || !plugins.valid_private_image(name, data) { return Err(bytes.Error.Tag) }
+        private_set(i, name, data)
+    }
+    Ok(())
+}

@@ -8,7 +8,13 @@ case "$commit" in
     *[!0-9a-f]*|'') echo "Invalid gyr.version" >&2; exit 1 ;;
 esac
 test "${#commit}" -eq 40
-dest="$PWD/build/.gyr-$commit"
+# The proxy needs larger analysis tables, additional data stacks and
+# compact zero-initializers. Cache each patched compiler separately.
+delta=scripts/gyr-compiler.patch
+suffix=$(cksum < "$delta" | awk '{print $1}')
+dest="build/.gyr-$commit-rift-$suffix"
+if [ "${1-}" = --path ]; then printf '%s\n' "$dest/bin/gyr"; exit 0; fi
+dest="$PWD/$dest"
 if [ -x "$dest/bin/gyr" ]; then exit 0; fi
 mkdir -p build
 work=$(mktemp -d "${TMPDIR:-/tmp}/rift-toolchain.XXXXXXXX")
@@ -24,6 +30,7 @@ else
     git -C "$work/source" fetch --quiet --depth=1 https://github.com/Jotrorox/gyr.git "$commit"
     git -C "$work/source" checkout --quiet --detach "$commit"
 fi
+patch -s -f -F 0 -d "$work/source" -p1 < "$delta"
 meson setup --buildtype=release "$work/source/build" "$work/source"
 meson compile -C "$work/source/build" gyr
 mkdir -p "$work/install/bin"

@@ -18,7 +18,13 @@ enum Invocation {
 }
 const HANDLED: Answer = Answer { handled: true, ..NO_ANSWER }
 
-fn evaluate(m: &mut lua.VM, rt: &mut Runtime, call: Invocation, slot: usize, out: &mut [u8; >..]) -> Result<Answer, lua.Error> {
+fn ticket(source: Source, slot: usize) -> u64 {
+    if source == Source.Operator { return plugins.extension_ticket(slot) }
+    if source == Source.Session && ASKS[slot].state == ASKED { return ASKS[slot].turn }
+    0
+}
+
+async fn evaluate(m: &mut lua.VM, rt: &mut Runtime, call: Invocation, source: Source, slot: usize, turn: u64) -> Result<Answer, lua.Error> {
     let (reply, kind, direct, ctx) = match call {
         Invocation.Pass => return Ok(NO_ANSWER),
         Invocation.Handled => return Ok(HANDLED),
@@ -42,8 +48,8 @@ fn evaluate(m: &mut lua.VM, rt: &mut Runtime, call: Invocation, slot: usize, out
         if steps == 0 { return Err(error("hook instruction limit")) }
         lua.set_step_limit(m, steps)
         config.CALLBACKS += 1
-        let step = lua.call_value(m, callback, &[ctx], out)?
-        let n = finish(m, rt, step, out)?
+        let n = (await finish_callback(m, rt, callback, ctx))?
+        if turn != ticket(source, slot) { return Ok(NO_ANSWER) }
         if n > 1 && (reply == Reply.Console || reply == Reply.Http) {
             return Err(error("a plugin callback must return at most one result"))
         }
@@ -71,16 +77,29 @@ fn evaluate(m: &mut lua.VM, rt: &mut Runtime, call: Invocation, slot: usize, out
     }
 }
 
-enum Source { Session, Operator, Timer, Http, Lease, Local, Bus, Screen }
+enum Source { Session, Operator, Timer, Http, Lease, Local, Bus, Screen, Permission }
+
+// Keep one interpreter in charge of the callback queue until its last
+// outstanding storage operation and reply have finished.
+static var CALLING: bool = false
+static var PUBLISH_WAITER: u32 = 0
+
+async fn between_callbacks() {
+    while CALLING {
+        PUBLISH_WAITER = event.me()
+        await event.pending()
+    }
+    PUBLISH_WAITER = 0
+}
 
 fn observer(m: &mut lua.VM, source: Source) -> Result<Invocation, lua.Error> {
     match source {
         Source.Local => {
             let notice = match config.take_notice() { Some(v) => v, None => return Ok(Invocation.Pass) }
             plugins.notify(&notice)
-            if notice.audience & 1 == 0 { return Ok(Invocation.Pass) }
+            if !notice.script { return Ok(Invocation.Pass) }
             let t = lua.new_table(m)?
-            put(m, t, "subject", config.PLAYER_SUBJECT)?
+            put(m, t, "subject", &notice.subject)?
             put(m, t, "payload_json", &notice.payload)?
             Ok(Invocation.Chain(LOCAL_EVENT, t))
         }
@@ -104,8 +123,9 @@ fn observer(m: &mut lua.VM, source: Source) -> Result<Invocation, lua.Error> {
 // Service up to eight sessions and one item from every other source per
 // turn so a busy command, event stream or repeating timer cannot starve
 // another source. No caller waits after its answer has been published.
-fn poll(m: &mut lua.VM, rt: &mut Runtime) -> bool {
-    let sources = [Source.Operator, Source.Timer, Source.Http, Source.Lease, Source.Local, Source.Bus, Source.Screen]
+async fn poll(m: &mut lua.VM, rt: &mut Runtime) -> bool {
+    bus.flush_permissions()
+    let sources = [Source.Operator, Source.Timer, Source.Http, Source.Lease, Source.Local, Source.Bus, Source.Screen, Source.Permission]
     var sessions = true
     for i in 0..8 + sources.len() {
         let source = if i < 8 { Source.Session } else { sources[i - 8] }
@@ -127,16 +147,23 @@ fn poll(m: &mut lua.VM, rt: &mut Runtime) -> bool {
                 (op.slot, if op.console { console_callback(m, rt, &op) } else { http_callback(m, rt, &op) })
             }
             Source.Timer => (config.NONE, tick(m, rt)),
+            Source.Permission => (config.NONE, permission_notice(m, rt)),
             Source.Http => (config.NONE, http_complete(m, rt)),
             Source.Lease => (config.NONE, lease_complete(m, rt)),
             _ => (config.NONE, observer(m, source)),
         }
-        var out: [u8; >..] = []
-        let outcome = match job { Ok(call) => evaluate(m, rt, call, slot, &mut out), Err(e) => Err(e) }
+        let turn = ticket(source, slot)
+        CALLING = true
+        let outcome = match job { Ok(call) => await evaluate(m, rt, call, source, slot, turn), Err(e) => Err(e) }
+        CALLING = false
         let answer = match outcome {
             Ok(a) => a,
             Err(e) => {
-                if source == Source.Operator { plugins.extension_error(slot) }
+                if source == Source.Operator && turn == ticket(source, slot) {
+                    // A protected call may have handled a storage timeout.
+                    // Classify only an error which escaped the whole callback.
+                    plugins.extension_error(slot, config.equal(&e.message, &UNCONFIRMED_STORE))
+                }
                 failed(&e)
                 FAILURE
             }
@@ -146,12 +173,12 @@ fn poll(m: &mut lua.VM, rt: &mut Runtime) -> bool {
         rt.subject.clear()
         rt.server.clear()
         let _ = lua.release_values(m, mark)
-        output(&out)
-        if source == Source.Session {
+        if source == Source.Session && turn == ticket(source, slot) {
             ASKS[slot].a = answer
             ASKS[slot].state = ANSWERED
             event.wake_set(ASKS[slot].who)
         }
+        if PUBLISH_WAITER != 0 { event.wake_set(PUBLISH_WAITER); return true }
     }
-    sessions || bus.pending() || presentation.pending() || plugins.extension_pending() || config.notices()
+    sessions || bus.pending() || presentation.pending() || plugins.extension_pending() || config.notices() || permission_work()
 }

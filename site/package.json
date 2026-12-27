@@ -1,0 +1,17 @@
+{
+  "name": "rift-documentation",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/ibm-plex-sans": "6.0.0",
+    "@fontsource/ibm-plex-mono": "6.0.0",
+    "highlight.js": "11.13.0",
+    "marked": "18.4.4",
+    "parse5": "8.1.1"
+  }
+}

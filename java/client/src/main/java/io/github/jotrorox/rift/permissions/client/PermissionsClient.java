@@ -1,6 +1,19 @@
 package io.github.jotrorox.rift.permissions.client;
 
 import io.github.jotrorox.rift.messaging.Json;
+import io.github.jotrorox.rift.messaging.MessagingException;
+import io.github.jotrorox.rift.permissions.Actor;
+import io.github.jotrorox.rift.permissions.Applied;
+import io.github.jotrorox.rift.permissions.Change;
+import io.github.jotrorox.rift.permissions.ErrorCode;
+import io.github.jotrorox.rift.permissions.EventBus;
+import io.github.jotrorox.rift.permissions.Preview;
+import io.github.jotrorox.rift.permissions.PermissionException;
+import io.github.jotrorox.rift.permissions.PermissionTimeoutException;
+import io.github.jotrorox.rift.permissions.SubjectUpdatedEvent;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.concurrent.TimeoutException;
 import io.github.jotrorox.rift.messaging.ConnectionListener;
 import io.github.jotrorox.rift.messaging.MessagingClient;
 import io.github.jotrorox.rift.permissions.CommandReply;
@@ -51,13 +64,15 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
     private static final int BATCH = 16;
     private static final long TEMPORARY = TimeUnit.MINUTES.toNanos(1);
 
-    private record Version(long connection, long started, long revision, long expires) {}
+    private record Version(long connection, long started, long revision, long expires, long resync) {}
     private record Snapshot(Version version, CompiledSubject subject) {}
+    private record Local(CompiledSubject subject, long until) {}
 
     private static final class Player {
         final UUID id;
         volatile long forgetAfter;
         volatile Snapshot snapshot;
+        volatile Local local;
         volatile Version refused;
         CompletableFuture<CompiledSubject> waiting;
 
@@ -88,7 +103,13 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
     private final String server;
     private final String group;
     private final boolean listGroups;
-    private final boolean keepOffline;
+    private final OfflineStore offline;
+    private final PermissionEvents events;
+    private final List<CompletableFuture<io.github.jotrorox.rift.messaging.Subscription>> subscriptions;
+    private volatile List<Protocol.RegisteredPermission> registrations;
+    private CompletableFuture<Integer> pendingRegistration = CompletableFuture.completedFuture(0);
+    private volatile long registrationSession = -1;
+    private Version announced;
     private final Duration timeout;
     private final Logger log;
     private final Platform platform;
@@ -114,19 +135,43 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
         group = b.group;
         timeout = b.timeout;
         listGroups = b.listGroups;
-        keepOffline = b.keepOffline;
         log = b.log;
+        registrations = b.registrations;
+        try {
+            offline = OfflineStore.load(b.policy, log);
+        } catch (IOException error) {
+            throw new UncheckedIOException("Invalid permission offline policy", error);
+        }
+        events = new PermissionEvents(log);
         scope(ContextSet.empty()); // validate backend context before registering listeners
         platform = b.platform == null ? null : b.platform.apply(this);
+        // Subscriptions reduce latency. The revision watch still detects missed publications and
+        // keeps read-only principals working with only revision and subject.get grants.
+        subscriptions = List.of(
+                bus.subscribe(Protocol.UPDATE, null, message -> {
+                    requestRefresh();
+                    try {
+                        events.emit(Codec.readChangeEvent(Json.parse(message.text())));
+                    } catch (IllegalArgumentException error) {
+                        log.log(Level.WARNING, "Invalid permission change event", error);
+                    }
+                }),
+                bus.subscribe(Protocol.UPDATE_ALL, null, message -> requestRefresh()));
         bus.addListener(connections);
         worker.scheduleWithFixedDelay(this::synchronize, 0, 1, TimeUnit.SECONDS);
     }
 
     public static Builder builder() { return new Builder(); }
+    public String server() { return server; }
     public Optional<String> group() { return Optional.ofNullable(group); }
+
+    /** Whether emergency rules currently answer for this player. */
+    public boolean isFallback(UUID uuid) {
+        return !isAvailable() && offline.hasFallback() && compiled(uuid).isPresent();
+    }
     public Platform platform() { return platform; }
     @Override public Contexts contexts() { return this; }
-    @Override public long revision() { Version v = version; return v == null ? 0 : v.revision; }
+    @Override public long revision() { Version v = version; return v == null ? offline.revision() : v.revision; }
     @Override public List<GroupInfo> groups() { return groups; }
     @Override public boolean isAvailable() {
         Version v = version;
@@ -150,13 +195,100 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
         }
     }
 
+    @Override public EventBus events() { return events; }
+
+    @Override public CompletableFuture<Applied> apply(Change change) { return apply(null, change, null); }
+
+    @Override
+    public CompletableFuture<Applied> apply(Actor.Player actor, Change change, String reason) {
+        return edit(actor, change, reason, false).thenApply(Codec::readApplied).thenApply(applied -> {
+            if (applied.ops() > 0) requestRefresh();
+            return applied;
+        });
+    }
+
+    @Override
+    public CompletableFuture<Preview> preview(Actor.Player actor, Change change) {
+        return edit(actor, change, null, true).thenApply(Codec::readPreview);
+    }
+
+    private CompletableFuture<Json> edit(Actor.Player actor, Change change, String reason, boolean dryRun) {
+        var request = new Protocol.ApplyRequest(change, actor == null ? null : actor.uuid(), reason);
+        var fields = new LinkedHashMap<>(Json.object(Codec.toJson(request)).members());
+        if (dryRun) fields.put("dry_run", new Json.Bool(true));
+        return request(Protocol.APPLY, fields);
+    }
+
+    /** Replace the registry for this backend, including removing stale plugin declarations. */
+    public synchronized CompletableFuture<Integer> registerPermissions(List<Protocol.RegisteredPermission> permissions) {
+        var copy = List.copyOf(permissions);
+        if (copy.size() > 4096 || copy.stream().map(Protocol.RegisteredPermission::node).distinct().count() != copy.size()) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Expected up to 4096 distinct nodes"));
+        }
+        // A full registry can exceed a single frame. Serialize replacements so that
+        // another call cannot interleave with the append requests of this one.
+        long session = connection.get();
+        var result = pendingRegistration.handle((count, error) -> 0);
+        for (int i = 0; i < Math.max(1, copy.size()); i += 256) {
+            var batch = copy.subList(i, Math.min(i + 256, copy.size()));
+            boolean append = i != 0;
+            result = result.thenCompose(total -> {
+                var fields = new LinkedHashMap<>(Json.object(Codec.toRegisterJson(batch)).members());
+                if (append) fields.put("append", new Json.Bool(true));
+                return request(Protocol.REGISTER, fields)
+                        .thenApply(reply -> total + Math.toIntExact(Json.number(Json.object(reply).get("registered"))));
+            });
+        }
+        pendingRegistration = result.thenApply(total -> {
+            registrations = copy;
+            registrationSession = session;
+            return total;
+        });
+        return pendingRegistration.copy();
+    }
+
+    private synchronized void restoreRegistrations(long session) {
+        // A caller can submit a replacement while the handshake is finishing.
+        // Wait for that write before choosing what to restore on this connection.
+        if (registrations == null || registrationSession == session || !pendingRegistration.isDone()) return;
+        registrationSession = session;
+        registerPermissions(registrations).exceptionally(error -> {
+            if (!closed && connection.get() == session) {
+                log.warning("Could not register plugin permissions. " + error);
+            }
+            return null;
+        });
+    }
+
+    /** Fetch the typed group directory, optionally with permission nodes for selected groups. */
+    public CompletableFuture<Protocol.GroupsReply> fetchGroups(Protocol.GroupsGetRequest query) {
+        return request(Protocol.GROUPS_GET, Json.object(Codec.toJson(query)).members()).thenApply(Codec::readGroupsReply);
+    }
+
+    public CompletableFuture<Protocol.HelloReply> hello() {
+        var hello = new Protocol.HelloRequest(server, revision(), "rift-java/" + Protocol.VERSION);
+        return request(Protocol.HELLO, Json.object(Codec.toJson(hello)).members()).thenApply(Codec::readHelloReply);
+    }
+
+    /** Ask all replicas to reload. Requires the control grant. */
+    public CompletableFuture<Protocol.ResyncRequest> resync() {
+        return request("rift.perms.sync", Map.of()).thenApply(Codec::readResyncRequest);
+    }
+
     private CompletableFuture<Json> request(String subject, Map<String, Json> fields) {
         if (closed) {
             return CompletableFuture.failedFuture(new IllegalStateException("Rift permission client closed"));
         }
         byte[] body = new Json.Obj(fields).toString().getBytes(StandardCharsets.UTF_8);
         return bus.request(subject, body, timeout).orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS)
-                .thenApply(reply -> Codec.response(reply.text()));
+                .handle((reply, failure) -> {
+                    if (failure == null) return Codec.response(reply.text());
+                    Throwable cause = failure instanceof CompletionException ? failure.getCause() : failure;
+                    if (cause instanceof TimeoutException) throw new PermissionTimeoutException(subject + " timed out");
+                    ErrorCode code = cause instanceof MessagingException e && e.code() == MessagingException.PERMISSION
+                            ? ErrorCode.FORBIDDEN : ErrorCode.UNAVAILABLE;
+                    throw new PermissionException(code, subject + " failed", cause);
+                });
     }
 
     /**
@@ -191,7 +323,7 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
             fields.put("actor", new Json.Str(actor.toString()));
         }
         fields.put("line", new Json.Str(Objects.requireNonNull(line)));
-        return request("rift.perms.command", fields).thenApply(Codec::command).thenApply(reply -> {
+        return request("rift.perms.command", fields).thenApply(Codec::readCommandReply).thenApply(reply -> {
             if (reply.accepted()) {
                 requestRefresh();
             }
@@ -234,10 +366,12 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
             }
             Json.Obj watch = Json.object(request("rift.perms.revision", Map.of("watch", new Json.Bool(true))).join());
             Version next = new Version(session, Json.number(watch.get("started")),
-                    Json.number(watch.get("revision")), Json.number(watch.get("expires")));
+                    Json.number(watch.get("revision")), Json.number(watch.get("expires")),
+                    watch.get("resync") == null ? 0 : Json.number(watch.get("resync")));
             if (!next.equals(version) && listGroups) {
                 try {
-                    groups = Codec.list(request("rift.perms.groups.get", Map.of()).join(), Codec::group);
+                    var directory = fetchGroups(new Protocol.GroupsGetRequest(null, false)).join();
+                    groups = directory.revision() == next.revision ? directory.groups() : List.of();
                 } catch (CompletionException failure) {
                     groups = List.of();
                     log.warning("Rift group weights unavailable. Check the rift.perms.groups.get grant.");
@@ -247,6 +381,8 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
                 return;
             }
             boolean reconnect = version == null;
+            offline.advance(next.revision, announced != null && !next.equals(announced));
+            offline.prune(players.keySet(), now);
             version = next;
             freshUntil = System.nanoTime() + timeout.toNanos() + TimeUnit.SECONDS.toNanos(2);
             List<Player> work = new ArrayList<>();
@@ -259,12 +395,22 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
             for (int i = 0; i < work.size() && !closed; i += BATCH) {
                 fetch(work.subList(i, Math.min(i + BATCH, work.size())), next);
             }
+            if (!next.equals(announced) && isAvailable()) {
+                announced = next;
+                hello().exceptionally(error -> {
+                    log.fine(() -> "Permission backend announcement unavailable. " + error);
+                    return null;
+                });
+            }
+            if (isAvailable()) restoreRegistrations(session);
         } catch (RuntimeException failure) {
             if (!closed && version != null) {
                 Throwable cause = failure.getCause() == null ? failure : failure.getCause();
                 log.warning("Could not synchronize Rift permissions (" + cause + ")");
             }
             unavailable();
+        } finally {
+            offline.flush(log);
         }
     }
 
@@ -273,10 +419,9 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
             version = null;
             groups = List.of();
             for (Player p : players.values()) {
-                if (!keepOffline) {
-                    p.snapshot = null;
-                }
+                p.snapshot = null;
                 changed(p.id);
+                compiled(p.id).ifPresent(local -> events.emit(new SubjectUpdatedEvent(p.id, local.revision())));
             }
         }
     }
@@ -300,6 +445,7 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
                 // One subject can exceed max_payload_bytes. Fail only that player.
                 Player p = batch.getFirst();
                 if (players.get(p.id) == p) {
+                    offline.forget(p.id);
                     var waiting = p.replace(null, next);
                     if (waiting != null) {
                         waiting.completeExceptionally(failure.getCause());
@@ -330,11 +476,13 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
             Player p = batch.get(i);
             if (players.get(p.id) == p) {
                 CompiledSubject subject = subjects.get(i);
+                offline.remember(subject);
                 var waiting = p.replace(new Snapshot(next, subject), null);
                 if (waiting != null) {
                     waiting.complete(subject);
                 }
                 changed(p.id);
+                events.emit(new SubjectUpdatedEvent(p.id, subject.revision()));
             }
         }
     }
@@ -363,6 +511,7 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
             }
             Optional<CompiledSubject> known = compiled(uuid);
             if (known.isPresent()) {
+                if (!isAvailable()) requestRefresh();
                 return CompletableFuture.completedFuture(known.get());
             }
             if (p.waiting == null) {
@@ -386,11 +535,20 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
     @Override
     public Optional<CompiledSubject> compiled(UUID uuid) {
         Player p = players.get(uuid);
-        Snapshot snap = p == null ? null : p.snapshot;
-        if (closed || snap == null || (isAvailable() ? !snap.version.equals(version) : !keepOffline)) {
-            return Optional.empty();
+        if (closed || p == null) return Optional.empty();
+        if (!isAvailable()) {
+            if (p.refused != null) return Optional.empty();
+            long time = now();
+            if (!offline.hasFallback()) return Optional.ofNullable(offline.get(uuid, time));
+            Local cached = p.local;
+            if (cached == null || cached.until <= time) {
+                cached = new Local(offline.fallback(uuid, time), offline.nextExpiry(time));
+                p.local = cached;
+            }
+            return Optional.of(cached.subject);
         }
-        return Optional.of(snap.subject);
+        Snapshot snap = p.snapshot;
+        return snap != null && snap.version.equals(version) ? Optional.of(snap.subject) : Optional.empty();
     }
 
     private ContextSet scope(ContextSet active) {
@@ -465,6 +623,11 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
         closed = true;
         bus.removeListener(connections);
         worker.shutdownNow();
+        subscriptions.forEach(future -> {
+            if (!future.cancel(false)) future.thenAccept(io.github.jotrorox.rift.messaging.Subscription::close);
+        });
+        events.close();
+        offline.flush(log);
         players.keySet().forEach(this::playerLeft);
         listeners.clear();
         calculators.clear();
@@ -475,7 +638,8 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
         private String server;
         private String group;
         private boolean listGroups;
-        private boolean keepOffline;
+        private OfflinePolicy policy = OfflinePolicy.deny();
+        private List<Protocol.RegisteredPermission> registrations;
         private Duration timeout = Duration.ofSeconds(5);
         private Logger log = Logger.getLogger(PermissionsClient.class.getName());
         private Function<PermissionsClient, Platform> platform;
@@ -484,9 +648,21 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
 
         public Builder messaging(MessagingClient bus) { this.bus = bus; return this; }
         public Builder server(String server) { this.server = server; return this; }
-        public Builder group(String group) { this.group = group; return this; }
+        public Builder group(String group) { this.group = group == null || group.isBlank() ? null : group; return this; }
+        /** Read the identity assigned to this server by the managed instance supervisor. */
+        public Builder fromEnvironment() { return fromEnvironment(System::getenv); }
+        public Builder fromEnvironment(Function<String, String> variables) {
+            String name = variables.apply("RIFT_SERVER_NAME");
+            if (name == null || name.isBlank()) throw new IllegalStateException("RIFT_SERVER_NAME is missing");
+            return server(name).group(variables.apply("RIFT_SERVER_GROUP"));
+        }
         public Builder groupDirectory(boolean enabled) { listGroups = enabled; return this; }
-        public Builder lastSnapshot(boolean enabled) { keepOffline = enabled; return this; }
+        public Builder offlinePolicy(OfflinePolicy policy) { this.policy = Objects.requireNonNull(policy); return this; }
+        /** Replay these declarations on each fresh connection. */
+        public Builder permissions(List<Protocol.RegisteredPermission> permissions) {
+            registrations = List.copyOf(permissions);
+            return this;
+        }
         public Builder platform(Function<PermissionsClient, Platform> factory) { platform = factory; return this; }
         public Builder logger(Logger log) { this.log = Objects.requireNonNull(log); return this; }
         public Builder requestTimeout(Duration timeout) {

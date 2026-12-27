@@ -7,7 +7,7 @@ use plugins
 use exec.event
 use players
 
-pub enum Ask { Route, Login, Initial, Join, Leave, Transfer, Switch, Chat, Command, Kick, Status, Suggest }
+pub enum Ask { Route, Login, Initial, Join, Leave, Transfer, Switch, Chat, BackendCommand, Command, Kick, Status, Suggest }
 
 pub struct Question {
     pub ask: Ask,
@@ -88,10 +88,25 @@ fn event_for(ask: Ask) -> usize {
         Ask.Transfer => TRANSFER,
         Ask.Switch => SWITCH,
         Ask.Kick => KICK,
-        Ask.Chat => CHAT,
+        Ask.Chat | Ask.BackendCommand => CHAT,
         Ask.Command => COMMAND,
         Ask.Status | Ask.Suggest => EVENTS,
     }
+}
+
+async fn invoke_lua(q: Question, player: usize, target: usize, line: &[u8]) -> Answer {
+    var i = free_slot()
+    while i == SLOTS {
+        WAITING |= event.me()
+        await event.pending()
+        i = free_slot()
+    }
+    let guard = Reservation { slot: i }
+    submit(i, q, player, target, line)
+    while ASKS[i].state != ANSWERED { await event.pending() }
+    let a = ASKS[i].a
+    close(guard)
+    a
 }
 
 async fn enqueue(q: Question, player: usize, target: usize, line: &[u8]) -> Answer {
@@ -99,20 +114,17 @@ async fn enqueue(q: Question, player: usize, target: usize, line: &[u8]) -> Answ
     if kind == EVENTS || OWNER == 0 || q.listener >= config.NLISTENERS || line.len() > 2048 { return FAILURE }
     var a = NO_ANSWER
     if LIVE_HOOKS[kind] != 0 || kind == COMMAND {
-        var i = free_slot()
-        while i == SLOTS {
-            WAITING |= event.me()
-            await event.pending()
-            i = free_slot()
-        }
-        let guard = Reservation { slot: i }
-        submit(i, q, player, target, line)
-        while ASKS[i].state != ANSWERED { await event.pending() }
-        a = ASKS[i].a
-        close(guard)
+        a = await invoke_lua(q, player, target, line)
         // Choosing a destination cannot bypass an admission check.
         let redirected = a.backend != config.NONE && (kind == LOGIN || kind == TRANSFER)
         if a.failed || (a.handled && !redirected) { return a }
+    }
+    // A registered command belongs to its owner. Unhandled backend
+    // commands go through chat moderation with the command context.
+    if kind == COMMAND && LIVE_HOOKS[CHAT] != 0 && !config.command(command_name(line)) {
+        let chat = Question { ask: Ask.BackendCommand, ..q }
+        a = await invoke_lua(chat, player, target, line)
+        if a.failed || a.handled { return a }
     }
     let to = if a.backend != config.NONE { a.backend } else { target }
     if plugins.enabled(kind) || (kind == COMMAND && plugins.enabled(CHAT)) {
@@ -121,7 +133,7 @@ async fn enqueue(q: Question, player: usize, target: usize, line: &[u8]) -> Answ
             name: &q.name, uuid: &q.uuid, host: &q.host, ip: &q.ip,
             target: to, line: line,
         }
-        let result = await plugins.dispatch(&ctx)
+        let result = await plugins.dispatch(&ctx, q.ask == Ask.BackendCommand)
         if result.failed || result.handled {
             return Answer { failed: result.failed, handled: result.handled, backend: result.backend, text: result.text }
         }

@@ -89,6 +89,10 @@ fn replay_stream(data: &[u8], now: u64, check: bool, out: &mut [u8; >..]) -> Res
     if opcode == 10 { read_patterns(&mut r, &mut p.publish)? }
     read_patterns(&mut r, &mut p.subscribe)?
     let args = r.rest()
+    // Permission change cursors are per peer. Even replay of a committed
+    // or restored command must never advance a local subscriber.
+    var stream = bytes.reader(args)
+    if str.eq(read_string(&mut stream)?, CHANGES) { return Err(bytes.Error.Tag) }
     Ok(stream_command(&p, opcode, &args[0..args.len().min(1024)], args, now, check, out))
 }
 
@@ -190,7 +194,7 @@ async fn replicated_reply(principal: &Principal, opcode: u8, args: &[u8], ms: us
 }
 
 async fn replicate(principal: usize, opcode: u8, args: &[u8], dest: &mut mem.Buffer<u8>) -> ResultCode {
-    let id = match await replicated_reply(&LIVE.principals[principal], opcode, args, LIVE.io_ms.min(5000)) {
+    let id = match await replicated_reply(principal_at(principal), opcode, args, LIVE.io_ms.min(5000)) {
         Ok(v) => v,
         Err(code) => return code,
     }

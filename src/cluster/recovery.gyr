@@ -56,13 +56,18 @@ fn write_survivor(dir_name: &[u8]) -> bool {
         image.clear()
         REVISION = 0
         SOURCES.deployed.clear()
-        SOURCES.previous.clear()
     }
     // No Minecraft session or in-flight reservation can survive fencing.
     if coordinated() {
         for id in 1..OWNERS { begin_owner(id, 0) }
         ORDER = 0
     }
+    // Keep committed templates and placements, but abandon transactions
+    // whose original controllers and uploaders no longer exist.
+    UPLOAD = 0
+    PARTIAL = 0
+    JOB_MOVE = NO_RELOCATION
+    reset_audit_sequences()
     reset_leases()
     bus.restart_stream_epoch()
     checkpoint(&mut image)
@@ -72,7 +77,7 @@ fn write_survivor(dir_name: &[u8]) -> bool {
     sys.random(&mut seed)
     let ready = disk.start_group(&mut target, &mut node, bytes.get_u64be(&seed, 0), 1).is_ok() &&
         raft.campaign(&mut node).is_ok() && raft.committed(&node) == 1 &&
-        raft.compact(&mut node, 1, &image).is_ok() && disk.flush(&mut target, &mut node).is_ok()
+        compact_snapshot(dir_name, &mut node, 1, &image) && disk.flush(&mut target, &mut node).is_ok()
     if disk.close(target).is_err() || !ready { return false }
     // Read through the normal checksum, slot and group guards before
     // publishing the new directory, including a byte-for-byte image check.
@@ -81,14 +86,18 @@ fn write_survivor(dir_name: &[u8]) -> bool {
     let ok = disk.start(&mut check, &mut restored, 1, false).is_ok() && raft.committed(&restored) == 1
     if disk.close(check).is_err() || !ok { return false }
     let snap = match raft.snapshot(&restored) { Some(s) => s, None => return false }
-    snap.config.voters == 1 && snap.config.outgoing == 0 && equal_bytes(snap.data, &image)
+    snap.config.voters == 1 && snap.config.outgoing == 0 && equal_snapshot(dir_name, snap.data, &image)
 }
 
-fn publish_survivor(dest: &[u8], group: &[u8]) -> bool {
+fn publish_survivor(dest: &[u8], group: &[u8], portable: bool) -> bool {
     NEXT.group.clear()
     NEXT.group.extend(group)
     NEXT.members.clear()
     NEXT.bound = 1
+    NEXT.birth.clear()
+    NEXT.birth.push(NEXT.name)
+    NEXT.seeded = false
+    NEXT.birth_witnesses = 0
     NEXT.founders = 1
     NEXT.id = 1
     NEXT.voters = 1
@@ -102,14 +111,16 @@ fn publish_survivor(dest: &[u8], group: &[u8]) -> bool {
     var stage: [u8; >..<] = []
     // Resolve links and dot segments before staging anything. The source
     // directory and all its descendants must remain available for backups.
-    let source_len = path.canonicalize(&mut stage, &LIVE.store).unwrap_or(0)
-    let parent_len = path.canonicalize(&mut stage, parent).unwrap_or(0)
-    if source_len == 0 || parent_len == 0 { return bad("cannot resolve source or destination parent") }
-    if parent_len >= source_len && equal_bytes(&stage[0..source_len], &stage[source_len..2 * source_len]) &&
-        (parent_len == source_len || stage[2 * source_len] == b'/' || source_len == 1) {
-        return bad("choose a recovery destination outside the original storage directory")
+    if !portable {
+        let source_len = path.canonicalize(&mut stage, &LIVE.store).unwrap_or(0)
+        let parent_len = path.canonicalize(&mut stage, parent).unwrap_or(0)
+        if source_len == 0 || parent_len == 0 { return bad("cannot resolve source or destination parent") }
+        if parent_len >= source_len && equal_bytes(&stage[0..source_len], &stage[source_len..2 * source_len]) &&
+            (parent_len == source_len || stage[2 * source_len] == b'/' || source_len == 1) {
+            return bad("choose a recovery destination outside the original storage directory")
+        }
+        stage.clear()
     }
-    stage.clear()
     if temp.create_dir_in(parent, ".rift-recover-", &mut stage).is_err() { return bad("cannot create recovery staging directory") }
     if !write_survivor(&stage) || !missing(dest) || file.rename(&stage, dest).is_err() {
         let _ = dir.remove_all(&stage)
@@ -135,7 +146,7 @@ pub fn recover(dest: &[u8], group: &[u8]) -> bool {
     }
     permissions.commit()
     bus.commit()
-    let ok = read_survivor(&mut source) && publish_survivor(dest, group)
+    let ok = read_survivor(&mut source) && publish_survivor(dest, group, false)
     let closed = disk.close(source)
     ok && closed.is_ok()
 }

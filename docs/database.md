@@ -108,17 +108,20 @@ responsible for shared cluster data.
 
 Rift stores versioned rows in `rift_state(slot, format, payload)`. Slots
 1 through 3 hold the managed, permission and Lua snapshots. Slots 4 through
-16387 hold checksummed player records. Each login, switch, departure or
-language edit updates only the affected account. A snapshot fits in 16 MiB.
+65538 hold checksummed player records. Each login, switch, departure or
+language edit updates only the affected account. A snapshot fits in 20 MiB.
 Size server packet limits for your largest encoded snapshot, including
 base64 overhead for Lua values. Treat the table and exports as sensitive.
 Use the operator interfaces to change records.
 
 ## Player directory
 
-The directory keeps the 16,384 most recently seen accounts per proxy. When
-full, it evicts the oldest offline record. Without a database it lives in
-memory until restart. A name match ignores case and selects the most recent
+The directory keeps the 65,535 most recently seen accounts. A standalone
+proxy evicts the oldest offline record when full. It keeps records in
+memory until restart if no database is configured. A [persistent
+cluster](shared-data.md) uses one directory in Raft, including when peers
+have no SQL database. All peers evict the same least recently seen record
+in committed order. A name match ignores case and selects the most recent
 account with that name. UUIDs are stable across renames for authenticated
 players. Use UUIDs for administrative changes.
 
@@ -135,7 +138,10 @@ The default result limit is 20 and the maximum is 100. Records include
 `uuid`, `name`, `first_seen`, `last_seen` in Unix seconds, `last_ip`,
 `last_server`, `online` and an optional `language`. The IP address may come
 from a trusted forwarding proxy. Restrict access to operators and plugins
-that need this information.
+that need this information. Set `players = { record_ip = false }` at the
+top level to leave `last_ip` empty on future observations while preserving
+names, language and recent activity. Changing this setting does not purge
+existing records, earlier log entries or backups.
 
 Changing the preferred language requires the `console` grant. A tag has at
 most 32 ASCII letters, digits, underscores or hyphens. The change applies to

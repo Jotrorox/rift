@@ -1068,7 +1068,7 @@ def network(ports):
         backends = {{ {", ".join(entries)} }},
         routes = {{ public = {{ {", ".join(routes)} }} }},
         metrics = "127.0.0.1:0",
-        limits = {{ max_connections_per_address = 5120 }},
+        limits = {{ max_connections_per_address = 16384 }},
         translation = {{ enabled = true, detect = false }}
     }}
     """

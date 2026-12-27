@@ -1,5 +1,5 @@
 -- Local callbacks work without a network broker. See docs/messaging.md
--- for a client, certificate requirements and the binary protocol.
+-- for a client and docs/bus-logins.md for per-instance credentials.
 return {
     listeners = { public = "127.0.0.1:25565" },
     backends = { lobby = "127.0.0.1:25566" },
@@ -28,8 +28,13 @@ return {
         --     },
         -- },
         -- storage_path = "bus.bin",
+        -- changes_path = "permissions.changes",
         -- streams = {
-        --     jobs = { subjects = { "game.jobs.>" }, max_messages = 128 },
+        --     jobs = {
+        --         subjects = { "game.jobs.>" },
+        --         max_messages = 128, max_bytes = 1048576,
+        --         max_payload_bytes = 65536, max_consumers = 16,
+        --     },
         -- },
     },
 

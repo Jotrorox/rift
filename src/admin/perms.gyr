@@ -1,0 +1,45 @@
+// The operator grant is checked after reading the body as well, so account
+// rotation during a long import cannot reuse an obsolete authorization.
+use bus
+use cluster
+use config
+use http
+use mem
+use permissions
+use str
+
+const PERMS_PATH: &[u8] = "/api/perms/"
+
+fn permission_limit(req: &http.MessageHead) -> usize {
+    if req.method == http.Post && config.equal(req.path, "/api/perms/import") { return 16 * 1024 * 1024 }
+    1024 * 1024
+}
+
+fn permission_route(who: &Actor, req: &http.MessageHead, body: &mem.Buffer<u8>, reply: &mut mem.Buffer<u8>, binary: &mut bool) -> u16 {
+    if who.grants & PERMS == 0 || scoped(who) { return fail(reply, 403, "Permission denied.") }
+    if cluster.is_witness() { return fail(reply, 409, "A witness cannot manage permissions.") }
+    var actor: [u8; ..64] = []
+    actor.extend("operator:")
+    actor.extend(&who.name)
+    let path = &req.path[PERMS_PATH.len()..req.path.len()]
+    var out: [u8; >..] = []
+    let status = permissions.http_request(req.method, path, req.query, mem.values(body), &actor, &mut out)
+    if req.method != http.Get && req.method != http.Head {
+        audit(who, "perms", path, status)
+        bus.flush_permissions()
+    }
+    if status >= 400 {
+        if out.len() > 0 { return fail(reply, status, &out) }
+        return fail(reply, status, match status {
+            403 => "Permission denied.",
+            404 => "Permission resource not found.",
+            405 => "Unsupported permission method.",
+            409 => "Conflicting permission change.",
+            503 => "Permission store unavailable.",
+            _ => "Invalid permission request.",
+        })
+    }
+    if mem.try_extend(reply, &out).is_err() { return 503 }
+    binary = config.equal(path, "export") && out.len() >= 2 && out[0] == 0x1f && out[1] == 0x8b
+    status
+}

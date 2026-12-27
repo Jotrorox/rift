@@ -1,0 +1,146 @@
+// A controller can keep an independent repository even when the owner
+// and its game directory are on a different physical machine. Controllers
+// fetch the manifest first and ask for only missing content.
+use bytes
+use config
+use fmt
+use crypto.sha256
+use hal.host.Errno
+use hal.timer
+use mem
+use os.clock
+use os.file
+use os.sys
+
+pub struct BackupContent { pub digest: [u8; 32], pub size: u64 }
+pub const COPY_CATALOG: u8 = 1
+pub const COPY_MANIFEST: u8 = 2
+pub const COPY_OBJECT: u8 = 3
+
+pub fn requested_backup(i: usize) -> u64 {
+    if OWNER == i && JOB == Job.Backup { return REQUESTED }
+    0
+}
+
+pub fn export_backup(i: usize, action: u8, id: u64, digest: &[u8; 32], offset: u64, reply: &mut mem.Buffer<u8>) -> u16 {
+    if BACKUP.directory.len() == 0 || !owns(i) || CLOSING || moving(i) { return 404 }
+    if OWNER == i && JOB == Job.Forget { return 409 }
+    if action == COPY_CATALOG {
+        for entry in CATALOG[i] {
+            var time: [u8; 8] = [0; 8]
+            bytes.set_u64be(&mut time, 0, entry.id)
+            if mem.try_extend(reply, &time).is_err() { return 503 }
+        }
+        return 200
+    }
+    if OWNER == i && JOB == Job.Backup && REQUESTED == id { return 425 }
+    var found = false
+    for entry in CATALOG[i] { if entry.id == id { found = true; break } }
+    if !found { return 404 }
+    let path_ = if action == COPY_MANIFEST { archive_path(i, id) } else if action == COPY_OBJECT {
+        match object_name(i, digest) { Ok(name) => name, Err(_) => return 404 }
+    } else { return 400 }
+    let f = match regular(&path_, sys.O_RDONLY) { Ok(f) => f, Err(_) => return 404 }
+    let total = file.size(&f).unwrap_or(0xffffffffffffffff)
+    var ok = total <= 1099511627776 && offset <= total
+    if ok {
+        let n = (total - offset).min(FILE_PART as u64) as usize
+        let start = mem.len(reply)
+        ok = mem.try_extend_zeroed(reply, n).is_ok() && file.read_exact_at(&f, &mut mem.values_mut(reply)[start..start + n], offset).is_ok()
+        bytes.set_u64be(mem.values_mut(reply), 2, total)
+        mem.values_mut(reply)[10] = if cloud_enabled() { 1 } else { 0 }
+    }
+    let _ = file.close(f)
+    if ok { 200 } else { 500 }
+}
+
+pub fn copy_allowed(i: usize) -> bool {
+    STARTUP == 1 && !CLOSING && !HALT_BACKUPS && BACKUP.directory.len() != 0 && JOB == Job.Idle &&
+        i < config.NBACKENDS && delegated(i) && can_control(i) && !moving(i)
+}
+
+pub fn copy_required(i: usize, id: u64) -> bool {
+    if id == 0 || !copy_allowed(i) { return false }
+    if CATALOG[i].len() >= BACKUP.keep && CATALOG[i][BACKUP.keep - 1].id >= id { return false }
+    for entry in CATALOG[i] { if entry.id == id { return false } }
+    true
+}
+
+pub fn copy_status(i: usize, action: u8, result: &mut mem.Buffer<u8>) -> bool {
+    if action != BACKUP_ROW && action != BACKUP_STATUS { return false }
+    if !(OWNER == i && (JOB == Job.Copy || JOB == Job.Forget)) && (can_control(i) || CATALOG[i].len() == 0) { return false }
+    var text: [u8; >..] = []
+    if action == BACKUP_STATUS { fmt.push(&mut text, "{{\"enabled\":true,\"keep\":{},\"servers\":[", BACKUP.keep) }
+    backup_row(i, &mut text)
+    if action == BACKUP_STATUS { text.extend("]}") }
+    mem.try_extend(result, &text).is_ok()
+}
+
+pub fn copy_begin(i: usize, id: u64) -> bool {
+    if !copy_required(i, id) || repository(i, true).is_err() { return false }
+    OWNER = i
+    JOB = Job.Copy
+    BACKUP_ERRORS[i] = []
+    LAST_ATTEMPT[i] = clock.realtime_ns() / 1000000
+    WORKERS += 1
+    true
+}
+
+pub fn copy_done(i: usize, complete: bool) {
+    if JOB != Job.Copy || OWNER != i { return }
+    if !complete && BACKUP_ERRORS[i].len() == 0 { backup_error(i, "controller copy incomplete, owner backup retained") }
+    OWNER = config.NONE
+    JOB = Job.Idle
+    WORKERS -= 1
+}
+
+pub fn copy_forget(i: usize, which: &[u8]) {
+    if !copy_allowed(i) || CATALOG[i].len() == 0 { return }
+    var message: [u8; >..] = []
+    let _ = forget_backups(backup_name(i), which, &mut message)
+}
+
+pub fn copy_stage(i: usize, name: &mut [u8; ..1024]) -> Result<file.File, Errno> { make_archive(i, name) }
+
+pub fn manifest_limit() -> u64 { BACKUP.files as u64 * 1067 + (HEADER + FOOTER) as u64 }
+
+pub async fn copy_index(i: usize, id: u64, archive: &mut file.File, content: &mut mem.Buffer<BackupContent>) -> Result<(), Errno> {
+    var hash = sha256.new()
+    let meta = begin_manifest(i, id, archive, &mut hash)?
+    var remaining = meta
+    for j in 0..meta.entries as usize {
+        let item = read_entry(archive, &mut hash, &mut remaining)?
+        if item.kind != 1 { mem.try_push(content, BackupContent { digest: item.digest, size: item.size })? }
+        if j % 128 == 127 { await timer.after(1.ms()) }
+        if CLOSING { return Err(STOPPED) }
+    }
+    end_manifest(archive, &mut hash, &meta, &remaining)
+}
+
+pub async fn copy_present(i: usize, content: &BackupContent) -> Result<bool, Errno> {
+    let path_ = object_name(i, &content.digest)?
+    if (await valid_object(&path_, &content.digest, content.size))? { return Ok(true) }
+    if !space_for(&bucket(i), content.size) { return Err(DISK_FULL) }
+    Ok(false)
+}
+
+pub async fn copy_store(i: usize, content: &BackupContent, name: &[u8]) -> Result<(), Errno> {
+    if !(await valid_object(name, &content.digest, content.size))? { return Err(DAMAGED) }
+    file.rename(name, &object_name(i, &content.digest)?)
+}
+
+pub async fn copy_publish(i: usize, id: u64, source: &[u8], owner_cloud: bool) -> Result<(), Errno> {
+    if CLOSING || !delegated(i) || moving(i) || !can_control(i) || !absent(&archive_path(i, id)) { return Err(CONFLICT) }
+    let manifest = regular(source, sys.O_RDONLY)?
+    let result = await verify_snapshot(i, id, &manifest)
+    let _ = file.close(manifest)
+    result?
+    file.rename(source, &archive_path(i, id))?
+    scan_snapshots(i)?
+    if LOCAL_IDS.len() > BACKUP.keep {
+        if LOCAL_DAMAGED { return Err(DAMAGED) }
+        let _ = (await collect_objects(i, &LOCAL_IDS, false, false, 0))?
+    }
+    if cloud_enabled() && !owner_cloud { return await mirror(i, id, false) }
+    Ok(())
+}

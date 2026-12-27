@@ -42,7 +42,19 @@ def addresses(n, kind=socket.SOCK_STREAM):
     sockets = [socket.socket(socket.AF_INET, kind) for _ in range(n)]
     try:
         for s in sockets:
-            s.bind((HOST, 0))
+            if kind != socket.SOCK_DGRAM:
+                s.bind((HOST, 0))
+                continue
+            # A peer can open many outbound QUIC routes before the last
+            # listener starts. Keep the fixture ports outside the usual
+            # ephemeral ranges so those dials cannot claim a later port.
+            for attempt in range(100):
+                try:
+                    s.bind((HOST, 12000 + secrets.randbelow(18000)))
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE or attempt == 99:
+                        raise
         return [s.getsockname()[1] for s in sockets]
     finally:
         for s in sockets:
@@ -429,13 +441,14 @@ async def fetch(client, name="worker", limit=32):
 async def retained(node, contender):
     extra = '''
     storage_path = "bus.bin",
-    streams = { jobs = { subjects = {"game.>"}, max_messages = 3, max_consumers = 8 } },'''
+    streams = { jobs = { subjects = {"game.>"}, max_messages = 3, max_consumers = 8, max_bytes = 1048656 } },'''
     source = node.source(extra=extra)
     path = node.root / "bus.bin"
     node.check(source, True)
-    node.check(source.replace("max_messages = 3", "max_messages = 257"), False)
+    node.check(source.replace("max_messages = 3", "max_messages = 100000"), True)
+    node.check(source.replace("max_messages = 3", "max_messages = 100001"), False)
     node.check(source.replace("max_consumers = 8", "max_consumers = -1"), False)
-    node.check(source.replace("max_messages = 3", "max_bytes=32, max_payload_bytes=33"), False)
+    node.check(source.replace("max_bytes = 1048656", "max_bytes=32, max_payload_bytes=33"), False)
     assert not path.exists()
     node.start(source)
     assert path.is_file() and (path.stat().st_mode & 0o077) == 0
@@ -490,7 +503,8 @@ async def retained(node, contender):
         assert await fetch(client) == [(2, 2, b"\x02")]
         assert await send_one(client, ack(2)) == OK
         assert await fetch(client) == []
-        # The byte ring wraps in the middle of a payload. Both count and byte
+        # The limit includes subject, reply and 32 bytes per record. The
+        # ring wraps in the middle of a payload. Both count and byte
         # limits evict older records, including unacknowledged deliveries.
         for value in (BIG, BIG, BIG[::-1]):
             assert (await send_one(client, store("game.job", value)))[0] == 11
@@ -537,6 +551,203 @@ async def directory(node):
                 assert await service(operator, "rift.players.lookup", {"target": "Nobody"}) is None
 
 
+async def player_services(node):
+    from managed_gyr import command, free_range
+    from minecraft import client_settings
+    from proxy import Backend, Player
+
+    first = free_range(2)
+    node.env["RIFT_LOBBY"] = secrets.token_hex(24)
+    node.env["RIFT_ARENA"] = secrets.token_hex(24)
+    extra = f"""
+    queue = {{ capacity = {{ arena = 1 }} }},
+    service_groups = {{ arena = {{ instances=2, balance='fill', port_range={{{first},{first + 1}}}, {command()} }} }},
+    permissions = {{ access = {{ arena = {{ deny = {{"Denied"}} }} }} }},
+    on_message = function(m)
+        if m.subject == "game.net.player" then
+            assert(rift.publish("rift.network.player", m.payload, m.reply) == 1)
+        elseif m.subject == "game.net.connect" then
+            rift.publish(m.reply, tostring(rift.publish("rift.network.connect", m.payload)))
+        end
+    end,
+    """
+    identities = """
+      {name="server.lobby", token_env="RIFT_LOBBY", preset="backend"},
+      {name="server.arena", token_env="RIFT_ARENA", preset="backend"},
+    """
+    with closing(Backend("lobby")) as backend:
+        source = node.source(backend=backend.port, callback=extra,
+                             subscriptions='{subject="game.net.player"},{subject="game.net.connect"}')
+        source = source.replace("principals = {", "principals = {" + identities)
+        node.start(source)
+        async with (node.client("RIFT_TEST_SERVICE") as user, node.client() as observer,
+                    node.client("RIFT_LOBBY") as lobby, node.client("RIFT_ARENA") as arena):
+            events, hold = await subscribe(observer, "rift.events.players")
+
+            async def seen(kind, name):
+                subject, _, body = unpack_message(await asyncio.wait_for(read_frame(events), 4))
+                item = json.loads(body)
+                assert subject == b"rift.events.players" and item["event"] == kind and item["name"] == name, item
+                return item
+
+            with (closing(Player(node.game, "Zed", 774)) as zed, closing(Player(node.game, "Alice", 774)) as alice,
+                  closing(Player(node.game, "Denied", 774)) as denied):
+                for player in (zed, alice, denied):
+                    assert player.where() == "lobby"
+                joins = [await seen("join", name) for name in ("Zed", "Alice", "Denied")]
+                assert all(row["connection_id"] > 0 and row["visible_to"] is None for row in joins)
+                row = await service(lobby, "rift.network.player", {"player": "alice"})
+                assert row["name"] == "Alice" and row["connection_id"] == joins[1]["connection_id"]
+                assert row["locale"] is None and row["listed"] and row["visible_to"] is None
+                explicit = {"connection_id": row["connection_id"]}
+                assert await service(user, "rift.players.get", explicit) == row
+                assert await service(lobby, "rift.network.player", explicit) == row
+                assert await service(observer, "game.net.player", explicit) == row
+                denied_move = {"player": "Denied", "group": "arena"}
+                forwarded = await request(observer, "game.net.connect", json.dumps(denied_move).encode())
+                assert unpack_message(forwarded)[2] == b"0"
+                alice.client.send(13, client_settings(774).replace(b"en_us", b"fr_fr"))
+                assert alice.where() == "lobby"
+                target = {"target": str(row["connection_id"])}
+                assert (await service(user, "rift.players.get", target))["locale"] == "fr_fr"
+                assert await service(user, "rift.players.names") == ["Alice", "Denied", "Zed"]
+                assert await service(user, "rift.players.names", {"prefix": "Z"}) == ["Zed"]
+                assert await service(user, "rift.players.names", {"offset": 1, "limit": 1}) == ["Denied"]
+                rows = await service(user, "rift.players.list", {"server": "LOBBY"})
+                assert len(rows) == 3 and rows[1]["name"] == "Alice"
+                status = await service(user, "rift.control.status", {"limit": 1})
+                assert status["connections"] == rows[:1] and status["connections_truncated"]
+                assert status["next_offset"] == 1
+                status = await service(user, "rift.control.status", {"offset": 1, "limit": 2})
+                assert status["connections"] == rows[1:] and not status["connections_truncated"]
+                assert status["next_offset"] is None
+                for invalid in ({"offset": -1}, {"limit": 0}, {"backend_limit": "2"}):
+                    await service(user, "rift.control.status", invalid, ok=False)
+                failure(await request(lobby, "rift.control.status", b"{}"), 1)
+                failure(await request(lobby, "rift.players.action-bar", b"{}"), 1)
+                await service(user, "rift.network.servers", {"server": "missing"}, ok=False)
+                await service(user, "rift.players.list", {"server": "missing"}, ok=False)
+                assert await service(user, "rift.network.players", {"server": "arena"}) == []
+
+                node.command("perms user Alice meta set rift.visible-to staff.view")
+                event = await seen("visibility", "Alice")
+                assert event["visible_to"] == "staff.view" and event["previous_visible_to"] is None
+                hidden = await service(user, "rift.players.get", target)
+                assert hidden["visible_to"] == "staff.view" and not hidden["listed"]
+                node.command("perms user Alice meta unset rift.visible-to")
+                event = await seen("visibility", "Alice")
+                assert event["visible_to"] is None and event["previous_visible_to"] == "staff.view"
+
+                # A numeric username still resolves by name. An explicit
+                # connection_id is always a session identifier.
+                username = str(row["connection_id"])
+                with closing(Player(node.game, username, 774)) as numeric:
+                    assert numeric.where() == "lobby"
+                    await seen("join", username)
+                    assert (await service(user, "rift.players.get", {"target": username}))["name"] == username
+                    assert (await service(user, "rift.players.get", explicit))["name"] == "Alice"
+                    assert await service(user, "rift.players.message", dict(explicit, text="explicit"))
+                    assert b"explicit" in alice.message() and numeric.where() == "lobby"
+                    await service(user, "rift.players.title", dict(explicit, target="Zed", title="bad"), ok=False)
+                await seen("leave", username)
+                plain = 'json:{"text":"literal"}'
+                assert await service(user, "rift.players.message", dict(target, text=plain))
+                assert plain.encode() in alice.message()
+                assert await service(user, "rift.players.action-bar", dict(target, text="action"))
+                bar = alice.message()
+                assert b"action" in bar and bar[-1] == 1
+                assert await service(user, "rift.players.action-bar-json", dict(target, text='{"text":"overlay","bold":true}'))
+                bar = alice.message()
+                assert b"overlay" in bar and b"bold" in bar and bar[-1] == 1
+                title = dict(target, title="Heading", subtitle="Caption", fade_in=3, stay=50, fade_out=0)
+                assert await service(user, "rift.players.title", title)
+                assert alice.client.receive() == (0x71, struct.pack(">iii", 3, 50, 0))
+                code, payload = alice.client.receive()
+                assert code == 0x6E and b"Caption" in payload
+                code, payload = alice.client.receive()
+                assert code == 0x70 and b"Heading" in payload
+                assert await service(user, "rift.players.title-json", dict(target, title={"mini": "<red>Welcome"}))
+                assert alice.client.receive() == (0x71, struct.pack(">iii", 10, 70, 20))
+                assert alice.client.receive()[0] == 0x6E
+                code, payload = alice.client.receive()
+                assert code == 0x70 and b"Welcome" in payload and b"red" in payload
+                long = "large-record-" + "x" * 17000
+                assert await service(user, "rift.players.message-json", dict(target, text={"text": long}))
+                assert long.encode() in alice.message()
+                for bad in (None, {}, {"text": False}, "broken", {"text": "x" * 33000}):
+                    await service(user, "rift.players.message-json", dict(target, text=bad), ok=False)
+                for bad in (target, dict(title, stay=-1), dict(title, fade_out=1201), dict(title, colour="red")):
+                    await service(user, "rift.players.title", bad, ok=False)
+                for bad in ({"server": "missing"}, {"server": 1}, {"sever": "lobby"}, {"server": None}):
+                    await service(user, "rift.players.broadcast", dict(bad, text="must not fan out"), ok=False)
+
+                destination = {"player": "Alice", "group": "ARENA"}
+                await service(arena, "rift.network.connect", destination, ok=False)
+                await service(lobby, "rift.network.connect", dict(destination, server="arena"), ok=False)
+                await service(lobby, "rift.network.connect", dict(destination, group="lobby"), ok=False)
+                assert not await service(lobby, "rift.network.connect", dict(destination, player="Denied"))
+                assert await service(lobby, "rift.network.connect", destination)
+                alice.moved()
+                assert alice.where() == "arena"
+                event = await seen("switch", "Alice")
+                assert event["server"] == "arena" and event["previous"] == "lobby"
+                assert event["connection_id"] == row["connection_id"]
+                await service(lobby, "rift.network.connect", dict(destination, group="arena"), ok=False)
+                assert await service(user, "rift.players.transfer", {"target": "Zed", "server": "arena"})
+                zed.moved()
+                assert zed.where() == "arena-2"
+                assert (await seen("switch", "Zed"))["previous"] == "lobby"
+                rooms = await service(arena, "rift.network.servers", {"server": "Arena"})
+                assert [v["name"] for v in rooms] == ["arena", "arena-2"]
+                assert len(await service(arena, "rift.network.players", {"server": "ArEnA"})) == 2
+                assert await service(user, "rift.players.names", {"server": "arena-2"}) == ["Zed"]
+                status = await service(user, "rift.control.status", {"backend_limit": 1})
+                assert status["next_backend_offset"] == 1 and status["backend_states"] == rooms[:1]
+                status = await service(user, "rift.control.status", {"backend_offset": 1})
+                assert status["next_backend_offset"] is None and status["backend_states"][0] == rooms[1]
+                assert await service(user, "rift.players.broadcast", {"server": "arena", "text": "only here"}) == 2
+                assert b"only here" in alice.message() and b"only here" in zed.message()
+                assert denied.where() == "lobby"
+                assert await service(user, "rift.players.broadcast-json",
+                                     {"server": "arena-2", "text": {"text": "just Zed", "italic": True}}) == 1
+                message = zed.message()
+                assert b"italic" in message and b"just Zed" in message
+                assert alice.where() == "arena"
+                assert await service(user, "rift.control.transfer", {"connection_id": row["connection_id"], "backend": "lobby"})
+                alice.moved()
+                assert alice.where() == "lobby" and (await seen("switch", "Alice"))["previous"] == "arena"
+                assert await service(user, "rift.players.kick-json", dict(target, reason={"text": "Farewell", "color": "gold"}))
+                code, body = alice.client.receive()
+                assert code == alice.ids["disconnect"] and b"Farewell" in body and b"gold" in body
+                assert (await seen("leave", "Alice"))["connection_id"] == row["connection_id"]
+            hold.write_eof()
+
+        # Force automatic pagination independently of an explicit limit.
+        node.stop()
+        small = node.source(backend=backend.port, extra="max_payload_bytes=800,")
+        node.start(small.replace('"rift.perms.>"', '"rift.perms.>", "rift.server.state"'))
+        with (closing(Player(node.game, "First", 774)), closing(Player(node.game, "Second", 774)),
+              closing(Player(node.game, "Third", 774))):
+            async with node.client("RIFT_TEST_SERVICE") as user:
+                names, offset = [], 0
+                while offset is not None:
+                    page = await service(user, "rift.control.status", {"offset": offset})
+                    names.extend(row["name"] for row in page["connections"])
+                    assert page["connections_truncated"] == (page["next_offset"] is not None)
+                    if page["next_offset"] is not None:
+                        assert page["next_offset"] > offset
+                    offset = page["next_offset"]
+                assert names == ["First", "Second", "Third"]
+                assert len(page["connections"]) < 3
+                # The server row is over half the available space, but one
+                # full connection still fits beside it.
+                report = {"server": "lobby", "properties": {"details": "x" * 150}}
+                await service(user, "rift.server.state", report)
+                page = await service(user, "rift.control.status", {})
+                assert page["backend_states"][0]["properties"] == report["properties"]
+                assert page["connections"][0]["name"] == "First" and page["next_offset"] == 1
+
+
 def binary_argument():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("rift"))
@@ -549,6 +760,8 @@ def main():
         asyncio.run(asyncio.wait_for(broker(nodes[0]), 40))
     with network(binary, ["solo"]) as nodes:
         asyncio.run(asyncio.wait_for(directory(nodes[0]), 30))
+    with network(binary, ["solo"]) as nodes:
+        asyncio.run(asyncio.wait_for(player_services(nodes[0]), 40))
     with network(binary, ["solo", "second"]) as nodes:
         asyncio.run(asyncio.wait_for(retained(*nodes), 45))
     print("ok broker TLS, ACLs, groups, binary payloads, Lua and QUIC requests, control, reload and retained streams")

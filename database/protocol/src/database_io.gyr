@@ -5,11 +5,11 @@ use encoding.base64
 use str
 use str.utf8
 
-pub const MAX: usize = 16 * 1024 * 1024
+pub const MAX: usize = 20 * 1024 * 1024
 pub const BLOCK: usize = 16 * 1024
 pub const HELLO: usize = 12288
 
-pub const CAPACITY: usize = 16384
+pub const CAPACITY: usize = 65535
 pub enum Component { Managed, Permissions, Lua, History }
 pub enum Backend { Disabled, SQLite, Postgres, MariaDB }
 pub struct Settings {

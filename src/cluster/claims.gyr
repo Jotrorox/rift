@@ -1,8 +1,10 @@
 // Names are already restricted to Minecraft's ASCII alphabet. Six bits per
 // character store the exact case-folded name with zero padding. Keeping all
 // 128 UUID bits and every name character avoids approximate identity matches.
+use auth
 use hal.timer
 use os.clock
+use permissions
 use players
 use str
 use wire
@@ -50,45 +52,67 @@ fn valid_packed(name: &[u8]) -> bool {
     true
 }
 
-fn duplicate(identity: &Identity) -> bool {
-    for i in 0..IMAGE.seats.len() {
-        let other = &IMAGE.seats[i].identity
-        if wire.equal(&identity.name, &other.name) || wire.equal(&identity.uuid, &other.uuid) { return true }
-    }
-    false
-}
-
 fn identical(a: &Identity, b: &Identity) -> bool {
     wire.equal(&a.name, &b.name) && wire.equal(&a.uuid, &b.uuid)
 }
 
 // Execute after authentication and local slot reservation. A conflict is
 // distinct from the inability to obtain a committed decision in time.
-pub async fn claim(slot: usize) -> Option<bool> {
-    if LIVE.store.len() != 0 && (!recent_quorum() || !configuration_ready()) { return None }
-    if !LIVE.claims { return Some(true) }
-    if !owner_ready() || slot >= players.MAX || !players.SLOTS[slot].active { return None }
+pub enum Claim { Accepted, Duplicate, Full, Unavailable }
+
+// Transfer intent can arrive before the proxy that sent the packet has
+// committed its release. Wait for that session's normal departure. Never
+// take over an extant claim based on the client-provided intent.
+pub async fn await_release(name: &[u8], uuid: [u8; 16], dashed: &[u8]) {
+    if LIVE.name.len() == 0 { return }
+    let identity = Identity { name: packed_name(name), uuid: uuid }
+    let end = clock.monotonic_us() + TIMEOUT_US
+    while (LIVE.store.len() != 0 && !recent_quorum()) || (coordinated() && !owner_ready()) ||
+        admission_conflict(name, dashed) || (LIVE.claims && duplicate(&identity)) {
+        if clock.monotonic_us() >= end { return }
+        await timer.after(10.ms())
+    }
+}
+
+pub fn admission_conflict(name: &[u8], uuid: &[u8]) -> bool {
+    // When claims are enabled the log is authoritative. A best-effort
+    // directory can still contain the last roster of an expired process.
+    !LIVE.claims && (has(name) || has(uuid))
+}
+
+pub async fn claim(slot: usize) -> Claim {
+    if LIVE.store.len() != 0 && (!recent_quorum() || !configuration_ready()) { return Claim.Unavailable }
+    if coordinated() && !owner_ready() { return Claim.Unavailable }
+    if !LIVE.claims { return Claim.Accepted }
+    if slot >= players.MAX || !players.SLOTS[slot].active { return Claim.Unavailable }
     let id = players.SLOTS[slot].id
     let identity = Identity { name: packed_name(&players.SLOTS[slot].name), uuid: players.SLOTS[slot].uuid }
-    if identity.name[0] == 0 { return None }
+    if identity.name[0] == 0 { return Claim.Unavailable }
     prepare(slot)
     let until = clock.monotonic_us() + TIMEOUT_US
+    let uuid = auth.dashed(&players.SLOTS[slot].uuid)
+    // Login aliases are bound after the claim succeeds. Only the
+    // authenticated UUID can authorize bypass at this point.
+    let bypass = LIVE.max_players != 0 && permissions.has(&uuid, "rift.max-players.bypass", "")
+    DESIRED[slot].cap_bypass = bypass
     DESIRED[slot].identity = identity
     DESIRED[slot].claim_until = until
     mark(slot)
     let request = DESIRED[slot].version
-    while DESIRED[slot].ack < request && DESIRED[slot].claim_until == until && clock.monotonic_us() < until {
+    while (DESIRED[slot].ack < request || !owner_ready()) && DESIRED[slot].claim_until == until && clock.monotonic_us() < until {
         await timer.after(5.ms())
     }
-    if DESIRED[slot].id != id || DESIRED[slot].claim_until != until { return None }
+    if DESIRED[slot].id != id || DESIRED[slot].claim_until != until { return Claim.Unavailable }
     DESIRED[slot].claim_until = 0
-    var conflict = false
+    var denied = Claim.Unavailable
     if owner_ready() && DESIRED[slot].ack >= request && players.SLOTS[slot].active && players.SLOTS[slot].id == id {
         if let Some(i) = assigned(slot) {
-            if identical(&IMAGE.seats[i].identity, &identity) { return Some(true) }
+            if identical(&IMAGE.seats[i].identity, &identity) { return Claim.Accepted }
         }
-        conflict = duplicate(&identity)
+        if duplicate(&identity) { denied = Claim.Duplicate } else if LIVE.max_players != 0 && !bypass {
+            denied = Claim.Full
+        }
     }
     depart(slot)
-    if conflict { Some(false) } else { None }
+    denied
 }

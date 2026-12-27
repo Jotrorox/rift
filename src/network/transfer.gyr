@@ -1,0 +1,12 @@
+// The configuration and play registries differ. Transfer includes a host
+// string and a VarInt port, unlike the unsigned short in the handshake.
+use wire
+
+pub fn transfer_packet(protocol: i32, play: bool, host: &[u8], port: u16, packet: &mut [u8; >..]) -> bool {
+    if protocol < 766 || protocol > 777 || host.len() == 0 || host.len() > 255 || port == 0 { return false }
+    let id: i32 = if !play { if protocol < 777 { 0x0b } else { 0x0c } } else if protocol < 768 { 0x73 } else if protocol < 773 { 0x7a } else if protocol < 775 { 0x7f } else if protocol < 777 { 0x81 } else { 0x84 }
+    wire.put_varint(packet, id)
+    wire.put_string(packet, host)
+    wire.put_varint(packet, port as i32)
+    true
+}

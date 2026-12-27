@@ -7,6 +7,7 @@ use bytes
 use config
 use control
 use fmt
+use logger
 use hal.timer
 use mem
 use os.clock
@@ -15,14 +16,16 @@ use quic
 use quic.peers
 use raft
 
-const ALPN: [u8] = "rift-cluster/3"
+const ALPN: [u8] = "rift-cluster/4"
 const INTEREST: u8 = 1
 const ROSTER: u8 = 2
 const DELIVERY: u8 = 3
 const CONSENSUS: u8 = 4
 const RETIRE: u8 = 6
-const PEER_LIMIT: usize = FRAME + 2
-const MAX_INBOUND: usize = 16
+// An authenticated route may be reconnecting while its old socket times
+// out. Reserve one such overlap per peer without relaxing the frame cap.
+const PEER_LIMIT: usize = 8 * 1024 * 1024 + 2
+const MAX_INBOUND: usize = 2 * bus.PEERS
 const RPC_TIMEOUT: Duration = 5.s()
 
 struct Link {
@@ -34,7 +37,8 @@ const DISCONNECTED: Link = Link {
 }
 static var LINKS: [Link; bus.PEERS] = [DISCONNECTED; bus.PEERS]
 static var ACCEPTED: usize = 0
-static var ROUTED: usize = 0
+static var ROUTED: [bool; bus.PEERS] = [false; bus.PEERS]
+static var OWNED: [[u8; ..64]; bus.PEERS] = [[]; bus.PEERS]
 static var REVOKED: u32 = 0
 
 fn credentials() -> peers.Credentials {
@@ -86,11 +90,14 @@ async fn process(peer: usize, gen: u64, s: &mut quic.Stream, data: &mut mem.Buff
         if !control.DRAINING { control.stop() }
         return (await peers.respond(s, peers.OK, "", 1.s())).is_ok()
     }
-    if msg.kind == CONSENSUS {
-        return await receive_request(peer, s, packet)
+    if msg.kind == CONSENSUS || msg.kind == BLOCK_RPC {
+        return await receive_request(peer, s, packet, msg.kind == BLOCK_RPC)
     }
+    if msg.kind == FILE_RPC || msg.kind == WORLD_RPC || msg.kind == BACKUP_RPC || msg.kind == COPY_RPC { return await receive_files(peer, msg.kind, s, packet) }
     var status: [u8; ..SERVICE_REPLY] = []
-    if msg.kind == SERVICES {
+    if msg.kind == PRESENCE {
+        if !presence_reply(peer, packet, &mut status) { return false }
+    } else if msg.kind == SERVICES {
         if !receive_services(peer, packet, &mut status) { return false }
     } else {
         status.push(if apply(peer, msg.kind, packet) { 1 } else { 0 })
@@ -130,11 +137,26 @@ async fn receive(c: &quic.Connection) {
     }
 }
 
-#[pool(dynamic, stack = peer_rx)]
-async fn incoming(c: quic.Connection) {
-    await receive(&c)
-    quic.close(c)
-    ACCEPTED -= 1
+// Incoming sessions and outgoing routes share the same bounded QUIC pool.
+#[pool(dynamic, stack = peers)]
+async fn peer_task(pending: Option<quic.Connection>, peer: usize) {
+    if let Some(c) = pending {
+        await receive(&c)
+        quic.close(c)
+        ACCEPTED -= 1
+    } else {
+        await outgoing(peer)
+    }
+}
+
+fn launch_peer(pending: Option<quic.Connection>, peer: usize) -> bool {
+    match spawn peer_task(pending, peer) {
+        Ok(_) => true,
+        Err(busy) => {
+            if let Some(unused) = busy.pending { quic.close(unused) }
+            false
+        }
+    }
 }
 
 fn accept(l: &mut quic.Listener) {
@@ -142,10 +164,7 @@ fn accept(l: &mut quic.Listener) {
     for _ in 0..8 {
         let c = match quic.accept(l) { Ok(v) => v, Err(_) => return }
         if ACCEPTED >= MAX_INBOUND { quic.close(c); continue }
-        match spawn incoming(c) {
-            Ok(_) => { ACCEPTED += 1 }
-            Err(busy) => quic.close(busy.c),
-        }
+        if launch_peer(Some(c), 0) { ACCEPTED += 1 }
     }
 }
 
@@ -157,6 +176,7 @@ async fn send(peer: usize, route: &mut peers.Route, code: u8, buf: &mem.Buffer<u
         Ok(n) => n,
         Err(_) => return false,
     }
+    if !current_route(peer) { return false }
     if code == SERVICES { return n > 1 && confirm_services(peer, sent, &answer[1..n]) }
     if n != 2 { return false }
     if code == DELIVERY {
@@ -166,12 +186,14 @@ async fn send(peer: usize, route: &mut peers.Route, code: u8, buf: &mem.Buffer<u
     answer[1] != 0
 }
 
-struct Sent { initial: bool, interests: u64, players: u64 }
-const NEW: Sent = Sent { initial: true, interests: 0, players: 0 }
+struct Sent { initial: bool, interests: u64, players: u64, reports: [u64; GAMES] }
+const NEW: Sent = Sent { initial: true, interests: 0, players: 0, reports: [0; GAMES] }
 
 async fn cycle(peer: usize, route: &mut peers.Route, buf: &mut mem.Buffer<u8>, sent: &mut Sent) -> bool {
-    if !await send_request(peer, route) { return false }
+    if !await send_request(peer, route) || !current_route(peer) { return false }
     if !allocated(LIVE.id) || retired(LIVE.members[peer].id) { return true }
+    if !await check_presence(peer, route) { return false }
+    if !await send_files(peer, route, buf) || !current_route(peer) { return false }
     // A witness still carries term-bound control actions, including
     // admission and stream requests during a temporary leadership term.
     // It has no client interests, player directory or service grants.
@@ -192,6 +214,7 @@ async fn cycle(peer: usize, route: &mut peers.Route, buf: &mut mem.Buffer<u8>, s
         if !encode_players(buf) || !await send(peer, route, ROSTER, buf) { return false }
         sent.players = next
     }
+    if !is_witness() && !witness(LIVE.members[peer].id) { send_reports(peer, sent) }
     if services_due(peer) {
         mem.clear(buf)
         if !encode_services(peer, buf) || !await send(peer, route, SERVICES, buf) { return false }
@@ -209,9 +232,9 @@ async fn cycle(peer: usize, route: &mut peers.Route, buf: &mut mem.Buffer<u8>, s
     true
 }
 
-#[pool(dynamic, stack = peer_tx)]
 async fn outgoing(peer: usize) {
     let target = LIVE.members[peer]
+    OWNED[peer] = target.name
     let secrets: [peers.Secret; 1] = [peers.Secret { name: "membership", value: &LIVE.identity }]
     let info = metadata(LIVE.id)
     let id = identity(&secrets, &info)
@@ -219,13 +242,13 @@ async fn outgoing(peer: usize) {
     options.transport = transport()
     var route = match peers.route(&target.name, peers.Class.Control, &ALPN, options) {
         Ok(r) => r,
-        Err(_) => return,
+        Err(_) => { ROUTED[peer] = false; return }
     }
     var data = mem.empty<u8>()
     var sent = NEW
-    while !retired(target.id) && !retired(LIVE.id) {
+    while current_route(peer) {
         let result = await peers.maintain_if(&mut route, &id, &target.address, &credentials(), &Roster {})
-        if retired(target.id) || retired(LIVE.id) { break }
+        if !current_route(peer) { break }
         if peers.active(&route).is_none() {
             if LINKS[peer].outbound { bus.offline(peer); services_lost(peer); LINKS[peer].outbound = false }
             await timer.after(100.ms())
@@ -237,6 +260,7 @@ async fn outgoing(peer: usize) {
             bus.offline(peer)
             services_lost(peer)
             bus.online(peer, 0)
+            ENDPOINTS[peer] = NO_HANDOFF_DESTINATION
             sent = NEW
             LINKS[peer].outbound = true
             LINKS[peer].connected += 1
@@ -258,6 +282,27 @@ async fn outgoing(peer: usize) {
     }
     peers.close(route)
     let _ = mem.release(data)
+    ROUTED[peer] = false
+}
+
+fn current_route(peer: usize) -> bool {
+    !retired(LIVE.id) && !retired(LIVE.members[peer].id) && equal_bytes(&OWNED[peer], &LIVE.members[peer].name)
+}
+
+fn detach_route(i: usize) {
+    LINKS[i].generation += 1
+    LINKS[i].inbound = false
+    LINKS[i].outbound = false
+    ENDPOINTS[i] = NO_HANDOFF_DESTINATION
+    HEARD[i] = 0
+    OUT[i].answered = false
+    if !OUT[i].active { OUT[i].len = 0 }
+    bus.offline(i)
+    bus.forget(i)
+    services_lost(i)
+    forget_services(i)
+    clear_players(i)
+    players.refresh()
 }
 
 fn refresh_routes() {
@@ -269,24 +314,14 @@ fn refresh_routes() {
         for i in 0..LIVE.members.len() {
             let id = LIVE.members[i].id
             if !retired(id) || REVOKED & raft.member(id) != 0 { continue }
-            LINKS[i].generation += 1
-            LINKS[i].inbound = false
-            LINKS[i].outbound = false
-            bus.offline(i)
-            bus.forget(i)
-            services_lost(i)
-            forget_services(i)
-            clear_players(i)
-            players.refresh()
+            detach_route(i)
         }
         REVOKED = RETIRED
     }
-    while ROUTED < LIVE.members.len() {
-        let i = ROUTED
-        if !omitted(LIVE.members[i].id) && !retired(LIVE.members[i].id) && (spawn outgoing(i)).is_err() {
-            fatal("cannot allocate a peer route")
-        }
-        ROUTED += 1
+    for i in 0..LIVE.members.len() {
+        if ROUTED[i] || omitted(LIVE.members[i].id) || retired(LIVE.members[i].id) { continue }
+        if !launch_peer(None, i) { fatal("cannot allocate a peer route") }
+        ROUTED[i] = true
     }
 }
 
@@ -313,7 +348,10 @@ async fn supervisor(var listener: quic.Listener) {
     quic.close_listener(listener)
 }
 
+static var CLUSTER_STARTED: bool = false
+
 pub fn start() -> bool {
+    if CLUSTER_STARTED { return true }
     if LIVE.name.len() == 0 { return true }
     start_directory()
     let addr = match config.address(&LIVE.listen) { Some(a) => a, None => return bad("cannot resolve listen address") }
@@ -321,10 +359,13 @@ pub fn start() -> bool {
         Ok(v) => v,
         Err(_) => return bad("cannot open peer listener"),
     }
-    fmt.eprintln("rift: cluster {} on {} (mutual TLS over QUIC)", &LIVE.name, quic.local_addr(&l))
+    logger.info(fmt.text(n = 1024, "cluster {} on {} (mutual TLS over QUIC)", &LIVE.name, quic.local_addr(&l)).bytes())
     if let Err(busy) = spawn supervisor(l) {
         quic.close_listener(busy.listener)
         return bad("cannot start peer listener")
     }
+    if (spawn poll_backups()).is_err() { return bad("cannot start backup copy task") }
+    if LIVE.configuration && !is_witness() && (spawn template_worker()).is_err() { return bad("cannot start template replication") }
+    CLUSTER_STARTED = true
     true
 }

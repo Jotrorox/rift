@@ -2,6 +2,7 @@
 // per peer. The supervisor sees the sum in the same counters it already
 // checks for idle shutdown, stop, restart and backup. A delegated backend
 // has only local demand here. It never has a launch spec or a worker.
+use bus
 use config
 use control
 use lua
@@ -12,7 +13,7 @@ const FRESH_MS: u64 = 3000
 const UNREACHABLE: u8 = 0
 pub const UNEXPORTED: u8 = 1
 const BLOCKED: u8 = 2
-const UNUSED: u8 = 3
+pub const UNUSED: u8 = 3
 const SLEEPING: u8 = 4
 const WAKING: u8 = 5
 pub const SERVING: u8 = 6
@@ -22,6 +23,7 @@ pub const ACTIVE_SLOT: u8 = 1
 pub const MAY_CONTROL: u8 = 2
 pub const GRANTED: u8 = 4
 pub const PAUSED: u8 = 8
+pub const DEVELOPMENT: u8 = 16
 
 pub struct Demand { pub reservations: usize, pub players: usize }
 pub const NO_DEMAND: Demand = Demand { reservations: 0, players: 0 }
@@ -29,11 +31,11 @@ pub const NO_DEMAND: Demand = Demand { reservations: 0, players: 0 }
 struct Delegation {
     route: usize, reply: u64, fresh_until: u64, status: u8,
     active: bool, control: bool, granted: bool, paused: bool, others: Demand, waiting: usize, op: Operation,
-    usage: HostUsage,
+    usage: HostUsage, dev: bool,
 }
 const LOCAL: Delegation = Delegation {
     route: 0, reply: 0, fresh_until: 0, status: UNREACHABLE,
-    active: false, control: false, granted: false, paused: false, others: NO_DEMAND, waiting: 0, op: IDLE_OP, usage: UNBOUNDED,
+    active: false, control: false, granted: false, paused: false, others: NO_DEMAND, waiting: 0, op: IDLE_OP, usage: UNBOUNDED, dev: false,
 }
 static var REMOTE: [Delegation; MAX] = [LOCAL; MAX]
 static var CHANGES: [u64; MAX] = [0; MAX]
@@ -79,7 +81,9 @@ fn read_exports(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
 }
 
 pub fn candidate_export(i: usize) -> bool { i < MAX && NEXT_EXPORT[i] }
-pub fn candidate_plain(i: usize) -> bool { i < MAX && NEXT[i].name.len() == 0 && NEXT[i].group.slots == 0 }
+pub fn candidate_plain(i: usize) -> bool {
+    i < MAX && NEXT[i].name.len() == 0 && NEXT[i].group.slots == 0 && NEXT[i].place.owner.len() == 0
+}
 
 pub fn delegate(i: usize, peer: usize, wait_ms: u64) {
     REMOTE[i].route = peer + 1
@@ -110,12 +114,18 @@ pub fn service_reply(i: usize, version: u64, sent_ms: u64, status: u8, flags: u8
     REMOTE[i].control = flags & MAY_CONTROL != 0
     REMOTE[i].granted = flags & GRANTED != 0
     REMOTE[i].paused = flags & PAUSED != 0
+    REMOTE[i].dev = flags & DEVELOPMENT != 0
     REMOTE[i].others = others
     REMOTE[i].waiting = waiting
     complete_operation(i, result)
 }
 
+pub fn current_owner(i: usize, peer: usize) -> bool {
+    on_peer(i, peer) && REMOTE[i].fresh_until > now_ms() && REMOTE[i].status != UNEXPORTED
+}
+
 pub fn service_lost(i: usize) {
+    bus.drop_remote_login(i)
     REMOTE[i].fresh_until = 0
     abandon_operation(i)
 }
@@ -228,16 +238,16 @@ fn vacancy(i: usize) -> u8 {
     let g = LIVE[i].group
     if !owns(i) || !distributed(i) || !free_slot(i) || paused(i) || CLOSING || OWNER == i ||
         !control.READY || control.DRAINING || control.MAINTENANCE || !control.available(g.first) { return BLOCKED }
-    if !g.scale || !LIVE[i].policy.wake { return UNUSED }
+    if !g.scale || !LIVE[i].policy.wake || dev_mode(i) { return UNUSED }
     VACANT
 }
 
 // Spread selects a quieter host. Pack fills the busiest host first.
 // Break ties by slot order and account for speculative demand that
 // has not reached the owner yet. Headroom is checked again on admission.
-fn choose_open(g: Group, tried: u64, scaling: bool) -> Option<usize> {
-    var counts: [usize; 9] = [0; 9]
-    var seen: [bool; 9] = [false; 9]
+fn choose_open(g: Group, tried: &[bool; MAX], scaling: bool) -> Option<usize> {
+    var counts: [usize; config.CLUSTER_MEMBERS] = [0; config.CLUSTER_MEMBERS]
+    var seen: [bool; config.CLUSTER_MEMBERS] = [false; config.CLUSTER_MEMBERS]
     for j in g.first..g.first + g.slots {
         let route = REMOTE[j].route
         if !seen[route] {
@@ -248,7 +258,7 @@ fn choose_open(g: Group, tried: u64, scaling: bool) -> Option<usize> {
     }
     var selected = config.NONE
     for j in g.first..g.first + g.slots {
-        if tried & (1 << j as u64) != 0 || control.CORDON[j] || total_demand(j).reservations > 0 { continue }
+        if tried[j] || control.drained(j) || total_demand(j).reservations > 0 { continue }
         let status = service_status(j)
         if status != VACANT && (!scaling || status != UNUSED) { continue }
         if selected == config.NONE { selected = j; continue }

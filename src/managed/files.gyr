@@ -1,0 +1,484 @@
+// The same owner-side path checks serve local HTTP and authenticated peers.
+// Requests carry a backend name and a relative path, never a host path.
+use bytes
+use config
+use crypto.sha256
+use fmt
+use hal.host.Errno
+use hal.timer
+use mem
+use os.dir
+use os.file
+use os.path
+use os.sys
+use os.temp
+use str
+use wire
+
+pub const FILE_LIMIT: usize = 64 * 1024 * 1024
+pub const FILE_PART: usize = 512 * 1024
+pub const FILE_READ: u8 = 1
+pub const FILE_PUT: u8 = 2
+pub const FILE_MKDIR: u8 = 3
+pub const FILE_DELETE: u8 = 4
+pub const FILE_CANCEL: u8 = 5
+pub const FILE_MANIFEST: u8 = 6
+
+pub struct FileOp {
+    pub action: u8, pub token: u64, pub offset: usize,
+    pub size: usize, pub modified: u64, pub directory: bool,
+}
+
+pub fn file_operation(action: u8, size: usize) -> FileOp {
+    var random: [u8; 8] = [0; 8]
+    sys.random(&mut random)
+    FileOp { action: action, token: bytes.get_u64be(&random, 0) | 1, offset: 0, size: size, modified: 0, directory: false }
+}
+
+pub fn file_template_root() -> [u8; ..1024] {
+    if ASSETS.storage.len() > 0 { return ASSETS.storage }
+    var empty: [u8; ..1024] = []
+    resolved("local/templates").unwrap_or(empty)
+}
+
+fn private_storage(root: &[u8]) -> bool {
+    if root.len() == 0 || contains(root, &STATE) || overlaps(root, &BACKUP.directory) { return true }
+    if config.PATH.len() == 0 { return false }
+    let script = match resolved(path.basename(&config.PATH)) { Ok(name) => name, Err(_) => return true }
+    contains(root, &script)
+}
+
+fn files_root(i: usize, writing: bool) -> Result<[u8; ..1024], Errno> {
+    if CLOSING { return Err(CONFLICT) }
+    if i == config.NONE {
+        let root = file_template_root()
+        // Never expose the configuration, controller state or a second
+        // server to an operator through overlapping storage roots.
+        if private_storage(&root) { return Err(INVALID) }
+        for j in 0..config.NBACKENDS {
+            if LIVE[j].directory.len() != 0 && (overlaps(&root, &LIVE[j].directory) ||
+                guarded(j) && overlaps(&root, &control_file(j, ""))) { return Err(INVALID) }
+            if writing && COPYING[j] { return Err(CONFLICT) }
+        }
+        if writing && absent(&root) { dir.create_all(&root)? }
+        return Ok(root)
+    }
+    if i >= config.NBACKENDS || !owns(i) || !SERVERS[i].active { return Err(Errno { code: sys.ENOENT }) }
+    let s = &SERVERS[i]
+    if s.removing || s.stopping || s.state == State.Starting || s.start || writing && (OWNER == i || moving(i)) { return Err(CONFLICT) }
+    var root = LIVE[i].directory
+    if LIVE[i].policy.storage == Storage.Ephemeral {
+        if !s.temporary || !running(i) { return Err(CONFLICT) }
+        root = s.workdir
+    }
+    if private_storage(&root) || overlaps(&root, &file_template_root()) { return Err(INVALID) }
+    for j in 0..config.NBACKENDS {
+        if uses_assets(&root, &LIVE[j].recipe) { return Err(INVALID) }
+        if j != i && LIVE[j].directory.len() > 0 && (contains(&root, &LIVE[j].directory) ||
+            guarded(j) && contains(&root, &control_file(j, ""))) { return Err(INVALID) }
+    }
+    Ok(root)
+}
+
+fn protected_file(name: &[u8]) -> bool {
+    name.len() >= 6 && str.eq_ignore_case(&name[0..6], ".rift-")
+}
+
+pub fn file_relative(name: &[u8]) -> bool {
+    if name.len() == 0 { return true }
+    if !safe_relative(name) || str.find(name, 127).is_some() { return false }
+    var parts = str.split(name, b'/')
+    while let Some(p) = parts.next() {
+        if p.len() > 255 || protected_file(p) { return false }
+    }
+    true
+}
+
+fn target_file(root: &[u8], relative: &[u8], create: bool) -> Result<[u8; ..1024], Errno> {
+    if root.len() == 0 || !file_relative(relative) { return Err(INVALID) }
+    if file.lstat(root)?.kind != file.Kind.Dir { return Err(INVALID) }
+    var full: [u8; ..1024] = []
+    full.extend(root)
+    if relative.len() == 0 { return Ok(full) }
+    full = file_path(root, relative)?
+    for j in root.len() + 1..full.len() {
+        if full[j] != b'/' { continue }
+        let parent = &full[0..j]
+        if create && absent(parent) { dir.create(parent)? }
+        if file.lstat(parent)?.kind != file.Kind.Dir { return Err(INVALID) }
+    }
+    match file.lstat(&full) {
+        Ok(info) => if info.kind != file.Kind.File && info.kind != file.Kind.Dir { return Err(INVALID) },
+        Err(e) => if e.code != sys.ENOENT { return Err(e) },
+    }
+    Ok(full)
+}
+
+fn list_folder(folder: &[u8], reply: &mut mem.Buffer<u8>) -> Result<(), Errno> {
+    var out: [u8; >..] = []
+    out.extend("{\"files\":[")
+    var count: usize = 0
+    var names: [u8; 256] = [0; 256]
+    var truncated = false
+    var d = dir.open(folder)?
+    var result: Result<(), Errno> = Ok(())
+    loop {
+        let e = match dir.next(&mut d, &mut names) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        let name = &names[0..e.len]
+        if !file_relative(name) { continue }
+        let full = match file_path(folder, name) { Ok(p) => p, Err(_) => continue }
+        let m = match file.lstat(&full) { Ok(m) => m, Err(_) => continue }
+        if m.kind != file.Kind.Dir && m.kind != file.Kind.File { continue }
+        if count == 2000 { truncated = true; break }
+        if count > 0 { out.push(b',') }
+        out.extend("{\"name\":\"")
+        wire.put_escaped(&mut out, name)
+        let size: u64 = if m.kind == file.Kind.File { m.size } else { 0 }
+        fmt.push(&mut out, "\",\"directory\":{},\"bytes\":{},\"modified\":{}}}", m.kind == file.Kind.Dir, size, m.mtime / 1000000)
+        count += 1
+    }
+    dir.close(d)?
+    result?
+    fmt.push(&mut out, "],\"truncated\":{}}}", truncated)
+    mem.try_extend(reply, &out)
+}
+
+fn download_part(target: &[u8], op: &mut FileOp, reply: &mut mem.Buffer<u8>) -> Result<(), Errno> {
+    let m = file.lstat(target)?
+    if m.kind == file.Kind.Dir && op.offset == 0 {
+        op.directory = true
+        return list_folder(target, reply)
+    }
+    if m.kind != file.Kind.File { return Err(CONFLICT) }
+    if m.size > FILE_LIMIT as u64 { return Err(TOO_LARGE) }
+    if op.offset == 0 {
+        op.size = m.size as usize
+        op.modified = m.mtime
+    }
+    if op.size != m.size as usize || op.modified != m.mtime || op.offset > op.size { return Err(CONFLICT) }
+    let n = (op.size - op.offset).min(FILE_PART)
+    let pos = mem.len(reply)
+    mem.try_extend_zeroed(reply, n)?
+    let f = regular(target, sys.O_RDONLY)?
+    let result = file.read_exact_at(&f, &mut mem.values_mut(reply)[pos..pos + n], op.offset as u64)
+    let after = file.fstat(&f)
+    let _ = file.close(f)
+    let stamp = after?
+    if result.is_err() || stamp.size != m.size || stamp.mtime != m.mtime { return Err(CONFLICT) }
+    Ok(())
+}
+
+struct Upload {
+    token: u64, expires: u64, size: usize, target: [u8; ..1024], stage: [u8; ..1024],
+}
+const NO_UPLOAD: Upload = Upload { token: 0, expires: 0, size: 0, target: [], stage: [] }
+static var UPLOADS: [Upload; 16] = [NO_UPLOAD; 16]
+
+fn uploading(root: &[u8]) -> bool {
+    for i in 0..UPLOADS.len() {
+        if UPLOADS[i].token != 0 && contains(root, &UPLOADS[i].target) { return true }
+    }
+    false
+}
+
+fn discard_upload(n: usize) {
+    let stage = &UPLOADS[n].stage
+    // A disconnected upload can outlive its original directory. Avoid
+    // following a replacement symlink while clearing the staging file.
+    if stage.len() > 0 {
+        let parent = path.dirname(stage)
+        var current: [u8; >..] = []
+        if path.canonicalize(&mut current, parent).is_ok() && config.equal(&current, parent) {
+            let _ = file.remove(stage)
+        }
+    }
+    UPLOADS[n] = NO_UPLOAD
+}
+
+fn expire_uploads() {
+    let now = now_ms()
+    for n in 0..UPLOADS.len() {
+        if UPLOADS[n].token != 0 && now >= UPLOADS[n].expires { discard_upload(n) }
+    }
+}
+
+fn write_part(n: usize, op: &FileOp, body: &[u8]) -> Result<(), Errno> {
+    let u = &mut UPLOADS[n]
+    let end = op.offset + body.len()
+    if u.size != op.size || end > u.size || body.len() == 0 && end != u.size { return Err(INVALID) }
+    var f = regular(&u.stage, sys.O_WRONLY | sys.O_APPEND)?
+    let result = if file.size(&f).unwrap_or(0xffffffffffffffff) == op.offset as u64 { file.write(&mut f, body) } else { Err(CONFLICT) }
+    let flush = if result.is_ok() && end == u.size { file.sync(&f) } else { result }
+    let done = file.close(f)
+    flush?
+    done?
+    u.expires = now_ms() + 120000
+    if end == u.size {
+        if !absent(&u.target) && file.lstat(&u.target)?.kind != file.Kind.File { return Err(CONFLICT) }
+        save_previous(&u.target, op.token)?
+        file.rename(&u.stage, &u.target)?
+        if EDIT.token == op.token && config.equal(&EDIT.path, &u.target) { EDIT.installed = true }
+        UPLOADS[n] = NO_UPLOAD
+    }
+    Ok(())
+}
+
+fn upload_part(target: &[u8], op: &FileOp, body: &[u8]) -> Result<(), Errno> {
+    expire_uploads()
+    var slot = UPLOADS.len()
+    for j in 0..UPLOADS.len() {
+        if UPLOADS[j].token == 0 { slot = j; continue }
+        if !config.equal(&UPLOADS[j].target, target) { continue }
+        if op.token != UPLOADS[j].token { return Err(CONFLICT) }
+        if op.action == FILE_CANCEL { discard_upload(j); return Ok(()) }
+        let result = write_part(j, op, body)
+        if result.is_err() { discard_upload(j) }
+        return result
+    }
+    if op.offset != 0 || op.action != FILE_PUT || slot == UPLOADS.len() { return Err(CONFLICT) }
+    if !absent(target) && file.lstat(target)?.kind != file.Kind.File { return Err(CONFLICT) }
+    let parent = path.dirname(target)
+    if parent.len() > 990 { return Err(INVALID) }
+    var stage: [u8; >..] = []
+    let f = temp.create_file_in(parent, ".rift-upload-", &mut stage)?
+    let upload = &mut UPLOADS[slot]
+    upload.token = op.token
+    upload.size = op.size
+    upload.target.extend(target)
+    upload.stage.extend(&stage)
+    let closed = file.close(f)
+    let result = if closed.is_ok() { write_part(slot, op, body) } else { closed }
+    if result.is_err() { discard_upload(slot) }
+    result
+}
+
+// Check the entire tree before a recursive delete. A directory containing
+// a protected marker, active upload, symlink or special file is left intact.
+fn removable(target: &[u8]) -> Result<(), Errno> {
+    if file.lstat(target)?.kind == file.Kind.File { return Ok(()) }
+    var walk = dir.walk(target)?
+    var result: Result<(), Errno> = Ok(())
+    loop {
+        let entry = match dir.walk_next(&mut walk) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        if protected_file(dir.walk_name(&walk)) || (entry.kind != dir.Kind.File && entry.kind != dir.Kind.Dir) {
+            result = Err(INVALID)
+            break
+        }
+    }
+    dir.walk_close(walk)?
+    result
+}
+
+fn change_file(i: usize, relative: &[u8], op: &mut FileOp, body: &[u8], reply: &mut mem.Buffer<u8>) -> Result<(), Errno> {
+    let write = op.action != FILE_READ
+    if op.token == 0 || body.len() > FILE_PART || op.offset > FILE_LIMIT || op.size > FILE_LIMIT { return Err(TOO_LARGE) }
+    if write && relative.len() == 0 || i == config.NONE && str.starts_with(relative, ".") { return Err(INVALID) }
+    let root = files_root(i, write)?
+    if !write && i == config.NONE && relative.len() == 0 && absent(&root) {
+        op.directory = true
+        return mem.try_extend(reply, "{\"files\":[],\"truncated\":false}")
+    }
+    let target = target_file(&root, relative, op.action == FILE_PUT || op.action == FILE_MKDIR)?
+    match op.action {
+        FILE_READ => download_part(&target, op, reply),
+        FILE_PUT | FILE_CANCEL => upload_part(&target, op, body),
+        FILE_MKDIR => {
+            if absent(&target) { dir.create(&target)? }
+            if file.lstat(&target)?.kind != file.Kind.Dir { return Err(CONFLICT) }
+            Ok(())
+        }
+        FILE_DELETE => {
+            removable(&target)?
+            if i == config.NONE && EDIT.token == op.token { return save_previous(&target, op.token) }
+            if file.lstat(&target)?.kind == file.Kind.Dir { dir.remove_all(&target) } else { file.remove(&target) }
+        }
+        _ => Err(INVALID),
+    }
+}
+
+fn file_status(result: Result<(), Errno>) -> u16 {
+    match result {
+        Ok(_) => 200,
+        Err(e) => {
+            if e.code == sys.ENOENT { return 404 }
+            if e.code == sys.EINVAL || e.code == sys.ENAMETOOLONG { return 400 }
+            if e.code == sys.EEXIST { return 409 }
+            if e.code == sys.E2BIG { return 413 }
+            500
+        }
+    }
+}
+
+pub fn file_part(i: usize, relative: &[u8], op: &mut FileOp, body: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    file_status(change_file(i, relative, op, body, reply))
+}
+
+// Template edits are serialized until their replicated manifest commits.
+// The previous file stays visible until the last upload part, and is held
+// outside the published template while a proposal is outstanding.
+struct TemplateEdit {
+    token: u64, root: [u8; ..1024], path: [u8; ..1024], undo: [u8; ..1024],
+    added: [u8; ..1024], removed: bool, installed: bool,
+}
+const NO_EDIT: TemplateEdit = TemplateEdit { token: 0, root: [], path: [], undo: [], added: [], removed: false, installed: false }
+static var EDIT: TemplateEdit = NO_EDIT
+
+fn stage_template(name: &[u8], op: &FileOp) -> Result<[u8; ..1024], Errno> {
+    if EDIT.token != 0 { return Err(CONFLICT) }
+    if name.len() == 0 || !file_relative(name) || name[0] == b'.' { return Err(INVALID) }
+    let root = files_root(config.NONE, true)?
+    let first = str.find(name, b'/').unwrap_or(name.len())
+    let source = file_path(&root, &name[0..first])?
+    let target = file_path(&root, name)?
+    var added: [u8; ..1024] = []
+    for k in root.len() + 1..target.len() {
+        if target[k] != b'/' { continue }
+        let parent = &target[0..k]
+        if absent(parent) { added.extend(parent); break }
+        if file.lstat(parent)?.kind != file.Kind.Dir { return Err(INVALID) }
+    }
+    let existed = added.len() == 0 && !absent(&target)
+    if !existed && added.len() == 0 { added = target }
+    if existed {
+        let kind = file.lstat(&target)?.kind
+        if kind != file.Kind.Dir && kind != file.Kind.File { return Err(INVALID) }
+        if op.action == FILE_PUT && kind != file.Kind.File || op.action == FILE_MKDIR && kind != file.Kind.Dir { return Err(CONFLICT) }
+    }
+    var tmp: [u8; ..1024] = []
+    if existed && op.action != FILE_MKDIR {
+        tmp = file_path(&root, fmt.text(n = 64, ".rift-edit-{}", op.token).bytes())?
+        if !absent(&tmp) { return Err(CONFLICT) }
+    }
+    EDIT = TemplateEdit { token: op.token, root: root, path: target, undo: tmp, added: added, removed: false, installed: false }
+    Ok(source)
+}
+
+pub fn begin_template(name: &[u8], op: &FileOp, source: &mut [u8; ..1024]) -> u16 {
+    match stage_template(name, op) {
+        Ok(full) => { source.extend(&full); 200 }
+        Err(e) => file_status(Err(e)),
+    }
+}
+
+fn save_previous(target: &[u8], token: u64) -> Result<(), Errno> {
+    if EDIT.token != token || !config.equal(&EDIT.path, target) { return Ok(()) }
+    if EDIT.undo.len() == 0 { return Ok(()) }
+    if !absent(&EDIT.undo) { return Err(CONFLICT) }
+    file.rename(target, &EDIT.undo)?
+    EDIT.removed = true
+    Ok(())
+}
+
+pub fn finish_template(token: u64, commit: bool) -> bool {
+    if token == 0 || EDIT.token != token { return false }
+    let edit = EDIT
+    EDIT = NO_EDIT
+    if commit {
+        if !edit.removed { return true }
+        return if file.is_dir(&edit.undo) { dir.remove_all(&edit.undo).is_ok() } else { file.remove(&edit.undo).is_ok() }
+    }
+    if edit.removed { return file.rename(&edit.undo, &edit.path).is_ok() }
+    if edit.added.len() == 0 { return true }
+    if edit.installed && file.remove(&edit.path).is_err() { return false }
+    // Only remove empty directories created by this request. A concurrent
+    // external writer must never lose its files on rollback.
+    var n = if edit.installed { path.dirname(&edit.path).len() } else { edit.path.len() }
+    while n >= edit.added.len() {
+        if !absent(&edit.path[0..n]) && dir.remove(&edit.path[0..n]).is_err() { return false }
+        let parent = path.dirname(&edit.path[0..n]).len()
+        if parent >= n { break }
+        n = parent
+    }
+    true
+}
+
+async fn manifest_digest(target: &[u8], size: u64, modified: u64) -> Result<[u8; 32], Errno> {
+    if size > FILE_LIMIT as u64 { return Err(TOO_LARGE) }
+    let f = regular(target, sys.O_RDONLY)?
+    var hash = sha256.new()
+    var offset: u64 = 0
+    var result: Result<(), Errno> = Ok(())
+    while offset < size {
+        let n = (size - offset).min(CHUNK.len() as u64) as usize
+        result = file.read_exact_at(&f, &mut CHUNK[0..n], offset)
+        if result.is_err() { break }
+        sha256.update(&mut hash, &CHUNK[0..n])
+        offset += n as u64
+        if offset % 262144 == 0 { await timer.after(1.ms()) }
+        if CLOSING { result = Err(STOPPED); break }
+    }
+    let info = file.fstat(&f)
+    let _ = file.close(f)
+    result?
+    let after = info?
+    if after.size != size || after.mtime != modified { return Err(CONFLICT) }
+    Ok(sha256.finish(&mut hash))
+}
+
+async fn manifest_row(target: &[u8], name: &[u8], files: &mut mem.Buffer<u8>, folders: &mut mem.Buffer<u8>) -> Result<(), Errno> {
+    let m = file.lstat(target)?
+    if m.kind == file.Kind.Dir {
+        var row: [u8; >..] = []
+        if mem.len(folders) > 0 { row.push(b',') }
+        row.push(b'"')
+        wire.put_escaped(&mut row, name)
+        row.push(b'"')
+        return mem.try_extend(folders, &row)
+    }
+    if m.kind != file.Kind.File { return Err(INVALID) }
+    let digest = (await manifest_digest(target, m.size, m.mtime))?
+    var row: [u8; >..] = []
+    if mem.len(files) > 10 { row.push(b',') }
+    row.extend("{\"path\":\"")
+    wire.put_escaped(&mut row, name)
+    fmt.push(&mut row, "\",\"size\":{},\"sha256\":\"{}\"}}", m.size, &hex_digest(&digest))
+    mem.try_extend(files, &row)
+}
+
+async fn manifest_tree(name: &[u8], files: &mut mem.Buffer<u8>, folders: &mut mem.Buffer<u8>) -> Result<(), Errno> {
+    let root = files_root(config.NONE, false)?
+    let target = target_file(&root, name, false)?
+    mem.try_extend(files, "{\"files\":[")?
+    if file.lstat(&target)?.kind == file.Kind.File { return await manifest_row(&target, "", files, folders) }
+    var walk = dir.walk(&target)?
+    var count: usize = 0
+    var result: Result<(), Errno> = Ok(())
+    loop {
+        let entry = match dir.walk_next(&mut walk) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        let full = dir.walk_path(&walk)
+        let relative = &full[target.len() + 1..full.len()]
+        if !file_relative(relative) || entry.kind != dir.Kind.Dir && entry.kind != dir.Kind.File {
+            dir.walk_skip(&mut walk)
+            continue
+        }
+        if count == 20000 { result = Err(TOO_LARGE); break }
+        result = await manifest_row(full, relative, files, folders)
+        if result.is_err() { break }
+        count += 1
+        if count % 24 == 0 { await timer.after(1.ms()) }
+    }
+    dir.walk_close(walk)?
+    result
+}
+
+pub async fn file_manifest(name: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    var folders = mem.empty<u8>()
+    var result = await manifest_tree(name, reply, &mut folders)
+    if result.is_ok() { result = mem.try_extend(reply, "],\"directories\":[") }
+    if result.is_ok() { result = mem.try_extend(reply, mem.values(&folders)) }
+    if result.is_ok() { result = mem.try_extend(reply, "]}") }
+    let _ = mem.release(folders)
+    file_status(result)
+}

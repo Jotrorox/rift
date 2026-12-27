@@ -43,7 +43,7 @@ fn sql(settings: &Settings, op: Statement, item: Component, row: i64, out: &mut 
             if pg { out.extend("TEXT NOT NULL)") } else { out.extend("LONGTEXT CHARACTER SET utf8mb4 NOT NULL) ENGINE=InnoDB") }
         }
         Statement.Validate => {
-            fmt.push(out, "SELECT COUNT(*) FROM {} WHERE slot IS NULL OR slot < 1 OR slot > 16387 OR format IS NULL OR format <> 1 OR payload IS NULL OR LENGTH(payload) = 0", name)
+            fmt.push(out, "SELECT COUNT(*) FROM {} WHERE slot IS NULL OR slot < 1 OR slot > 65538 OR format IS NULL OR format <> 1 OR payload IS NULL OR LENGTH(payload) = 0", name)
         }
         Statement.Get => {
             if item == Component.History {

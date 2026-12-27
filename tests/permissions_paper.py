@@ -19,6 +19,7 @@ from zipfile import ZipFile
 from bus_gyr import HOST, network
 from minecraft import process, status_ready, unused_port, wait_ready
 from network_wire import NetworkClient, identity
+from permissions_backends import backend_commands
 from presentation_gyr import component, plain
 
 PROTOCOL = 777
@@ -37,6 +38,9 @@ def setup(directory, runtime, plugin, port, secret):
 
     plugins = directory / "plugins"
     plugins.mkdir()
+    data = plugins / "RiftPerms"
+    data.mkdir()
+    (data / "config.yml").write_text("register_permissions: true\noffline_policy: last_snapshot\n")
     shutil.copyfile(plugin, plugins / plugin.name)
     classes = directory / "classes"
     libraries = os.pathsep.join(map(str, (directory / "libraries").rglob("*.jar")))
@@ -68,7 +72,8 @@ def configure(node, port):
     principal = """
       {name="server.lobby", token_env="RIFT_BACKEND_TOKEN",
        publish={"rift.perms.revision","rift.perms.subject.get","rift.perms.groups.get",
-                "rift.perms.group.get","rift.perms.command"}},
+                "rift.perms.group.get","rift.perms.command","rift.perms.hello","rift.perms.register"},
+       subscribe={"rift.perms.update","rift.perms.update.>"}},
     """
     rules = """
       forwarding = {mode="velocity"},
@@ -115,7 +120,7 @@ def check_player(node):
         assert b"click_event" not in raw and b"open_url" not in raw, raw
         answer = component(io.BytesIO(raw), PROTOCOL)
         assert "Builder build.place = true" in plain(answer), answer
-        assert "operation=rift.perms.command" in node.log.read_text()
+        assert backend_commands(node) == [200]
         node.command(f"perms user {ID} permission set build.place false")
         expect(False)
         node.command(f"perms user {ID} permission unset build.place")
@@ -139,6 +144,10 @@ def run(args):
             with process(command, root, log.name, server=True, env=env) as server:
                 wait_ready(server, lambda: status_ready(port, PROTOCOL) and "Done (" in log.read_text(), log)
                 check_player(node)
+                assert "rift.chat.color [server.lobby RiftPerms]" in node.command("perms registered")
+            cache = json.loads((root / "plugins/RiftPerms/replica.json").read_text())
+            assert any(row["uuid"] == ID.hex and row["revision"] == cache["revision"] for row in cache["subjects"])
+            print("Passed Paper permission discovery and snapshot persistence.")
         except Exception:
             print(log.read_text(errors="replace")[-5500:])
             raise

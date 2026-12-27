@@ -1,4 +1,4 @@
-// A remote caller can only query records owned by this controller.
+// Reading the historical directory requires explicit per-operation grants.
 use encoding.json
 use history
 use wire
@@ -17,20 +17,51 @@ fn player_directory(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u
             if out.len() > LIVE.payload { return false }
         }
         out.push(b']')
+        audit(p, subject, true)
         return true
     }
     let target = req.get("target").as_str().unwrap_or("")
     if target.len() == 0 { return false }
-    if wire.equal(subject, "rift.players.lookup") {
-        if let Some(i) = history.lookup(target) { history.write_json(i, out) } else { out.extend("null") }
-        return true
-    }
-    let value = req.get("language")
-    if !value.exists() || !value.is_null() && !value.is_string() { return false }
-    let lang = value.as_str().unwrap_or("")
-    if !history.valid_language(lang) { return false }
-    let ok = history.set_language(target, lang)
-    audit(p, subject, ok)
-    boolean(out, ok)
+    if let Some(i) = history.lookup(target) { history.write_json(i, out) } else { out.extend("null") }
+    audit(p, subject, true, target)
     true
+}
+
+const LANGUAGE_SERVICE: [u8] = "rift.players.set_language"
+struct LanguageRequest { target: [u8; ..36], tag: [u8; ..32] }
+
+fn language_request(payload: &[u8]) -> Option<LanguageRequest> {
+    if payload.len() > 16384 { return None }
+    var document: [u8; ..16384] = []
+    document.extend(payload)
+    var tape: [json.Node; 128] = [json.NODE; 128]
+    let req = match json.parse(&document, &mut tape) { Ok(v) => v, Err(_) => return None }
+    if !req.is_object() { return None }
+    let target = req.get("target").as_str().unwrap_or("")
+    if target.len() == 0 || target.len() > 36 { return None }
+    let value = req.get("language")
+    if !value.exists() || !value.is_null() && !value.is_string() { return None }
+    let lang = value.as_str().unwrap_or("")
+    if !history.valid_language(lang) { return None }
+    var edit = LanguageRequest { target: [], tag: [] }
+    edit.target.extend(target)
+    edit.tag.extend(lang)
+    Some(edit)
+}
+
+// Keep the authenticated name by value. A managed instance can rotate
+// credentials or release its principal slot while the write commits.
+async fn language_service(actor: [u8; ..NAME], payload: &[u8]) -> [u8; ..80] {
+    var result: [u8; ..80] = []
+    let change = match language_request(payload) {
+        Some(edit) => edit,
+        None => {
+            result.extend("{\"ok\":false,\"error\":\"invalid request or unavailable operation\"}")
+            return result
+        }
+    }
+    let ok = await history.change_language(&change.target, &change.tag)
+    audit_as(&actor, &LANGUAGE_SERVICE, ok, &change.target)
+    if ok { result.extend("{\"ok\":true,\"data\":true}") } else { result.extend("{\"ok\":true,\"data\":false}") }
+    result
 }

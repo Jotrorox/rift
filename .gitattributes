@@ -5,3 +5,6 @@
 *.xz binary
 *.bin binary
 *.jar binary
+# A context line in a unified diff starts with one required space, even
+# before an empty line or an upstream tab.
+scripts/*.patch -whitespace

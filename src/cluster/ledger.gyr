@@ -1,0 +1,176 @@
+// Logical identities are never reused. The underlying Raft implementation
+// uses bit masks, so a separate slot map identifies the current occupant of
+// each physical route. Fresh learners must install a post-allocation image
+// before their first promotion. A removed name cannot authenticate again.
+use bus
+use bytes
+use raft
+use str
+
+const ALLOCATION_LIMIT: usize = 255
+struct Allocation { slot: usize, observer: bool, name: [u8; ..64], address: [u8; ..255] }
+static var LEDGER: [Allocation; ..ALLOCATION_LIMIT] = []
+static var SERIALS: [usize; SLOTS + 1] = [0; SLOTS + 1]
+static var NEED_IMAGE: [u64; SLOTS + 1] = [0; SLOTS + 1]
+
+fn init_ledger() {
+    LEDGER.clear()
+    SERIALS = [0; SLOTS + 1]
+    NEED_IMAGE = [0; SLOTS + 1]
+    for i in 0..LIVE.founders {
+        var row = Allocation {
+            slot: i + 1, observer: LIVE.birth_witnesses & raft.member(i + 1) != 0,
+            name: LIVE.birth[i], address: [],
+        }
+        if equal_bytes(&row.name, label(i + 1)) { row.address.extend(address_for(i + 1)) }
+        LEDGER.push(row)
+        SERIALS[i + 1] = i + 1
+    }
+    if LIVE.seeded { ALLOCATED = 0; VOTERS = 0 }
+}
+
+fn used_name(name: &[u8]) -> bool {
+    for i in 0..LEDGER.len() { if equal_bytes(&LEDGER[i].name, name) { return true } }
+    false
+}
+
+fn next_slot(replacement: usize) -> usize {
+    if LEDGER.len() == ALLOCATION_LIMIT { return 0 }
+    if ALLOCATED < SLOTS { return ALLOCATED + 1 }
+    if replacement != 0 { return replacement }
+    for i in 1..SLOTS + 1 { if retired(i) { return i } }
+    0
+}
+
+fn free_slots() -> usize {
+    var count = SLOTS - ALLOCATED
+    for i in 1..ALLOCATED + 1 { if retired(i) { count += 1 } }
+    count.min(ALLOCATION_LIMIT - LEDGER.len())
+}
+
+fn write_peer(out: &mut [u8; ..CHANGE], name: &[u8], address: &[u8], observer: bool) {
+    out.push(if observer { 1 } else { 0 })
+    command_string(out, name)
+    command_string(out, address)
+}
+
+fn read_allocation(r: &mut bytes.Reader, slot: usize, serial: usize) -> Result<(), bytes.Error> {
+    let kind = r.read_u8()?
+    let name = bus.read_string(r)?
+    let address = bus.read_string(r)?
+    if kind > 1 || !bus.valid_name(name) || address.len() == 0 || address.len() > 255 ||
+        str.find(address, 0).is_some() || slot == 0 || slot > SLOTS || (serial <= SLOTS && slot != serial) {
+        return Err(bytes.Error.Tag)
+    }
+    if serial <= LEDGER.len() {
+        let known = &LEDGER[serial - 1]
+        if known.slot != slot || !equal_bytes(&known.name, name) || !equal_bytes(&known.address, address) ||
+            known.observer != (kind == 1) { return Err(bytes.Error.Tag) }
+        return Ok(())
+    }
+    if serial != LEDGER.len() + 1 || serial > ALLOCATION_LIMIT || used_name(name) { return Err(bytes.Error.Tag) }
+    var row = Allocation { slot: slot, observer: kind == 1, name: [], address: [] }
+    row.name.extend(name)
+    row.address.extend(address)
+    LEDGER.push(row)
+    SERIALS[slot] = serial
+    Ok(())
+}
+
+fn install_route(id: usize) -> bool {
+    let row = &LEDGER[SERIALS[id] - 1]
+    if id == LIVE.id {
+        if !equal_bytes(&row.name, &LIVE.name) || row.observer != witness(id) { return false }
+        IMAGE.advertised.clear()
+        if SERIALS[id] > LIVE.founders { IMAGE.advertised.extend(&row.address) }
+        return true
+    }
+    let i = route_index(id)
+    let route = Peer { name: row.name, address: row.address, id: id }
+    if i < LIVE.members.len() {
+        let old = &LIVE.members[i]
+        if equal_bytes(&old.name, &row.name) {
+            if row.observer != witness(id) { return false }
+            if SERIALS[id] <= LIVE.founders { return true }
+            if old.address.len() != 0 && !equal_bytes(&old.address, &row.address) { return false }
+        } else {
+            // A new name may occupy only a recycled slot. Never transfer
+            // delegated service authority or pending traffic to it.
+            if SERIALS[id] <= SLOTS { return false }
+            LIVE.omitted &= ~raft.member(id)
+            detach_route(i)
+            REQUESTED[i] = NO_SUB
+            for b in 0..GAMES {
+                LIVE.services.controllers[b] &= ~((1 as u32) << i)
+                if LIVE.services.roles[b] as usize == i + 1 { LIVE.services.roles[b] = 0 }
+            }
+        }
+        LIVE.members[i] = route
+    } else {
+        if i != LIVE.members.len() || route.address.len() == 0 { return false }
+        LIVE.members.push(route)
+    }
+    if row.observer { WITNESSES |= raft.member(id) } else { WITNESSES &= ~raft.member(id) }
+    true
+}
+
+fn apply_membership(r: &mut bytes.Reader, index: u64) -> Result<(), bytes.Error> {
+    let operation = r.read_u8()?
+    let id = r.read_u8()? as usize
+    var slot = id
+    var was_witness = false
+    if operation == REMOVE || operation == REPLACE {
+        if !allocated(id) || (VOTERS | LEAVING) & raft.member(id) != 0 { return Err(bytes.Error.Tag) }
+        was_witness = witness(id)
+        peer_event("peer_removed", id, 0)
+        RETIRED |= raft.member(id)
+        if coordinated() { begin_owner(id, 0) }
+        if operation == REPLACE { slot = next_slot(id) }
+    } else if operation != ALLOCATE || id != next_slot(0) { return Err(bytes.Error.Tag) }
+    if operation != REMOVE {
+        if slot == 0 || slot > SLOTS || allocated(slot) { return Err(bytes.Error.Tag) }
+        read_allocation(r, slot, LEDGER.len() + 1)?
+        if operation == REPLACE && LEDGER[LEDGER.len() - 1].observer != was_witness { return Err(bytes.Error.Tag) }
+        if !install_route(slot) { return Err(bytes.Error.Tag) }
+        ALLOCATED = ALLOCATED.max(slot)
+        RETIRED &= ~raft.member(slot)
+        if SERIALS[slot] > SLOTS { NEED_IMAGE[slot] = index }
+        peer_event("peer_added", slot, SERIALS[slot] as u64)
+    }
+    if !r.is_done() || (allocated(LIVE.id) && LIVE.omitted & RETIRED != LIVE.omitted) { return Err(bytes.Error.Tag) }
+    COMPACT_NOW = true
+    Ok(())
+}
+
+fn membership_image(out: &mut [u8; >..]) {
+    out.push(LEDGER.len() as u8)
+    var mask: [u8; 4] = [0; 4]
+    bytes.set_u32be(&mut mask, 0, RETIRED)
+    out.extend(&mask)
+    for i in LIVE.founders..LEDGER.len() {
+        let row = &LEDGER[i]
+        out.push(row.slot as u8)
+        var entry: [u8; ..CHANGE] = []
+        write_peer(&mut entry, &row.name, &row.address, row.observer)
+        out.extend(&entry)
+    }
+}
+
+fn restore_membership(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let high = r.read_u8()? as usize
+    let mask = r.read_u32be()?
+    if high < LEDGER.len() || mask & prefix(high.min(SLOTS)) != mask { return Err(bytes.Error.Tag) }
+    let previous = SERIALS
+    for serial in LIVE.founders + 1..high + 1 {
+        let slot = r.read_u8()? as usize
+        read_allocation(r, slot, serial)?
+    }
+    ALLOCATED = high.min(SLOTS)
+    for id in 1..ALLOCATED + 1 {
+        if previous[id] == SERIALS[id] && retired(id) && mask & raft.member(id) == 0 { return Err(bytes.Error.Tag) }
+        if !install_route(id) { return Err(bytes.Error.Tag) }
+    }
+    RETIRED = mask
+    if allocated(LIVE.id) && LIVE.omitted & RETIRED != LIVE.omitted { return Err(bytes.Error.Tag) }
+    Ok(())
+}

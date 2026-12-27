@@ -5,6 +5,12 @@ authenticated QUIC clients. [Cluster peers](clustering.md) exchange live
 subscriptions. Retained streams can live on one proxy or
 [replicate across a cluster](#replicated-streams).
 
+Choose the [login and grants](bus-logins.md) for a service, look up a
+[built-in request or event](messaging-subjects.md), or inspect [journal
+recovery and consumer positions](messaging-storage.md). Client libraries
+are available for [Java](network-java.md) and [other backend
+integrations](permissions-clients.md).
+
 ## Run a local handler
 
 A handler can receive player events without opening a messaging port. The
@@ -58,10 +64,16 @@ subscription.
 | `subscription` | Pattern that matched the publication |
 | `queue_group` | Group name, or the empty string for fan-out |
 
-Rift publishes JSON on `rift.events.players` with `event` (`join`, `switch` or
-`leave`), `name`, `uuid` and `server`. Reloading a callback preserves its
-configured queues. Changes to `messaging` require a restart. Omitting
-`messaging` or setting it to `false` leaves the network listener off.
+The [player event](messaging-subjects.md#events) is JSON. It identifies
+the connection and player, names the current server and reports the
+visibility rule. A switch also includes the previous server. A visibility
+change includes the previous viewer permission. Use these events to refresh
+a local roster or application cache.
+
+Reloading a callback preserves its configured queues. Changes to the
+top-level `messaging` settings require a restart. Omitting `messaging` or
+setting it to `false` leaves the network listener off. Local publishers can
+still reach local callbacks.
 
 ## Connect a client
 
@@ -96,7 +108,10 @@ or starting the proxy. Use `openssl rand -hex 32` to generate each value.
 Tokens must contain 32–1,024 bytes with no ASCII control characters. Keep
 them stable across restarts and distribute each token only to its own client.
 Each principal has separate publish and subscribe lists, both empty by default.
-Rift accepts up to 32 principals and 32 patterns per list.
+Rift accepts up to 32 manual principals and 32 distinct patterns per list.
+For managed games the supervisor can issue a separate token on each
+launch. See [automatic logins, environment variables and
+failover](bus-logins.md#supervised-instances).
 
 Subjects contain 1–255 visible ASCII bytes, with nonempty dot-separated
 tokens. Patterns can use `*` for exactly one token or terminal `>` for one or
@@ -149,53 +164,25 @@ operation before its individual size limit.
 
 ## Built-in requests
 
-Use REQUEST with one JSON object, up to 16 KiB, and read the returned MESSAGE
-payload as JSON. Success has the shape `{"ok":true,"data":...}`. A malformed
-argument or unavailable operation produces `{"ok":false,"error":"..."}`.
-An unauthorized subject produces a protocol ERROR. Built-in requests run at
-the receiving proxy. They can look up remote players or send them actions.
-Manual publication to a service needs a reply address.
+Send REQUEST with a JSON object and decode the reply MESSAGE as JSON.
+A successful request has the shape `{"ok":true,"data":…}`. A service
+failure returns `{"ok":false,"error":"…"}`. An unauthorized subject returns
+a protocol ERROR. Most bodies accept up to 16 KiB. Permission requests
+and rich player actions can use the broker limit.
 
-A principal always needs an explicit publish grant. Additionally,
-`rift.control.*` requires `control = true` and `rift.players.*` requires
-`players = true`. Prefer individual grants. A subscriber needs `control`
-for any pattern intersecting the control, player, network, permission,
-node or server namespaces. External publication to `rift.events`,
-`rift.node` and `rift.server` is reserved for Rift.
-
-| Subject | Request fields and result |
+| Family | What a client can do |
 | --- | --- |
-| `rift.network.servers` | Optional `server` filter. Returns backends with group, state, players and capacity |
-| `rift.network.players`, `rift.players.list` | Optional `server` and `prefix`. Returns names, UUIDs, servers, peers, protocols, public visibility (`listed`) and optional viewer permission (`visible_to`) |
-| `rift.network.player`, `rift.players.get` | `player` or `target` respectively. Returns one player or `null` |
-| `rift.players.names` | Optional `server` and `prefix`. Returns an array of names |
-| `rift.players.lookup` | `target`. Returns one [local directory record](database.md#player-directory), including the last IP address, or `null`. Requires the exact publish grant |
-| `rift.players.search` | Optional `prefix` and `limit` from 1 to 100. Returns recent local directory records. Requires the exact publish grant |
-| `rift.players.set_language` | `target` and `language`, a tag or `null` to follow the client. Returns whether the change was saved. Requires the exact publish grant |
-| `rift.players.message`, `rift.players.kick` | `target` and `text` or `reason`. Returns whether the action was accepted |
-| `rift.players.broadcast` | `text`. Returns local recipient count and also forwards to connected peers |
-| `rift.players.transfer` | `target` and `server`. Returns whether the move was queued |
-| `rift.network.connect` | `player` and `server`. Without `players`, only `server.NAME` may move its own local players |
-| `rift.perms.revision` | `{}` returns the committed revision. `{"watch":true}` returns `revision`, next expiry `expires` (zero if none) and proxy start time `started` |
-| `rift.perms.subject.get` | `uuid` returns compiled player rules. `uuids` accepts 1–16 UUIDs and returns the rules in request order |
-| `rift.perms.groups.get`, `rift.perms.group.get` | `{}` lists group names, display names and weights. Pass `name` to the singular request for a group's compiled rules or `null` |
-| `rift.perms.command` | `line` without `/perms` and local player UUID `actor`. Requires a literal grant and a matching `server.NAME`. Omitting `actor` requires `control`. Returns `accepted`, `revision` and `text` |
-| `rift.perms.context` | `uuid`, `contexts` and optional `ttl_ms` replace [allowlisted player contexts](permissions-backends.md#report-custom-contexts). Requires a literal grant for the current `server.NAME`. Returns `true` |
-| `rift.control.status`, `rift.control.cluster`, `rift.control.plugins` | `{}` for proxy, peer or plugin state |
-| `rift.control.servers`, `rift.control.groups` | `{}` for managed server and group state |
-| `rift.control.templates` | `{}` for local [Git and software installation status](templates.md) |
-| `rift.control.sync` | `source` names a Git checkout. Returns whether the sync was queued |
-| `rift.control.download` | `template` and optional boolean `refresh`. Returns whether the download was queued |
-| `rift.control.maintenance`, `rift.control.drain` | Boolean `enabled`. Drain also requires `backend`. Changes the local proxy |
-| `rift.control.transfer` | `backend` and a `target` or local `connection_id` |
-| `rift.control.start`, `stop`, `restart`, `remove` | Use the `rift.control.` prefix and pass `name` |
-| `rift.control.create`, `rift.control.reload` | `group` to create a server or `{}` to queue a reload |
+| [Network](messaging-subjects.md#network-api) | Discover servers, list online players and queue a transfer to a server or group |
+| [Players](messaging-subjects.md#player-api) | Read directory and history, set a language, send messages, titles and action bars, broadcast to a group, kick or transfer |
+| [Server state](messaging-subjects.md#server-state) | Report phase, properties and a self-requested drain through `rift.server.state` |
+| [Permissions](permissions.md#messaging-and-change-delivery) | Fetch compiled rules, register nodes, report context, submit typed edits and follow changes |
+| [Control](messaging-subjects.md#control-subjects) | Page through status and connections, inspect or operate the proxy, managed fleet, templates, plugins and cluster |
+| [Events](messaging-subjects.md#events) | Follow current activity on `rift.events.>` and refresh state after reconnecting |
 
-Targets accept names and dashed UUIDs. Text and reasons fit in 2,048 UTF-8
-bytes. Treat network directory access and compiled permissions as privileged
-data. Managed commands and player moves report acceptance, so check the
-resulting state separately. See [backend permission grants](permissions-backends.md#restrict-the-grants)
-and [the Java client guide](network-java.md).
+Use exact grants for sensitive operations. A `players` or `control` flag
+alone grants no subjects. See [authority and
+routing](messaging-subjects.md#grants-and-routing) for the additional
+checks and the portions of the namespace reserved for the proxy.
 
 ## Retained streams
 
@@ -238,21 +225,40 @@ duplicate work. Retention wins over pending acknowledgements. When a byte or
 count limit is reached, the oldest records and their pending entries expire.
 Delete a consumer to reset its cursor and pending deliveries.
 
-There are at most four streams. The defaults and ceilings per stream are 256
-records, 1 MiB of payloads and 32 consumers. `max_payload_bytes` defaults to
-the smaller of the stream and broker byte limits. Each principal can own
-one quarter of a stream's configured consumers, rounded down with a minimum
-of one. Choose a wait of 1–3,600,000 ms and a pending limit of 1–64.
+Configure up to **32 user streams**. For each one, `subjects` accepts up
+to 32 distinct patterns. Omitting it selects `>`. An explicit empty list
+is invalid.
 
-Local file storage writes and flushes a checksummed checkpoint
-before acknowledging changes. It atomically replaces the file and syncs its
-directory. This favors small queues with modest write rates. A slow disk can
-delay other proxy traffic. The adjacent `.lock` file prevents concurrent use.
-Keep the directory private. Back up the data file and use the same stream
-names and compatible limits when restoring. Rift rejects unreadable or corrupt
-checkpoints and disables retained operations after a write failure. Fix the
-storage problem and restart the proxy. `./rift admin bus streams` reports each
-stream's retained bytes, sequence range, consumer count and pending deliveries.
+| Per-stream setting | Default | Maximum |
+| --- | ---: | ---: |
+| `max_messages` | 100,000 | 100,000 |
+| `max_bytes` | 64 MiB | 256 MiB |
+| `max_payload_bytes` | Smaller of `max_bytes` and the broker payload limit | Same |
+| `max_consumers` | 128 | 128 |
+
+The byte charge for each retained record is its payload plus the subject,
+reply address and 32 bytes. A record must fit by itself. User streams share
+a 256 MiB limit on occupied bytes. If evicting records from the current
+stream to satisfy its own limits still leaves the total over budget, the
+broker rejects the write. It never evicts records from another stream.
+Allow additional memory for the record index and consumer state.
+
+One principal can own a quarter of the configured consumers on a stream,
+rounded down with a minimum of one. Use `ack_wait_ms` of 1–3,600,000 and
+`max_ack_pending` of 1–64. The broker checks the caller's current subscribe
+grants on each pull, ACK and deletion.
+
+The separate [permission change feed](messaging-storage.md#permission-change-feed)
+uses the reserved stream and subject `rift.perms.changes`. Each proxy owns
+its own feed and cursors. Use `messaging.changes_path` to select its file or
+`false` to keep it in memory. It does not consume any user stream quota.
+
+Local storage appends checksummed changes, syncs them and periodically
+replaces a checkpoint. The adjacent lock file prevents two writers from
+opening the same store. `./rift admin bus streams` shows each range,
+payload bytes, pending count and storage status. See [journal format and
+recovery](messaging-storage.md#journal-format) for space planning and
+failure handling.
 
 ### Replicated streams
 
@@ -303,7 +309,8 @@ If the proxy later loses quorum, replicated operations return ERROR and
 local stream statistics may be stale. Use `./rift admin bus streams` to check the
 `replicated` and `unavailable` fields, or monitor
 `rift_bus_streams_replicated` and `rift_bus_streams_unavailable`.
-Each broker allows up to 128 waiting requests within its memory budget.
+Each broker shares 128 pending reply slots between replicated requests and
+remote backend permission checks, within its memory budget.
 The leader stages up to 64 operations and 4 MiB at a time. A client
 operation waits up to the smaller of five seconds and `io_timeout_ms`.
 This includes up to 500 ms for a follower to catch up before submission.
@@ -313,8 +320,8 @@ The [three-proxy test](../tests/cluster_streams.py) exercises concurrent
 consumers, leader failure, a replica catching up from a snapshot, quorum
 loss and a full restart. To measure disk and resident memory on your
 machine, run `build/venv/bin/python tests/cluster_capacity.py --binary ./rift`.
-This [four-proxy test](../tests/cluster_capacity.py) fills all four journals
-and restarts a learner while players hold seats and wait in a queue.
+This [capacity test](../tests/cluster_capacity.py) exercises four configured
+streams and restarts a learner while players hold seats and wait in a queue.
 
 ## Wire protocol
 

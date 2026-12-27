@@ -5,7 +5,7 @@ use config
 use exec.event
 use os.clock
 
-pub const MAX: usize = 8192
+pub const MAX: usize = 16384
 pub struct Player {
     pub active: bool,
     pub joined: bool,
@@ -57,7 +57,7 @@ pub fn limit() -> usize { LIMIT }
 
 // Atomically check both forms of identity and reserve a slot. Two login
 // handshakes may race through asynchronous authentication and script hooks.
-pub fn reserve(name: [u8; ..16], uuid: [u8; 16]) -> Option<usize> {
+pub fn reserve(name: [u8; ..16], uuid: [u8; 16], connection_id: u64 = 0) -> Option<usize> {
     if name.len() == 0 || RESERVED == MAX { return None }
     let n = name_bucket(&name)
     let u = uuid_bucket(&uuid)
@@ -70,13 +70,13 @@ pub fn reserve(name: [u8; ..16], uuid: [u8; 16]) -> Option<usize> {
     insert(&mut NAMES, n, slot)
     insert(&mut UUIDS, u, slot)
     if slot == LIMIT { LIMIT += 1 }
-    SERIAL +%= 1
+    if connection_id == 0 { SERIAL +%= 1 }
     RESERVED += 1
     let p = &mut SLOTS[slot]
     p.active = true
     p.name = name
     p.uuid = uuid
-    p.id = SERIAL
+    p.id = if connection_id == 0 { SERIAL } else { connection_id }
     p.backend = config.NONE
     p.since = clock.realtime_ns() / 1000000000
     p.task = event.me()
@@ -111,7 +111,7 @@ pub fn release(slot: usize) {
 // Variable size packets share pages from a single arena. Most actions fit
 // one page. No pending queue can use more than 128 KiB and no storage is
 // reserved per idle player. Link indices are one-based so zero means empty.
-pub enum Action { Message, Kick, Move(usize), ToClient, ToBackend(usize), Disconnect, Refresh }
+pub enum Action { Message, Kick, Move(usize), CommandTransfer(usize), ToClient, ToBackend(usize), Disconnect, Refresh }
 const PAGE: usize = 2048
 const PAGES: usize = 16384
 const PER_PLAYER: usize = 64
@@ -197,6 +197,16 @@ pub fn take(slot: usize, out: &mut [u8; >..]) -> Option<Action> {
     Some(action)
 }
 
+// During configuration, terminal actions still need to wake the
+// connection. Ordinary messages remain queued until play resumes.
+pub fn closing(slot: usize) -> bool { SLOTS[slot].closing }
+
+pub fn drain_wake(slot: usize) -> bool {
+    if !SLOTS[slot].refresh { return false }
+    SLOTS[slot].refresh = false
+    true
+}
+
 pub fn pending(slot: usize) -> bool { SLOTS[slot].first != 0 || SLOTS[slot].refresh }
 
 pub async fn wait(slot: usize) {
@@ -215,8 +225,22 @@ pub fn send(slot: usize, message: &[u8]) -> bool {
     message.len() <= PAGE && post(slot, Action.Message, message, false)
 }
 
+// Checked service components can span several mailbox pages. Keep the
+// normal message/kick actions so disconnects use the current client phase.
+pub fn component(slot: usize, value: &[u8], kick: bool) -> bool {
+    slot < LIMIT && SLOTS[slot].joined && value.len() > 0 && value.len() <= 32773 &&
+        post(slot, if kick { Action.Kick } else { Action.Message }, value, kick)
+}
+
 pub fn move_to(slot: usize, backend: usize) -> bool {
     backend < config.NBACKENDS && post(slot, Action.Move(backend), "", false)
+}
+
+// Only the two-argument /server command and its authenticated peer
+// delivery pass a privileged transfer to the player's socket owner.
+pub fn command_transfer(slot: usize, backend: usize) -> bool {
+    slot < LIMIT && SLOTS[slot].joined && backend < config.NBACKENDS &&
+        post(slot, Action.CommandTransfer(backend), "", false)
 }
 
 pub fn packet(slot: usize, to_backend: bool, data: &[u8]) -> bool {

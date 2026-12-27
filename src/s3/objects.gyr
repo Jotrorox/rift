@@ -10,7 +10,7 @@ use str
 // before deciding whether any old objects may be pruned.
 const MAX_LISTED: usize = 2048
 pub struct Object { pub id: u64, pub bytes: u64 }
-pub struct Catalog { pub objects: [Object; ..64] }
+pub struct Catalog { pub objects: [Object; ..MAX_LISTED] }
 struct Listing { objects: [Object; ..MAX_LISTED] }
 pub const EMPTY: Catalog = Catalog { objects: [] }
 
@@ -103,9 +103,9 @@ fn sort_objects() -> bool {
     true
 }
 
-// Publish the catalog only after receiving every page. A failed PUT or a
-// failed listing cannot remove the last off-site recovery point.
-pub async fn list(bucket: &Bucket, prefix: &[u8], keep: usize, published: u64, out: &mut Catalog) -> Result<(), Error> {
+// Publish only a complete, verified listing. The caller collects content
+// after computing the references in every manifest that will be retained.
+pub async fn list(bucket: &Bucket, prefix: &[u8], published: u64, out: &mut Catalog) -> Result<(), Error> {
     var token: [u8; ..4096] = []
     SCRATCH.scan.objects.clear()
     for _ in 0..64 {
@@ -127,15 +127,21 @@ pub async fn list(bucket: &Bucket, prefix: &[u8], keep: usize, published: u64, o
         var seen = false
         for item in SCRATCH.scan.objects { if item.id == published { seen = true; break } }
         if !seen { return Err(Error.Response) }
-        while SCRATCH.scan.objects.len() > keep {
-            if control.DRAINING { return Err(Error.Interrupted) }
-            let old = SCRATCH.scan.objects.pop().unwrap()
-            (await request(bucket, http.Delete, &key_of(prefix, old.id), ""))?
-        }
     }
     out.objects.clear()
-    for i in 0..SCRATCH.scan.objects.len().min(keep) { out.objects.push(SCRATCH.scan.objects[i]) }
+    for i in 0..SCRATCH.scan.objects.len() { out.objects.push(SCRATCH.scan.objects[i]) }
     Ok(())
+}
+
+pub async fn remove(bucket: &Bucket, key: &[u8]) -> Result<(), Error> {
+    await request(bucket, http.Delete, key, "")
+}
+
+pub async fn present(bucket: &Bucket, key: &[u8], size: u64) -> Result<bool, Error> {
+    match await send(bucket, http.Head, key, "", "", None, 0, 0, size) {
+        Ok(_) => Ok(true),
+        Err(e) => if STATUS == 404 { Ok(false) } else { Err(e) },
+    }
 }
 
 // AWS requires all but the last part to contain at least 5 MiB. Increase

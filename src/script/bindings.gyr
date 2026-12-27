@@ -194,6 +194,12 @@ fn permission(m: &mut lua.VM, rt: &Runtime, id: u32, a: HostValue, b: HostValue,
         return Ok(HostValue.Bool(permissions.has(&rt.subject, node, &rt.server)))
     }
     let player = lua.value_bytes(m, a)?
+    if id == META && (is_nil(b) || is_table(m, b)) {
+        if rt.loading || !is_nil(c) { return Err(error("expected a running callback and optional contexts")) }
+        var data: [u8; >..] = []
+        let doc = match permissions.lua_meta(m, player, b, &mut data)? { Some(v) => v, None => return Ok(HostValue.Nil) }
+        return presentation.as_lua(m, doc, 0)
+    }
     let key = lua.value_bytes(m, b)?
     if (id == CHECK || id == HAS) && is_table(m, c) {
         let decision = permissions.check_contexts(m, player, key, c)?
@@ -227,7 +233,7 @@ fn action(m: &mut lua.VM, id: u32, a: HostValue, b: HostValue, c: HostValue) -> 
     if id == PUBLISH {
         let payload = lua.value_bytes(m, b)?
         let reply: &[u8] = if is_nil(c) { "" } else { lua.value_bytes(m, c)? }
-        return Ok(HostValue.Integer(bus.publish(name, payload, reply) as i64))
+        return Ok(HostValue.Integer(bus.host_publish(name, payload, reply, "lua") as i64))
     }
     if id == WAITING_COUNT {
         let backend = match config.backend(name) { Some(i) => i, None => return Err(error("unknown backend")) }
@@ -258,6 +264,10 @@ fn host(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, out: &mut [u8; >..])
         return lua.raise_values(m, "this host operation requires a running hook", out)
     }
     if id >= 200 && id < 220 { return presentation.host(m, req, out) }
+    if id >= PERM_USER_OBJECT && id <= PERM_LAST_METHOD {
+        let v = permission_method(m, rt, req)?
+        return lua.resume_values(m, &[v], out)
+    }
     if req.count > 3 && !((id == EVERY || id == RENEW) && req.count == 4) { return lua.raise_values(m, "too many arguments", out) }
     let a = if req.count > 0 { lua.arg_value(m, 0)? } else { HostValue.Nil }
     let b = if req.count > 1 { lua.arg_value(m, 1)? } else { HostValue.Nil }
@@ -273,6 +283,7 @@ fn host(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, out: &mut [u8; >..])
             on(m, rt, event, b, false)?
             HostValue.Nil
         }
+        PERM_ON_CHANGE | PERM_PROVIDER => register_permission(m, rt, req, a, b)?,
         HTTP_REQUEST => enqueue_http(m, rt, req, a, b, c)?,
         REGISTER_HTTP => {
             if req.count != 3 { return Err(error("expected an extension name and handler")) }

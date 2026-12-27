@@ -1,0 +1,93 @@
+// A scope follows the group name through changes in placement or slot order.
+// Keep an explicit bit to distinguish omitted groups from an empty list.
+use config
+use lua
+use lua.HostValue
+use managed
+use players
+use str
+
+fn scoped(who: &Actor) -> bool { who.limited }
+
+fn allows_group(who: &Actor, group: &[u8]) -> bool {
+    if !scoped(who) { return true }
+    for i in 0..who.groups.len() {
+        if config.equal(&who.groups[i], group) { return true }
+    }
+    false
+}
+
+fn allows_server(who: &Actor, name: &[u8]) -> bool {
+    if !scoped(who) { return true }
+    let i = match config.backend(name) { Some(j) => j, None => return false }
+    let group = managed.group_name(i)
+    group.len() > 0 && allows_group(who, &group)
+}
+
+fn read_scope(m: &mut lua.VM, t: HostValue, who: &mut Actor) -> Result<bool, lua.Error> {
+    let list = lua.get_field(m, t, "groups")?
+    if unset(list) { return Ok(true) }
+    who.limited = true
+    if who.grants & ~(READ | SERVERS | LOGS | CONSOLE | AUDIT | FILES | BACKUPS | DRAIN | TRANSFER) != 0 {
+        return Ok(invalid("group-scoped operators cannot hold global administration grants"))
+    }
+    let pending = managed.pending_groups()
+    var at = HostValue.Nil
+    var last: usize = 0
+    while let Some((key, value)) = lua.table_next(m, list, at)? {
+        at = key
+        match key {
+            HostValue.Integer(i) => {
+                if i < 1 || i as usize > config.MAX_BACKENDS { return Ok(invalid("operator groups must be an array")) }
+                last = last.max(i as usize)
+            }
+            _ => return Ok(invalid("operator groups must be an array")),
+        }
+        let name = lua.value_bytes(m, value)?
+        let index = match config.backend(name) {
+            Some(i) => i,
+            None => return Ok(invalid("unknown operator service group")),
+        }
+        if pending[index] == 0 || allows_group(who, name) { return Ok(invalid("expected distinct service group names in operator groups")) }
+        who.groups.push(config.BACKENDS[index].name)
+    }
+    if last != who.groups.len() { return Ok(invalid("operator groups must be a dense array")) }
+    Ok(true)
+}
+
+fn visible_backends(who: &Actor) -> [bool; config.MAX_BACKENDS] {
+    var visible: [bool; config.MAX_BACKENDS] = [true; config.MAX_BACKENDS]
+    if scoped(who) {
+        for i in 0..config.NBACKENDS {
+            let group = managed.group_name(i)
+            visible[i] = group.len() > 0 && allows_group(who, &group)
+        }
+    }
+    visible
+}
+
+// Resolve a player's current backend at execution time. Check both ends of
+// a transfer before queuing it. Fleet-wide and unrecognized verbs are
+// intentionally absent, even when they share an action grant with a group.
+fn within_scope(who: &Actor, op: &[u8], args: &[u8]) -> bool {
+    if !scoped(who) { return true }
+    let (first, rest) = words(args)
+    match op {
+        "status" | "players" | "metrics" | "metrics.json" | "servers" | "groups" | "audit" | "files" => true,
+        "message" | "kick" | "transfer" => {
+            let slot = match player_slot(first) { Some(i) => i, None => return false }
+            let i = players.SLOTS[slot].backend
+            i < config.NBACKENDS && allows_server(who, &config.BACKENDS[i].name) &&
+                (!config.equal(op, "transfer") || allows_server(who, rest))
+        }
+        "start" | "stop" | "restart" | "remove" | "move" | "drain" | "console" | "logs" | "backup" => allows_server(who, first),
+        "create" => allows_group(who, first),
+        "group" => {
+            let (group, _) = words(rest)
+            allows_group(who, group)
+        }
+        "backups" => args.len() == 0 || allows_server(who, target_of(op, args)),
+        "restore" => allows_server(who, first) && !str.contains(rest, "--node "),
+        _ => false,
+    }
+}

@@ -5,13 +5,12 @@ use control
 use link
 use os.socket
 use proxyproto
-use str
 use translate
 
 // Each idle connection can park both sockets. A staged destination
 // needs one additional operation. Leave another 1024 for the gateways,
 // operators, cluster peers, login workers and health probes.
-pub const CONNECTIONS: usize = 5120
+pub const CONNECTIONS: usize = 16384
 pub const STAGING: usize = 1024
 
 pub enum Mode { Off, Velocity, BungeeCord, BungeeGuard }
@@ -27,6 +26,8 @@ const NO_RATE: Rate = Rate { enabled: false, per_ip: 20, per_ip_burst: 40, globa
 pub struct Options {
     pub forwarding: Mode,
     pub online: bool,
+    pub signed_chat: bool,
+    pub server_permission: [u8; ..256],
     pub secret: [u8; ..1024],
     pub auth_ms: usize,
     pub max_connections: usize,
@@ -56,7 +57,6 @@ pub struct Options {
     pub initial: [usize; ..config.MAX_BACKENDS],
     pub hubs: [usize; ..config.MAX_BACKENDS],
     pub fallbacks: [[usize; ..config.MAX_BACKENDS]; config.MAX_BACKENDS],
-    pub allow_list: [bool; config.MAX_BACKENDS],
     pub capacity: [usize; config.MAX_BACKENDS],
     pub queue_ms: usize,
     pub queue_limit: usize,
@@ -67,28 +67,23 @@ pub struct Options {
 }
 
 const DEFAULT: Options = Options {
-    forwarding: Mode.Off, online: false, secret: [], auth_ms: 10000,
+    forwarding: Mode.Off, online: false, signed_chat: true, server_permission: [], secret: [], auth_ms: 10000,
     max_connections: CONNECTIONS, per_address: 256, max_players: CONNECTIONS, handshake_ms: 5000,
     connect_ms: 5000, idle_ms: 0, shutdown_ms: 30000, buffer_size: 32768,
     rate: NO_RATE, logins: NO_RATE, health_ms: 0, probe_ms: 1000, fail_threshold: 2, success_threshold: 1,
     cache_ms: 0, cache_entries: 256, cache_bytes: 65536, proxy: [false; config.MAX_LISTENERS],
     trusted: [], maintenance: false, draining: [false; config.MAX_BACKENDS],
     bungeecord: false, recover_kicks: true, fallback: false, initial: [], hubs: [],
-    fallbacks: [[]; config.MAX_BACKENDS], allow_list: [false; config.MAX_BACKENDS],
+    fallbacks: [[]; config.MAX_BACKENDS],
     capacity: [0; config.MAX_BACKENDS], queue_ms: 300000, queue_limit: 1024,
     detect: false, translation: true, versions: [0; config.MAX_BACKENDS], clients: [translate.ALL_CLIENTS; config.MAX_BACKENDS],
 }
 pub static var CURRENT: Options = DEFAULT
 static var NEXT: Options = DEFAULT
 
-struct Rule { backend: usize, allow: bool, subject: [u8; ..36] }
-static var RULES: [Rule; ..4096] = []
-static var PENDING: [Rule; ..4096] = []
-
 pub fn commit() {
     CURRENT = NEXT
     link.FIRST = CURRENT.buffer_size
-    RULES = PENDING
     config.FALLBACK = CURRENT.fallback
     config.ONLINE = CURRENT.online
     config.SECRET = CURRENT.secret
@@ -115,19 +110,6 @@ pub fn trusted(ip: socket.IpAddr) -> bool {
         if proxyproto.contains(&CURRENT.trusted[i], ip) { return true }
     }
     false
-}
-
-pub fn allowed(to: usize, name: &[u8], uuid: &[u8]) -> bool {
-    if to >= config.NBACKENDS { return false }
-    var accept = !CURRENT.allow_list[to]
-    for i in 0..RULES.len() {
-        let r = &RULES[i]
-        if r.backend == to && (str.eq_ignore_case(&r.subject, name) || str.eq_ignore_case(&r.subject, uuid)) {
-            if !r.allow { return false }
-            accept = true
-        }
-    }
-    accept
 }
 
 fn add(out: &mut [usize; ..config.MAX_BACKENDS], target: usize) {
@@ -158,3 +140,9 @@ pub fn candidate_capacity(i: usize) -> usize {
 }
 
 pub fn candidate_queue_limit() -> usize { NEXT.queue_limit }
+
+// A persistent plugin initialized under the previous identity policy must
+// not keep that state when the next configuration takes effect.
+pub fn authentication_changed() -> bool {
+    CURRENT.signed_chat != NEXT.signed_chat || CURRENT.online != NEXT.online
+}

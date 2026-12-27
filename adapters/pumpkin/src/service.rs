@@ -24,12 +24,16 @@ const SERVICE_TYPE: &str = concat!(
 
 pub type CommandFuture = Pin<Box<dyn Future<Output = io::Result<CommandReply>> + Send>>;
 
-/// Rift's read-only local state, plus explicit proxy commands.
+/// Local permission checks, typed changes and proxy commands.
 pub trait PumpkinPermissions: Send + Sync {
+    /// Typed updates and listeners run on the provider's runtime.
+    fn permissions(&self) -> Arc<dyn rift_permissions_client::RiftPermissions>;
     fn is_available(&self) -> bool;
     fn revision(&self) -> Option<u64>;
     fn subject(&self, id: Uuid) -> Option<Arc<Subject>>;
     fn contexts(&self, player: &Arc<Player>) -> ContextSet;
+    /// Recompute and report custom contexts immediately.
+    fn refresh_contexts(&self, player: &Arc<Player>);
     /// None delegates the decision to Pumpkin's own permission defaults.
     fn check_player(&self, player: &Arc<Player>, node: &str) -> Option<bool>;
     fn meta_player(&self, player: &Arc<Player>) -> Option<Metadata>;

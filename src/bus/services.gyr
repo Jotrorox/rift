@@ -1,22 +1,20 @@
 // Built-in requests stay on the receiving peer. The QUIC identity supplies
 // the grants and caller name. No authorization decision uses a JSON field.
-use auth
+use collections.vec
 use cluster
 use config
 use control
 use encoding.json
 use fmt
 use managed
-use permissions
 use players
 use policy
 use str
-use str.utf8
 use wire
 
 fn builtin(subject: &[u8]) -> bool {
     under(subject, "rift.control") || under(subject, "rift.players") ||
-        under(subject, "rift.network") || under(subject, "rift.perms")
+        under(subject, "rift.network") || under(subject, "rift.perms") || config.equal(subject, SERVER_STATE)
 }
 
 fn quote(out: &mut [u8; >..], s: &[u8]) {
@@ -31,158 +29,51 @@ fn server_name(i: usize) -> &[u8] {
     if i < config.NBACKENDS { &config.BACKENDS[i].name } else { "" }
 }
 
-fn server_list(req: json.Value, out: &mut [u8; >..]) -> bool {
-    let filter = req.get("server").as_str().unwrap_or("")
-    var first = true
-    out.push(b'[')
+fn server_rows(out: &mut [u8; >..], p: &mut RosterPage, filter: usize, budget: usize) {
+    var indices: [usize; >..] = []
     for i in 0..config.NBACKENDS {
-        if !managed.registered(i) || ((managed.owns(i) || managed.delegated(i)) && !managed.running(i)) { continue }
+        if !in_scope(i, filter) || !managed.registered(i) || ((managed.owns(i) || managed.delegated(i)) && !managed.running(i)) { continue }
+        indices.push(i)
+    }
+    vec.sort(&mut indices, fn(a: usize, b: usize) -> bool { str.less(server_name(a), server_name(b)) })
+    out.push(b'[')
+    var row: [u8; >..<] = []
+    for i in indices {
+        if skip_row(p) { continue }
+        if p.more { break }
         let name = server_name(i)
         let group = managed.group_name(i)
-        if filter.len() > 0 && !str.eq_ignore_case(filter, name) && !str.eq_ignore_case(filter, &group) { continue }
-        if !first { out.push(b',') }
-        first = false
-        out.extend("{\"name\":")
-        quote(out, name)
-        out.extend(",\"group\":")
-        if group.len() > 0 { quote(out, &group) } else { out.extend("null") }
-        out.extend(",\"state\":")
-        quote(out, if control.CORDON[i] { "draining" } else if control.HEALTHY[i] { "running" } else { "offline" })
+        row.clear()
+        row.extend("{\"name\":")
+        quote(&mut row, name)
+        row.extend(",\"group\":")
+        if group.len() > 0 { quote(&mut row, &group) } else { row.extend("null") }
+        row.extend(",\"state\":")
+        quote(&mut row, if control.drained(i) || control.CORDON[managed.group_base(i)] || managed.slot_paused(i) { "draining" } else if control.HEALTHY[i] { "running" } else { "offline" })
+        control.report_json(i, &mut row)
         var capacity = policy.capacity(i)
         if capacity == 0 { capacity = policy.capacity(managed.group_base(i)) }
         if capacity == 0 { capacity = managed.capacity(i) }
-        fmt.push(out, ",\"players\":{},\"max_players\":{}}}", players.count(i) + cluster.remote_count(name), capacity)
+        fmt.push(&mut row, ",\"players\":{},\"max_players\":{}}}", players.count(i) + cluster.remote_count(name), capacity)
+        if !append_row(p, &row, out, budget) { break }
     }
     out.push(b']')
-    true
 }
 
-fn player_json(out: &mut [u8; >..], name: &[u8], id: &[u8; 16], backend: &[u8], protocol: i32, peer: &[u8]) {
-    let uuid = auth.dashed(id)
-    out.extend("{\"name\":")
-    quote(out, name)
-    out.extend(",\"uuid\":")
-    quote(out, &uuid)
-    out.extend(",\"server\":")
-    quote(out, backend)
-    out.extend(",\"peer\":")
-    if peer.len() > 0 { quote(out, peer) } else { out.extend("null") }
-    // A remote UUID may not have a name binding on this peer. The directory
-    // is privileged, but its callers still need the viewer's restriction.
-    let by_name = permissions.visible("", "", name, backend)
-    let listed = by_name && permissions.visible("", "", &uuid, backend)
-    out.extend(",\"listed\":")
-    boolean(out, listed)
-    if !listed {
-        let rule = if by_name { permissions.meta(&uuid, "rift.visible-to", backend) } else {
-            permissions.meta(name, "rift.visible-to", backend)
-        }
-        if rule.len() > 0 { out.extend(",\"visible_to\":"); quote(out, &rule) }
-    }
-    fmt.push(out, ",\"protocol\":{}}}", protocol)
-}
-
-fn player_list(subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
-    let single = str.eq(subject, "rift.players.get") || str.eq(subject, "rift.network.player")
-    let target = req.get(if str.eq(subject, "rift.network.player") { "player" } else { "target" }).as_str().unwrap_or("")
-    if single && target.len() == 0 { return false }
-    let id = wire.uuid(target)
-    let names = str.eq(subject, "rift.players.names")
-    let prefix = req.get("prefix").as_str().unwrap_or("")
-    let filter = req.get("server").as_str().unwrap_or("")
-    var first = true
-    if !single { out.push(b'[') }
-    for i in 0..players.limit() {
-        let p = &players.SLOTS[i]
-        if !p.joined || !str.starts_with(&p.name, prefix) { continue }
-        let server = server_name(p.backend)
-        if filter.len() > 0 && !str.eq(filter, server) { continue }
-        if single && !str.eq_ignore_case(target, &p.name) {
-            if id.is_none() || !wire.equal(&id.unwrap(), &p.uuid) { continue }
-        }
-        if !first { out.push(b',') }
-        first = false
-        if names { quote(out, &p.name) } else { player_json(out, &p.name, &p.uuid, server, p.protocol, cluster.local_name()) }
-        if single { return true }
-        if out.len() > LIVE.payload { return false }
-    }
-    for i in 0..cluster.count() {
-        let p = cluster.remote(i).unwrap()
-        if !str.starts_with(&p.name, prefix) || (filter.len() > 0 && !str.eq(filter, &p.backend)) { continue }
-        if single && !str.eq_ignore_case(target, &p.name) {
-            if id.is_none() || !wire.equal(&id.unwrap(), &p.uuid) { continue }
-        }
-        if !first { out.push(b',') }
-        first = false
-        if names { quote(out, &p.name) } else { player_json(out, &p.name, &p.uuid, &p.backend, p.protocol, cluster.peer_name(p.peer)) }
-        if single { return true }
-        if out.len() > LIVE.payload { return false }
-    }
-    if single { out.extend("null") } else { out.push(b']') }
-    true
-}
-
-fn audit(p: &Principal, subject: &[u8], ok: bool) {
-    fmt.eprintln("rift: bus principal={} operation={} accepted={}", &p.name, subject, ok)
-}
-
-fn transfer(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
-    let network = str.eq(subject, "rift.network.connect")
-    let transferring = str.eq(subject, "rift.control.transfer")
-    let server = req.get(if transferring { "backend" } else { "server" }).as_str().unwrap_or("")
-    let destination = match config.backend(server) { Some(i) => i, None => return false }
-    if !control.available(destination) { return false }
-    let target = req.get(if network { "player" } else { "target" }).as_str().unwrap_or("")
-    let connection = req.get("connection_id").as_u64().unwrap_or(0)
-    var slot = players.find(target)
-    if transferring && connection != 0 && target.len() == 0 {
-        for i in 0..players.limit() {
-            if players.SLOTS[i].joined && players.SLOTS[i].id == connection { slot = Some(i); break }
-        }
-    } else if target.len() == 0 { return false }
-    if network && !p.players {
-        // Backend principals can only move their own local players.
-        let i = match slot { Some(s) => s, None => return false }
-        if !str.starts_with(&p.name, "server.") || !str.eq(&p.name[7..p.name.len()], server_name(players.SLOTS[i].backend)) { return false }
-    }
-    let ok = match slot {
-        Some(i) => players.SLOTS[i].joined && players.move_to(i, destination),
-        None => cluster.action("transfer", target, server),
-    }
-    audit(p, subject, ok)
-    boolean(out, ok)
-    true
-}
-
-fn message(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
-    let kick = str.eq(subject, "rift.players.kick")
-    let broadcast = str.eq(subject, "rift.players.broadcast")
-    var scratch: [u8; 2048] = [0; 2048]
-    let value = req.get(if kick { "reason" } else { "text" })
-    let text = match value.text(&mut scratch) { Some(v) => v, None => return false }
-    if text.len() == 0 || text.len() > 2048 || !utf8.valid(text) { return false }
-    if broadcast {
-        let n = players.broadcast(text)
-        let _ = cluster.action("message", "ALL", text)
-        audit(p, subject, true)
-        str.push_u32(out, n as u32)
-        return true
-    }
-    let target = req.get("target").as_str().unwrap_or("")
-    if target.len() == 0 || str.eq(target, "ALL") { return false }
-    let ok = match players.find(target) {
-        Some(i) => players.SLOTS[i].joined && (if kick { players.kick(i, text) } else { players.send(i, text) }),
-        None => cluster.action(if kick { "kick" } else { "message" }, target, text),
-    }
-    audit(p, subject, ok)
-    boolean(out, ok)
-    true
+fn server_list(req: json.Value, out: &mut [u8; >..]) -> bool {
+    if !known(req, &["server", "offset", "limit"]) { return false }
+    let filter = match server_filter(req) { Some(i) => i, None => return false }
+    var p = match page(req, "offset", "limit") { Some(v) => v, None => return false }
+    server_rows(out, &mut p, filter, LIVE.payload)
+    !p.more || p.count == p.limit
 }
 
 fn operate(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
     match subject {
-        "rift.control.cluster" => cluster.snapshot(out),
-        "rift.control.plugins" => config.plugins(out),
+        "rift.server.state" => return server_state(p, req, out),
+        "rift.control.cluster" => return cluster_request(req, out),
+        "rift.control.nodes" => return cluster.fleet_command("nodes", out),
+        "rift.control.plugins" => return plugin_request(p, req, out),
         "rift.control.servers" | "rift.control.groups" => managed.snapshot(out),
         "rift.control.templates" => managed.templates(out),
         "rift.control.sync" | "rift.control.download" => {
@@ -193,26 +84,20 @@ fn operate(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) 
             let flag = req.get("refresh")
             if json.exists(flag) && (sync || !json.is_bool(flag)) { return false }
             let ok = if sync { managed.sync_source(name) } else { managed.download(name, flag.as_bool().unwrap_or(false)) }
-            audit(p, subject, ok)
             boolean(out, ok)
         }
-        "rift.control.status" => {
-            fmt.push(out, "{{\"players\":{},\"backends\":{},\"maintenance\":{},\"draining\":{},\"generation\":{}}}",
-                players.count(config.NONE) + cluster.count(), config.NBACKENDS, control.MAINTENANCE, control.DRAINING, config.REVISION)
-        }
+        "rift.control.status" => return p.control && status(req, out),
         "rift.control.maintenance" | "rift.control.drain" => {
             let enabled = match req.get("enabled").as_bool() { Some(v) => v, None => return false }
             if str.eq(subject, "rift.control.drain") {
                 let name = req.get("backend").as_str().unwrap_or("")
                 let i = match config.backend(name) { Some(i) => i, None => return false }
-                control.CORDON[i] = enabled
+                control.cordon(i, enabled)
             } else { control.MAINTENANCE = enabled }
-            audit(p, subject, true)
             boolean(out, true)
         }
         "rift.control.reload" => {
             let queued = config.request_reload()
-            audit(p, subject, queued)
             boolean(out, queued)
         }
         "rift.control.start" | "rift.control.stop" | "rift.control.restart" | "rift.control.create" | "rift.control.remove" => {
@@ -225,40 +110,32 @@ fn operate(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) 
             line.extend(name)
             var reply: [u8; >..] = []
             let ok = managed.command(&line, &mut reply)
-            audit(p, subject, ok)
             if !ok { return false }
             quote(out, &reply)
         }
-        "rift.perms.revision" => {
-            if !cluster.access_ready() { return false }
-            if req.get("watch").as_bool().unwrap_or(false) {
-                fmt.push(out, "{{\"revision\":{},\"expires\":{},\"started\":{}}}",
-                    permissions.revision(), permissions.next_expiry(), control.STARTED)
-            } else { str.push_u64(out, permissions.revision()) }
-        }
-        "rift.perms.subject.get" => return backend_subjects(req, out),
-        "rift.perms.groups.get" => return permissions.group_directory(out),
-        "rift.perms.group.get" => return permissions.compiled_group(req.get("name").as_str().unwrap_or(""), out),
-        "rift.perms.command" => return backend_command(p, req, out),
-        "rift.perms.context" => return backend_context(p, req, out),
         "rift.network.servers" => return server_list(req, out),
         "rift.network.connect" | "rift.players.transfer" | "rift.control.transfer" => return transfer(p, subject, req, out),
         "rift.network.players" | "rift.network.player" | "rift.players.get" | "rift.players.names" | "rift.players.list" => return player_list(subject, req, out),
-        "rift.players.lookup" | "rift.players.search" | "rift.players.set_language" => return player_directory(p, subject, req, out),
-        "rift.players.message" | "rift.players.kick" | "rift.players.broadcast" => return message(p, subject, req, out),
+        "rift.players.lookup" | "rift.players.search" => return player_directory(p, subject, req, out),
+        "rift.players.message" | "rift.players.kick" | "rift.players.broadcast" |
+            "rift.players.action-bar" | "rift.players.title" | "rift.players.message-json" | "rift.players.kick-json" |
+            "rift.players.broadcast-json" | "rift.players.action-bar-json" | "rift.players.title-json" => return message(p, subject, req, out),
         _ => return false,
     }
     true
 }
 
 fn service(p: &Principal, subject: &[u8], payload: &[u8], out: &mut [u8; >..]) {
-    var tape: [json.Node; 128] = [json.NODE; 128]
+    if under(subject, "rift.perms") { let _ = permission_service(p, subject, payload, out); return }
     var data: [u8; >..] = []
-    if payload.len() <= 16384 {
-        var document: [u8; ..16384] = []
-        document.extend(payload)
-        if let Ok(req) = json.parse(&document, &mut tape) {
-            if req.is_object() && operate(p, subject, req, &mut data) && data.len() + 19 <= LIVE.payload {
+    let rich = under(subject, "rift.players") && str.ends_with(subject, "-json")
+    if payload.len() <= (if rich { LIVE.payload } else { 16384 }) {
+        REQUEST_DOCUMENT.clear()
+        if str.trim(payload).len() == 0 { REQUEST_DOCUMENT.extend("{}") } else { REQUEST_DOCUMENT.extend(payload) }
+        if let Ok(req) = json.parse(&REQUEST_DOCUMENT, &mut REQUEST_TAPE) {
+            let done = req.is_object() && operate(p, subject, req, &mut data) && data.len() + 19 <= LIVE.payload
+            control_result(p, subject, req, done && !str.eq(&data, "false"))
+            if done {
                 out.extend("{\"ok\":true,\"data\":")
                 out.extend(&data)
                 out.push(b'}')
@@ -266,6 +143,7 @@ fn service(p: &Principal, subject: &[u8], payload: &[u8], out: &mut [u8; >..]) {
             }
         }
     }
+    report_refused(p, subject)
     out.extend("{\"ok\":false,\"error\":\"invalid request or unavailable operation\"}")
 }
 
@@ -280,4 +158,27 @@ fn service_publish(p: &Principal, subject: &[u8], data: &[u8], reply: &[u8]) -> 
     var result: [u8; >..] = []
     service(p, subject, data, &mut result)
     publish_as(reply, &result, "", "").is_some()
+}
+
+// Local scripts and plugin imports never acquire a broker credential.
+// The caller is supplied by the host after checking the import grant.
+fn host_network(caller: &[u8], subject: &[u8], data: &[u8], out: &mut [u8; >..]) -> bool {
+    if !valid_name(caller) || !under(subject, "rift.network") || data.len() > LIVE.payload { return false }
+    var p = ANONYMOUS
+    p.name.extend(caller)
+    p.players = true
+    service(&p, subject, data, out)
+    out.len() <= LIVE.payload
+}
+
+fn publish_network(caller: &[u8], subject: &[u8], data: &[u8], reply: &[u8]) -> usize {
+    if reply.len() == 0 {
+        if !str.eq(subject, "rift.network.connect") { return 0 }
+    } else if !valid_subject(reply, false) || !str.starts_with(reply, "_INBOX.") || str.starts_with(reply, DECISION_PREFIX) {
+        return 0
+    }
+    var result: [u8; >..] = []
+    if !host_network(caller, subject, data, &mut result) { return 0 }
+    if reply.len() == 0 { return if str.eq(&result, "{\"ok\":true,\"data\":true}") { 1 } else { 0 } }
+    if publish_as(reply, &result, "", "").is_some() { 1 } else { 0 }
 }

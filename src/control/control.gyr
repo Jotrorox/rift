@@ -21,7 +21,7 @@ pub static var CORDON: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS
 pub static var HEALTHY: [bool; config.MAX_BACKENDS] = [true; config.MAX_BACKENDS]
 
 pub fn available(backend: usize) -> bool {
-    backend < config.NBACKENDS && !CORDON[backend] && HEALTHY[backend]
+    backend < config.NBACKENDS && !drained(backend) && HEALTHY[backend]
 }
 
 pub fn stop() {

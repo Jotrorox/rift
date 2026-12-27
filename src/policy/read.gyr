@@ -4,6 +4,7 @@ use ids
 use lua
 use lua.HostValue
 use os.env
+use permissions
 use players
 use proxyproto
 use str
@@ -118,8 +119,9 @@ fn backends(m: &mut lua.VM, list: HostValue, out: &mut [usize; ..config.MAX_BACK
 fn authentication(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
     let auth = lua.get_field(m, root, "authentication")?
     if !nil(auth) {
-        if !fields(m, auth, "authentication", "online_mode timeout_ms")? { return Ok(false) }
+        if !fields(m, auth, "authentication", "online_mode timeout_ms signed_chat")? { return Ok(false) }
         NEXT.online = flag(m, auth, "online_mode", false)?
+        NEXT.signed_chat = flag(m, auth, "signed_chat", true)?
         NEXT.auth_ms = number(m, auth, "timeout_ms", 10000, 100, 120000)?
     }
     if config.REVISION > 0 && CURRENT.online != NEXT.online {
@@ -250,21 +252,6 @@ fn probes(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
     Ok(VALID)
 }
 
-fn access(m: &mut lua.VM, t: HostValue, target: usize, allow: bool) -> Result<bool, lua.Error> {
-    if nil(t) { return Ok(true) }
-    if allow { NEXT.allow_list[target] = true }
-    let n = length(m, t, 4096 - PENDING.len())?
-    for i in 0..n {
-        let item = lua.table_get(m, t, HostValue.Integer(i as i64 + 1))?
-        let s = lua.value_bytes(m, item)?
-        if s.len() == 0 || (s.len() > 16 && s.len() != 36) { return Ok(bad("network.access expects player names or dashed UUIDs")) }
-        var rule = Rule { backend: target, allow: allow, subject: [] }
-        rule.subject.extend(s)
-        PENDING.push(rule)
-    }
-    Ok(VALID)
-}
-
 fn network(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
     NEXT.fallback = flag(m, root, "fallback", false)?
     let f = lua.get_field(m, root, "fallbacks")?
@@ -282,7 +269,7 @@ fn network(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
     }
     let net = lua.get_field(m, root, "network")?
     if nil(net) { return Ok(VALID) }
-    if !fields(m, net, "network", "initial hubs hub access on_kick bungeecord")? { return Ok(false) }
+    if !fields(m, net, "network", "initial hubs hub access on_kick bungeecord server_permission")? { return Ok(false) }
     NEXT.bungeecord = flag(m, net, "bungeecord", false)?
     let initial = lua.get_field(m, net, "initial")?
     let hubs = lua.get_field(m, net, "hubs")?
@@ -300,18 +287,17 @@ fn network(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
         let s = lua.value_bytes(m, kick)?
         if wire.equal(s, "disconnect") { NEXT.recover_kicks = false } else if !wire.equal(s, "hub") { return Ok(bad("network.on_kick must be hub or disconnect")) }
     }
-    let a = lua.get_field(m, net, "access")?
-    if !nil(a) {
-        if !table(m, a) { return Ok(bad("network.access must be a table")) }
-        var key = HostValue.Nil
-        while let Some((k, v)) = lua.table_next(m, a, key)? {
-            key = k
-            let b = match backend(m, k) { Some(i) => i, None => return Ok(bad("network.access names an unknown backend")) }
-            if !fields(m, v, "network.access", "allow deny")? { return Ok(false) }
-            let allow = lua.get_field(m, v, "allow")?
-            let deny = lua.get_field(m, v, "deny")?
-            if !access(m, allow, b, true)? || !access(m, deny, b, false)? { return Ok(false) }
+    // permissions.configure validates both spellings of access rules.
+    let gate = lua.get_field(m, net, "server_permission")?
+    if !nil(gate) {
+        let node = match lua.value_bytes(m, gate) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(bad("network.server_permission must be a permission name")),
         }
+        if !permissions.valid_node(node) || str.find(node, b'*').is_some() {
+            return Ok(bad("network.server_permission must name a single permission"))
+        }
+        NEXT.server_permission.extend(node)
     }
     Ok(VALID)
 }
@@ -330,7 +316,7 @@ fn queues(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
             key = k
             let b = match backend(m, k) { Some(i) => i, None => return Ok(bad("queue.capacity names an unknown backend")) }
             let n = match v { HostValue.Integer(n) => n, _ => 0 }
-            if n < 1 || n > players.MAX as i64 { return Ok(bad("queue capacities must be integers from 1 to 8192")) }
+            if n < 1 || n > players.MAX as i64 { return Ok(bad("queue capacities must be integers from 1 to 16384")) }
             NEXT.capacity[b] = n as usize
         }
     }
@@ -408,7 +394,6 @@ fn versions(m: &mut lua.VM, t: HostValue, groups: &[usize]) -> Result<bool, lua.
 
 pub fn configure(m: &mut lua.VM, t: HostValue, groups: &[usize] = &[]) -> Result<bool, lua.Error> {
     NEXT = DEFAULT
-    PENDING.clear()
     VALID = true
     if !authentication(m, t)? || !limits(m, t)? || !ingress(m, t)? || !probes(m, t)? { return Ok(false) }
     if !network(m, t)? || !versions(m, t, groups)? || !queues(m, t)? { return Ok(false) }

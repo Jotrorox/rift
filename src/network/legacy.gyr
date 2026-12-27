@@ -1,6 +1,7 @@
 // Switching before Minecraft introduced the configuration phase. A fresh
 // Join Game installs the destination registry and entity id. A Respawn to
 // the same world then tells the client to unload the previous world.
+use bus
 use exec.full.with_timeout
 use ids
 use link
@@ -228,9 +229,7 @@ fn drain(protocol: i32, slot: usize, packet: &[u8], challenge: &[u8],
             settings.extend(body)
             let (a, b) = wire.string(packet, &mut r, 32)
             if !r.bad && slot < players.limit() && utf8.valid(&packet[a..b]) {
-                let loc = &mut players.SLOTS[slot].locale
-                loc.clear()
-                loc.extend(&packet[a..b])
+                bus.player_locale(slot, &packet[a..b])
             }
         } else if let Incoming.Brand = inspect(protocol, packet, false) {
             brand.clear()

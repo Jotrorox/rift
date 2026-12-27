@@ -1,0 +1,104 @@
+// Both authenticated operator listeners use the same permission and group
+// scope checks. No request path or body is copied into the audit log.
+use cluster
+use config
+use encoding.url
+use http
+use managed
+use mem
+use str
+
+const FILES_PATH: &[u8] = "/api/files/"
+const OCTETS: &[u8] = "application/octet-stream"
+const DOWNLOAD_HEADERS: &[u8] = "Connection: close\r\nCache-Control: no-store\r\nContent-Disposition: attachment\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; sandbox\r\n"
+const FILE_TRANSFERS: usize = 2
+static var TRANSFERS: usize = 0
+
+// File-only operators need the names of reachable workspaces, without the
+// process, network and host details exposed by the servers grant.
+fn file_roots(who: &Actor, out: &mut [u8; >..]) {
+    out.extend("{\"templates\":")
+    out.extend(if scoped(who) { "false" } else { "true" })
+    out.extend(",\"servers\":[")
+    var first = true
+    for i in 0..config.NBACKENDS {
+        let name = &config.BACKENDS[i].name
+        if !managed.listed(i) || !allows_server(who, name) { continue }
+        if !first { out.push(b',') }
+        quote(out, name)
+        first = false
+    }
+    out.extend("]}")
+}
+
+fn file_failure(reply: &mut mem.Buffer<u8>, status: u16) -> u16 {
+    mem.clear(reply)
+    match status {
+        400 => fail(reply, 400, "Invalid path, protected file or unsupported entry."),
+        403 => fail(reply, 403, "Permission denied."),
+        404 => fail(reply, 404, "File or server not found."),
+        409 => fail(reply, 409, "File changed, server busy or conflicting file type."),
+        413 => fail(reply, 413, "File exceeds 64 MiB or manifest exceeds 20,000 entries."),
+        503 => fail(reply, 503, "Owner unavailable or transfer capacity exhausted."),
+        _ => fail(reply, 500, "File operation or template publication failed."),
+    }
+}
+
+async fn operate_file(who: &Actor, req: &http.MessageHead, body: &mem.Buffer<u8>, reply: &mut mem.Buffer<u8>, binary: &mut bool) -> u16 {
+    if who.grants & FILES == 0 { return file_failure(reply, 403) }
+    if cluster.is_witness() { return fail(reply, 409, "A witness cannot manage files.") }
+    let raw = &req.path[FILES_PATH.len()..req.path.len()]
+    var decoded: [u8; 1100] = [0; 1100]
+    let n = match url.decode(raw, &mut decoded) { Ok(n) => n, Err(_) => return file_failure(reply, 400) }
+    let text = &decoded[0..n]
+    let (kind, rest) = str.split_once(text, b'/').unwrap_or((text, ""))
+    var i = config.NONE
+    var path: [u8; ..1024] = []
+    if config.equal(kind, "templates") {
+        if scoped(who) { return file_failure(reply, 403) }
+        if rest.len() > 1023 || str.starts_with(rest, ".") { return file_failure(reply, 400) }
+        path.extend(rest)
+    } else if config.equal(kind, "servers") {
+        let (name, relative) = str.split_once(rest, b'/').unwrap_or((rest, ""))
+        if !allows_server(who, name) { return file_failure(reply, 403) }
+        i = config.backend(name).unwrap_or(config.NONE)
+        if i >= config.NBACKENDS { return file_failure(reply, 404) }
+        if relative.len() > 1023 { return file_failure(reply, 400) }
+        path.extend(relative)
+    } else { return file_failure(reply, 404) }
+    if !managed.file_relative(&path) { return file_failure(reply, 400) }
+    let read = req.method == http.Get || req.method == http.Head
+    if i == config.NONE && read && config.equal(req.query, "manifest") {
+        let status = await managed.file_manifest(&path, reply)
+        if status != 200 { return file_failure(reply, status) }
+        return 200
+    }
+    let mkdir = req.method == http.Put && (config.equal(req.query, "directory") || config.equal(req.query, "directory=1"))
+    if !mkdir && req.query.len() != 0 || mkdir && mem.len(body) != 0 { return file_failure(reply, 400) }
+    let action = if read { managed.FILE_READ } else if mkdir { managed.FILE_MKDIR } else if req.method == http.Put {
+        managed.FILE_PUT
+    } else if req.method == http.Delete { managed.FILE_DELETE } else { return fail(reply, 405, "Unsupported file method.") }
+    var op = managed.file_operation(action, mem.len(body))
+    let publish = i == config.NONE && !read
+    var source: [u8; ..1024] = []
+    if publish {
+        let ready = managed.begin_template(&path, &op, &mut source)
+        if ready != 200 { return file_failure(reply, ready) }
+    }
+    var status = await cluster.file_action(i, &path, &mut op, body, reply)
+    if publish {
+        if status == 200 && !await cluster.publish_template(&source) { status = 500 }
+        if !managed.finish_template(op.token, status == 200) { status = 500 }
+    }
+    if status != 200 { return file_failure(reply, status) }
+    if read { binary = !op.directory } else if mem.try_extend(reply, "{\"ok\":true}").is_err() { return 503 }
+    200
+}
+
+async fn file_route(who: &Actor, req: &http.MessageHead, body: &mem.Buffer<u8>, reply: &mut mem.Buffer<u8>, binary: &mut bool) -> u16 {
+    let code = await operate_file(who, req, body, reply, binary)
+    if req.method == http.Put || req.method == http.Delete {
+        audit(who, if req.method == http.Put { "PUT files" } else { "DELETE files" }, "", code)
+    }
+    code
+}

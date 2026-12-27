@@ -140,7 +140,7 @@ fn primary(s: &State, owner: usize, at: u64) -> usize {
 
 fn emit(s: &State, p: &Path, rank: usize, at: u64) -> bool {
     if rank != 0 {
-        if SCRATCH.entries.len() == MAX_ENTRIES { return false }
+        if SCRATCH.entries.len() >= s.limits.compiled_entries { return false }
         SCRATCH.entries.push(Entry { owner: p.owner, index: NO, ctx: p.ctx, exp: p.exp, rank: rank })
     }
     var cursor = first(p.owner)
@@ -154,7 +154,7 @@ fn emit(s: &State, p: &Path, rank: usize, at: u64) -> bool {
             if ctx.count == NO { return false }
             continue
         }
-        if SCRATCH.entries.len() == MAX_ENTRIES { return false }
+        if SCRATCH.entries.len() >= s.limits.compiled_entries { return false }
         SCRATCH.entries.push(Entry { owner: p.owner, index: i, ctx: ctx, exp: expires(p.exp, n.exp), rank: rank })
     }
     true

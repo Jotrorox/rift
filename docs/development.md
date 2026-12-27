@@ -82,13 +82,21 @@ make fmt-check docs-check check test quic
 | `make wire` | Independent local peers, Lua and Wasm guests, forwarding, packet conversion, operator APIs, process supervision and recovery |
 | `make matrix` | All 1,722 cross-version sessions, including terrain sections, biome palettes, heightmaps and lighting |
 | `make quic` | Mutual TLS, Raft membership and recovery, shared settings, streams, jobs, permissions, remote decisions and [remote game startup](managed-peers.md) |
-| `make capacity` | Run four local replicas through large checkpoints, leader changes and restarts. Run separately from timing-sensitive suites |
+| `make capacity` | Exercise 31 local voters, 930 directed peer routes, a full 64 MiB retained journal, follower backup and independent recovery. Run separately from timing-sensitive suites |
 | `make dashboard` | Use Node.js 24 and npm to exercise the proxy's embedded operator and status pages in jsdom |
 | `make sdk` | Build and run the [C](plugins-c.md), [Go](plugins-go.md) and [Rust](plugins-rust.md) examples with their guest toolchains. Select one with `make sdk-c`, `make sdk-go` or `make sdk-rust` |
 | `make docs-check` | Check relative links and headings against the set of files in a distribution |
+| `make site` | Run link, search and rendering tests and build [the guide site](../site/README.md) with Node.js 24+ |
+| `make sdk-backend` | Test the [backend libraries](permissions-clients.md), run live Rust and C clients and build the release C library |
 | `make stress` | Keep 1,024 concurrent players online, reject excess connections and reuse every name in the next wave |
 | `make integration` | Two real Pumpkin processes, eight client versions and four simultaneous players switching servers and recovering from a crash |
 | `make fmt` | Apply the pinned Gyr formatter to all Gyr projects and the native tests |
+
+To exercise the full 256 MiB aggregate retention limit, run
+`python3 tests/cluster_capacity.py --binary ./rift --journal-mib 256`.
+Use `--mesh-size 3` through `--mesh-size 31` to choose the number of local
+voters. The test removes the source state directories before restoring the
+backup, then checks each payload and the consumer's replay position.
 
 For a shorter cycle after `make build`, pass one or more suite names.
 
@@ -180,6 +188,15 @@ four clients visits both servers, switches three times and recovers after
 the second server crashes. The harness restarts that server between groups
 until all 42 protocols have completed the sequence.
 
+The [live backup test](../tests/pumpkin_backup.py) keeps a 1.12.2 player in
+a real Pumpkin world while Rift takes a snapshot. It changes a diamond
+block to gold, restores the snapshot, then decodes the terrain received
+by a second player to check that the diamond block came back.
+
+```sh
+python3 tests/pumpkin_backup.py --binary ./rift
+```
+
 The optional [simultaneous transfer test](../tests/pumpkin_crowd.py)
 keeps one player from every version in the same world. All of them
 must finish each visit before the next switch or crash. The test checks
@@ -221,12 +238,13 @@ smaller set of files. Use the locked Make targets for routine testing.
 
 ```sh
 make toolchain
-compiler="build/.gyr-$(cat gyr.version)/bin/gyr"
+compiler="$(./scripts/bootstrap-gyr --path)"
 export GYR_STD="$PWD/build/.rift-std/std"
+export GYR_LIB="$PWD/build/.rift-std/lib"
 "$compiler" build --release -o rift .
 "$compiler" build --release -o rift-component components
 "$compiler" build --release -o rift-database database
-unset GYR_STD
+unset GYR_STD GYR_LIB
 make check test
 ```
 
@@ -244,3 +262,20 @@ the native host it starts the extracted CLI from another working directory,
 initializes and validates a configuration, then checks a Wasm component
 and SQLite together. On Unix it repeats that check through a symlink.
 The release workflow also exercises the Windows package on a Windows runner.
+
+## Release checks
+
+The tag must match `v` followed by the contents of `VERSION`. CI builds the
+six distributions and source archive. The Java workflow tests four Maven
+modules, packages the client and Paper jars, and compiles a consumer against
+the assembled repository. Run the independent workflow and client harness
+tests with `python3 -m unittest discover -s tests -p 'test_*.py'`.
+
+To check a full set locally, put the seven archives and their individual
+checksums in one directory. Run `python3 scripts/java-maven.py package dist`
+after the [Java build](network-java.md), then `python3 scripts/release.py dist`.
+The [assembler](../scripts/release.py) checks each manifest, copies the
+tested proxies from the archives and creates `SHA256SUMS`. Verify with
+`(cd dist && sha256sum --check SHA256SUMS)`. Tagged and nightly jobs attest
+the complete set before publication. The documentation site merges tagged
+Maven repositories, excluding nightly copies of development versions.

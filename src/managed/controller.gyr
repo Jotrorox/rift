@@ -1,6 +1,7 @@
 // The proxy owns its connection, never a recovered process ID. Only the
 // keeper holds the live child handle used to stop or forcibly kill a game.
 use bytes
+use cluster
 use control
 use crypto.hkdf
 use crypto.sha256
@@ -29,11 +30,37 @@ fn read_record_file(i: usize) -> Option<[u8; RECORD + 1]> {
     Some(data)
 }
 
+fn matches_boot(i: usize, digest: &[u8]) -> bool {
+    let size = encode_boot(i).unwrap_or(0)
+    size != 0 && hkdf.ct_eq(digest, &sha256.digest_of(&BOOT[0..size]))
+}
+
+// A lost host may have kept a detached child alive while the controller
+// restored its world elsewhere. Only a stop may use the previous address.
+// Check the complete launch binding against this host's configured ports.
+fn previous_keeper(i: usize, digest: &[u8]) -> bool {
+    if owns(i) || PLACEMENT_REVISION[i] == 0 || !SERVERS[i].stopping { return false }
+    let current = LIVE[i].address
+    let peer = cluster.local_name()
+    for host in &ENDPOINTS[i].hosts {
+        if !str.eq(&host.peer, peer) { continue }
+        for offset in 0..host.count.min(MAX) {
+            if let Some(addr) = selected_address(i, peer, (host.first + offset) as u16) {
+                LIVE[i].address = []
+                LIVE[i].address.extend(socket.display_socket_addr(&addr).bytes())
+                let ok = matches_boot(i, digest)
+                LIVE[i].address = current
+                if ok { return true }
+            }
+        }
+    }
+    false
+}
+
 fn session(i: usize) -> Option<Session> {
     let data = match read_record_file(i) { Some(d) => d, None => return None }
     if !owner_present(i).unwrap_or(false) || !world_locked(i) { return None }
-    let size = encode_boot(i).unwrap_or(0)
-    if size == 0 || !hkdf.ct_eq(&data[8..40], &sha256.digest_of(&BOOT[0..size])) { return None }
+    if !matches_boot(i, &data[8..40]) && !previous_keeper(i, &data[8..40]) { return None }
     var contact = Session { key: [0; 32], port: bytes.get_u16be(&data, 72), next: 0 }
     for j in 0..32 { contact.key[j] = data[40 + j] }
     if contact.port == 0 { return None }
@@ -86,7 +113,7 @@ async fn talk(i: usize, u: &mut udp.Udp, peer: &mut Session, recovered: bool) ->
     let s = &mut SERVERS[i]
     var timed_out = false
     loop {
-        if CLOSING && running(i) && !s.stopping && !control.forced() { return Outcome.Keep }
+        if CLOSING && running(i) && !s.stopping && !control.forced() && !STOP_KEPT { return Outcome.Keep }
         if !running(i) && !s.stopping && now_ms() >= s.deadline {
             request_stop(i, false)
             timed_out = true
@@ -112,7 +139,7 @@ async fn talk(i: usize, u: &mut udp.Udp, peer: &mut Session, recovered: bool) ->
             if status.error.len() > 0 { record(i, &status.error) }
             return if status.phase == CLEAN && !timed_out { Outcome.Complete } else { Outcome.Lost }
         }
-        if op == PROBE { continue }
+        if op == PROBE { reconnect_identity(i, &peer.key); continue }
         if status.consumed && line != 0 { consume_line(i, line) }
         s.pid = status.pid
         if status.error.len() > 0 { s.error = status.error }

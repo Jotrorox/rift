@@ -1,6 +1,6 @@
 // Initial voters are a property of the cluster's birth, independent of
 // the current roles. Every voter, learner and witness opens the same pool
-// of one-based Raft slots. A committed removal never frees a slot.
+// of one-based Raft slots. Retired identities remain in the durable ledger.
 use bus
 use lua
 use lua.HostValue
@@ -8,7 +8,7 @@ use raft
 use str
 
 const SLOTS: usize = bus.PEERS + 1
-struct Names { items: [[u8; ..64]; ..SLOTS] }
+struct Names { items: [[u8; ..64]; ..SLOTS * 2] }
 
 fn read_names(m: &mut lua.VM, t: HostValue, key: &[u8], list: &mut Names) -> Result<bool, lua.Error> {
     let v = lua.get_field(m, t, key)?
@@ -18,7 +18,7 @@ fn read_names(m: &mut lua.VM, t: HostValue, key: &[u8], list: &mut Names) -> Res
     while let Some((i, _)) = lua.table_next(m, v, prev)? {
         prev = i
         n += 1
-        if n > SLOTS { return Ok(bad("too many names in membership list")) }
+        if n > SLOTS * 2 { return Ok(bad("too many names in membership list")) }
     }
     for i in 0..n {
         let item = lua.table_get(m, v, HostValue.Integer(i as i64 + 1))?
@@ -53,6 +53,9 @@ fn prefix(count: usize) -> u32 { ((1 as u32) << count) - 1 }
 // This gives it a route to the current leader even if all the founding
 // members have since left. These hints never grant a seat in the group.
 fn founders(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    var births = Names { items: [] }
+    var slots = Names { items: [] }
+    if !read_names(m, t, "founders", &mut births)? || !read_names(m, t, "slots", &mut slots)? { return Ok(false) }
     var join = Names { items: [] }
     var learners = Names { items: [] }
     var witnesses = Names { items: [] }
@@ -60,6 +63,10 @@ fn founders(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         !read_names(m, t, "witnesses", &mut witnesses)? { return Ok(false) }
     let bound = NEXT.members.len() + 1
     NEXT.bound = bound
+    if births.items.len() != 0 || slots.items.len() != 0 {
+        if join.items.len() != 0 || NEXT.store.len() == 0 { return Ok(bad("slots requires durable storage and replaces join")) }
+        return Ok(seed_slots(&births, &slots, &learners, &witnesses))
+    }
     let n = join.items.len()
     if NEXT.store.len() == 0 && (bound == 1 || n > 0 || learners.items.len() > 0 || witnesses.items.len() > 0) {
         return Ok(bad("single-peer groups and membership roles require storage_path"))
@@ -116,5 +123,68 @@ fn founders(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         NEXT.witnesses |= raft.member(id)
     }
     if NEXT.voters & NEXT.witnesses == NEXT.voters { return Ok(bad("at least one voter must serve players")) }
+    NEXT.birth_witnesses = NEXT.witnesses & prefix(NEXT.founders)
+    for id in 1..NEXT.founders + 1 {
+        if id == NEXT.id {
+            NEXT.birth.push(NEXT.name)
+        } else {
+            let j = if id < NEXT.id { id - 1 } else { id - 2 }
+            NEXT.birth.push(NEXT.members[j].name)
+        }
+    }
     Ok(true)
+}
+
+// Once all physical slots have been assigned, a new process is seeded
+// with today's per-slot routes and the immutable founding configuration.
+// Its first installed snapshot authenticates the complete allocation log.
+// It cannot vote or serve traffic using these routing hints.
+fn seed_slots(births: &Names, slots: &Names, learners: &Names, witnesses: &Names) -> bool {
+    if NEXT.bound != SLOTS || slots.items.len() != SLOTS || births.items.len() == 0 ||
+        births.items.len() > SLOTS || !listed(slots, &NEXT.name) || listed(births, &NEXT.name) {
+        return bad("slots must list all 31 current routes and founders must list the original members")
+    }
+    NEXT.seeded = true
+    NEXT.founders = births.items.len()
+    for i in 0..NEXT.founders {
+        if i > 0 && !str.less(&births.items[i - 1], &births.items[i]) { return bad("founders must be sorted by original slot") }
+        NEXT.birth.push(births.items[i])
+        if !listed(learners, &births.items[i]) { NEXT.voters |= raft.member(i + 1) }
+        if listed(witnesses, &births.items[i]) { NEXT.birth_witnesses |= raft.member(i + 1) }
+    }
+    for i in 0..learners.items.len() {
+        if !listed(births, &learners.items[i]) { return bad("learners must name founding peers") }
+    }
+    for i in 0..witnesses.items.len() {
+        if !listed(births, &witnesses.items[i]) && !listed(slots, &witnesses.items[i]) {
+            return bad("witnesses must name founding or current peers")
+        }
+    }
+    if NEXT.voters & NEXT.birth_witnesses == NEXT.voters { return bad("at least one founder must be a serving voter") }
+    var ordered: [Peer; ..bus.PEERS] = []
+    for i in 0..SLOTS {
+        let name = &slots.items[i]
+        if listed(witnesses, name) { NEXT.witnesses |= raft.member(i + 1) }
+        if equal_bytes(name, &NEXT.name) { NEXT.id = i + 1; continue }
+        for j in 0..NEXT.members.len() {
+            if !equal_bytes(&NEXT.members[j].name, name) { continue }
+            var p = NEXT.members[j]
+            p.id = i + 1
+            if p.address.len() == 0 { NEXT.omitted |= raft.member(p.id) }
+            ordered.push(p)
+            break
+        }
+    }
+    if ordered.len() != bus.PEERS || NEXT.omitted | raft.member(NEXT.id) == prefix(SLOTS) {
+        return bad("slots must match peers and include a reachable seed route")
+    }
+    NEXT.members = ordered
+    true
+}
+
+fn bootstrap_voters() -> u32 {
+    if !LIVE.seeded { return LIVE.voters }
+    // A replacement may occupy a founding voter's old slot. A learner
+    // starts with no local vote, even if every founding voter has left.
+    prefix(SLOTS) ^ raft.member(LIVE.id)
 }

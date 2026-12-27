@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""Exercise large Raft checkpoints and report memory across replica restarts.
+"""Exercise a full Raft mesh, large checkpoint transfers and portable recovery.
 
-Run separately from timing-sensitive suites. This starts four proxies and
-two loopback game fixtures. All state, trust material and listeners are local.
+Run separately from timing-sensitive suites. Up to 31 proxies plus two
+loopback game fixtures run locally with fresh identity and state directories.
 """
 
 import argparse
 import asyncio
-from pathlib import Path
+import secrets
+import shutil
 import time
+from pathlib import Path
 
 from bus_gyr import BIG, HOST, OK, ack, consumer, fetch, network, send_one
 from cluster_configuration import applied
 from cluster_gyr import eventually, queues_ready
+from cluster_membership import config, edit, marker, members, wait_value
+from cluster_operations import restore
 from cluster_streams import append, converge, streams
+from managed_gyr import command
 from proxy import Backend, Player, offline
 from stress import resident
 
@@ -32,7 +37,7 @@ def source(nodes, lobby, games):
     rows = ", ".join(
         f'{n.name} = {{ game = {n.game}, admin = {n.admin}, peer = {n.peer}, bus = {n.bus} }}'
         for n in nodes)
-    rules = ", ".join(f'{name} = {{ subjects = {{"game.>"}} }}' for name in NAMES)
+    rules = ", ".join(f'{name} = {{ subjects = {{"game.>"}}, max_messages = 1 }}' for name in NAMES)
     return f'''local nodes = {{ {rows} }}
 local me = nodes[rift.peer]
 local peers = {{}}
@@ -81,7 +86,13 @@ def boot(node, cfg):
 def report(label, nodes):
     rows = []
     for node in nodes:
-        size = (node.root / f"state-{node.name}" / "raft.state").stat().st_size
+        store = node.root / f"state-{node.name}"
+        size = 0
+        for path in store.glob("raft.*"):
+            try:
+                size += path.stat().st_size
+            except FileNotFoundError:
+                continue  # An older snapshot block was just collected.
         rows.append(f"{node.name} {resident(node.process.pid)} RSS, {size / 1048576:.2f} MiB on disk")
     print(f"{label} | " + " | ".join(rows), flush=True)
 
@@ -93,6 +104,7 @@ async def verify(nodes, cfg, seq, revision):
     for node in nodes:
         await eventually(lambda: node.command("perms"), lambda p: p["revision"] == revision)
         state = streams(node)
+        assert not state.pop("rift.perms.changes")["replicated"]
         assert set(state) == set(NAMES)
         for name, row in state.items():
             assert row["messages"] == 1 and row["bytes"] == len(RECORD), row
@@ -174,16 +186,171 @@ async def run(nodes, lobby, games, rounds):
     report("Drained", nodes)
 
 
+def check_hosts(nodes, text):
+    # Exercise every host range and all 30 distinct controller bits. A
+    # narrow controller mask would alias at least two of these grants.
+    node = nodes[0]
+    (node.root / "seed").mkdir()
+    ranges = ",".join(
+        f"{{peer='{n.name}',address='{HOST}',port_range={{{21000 + i},{21000 + i}}}}}"
+        for i, n in enumerate(nodes))
+    grants = ",".join(f"'{n.name}'" for n in nodes[1:])
+    group = ("templates={game={directory='seed'}}, service_groups={arena={hosts={" + ranges +
+             "}, directory='servers/{name}', template='game', " + command() + ", instances=0}},")
+    hosted = text.replace("return {", "return {" + group, 1).replace(
+        "cluster = {", "cluster = { services = {groups={arena={controllers={" + grants + "}}}},")
+    node.check(hosted, True)
+    duplicate = grants.replace(f"'{nodes[-2].name}'", f"'{nodes[-1].name}'")
+    node.check(hosted.replace(grants, duplicate), False)
+
+
+async def mesh(nodes, backend):
+    """Use every vote, authenticated route and owner slot, including bit 30."""
+    count = len(nodes)
+    mask = (1 << count) - 1
+    sources = [config(node, nodes, backend) for node in nodes]
+    if count == 31:
+        nodes[0].check(sources[0].replace("peers = { ", 'peers = { overflow = "127.0.0.1:1", '), False)
+        check_hosts(nodes, sources[0])
+    for node, source_text in zip(nodes, sources, strict=True):
+        node.start(source_text)
+
+    def summary():
+        rows = []
+        for node in nodes:
+            data = node.command("cluster")
+            state = data["state"]
+            connected = sum(row["connected"] for row in data["peers"])
+            rows.append((node.name, state["leader"], state["term"], connected, state["voter_mask"],
+                         state["ready"] and data["claims"]["ready"] and not state["changing"]))
+        return rows
+
+    def ready(rows):
+        return rows[0][1] and all(row[1:3] == rows[0][1:3] and row[3:] == (count - 1, mask, True)
+                                  for row in rows)
+
+    rows = await eventually(summary, ready, timeout=60, interval=.25)
+    leader = next(node for node in nodes if node.name == rows[0][1])
+    assert leader.command("cluster")["admission_slots"] == 31 * 16384
+    assert nodes[-1].command("cluster")["slot"] == count
+    await eventually(lambda: members(leader), lambda r: all(p["lag"] == 0 for p in r.values()))
+    if leader is not nodes[-1]:
+        edit(leader, "transfer-leader " + nodes[-1].name)
+        await eventually(summary, lambda r: ready(r) and r[0][1] == nodes[-1].name, timeout=30, interval=.25)
+    marker(nodes[0], "highest")
+    await wait_value(nodes, "highest")
+    player = Player(nodes[-1].game, "LastSlot", 767)
+    try:
+        assert not player.kicked, player.kicked
+        await eventually(lambda: nodes[0].command("cluster players"),
+                         lambda rows: any(p["name"] == "LastSlot" and p["peer"] == nodes[-1].name for p in rows))
+        denied = Player(nodes[0].game, "lastslot", 767)
+        try:
+            assert denied.kicked and b"already" in denied.kicked, denied.kicked
+        finally:
+            denied.close()
+        player.echo(b"full mesh")
+    finally:
+        player.close()
+    await eventually(summary, ready, interval=.25)
+    report(f"{count} voters, {count * (count - 1)} directed routes", [nodes[0], nodes[-1]])
+    print("ok full mesh, highest voter bit, leadership transfer, cross-peer player directory and duplicate denial")
+
+
+async def journal(nodes, backend, mib):
+    """Fill and wrap the retention ring, catch up a follower, then lose all source disks."""
+    live, target = nodes[:3], nodes[3]
+
+    def settings(node, peers, **options):
+        return config(node, peers, backend, **options).replace(
+            "jobs = { subjects", f"jobs = {{ max_bytes = {mib * 1048576}, subjects")
+
+    # Each record occupies exactly 1 MiB including the subject and the
+    # journal's fixed accounting cost. The last append evicts only record 1.
+    def payload(i):
+        return record("jobs", i)[:-40]
+
+    for node in live:
+        node.start(settings(node, live))
+    leader = await converge(live)
+    lagging = next(n for n in live if n is not leader)
+    lagging.stop()
+    # Keep a complete application's other sections beside the journal.
+    # At maximum retention the archive must cross the 256 MiB boundary.
+    for i in range(8):
+        assert leader.command(f"cluster set extra{i} " + "x" * 1024)["queued"]
+    await eventually(lambda: leader.command("cluster get extra7"), lambda r: r["value"] == "x" * 1024)
+    orphan = leader.root / f"state-{leader.name}" / ("raft.blob." + "f" * 64)
+    async with leader.client() as sender:
+        for i in range(1, mib + 2):
+            assert await append(sender, payload(i)) == i
+            if mib >= 16 and i == 8:
+                # An offline voter may have an older snapshot waiting in
+                # its mailbox. It must not pin unrelated blocks forever.
+                orphan.write_bytes(b"interrupted snapshot")
+        assert await send_one(sender, consumer(pending=1)) == OK
+        assert await fetch(sender) == [(2, 1, payload(2))]
+    assert not orphan.exists()
+    lagging.start(settings(lagging, live, bootstrap=False))
+    # Keep real heartbeat and election timings while allowing a full
+    # 256-block snapshot to traverse the encrypted link one block at a time.
+    await eventually(lambda: lagging.command("cluster")["state"], lambda state: state["ready"],
+                     timeout=max(30, mib), interval=.25)
+    await converge(live)
+    await eventually(lambda: streams(lagging)["jobs"],
+                     lambda s: s["pending"] == 1 and s["first"] == 2 and s["messages"] == mib,
+                     timeout=60, interval=.2)
+    assert list((lagging.root / f"state-{lagging.name}").glob("raft.blob.*"))
+    report(f"{mib} MiB journal", [leader, lagging])
+    archive = lagging.root / "portable.rift"
+    result = lagging.command(f"cluster backup {archive}")
+    assert result["ok"] and result["bytes"] == archive.stat().st_size
+    assert result["bytes"] > mib * 1048576
+    for node in live:
+        node.stop()
+        shutil.rmtree(node.root / f"state-{node.name}")
+
+    target.env["RIFT_CLUSTER_TOKEN"] = secrets.token_hex(24)
+    text = settings(target, [target], bootstrap=False, group="restored")
+    dest = target.root / f"state-{target.name}"
+    dest.rmdir()
+    target.config.write_text(text)
+    restore(target, archive, dest, "restored", True)
+    archive.unlink()
+    target.start(text)
+    await converge([target])
+    assert target.command("cluster get extra7")["value"] == "x" * 1024
+    async with target.client() as client:
+        for i in range(2, mib + 2):
+            assert await fetch(client) == [(i, 2 if i == 2 else 1, payload(i))]
+            assert await send_one(client, ack(i)) == OK
+        assert await fetch(client) == []
+    target.stop()
+    target.start(text)
+    await converge([target])
+    async with target.client() as client:
+        assert await fetch(client) == []
+        assert await append(client, b"continued") == mib + 2
+        assert await fetch(client) == [(mib + 2, 1, b"continued")]
+    report("Restored and restarted", [target])
+    print("ok full journal, snapshot catch-up, follower backup, independent bootstrap, payloads and cursors")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("rift"))
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--mesh-size", type=int, default=31, help="3 to 31 voting proxies")
+    parser.add_argument("--journal-mib", type=int, default=64, help="retained data, 8 to 256 MiB")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
+    if not 3 <= args.mesh_size <= 31 or not 8 <= args.journal_mib <= 256:
+        parser.error("expect --mesh-size 3 through 31 and --journal-mib 8 through 256")
+    binary = args.binary.resolve(strict=True)
     lobby, games = Backend("lobby", session_seconds=TIMEOUT), Backend("games", session_seconds=TIMEOUT)
     try:
-        with network(args.binary.resolve(strict=True), ["alpha", "bravo", "charlie", "delta"]) as nodes:
+        with network(binary, ["alpha", "bravo", "charlie", "delta"]) as nodes:
             try:
                 asyncio.run(asyncio.wait_for(run(nodes, lobby, games, args.rounds), TIMEOUT))
             except BaseException:
@@ -191,11 +358,22 @@ def main():
                     if node.log.exists():
                         print(node.name, node.log.read_text()[-2048:])
                 raise
+        with network(binary, [f"peer{i:02}" for i in range(1, args.mesh_size + 1)]) as nodes:
+            try:
+                asyncio.run(asyncio.wait_for(mesh(nodes, lobby), TIMEOUT))
+            finally:
+                # Signal all members together so a teardown does not spend
+                # one election interval transferring each departing leader.
+                for node in nodes:
+                    if node.process is not None and node.process.poll() is None:
+                        node.process.terminate()
+        with network(binary, ["alpha", "bravo", "charlie", "fresh"]) as nodes:
+            asyncio.run(asyncio.wait_for(journal(nodes, lobby, args.journal_mib), 1200))
     finally:
         lobby.close()
         games.close()
     assert not lobby.errors and not games.errors, (lobby.errors, games.errors)
-    print("ok full journals, shared configuration, permission bank, live admissions and learner catch-up")
+    print("ok shared configuration, permission bank, live admissions and learner catch-up")
 
 
 if __name__ == "__main__":

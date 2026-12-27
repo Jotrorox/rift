@@ -4,6 +4,8 @@
 use bytes
 use config
 use fmt
+use exec.event
+use logger
 use hal.timer
 use mem
 use os.clock
@@ -20,7 +22,7 @@ const FRAME_LIMIT: usize = PAYLOAD + 65536
 static var RESERVED: usize = 0
 static var ACTIVE: usize = 0
 static var AUTH_FAILURES: u64 = 0
-static var PER_PRINCIPAL: [usize; IDENTITIES] = [0; IDENTITIES]
+static var PER_PRINCIPAL: [usize; TOTAL] = [0; TOTAL]
 struct Source { active: bool, key: [u8; 9] }
 static var SOURCES: [Source; CONNECTIONS] = [Source { active: false, key: [0; 9] }; CONNECTIONS]
 
@@ -59,18 +61,25 @@ fn authorized_token(frame: &[u8]) -> Option<usize> {
     authenticate(&frame[7..frame.len()])
 }
 
-async fn login(s: &mut quic.Stream, timeout: Duration) -> Option<usize> {
+struct Ticket { index: usize, generation: u64 }
+
+async fn revoked(t: Ticket) {
+    while epoch(t.index) == t.generation { await event.pending() }
+}
+
+async fn login(s: &mut quic.Stream, timeout: Duration) -> Option<Ticket> {
     if quic.id(s) != 0 { return None }
     var frame: [u8; 1031] = [0; 1031]
     let n = match await quic.read_message(s, &mut frame, timeout) { Ok(k) => k, Err(_) => return None }
     let principal = match authorized_token(&frame[0..n]) { Some(p) => p, None => return None }
     if PER_PRINCIPAL[principal] >= LIVE.per_user { return None }
+    let t = Ticket { index: principal, generation: epoch(principal) }
     PER_PRINCIPAL[principal] += 1
     if (await quic.reply(s, &OK, timeout)).is_err() {
         PER_PRINCIPAL[principal] -= 1
         return None
     }
-    Some(principal)
+    Some(t)
 }
 
 async fn session(c: &quic.Connection) {
@@ -80,7 +89,7 @@ async fn session(c: &quic.Connection) {
     var first = auth
     let result = await login(&mut first, timeout)
     quic.close_stream(first)
-    let principal = match result {
+    let t = match result {
         Some(i) => i,
         None => {
             AUTH_FAILURES += 1
@@ -89,15 +98,21 @@ async fn session(c: &quic.Connection) {
         }
     }
     loop {
-        match await quic.next(c, 30.s()) {
-            Ok(s) => {
-                if let Err(busy) = spawn operation(s, principal) { quic.close_stream(busy.stream) }
+        select {
+            _ = revoked(t) => {
+                let _ = quic.disconnect(c, "login withdrawn")
+                break
             }
-            Err(quic.Error.Timeout) => {}
-            Err(_) => break,
+            next = quic.next(c, 30.s()) => match next {
+                Ok(s) => {
+                    if let Err(busy) = spawn operation(s, t) { quic.close_stream(busy.stream) }
+                }
+                Err(quic.Error.Timeout) => {}
+                Err(_) => break,
+            },
         }
     }
-    PER_PRINCIPAL[principal] -= 1
+    PER_PRINCIPAL[t.index] -= 1
 }
 
 #[pool(dynamic, stack = messaging)]
@@ -123,10 +138,11 @@ async fn serve(listener: &mut quic.Listener) {
     }
 }
 
-async fn listen(var listener: quic.Listener, storage: Option<file.File>) {
+async fn listen(var listener: quic.Listener, storage: Option<file.File>, changes: Option<file.File>) {
     await serve(&mut listener)
     quic.close_listener(listener)
     if let Some(lock) = storage { let _ = file.close(lock) }
+    if let Some(lock) = changes { let _ = file.close(lock) }
 }
 
 pub fn start() -> bool {
@@ -144,7 +160,7 @@ pub fn start() -> bool {
         Err(_) => return bad("cannot open QUIC listener"),
     }
     let storage = if LIVE.storage.len() > 0 {
-        match acquire_storage() {
+        match acquire_storage(false) {
             Some(lock) => Some(lock),
             None => {
                 quic.close_listener(l)
@@ -152,10 +168,22 @@ pub fn start() -> bool {
             }
         }
     } else { None }
-    fmt.eprintln("rift: messaging on {} (QUIC)", quic.local_addr(&l))
-    if let Err(busy) = spawn listen(l, storage) {
+    let changes = if LIVE.changes.len() > 0 {
+        match acquire_storage(true) {
+            Some(lock) => Some(lock),
+            None => {
+                if let Some(lock) = storage { let _ = file.close(lock) }
+                quic.close_listener(l)
+                return bad("cannot lock, restore or write permission changes journal")
+            }
+        }
+    } else { None }
+    remember_bound(quic.local_addr(&l))
+    logger.info(fmt.text(n = 1024, "messaging on {} (QUIC)", quic.local_addr(&l)).bytes())
+    if let Err(busy) = spawn listen(l, storage, changes) {
         quic.close_listener(busy.listener)
         if let Some(lock) = busy.storage { let _ = file.close(lock) }
+        if let Some(lock) = busy.changes { let _ = file.close(lock) }
         return bad("cannot start QUIC listener")
     }
     true
@@ -201,17 +229,17 @@ async fn error_frame(s: &mut quic.Stream, code: u16, message: &[u8]) {
     let _ = await send(s, &frame[0..9 + n], deadline())
 }
 
-async fn execute_frame(s: &mut quic.Stream, principal: usize, n: usize, end: u64) -> ResultCode {
+async fn execute_frame(s: &mut quic.Stream, t: Ticket, n: usize, end: u64) -> ResultCode {
     var body = mem.empty<u8>()
     if mem.try_extend_zeroed(&mut body, n).is_err() { let _ = mem.release(body); return ResultCode.Full }
-    let result = if await read_exact(s, mem.values_mut(&mut body), end) {
-        await execute(s, principal, mem.values(&body))
+    let result = if await read_exact(s, mem.values_mut(&mut body), end) && epoch(t.index) == t.generation {
+        await execute(s, t.index, mem.values(&body))
     } else { ResultCode.Done }
     let _ = mem.release(body)
     result
 }
 
-async fn dispatch(s: &mut quic.Stream, principal: usize) -> ResultCode {
+async fn dispatch(s: &mut quic.Stream, t: Ticket) -> ResultCode {
     var size: [u8; 4] = [0; 4]
     loop {
         let until = deadline()
@@ -220,7 +248,7 @@ async fn dispatch(s: &mut quic.Stream, principal: usize) -> ResultCode {
         if n == 0 || n > FRAME_LIMIT { return ResultCode.Invalid }
         if n > RX_LIMIT - RESERVED { return ResultCode.Full }
         RESERVED += n
-        let result = await execute_frame(s, principal, n, until)
+        let result = await execute_frame(s, t, n, until)
         RESERVED -= n
         match result {
             ResultCode.More => {}
@@ -230,8 +258,8 @@ async fn dispatch(s: &mut quic.Stream, principal: usize) -> ResultCode {
 }
 
 #[pool(dynamic, stack = subscriptions)]
-async fn operation(var stream: quic.Stream, principal: usize) {
-    match await dispatch(&mut stream, principal) {
+async fn operation(var stream: quic.Stream, t: Ticket) {
+    match await dispatch(&mut stream, t) {
         ResultCode.More | ResultCode.Done => {}
         ResultCode.Denied => await error_frame(&mut stream, 1, "permission denied"),
         ResultCode.Invalid => await error_frame(&mut stream, 2, "invalid message or operation"),

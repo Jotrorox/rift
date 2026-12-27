@@ -5,11 +5,11 @@ use exec.event
 use lua
 use presentation
 
-const MAX_SUBS: usize = 32
+const MAX_SUBS: usize = 64
 struct Subscription {
-    active: bool, owner: usize, subject: [u8; ..bus.SUBJECT], group: [u8; ..bus.NAME],
+    active: bool, dynamic: bool, owner: usize, subject: [u8; ..bus.SUBJECT], group: [u8; ..bus.NAME],
 }
-const NONE_SUB: Subscription = Subscription { active: false, owner: MAX, subject: [], group: [] }
+const NONE_SUB: Subscription = Subscription { active: false, dynamic: false, owner: MAX, subject: [], group: [] }
 static var SUBS: [Subscription; MAX_SUBS] = [NONE_SUB; MAX_SUBS]
 static var CURSOR: usize = 0
 static var RENEW: [bool; MAX_SUBS] = [false; MAX_SUBS]
@@ -27,10 +27,30 @@ fn restore_subscriptions(i: usize) {
     if REFRESH { event.wake_set(LUA_OWNER) }
 }
 
+fn pause_subscriptions(i: usize) {
+    for k in 0..MAX_SUBS {
+        let s = &mut SUBS[k]
+        if s.owner != i { continue }
+        if s.active { REFRESH = true }
+        s.active = false
+        RENEW[k] = false
+        if s.dynamic { SUBS[k] = NONE_SUB }
+    }
+    if REFRESH { event.wake_set(LUA_OWNER) }
+}
+
 fn subscribe(i: usize, subject: &[u8], group: &[u8]) -> bool {
-    if WORKERS[i].state != State.Starting { return reply(i, false, 0, "subscribe from init") }
+    let dynamic = WORKERS[i].state != State.Starting
+    if dynamic {
+        if !available(i) || !requested(i, ipc.BUS) || config.PENDING {
+            return reply(i, false, 0, "subscribe from init or a running message handler")
+        }
+        var used: usize = 0
+        for s in &SUBS { if s.owner != MAX && PUBLISHED[s.owner] { used += 1 } }
+        if used >= MAX_SUBS / 2 { return reply(i, false, 0, "too many component subscriptions") }
+    }
     if !bus.valid_subject(subject, true) || (group.len() > 0 && !bus.valid_name(group)) { return reply(i, false, 0, "invalid subject or group") }
-    if START {
+    if PUBLISHED[i] && !dynamic {
         for k in 0..MAX_SUBS {
             let s = &SUBS[k]
             if s.owner == i && !RENEW[k] && config.equal(subject, &s.subject) && config.equal(group, &s.group) {
@@ -38,15 +58,18 @@ fn subscribe(i: usize, subject: &[u8], group: &[u8]) -> bool {
                 return reply(i, true, k + 1, "")
             }
         }
-        return reply(i, false, 0, "changing subscriptions requires restarting Rift")
+        return reply(i, false, 0, "changing subscriptions requires a plugin reload")
     }
     for k in 0..MAX_SUBS {
         if SUBS[k].owner != MAX { continue }
         SUBS[k] = NONE_SUB
         SUBS[k].owner = i
-        SUBS[k].active = true
+        SUBS[k].active = dynamic
+        SUBS[k].dynamic = dynamic
+        RENEW[k] = true
         SUBS[k].subject.extend(subject)
         SUBS[k].group.extend(group)
+        if dynamic { REFRESH = true; event.wake_set(LUA_OWNER) }
         return reply(i, true, k + 1, "")
     }
     reply(i, false, 0, "too many component subscriptions")
@@ -56,14 +79,15 @@ fn unsubscribe(i: usize, handle: u64) -> bool {
     if handle == 0 || handle > MAX_SUBS as u64 { return false }
     let s = &mut SUBS[handle as usize - 1]
     if s.owner != i { return false }
-    if START && WORKERS[i].state == State.Starting {
+    if WORKERS[i].state == State.Starting {
         let existed = RENEW[handle as usize - 1]
         RENEW[handle as usize - 1] = false
         return existed
     }
     if !s.active { return false }
     s.active = false
-    if START { REFRESH = true; event.wake_set(LUA_OWNER) }
+    if s.dynamic { SUBS[handle as usize - 1] = NONE_SUB; RENEW[handle as usize - 1] = false }
+    if PUBLISHED[i] { REFRESH = true; event.wake_set(LUA_OWNER) }
     true
 }
 
@@ -98,7 +122,7 @@ fn accepted(slot: usize) {
 }
 
 pub fn message(m: &mut lua.VM, ctx: lua.HostValue) -> Result<bool, lua.Error> {
-    if COUNT == 0 { return Ok(false) }
+    if ORDER.len() == 0 { return Ok(false) }
     let subject = field(m, ctx, "subject")?
     let group = field(m, ctx, "queue_group")?
     let filter = field(m, ctx, "subscription")?
@@ -163,7 +187,7 @@ fn write_click(m: &mut lua.VM, ctx: lua.HostValue, menu: bool, f: &mut ipc.Frame
 }
 
 pub fn click(m: &mut lua.VM, owner: usize, ctx: lua.HostValue, menu: bool) -> Result<(), lua.Error> {
-    if owner == 0 || owner > COUNT { return Ok(()) }
+    if owner == 0 || owner > MAX || !PUBLISHED[owner - 1] { return Ok(()) }
     let at = match acquire(owner - 1, 0) { Some(k) => k, None => { config.FAILURES += 1; return Ok(()) } }
     if let Err(e) = write_click(m, ctx, menu, &mut QUEUE[at]) {
         release(at)
@@ -176,14 +200,14 @@ pub fn click(m: &mut lua.VM, owner: usize, ctx: lua.HostValue, menu: bool) -> Re
 // The generic event stream has no broker subscription. Only notifications
 // made by the local producer reach it, once for each registered observer.
 pub fn notify(notice: &config.Notice) {
-    for i in 0..COUNT {
-        let bit = (1 as u32) << ((i + 1) as u32)
+    for i in &ORDER {
+        let bit = (1 as u64) << (i as u32)
         if notice.audience & bit == 0 { continue }
         let k = match acquire(i, 0) { Some(k) => k, None => { config.EVENT_DROPS += 1; continue } }
         let f = &mut QUEUE[k]
         ipc.start(f, ipc.CALL)
         ipc.put(f, ipc.EVENT as u8)
-        ipc.bytes(f, config.PLAYER_SUBJECT)
+        ipc.bytes(f, &notice.subject)
         ipc.bytes(f, &notice.payload)
         accepted(k)
     }

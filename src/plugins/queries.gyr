@@ -38,8 +38,8 @@ fn read_patch(f: &ipc.Frame, patch: &mut presentation.Override) -> bool {
 }
 
 pub async fn status(ctx: &Context, ping: &Ping, patch: &mut presentation.Override) -> bool {
-    let deadline = event.now() +% 250000
-    for i in 0..COUNT {
+    for i in &ORDER {
+        let deadline = queue_deadline(i, ipc.STATUS)
         if !requested(i, ipc.STATUS) { continue }
         let k = match await reserve(i, deadline) { Some(k) => k, None => continue }
         let guard = Reservation { slot: k }
@@ -92,7 +92,7 @@ pub async fn suggest(ctx: &Context, result: &mut config.Suggestions) {
     let cmd = &COMMANDS[registration]
     if cmd.info.suggest != config.Suggest.Dynamic { return }
     if cmd.info.permission.len() > 0 && !permissions.has(ctx.name, &cmd.info.permission, server(players.SLOTS[ctx.slot].backend)) { return }
-    let deadline = event.now() +% 250000
+    let deadline = queue_deadline(cmd.owner, ipc.SUGGEST)
     let k = match await reserve(cmd.owner, deadline) { Some(k) => k, None => return }
     let guard = Reservation { slot: k }
     header(&mut QUEUE[k], ctx, &cmd.canonical)

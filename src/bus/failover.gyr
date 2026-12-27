@@ -1,0 +1,122 @@
+// An authenticated service response transfers a verifier, never a bearer
+// token. It is valid only on the current route to the owner, with identical
+// grants at both ends. Revocation invalidates already connected clients.
+use config
+use crypto.hkdf
+use crypto.sha256
+use lua
+use lua.HostValue
+use managed
+use str
+
+pub const ADDRESS_LIST: usize = 8192
+const NIL_LOGIN: [u8; 32] = [0; 32]
+static var ADDRESSES: [u8; ..ADDRESS_LIST] = []
+static var VERIFIERS: [[u8; 32]; config.MAX_BACKENDS] = [[0; 32]; config.MAX_BACKENDS]
+static var ROUTES: [usize; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+
+fn valid_address(address: &[u8]) -> bool {
+    if address.len() > 255 || str.find(address, b',').is_some() { return false }
+    let host = match config.host_part(address) { Some(v) => v, None => return false }
+    let start = host.len() + (if address[0] == b'[' { 3 } else { 1 })
+    let port = str.parse_u32(&address[start..address.len()]).unwrap_or(0)
+    port > 0 && port <= 65535
+}
+
+fn failover_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let endpoints = lua.get_field(m, t, "failover")?
+    if !nil(endpoints) {
+        var at = HostValue.Nil
+        while let Some((id, item)) = lua.table_next(m, endpoints, at)? {
+            at = id
+            let addr = lua.value_bytes(m, item)?
+            if !valid_address(addr) || NEXT.alternates.len() == 30 { return Ok(bad("expected up to 30 failover addresses")) }
+            for other in &NEXT.alternates {
+                if str.eq(&other, addr) { return Ok(bad("duplicate failover address")) }
+            }
+            var value: [u8; ..255] = []
+            value.extend(addr)
+            NEXT.alternates.push(value)
+        }
+    }
+    let grants = lua.get_field(m, t, "delegated")?
+    if nil(grants) { return Ok(true) }
+    var cursor = HostValue.Nil
+    while let Some((key, item)) = lua.table_next(m, grants, cursor)? {
+        cursor = key
+        let name = lua.value_bytes(m, key)?
+        let i = match config.backend(name) { Some(index) => index, None => return Ok(bad("unknown backend in messaging.delegated")) }
+        // An ingress-only proxy can follow a game's current owner even
+        // when the game belongs to a distributed group. Eligible hosts
+        // always specify grants on the launch definition instead.
+        if managed.candidate_launch(i) || PROPOSED[i].name.len() != 0 { return Ok(bad("managed games set messaging in their launch definition")) }
+        if !instance_grants(m, item, i, name)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+pub fn candidate_delegated(i: usize) -> bool { PROPOSED[i].name.len() != 0 && !managed.candidate_launch(i) }
+
+fn broker_addresses() {
+    ADDRESSES.clear()
+    ADDRESSES.extend(&ADVERTISED)
+    for endpoint in &LIVE.alternates {
+        if str.eq(&endpoint, &ADVERTISED) { continue }
+        ADDRESSES.push(b',')
+        ADDRESSES.extend(&endpoint)
+    }
+    if ADDRESSES.len() == ADVERTISED.len() { ADDRESSES.clear() }
+}
+
+pub fn instance_addresses() -> &[u8] { &ADDRESSES }
+
+fn verifier(i: usize, digest: &[u8]) -> [u8; 32] {
+    let p = &INSTANCES[i]
+    var grants = sha256.new()
+    sha256.update(&mut grants, &p.name)
+    for item in &p.publish {
+        sha256.update(&mut grants, &[0])
+        sha256.update(&mut grants, &item)
+    }
+    for item in &p.subscribe {
+        sha256.update(&mut grants, &[1])
+        sha256.update(&mut grants, &item)
+    }
+    hkdf.hmac_sha256_2(digest, "rift/instance-failover/v1/", &sha256.finish(&mut grants))
+}
+
+fn update_export(i: usize) {
+    if ISSUED[i] && LIVE.alternates.len() > 0 { VERIFIERS[i] = verifier(i, &INSTANCES[i].token) }
+}
+
+pub fn exported_login(i: usize) -> &[u8] {
+    if !ISSUED[i] || !managed.owns(i) { return &NIL_LOGIN }
+    &VERIFIERS[i]
+}
+
+pub fn drop_remote_login(i: usize) {
+    if ROUTES[i] == 0 { return }
+    ROUTES[i] = 0
+    VERIFIERS[i] = [0; 32]
+    expire_sessions(i)
+}
+
+pub fn import_login(i: usize, peer: usize, value: &[u8]) {
+    if !managed.on_peer(i, peer) { return }
+    if ISSUED[i] || !instance_enabled(i) || value.len() != 32 || str.eq(value, &NIL_LOGIN) {
+        drop_remote_login(i)
+        return
+    }
+    if ROUTES[i] == peer + 1 && hkdf.ct_eq(value, &VERIFIERS[i]) { return }
+    drop_remote_login(i)
+    for j in 0..32 { VERIFIERS[i][j] = value[j] }
+    ROUTES[i] = peer + 1
+}
+
+fn remote_login(i: usize) -> bool {
+    ROUTES[i] != 0 && managed.current_owner(i, ROUTES[i] - 1)
+}
+
+fn failover_token(i: usize, digest: &[u8]) -> bool {
+    remote_login(i) && hkdf.ct_eq(&verifier(i, digest), &VERIFIERS[i])
+}

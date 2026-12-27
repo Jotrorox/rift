@@ -1,21 +1,40 @@
 package io.github.jotrorox.rift.control;
 
 import io.github.jotrorox.rift.messaging.Json;
+import io.github.jotrorox.rift.network.client.NetworkCodec;
 import java.util.List;
+import java.util.OptionalLong;
 
-/** A remote peer in the receiving proxy's cluster directory. */
-public record NodeInfo(String name, boolean connected, int players, long received, long sent, long lost, Json.Obj raw) {
-    private static NodeInfo read(Json data) {
-        Json.Obj peer = Json.object(data);
-        return new NodeInfo(Json.text(peer.get("name")), Json.bool(peer.get("connected")),
-                ProxyStatus.count(peer, "players"), Json.number(peer.get("received")),
-                Json.number(peer.get("sent")), Json.number(peer.get("lost")), peer);
+/** A host that runs managed instances, from rift.control.nodes. Zero limits are unbounded. */
+public record NodeInfo(String name, String state, String schedule, String scheduleResult,
+                       boolean drained, boolean canControl, int instances, int maxInstances,
+                       long allocatedMb, OptionalLong memoryMb, int memoryUsedPercent, int plannedInstances,
+                       int plannedMemoryUsedPercent, List<Template> templates, Json.Obj raw) {
+    public record Template(String name, String cache) {}
+
+    public NodeInfo {
+        templates = List.copyOf(templates);
     }
 
-    static List<NodeInfo> list(Json.Obj cluster) {
-        if (!(cluster.get("peers") instanceof Json.Arr peers)) {
-            throw new IllegalArgumentException("Missing peers");
-        }
-        return peers.items().stream().map(NodeInfo::read).toList();
+    public boolean isOnline() { return state.equals("online"); }
+
+    private static NodeInfo read(Json data) {
+        Json.Obj node = Json.object(data);
+        long memory = Json.number(node.get("memory_mb"));
+        return new NodeInfo(Json.text(node.get("name")), Json.text(node.get("state")),
+                Json.text(node.get("schedule")), Json.text(node.get("schedule_result")),
+                Json.bool(node.get("drained")), Json.bool(node.get("can_control")),
+                ProxyStatus.count(node, "instances"), ProxyStatus.count(node, "max_instances"),
+                Json.number(node.get("allocated_mb")), memory == 0 ? OptionalLong.empty() : OptionalLong.of(memory),
+                ProxyStatus.count(node, "memory_used_percent"), ProxyStatus.count(node, "planned_instances"),
+                ProxyStatus.count(node, "planned_memory_used_percent"),
+                NetworkCodec.list(node.get("templates"), item -> {
+                    Json.Obj template = Json.object(item);
+                    return new Template(Json.text(template.get("name")), Json.text(template.get("cache")));
+                }), node);
+    }
+
+    static List<NodeInfo> list(Json.Obj fleet) {
+        return NetworkCodec.list(fleet.get("nodes"), NodeInfo::read);
     }
 }

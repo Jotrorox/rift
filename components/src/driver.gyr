@@ -7,25 +7,31 @@ use wasm
 use wasm.rift
 use wasm.wasi
 
-const POLICY: rift.Policy = rift.Policy { callbacks: 128, timeout_ns: 500000000, ..rift.DEFAULT }
+static var POLICY: rift.Policy = rift.Policy { callbacks: 128, timeout_ns: 500000000, ..rift.DEFAULT }
 static var NAME: [u8; ..32] = []
 static var START: u64 = 0
 
 fn finish(first: wasi.Step, p: &mut rift.Plugin, app: &wasi.App, w: &mut wasi.Writer) -> Result<(), wasm.Error> {
     var step = first
-    while let wasi.Step.Host(id) = step {
-        serve(id, &p.instance, app, w)?
-        step = rift.resume(p, app, w)?
+    loop {
+        match step {
+            wasi.Step.Done => return Ok(()),
+            wasi.Step.Host(id) => {
+                serve(id, &p.instance, app, w)?
+                step = rift.resume(p, app, w)?
+            }
+            wasi.Step.Http(id) => { step = outbound(p, app, id)? }
+        }
     }
-    if step != wasi.Step.Done { return Err(wasm.Error.State) }
-    Ok(())
 }
 
 fn call(p: &mut rift.Plugin, app: &wasi.App, w: &mut wasi.Writer) -> Result<(), wasm.Error> {
     BUS_DEADLINE = clock.monotonic_ns() + POLICY.timeout_ns
     wasi.set_clock(&mut p.instance.ctx, clock.monotonic_ns() - START)
     let step = rift.call(p, app, w)?
-    finish(step, p, app, w)
+    let outcome = finish(step, p, app, w)
+    captured(&mut p.instance.ctx)?
+    outcome
 }
 
 fn payload(v: wasi.Value) -> Result<wasi.Value, wasm.Error> {
@@ -214,6 +220,11 @@ fn run(code: &wasi.Linked, name: &[u8], config: &[u8]) -> Result<(), wasm.Error>
     settings.extend(config)
     let app = wasi.app(code)
     var p = rift.create()
+    setup_network(&mut p.instance)?
+    if !setup_files(&mut p.instance.ctx) { return Err(wasm.Error.Host) }
+    for variable in &ENVIRONMENT {
+        if wasi.envir(&mut p.instance.ctx, &variable).is_err() { return Err(wasm.Error.Host) }
+    }
     var buffer: [u8; >..<] = []
     var w = wasi.writer(&mut buffer, &app)
     let first = rift.start(&mut p, &app, &POLICY, WORKER)?
@@ -222,6 +233,9 @@ fn run(code: &wasi.Linked, name: &[u8], config: &[u8]) -> Result<(), wasm.Error>
     let init = rift.begin(&mut p, &mut w, "init")?
     wasi.set_text(&mut w, wasi.at_item(&w, init, 0)?, &settings)?
     call(&mut p, &app, &mut w)?
+    // Validate staged data before advertising a prepared worker. This also
+    // runs for `rift check`, which never sends ACTIVATE.
+    if rift.phase(&p) == rift.Phase.Ready { validate_files(&p.instance.ctx)? }
     registration(&p, &app)?
     if !send() || rift.phase(&p) != rift.Phase.Ready { return Ok(()) }
     while receive() {
@@ -233,7 +247,22 @@ fn run(code: &wasi.Linked, name: &[u8], config: &[u8]) -> Result<(), wasm.Error>
             wasi.set_text(&mut w, wasi.at_item(&w, stop, 0)?, "Rift stopped")?
             return call(&mut p, &app, &mut w)
         } else if op == ipc.ACTIVATE {
-            if !activate() { return Err(wasm.Error.Host) }
+            save_files(&p.instance.ctx)?
+        } else if op == ipc.RELOAD {
+            let reload = rift.begin(&mut p, &mut w, "reload")?
+            wasi.set_text(&mut w, wasi.at_item(&w, reload, 0)?, ipc.read(&IN, &mut r))?
+            if !ipc.done(&IN, &r) { return Err(wasm.Error.Signature) }
+            call(&mut p, &app, &mut w)?
+            let response = wasi.returned(&p.instance, &app)?
+            if str.eq(wasi.case(response)?, "err") {
+                ipc.start(&mut OUT, ipc.RESULT)
+                ipc.number(&mut OUT, delay(&p))
+                ipc.put(&mut OUT, ipc.DENY)
+                let reason = wasi.text(payload(response)?)?
+                ipc.bytes(&mut OUT, if reason.len() == 0 { "plugin rejected reload" } else { &reason[0..reason.len().min(1024)] })
+                if !send() { return Err(wasm.Error.Host) }
+                continue
+            }
         } else if op == ipc.TICK {
             if let Some(handle) = tick() {
                 let t = rift.begin(&mut p, &mut w, "timer")?
@@ -247,6 +276,7 @@ fn run(code: &wasi.Linked, name: &[u8], config: &[u8]) -> Result<(), wasm.Error>
             call(&mut p, &app, &mut w)?
         } else { return Err(wasm.Error.Signature) }
         result(&p, &app, kind)?
+        if op != ipc.ACTIVATE { save_files(&p.instance.ctx)? }
         if !send() { return Err(wasm.Error.Limit) }
     }
     Ok(())

@@ -1,0 +1,101 @@
+// Build command candidates from the same grants as /perms. Only return
+// public descriptors and registered keys. The network layer applies its
+// usual visibility policy when a player name is requested.
+use str
+
+type Choices = [[u8; ..256]; ..100]
+
+fn candidate(out: &mut Choices, prefix: &[u8], name: &[u8]) {
+    if name.len() == 0 || name.len() > MAX_TEXT || out.len() == 100 ||
+        prefix.len() > name.len() || !str.eq_ignore_case(&name[0..prefix.len()], prefix) { return }
+    for i in 0..out.len() { if equal(&out[i], name) { return } }
+    var value: Text = []
+    value.extend(name)
+    out.push(value)
+}
+
+const SIMPLE: &[u8] = "help check trace meta compiled listgroups listtracks search log doctor registered backends sync sweep bulk"
+const USER_WORDS: &[u8] = "info clear promote demote parent.switchprimarygroup"
+const GROUP_WORDS: &[u8] = "info clear create delete setweight setdisplayname listmembers"
+const TRACK_WORDS: &[u8] = "create delete info clear append insert remove"
+const PERMISSION_WORDS: &[u8] = "permission.check permission.info permission.set permission.unset permission.settemp permission.unsettemp permission.clear"
+const PARENT_WORDS: &[u8] = "parent.info parent.add parent.addtemp parent.set parent.deny parent.remove parent.clear"
+const META_WORDS: &[u8] = "meta.info meta.set meta.settemp meta.unset meta.setprefix meta.setsuffix meta.settempprefix meta.settempsuffix meta.removeprefix meta.removesuffix meta.clear"
+
+fn verb_choices(s: &State, active: &Context, a: &Args, prefix: &[u8], root: &[u8], words: &[u8], out: &mut Choices) -> bool {
+    let count = a.spans.len()
+    if count > 0 && !is(a, 0, root) { return false }
+    var verbs = str.fields(words)
+    while let Some(verb) = verbs.next() {
+        let (first, last) = str.split_once(verb, b'.').unwrap_or((verb, ""))
+        if count > 2 && !is(a, 2, first) { continue }
+        var grant: [u8; ..96] = []
+        grant.extend("rift.perms.")
+        grant.extend(root)
+        grant.push(b'.')
+        grant.extend(verb)
+        if !winner(s, &grant, active).allow { continue }
+        if count == 0 { candidate(out, prefix, root); break }
+        if count == 1 { return true }
+        if count == 2 { candidate(out, prefix, first) }
+        if count == 3 { candidate(out, prefix, last) }
+    }
+    false
+}
+
+fn subject_choices(s: &State, active: &Context, a: &Args, prefix: &[u8], root: &[u8], direct: &[u8], out: &mut Choices) -> bool {
+    verb_choices(s, active, a, prefix, root, direct, out) ||
+        verb_choices(s, active, a, prefix, root, PERMISSION_WORDS, out) ||
+        verb_choices(s, active, a, prefix, root, PARENT_WORDS, out) ||
+        verb_choices(s, active, a, prefix, root, META_WORDS, out)
+}
+
+pub fn suggestions(actor: &[u8], server: &[u8], before: &[u8], prefix: &[u8], out: &mut [[u8; ..256]; ..100]) -> bool {
+    if !ready() || prefix.len() > MAX_TEXT { return false }
+    let a = match parse(before) { Some(v) => v, None => return false }
+    let count = a.spans.len()
+    let active = match player_context(actor, server) { Some(c) => c, None => return false }
+    let s = current()
+    if !compile_subject(s, user(s, actor), now()) { return false }
+    if count == 0 {
+        var verbs = str.fields(SIMPLE)
+        while let Some(verb) = verbs.next() {
+            var grant: [u8; ..96] = []
+            grant.extend("rift.perms.")
+            grant.extend(verb)
+            if winner(s, &grant, &active).allow { candidate(out, prefix, verb) }
+        }
+    }
+    var groups = false
+    var tracks = false
+    if count <= 3 {
+        if subject_choices(s, &active, &a, prefix, "user", USER_WORDS, out) { return true }
+        groups = subject_choices(s, &active, &a, prefix, "group", GROUP_WORDS, out)
+        tracks = verb_choices(s, &active, &a, prefix, "track", TRACK_WORDS, out)
+    }
+    if count == 0 { return false }
+    // A concrete verb must be authorized before expanding its arguments.
+    if !groups && !tracks && authorized(actor, server, &a) {
+        let check = is(&a, 0, "check") || is(&a, 0, "trace")
+        let user = is(&a, 0, "user")
+        let subject = user || is(&a, 0, "group")
+        if count == 1 && (check || is(&a, 0, "meta") || is(&a, 0, "compiled")) { return true }
+        groups = (count == 4 && subject && is(&a, 2, "parent")) ||
+            (count == 3 && is(&a, 0, "track") && (is(&a, 2, "append") || is(&a, 2, "remove") || is(&a, 2, "insert")))
+        tracks = count == 3 && user && (is(&a, 2, "promote") || is(&a, 2, "demote"))
+        if (count == 1 && is(&a, 0, "search")) || (count == 2 && check) ||
+            (count == 4 && subject && is(&a, 2, "permission")) {
+            for i in 0..ORDER.len() {
+                candidate(out, prefix, &REGISTERED[ORDER[i] as usize].node)
+                if out.len() == 100 { break }
+            }
+        }
+        if count == 5 && subject && is(&a, 2, "permission") && (is(&a, 3, "set") || is(&a, 3, "settemp")) {
+            candidate(out, prefix, "true")
+            candidate(out, prefix, "false")
+        }
+    }
+    if groups { for i in 0..s.groups.len() { candidate(out, prefix, &s.groups[i].name) } }
+    if tracks { for i in 0..s.tracks.len() { candidate(out, prefix, &s.tracks[i].name) } }
+    false
+}

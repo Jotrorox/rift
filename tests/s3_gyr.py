@@ -64,7 +64,7 @@ class Handler(BaseHTTPRequestHandler):
         for key, value in headers.items():
             self.send_header(key, value)
         self.end_headers()
-        if body:
+        if body and self.command != "HEAD":
             self.wfile.write(body)
 
     def verify(self, body):
@@ -123,7 +123,11 @@ class Handler(BaseHTTPRequestHandler):
                                for name in values)
             return self.reply(f'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
                               f"{contents}<IsTruncated>false</IsTruncated></ListBucketResult>")
-        assert key.startswith(PREFIX + "snapshots/lobby/") and key.endswith(".rfb")
+        content = key.startswith(PREFIX + "objects/lobby/")
+        assert content or key.startswith(PREFIX + "snapshots/lobby/") and key.endswith(".rfb")
+        if self.command == "HEAD":
+            assert content
+            return self.reply(store.objects[key]) if key in store.objects else self.reply(status=404)
         if self.command == "POST" and query == {"uploads": ""}:
             store.parts.clear()
             return self.reply("<InitiateMultipartUploadResult><UploadId>id/with+special==&amp;end</UploadId>"
@@ -153,17 +157,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply("<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>")
         if self.command == "PUT":
             assert not query
+            if content:
+                assert value == b"" or sha256(value).hexdigest() == key.split("/")[-1]
             store.objects[key] = value
             return self.reply()
         if self.command == "DELETE":
-            assert not query and Path(key).stem.isdecimal()
+            assert not query and (content or Path(key).stem.isdecimal())
             del store.objects[key]
             return self.reply(status=204)
         assert self.command == "GET"
         if key not in store.objects:
             return self.reply(status=404)
         data = store.objects[key]
-        if fault == "corrupt":
+        if fault == "corrupt" or fault == "bad-object" and content and data:
             data = data[:-1] + bytes([data[-1] ^ 1])
         return self.reply(data)
 
@@ -176,7 +182,7 @@ class Handler(BaseHTTPRequestHandler):
             self.server.errors.append(exc)
             self.reply(status=500)
 
-    do_GET = do_POST = do_DELETE = do_PUT = operation
+    do_GET = do_HEAD = do_POST = do_DELETE = do_PUT = operation
 
 
 def exercise(binary, root, server):
@@ -186,7 +192,7 @@ def exercise(binary, root, server):
     progress = game / "progress"
     progress.write_text("first")
     settings = f"""managed_servers={{lobby={{directory='game', {command()}}}}},
-        backups={{directory='snapshots', keep=2, max_bytes=33554432, max_files=40,
+        backups={{directory='snapshots', interval_ms=0, keep=2, max_bytes=33554432, max_files=40,
                   s3={{bucket='{BUCKET}', region='{REGION}', prefix='{PREFIX}', session_token_env='TEST_SESSION',
                       endpoint='http://127.0.0.1:{server.server_port}', timeout_ms=1500}}}}"""
     p = Proxy(binary, root, port, f"lobby='127.0.0.1:{port + 2}'", "lobby", settings)
@@ -218,7 +224,12 @@ def exercise(binary, root, server):
         first = job("backup lobby")
         first_id = first["snapshots"][0]["id"]
         assert first["s3"]["snapshots"][0]["id"] == first_id
-        key, = server.objects
+        key, = [name for name in server.objects if name.endswith(".rfb")]
+        initial_content = {name for name in server.objects if name.startswith(PREFIX + "objects/lobby/")}
+        assert initial_content
+        first_hash = sha256(b"first").hexdigest()
+        first_key = PREFIX + "objects/lobby/" + first_hash[:2] + "/" + first_hash
+        assert first_key in initial_content
         folder = key.rsplit("/", 1)[0] + "/"
         assert server.objects[key] == (store / f"{first_id}.rfb").read_bytes()
         untouched = {folder + suffix: b"other" for suffix in ("misc", "00001.rfb", "sub/1.rfb", "name.rfb")}
@@ -231,7 +242,9 @@ def exercise(binary, root, server):
         assert key in server.objects and (store / f"{second_id}.rfb").is_file()
         server.fault = ""
         job("backup lobby upload " + second_id)
-        assert len(server.objects) == 6
+        assert len(server.objects) == 6 + len(initial_content) + 1
+        for content in initial_content:
+            assert sum(method == "PUT" and name == content for method, name, _ in server.visits) == 1
         server.fault = "broken-list"
         job("backup lobby refresh", True)
         assert key in server.objects
@@ -247,12 +260,13 @@ def exercise(binary, root, server):
         server.fault = ""
         uploaded = job("backup lobby upload")
         assert uploaded["s3"]["snapshots"][0]["id"] == third_id
-        assert key not in server.objects and len(server.objects) == 6
+        assert key not in server.objects and first_key not in server.objects
+        assert len(server.objects) == 6 + len(initial_content) + 2
         assert untouched.items() <= server.objects.items()
         assert server.objects[folder + third_id + ".rfb"] == (store / f"{third_id}.rfb").read_bytes()
         print("ok: multipart upload, embedded completion failure, abort and selective retention")
 
-    for path in store.glob("*.rfb"):
+    for path in [*store.glob("*.rfb"), *store.glob("objects/*/*")]:
         path.unlink()
     payload.unlink()
     progress.write_text("unpublished")
@@ -263,12 +277,20 @@ def exercise(binary, root, server):
         server.fault = "corrupt"
         job("restore lobby s3 latest", True)
         assert progress.read_text() == "unpublished" and not payload.exists()
+        server.fault = "bad-object"
+        job("restore lobby s3 latest", True)
+        assert progress.read_text() == "unpublished" and not payload.exists()
         server.fault = ""
         job("restore lobby s3 latest")
         assert progress.read_text() == "third" and payload.stat().st_size == 66048 * 256
         job("restore lobby s3 " + second_id)
         assert progress.read_text() == "second" and not payload.exists()
         p.request("restore lobby s3 ../test", success=False)
+        job("backups forget lobby " + third_id)
+        assert folder + third_id + ".rfb" not in server.objects
+        assert folder + second_id + ".rfb" in server.objects
+        job("backups forget lobby all")
+        assert server.objects == untouched
         server.fault = "delay"
         failed = job("backup lobby refresh", True)
         assert "timed out" in failed["last_error"]
@@ -297,7 +319,7 @@ def exercise_tls(binary, root, server):
     progress = game / "progress"
     progress.write_text("before")
     settings = f"""managed_servers={{lobby={{directory='game', {command()}}}}},
-        backups={{directory='snapshots', s3={{bucket='{BUCKET}', region='{REGION}', prefix='{PREFIX}',
+        backups={{directory='snapshots', interval_ms=0, s3={{bucket='{BUCKET}', region='{REGION}', prefix='{PREFIX}',
             session_token_env='TEST_SESSION', ca='ca.pem', timeout_ms=5000,
             endpoint='https://127.0.0.1:{server.server_port}'}}}}"""
     p = Proxy(binary, root, base, f"lobby='127.0.0.1:{base+2}'", "lobby", settings)

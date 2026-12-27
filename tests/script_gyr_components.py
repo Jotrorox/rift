@@ -243,8 +243,9 @@ def live(binary):
         command(player, "ping", "delivered 1")
         wait("Guard message")
 
-        path.write_text(original.replace('"{}"', '"[1]"'))
-        wait("changing Wasm components requires a restart")
+        (root / "broken.wasm").write_bytes(b"invalid component")
+        path.write_text(original.replace('"guard.wasm"', '"broken.wasm"'))
+        wait("component linking failed")
         command(player, "greet", "Guard here")
         path.write_text(source(backend.port, 2))
         wait("reloaded configuration, revision 2")
@@ -275,8 +276,8 @@ def live(binary):
         command(player, "ping", "delivered 1")
         command(player, "greet", "Guard here")
         request("/api/command", "plugins restart absent", 404)
-        # Replacing a component file requires a proxy restart. Refuse an
-        # operator restart without interrupting the known-good instance.
+        # An operator restart must keep the same executable. A configuration
+        # reload is required to validate and publish replacement files.
         (root / "guard.wasm").write_bytes(b"changed")
         request("/api/command", "plugins restart guard", 409)
         assert request("/api/plugins")["components"][0]["running"]
@@ -324,8 +325,7 @@ def extensions(binary):
         lua = """
             local latest = '{}'
             rift.on("event", function(e)
-                assert(e.subject == "rift.events.players")
-                latest = e.payload_json
+                if e.subject == "rift.events.players" then latest = e.payload_json end
             end)
             rift.http("seen", function(p)
                 if p.path == "/boom" then error("callback exception") end
@@ -405,8 +405,8 @@ def extensions(binary):
 
         # A rejected edit keeps both callback generations. A successful
         # edit can withdraw Lua registrations and leave the guest running.
-        path.write_text(lua + base)
-        wait("changing Wasm components requires a restart")
+        path.write_text(lua + base.replace('config_json = "{}"', 'allow = {}'))
+        wait("component linking failed")
         assert call("seen", "/") == call("guard", "/events") == joined
         assert run("probe retained")["message"] == "retained"
         path.write_text(enabled)
@@ -425,7 +425,7 @@ def extensions(binary):
 
 
 def jobs(binary):
-    # Load all three worker pairs to exercise the full static task pool.
+    # Exercise multiple concurrent primary and background worker pairs.
     with ExitStack() as cleanup:
         root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
         path = root / "rift.lua"
@@ -507,8 +507,8 @@ def jobs(binary):
             result(submit(b"+"), "job output exceeds 16 KiB", 409)
             assert state()["jobs"] == 4 and state()["job_errors"] == 2
 
-            path.write_text(enabled.replace("background=true", "background=false", 1))
-            wait("changing Wasm components requires a restart")
+            path.write_text(enabled.replace("background=true", 'background=true, config_json="false"', 1))
+            wait("work-init refused")
             assert state()["worker_running"]
             path.write_text(enabled + "\n-- refreshed Lua\n")
             wait("reloaded configuration, revision 2")

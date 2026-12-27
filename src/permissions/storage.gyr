@@ -10,6 +10,16 @@ const MAX_FILE: usize = 16777216
 const TAPE_SIZE: usize = 327680
 static var TAPE: [json.Node; TAPE_SIZE] = [json.NODE; TAPE_SIZE]
 
+fn append_changes_path(s: &State, out: &mut [u8; >..]) {
+    if s.path.len() == 0 { return }
+    out.extend(&s.path)
+    out.extend(".changes")
+}
+
+pub fn changes_path(out: &mut [u8; >..]) { append_changes_path(&STATES[LIVE], out) }
+
+pub fn changes_candidate_path(out: &mut [u8; >..]) { append_changes_path(&STATES[1 - LIVE], out) }
+
 fn read_limited(name: &[u8], out: &mut [u8; >..]) -> bool {
     if !file.is_file(name) { return false }
     var f = match file.open(name) { Ok(f) => f, Err(_) => return false }
@@ -67,10 +77,18 @@ fn read_contexts(v: json.Value, ctx: &mut Context) -> bool {
 }
 
 fn read_node(v: json.Value, owner: usize, replica: bool) -> Option<Node> {
-    let source = match json_source(v, replica) { Some(i) => i, None => return None }
+    parse_node(v, owner, replica, false)
+}
+
+fn parse_node(v: json.Value, owner: usize, replica: bool, typed: bool) -> Option<Node> {
+    let raw_source = v.get("source")
+    let origin: &[u8] = if typed && !json.exists(raw_source) { "store" } else { raw_source.as_str().unwrap_or("") }
+    let source = match source_code(origin) { Some(i) => i, None => return None }
+    if source == CONFIG && !replica { return None }
     let kind_text = match json_text(json.get(v, "kind")) { Some(t) => t, None => return None }
     let kind = match kind_of(&kind_text) { Some(k) => k, None => return None }
     var n = node(owner, kind, source)
+    if source == PLUGIN { n.plugin.extend(&origin[7..origin.len()]) }
     if kind == PREFIX || kind == SUFFIX {
         n.priority = match json.as_i32(json.get(v, "priority")) { Some(p) => p, None => return None }
         n.text = match json_text(json.get(v, "text")) { Some(t) => t, None => return None }
@@ -176,7 +194,7 @@ fn read_state(s: &mut State, doc: json.Value) -> bool {
     var li = json.iter(log)
     var last: u64 = 0
     while let Some(item) = json.next(&mut li) {
-        var a = Change { revision: 0, time: 0, actor: [], line: [] }
+        var a = NO_CHANGE
         a.revision = json.as_u64(json.get(item, "revision")).unwrap_or(0)
         if a.revision <= last || a.revision > s.revision { return false }
         last = a.revision
@@ -188,6 +206,15 @@ fn read_state(s: &mut State, doc: json.Value) -> bool {
         let line = match json.text(json.get(item, "command"), &mut buf) { Some(t) => t, None => return false }
         if line.len() > 1024 { return false }
         a.line.extend(line)
+        if json.has(item, "reason") {
+            a.reason = match json_text(item.get("reason")) { Some(v) => v, None => return false }
+        }
+        let event = item.get("event")
+        if json.exists(event) {
+            if !event.is_object() || event.get("revision").as_u64().unwrap_or(0) != a.revision ||
+                !json.is_array(event.get("ops")) || event.raw().len() > EVENT_BYTES { return false }
+            a.event.extend(event.raw())
+        }
         s.log.push(a)
     }
     true

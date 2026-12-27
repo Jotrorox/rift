@@ -58,9 +58,13 @@ in [managed servers](managed-servers.md).
 
 ## Container
 
-Build the [Dockerfile](../examples/Dockerfile) in an extracted Linux
-archive for the image's CPU. It copies all three executables into a Debian
-runtime with Git and system CA certificates and runs as UID and GID 10001.
+Tagged releases build an AMD64 and ARM64 image from the verified static
+Linux archives and publish the joined image as `ghcr.io/jotrorox/rift:VERSION`.
+Use the version without the leading `v`. Prereleases leave `latest` unchanged.
+To build locally, use the [Dockerfile](../examples/Dockerfile) in an
+extracted Linux archive for the image's CPU. It copies all three executables
+into a Debian runtime with Git, LuaJIT and system CA certificates and runs as
+UID and GID 10001. Only enable native code in [trusted plugins](plugins-lua.md).
 
 ```sh
 docker build -f examples/Dockerfile -t rift:local .

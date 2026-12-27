@@ -57,8 +57,11 @@ fn check_capacity() -> Result<(), lua.Error> {
     var u = NEXT_HOST
     for i in 0..config.NBACKENDS {
         let d = &NEXT[i]
-        if d.name.len() == 0 { continue }
+        if d.name.len() == 0 || d.place.owner.len() > 0 && !NEXT_EXPORT[i] && !SAVED[i].known { continue }
         let r = SAVED[i]
+        // A moved member's old home can now hold another registration.
+        // Do not also charge the original configured instance on restart.
+        if !r.known && SAVED_ENDPOINT[i] { continue }
         let used = if r.known { r.active || r.removing } else { initial_registration(i, d) }
         if !used { continue }
         if !room_on_host(u, d.reservation_mb) {
@@ -78,7 +81,12 @@ fn charged(i: usize) -> bool {
 pub fn host_usage() -> HostUsage {
     var u = HOST
     for i in 0..config.NBACKENDS {
-        if owns(i) && charged(i) { u.instances += 1; u.allocated_mb += LIVE[i].reservation_mb }
+        // A receiving node has promised the sender a slot. Keep it
+        // charged until commit or rollback while other groups scale.
+        if owns(i) && charged(i) || PREVIOUS_ADDRESS[i].port != 0 {
+            u.instances += 1
+            u.allocated_mb += LIVE[i].reservation_mb
+        }
     }
     u
 }

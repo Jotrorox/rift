@@ -6,6 +6,7 @@ use config
 use exec.event
 use lua
 use lua.HostValue
+use logger
 use mem
 use permissions
 use players
@@ -117,7 +118,7 @@ fn send_status(i: usize, body: &mut mem.Buffer<u8>) -> bool {
     mem.try_extend(body, &packet).is_ok()
 }
 
-pub async fn status(listener: usize, protocol: i32, host: &[u8], ip: &[u8], backend: usize, maintenance: bool, online: usize, maximum: usize, body: &mut mem.Buffer<u8>) -> bool {
+pub async fn status(listener: usize, protocol: i32, host: &[u8], ip: &[u8], backend: usize, maintenance: bool, online: usize, maximum: usize, body: &mut mem.Buffer<u8>, trace: &logger.Trace) -> bool {
     if OWNER == 0 || listener >= config.NLISTENERS || host.len() > 255 || ip.len() > 47 { return false }
     let revision = config.REVISION
     let i = await query_slot(revision)
@@ -130,6 +131,7 @@ pub async fn status(listener: usize, protocol: i32, host: &[u8], ip: &[u8], back
     PATCH[i] = presentation.NO_OVERRIDE
     submit(i, q, config.NONE, backend, "")
     while ASKS[i].state != ANSWERED { await event.pending() }
+    if ASKS[i].a.failed { logger.status_hook_failed(trace) }
     var decided = ASKS[i].a.handled
     if !decided && plugins.enabled(ipc.STATUS) {
         if ASKS[i].a.failed { PATCH[i] = presentation.NO_OVERRIDE }

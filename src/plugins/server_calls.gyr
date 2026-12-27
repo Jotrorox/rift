@@ -103,7 +103,7 @@ fn server_call(i: usize, r: &mut ipc.Reader) -> bool {
     let target = ipc.read(&RX[i], r)
     let data = ipc.read(&RX[i], r)
     if !ipc.done(&RX[i], r) || !utf8.valid(method) || !utf8.valid(target) || !utf8.valid(data) { return false }
-    if i >= COUNT || !available(i) || !control.READY || control.DRAINING {
+    if !available(i) || !control.READY || control.DRAINING {
         return reply(i, false, 0, "server operations require an active component")
     }
     if !explicitly_granted(i, method) { return reply(i, false, 0, "server import not granted") }

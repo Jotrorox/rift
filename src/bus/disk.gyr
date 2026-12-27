@@ -1,0 +1,174 @@
+// The first frame holds a complete checkpoint. Later frames contain one
+// accepted record or the new state of exactly one consumer. Sync the frame
+// before replying, and compact with an atomic rename under a separate lock.
+use bytes
+use math.crc32c
+use os.file
+use os.path as paths
+use os.sys
+use str
+
+const MAX_DISK: usize = 2 * MAX_CHECKPOINT + 4 * PAYLOAD
+static var FAILED: [bool; 2] = [false; 2]
+static var FILE_SIZE: [usize; 2] = [0; 2]
+
+fn lane(index: usize) -> usize { if index == CHANGES_SLOT { 1 } else { 0 } }
+fn storage_failed(index: usize) -> bool { FAILED[lane(index)] }
+fn replicated(index: usize) -> bool { LIVE.replicated && index != CHANGES_SLOT }
+fn storage_path(settings: &Settings, changes: bool) -> &[u8] {
+    if changes { return &settings.changes }
+    &settings.storage
+}
+
+fn regular_file(name: &[u8], flags: i32) -> Option<file.File> {
+    match file.lstat(name) {
+        Ok(meta) => if meta.kind != file.Kind.File { return None },
+        Err(e) => if e.code != sys.ENOENT { return None },
+    }
+    let f = match file.open_with(name, flags | sys.O_NONBLOCK, 0x180) { Ok(v) => v, Err(_) => return None }
+    if let Ok(meta) = file.fstat(&f) {
+        if meta.kind == file.Kind.File { return Some(f) }
+    }
+    let _ = file.close(f)
+    None
+}
+
+fn compact_journal(changes: bool) -> bool {
+    let path = storage_path(&LIVE, changes)
+    var image: [u8; >..] = []
+    checkpoint(changes, &mut image)
+    if image.len() > MAX_CHECKPOINT { return false }
+    var buf: [u8; >..] = []
+    word(&mut buf, image.len() as u32)
+    buf.extend(&image)
+    if file.write_atomic_mode(path, &buf, 0x180).is_err() { return false }
+    FILE_SIZE[if changes { 1 } else { 0 }] = buf.len()
+    let parent = paths.dirname(path)
+    let name: &[u8] = if parent.len() == 0 { "." } else { parent }
+    let dir = match file.open_with(name, sys.O_RDONLY | sys.O_DIRECTORY, 0) { Ok(d) => d, Err(_) => return false }
+    let flushed = file.sync(&dir).is_ok()
+    file.close(dir).is_ok() && flushed
+}
+
+fn live_size(changes: bool) -> usize {
+    if changes { return LOG[CHANGES_SLOT].occupied + LOG[CHANGES_SLOT].consumers.len() * CONSUMER_SIZE }
+    var count: usize = 0
+    for i in 0..LIVE.retained.len() {
+        count += LOG[i].occupied + LOG[i].consumers.len() * CONSUMER_SIZE
+    }
+    count
+}
+
+fn persist(index: usize, opcode: u8, owner: &[u8], args: &[u8]) -> bool {
+    let changes = index == CHANGES_SLOT
+    let path = storage_path(&LIVE, changes)
+    if path.len() == 0 { return true }
+    let previous = FILE_SIZE[lane(index)]
+    if previous >= 2 * live_size(changes) + 2 * PAYLOAD { return compact_journal(changes) }
+    let rule = retention_rule(&LIVE, index)
+    let s = &LOG[index]
+    var frame: [u8; >..] = []
+    word(&mut frame, 0)
+    frame.push(opcode)
+    put_string(&mut frame, &rule.name)
+    if opcode == 10 {
+        put_id(&mut frame, s.first)
+        put_id(&mut frame, s.next - 1)
+        if changes { put_id(&mut frame, CHANGE_REVISION) }
+        encode_record(index, s.next - 1, &mut frame)
+    } else {
+        var r = bytes.reader(args)
+        if read_string(&mut r).is_err() { return false }
+        let name = match read_string(&mut r) { Ok(v) => v, Err(_) => return false }
+        if opcode == 16 {
+            put_string(&mut frame, owner)
+            put_string(&mut frame, name)
+        } else {
+            let at = match consumer(s, owner, name) { Some(i) => i, None => return false }
+            write_consumer(&s.consumers[at], false, &mut frame)
+        }
+    }
+    let crc = crc32c.of(&frame[4..frame.len()])
+    word(&mut frame, crc)
+    bytes.set_u32be(&mut frame, 0, (frame.len() - 4) as u32)
+    var f = match regular_file(path, sys.O_WRONLY | sys.O_APPEND) { Some(v) => v, None => return false }
+    let ok = file.size(&f).unwrap_or(0) == previous as u64 && file.write(&mut f, &frame).is_ok() && file.sync_data(&f).is_ok()
+    if file.close(f).is_err() || !ok { return false }
+    FILE_SIZE[lane(index)] += frame.len()
+    true
+}
+
+fn apply_delta(settings: &Settings, changes: bool, frame: &[u8]) -> Result<(), bytes.Error> {
+    let data = &frame[0..frame.len() - 4]
+    if bytes.get_u32be(frame, data.len()) != crc32c.of(data) { return Err(bytes.Error.Tag) }
+    var r = bytes.reader(data)
+    let code = r.read_u8()?
+    let index = match lookup(settings, read_string(&mut r)?) { Some(i) => i, None => return Err(bytes.Error.Tag) }
+    if changes != (index == CHANGES_SLOT) { return Err(bytes.Error.Tag) }
+    let rule = retention_rule(settings, index)
+    let s = &mut LOG[index]
+    match code {
+        10 => {
+            let first = r.read_u64be()?
+            if r.read_u64be()? != s.next { return Err(bytes.Error.Tag) }
+            if changes { CHANGE_REVISION = r.read_u64be()? }
+            read_record(index, rule, &mut r, false)?
+            if first != s.first { return Err(bytes.Error.Tag) }
+        }
+        12 | 13 | 15 => read_consumer(index, rule, &mut r, false, true)?,
+        16 => {
+            let owner = read_string(&mut r)?
+            let name = read_string(&mut r)?
+            let at = match consumer(s, owner, name) { Some(i) => i, None => return Err(bytes.Error.Tag) }
+            let last = s.consumers.pop().unwrap()
+            if at < s.consumers.len() { s.consumers[at] = last }
+        }
+        _ => return Err(bytes.Error.Tag),
+    }
+    if r.is_done() { Ok(()) } else { Err(bytes.Error.Tag) }
+}
+
+fn replay(settings: &Settings, changes: bool, data: &[u8]) -> Result<(), bytes.Error> {
+    var r = bytes.reader(data)
+    let initial = r.read_u32be()? as usize
+    decode(settings, changes, r.read_bytes(initial)?)?
+    while !r.is_done() {
+        // A crash during append may leave one short final frame. It was
+        // never acknowledged. Acquiring the lock rewrites the valid prefix.
+        if r.remaining() < 4 { break }
+        let n = r.read_u32be()? as usize
+        if n < 7 || n > FRAME_LIMIT { return Err(bytes.Error.Length) }
+        if r.remaining() < n { break }
+        apply_delta(settings, changes, r.read_bytes(n)?)?
+    }
+    Ok(())
+}
+
+fn restore(settings: &Settings, changes: bool) -> bool {
+    clear_journals(settings, changes)
+    let name = storage_path(settings, changes)
+    if name.len() == 0 { return true }
+    if let Err(e) = file.lstat(name) { return e.code == sys.ENOENT }
+    var f = match regular_file(name, sys.O_RDONLY) { Some(v) => v, None => return false }
+    var data: [u8; >..] = []
+    let size = file.size(&f).unwrap_or(0) as usize
+    if size < 13 || size > MAX_DISK { let _ = file.close(f); return false }
+    var buf: [u8; 65536] = [0; 65536]
+    while data.len() < size {
+        let n = file.read(&mut f, &mut buf[0..(size - data.len()).min(buf.len())]).unwrap_or(0)
+        if n == 0 { break }
+        data.extend(&buf[0..n])
+    }
+    let _ = file.close(f)
+    data.len() == size && replay(settings, changes, &data).is_ok()
+}
+
+fn acquire_storage(changes: bool) -> Option<file.File> {
+    var name: [u8; >..] = []
+    name.extend(storage_path(&LIVE, changes))
+    name.extend(".lock")
+    let lock = match regular_file(&name, sys.O_CREAT | sys.O_RDWR) { Some(f) => f, None => return None }
+    if file.try_lock(&lock).unwrap_or(false) && restore(&LIVE, changes) && compact_journal(changes) { return Some(lock) }
+    let _ = file.close(lock)
+    None
+}

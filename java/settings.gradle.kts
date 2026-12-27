@@ -1,5 +1,5 @@
 rootProject.name = "rift-java"
-include("api", "client", "paper")
+include("api", "client", "paper", "test")
 
 dependencyResolutionManagement {
     repositories {

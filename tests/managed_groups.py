@@ -99,7 +99,7 @@ def check_config(nodes, first, cfg):
         alpha.check(consumer.replace(old, new), False)
     for invalid in ("0.0.0.0", "192.0.2.1", "localhost", "::", "2001:db8::1", "10.0.0.1:42"):
         alpha.check(consumer.replace(f"address='{HOST}'", f"address='{invalid}'"), False)
-    for invalid in ("memory_mb=-1", "max_instances=0", "memory_mb=0", "max_instances=65", "unknown=1024"):
+    for invalid in ("memory_mb=-1", "max_instances=0", "memory_mb=0", "max_instances=257", "unknown=1024"):
         bravo.check(host.replace(EXPORT, EXPORT + f",capacity={{{invalid}}}"), False)
     bravo.check(host.replace("template='game'", "template='game',reservation_mb=0"), False)
     # Private game networks can reuse a port on different machines.

@@ -65,7 +65,7 @@ def verify(binary, weed, root):
     level = game / "level.dat"
     level.write_bytes(b"first")
     settings = f"""managed_servers={{lobby={{directory='game', {command()}}}}},
-        backups={{directory='snapshots', keep=2, max_bytes=33554432, max_files=40,
+        backups={{directory='snapshots', interval_ms=0, keep=2, max_bytes=33554432, max_files=40,
                   s3={{bucket='rift-tests', prefix='offsite north/雪 + backup/', timeout_ms=10000,
                       endpoint='http://127.0.0.1:{base + 3}'}}}}"""
     p = Proxy(binary, root, base, f"lobby='127.0.0.1:{base + 2}'", "lobby", settings)
@@ -87,7 +87,8 @@ def verify(binary, weed, root):
             body = bytes(range(256)) * 66048
             level.write_bytes(body)
             big = perform("backup lobby")["snapshots"][0]["id"]
-        for archive in (root / "snapshots/lobby").glob("*.rfb"):
+        store = root / "snapshots/lobby"
+        for archive in [*store.glob("*.rfb"), *store.glob("objects/*/*")]:
             archive.unlink()
         level.write_bytes(b"unset")
         with p.running():

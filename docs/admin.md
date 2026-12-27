@@ -2,7 +2,8 @@
 
 Use `rift admin` on the proxy host to inspect a running proxy, move a player,
 drain a backend or publish a configuration. The [dashboard and HTTP API](http.md)
-use the same commands and permission checks. Each listener has its own token.
+use the same commands and permission checks. The local admin token and each
+web operator token work only on their own listener.
 
 ## Run the local example
 
@@ -53,6 +54,66 @@ success, 1 indicates a rejected or failed request, and 2 indicates invalid local
 arguments or a missing credential. A timeout can occur after an action has
 started. Check the current state before retrying.
 
+## Change service listeners while running
+
+Run `rift admin status` and check `services` for the bound `admin`, `web`,
+`status` and `metrics` addresses. Disabled services show `null`. The separate
+`listeners` array describes the Minecraft endpoints. A configured port of
+`0` keeps its assigned port across unrelated edits.
+
+Use [configuration validation and save](#edit-or-restore-a-configuration)
+to add, move, swap or disable HTTP services, change web TLS or update
+operator grants. Validation briefly opens the proposed ports. A save checks
+again before switching services. If a port is busy, the save fails and the
+old addresses and configuration stay active.
+
+Keep a second way to administer the proxy while changing your own listener.
+After a move, reconnect at the new address and use `--address` for a changed
+admin port. To rotate credentials on reload, select a distinct `token_env`
+already available to the running proxy. Exporting a new value in another
+shell only affects processes started from that shell.
+
+## Limit a web operator to service groups
+
+Add a named [web operator](http.md#operator-accounts) with a `groups` array.
+This example assumes a configured service group named `arena` and a separate
+`RIFT_ARENA_TOKEN` in the proxy environment.
+
+```lua
+web = {
+    operators = {
+        arena_staff = {
+            token_env = "RIFT_ARENA_TOKEN",
+            groups = { "arena" },
+            permissions = { "read", "drain", "transfer", "logs", "audit" },
+        },
+    },
+},
+```
+
+To keep a primary web account alongside named accounts, set `web.token_env`
+explicitly. Named accounts default to `read`. Each token must be distinct.
+The dashboard shows the scope beside the operator name. `GET /api/access`
+returns the account's `name`, `permissions` and any configured `groups`.
+Omitting `groups` allows operations across the proxy according to the
+grants. An explicit `groups = {}` grants access to zero groups. List each
+service group once. An instance name such as `arena-2` or a standalone
+backend fails validation. Scope follows the group when instances move.
+
+Scoped accounts can hold `read`, `servers`, `drain`, `transfer`, `logs`,
+`console`, `files`, `backups` and `audit`. Other grants fail validation.
+Scope limits the actions in the [command table](#commands-and-permissions).
+
+- Player lists, server records, backend metrics and catalogs are filtered.
+  Status hides routing rules and default backends. Proxy-wide counters can
+  still include traffic outside the group.
+- Messages and kicks require the player's current server to be in scope.
+  A transfer requires both the current and destination servers in scope.
+- An operator can manage assigned instances with the corresponding grants.
+  Fleet-wide scheduling, host recovery with `restore --node`, broadcasts,
+  shared templates, plugin commands and player history are unavailable.
+  The audit view shows only that account's events.
+
 ## Commands and permissions
 
 Prefix each command with `rift admin`. The same table lists the permission names
@@ -62,8 +123,9 @@ An explicit list grants only its entries. Use `{ "read" }` for observation.
 | Permission | Commands | Effect |
 | --- | --- | --- |
 | `read` | `status`, `players`, `metrics`, `metrics json` | Inspect listeners, routes, backend health, players and counters |
-| `read` or `plugins` | `plugins` | List Lua plugins, Wasm components, commands, HTTP routes and callback counts |
-| `plugins` | `plugins restart COMPONENT` | Restart one unchanged Wasm component, including recovery after a trap |
+| `read` or `plugins` | `plugins`, `plugins status NAME` | List plugins, commands and HTTP routes or inspect one persistent worker |
+| `logs` or `plugins` | `plugins logs NAME` | Read the worker's most recent diagnostic output |
+| `plugins` | `plugins restart NAME` | Restart one persistent Wasm or LuaJIT worker, including recovery after a failure |
 | `execute` | `plugins run COMMAND [arguments]` | Invoke a registered command that accepts operator calls |
 | `http` | `plugins http GET ID /PATH`, `plugins http POST ID /PATH [FILE]` | Call a registered HTTP extension on the authenticated admin listener |
 | `read` or `servers` | `servers`, `groups` | List managed processes and service groups |
@@ -75,20 +137,33 @@ An explicit list grants only its entries. Use `{ "read" }` for observation.
 | `servers` | `start SERVER`, `stop SERVER`, `restart SERVER` | Control a configured managed process |
 | `servers` | `sync SOURCE`, `download TEMPLATE [refresh]` | Queue a Git sync, cache check or software refresh on this host |
 | `servers` | `create GROUP [PEER]`, `remove INSTANCE`, `group start GROUP [PEER]`, `group stop GROUP [PEER]` | Manage instances and pause or resume a service group. Use the optional peer to select one [distributed group host](managed-peers.md#control-a-distributed-group). |
-| `backups` | `backup SERVER`, `backups [SERVER]`, `restore SERVER [ID]` | Back up or restore a stopped, persistent managed server and inspect snapshots |
+| `servers` | `group mode GROUP dev`, `group mode GROUP active` | Freeze automatic scaling and require the group's developer permission, or restore normal access and scaling |
+| `servers` | `nodes`, `node plan [--spread N]` | Inspect [game hosts](managed-peers.md#maintain-a-game-host), cache status and move progress. Simulate moves to reduce the memory utilization gap to N percentage points. |
+| `servers` | `node cordon PEER`, `node drain PEER`, `node uncordon PEER` | Block new placements, also retire empty disposable games, or allow new placements again |
+| `servers` | `warm [TEMPLATE]` | Prepare template and software caches on the hosts that use them |
+| `servers` | `move SERVER PEER [--keep-source]`, `move SERVER --cancel` | Transfer an empty persistent game to a configured host or cancel a transfer before commit. Use `nodes` to check the outcome. |
+| `servers` | `move SERVER PEER --no-copy` | [Recover a world](managed-peers.md#recover-a-lost-host) that has already been restored on the destination |
+| `backups` | `backup SERVER`, `backups [SERVER [--from-here]]`, `restore SERVER [ID]` | Back up a running or stopped persistent server, inspect owner or controller copies, or restore after players leave |
+| `backups` | `backups forget SERVER ID`, `backups forget SERVER all` | Permanently remove a snapshot or the entire saved set, including for retired servers |
+| `backups` | `restore SERVER [s3] [ID] --node DEST`, `restore SERVER [ID] --from-here --node DEST` | [Recover a persistent server onto an eligible peer](backups.md#recover-onto-another-peer) |
 | `backups` | `backup SERVER refresh`, `backup SERVER upload [ID]`, `restore SERVER s3 [ID]` | Refresh the [S3 catalog](backups.md#mirror-snapshots-to-s3), retry an upload or restore a remote snapshot |
+| `files` | [File API](http.md#template-and-server-files) | List, download, upload and delete files under managed servers and template storage |
 | `logs` | `logs SERVER` | Read recent process output |
 | `console` | `console SERVER COMMAND` | Send a single line of up to 511 bytes to a managed server |
 | `perms` | `perms`, `perms listgroups`, `perms COMMAND` | Inspect and edit the permission store with console rights |
+| `perms` | `perms registered`, `perms backends`, `perms sync` | List registered nodes and clients or request a fresh snapshot on connected backends |
+| `perms` | `perms bulk [SUBJECTS] [FILTERS] ACTION [--dry-run]` | Preview or apply a [bulk permission edit](permissions.md#bulk-edits) to `users`, `groups` or `all` |
 | `bus` | `bus`, `bus subscriptions`, `bus streams`, `bus publish SUBJECT PAYLOAD` | Inspect the message bus and publish messages |
 | `cluster` | `cluster`, `cluster members`, `cluster players`, `cluster state`, `cluster COMMAND` | Inspect peers and [manage membership and shared state](clustering.md#inspect-and-operate) |
+| `cluster` | `cluster backup FILE` | Write a [portable cluster backup](clustering.md#portable-backups) to a new file on this proxy host |
 | `reload` | `reload` | Validate and load the configuration and Lua plugins from disk |
-| `config` | `config`, `history`, `config validate`, `config save`, `config rollback` | Read, validate or replace the Lua configuration |
+| `config` | `config`, `history`, `config validate FILE`, `config save FILE CURRENT_REVISION`, `config rollback REVISION CURRENT_REVISION` | Read, validate or replace the Lua configuration |
+| `config` | `definitions`, [Definitions API](#edit-a-definition) | Read evaluated settings and use the dashboard or API to replace one definition |
 | `config` | `config adopt REVISION` | Archive conflicting local edits and install the matching [cluster configuration](cluster-configuration.md#resolve-a-conflict) |
 | `audit` | `audit` | Read recent operator events |
 | `audit` | `directory [PLAYER]`, `directory search PREFIX [LIMIT]` | Look up [recent players](database.md#player-directory), including offline accounts and their last IP addresses |
 | `console` | `language PLAYER LOCALE`, `language PLAYER default` | Set a preferred language or restore the client locale |
-| `shutdown` | `shutdown` | Acknowledge the request and begin graceful shutdown |
+| `shutdown` | `shutdown`, `shutdown all` | Shut down this proxy gracefully. Add `all` to also stop games kept alive by its local keepers. |
 
 Player targets accept a name, a dashed UUID or a connection ID prefixed with
 `#`. Quote connection IDs in a shell, for example `./rift admin transfer '#4' games`.
@@ -104,6 +179,89 @@ its state before ending the drain.
 Local maintenance and drain commands change in-memory state. A successful
 configuration reload reapplies the Lua `maintenance` and `draining` settings.
 Cluster-wide controls, where configured, use the `cluster` command and grant.
+
+## Manage hosts and games
+
+In **Managed servers**, inspect processes, groups and their hosts.
+`stop arena` acts on the first instance. `group stop arena` pauses the whole
+group and drains occupied instances. Choose **Development** to limit a group
+to developers, then **Go active** to restore normal access and scaling.
+Use **Console** on the owner for game commands and **Follow logs** for
+recent process output.
+
+On a controller, open **Host scheduling** with an unscoped `servers` grant.
+
+1. Choose **Warm caches** to prepare templates and server software.
+   Check each host's cache state in `rift admin nodes`.
+2. **Cordon** blocks new placements. **Drain host** also retires empty
+   disposable games. Check persistent games separately.
+3. Choose **Plan moves** to preview memory usage and suggested destinations.
+   Planning leaves the games in place. Before moving a persistent game,
+   drain it and wait for zero players and reservations.
+4. Choose **Move**, confirm the destination and select whether to keep the
+   source files. Watch progress in **Processes** or `rift admin nodes`.
+   To abort, choose **Cancel move** before the placement commits. After a
+   successful move, verify the game before ending the game drain.
+
+Choose **Resume scheduling** when the host can take games again. See
+[moving a game](managed-peers.md#move-a-game) for quorum, capacity and
+launch requirements. Use existing destination files only for
+[lost-host recovery](managed-peers.md#recover-a-lost-host) after fencing
+the previous owner.
+
+## Manage game and template files
+
+With the `files` grant, open **Files** and choose a game or **Templates**.
+A game opens its working directory on the owning peer. For remote operations,
+the owner must authorize the controller for that game. **Templates** opens
+template storage, by default `local/templates` beside the Lua file. Scoped
+operators see only their assigned games.
+
+`GET /api/files` lists the available locations. Use `/api/files/servers/NAME`
+for one game and `/api/files/templates` for template storage. Append the
+relative path to address a specific file or folder.
+
+- Use **New folder**, **New file**, or select a UTF-8 file up to 1 MiB to
+  edit it in place. **Save file** checks whether the original changed while
+  it was open. Copy your draft before refreshing after a conflict.
+- **Upload** and **Download** handle files up to 64 MiB. **Delete** removes
+  a folder and everything under it. The [file API](http.md#template-and-server-files)
+  rejects symlinks, reserved Rift files and attempts to remove the root.
+- In **Managed servers**, use **Sync** on a Git source or **Download** and
+  **Refresh** on server software. These actions require `servers`. Use
+  [Definitions](#edit-a-definition) to change a template's configuration.
+  When [template replication](templates.md) is enabled, saving a template
+  file publishes the updated template. A game may need a reload or restart
+  to read changes to its own files.
+
+Treat `files` as a privileged grant. A replacement game plugin can run with
+the server's operating system identity. Keep secrets, operator records and
+backup repositories outside these directories.
+
+## Inspect and edit player permissions
+
+The `perms` grant gives console access to the
+[player permission store](permissions.md). In **Permissions**, inspect
+groups, users, direct nodes, promotion tracks, destination rules and recent
+changes. **Connected backends** shows each client's revision. **Force sync**
+requests fresh snapshots. **Registered permissions** lists the nodes
+advertised by backend plugins.
+
+1. Under **Edit permissions**, choose a grant or denial, removal, parent
+   group or new group. Enter the subject and optional contexts such as
+   `{"server":"lobby"}`. Add a reason for the change log.
+2. For other operations, choose **Typed change** and enter a single
+   [change object](permissions.md#typed-changes), for example
+   `{"op":"create_group","name":"builders"}`. For **Bulk edit**, enter a
+   JSON object containing `filter` and `patch`.
+3. Choose **Preview changes**. Check the count, the before and after values
+   and any warning that the list is partial. **Apply changes** submits the
+   previewed permission revision. If another edit wins, refresh and preview
+   again. On a replicated store, wait for the majority to commit the change.
+
+**Permission command** accepts [permission commands](permissions.md#commands)
+such as `listgroups` without the `perms` prefix. Command entry runs directly.
+Use `--dry-run` when previewing a bulk command.
 
 ## Call a plugin
 
@@ -134,28 +292,69 @@ all registered HTTP extensions. Each grant stands alone. The `read`,
 of invocation. Use dedicated accounts for integrations and review the
 capabilities of installed [plugins](plugins.md) before granting access.
 
+For persistent Wasm and LuaJIT plugins, use **Details**, **Logs** and
+**Restart** in **Plugins**. An operator with only `logs` can enter a known
+worker name under **Plugin logs**. For a worker named `guard`, the CLI
+commands are shown below.
+
+```sh
+rift admin plugins status guard
+rift admin plugins logs guard
+rift admin plugins restart guard
+```
+
+Status includes the engine, restart count, pending jobs, hooks, commands
+and capabilities. Logs show up to 200 recent diagnostic lines. A manual
+restart bypasses retry delays and resets guest memory and timers. Use a
+[configuration reload](plugins.md#operations-and-recovery) for a changed
+executable or registrations. Other workers keep serving requests.
+
 ## Back up a managed server
 
 Set `backups = { directory = "backups", keep = 7 }` in the root Lua table
 before startup. Keep that directory outside the server directories. A prepared
 server needs a successful initial start so Rift can record its ownership.
 
-1. Drain the server, wait for its reservations to reach zero, and run
-   `./rift admin stop lobby`. Check `./rift admin servers` for `stopped`.
-2. Run `./rift admin backup lobby`. Poll `./rift admin backups lobby` until
-   `job` is `idle`. Check `last_error` and the newest entry in `snapshots`.
-3. If you need to restore, keep the server stopped. Run
-   `./rift admin restore lobby ID` with the selected snapshot ID. Omitting
-   the ID or using `latest` selects the newest snapshot. Restoring replaces
-   the current server files, so preserve any newer work you need first.
-4. Check the job result again, then run `./rift admin start lobby`.
+1. Run `./rift admin backup lobby`. Players can stay connected. By default
+   Rift sends `save-off` and `save-all flush`, waits for the game's save
+   confirmation and sends `save-on` after copying or on failure.
+2. Poll `./rift admin backups lobby` until `job` is `idle`. Check
+   `last_error`, `skipped` and the newest entry in `snapshots`. For a live
+   game, check `flushed`. Each snapshot describes the whole game, while
+   `changed_bytes` and `new_objects` show how much new data Rift stored.
+3. Before restoring, preserve newer work, drain the game and wait for every
+   player and pending connection to leave. Run `./rift admin restore lobby ID`.
+   Omit the ID or use `latest` to select the newest snapshot.
+4. Check the job result again. Rift restarts a previously running game.
    Verify startup before resuming admission with `./rift admin drain lobby off`.
+
+See [Backups and restores](backups.md) for scheduling, retention and
+cross-host recovery. The example above uses the default six-hour schedule.
+Set `interval_ms = 0` for manual backups only.
 
 The dashboard's **Backups** page lists snapshots, shows progress and asks for
 confirmation before a restore. The `backups` grant controls jobs and catalog
 access. Starting and stopping processes also needs `servers`.
 When S3 mirroring is configured, check both the local and remote catalogs.
 A failed upload leaves the local snapshot available to retry.
+
+On a controller, `backups lobby` normally queries the owner. Use
+`backups lobby --from-here` or **Controller copies** → **List copies** to
+verify the controller's independent copy. Before choosing **Restore on host**,
+fence the former owner to prevent two copies of the world running. The
+[recovery commands](backups.md#recover-onto-another-peer) select the source.
+
+| Command | Source for recovery on `charlie` |
+| --- | --- |
+| `restore lobby latest --node charlie` | The destination's local repository |
+| `restore lobby s3 latest --node charlie` | The destination's S3 repository |
+| `restore lobby latest --from-here --node charlie` | A copy sent from the controller |
+
+**Forget** removes one snapshot. **Forget all** removes the server's whole
+catalog, including snapshots in configured S3 storage. Independent controller
+copies have their own retention. Removing a server leaves its snapshots
+available to an unscoped operator. Inspect `backups lobby` before issuing
+`backups forget lobby all`.
 
 ## Edit or restore a configuration
 
@@ -190,8 +389,56 @@ checks the submitting peer. Compare `config`'s local file revision to
 
 **Treat the `config` grant as full administrative access.** It allows reading
 and editing Lua, operator grants and managed process declarations. Restrict
-`perms`, `cluster`, `console`, `bus`, `backups`, `logs` and `audit` to trusted operators
+`perms`, `cluster`, `console`, `bus`, `backups`, `files`, `logs` and `audit` to trusted operators
 according to their responsibilities.
+
+## Edit a definition
+
+With `config` access, open **Definitions** to edit **Service groups**,
+**Templates**, **Server list** or **Tab list**. Select a group or template
+by name or create a new one. The forms cover launch arguments, automatic
+scaling, templates, displayed messages and player visibility.
+**Additional settings** accepts a JSON object for properties outside the form. Use
+**Validate** to check the candidate, then **Save definition** to apply it.
+**Remove** deletes the selected definition. **Lua source** opens the full
+configuration and its revision history.
+
+For automation, run `rift admin definitions` or request `GET /api/definitions`
+with the same grant. The response includes the four sections as evaluated
+at the last successful load and the 64-character `revision` of the Lua file.
+An absent section can be `null`. Reading the definitions does not run Lua
+again.
+
+| Target | Definition replaced |
+| --- | --- |
+| `/api/definitions/service_groups/NAME` | One named service group |
+| `/api/definitions/templates/NAME` | One named template |
+| `/api/definitions/server_list` | The server list including host overrides |
+| `/api/definitions/tab_list` | The player tab list |
+
+1. Read the current object, keep all properties you want to retain and
+   send the complete replacement in the JSON `definition` field. For example,
+   `{"definition":{"header":"Welcome","footer":"Enjoy the game"}}` replaces
+   the tab list. Use `{"definition":null}` to remove it.
+2. Send `POST` to the selected target to validate, with the original digest
+   in `If-Match: "CURRENT_REVISION"` or in a JSON `revision` field. If both
+   are supplied, both must match. A preview returns `applied: false` and
+   the proposed revision. Keep the **original** revision for the save.
+3. Send `PUT` to the same target with the same body and precondition.
+   Reload the definitions after success. On HTTP 412 fetch the current
+   version, merge any other changes and validate again.
+
+Rift keeps the original Lua program and appends generated overrides for
+the edited definitions. Subsequent saves replace the corresponding override.
+Saving a definition fixes its calculated fields at their current values.
+Use the Lua editor to keep them dynamic. The request and the resulting Lua
+source must each fit in 256 KiB. Saving uses the same validation, history
+and rollout checks as a full configuration change.
+
+If a read returns HTTP 409, check for changes on disk and reload the intended
+source. Use **Configuration** for values that cannot be represented as JSON
+or if a hand-edited override conflicts with a save. To undo an edit, use
+the [configuration rollback](#edit-or-restore-a-configuration) workflow.
 
 ## Records on disk
 
@@ -201,12 +448,20 @@ and include them in your backup policy. The directory holds up to 16 distinct
 previous Lua sources named by digest. Rift checks the digest before displaying
 or restoring an archived source. The archive covers the main file only. Keep
 separate backups of plugins, permission data, managed servers and certificates.
+With [distributed configuration](cluster-configuration.md), `history` also
+includes the cluster's archived deployments.
 
 `audit.jsonl` records the timestamp, actor, action, a short target when
-applicable and the HTTP result for recognized operator commands, plugin
-requests, configuration edits and source views. Plugin events identify
+applicable and the HTTP result for operator actions, plugin requests, file
+mutations, configuration edits and source views. Plugin events identify
 the command or route ID. The log omits tokens, command arguments, HTTP
 paths and queries, message bodies, console input and Lua source.
-The log rolls to `audit.previous.jsonl` at 1 MiB. The API returns
-complete records from the last 64 KiB of the current file. Permission edits
-also appear in the permission store's own change log under `operator:NAME`.
+The log rolls to `audit.previous.jsonl` at 1 MiB. On a standalone proxy the
+API returns complete records from the last 64 KiB of the current file.
+With [durable cluster state](clustering.md#enable-durable-state), `audit`
+shows up to 1,024 committed events in cluster order. Successful routine
+status polls skip this log. Scoped operators see only their own entries.
+An isolated member [queues its events locally](shared-data.md#audit-during-an-outage)
+and resends them after quorum returns, including across restarts.
+Permission edits also appear in the permission store's own change log
+under `operator:NAME`.

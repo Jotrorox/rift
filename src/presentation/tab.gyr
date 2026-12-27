@@ -79,7 +79,7 @@ fn visible(viewer: &players.Player, name: &[u8], server: &[u8]) -> bool {
 
 fn counts(viewer: &players.Player) -> (usize, usize) {
     let backend = &config.BACKENDS[viewer.backend].name
-    if !permissions.has_visibility() {
+    if !permissions.has_visibility() && !cluster.restricted_rows() {
         return (players.count(config.NONE) + cluster.count(), players.count(viewer.backend) + cluster.remote_count(backend))
     }
     var total: usize = 0
@@ -92,7 +92,7 @@ fn counts(viewer: &players.Player) -> (usize, usize) {
     }
     for i in 0..cluster.count() {
         if let Some(p) = cluster.remote(i) {
-            if !visible(viewer, &p.name, &p.backend) { continue }
+            if !cluster.remote_visible(&p, &viewer.name, backend) { continue }
             total += 1
             if equal(backend, &p.backend) { here += 1 }
         }
@@ -252,7 +252,7 @@ fn shared_group(cfg: &Settings, a: usize, b: usize) -> bool {
 fn sync_entry(slot: usize, c: &mut link.Link, uuid: &[u8; 16], name: &[u8], server: &[u8], profile_slot: usize, elsewhere: bool) -> Result<(), link.Fault> {
     let viewer = &players.SLOTS[slot]
     let cfg = &CONFIGS[CURRENT]
-    if !elsewhere && !cfg.tabs.all || !visible(viewer, name, server) { return Ok(()) }
+    if !elsewhere && !cfg.tabs.all || profile_slot != config.NONE && !visible(viewer, name, server) { return Ok(()) }
     var id = find_record(slot, uuid, false)
     let add = id == 0
     if add {
@@ -293,6 +293,7 @@ fn sync_roster(slot: usize, c: &mut link.Link) -> Result<(), link.Fault> {
         }
         for i in 0..cluster.count() {
             if let Some(p) = cluster.remote(i) {
+                if !cluster.remote_visible(&p, &viewer.name, &config.BACKENDS[viewer.backend].name) { continue }
                 let same = equal(&p.backend, &config.BACKENDS[viewer.backend].name)
                 var elsewhere = !same && cfg.tabs.network
                 if !same && cfg.tabs.group {

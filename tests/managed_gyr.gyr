@@ -65,8 +65,9 @@ fn managed_checks_limits_after_expansion() {
 fn managed_restricts_kept_worlds_and_control_files() {
     assert(!managed_config("return {managed_servers={lobby={directory='live',command={'x'},keep_timeout_ms=30000}}}"))
     assert(!managed_config("return {managed_servers={lobby={directory='live',command={'x'},keep_running=true,keep_timeout_ms=999}}}"))
-    assert(!managed_config("return {managed_servers={lobby={directory='live',command={'x'},keep_running=true,keep_timeout_ms=600001}}}"))
-    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30000},keep_running=true}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='live',command={'x'},keep_running=true,keep_timeout_ms=86400001}}}"))
+    let supported = managed_config("return {managed_servers={lobby={directory='live',command={'x'},keep_running=true,keep_timeout_ms=86400000}}}")
+    assert(managed_config("return {service_groups={g={command={'x'},port_range={30000,30000},keep_running=true}}}") == supported)
     assert(!managed_config("return {templates={t={server_jar='paper.jar'}},managed_servers={lobby={directory='live',template='t',storage='ephemeral',keep_running=true}}}"))
     assert(!managed_config("return {backups={directory='live.rift-keeper'},managed_servers={lobby={directory='live',command={'x'},keep_running=true}}}"))
     assert(!managed_config("return {managed_state='live.rift-keeper/meta',managed_servers={lobby={directory='live',command={'x'},keep_running=true}}}"))
@@ -147,7 +148,7 @@ fn managed_distinguishes_stopped_from_start_on_connect() {
 
 #[test]
 fn managed_checks_destructive_storage_boundaries() {
-    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30100}}}}"))
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30255}}}}"))
     assert(!managed_config("return {managed_state='servers/g/state.json',service_groups={g={command={'x'},port_range={30000,30000}}}}"))
     assert(!managed_config("return {managed_servers={lobby={directory='./servers/../servers/g',command={'x'}}}, service_groups={g={command={'x'},port_range={30000,30000}}}}"))
     assert(!managed_config("return {templates={t={server_jar='servers/g/my.jar'}},service_groups={g={template='t',storage='disposable',port_range={30000,30000}}}}"))
@@ -161,14 +162,16 @@ fn managed_group_order_and_environment_are_stable_across_reload() {
     managed.commit()
     assert(config.backend("a").unwrap() == 1 && config.backend("z").unwrap() == 2)
     assert(managed_config("return {service_groups={a={command={'y'},port_range={30001,30001},env={X='1',Y='2'}},z={command={'x'},port_range={30000,30000}}}}"))
-    assert(!managed_config("return {service_groups={a={command={'y'},port_range={30001,30001},env={X='2',Y='2'}},z={command={'x'},port_range={30000,30000}}}}"))
+    assert(managed_config("return {service_groups={a={command={'y'},port_range={30001,30001},env={X='2',Y='2'}},z={command={'x'},port_range={30000,30000}}}}"))
+    managed.commit()
+    assert(config.backend("a").unwrap() == 1 && config.backend("z").unwrap() == 2)
 }
 
 #[test]
 fn managed_supports_all_backend_slots() {
-    assert(managed_config("return {templates={base={configs={'seed','overrides'},server_jar='game.jar',plugins={'p.jar'}}},service_groups={g={template='base',port_range={30000,30062},env={PORT='{port}',GAME='{name}'},scaling={min_instances=0,capacity_per_instance=10}}}}"))
+    assert(managed_config("return {templates={base={configs={'seed','overrides'},server_jar='game.jar',plugins={'p.jar'}}},service_groups={g={template='base',port_range={30000,30254},env={PORT='{port}',GAME='{name}'},scaling={min_instances=0,capacity_per_instance=10}}}}"))
     managed.commit()
-    assert(config.NBACKENDS == 64 && config.backend("g-63").unwrap() == 63)
+    assert(config.NBACKENDS == config.MAX_BACKENDS && config.backend("g-255") == Some(255))
     assert(!managed.registered(1))
     assert(managed.choose(1).unwrap() == 1 && managed.registered(1))
 }
@@ -176,7 +179,8 @@ fn managed_supports_all_backend_slots() {
 #[test]
 fn managed_checks_backup_limits_and_ownership_before_requests() {
     assert(!managed_config("return {backups={keep=0}}"))
-    assert(!managed_config("return {backups={keep=65}}"))
+    assert(!managed_config("return {backups={keep=1001}}"))
+    assert(managed_config("return {backups={keep=1000}}"))
     assert(!managed_config("return {backups={interval_ms=10}}"))
     assert(!managed_config("return {backups={max_bytes=0}}"))
     assert(!managed_config("return {backups={max_files=0}}"))
@@ -215,7 +219,9 @@ fn managed_group_layout_and_fresh_owner_load() {
     assert(managed.waiting_total(1) == 5)
     managed.service_reply(2, 0, now, managed.VACANT, 0, managed.NO_DEMAND, 0, 0)
     managed.service_reply(3, 0, now, managed.SERVING, managed.ACTIVE_SLOT, managed.NO_DEMAND, 0, 0)
-    assert(managed.choose(1) == Some(3) && managed.choose_except(1, 8) == Some(2))
+    var tried: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+    tried[3] = true
+    assert(managed.choose(1) == Some(3) && managed.choose_except(1, &tried) == Some(2))
     assert(!managed.registered(2) && !managed.routable(2) && managed.choose(2).is_none())
     managed.service_lost(3)
     managed.service_lost(1)

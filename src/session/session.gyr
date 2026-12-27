@@ -13,10 +13,10 @@ use ids
 use link
 use link.Link
 use listing
+use logger
 use managed
 use mem
 use network
-use os.clock
 use os.socket.tcp
 use permissions
 use players
@@ -33,7 +33,7 @@ use wire
 enum Phase { Status, Login, Config, Finishing, Play }
 
 struct Player {
-    started: u64,
+    trace: logger.Trace,
     protocol: i32,
     ids: ids.Ids,
     phase: Phase,
@@ -53,6 +53,8 @@ struct Player {
     slot: usize,
     negotiated: bool,
     admitted: bool,
+    forced: bool,    // true only in a privileged transfer preflight
+    signed_chat: bool,
     playing: bool,
     switch_reason: [u8; ..1024],
     failure: [u8; ..1024],
@@ -61,16 +63,16 @@ struct Player {
 fn in_play(p: &Player) -> bool { match p.phase { Phase.Play => true, _ => false } }
 
 #[pool(dynamic, stack = sessions)]
-pub async fn run(sock: tcp.TcpStream, listener: usize) {
+pub async fn run(sock: tcp.TcpStream, listener: usize, id: u64) {
     var c = link.of(sock)
     var body = mem.empty<u8>()
     var props = mem.empty<u8>()
     var p = Player {
-        started: clock.monotonic_us(),
+        trace: logger.trace(id, listener),
         protocol: 0, ids: ids.NONE, phase: Phase.Status, listener: listener,
         host: [], port: 0, peer: [], peer_port: 0, name: [], uuid: [0; 16], world_id: [0; 16],
         key: [], key_start: 0, key_end: 0, settings: [], brand: [],
-        slot: config.NONE, negotiated: false, admitted: false, playing: false, switch_reason: [], failure: [],
+        slot: config.NONE, negotiated: false, admitted: false, forced: false, signed_chat: policy.CURRENT.signed_chat, playing: false, switch_reason: [], failure: [],
     }
     if let Some(ticket) = await admit_address(&mut p, &mut c) {
         if let Some((target, routed)) = await route(&mut p, &mut c, &mut body, &mut props, ticket) {
@@ -92,18 +94,35 @@ pub async fn run(sock: tcp.TcpStream, listener: usize) {
 // connection limit. Only the socket owner holds the ticket during play.
 async fn admit_address(p: &mut Player, c: &mut Link) -> Option<usize> {
     var peer = match tcp.peer_addr(&c.sock) { Ok(addr) => addr, Err(_) => return None }
+    logger.address(&mut p.trace, peer)
     let ms = policy.CURRENT.handshake_ms as u64
     if policy.CURRENT.proxy[p.listener] {
-        if !policy.trusted(peer.ip) { stats.REJECTED += 1; return None }
+        if !policy.trusted(peer.ip) {
+            stats.REJECTED += 1
+            logger.rejected(&p.trace, "proxy_protocol", "proxy_untrusted", "Untrusted PROXY protocol sender.")
+            return None
+        }
         peer = match await with_timeout(ms.ms(), proxyproto.read(&mut c.sock, peer)) {
             Ok(Some(a)) => a,
-            _ => { stats.REJECTED += 1; return None }
+            _ => {
+                stats.REJECTED += 1
+                logger.rejected(&p.trace, "proxy_protocol", "proxy_header", "Invalid or missing PROXY protocol header.")
+                return None
+            }
         }
+        logger.address(&mut p.trace, peer)
     }
     let ticket = match admission.begin(peer.ip) {
         Ok(i) => i,
         Err(e) => {
-            if let admission.Refused.Rate = e { stats.RATE_LIMITED += 1 }
+            match e {
+                admission.Refused.Rate => {
+                    stats.RATE_LIMITED += 1
+                    logger.rejected(&p.trace, "admission", "rate_limited", "Too many new connections.")
+                }
+                admission.Refused.Capacity => logger.rejected(&p.trace, "admission", "address_capacity_exhausted", "Too many connections from this address."),
+                admission.Refused.Full => logger.rejected(&p.trace, "admission", "capacity_exhausted", "The address table is full."),
+            }
             stats.REJECTED += 1
             return None
         }
@@ -134,6 +153,13 @@ fn route_question(p: &Player) -> script.Question {
 }
 
 async fn deny(p: &Player, c: &mut Link, key: &[u8], text: &[u8]) -> Option<(usize, bool)> {
+    if wire.equal(key, "login.rate") {
+        logger.rejected(&p.trace, "login", "login_rate_limited", text)
+    } else if wire.equal(key, "login.full") || wire.equal(key, "cluster.max_players") {
+        logger.rejected(&p.trace, "login", "capacity_exhausted", text)
+    } else if wire.equal(key, "login.authentication") || wire.equal(key, "login.invalid") {
+        logger.failed(&p.trace, "login", key, "InvalidData", text)
+    } else { logger.rejected(&p.trace, "login", key, text) }
     await kick(p, c, key, text)
     None
 }
@@ -143,11 +169,19 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
     let ms = policy.CURRENT.handshake_ms as u64
     match await with_timeout(ms.ms(), link.next(c, body, 280)) {
         Ok(Ok(_)) => {}
-        _ => return None,
+        Ok(Err(link.Fault.End)) => return None,
+        result => {
+            let kind: &[u8] = if result.is_err() { "TimedOut" } else { "InvalidData" }
+            logger.failed(&p.trace, "handshake", "handshake_error", kind, "Could not read the Minecraft handshake.")
+            return None
+        }
     }
-    let next = match handshake(p, mem.values(body)) { Some(n) => n, None => return None }
+    let next = handshake(p, mem.values(body)).unwrap_or(0)
     let login = next == 2 || (next == 3 && p.protocol >= 766)
-    if !login && next != 1 { return None }
+    if !login && next != 1 {
+        logger.failed(&p.trace, "handshake", "handshake_error", "InvalidData", "Malformed handshake or unsupported intent.")
+        return None
+    }
     if login {
         p.phase = Phase.Login
         stats.LOGINS += 1
@@ -164,6 +198,7 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
     if config.ON_ROUTE {
         let a = await script.ask(route_question(p))
         if a.failed || a.text.len() > 0 {
+            if a.failed { logger.failed(&p.trace, "on_route", "script_error", "Other", "The route hook failed.") } else { logger.rejected(&p.trace, "on_route", "route_denied", &a.text) }
             if login {
                 if a.failed { await kick(p, c, "login.route", "The proxy could not choose a server.") } else { await kick(p, c, "", &a.text) }
             }
@@ -171,9 +206,12 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
         }
         if a.backend != config.NONE { target = a.backend; override = true }
     }
+    p.trace.backend = target
     if !login {
         var q = listing.Query { listener: p.listener, host: p.host, ip: p.peer, port: p.port, protocol: p.protocol, backend: target }
-        let _ = await with_timeout(15.s(), listing.serve(&mut q, c, body, override))
+        if (await with_timeout(15.s(), listing.serve(&mut q, c, body, override, &mut p.trace))).is_err() {
+            logger.failed(&p.trace, "status", "status_timeout", "TimedOut", "The status exchange timed out.")
+        }
         return None
     }
     if target == config.NONE { return await deny(p, c, "login.missing", "There is no server at this address.") }
@@ -183,7 +221,11 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
     }
     match await with_timeout(ms.ms(), link.next(c, body, 2112)) {
         Ok(Ok(_)) => {}
-        _ => return None,
+        result => {
+            let kind: &[u8] = if result.is_err() { "TimedOut" } else { "UnexpectedEof" }
+            logger.failed(&p.trace, "login", "login_error", kind, "Could not read Login Start.")
+            return None
+        }
     }
     if !identity(p, mem.values(body)) { return await deny(p, c, "login.invalid", "Invalid Minecraft login.") }
     if config.ONLINE {
@@ -194,12 +236,14 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
     } else {
         p.uuid = auth.offline_uuid(&p.name)
     }
+    let uuid = auth.dashed(&p.uuid)
+    if next == 3 { await cluster.await_release(&p.name, p.uuid, &uuid) }
     if control.DRAINING || control.MAINTENANCE { return await deny(p, c, "login.maintenance", "The network is undergoing maintenance.") }
+    if cluster.admission_partitioned() { return await deny(p, c, cluster.partition_key(), cluster.partition_message()) }
     if !cluster.access_ready() { return await deny(p, c, "login.unavailable", "Network permissions are still synchronizing.") }
     if players.RESERVED >= policy.maximum() { return await deny(p, c, "login.full", "The network is full.") }
-    let uuid = auth.dashed(&p.uuid)
-    if cluster.has(&p.name) || cluster.has(&uuid) { return await deny(p, c, "login.duplicate", "You are already connected.") }
-    p.slot = match players.reserve(p.name, p.uuid) {
+    if cluster.admission_conflict(&p.name, &uuid) { return await deny(p, c, "login.duplicate", "You are already connected.") }
+    p.slot = match players.reserve(p.name, p.uuid, p.trace.id) {
         Some(i) => i,
         None => return await deny(p, c, "login.duplicate", "You are already connected."),
     }
@@ -217,14 +261,16 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
         return await deny(p, c, "login.unavailable", "The proxy could not keep your authenticated profile.")
     }
     history.prepare(p.slot)
-    let claim = await cluster.claim(p.slot)
-    if !claim.unwrap_or(false) {
-        cluster.depart(p.slot)
-        players.release(p.slot)
-        if claim.is_none() {
+    match await cluster.claim(p.slot) {
+        cluster.Claim.Accepted => {}
+        denied => {
+            cluster.depart(p.slot)
+            players.release(p.slot)
+            if let cluster.Claim.Duplicate = denied { return await deny(p, c, "login.duplicate", "You are already connected.") }
+            if let cluster.Claim.Full = denied { return await deny(p, c, "cluster.max_players", "The network is full.") }
+            if cluster.admission_partitioned() { return await deny(p, c, cluster.partition_key(), cluster.partition_message()) }
             return await deny(p, c, "login.unavailable", "The network cannot confirm your login. Try again later.")
         }
-        return await deny(p, c, "login.duplicate", "You are already connected.")
     }
     if !permissions.remember(&p.name, &uuid) {
         cluster.depart(p.slot)
@@ -235,20 +281,21 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
 }
 
 async fn depart(p: &Player) {
-    let uuid = auth.dashed(&p.uuid)
     let at = players.SLOTS[p.slot].backend
+    // The backend has closed. Release admission before any callback or
+    // directory write can delay a transferred player's reconnect.
+    let _ = queue.leave(p.slot)
+    cluster.depart(p.slot)
     if players.SLOTS[p.slot].joined {
         if config.ON_LEAVE { let _ = await script.hook(script.Ask.Leave, p.slot, at, "") }
-        history.seen(p.slot)
+        await history.seen(p.slot)
         managed.release(at, true)
+        bus.player("leave", p.slot, config.NONE)
     }
-    let _ = queue.leave(p.slot)
     network.clear(p.slot)
     presentation.leave(p.slot)
-    cluster.depart(p.slot)
     players.release(p.slot)
     if players.count(config.NONE) < 2 { link.clear_terrain() }
-    if at != config.NONE { bus.player("leave", &p.name, &uuid, &config.BACKENDS[at].name) }
     if presentation.active() { players.refresh() }
 }
 

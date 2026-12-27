@@ -20,16 +20,17 @@ struct Filter { subject: [u8; ..SUBJECT], queue: [u8; ..NAME], local: bool }
 const NO_FILTER: Filter = Filter { subject: [], queue: [], local: false }
 
 struct Settings {
-    listen: [u8; ..255], certificate: [u8; ..MAX_PATH], key: [u8; ..MAX_PATH],
+    listen: [u8; ..255], advertise: [u8; ..255], server_name: [u8; ..255], certificate: [u8; ..MAX_PATH], key: [u8; ..MAX_PATH],
+    ca: [u8; ..MAX_PATH], alternates: [[u8; ..255]; ..30],
     principals: [Principal; ..IDENTITIES], subscriptions: [Filter; ..SCRIPTS],
     capacity: usize, payload: usize, clients: usize, per_user: usize, per_addr: usize,
     streams: usize, handshake_ms: usize, io_ms: usize,
-    storage: [u8; ..MAX_PATH], retained: [Retention; ..STORES], replicated: bool,
+    storage: [u8; ..MAX_PATH], changes: [u8; ..MAX_PATH], retained: [Retention; ..STORES], replicated: bool,
 }
 const DEFAULT: Settings = Settings {
-    listen: [], certificate: [], key: [], principals: [], subscriptions: [],
+    listen: [], advertise: [], server_name: [], certificate: [], key: [], ca: [], alternates: [], principals: [], subscriptions: [],
     capacity: 0, payload: 0, clients: 0, per_user: 0, per_addr: 0, streams: 0,
-    handshake_ms: 0, io_ms: 0, storage: [], retained: [], replicated: false,
+    handshake_ms: 0, io_ms: 0, storage: [], changes: [], retained: [], replicated: false,
 }
 static var LIVE: Settings = DEFAULT
 static var NEXT: Settings = DEFAULT
@@ -110,16 +111,13 @@ fn grants(m: &mut lua.VM, t: HostValue, key: &[u8], out: &mut [[u8; ..SUBJECT]; 
     while let Some((i, item)) = lua.table_next(m, list, at)? {
         at = i
         let pattern = lua.value_bytes(m, item)?
-        if out.len() == GRANTS || !valid_subject(pattern, true) { return Ok(bad("invalid subject grant or too many grants")) }
-        var copy: [u8; ..SUBJECT] = []
-        copy.extend(pattern)
-        out.push(copy)
+        if !add_grant(out, pattern) { return Ok(bad("invalid subject grant or too many grants")) }
     }
     Ok(true)
 }
 
 fn principals(m: &mut lua.VM, list: HostValue) -> Result<bool, lua.Error> {
-    let known: [&[u8]; 6] = ["name", "token_env", "publish", "subscribe", "control", "players"]
+    let known: [&[u8]; 7] = ["name", "token_env", "preset", "publish", "subscribe", "control", "players"]
     var at = HostValue.Nil
     while let Some((i, item)) = lua.table_next(m, list, at)? {
         at = i
@@ -141,11 +139,10 @@ fn principals(m: &mut lua.VM, list: HostValue) -> Result<bool, lua.Error> {
                 return Ok(bad("duplicate principal or token"))
             }
         }
-        if !grants(m, item, "publish", &mut p.publish)? || !grants(m, item, "subscribe", &mut p.subscribe)? ||
+        if !read_grants(m, item, &mut p)? ||
             !flag(m, item, "control", &mut p.control)? || !flag(m, item, "players", &mut p.players)? { return Ok(false) }
         NEXT.principals.push(p)
     }
-    if NEXT.principals.len() == 0 { return Ok(bad("no principal configured")) }
     Ok(true)
 }
 
@@ -177,7 +174,10 @@ fn same_grants(a: &[[u8; ..SUBJECT]], b: &[[u8; ..SUBJECT]]) -> bool {
 }
 
 fn same_settings(a: &Settings, b: &Settings) -> bool {
-    if !same_retention(a, b) || !str.eq(&a.listen, &b.listen) || !str.eq(&a.certificate, &b.certificate) || !str.eq(&a.key, &b.key) ||
+    if !str.eq(&a.ca, &b.ca) || a.alternates.len() != b.alternates.len() { return false }
+    for i in 0..a.alternates.len() { if !str.eq(&a.alternates[i], &b.alternates[i]) { return false } }
+    if !str.eq(&a.advertise, &b.advertise) || !str.eq(&a.server_name, &b.server_name) ||
+        !same_retention(a, b) || !str.eq(&a.changes, &b.changes) || !str.eq(&a.listen, &b.listen) || !str.eq(&a.certificate, &b.certificate) || !str.eq(&a.key, &b.key) ||
         a.capacity != b.capacity || a.payload != b.payload || a.clients != b.clients || a.per_user != b.per_user ||
         a.per_addr != b.per_addr || a.streams != b.streams || a.handshake_ms != b.handshake_ms || a.io_ms != b.io_ms ||
         a.principals.len() != b.principals.len() || a.subscriptions.len() != b.subscriptions.len() { return false }
@@ -196,10 +196,11 @@ fn same_settings(a: &Settings, b: &Settings) -> bool {
 }
 
 fn read_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
-    let known: [&[u8]; 16] = [
-        "listen", "certificate", "private_key", "principals", "subscriptions", "subscription_capacity",
+    let known: [&[u8]; 22] = [
+        "ca", "failover", "delegated",
+        "listen", "advertise", "advertise_server_name", "certificate", "private_key", "principals", "subscriptions", "subscription_capacity",
         "max_payload_bytes", "max_connections", "max_connections_per_principal", "max_connections_per_address",
-        "max_streams_per_connection", "handshake_timeout_ms", "io_timeout_ms", "storage_path", "streams", "replicated_streams",
+        "max_streams_per_connection", "handshake_timeout_ms", "io_timeout_ms", "storage_path", "changes_path", "streams", "replicated_streams",
     ]
     if !fields(m, t, &known, "messaging")? || !filters(m, lua.get_field(m, t, "subscriptions")?)? { return Ok(false) }
     if !number(m, t, "subscription_capacity", &mut NEXT.capacity, CAPACITY)? ||
@@ -216,7 +217,9 @@ fn read_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         _ => return Ok(bad("replicated_streams must be a boolean")),
     }
     if nil(lua.get_field(m, t, "listen")?) {
-        if (!NEXT.replicated && !nil(lua.get_field(m, t, "streams")?)) || !nil(lua.get_field(m, t, "storage_path")?) ||
+        if !nil(lua.get_field(m, t, "ca")?) || !nil(lua.get_field(m, t, "failover")?) || !nil(lua.get_field(m, t, "delegated")?) ||
+            !nil(lua.get_field(m, t, "advertise")?) || !nil(lua.get_field(m, t, "advertise_server_name")?) ||
+            (!NEXT.replicated && !nil(lua.get_field(m, t, "streams")?)) || !nil(lua.get_field(m, t, "storage_path")?) ||
             !nil(lua.get_field(m, t, "principals")?) || !nil(lua.get_field(m, t, "certificate")?) || !nil(lua.get_field(m, t, "private_key")?) {
             return Ok(bad("listen is required for a network broker"))
         }
@@ -231,9 +234,18 @@ fn read_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         quic.check_identity(&NEXT.certificate, &NEXT.key, &NEXT.certificate).is_err() {
         return Ok(bad("cannot load certificate and matching private_key"))
     }
+    if !nil(lua.get_field(m, t, "ca")?) {
+        if !path(m, t, "ca", &mut NEXT.ca)? || quic.check_identity(&NEXT.certificate, &NEXT.key, &NEXT.ca).is_err() {
+            return Ok(bad("cannot load messaging.ca for instance clients"))
+        }
+    }
+    if !failover_settings(m, t)? { return Ok(false) }
     let list = lua.get_field(m, t, "principals")?
-    if nil(list) { return Ok(bad("principals must be configured for a network broker")) }
-    if !principals(m, list)? { return Ok(false) }
+    if !nil(list) && !principals(m, list)? { return Ok(false) }
+    if !setting(m, t, "advertise", &mut NEXT.advertise, true)? ||
+        !setting(m, t, "advertise_server_name", &mut NEXT.server_name, true)? { return Ok(bad("invalid advertised address or TLS name")) }
+    if NEXT.advertise.len() != 0 && !valid_address(&NEXT.advertise) { return Ok(bad("advertise must be HOST:PORT")) }
+    for c in &NEXT.server_name { if c <= 32 || c == 127 { return Ok(bad("invalid advertised TLS name")) } }
     retention(m, t)
 }
 
@@ -254,6 +266,7 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         HostValue.Bool(false) => {}
         _ => if !read_settings(m, table)? { return Ok(false) },
     }
+    if !validate_instances() || !changes_settings(m, t, table)? { return Ok(false) }
     if INITIALIZED && !same_settings(&LIVE, &NEXT) { return Ok(bad("changing messaging settings requires a restart")) }
     Ok(true)
 }
@@ -263,4 +276,5 @@ pub fn commit() {
         LIVE = NEXT
         INITIALIZED = true
     }
+    commit_instances()
 }

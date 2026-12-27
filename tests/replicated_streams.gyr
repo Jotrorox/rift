@@ -3,6 +3,7 @@
 use bus
 use bytes
 use lua
+use math.crc32c
 use str
 
 fn journal_config(source: &[u8]) -> bool {
@@ -132,6 +133,15 @@ fn journal_malformed_requests_and_checkpoint_corruption() {
     image[12] ^= 1
     var broken = bytes.reader(&image)
     assert(bus.restore_streams(&mut broken).is_err())
+    // A valid checksum around a bad consumer must not replace the live
+    // data, cursor or delivery term after records have already decoded.
+    image[12] ^= 1
+    let crc_at = image.len() - 4
+    image[crc_at - 1] = 65
+    let crc = crc32c.of(&image[4..crc_at])
+    bytes.set_u32be(&mut image, crc_at, crc)
+    var truncated = bytes.reader(&image)
+    assert(bus.restore_streams(&mut truncated).is_err())
     journal_apply(13, 1, 2000002, &mut out)
     assert(out[5] == 14 && bytes.get_u64be(&out, 6) == 1)
 }
@@ -192,7 +202,7 @@ fn journal_full_request(code: u8, stream: &[u8], owner: &[u8], subject: &[u8], a
 }
 
 #[test]
-fn journal_full_checkpoint_fits_cluster_budget() {
+fn journal_checkpoint_keeps_maximum_labels_and_pending_deliveries() {
     assert(journal_config("local s={} for i=1,4 do s[string.rep('s',63)..i]={subjects={'>'}} end return {messaging={replicated_streams=true,streams=s}}"))
     bus.commit()
     var stream: [u8; 64] = [b's'; 64]
@@ -230,4 +240,41 @@ fn journal_full_checkpoint_fits_cluster_budget() {
     var restored: [u8; >..] = []
     bus.stream_image(&mut restored)
     assert(str.eq(&image, &restored))
+}
+
+#[test]
+fn journal_full_size_ring_wraps_and_keeps_default_consumer_capacity() {
+    assert(!journal_config("local t={} for i=1,33 do t['s'..i]={} end return {messaging={replicated_streams=true,streams=t}}"))
+    assert(journal_config("local t={jobs={subjects={'game.>'}}} for i=1,31 do t['s'..i]={} end return {messaging={replicated_streams=true,streams=t}}"))
+    bus.commit()
+    var payload: [u8; >..] = []
+    journal_op(10, "game.>", &mut payload)
+    var reply: [u8; >..<] = []
+    for n in 1..100002 {
+        reply.clear()
+        bus.apply_stream(&payload, 1, 2000000 + n as u64, &mut reply).unwrap()
+        assert(reply[0] == 0 && bytes.get_u64be(&reply, 6) == n as u64)
+    }
+    journal_apply(12, 1, 2200000, &mut reply)
+    journal_apply(13, 1, 2200001, &mut reply)
+    assert(reply[5] == 14 && bytes.get_u64be(&reply, 6) == 2)
+
+    var args: [u8; >..<] = []
+    var owner: [u8; 3] = [b'a'; 3]
+    for i in 1..129 {
+        owner[1] = b'a' + (i / 16) as u8
+        owner[2] = b'a' + (i % 16) as u8
+        journal_full_request(12, "jobs", &owner, "game.job", &mut args)
+        reply.clear()
+        bus.apply_stream(&args, 1, 2201000, &mut reply).unwrap()
+        assert(reply[0] == (if i < 128 { 0 } else { 3 }))
+    }
+    var checkpoint: [u8; >..] = []
+    bus.stream_image(&mut checkpoint)
+    assert(checkpoint.len() > 3000000)
+    var reader = bytes.reader(&checkpoint)
+    bus.restore_streams(&mut reader).unwrap()
+    assert(reader.is_done())
+    journal_apply(13, 2, 2202000, &mut reply)
+    assert(reply[5] == 14 && bytes.get_u64be(&reply, 6) == 2 && bytes.get_u32be(&reply, 22) == 2)
 }

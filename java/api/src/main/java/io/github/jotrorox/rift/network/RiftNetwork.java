@@ -1,6 +1,7 @@
 package io.github.jotrorox.rift.network;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -49,14 +50,20 @@ public interface RiftNetwork {
      */
     CompletableFuture<List<ServerInfo>> servers(String serverOrGroup);
 
+    /** Read a slice of the directory, optionally filtered by server or group. Use null for all servers. */
+    CompletableFuture<List<ServerInfo>> servers(String serverOrGroup, int offset, int limit);
+
     /** @return every online player, players hidden by a visibility rule included */
     CompletableFuture<List<NetworkPlayer>> players();
 
     /**
-     * @param serverOrGroup the exact backend name
+     * @param serverOrGroup a backend name or a service group
      * @return the players there
      */
     CompletableFuture<List<NetworkPlayer>> players(String serverOrGroup);
+
+    /** Read a slice of the roster, optionally filtered by server or group. Use null for the full network. */
+    CompletableFuture<List<NetworkPlayer>> players(String serverOrGroup, int offset, int limit);
 
     /**
      * @param uuid a player
@@ -69,6 +76,9 @@ public interface RiftNetwork {
      * @return the player, or empty when they are offline
      */
     CompletableFuture<Optional<NetworkPlayer>> player(String name);
+
+    /** Look up a session by its connection ID, including sessions on a connected peer. */
+    CompletableFuture<Optional<NetworkPlayer>> player(long connectionId);
 
     /**
      * Ask the proxy to move a player to a server. The proxy applies its access rules, capacity and
@@ -85,6 +95,9 @@ public interface RiftNetwork {
      */
     CompletableFuture<Boolean> connect(UUID player, String server);
 
+    /** Move only the indicated session, even if a player disconnects and rejoins. */
+    CompletableFuture<Boolean> connect(long connectionId, String server);
+
     /**
      * Ask the proxy to move a player to any instance of a service group. The proxy picks the
      * instance as it does for a route to the group, and starts or queues by the group's rules.
@@ -94,6 +107,15 @@ public interface RiftNetwork {
      * @return as {@link #connect(UUID, String)}
      */
     CompletableFuture<Boolean> connectToGroup(UUID player, String group);
+
+    /** Move the indicated session to a service group. */
+    CompletableFuture<Boolean> connectToGroup(long connectionId, String group);
+
+    /**
+     * Replace the local server's label, properties and drain request. A null label clears it.
+     * Requires publish access to {@code rift.server.state} as this server.
+     */
+    CompletableFuture<ServerReport> reportState(String state, Map<String, String> properties, boolean draining);
 
     /** @return publish, request and subscribe on the proxy's message bus */
     Messenger messages();

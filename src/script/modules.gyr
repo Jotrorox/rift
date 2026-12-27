@@ -1,6 +1,7 @@
 // Configuration files and folder plugins use the same in-memory Lua VM.
 // File access is restricted to this loader and ends after validation.
 use config
+use cluster
 use fmt
 use lua
 use lua.HostValue
@@ -132,33 +133,36 @@ fn resolve(m: &mut lua.VM, rt: &mut Runtime, plugin: bool, stack: &[Import], out
     Ok(Module.Enter(Import { key: key, table: table }, chunk))
 }
 
-fn finish(m: &mut lua.VM, rt: &mut Runtime, first: lua.Step, out: &mut [u8; >..]) -> Result<usize, lua.Error> {
+struct Cursor { stack: [Import; ..16], calls: usize }
+const START_CALL: Cursor = Cursor { stack: [], calls: 0 }
+
+fn drive(m: &mut lua.VM, rt: &mut Runtime, first: lua.Step, out: &mut [u8; >..], cursor: &mut Cursor, writes: bool) -> Result<lua.Step, lua.Error> {
     var step = first
-    var stack: [Import; ..16] = []
-    var calls: usize = 0
     loop {
         match step {
             lua.Step.Done(n) => {
-                if stack.len() == 0 { return Ok(n) }
-                let frame = stack.pop().unwrap()
+                if cursor.stack.len() == 0 { return Ok(lua.Step.Done(n)) }
+                let frame = cursor.stack.pop().unwrap()
                 var v = if n == 0 { HostValue.Nil } else { lua.result_value(m, 0)? }
                 if is_nil(v) { v = HostValue.Bool(true) }
                 lua.table_set(m, frame.table, frame.key, v)?
                 step = lua.resume_values(m, &[v], out)?
             }
             lua.Step.Host(req) => {
-                calls += 1
-                if calls > 1024 {
+                cursor.calls += 1
+                if cursor.calls > 1024 {
                     step = lua.raise_values(m, "too many host calls in a callback", out)?
+                } else if writes && (req.id == STORE_PUT || req.id == STORE_DELETE || req.id == STORE_ADD || req.id == SET_LANGUAGE) {
+                    return Ok(lua.Step.Host(req))
                 } else if req.id == REQUIRE || req.id == PLUGIN {
                     if req.count != 1 {
                         step = lua.raise_values(m, "expected one module or plugin name", out)?
                         continue
                     }
-                    match resolve(m, rt, req.id == PLUGIN, &stack, out) {
+                    match resolve(m, rt, req.id == PLUGIN, &cursor.stack, out) {
                         Ok(Module.Cached(v)) => { step = lua.resume_values(m, &[v], out)? }
                         Ok(Module.Enter(frame, chunk)) => {
-                            stack.push(frame)
+                            cursor.stack.push(frame)
                             step = lua.call_value(m, chunk, &[frame.key], out)?
                         }
                         Err(e) => { step = lua.raise_values(m, &e.message, out)? }
@@ -174,6 +178,51 @@ fn finish(m: &mut lua.VM, rt: &mut Runtime, first: lua.Step, out: &mut [u8; >..]
                         },
                     }
                 }
+            }
+        }
+    }
+}
+
+fn finish(m: &mut lua.VM, rt: &mut Runtime, first: lua.Step, out: &mut [u8; >..]) -> Result<usize, lua.Error> {
+    var cursor = START_CALL
+    match drive(m, rt, first, out, &mut cursor, false)? {
+        lua.Step.Done(n) => Ok(n),
+        _ => Err(error("unexpected asynchronous request")),
+    }
+}
+
+// Keep each output buffer scoped to a synchronous interpreter turn. The
+// active and standby tasks must never share a growing array across a wait.
+fn run_callback(m: &mut lua.VM, rt: &mut Runtime, callback: HostValue, ctx: HostValue, cursor: &mut Cursor) -> Result<lua.Step, lua.Error> {
+    var out: [u8; >..] = []
+    let step = lua.call_value(m, callback, &[ctx], &mut out)?
+    let result = drive(m, rt, step, &mut out, cursor, cluster.persistent())
+    output(&out)
+    result
+}
+
+fn resume_callback(m: &mut lua.VM, rt: &mut Runtime, result: Result<HostValue, lua.Error>, cursor: &mut Cursor) -> Result<lua.Step, lua.Error> {
+    var out: [u8; >..] = []
+    let step = match result {
+        Ok(value) => lua.resume_values(m, &[value], &mut out)?,
+        Err(e) => lua.raise_values(m, &e.message, &mut out)?,
+    }
+    let next = drive(m, rt, step, &mut out, cursor, true)
+    output(&out)
+    next
+}
+
+// Pause the VM only at a host-call boundary. Its owner retains the Lua
+// value mark, module stack and callback budget across the quorum wait.
+async fn finish_callback(m: &mut lua.VM, rt: &mut Runtime, callback: HostValue, ctx: HostValue) -> Result<usize, lua.Error> {
+    var cursor = START_CALL
+    var step = run_callback(m, rt, callback, ctx, &mut cursor)?
+    loop {
+        match step {
+            lua.Step.Done(n) => return Ok(n),
+            lua.Step.Host(req) => {
+                let result = await replicated_call(m, req)
+                step = resume_callback(m, rt, result, &mut cursor)?
             }
         }
     }

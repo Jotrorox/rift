@@ -9,9 +9,12 @@ max = 4
 queue = 8
 
 [memory]
+# A full replicated journal, templates and admission tables share one
+# snapshot. Reserve its address space up front and fault pages in on use.
+data = "1024 MiB"
 tls = { connections = 32 }
 # Every player's task lives here. The space is reserved, and used as it fills.
-stacks = { sessions = "512 MB", listeners = "32 KB", managed = "512 KB", messaging = "1 MB", subscriptions = "8 MB", operators = "8 MB", peer_rx = "4 MB", peer_tx = "4 MB" }
+stacks = { sessions = "1024 MB", listeners = "512 KB", managed = "2 MB", plugins = "32 MB", messaging = "1 MB", subscriptions = "8 MB", operators = "8 MB", peers = "64 MB", lookups = "1 MB" }
 
 [deps]
 lua = { lib = "lua" }
@@ -22,3 +25,6 @@ database_io = { path = "database/protocol" }
 
 [std]
 features = { net = ["tls"] }
+
+[c.windows]
+shared = ["kernel32"]

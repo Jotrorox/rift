@@ -1,0 +1,157 @@
+// Both runtimes address exact HTTP routes granted by the operator. Parse
+// and match the full method and URL again at the proxy before dialing.
+use component_io as ipc
+use config
+use http
+use lua
+use outbound
+use str
+use stream.Stream
+
+fn http_method(name: &[u8]) -> Option<http.Method> {
+    match name {
+        "GET" => Some(http.Get),
+        "POST" => Some(http.Post),
+        "PUT" => Some(http.Put),
+        "DELETE" => Some(http.Delete),
+        "PATCH" => Some(http.Patch),
+        "HEAD" => Some(http.Head),
+        "OPTIONS" => Some(http.Options),
+        _ => None,
+    }
+}
+
+fn route_allowed(spec: &Spec, method: &[u8], url: &[u8]) -> bool {
+    var entries = str.split(&spec.routes, b'\n')
+    while let Some(entry) = entries.next() {
+        if let Some((verb, target)) = str.split_once(entry, b' ') {
+            if config.equal(verb, method) && config.equal(url, target) { return true }
+        }
+    }
+    false
+}
+
+fn network_grants(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
+    if let lua.HostValue.Bool(b) = v {
+        return Ok(!b || problem("component network requires a list of exact METHOD URL grants"))
+    }
+    var at = lua.HostValue.Nil
+    var count: usize = 0
+    while let Some((key, _)) = lua.table_next(m, v, at)? {
+        at = key
+        count += 1
+        if count > 16 { return Ok(problem("too many plugin HTTP routes")) }
+    }
+    for i in 0..count {
+        let item = lua.table_get(m, v, lua.HostValue.Integer(i as i64 + 1))?
+        let route = lua.value_bytes(m, item)?
+        let (verb, target) = match str.split_once(route, b' ') {
+            Some(parts) => parts,
+            None => return Ok(problem("expected an HTTP method and URL")),
+        }
+        let url = match outbound.parse(target) {
+            Some(u) => u,
+            None => return Ok(problem("expected an HTTPS or loopback HTTP URL")),
+        }
+        if url.secure && !outbound.roots() { return Ok(problem("missing system HTTPS roots")) }
+        if http_method(verb).is_none() || spec.routes.len() + route.len() + 1 > 4096 ||
+            route_allowed(spec, verb, target) { return Ok(problem("invalid or duplicate plugin HTTP route")) }
+        spec.routes.extend(route)
+        spec.routes.push(b'\n')
+    }
+    spec.network = count != 0
+    Ok(true)
+}
+
+fn allowed_header(key: &[u8], value: &[u8]) -> bool {
+    if !http.is_token(key) { return false }
+    var names = str.fields("host content-length transfer-encoding te connection keep-alive upgrade trailer expect proxy-authorization proxy-connection")
+    while let Some(blocked) = names.next() { if str.eq_ignore_case(key, blocked) { return false } }
+    for b in value { if b < 32 || b == 127 { return false } }
+    true
+}
+
+struct Fetch {
+    method: http.Method, url: outbound.Url,
+    headers: [u8; ..8192], body: [u8; ..32768],
+}
+
+async fn fetch_stream<T: Stream>(i: usize, conn: &mut T, q: &mut Fetch) -> bool {
+    if (await http.request_head(conn, q.method, &q.url.authority, &q.url.path, "", &q.headers, Some(q.body.len()))).is_err() ||
+        (q.body.len() > 0 && (await conn.write(&q.body)).is_err()) { return false }
+    q.body.clear()
+    var reader = http.reader()
+    var buffer: [u8; 8192] = [0; 8192]
+    let head = match await http.read_response_head(conn, &mut reader, &mut buffer, q.method == http.Head) {
+        Ok(h) => h,
+        Err(_) => return false,
+    }
+    if head.status < 200 || head.status > 599 { return false }
+    var chunk: [u8; 4096] = [0; 4096]
+    loop {
+        let n = match await http.read_body(conn, &mut reader, &mut chunk) { Ok(n) => n, Err(_) => return false }
+        if n == 0 { break }
+        if q.body.len() + n > 32768 { return false }
+        q.body.extend(&chunk[0..n])
+    }
+    if !reply(i, true, head.status as usize, &q.body) { return false }
+    var field_at: usize = 0
+    var count: usize = 0
+    while let Some(field) = http.at(&head.headers, field_at) {
+        field_at = field.next
+        if !allowed_header(field.name, field.value) { continue }
+        count += 1
+        if count > 32 { return false }
+        ipc.bytes(&mut TX[i], field.name)
+        ipc.bytes(&mut TX[i], field.value)
+    }
+    ipc.bytes(&mut TX[i], "")
+    !TX[i].bad
+}
+
+async fn fetch(i: usize, q: &mut Fetch) -> bool {
+    let socket = match await outbound.dial(&q.url) { Ok(s) => s, Err(_) => return false }
+    if q.url.secure {
+        let trust = outbound.trust(&q.url)
+        var conn = match await outbound.encrypt(socket, &trust) { Ok(c) => c, Err(_) => return false }
+        let ok = await fetch_stream(i, &mut conn, q)
+        conn.close()
+        return ok
+    }
+    var conn = socket
+    let ok = await fetch_stream(i, &mut conn, q)
+    conn.close()
+    ok
+}
+
+async fn outbound_http(i: usize, r: &mut ipc.Reader) -> bool {
+    let owner = i % MAX
+    let f = &RX[i]
+    let verb = ipc.read(f, r)
+    let target = ipc.read(f, r)
+    if !available(owner) || !route_allowed(&LIVE[owner], verb, target) {
+        return reply(i, false, 0, "HTTP route requires an active plugin and an exact network grant")
+    }
+    let method = match http_method(verb) { Some(m) => m, None => return false }
+    let url = match outbound.parse(target) { Some(u) => u, None => return false }
+    var q = Fetch { url: url, method: method, headers: [], body: [] }
+    var count: usize = 0
+    loop {
+        let name = ipc.read(f, r)
+        if name.len() == 0 { break }
+        let value = ipc.read(f, r)
+        count += 1
+        if !allowed_header(name, value) || count > 32 || q.headers.len() + name.len() + value.len() + 4 > 8192 {
+            return reply(i, false, 0, "restricted or oversized HTTP header")
+        }
+        q.headers.extend(name)
+        q.headers.extend(": ")
+        q.headers.extend(value)
+        q.headers.extend("\r\n")
+    }
+    let body = ipc.read(f, r)
+    if !ipc.done(f, r) || body.len() > 32768 { return reply(i, false, 0, "expected up to 32 KiB of HTTP data") }
+    q.body.extend(body)
+    if !await fetch(i, &mut q) { return reply(i, false, 0, "could not complete plugin HTTP request") }
+    true
+}

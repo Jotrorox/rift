@@ -76,8 +76,8 @@ fn number_text(out: &mut [u8; >..], v: HostValue) -> bool {
 }
 
 #[recursive(max_depth = 24)]
-fn lua_json(m: &mut lua.VM, v: HostValue, out: &mut [u8; >..], depth: usize) -> Result<bool, lua.Error> {
-    if depth >= 16 || out.len() > LIMIT_TEXT { return Ok(false) }
+fn encode_json(m: &mut lua.VM, v: HostValue, out: &mut [u8; >..], depth: usize, limit: usize, string_limit: usize) -> Result<bool, lua.Error> {
+    if depth >= 16 || out.len() > limit { return Ok(false) }
     match v {
         HostValue.Nil => out.extend("null"),
         HostValue.Bool(b) => out.extend(if b { "true" } else { "false" }),
@@ -85,7 +85,7 @@ fn lua_json(m: &mut lua.VM, v: HostValue, out: &mut [u8; >..], depth: usize) -> 
         HostValue.Native(_) => return Ok(false),
         HostValue.Ref(_) => {
             if let Ok(s) = lua.value_bytes(m, v) {
-                if s.len() > 32767 || !utf8.valid(s) { return Ok(false) }
+                if s.len() > string_limit || !utf8.valid(s) { return Ok(false) }
                 quote(out, s)
             } else if table(m, v) {
                 if let Some(n) = array_len(m, v, 1024)? {
@@ -93,13 +93,13 @@ fn lua_json(m: &mut lua.VM, v: HostValue, out: &mut [u8; >..], depth: usize) -> 
                     // list. A top-level event payload is a named record.
                     if n == 0 && depth == 0 {
                         out.extend("{}")
-                        return Ok(out.len() <= LIMIT_TEXT)
+                        return Ok(out.len() <= limit)
                     }
                     out.push(b'[')
                     for i in 0..n {
                         if i != 0 { out.push(b',') }
                         let item = element(m, v, i)?
-                        if !lua_json(m, item, out, depth + 1)? { return Ok(false) }
+                        if !encode_json(m, item, out, depth + 1, limit, string_limit)? { return Ok(false) }
                     }
                     out.push(b']')
                 } else {
@@ -112,14 +112,24 @@ fn lua_json(m: &mut lua.VM, v: HostValue, out: &mut [u8; >..], depth: usize) -> 
                         if name.len() > 256 || !utf8.valid(name) { return Ok(false) }
                         quote(out, name)
                         out.push(b':')
-                        if !lua_json(m, item, out, depth + 1)? { return Ok(false) }
+                        if !encode_json(m, item, out, depth + 1, limit, string_limit)? { return Ok(false) }
                     }
                     out.push(b'}')
                 }
             } else { return Ok(false) }
         }
     }
-    Ok(out.len() <= LIMIT_TEXT)
+    Ok(out.len() <= limit)
+}
+
+fn lua_json(m: &mut lua.VM, v: HostValue, out: &mut [u8; >..], depth: usize) -> Result<bool, lua.Error> {
+    encode_json(m, v, out, depth, LIMIT_TEXT, 32767)
+}
+
+// Unlike a chat component, a configuration record may contain an entire
+// server inventory or an inline favicon. Its caller owns the byte budget.
+pub fn record_json(m: &mut lua.VM, v: HostValue, out: &mut [u8; >..], limit: usize) -> Result<bool, lua.Error> {
+    encode_json(m, v, out, 0, limit, limit)
 }
 
 fn arguments(m: &mut lua.VM, args: HostValue, out: &mut [u8; >..]) -> Result<bool, lua.Error> {

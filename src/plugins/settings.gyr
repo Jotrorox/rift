@@ -1,24 +1,46 @@
-// Configuration changes to a running component require a restart. Lua can
-// still be replaced, provided all command names and plugin IDs remain unique.
+// Parse into a candidate set. Runtime callbacks keep using LIVE and ORDER
+// until every new worker and its registrations have been validated.
 use component_io as ipc
 use config
 use encoding.json
 use fmt
 use lua
 use os.file
+use os.dir
+use crypto.sha256
 use os.path
+use policy
 use str
 use str.utf8
 
 const MAX: usize = config.MAX_COMPONENTS
+const LIMIT: usize = config.MAX_ACTIVE_COMPONENTS
+enum Restart { Never, OnFailure, Always }
+
 struct Spec {
-    name: [u8; ..32], file: [u8; ..4096], settings: [u8; ..16384], allow: [u8; ..4096],
-    size: u64, mtime: u64, http: bool, background: bool,
+    name: [u8; ..32], file: [u8; ..4096], root: [u8; ..4096],
+    settings: [u8; ..16384], allow: [u8; ..4096], version: [u8; ..64], env: [u8; ..1024], routes: [u8; ..4096],
+    fingerprint: [u8; 32], http: bool, background: bool, hot_reload: bool,
+    trusted: bool, luajit: bool, ffi: bool, native: bool, jit: bool, network: bool,
+    data: bool, config_dir: bool, memory_mb: u32,
+    budgets: [u32; BUDGETS], on_failure: bool, on_timeout: bool,
+    restart: Restart, initial: u32, maximum: u32, reset: u32, timeout: u32,
 }
-const NONE: Spec = Spec { name: [], file: [], settings: [], allow: [], size: 0, mtime: 0, http: false, background: false }
+const NONE: Spec = Spec {
+    name: [], file: [], root: [], settings: [], allow: [], version: [], env: [], routes: [],
+    fingerprint: [0; 32], http: false, background: false, hot_reload: false,
+    trusted: false, luajit: false, ffi: false, native: false, jit: true, network: false,
+    data: false, config_dir: false, memory_mb: 256,
+    budgets: [0; BUDGETS], on_failure: false, on_timeout: false,
+    restart: Restart.Never, initial: 1000, maximum: 60000, reset: 60000, timeout: 1000,
+}
 static var LIVE: [Spec; MAX] = [NONE; MAX]
-static var COUNT: usize = 0
-static var STARTED: bool = false
+static var ORDER: [usize; ..LIMIT] = []
+static var PUBLISHED: [bool; MAX] = [false; MAX]
+static var DESIRED: [Spec; LIMIT] = [NONE; LIMIT]
+static var PLAN: [usize; ..LIMIT] = []
+static var KEPT: [bool; MAX] = [false; MAX]
+static var RECONFIGURE: [bool; MAX] = [false; MAX]
 static var NODES: [json.Node; 2048] = [json.NODE; 2048]
 
 fn problem(what: &[u8]) -> bool {
@@ -38,7 +60,7 @@ pub fn valid_name(name: &[u8]) -> bool {
 }
 
 fn resolve(raw: &[u8], spec: &mut Spec) -> bool {
-    if raw.len() == 0 || raw.len() > 2048 || !str.ends_with(raw, ".wasm") || raw[0] == b'/' || raw[0] == b'\\' { return false }
+    if raw.len() == 0 || raw.len() > 2048 || (!str.ends_with(raw, ".wasm") && !str.ends_with(raw, ".lua")) || raw[0] == b'/' || raw[0] == b'\\' { return false }
     for c in raw { if c < 32 || c == 127 || c == b':' { return false } }
     var rel: [u8; >..] = []
     rel.extend(&config.BASE_DIR)
@@ -51,15 +73,24 @@ fn resolve(raw: &[u8], spec: &mut Spec) -> bool {
     let st = match file.stat(&actual) { Ok(st) => st, Err(_) => return false }
     if st.kind != file.Kind.File || st.size == 0 || st.size > 16777216 { return false }
     spec.file.extend(&actual)
-    spec.size = st.size
-    spec.mtime = st.mtime
+    spec.luajit = str.ends_with(raw, ".lua")
+    if spec.luajit {
+        // Only a locally installed entry point can become trusted code.
+        // Never allow a config edit to run rift.lua, a symlink, or a store.
+        let expected = fmt.text(n = 128, "plugins/{}/init.lua", &spec.name)
+        if !config.equal(raw, expected.bytes()) || file.is_link(&rel) { return false }
+    }
     true
 }
 
 // Mutating permissions, managing servers and calling bus services require
 // their exact grant even when the ordinary import set is enabled by default.
 fn explicitly_granted(i: usize, permission: &[u8]) -> bool {
-    var grants = str.fields(&LIVE[i].allow)
+    return granted(&LIVE[i], permission)
+}
+
+fn granted(spec: &Spec, permission: &[u8]) -> bool {
+    var grants = str.fields(&spec.allow)
     while let Some(grant) = grants.next() {
         if config.equal(grant, permission) { return true }
     }
@@ -84,88 +115,242 @@ fn imports(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lu
         for c in name {
             if !str.is_alnum(c) && c != b'-' && c != b'.' { return Ok(problem("invalid component import")) }
         }
+        if granted(spec, name) { return Ok(problem("unknown, unsupported or duplicate component import")) }
         spec.allow.extend(name)
         spec.allow.push(b' ')
     }
     Ok(true)
 }
 
+fn environment(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
+    var at = lua.HostValue.Nil
+    var count: usize = 0
+    while let Some((key, _)) = lua.table_next(m, v, at)? {
+        at = key
+        count += 1
+        if count > 16 { return Ok(problem("too many plugin environment names")) }
+    }
+    for i in 0..count {
+        let item = lua.table_get(m, v, lua.HostValue.Integer(i as i64 + 1))?
+        let name = lua.value_bytes(m, item)?
+        if name.len() == 0 || name.len() > 63 { return Ok(problem("invalid plugin environment name")) }
+        for c in name { if !str.is_alnum(c) && c != b'_' { return Ok(problem("invalid plugin environment name")) } }
+        var entries = str.fields(&spec.env)
+        while let Some(previous) = entries.next() {
+            if config.equal(name, previous) { return Ok(problem("duplicate plugin environment name")) }
+        }
+        spec.env.extend(name)
+        spec.env.push(b' ')
+    }
+    Ok(true)
+}
+
+// Fingerprint the actual bytes, including required Lua modules. A rename or
+// content change with a preserved timestamp must still replace the worker.
+fn digest_file(path_: &[u8], budget: &mut [u64; 1]) -> Option<[u8; 32]> {
+    var f = match file.open(path_) { Ok(f) => f, Err(_) => return None }
+    var digest = sha256.new()
+    var bytes: [u8; 16384] = [0; 16384]
+    let ok = loop {
+        let n = match file.read(&mut f, &mut bytes) { Ok(n) => n, Err(_) => break false }
+        if n == 0 { break true }
+        if n as u64 > budget[0] { break false }
+        budget[0] -= n as u64
+        sha256.update(&mut digest, &bytes[0..n])
+    }
+    let _ = file.close(f)
+    if ok { Some(sha256.finish(&mut digest)) } else { None }
+}
+
+fn fingerprint(spec: &Spec) -> Option<[u8; 32]> {
+    var budget: [u64; 1] = [33554432]
+    let mut_file = match file.lstat(&spec.file) { Ok(s) => s.kind == file.Kind.File, Err(_) => false }
+    if !mut_file { return None }
+    var sum = match digest_file(&spec.file, &mut budget) { Some(d) => d, None => return None }
+    if spec.root.len() == 0 { return Some(sum) }
+    if file.is_link(path.dirname(&spec.root)) || file.is_link(&spec.root) { return None }
+    var walker = match dir.walk(&spec.root) { Ok(w) => w, Err(_) => return None }
+    var count: usize = 0
+    let ok = loop {
+        let e = match dir.walk_next(&mut walker) { Ok(Some(e)) => e, Ok(None) => break true, Err(_) => break false }
+        let name = dir.walk_name(&walker)
+        let full = dir.walk_path(&walker)
+        if e.kind == dir.Kind.Link || e.kind == dir.Kind.Other { break false }
+        if name[0] == b'.' || (e.depth == 1 && (config.equal(name, "data") || config.equal(name, "messages.toml"))) {
+            dir.walk_skip(&mut walker)
+            continue
+        }
+        if e.kind == dir.Kind.Dir || config.equal(full, &spec.file) { continue }
+        count += 1
+        if count > 1024 { break false }
+        let bytes = match digest_file(full, &mut budget) { Some(d) => d, None => break false }
+        var entry = sha256.new()
+        sha256.update(&mut entry, full)
+        sha256.update(&mut entry, &bytes)
+        let hash = sha256.finish(&mut entry)
+        for k in 0..32 { sum[k] ^= hash[k] }
+    }
+    let _ = dir.walk_close(walker)
+    if ok { Some(sum) } else { None }
+}
+
+fn finish_spec(spec: &mut Spec) -> bool {
+    if spec.file.len() == 0 { return problem("component path is required") }
+    if spec.initial > spec.maximum { return problem("restart_ms must not exceed restart_max_ms") }
+    if spec.luajit != spec.trusted { return problem("only plugins/<name>/init.lua with trusted=true may run under LuaJIT") }
+    if !spec.luajit && (spec.ffi || spec.native || !spec.jit || spec.memory_mb != 256) { return problem("LuaJIT options require a trusted Lua plugin") }
+    if spec.hot_reload && spec.background { return problem("hot_reload requires a plugin without background workers") }
+    spec.data = granted(spec, "meta.data-dir")
+    spec.config_dir = granted(spec, "meta.config-dir")
+    if spec.luajit || spec.data || spec.config_dir {
+        var base: [u8; >..] = []
+        if path.canonicalize(&mut base, &config.BASE_DIR).is_err() { return problem("invalid plugin base") }
+        var parent: [u8; >..] = []
+        path.join(&mut parent, &base, "plugins")
+        var root: [u8; >..] = []
+        path.join(&mut root, &parent, &spec.name)
+        if file.is_link(&parent) || file.is_link(&root) || !file.is_dir(&root) || root.len() > 960 {
+            return problem("persistent files require a regular plugins/<name> directory")
+        }
+        if spec.luajit && !config.inside(&root, &spec.file) { return problem("trusted plugin entry must be installed locally") }
+        spec.root.extend(&root)
+    }
+    spec.fingerprint = match fingerprint(spec) { Some(hash) => hash, None => return problem("invalid plugin tree, symbolic link or size limit exceeded") }
+    if spec.settings.len() == 0 { spec.settings.extend("{}") }
+    true
+}
+
 fn parse(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
     spec.allow.push(b'*')
     if let Ok(filename) = lua.value_bytes(m, v) {
         if !resolve(filename, spec) { return Ok(problem("expected a .wasm file under the configuration directory")) }
-    } else {
-        var at = lua.HostValue.Nil
-        while let Some((k, setting)) = lua.table_next(m, v, at)? {
-            at = k
-            let key = lua.value_bytes(m, k)?
-            if config.equal(key, "background") {
-                spec.background = match setting {
-                    lua.HostValue.Bool(enabled) => enabled,
-                    _ => return Ok(problem("component background must be a boolean")),
-                }
-                continue
-            }
-            if config.equal(key, "http") {
-                spec.http = match setting {
-                    lua.HostValue.Bool(enabled) => enabled,
-                    _ => return Ok(problem("component http must be a boolean")),
-                }
-                continue
-            }
-            if config.equal(key, "allow") {
-                if !imports(m, setting, spec)? { return Ok(false) }
-                continue
-            }
-            let value = lua.value_bytes(m, setting)?
-            if config.equal(key, "path") {
-                if !resolve(value, spec) { return Ok(problem("expected a .wasm file under the configuration directory")) }
-            } else if config.equal(key, "config_json") {
+        return Ok(finish_spec(spec))
+    }
+    var at = lua.HostValue.Nil
+    while let Some((k, setting)) = lua.table_next(m, v, at)? {
+        at = k
+        let key = lua.value_bytes(m, k)?
+        match key {
+            "allow" => if !imports(m, setting, spec)? { return Ok(false) },
+            "network" => if !network_grants(m, setting, spec)? { return Ok(false) },
+            "env" => if !environment(m, setting, spec)? { return Ok(false) },
+            "path" => if !resolve(lua.value_bytes(m, setting)?, spec) {
+                return Ok(problem("expected a .wasm file under the configuration directory or plugins/<name>/init.lua"))
+            },
+            "config_json" => {
+                let value = lua.value_bytes(m, setting)?
                 if value.len() > 16384 || !utf8.valid(value) || json.parse(value, &mut NODES).is_err() {
                     return Ok(problem("component config_json must contain valid JSON up to 16 KiB"))
                 }
                 spec.settings.extend(value)
-            } else { return Ok(problem("unknown component option")) }
+            }
+            "version" => {
+                let value = lua.value_bytes(m, setting)?
+                if value.len() == 0 || value.len() > 64 { return Ok(problem("invalid component version")) }
+                for c in value { if !str.is_alnum(c) && c != b'-' && c != b'.' && c != b'+' && c != b'_' { return Ok(problem("invalid component version")) } }
+                spec.version.extend(value)
+            }
+            "deadlines" => if !deadlines(m, setting, spec)? { return Ok(false) },
+            "on_timeout" | "on_failure" => {
+                let pass = match lua.value_bytes(m, setting)? {
+                    "continue" => true,
+                    "deny" => false,
+                    _ => return Ok(problem("expected continue or deny for plugin failure behavior")),
+                }
+                if config.equal(key, "on_timeout") { spec.on_timeout = pass } else { spec.on_failure = pass }
+            }
+            "restart" => {
+                spec.restart = match lua.value_bytes(m, setting)? {
+                    "never" => Restart.Never,
+                    "on-failure" => Restart.OnFailure,
+                    "always" => Restart.Always,
+                    _ => return Ok(problem("restart must be never, on-failure or always")),
+                }
+            }
+            "restart_ms" | "restart_max_ms" | "restart_reset_ms" | "timeout_ms" | "memory_limit_mb" => {
+                let n = match setting { lua.HostValue.Integer(n) => n, _ => return Ok(problem("component limit must be an integer")) }
+                if n < 1 || n > 600000 { return Ok(problem("invalid component limit")) }
+                match key {
+                    "restart_ms" => { spec.initial = n as u32 }
+                    "restart_max_ms" => { spec.maximum = n as u32 }
+                    "restart_reset_ms" => { spec.reset = n as u32 }
+                    "timeout_ms" => {
+                        if n > 30000 { return Ok(problem("component timeout cannot exceed 30 seconds")) }
+                        spec.timeout = n as u32
+                    }
+                    _ => {
+                        if n < 4 || n > 4096 { return Ok(problem("LuaJIT memory_limit_mb must be 4 through 4096")) }
+                        spec.memory_mb = n as u32
+                    }
+                }
+            }
+            "background" | "http" | "trusted" | "ffi" | "native_modules" | "jit" | "hot_reload" => {
+                let b = match setting {
+                    lua.HostValue.Bool(b) => b,
+                    _ => return Ok(problem(fmt.text(n = 128, "component {} must be a boolean", key).bytes())),
+                }
+                match key {
+                    "http" => { spec.http = b }
+                    "trusted" => { spec.trusted = b }
+                    "ffi" => { spec.ffi = b }
+                    "native_modules" => { spec.native = b }
+                    "jit" => { spec.jit = b }
+                    "hot_reload" => { spec.hot_reload = b }
+                    _ => { spec.background = b }
+                }
+            }
+            _ => return Ok(problem("unknown component option")),
         }
-        if spec.file.len() == 0 { return Ok(problem("component path is required")) }
     }
-    if spec.settings.len() == 0 { spec.settings.extend("{}") }
-    Ok(true)
+    Ok(finish_spec(spec))
 }
 
-fn known(spec: &Spec) -> bool {
-    for i in 0..COUNT {
-        let old = &LIVE[i]
-        if config.equal(&spec.name, &old.name) {
-            return spec.background == old.background && spec.http == old.http && config.equal(&spec.file, &old.file) && config.equal(&spec.settings, &old.settings) &&
-                config.equal(&spec.allow, &old.allow) && spec.size == old.size && spec.mtime == old.mtime
-        }
-    }
-    false
+fn same_code(a: &Spec, b: &Spec) -> bool {
+    for k in 0..BUDGETS { if a.budgets[k] != b.budgets[k] { return false } }
+    a.background == b.background && a.http == b.http && a.hot_reload == b.hot_reload &&
+        a.luajit == b.luajit && a.ffi == b.ffi && a.native == b.native && a.jit == b.jit &&
+        a.memory_mb == b.memory_mb && a.timeout == b.timeout && config.equal(&a.routes, &b.routes) && config.equal(&a.env, &b.env) &&
+        config.equal(&a.file, &b.file) && config.equal(&a.allow, &b.allow) &&
+        config.equal(&a.version, &b.version) && config.equal(&a.fingerprint, &b.fingerprint)
 }
 
 pub fn configure(m: &mut lua.VM, root: lua.HostValue) -> Result<bool, lua.Error> {
     let list = lua.get_field(m, root, "components")?
-    var n: usize = 0
-    if !STARTED { COUNT = 0 }
+    PLAN.clear()
+    KEPT = [false; MAX]
+    RECONFIGURE = [false; MAX]
     if !matches_nil(list) {
         var at = lua.HostValue.Nil
         while let Some((key, v)) = lua.table_next(m, list, at)? {
             at = key
-            if n == MAX { return Ok(problem("at most three Wasm components can be installed")) }
+            if PLAN.len() == LIMIT { return Ok(problem("at most 32 persistent plugins can be installed")) }
             let name = lua.value_bytes(m, key)?
             if !valid_name(name) { return Ok(problem("invalid component name")) }
-            var spec = NONE
+            DESIRED[PLAN.len()] = NONE
+            let spec = &mut DESIRED[PLAN.len()]
             spec.name.extend(name)
-            if !parse(m, v, &mut spec)? { return Ok(false) }
-            if STARTED {
-                if !known(&spec) { return Ok(problem("changing Wasm components requires a restart")) }
-            } else { LIVE[n] = spec }
-            n += 1
+            if !parse(m, v, spec)? { return Ok(false) }
+            var owner = MAX
+            if let Some(i) = config.find_component(name) {
+                if !policy.authentication_changed() && same_code(spec, &LIVE[i]) {
+                    let change = !config.equal(&spec.settings, &LIVE[i].settings)
+                    if !change || (spec.hot_reload && available(i)) {
+                        KEPT[i] = true
+                        RECONFIGURE[i] = change
+                        owner = i
+                    }
+                }
+            }
+            PLAN.push(owner)
         }
     }
-    if STARTED && n != COUNT { return Ok(problem("changing Wasm components requires a restart")) }
-    COUNT = n
+    STAGED_USED = 0
+    for j in 0..USED {
+        if KEPT[COMMANDS[j].owner] {
+            STAGED_COMMANDS[STAGED_USED] = COMMANDS[j]
+            STAGED_USED += 1
+        }
+    }
     Ok(true)
 }
 
@@ -177,6 +362,13 @@ struct Command {
 const EMPTY_COMMAND: Command = Command { owner: MAX, name: [], canonical: [], info: config.OPEN_COMMAND }
 static var COMMANDS: [Command; config.MAX_COMMANDS] = [EMPTY_COMMAND; config.MAX_COMMANDS]
 static var USED: usize = 0
+static var STAGED_COMMANDS: [Command; config.MAX_COMMANDS] = [EMPTY_COMMAND; config.MAX_COMMANDS]
+static var STAGED_USED: usize = 0
+
+fn staged_command(name: &[u8]) -> bool {
+    for j in 0..STAGED_USED { if str.eq_ignore_case(name, &STAGED_COMMANDS[j].name) { return true } }
+    false
+}
 
 fn command(name: &[u8]) -> Option<usize> {
     for j in 0..USED { if str.eq_ignore_case(name, &COMMANDS[j].name) { return Some(j) } }
@@ -199,16 +391,16 @@ fn verify_command(name: &[u8], c: &Command) -> bool {
 }
 
 fn register(name: &[u8], c: &Command) -> bool {
-    if START { return verify_command(name, c) }
-    if USED == config.MAX_COMMANDS || !valid_name(name) || config.reserved(name) || command(name).is_some() { return false }
-    COMMANDS[USED] = c
-    COMMANDS[USED].name.extend(name)
-    USED += 1
+    if PUBLISHED[c.owner] { return verify_command(name, c) }
+    if STAGED_USED == config.MAX_COMMANDS || !valid_name(name) || config.reserved(name) || staged_command(name) { return false }
+    STAGED_COMMANDS[STAGED_USED] = c
+    STAGED_COMMANDS[STAGED_USED].name.extend(name)
+    STAGED_USED += 1
     true
 }
 
 fn read_commands(i: usize, f: &ipc.Frame, r: &mut ipc.Reader) -> bool {
-    if START { VERIFIED = [false; config.MAX_COMMANDS] }
+    if PUBLISHED[i] { VERIFIED = [false; config.MAX_COMMANDS] }
     let n = ipc.byte(f, r) as usize
     for _k in 0..n {
         let name = ipc.read(f, r)
@@ -242,18 +434,18 @@ fn read_commands(i: usize, f: &ipc.Frame, r: &mut ipc.Reader) -> bool {
         if aliases > 16 { return false }
         for _a in 0..aliases { if !register(ipc.read(f, r), &c) { return false } }
     }
-    if START {
+    if PUBLISHED[i] {
         for k in 0..USED { if COMMANDS[k].owner == i && !VERIFIED[k] { return false } }
     }
     ipc.done(f, r)
 }
 
 pub fn compatible(names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
-    if USED + names.len() > config.MAX_COMMANDS || COUNT + plugins.len() > config.MAX_PLUGINS { return problem("too many commands or plugins") }
-    for name in names { if command(&name).is_some() { return problem("duplicate Lua and Wasm command") } }
+    if STAGED_USED + names.len() > config.MAX_COMMANDS || PLAN.len() + plugins.len() > config.MAX_PLUGINS { return problem("too many commands or plugins") }
+    for name in names { if staged_command(&name) { return problem("duplicate Lua and Wasm command") } }
     for name in plugins {
-        for j in 0..COUNT {
-            if str.eq_ignore_case(&name, &LIVE[j].name) { return problem("duplicate Lua and Wasm plugin name") }
+        for j in 0..PLAN.len() {
+            if str.eq_ignore_case(&name, &DESIRED[j].name) { return problem("duplicate Lua and Wasm plugin name") }
         }
     }
     true
@@ -261,10 +453,10 @@ pub fn compatible(names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
 
 pub fn check_http(routes: &[[u8; ..32]]) -> bool {
     var count = routes.len()
-    for i in 0..COUNT {
-        if LIVE[i].http { count += 1 }
+    for i in 0..PLAN.len() {
+        if DESIRED[i].http { count += 1 }
         for name in routes {
-            if config.equal(&name, &LIVE[i].name) { return problem("Lua HTTP route conflicts with component name") }
+            if config.equal(&name, &DESIRED[i].name) { return problem("Lua HTTP route conflicts with component name") }
         }
     }
     if count > config.MAX_HTTP { return problem("too many HTTP extensions") }
@@ -272,8 +464,7 @@ pub fn check_http(routes: &[[u8; ..32]]) -> bool {
 }
 
 pub fn augment() {
-    config.NCOMPONENTS = COUNT
-    for i in 0..COUNT {
+    for i in &ORDER {
         config.COMPONENTS[i].name = LIVE[i].name
         config.COMPONENTS[i].background = LIVE[i].background
         if LIVE[i].http { config.HTTP.push(LIVE[i].name) }
@@ -298,3 +489,5 @@ pub fn augment() {
     config.ON_TRANSFER = config.ON_TRANSFER || enabled(ipc.TRANSFER)
     config.ON_SWITCH = config.ON_SWITCH || enabled(ipc.SWITCH)
 }
+
+pub fn configured() -> bool { PLAN.len() != 0 }

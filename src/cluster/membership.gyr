@@ -4,7 +4,8 @@
 use bus
 use bytes
 use config
-use fmt
+use control
+use logger
 use os.clock
 use players
 use raft
@@ -15,6 +16,9 @@ const IDLE: Edit = Edit { term: 0, index: 0, voters: 0, retiring: 0, data: [] }
 static var EDIT: Edit = IDLE
 static var CAMPAIGN_TERM: u64 = 0
 static var HANDOFF_AFTER: u64 = 0
+struct Succession { target: usize, term: u64, until: u64, sealed: bool, sent: bool }
+const NO_SUCCESSOR: Succession = Succession { target: 0, term: 0, until: 0, sealed: false, sent: false }
+static var SUCCESSOR: Succession = NO_SUCCESSOR
 
 fn slot_id(name: &[u8]) -> usize {
     if equal_bytes(name, &LIVE.name) { return LIVE.id }
@@ -28,22 +32,46 @@ fn fresh(id: usize) -> bool {
     LINKS[i].inbound && LINKS[i].outbound && HEARD[i] != 0 && clock.monotonic_us() - HEARD[i] < LEASE_US
 }
 
-fn caught_up(id: usize) -> bool { fresh(id) && MATCHED[id] == LAST_LOG }
+fn caught_up(id: usize) -> bool { NEED_IMAGE[id] == 0 && fresh(id) && MATCHED[id] == LAST_LOG }
 
 fn pass_leadership(id: usize) -> bool {
-    if id == LIVE.id || !allocated(id) || !voter(id) || witness(id) || !caught_up(id) { return false }
-    var data: [u8; 8] = [0; 8]
-    bytes.set_u64be(&mut data, 0, TERM)
-    bus.send_action(route_index(id), "campaign", "", &data)
+    if id == LIVE.id || !allocated(id) || !voter(id) || witness(id) || !fresh(id) || NEED_IMAGE[id] != 0 { return false }
+    if SUCCESSOR.target != 0 { return SUCCESSOR.target == id }
+    SUCCESSOR = Succession {
+        target: id, term: TERM, until: clock.monotonic_us() + LEASE_US, sealed: false, sent: false,
+    }
+    true
 }
 
 fn choose_successor() -> bool {
+    for id in 1..ALLOCATED + 1 { if caught_up(id) && pass_leadership(id) { return true } }
     for id in 1..ALLOCATED + 1 { if pass_leadership(id) { return true } }
     false
 }
 
+// A leadership request can itself append an audit record. Admit that
+// batch before pausing proposals, then wait for the candidate to have
+// the complete committed log. Otherwise the campaign can race the last
+// append and the other voters will refuse a stale candidate. Heartbeats,
+// replication and lease fencing continue during the bounded pause.
+fn advance_succession() {
+    let id = SUCCESSOR.target
+    if id == 0 { return }
+    if SUCCESSOR.term != TERM || LEADER != LIVE.id || clock.monotonic_us() >= SUCCESSOR.until ||
+        JOINT || !allocated(id) || !voter(id) || witness(id) {
+        SUCCESSOR = NO_SUCCESSOR
+        return
+    }
+    if SUCCESSOR.sent || (!SUCCESSOR.sealed && STAGE_COUNT != 0) { return }
+    SUCCESSOR.sealed = true
+    if APPLIED != LAST_LOG || !caught_up(id) || !recent_quorum() { return }
+    var data: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut data, 0, TERM)
+    SUCCESSOR.sent = bus.send_action(route_index(id), "campaign", "", &data)
+}
+
 fn receive_handoff(peer: usize, data: &[u8]) -> bool {
-    if data.len() != 8 || LIVE.members[peer].id != LEADER || !allocated(LIVE.id) ||
+    if control.DRAINING || data.len() != 8 || LIVE.members[peer].id != LEADER || !allocated(LIVE.id) ||
         bytes.get_u64be(data, 0) != TERM || !voter(LIVE.id) || is_witness() || JOINT { return false }
     CAMPAIGN_TERM = TERM
     true
@@ -53,7 +81,7 @@ fn writable_roster() -> bool {
     recent_quorum() && !changing_membership() && LEAVING == 0
 }
 
-fn changing_membership() -> bool { JOINT || EDIT.term != 0 }
+fn changing_membership() -> bool { JOINT || EDIT.term != 0 || SUCCESSOR.target != 0 }
 
 fn membership_action(op: &[u8]) -> bool {
     equal_bytes(op, "add") || equal_bytes(op, "remove") || equal_bytes(op, "promote") ||
@@ -99,16 +127,16 @@ fn change_membership(line: &[u8], actor: usize) -> bool {
     if equal_bytes(op, "add") {
         let (address, flag) = str.split_once(value, b' ').unwrap_or((value, ""))
         let observer = equal_bytes(flag, "--witness")
-        if id != 0 || ALLOCATED == SLOTS || address.len() == 0 || address.len() > 255 ||
+        if id != 0 || used_name(name) || next_slot(0) == 0 || address.len() == 0 || address.len() > 255 ||
             str.find(address, 0).is_some() || (flag.len() != 0 && !observer) { return false }
         let addr = match config.address(address) { Some(a) => a, None => return false }
         if addr.port == 0 { return false }
         for i in 1..ALLOCATED + 1 {
-            if equal_bytes(address_for(i), address) { return false }
+            if allocated(i) && equal_bytes(address_for(i), address) { return false }
         }
         entry.push(MEMBERSHIP)
         entry.push(ALLOCATE)
-        entry.push((ALLOCATED + 1) as u8)
+        entry.push(next_slot(0) as u8)
         write_peer(&mut entry, name, address, observer)
     } else if leave || equal_bytes(op, "remove") || equal_bytes(op, "replace") {
         let replace = equal_bytes(op, "replace")
@@ -120,8 +148,8 @@ fn change_membership(line: &[u8], actor: usize) -> bool {
         entry.push(id as u8)
         if replace {
             let (new_name, flag) = match str.split_once(value, b' ') { Some(pair) => pair, None => return false }
-            if !equal_bytes(flag, "--fenced") || ALLOCATED == SLOTS ||
-                !bus.valid_name(new_name) || slot_id(new_name) != 0 { return false }
+            if !equal_bytes(flag, "--fenced") || next_slot(id) == 0 ||
+                !bus.valid_name(new_name) || used_name(new_name) || slot_id(new_name) != 0 { return false }
             write_peer(&mut entry, new_name, address_for(id), witness(id))
         }
     } else {
@@ -170,7 +198,7 @@ fn submit_membership(node: &mut raft.Node) {
     match proposed {
         Ok(index) => { EDIT.index = index }
         Err(_) => {
-            fmt.eprintln("rift: membership change could not be proposed, verify roles and replication lag")
+            logger.warn("membership change could not be proposed, verify roles and replication lag")
             EDIT = IDLE
         }
     }
@@ -188,8 +216,11 @@ fn membership_progress(node: &raft.Node) {
             EDIT.index = 0
         } else { EDIT = IDLE }
     }
+    if LEADER == LIVE.id {
+        for id in 1..ALLOCATED + 1 { MATCHED[id] = raft.matched(node, id) }
+    }
+    advance_succession()
     if LEADER != LIVE.id { return }
-    for id in 1..ALLOCATED + 1 { MATCHED[id] = raft.matched(node, id) }
     // A witness may contain the only up-to-date log. Let it win when
     // necessary, then hand the term off after a full voter catches up.
     if !is_witness() || !writable_roster() || clock.monotonic_us() < HANDOFF_AFTER { return }

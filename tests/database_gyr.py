@@ -163,6 +163,19 @@ def check_directory(owner, root, backend):
         owner.check()
         with owner.running():
             assert owner.request("directory Alicia")["player"]["language"] == "de-DE"
+            private = cloned.replace("shutdown_timeout_ms=1000,", "shutdown_timeout_ms=1000,players={record_ip=false},")
+            owner.path.write_text(private)
+            owner.request("reload")
+            with closing(owner.player("Alicia")) as player:
+                assert player.where() == "lobby"
+                row = owner.request("directory Alicia")["player"]
+                assert row["last_ip"] == "" and row["language"] == "de-DE"
+        with owner.running():
+            row = owner.request("directory Alicia")["player"]
+            assert row["last_ip"] == "" and row["first_seen"] == alice["first_seen"]
+        owner.path.write_text(private.replace("record_ip=false", "record_ip=1"))
+        owner.check(valid=False)
+        owner.path.write_text(private)
         with closing(sqlite3.connect(image)) as db:
             db.execute("UPDATE rift_state SET payload='AAE=' WHERE slot=5")
             db.commit()

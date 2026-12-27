@@ -1,0 +1,119 @@
+// Retention and explicit deletion share one collector. Compute the exact
+// reference sets before removing anything. A damaged or incomplete catalog
+// cannot authorize deleting an object used by a surviving snapshot.
+use crypto.sha256
+use hal.host.Errno
+use hal.timer
+use mem
+use os.file
+use os.sys
+use s3
+use str
+
+const REF_ROWS: usize = 4096
+
+fn ref_row(digest: &[u8; 32]) -> usize { digest[0] as usize * 16 + (digest[1] >> 4) as usize }
+
+fn referenced(index: &mem.Rows<[u8; 32]>, digest: &[u8; 32]) -> bool {
+    for existing in mem.row(index, ref_row(digest)) {
+        if str.eq(&existing, digest) { return true }
+    }
+    false
+}
+
+fn reference(index: &mut mem.Rows<[u8; 32]>, digest: [u8; 32]) -> Result<(), Errno> {
+    if referenced(index, &digest) { return Ok(()) }
+    let id = ref_row(&digest)
+    var row = mem.empty<[u8; 32]>()
+    mem.swap_row(index, id, &mut row)
+    let result = mem.try_push(&mut row, digest)
+    mem.swap_row(index, id, &mut row)
+    let _ = mem.release(row)
+    result
+}
+
+async fn read_references(i: usize, id: u64, archive: &mut file.File, index: &mut mem.Rows<[u8; 32]>) -> Result<(), Errno> {
+    var hash = sha256.new()
+    let meta = begin_manifest(i, id, archive, &mut hash)?
+    var remaining = meta
+    for j in 0..meta.entries as usize {
+        let item = read_entry(archive, &mut hash, &mut remaining)?
+        if item.kind != 1 { reference(index, item.digest)? }
+        if j % 128 == 127 { await timer.after(1.ms()) }
+        if CLOSING { return Err(STOPPED) }
+    }
+    end_manifest(archive, &mut hash, &meta, &remaining)
+}
+
+async fn index_objects(i: usize, id: u64, remote: bool, index: &mut mem.Rows<[u8; 32]>) -> Result<(), Errno> {
+    if remote {
+        let _ = repository(i, true)?
+        var tmp: [u8; ..1024] = []
+        var archive = make_archive(i, &mut tmp)?
+        var result = await download_archive(i, id, &mut archive)
+        if result.is_ok() { result = await read_references(i, id, &mut archive, index) }
+        let _ = file.close(archive)
+        let _ = file.remove(&tmp)
+        return result
+    }
+    var archive = regular(&archive_path(i, id), sys.O_RDONLY)?
+    let result = await read_references(i, id, &mut archive, index)
+    let _ = file.close(archive)
+    result
+}
+
+fn expired(pos: usize, id: u64, forget: bool, which: u64) -> bool {
+    if forget { return which == 0 || id == which }
+    pos >= BACKUP.keep
+}
+
+async fn delete_expired(i: usize, ids: &[u64], remote: bool, forget: bool, which: u64,
+    keep: &mut mem.Rows<[u8; 32]>, drop: &mut mem.Rows<[u8; 32]>) -> Result<(), Errno> {
+    for _ in 0..REF_ROWS { mem.add_row(keep)?; mem.add_row(drop)? }
+    for j, id in ids {
+        if expired(j, id, forget, which) {
+            (await index_objects(i, id, remote, drop))?
+        } else {
+            (await index_objects(i, id, remote, keep))?
+        }
+    }
+    for j, id in ids {
+        if !expired(j, id, forget, which) { continue }
+        if CLOSING { return Err(STOPPED) }
+        if remote {
+            let key = s3.key_of(&object_prefix(i), id)
+            if let Err(e) = await s3.remove(&S3, &key) { return Err(cloud_error(i, "S3 manifest deletion failed", e)) }
+        } else { file.remove(&archive_path(i, id))? }
+    }
+    for j in 0..REF_ROWS {
+        for k in 0..mem.row(drop, j).len() {
+            if CLOSING { return Err(STOPPED) }
+            let digest = mem.row(drop, j)[k]
+            if referenced(keep, &digest) { continue }
+            if remote {
+                let key = cloud_object(i, &digest)
+                if let Err(e) = await s3.remove(&S3, &key) { return Err(cloud_error(i, "S3 object deletion failed", e)) }
+            } else {
+                let target = object_name(i, &digest)?
+                if !absent(&target) && file.lstat(&target)?.kind == file.Kind.File { file.remove(&target)? }
+            }
+        }
+        if j % 256 == 255 { await timer.after(1.ms()) }
+    }
+    Ok(())
+}
+
+async fn collect_objects(i: usize, ids: &[u64], remote: bool, forget: bool, which: u64) -> Result<bool, Errno> {
+    var removing = false
+    for j, id in ids {
+        if expired(j, id, forget, which) { removing = true; break }
+    }
+    if !removing { return Ok(false) }
+    var keep = mem.rows<[u8; 32]>()
+    var drop = mem.rows<[u8; 32]>()
+    let changed = await delete_expired(i, ids, remote, forget, which, &mut keep, &mut drop)
+    let _ = mem.release_rows(drop)
+    let _ = mem.release_rows(keep)
+    changed?
+    Ok(true)
+}

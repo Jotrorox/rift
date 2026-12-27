@@ -1,0 +1,54 @@
+// Notify after application on this replica. A local status query is the
+// authoritative view for subscribers that reconnect or miss an event.
+use config
+use fmt
+
+static var REPORTED_LEADER: usize = 0
+static var REPORTED_TERM: u64 = 0
+static var REPORTED_VOTERS: u32 = 0
+static var REPORTED_MEMBERS: usize = 0
+static var REPORTED_RETIRED: u32 = 0
+
+fn peer_event(kind: &[u8], id: usize, incarnation: u64) {
+    var out: [u8; >..] = []
+    fmt.push(&mut out, "{{\"event\":\"{}\",\"name\":", kind)
+    quoted(&mut out, label(id))
+    if incarnation != 0 { fmt.push(&mut out, ",\"incarnation\":{}", incarnation) }
+    out.push(b'}')
+    config.emit_event("cluster", &out)
+}
+
+fn membership_list(out: &mut [u8; >..], voters: bool) {
+    var comma = false
+    for id in 1..ALLOCATED + 1 {
+        if !allocated(id) || voter(id) != voters { continue }
+        if comma { out.push(b',') }
+        comma = true
+        quoted(out, label(id))
+    }
+}
+
+fn report_cluster() {
+    if LEADER != REPORTED_LEADER || TERM != REPORTED_TERM {
+        REPORTED_LEADER = LEADER
+        REPORTED_TERM = TERM
+        var leader: [u8; >..] = []
+        fmt.push(&mut leader, "{{\"event\":\"leader\",\"term\":{},\"leader\":", TERM)
+        quoted(&mut leader, label(LEADER))
+        leader.extend(",\"peer\":")
+        quoted(&mut leader, &LIVE.name)
+        leader.push(b'}')
+        config.emit_event("cluster", &leader)
+    }
+    if VOTERS == REPORTED_VOTERS && LEDGER.len() == REPORTED_MEMBERS && RETIRED == REPORTED_RETIRED { return }
+    REPORTED_VOTERS = VOTERS
+    REPORTED_MEMBERS = LEDGER.len()
+    REPORTED_RETIRED = RETIRED
+    var out: [u8; >..] = []
+    out.extend("{\"event\":\"membership\",\"voters\":[")
+    membership_list(&mut out, true)
+    out.extend("],\"learners\":[")
+    membership_list(&mut out, false)
+    out.extend("]}")
+    config.emit_event("cluster", &out)
+}

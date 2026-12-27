@@ -1,0 +1,288 @@
+// Lua subject handles contain names, never pointers into a replaceable
+// permission bank. Resolve every call against the currently committed store
+// and derive the authority from the callback, even for cached handles.
+use config
+use encoding.json
+use fmt
+use lua
+use lua.HostValue
+use os.clock
+use permissions
+use presentation
+
+const PERM_USER_OBJECT: u32 = 61
+const PERM_GROUP_OBJECT: u32 = 62
+const SET_NODE: u32 = 63
+const UNSET_NODE: u32 = 64
+const ADD_PARENT: u32 = 65
+const REMOVE_PARENT: u32 = 66
+const SET_PREFIX: u32 = 67
+const SET_SUFFIX: u32 = 68
+const UNSET_PREFIX: u32 = 69
+const UNSET_SUFFIX: u32 = 70
+const SET_META: u32 = 71
+const UNSET_META: u32 = 72
+const CLEAR_SUBJECT: u32 = 73
+const OWN_NODES: u32 = 74
+const SET_PRIMARY: u32 = 75
+const CREATE_GROUP: u32 = 76
+const GROUP_EXISTS: u32 = 77
+const SET_WEIGHT: u32 = 78
+const SET_DISPLAY: u32 = 79
+const DELETE_GROUP: u32 = 80
+const SET_TRACK: u32 = 81
+const PROMOTE: u32 = 82
+const DEMOTE: u32 = 83
+const TRACK_GROUPS: u32 = 84
+const PERM_LAST_METHOD: u32 = TRACK_GROUPS
+
+fn subject_handle(m: &mut lua.VM, id: HostValue, player: bool) -> Result<HostValue, lua.Error> {
+    if !permissions.valid_lua_subject(lua.value_bytes(m, id)?, player) { return Err(error("invalid permission subject")) }
+    let h = lua.new_table(m)?
+    lua.set_field(m, h, "id", id)?
+    put(m, h, "kind", if player { "user" } else { "group" })?
+    native(m, h, "set", SET_NODE)?
+    native(m, h, "unset", UNSET_NODE)?
+    native(m, h, "add_parent", ADD_PARENT)?
+    native(m, h, "remove_parent", REMOVE_PARENT)?
+    native(m, h, "set_prefix", SET_PREFIX)?
+    native(m, h, "set_suffix", SET_SUFFIX)?
+    native(m, h, "unset_prefix", UNSET_PREFIX)?
+    native(m, h, "unset_suffix", UNSET_SUFFIX)?
+    native(m, h, "set_meta", SET_META)?
+    native(m, h, "unset_meta", UNSET_META)?
+    native(m, h, "clear", CLEAR_SUBJECT)?
+    native(m, h, "nodes", OWN_NODES)?
+    if player { native(m, h, "set_primary_group", SET_PRIMARY)? } else {
+        native(m, h, "create", CREATE_GROUP)?
+        native(m, h, "exists", GROUP_EXISTS)?
+        native(m, h, "set_weight", SET_WEIGHT)?
+        native(m, h, "set_display_name", SET_DISPLAY)?
+        native(m, h, "delete", DELETE_GROUP)?
+    }
+    Ok(h)
+}
+
+fn object_read(m: &mut lua.VM, kind: permissions.LuaReport, id: HostValue) -> Result<HostValue, lua.Error> {
+    var data: [u8; >..] = []
+    let value = match permissions.lua_report(kind, lua.value_bytes(m, id)?, "", &mut data) {
+        Some(doc) => doc,
+        None => return Ok(HostValue.Nil),
+    }
+    presentation.as_lua(m, value, 0)
+}
+
+fn track_handle(m: &mut lua.VM, id: HostValue, create: bool) -> Result<HostValue, lua.Error> {
+    if !permissions.valid_lua_subject(lua.value_bytes(m, id)?, false) { return Err(error("invalid permission track")) }
+    let names = object_read(m, permissions.LuaReport.Track, id)?
+    if is_nil(names) && !create { return Ok(HostValue.Nil) }
+    let h = if is_nil(names) { lua.new_table(m)? } else { names }
+    lua.set_field(m, h, "id", id)?
+    put(m, h, "kind", "track")?
+    native(m, h, "set", SET_TRACK)?
+    native(m, h, "promote", PROMOTE)?
+    native(m, h, "demote", DEMOTE)?
+    native(m, h, "groups", TRACK_GROUPS)?
+    Ok(h)
+}
+
+// The typed writer is shared by HTTP, messaging and Lua. No other request
+// can use this parser until the synchronous apply and reply conversion finish.
+static var EDIT_TAPE: [json.Node; 8192] = [json.NODE; 8192]
+
+fn submit_permission(m: &mut lua.VM, who: &PermissionActor, document: &[u8]) -> Result<HostValue, lua.Error> {
+    let request = match json.parse(document, &mut EDIT_TAPE) {
+        Ok(v) => v,
+        Err(_) => return Err(error("invalid or oversized permission change")),
+    }
+    if json.has(request, "actor") || json.has(request, "actor_uuid") || json.has(request, "dry_run") {
+        return Err(error("Lua permission changes accept only change and reason"))
+    }
+    var reply: [u8; >..] = []
+    if permissions.apply(request, &who.actor, &who.server, &who.audit, false, 4096, &mut reply) != 200 {
+        return Err(error(&reply))
+    }
+    let doc = match json.parse(&reply, &mut EDIT_TAPE) { Ok(v) => v, Err(_) => return Err(error("invalid permission result")) }
+    presentation.as_lua(m, doc, 0)
+}
+
+fn edit_value(m: &mut lua.VM, data: &mut [u8; >..], value: HostValue) -> Result<(), lua.Error> {
+    var bytes: [u8; >..] = []
+    if !presentation.to_json(m, value, &mut bytes)? { return Err(error("invalid permission argument")) }
+    data.extend(&bytes)
+    Ok(())
+}
+
+fn edit_field(m: &mut lua.VM, data: &mut [u8; >..], field: &[u8], value: HostValue) -> Result<(), lua.Error> {
+    data.extend(",\"")
+    data.extend(field)
+    data.extend("\":")
+    edit_value(m, data, value)
+}
+
+fn edit_options(m: &mut lua.VM, data: &mut [u8; >..], options: HostValue, allow_bare: bool, temporary: bool) -> Result<HostValue, lua.Error> {
+    if is_nil(options) { return Ok(HostValue.Nil) }
+    if !is_table(m, options) { return Err(error("expected a permission options table")) }
+    let reason = lua.get_field(m, options, "reason")?
+    let at = lua.get_field(m, options, "expires_at")?
+    let duration = lua.get_field(m, options, "expires_in")?
+    let contexts = lua.get_field(m, options, "contexts")?
+    if allow_bare && is_nil(reason) && is_nil(at) && is_nil(duration) && is_nil(contexts) {
+        edit_field(m, data, "contexts", options)?
+        return Ok(HostValue.Nil)
+    }
+    var cursor = HostValue.Nil
+    while let Some((key, _)) = lua.table_next(m, options, cursor)? {
+        cursor = key
+        let name = lua.value_bytes(m, key)?
+        if !config.equal(name, "reason") && !config.equal(name, "contexts") &&
+            !config.equal(name, "expires_in") && !config.equal(name, "expires_at") {
+            return Err(error("unknown permission write option"))
+        }
+    }
+    if !is_nil(contexts) { edit_field(m, data, "contexts", contexts)? }
+    if !is_nil(at) || !is_nil(duration) {
+        if !temporary || (!is_nil(at) && !is_nil(duration)) { return Err(error("unexpected or conflicting expiry")) }
+        if !is_nil(at) { edit_field(m, data, "expires_at", at)? } else {
+            let sec = match duration { HostValue.Integer(n) => n, _ => 0 }
+            if sec <= 0 { return Err(error("expires_in must be positive seconds")) }
+            let now = clock.realtime_ns() / 1000000000
+            fmt.push(data, ",\"expires_at\":{}", now + sec as u64)
+        }
+    }
+    Ok(reason)
+}
+
+fn node_method(m: &mut lua.VM, data: &mut [u8; >..], req: lua.Request, player: bool, id: HostValue) -> Result<HostValue, lua.Error> {
+    let op = req.id
+    let clear = op == CLEAR_SUBJECT
+    let unset = op == UNSET_NODE || op == REMOVE_PARENT || op == UNSET_PREFIX || op == UNSET_SUFFIX || op == UNSET_META
+    let needed: usize = if clear { 1 } else if unset || op == ADD_PARENT { 2 } else { 3 }
+    if req.count < needed || req.count > needed + 1 { return Err(error("invalid permission node arguments")) }
+    let options = if req.count > needed { lua.arg_value(m, needed)? } else { HostValue.Nil }
+    data.extend(if clear { "\"clear_subject\"" } else if unset { "\"unset_node\"" } else { "\"set_node\"" })
+    data.extend(if player { ",\"subject\":{\"user\":" } else { ",\"subject\":{\"group\":" })
+    edit_value(m, data, id)?
+    data.push(b'}')
+    if clear { return edit_options(m, data, options, true, false) }
+    let kind = match op {
+        SET_NODE | UNSET_NODE => "permission",
+        ADD_PARENT | REMOVE_PARENT => "inherit",
+        SET_PREFIX | UNSET_PREFIX => "prefix",
+        SET_SUFFIX | UNSET_SUFFIX => "suffix",
+        _ => "meta",
+    }
+    let key = lua.arg_value(m, 1)?
+    let decoration = op == SET_PREFIX || op == UNSET_PREFIX || op == SET_SUFFIX || op == UNSET_SUFFIX
+    if unset {
+        fmt.push(data, ",\"kind\":\"{}\"", kind)
+        if decoration {
+            let priority = match key { HostValue.Integer(i) => i, _ => return Err(error("expected an integer priority")) }
+            fmt.push(data, ",\"key\":\"{}\"", priority)
+        } else { edit_field(m, data, "key", key)? }
+        return edit_options(m, data, options, true, false)
+    }
+    fmt.push(data, ",\"node\":{{\"kind\":\"{}\"", kind)
+    if op == ADD_PARENT {
+        edit_field(m, data, "group", key)?
+        data.extend(",\"value\":true")
+    } else {
+        edit_field(m, data, if decoration { "priority" } else { "key" }, key)?
+        let value = lua.arg_value(m, 2)?
+        if op == SET_META && !is_nil(value) {
+            if let HostValue.Integer(n) = value {
+                fmt.push(data, ",\"value\":\"{}\"", n)
+            } else { edit_field(m, data, "value", value)? }
+        } else { edit_field(m, data, if decoration { "text" } else { "value" }, value)? }
+    }
+    let reason = edit_options(m, data, options, false, true)?
+    data.push(b'}')
+    Ok(reason)
+}
+
+fn directory_method(m: &mut lua.VM, data: &mut [u8; >..], req: lua.Request, id: HostValue) -> Result<HostValue, lua.Error> {
+    let op = req.id
+    if (op == DELETE_GROUP && req.count != 1) || (op == CREATE_GROUP && req.count > 2) ||
+        (op != DELETE_GROUP && op != CREATE_GROUP && op != PROMOTE && op != DEMOTE && req.count != 2) ||
+        ((op == PROMOTE || op == DEMOTE) && (req.count < 2 || req.count > 3)) {
+        return Err(error("invalid permission method arguments"))
+    }
+    let value = if req.count > 1 { lua.arg_value(m, 1)? } else { HostValue.Nil }
+    match op {
+        SET_PRIMARY => {
+            data.extend("\"set_primary_group\"")
+            edit_field(m, data, "user", id)?
+            edit_field(m, data, "group", value)?
+        }
+        CREATE_GROUP | DELETE_GROUP => {
+            data.extend(if op == CREATE_GROUP { "\"create_group\"" } else { "\"delete_group\"" })
+            edit_field(m, data, "name", id)?
+            if !is_nil(value) {
+                if !is_table(m, value) { return Err(error("expected a group definition")) }
+                var k = HostValue.Nil
+                while let Some((key, item)) = lua.table_next(m, value, k)? {
+                    k = key
+                    let field = lua.value_bytes(m, key)?
+                    if !config.equal(field, "weight") && !config.equal(field, "display_name") {
+                        return Err(error("expected weight or display_name"))
+                    }
+                    edit_field(m, data, field, item)?
+                }
+            }
+        }
+        SET_WEIGHT | SET_DISPLAY => {
+            data.extend(if op == SET_WEIGHT { "\"set_weight\"" } else { "\"set_display_name\"" })
+            edit_field(m, data, "group", id)?
+            edit_field(m, data, if op == SET_WEIGHT { "weight" } else { "display_name" }, value)?
+        }
+        SET_TRACK => {
+            data.extend("\"set_track\"")
+            edit_field(m, data, "name", id)?
+            if is_table(m, value) && lua.table_next(m, value, HostValue.Nil)?.is_none() {
+                data.extend(",\"groups\":[]")
+            } else { edit_field(m, data, "groups", value)? }
+        }
+        PROMOTE | DEMOTE => {
+            data.extend(if op == PROMOTE { "\"promote\"" } else { "\"demote\"" })
+            edit_field(m, data, "track", id)?
+            edit_field(m, data, "user", value)?
+            if req.count == 3 { return edit_options(m, data, lua.arg_value(m, 2)?, true, false) }
+        }
+        _ => return Err(error("unknown permission method")),
+    }
+    Ok(HostValue.Nil)
+}
+
+fn permission_method(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request) -> Result<HostValue, lua.Error> {
+    if req.count == 0 { return Err(error("missing permission subject")) }
+    let h = lua.arg_value(m, 0)?
+    if req.id == PERM_USER_OBJECT || req.id == PERM_GROUP_OBJECT {
+        if req.count != 1 { return Err(error("expected one permission subject")) }
+        return subject_handle(m, h, req.id == PERM_USER_OBJECT)
+    }
+    if !is_table(m, h) { return Err(error("call permission methods with a subject")) }
+    let id = lua.get_field(m, h, "id")?
+    let label = lua.get_field(m, h, "kind")?
+    let kind = lua.value_bytes(m, label)?
+    let player = config.equal(kind, "user")
+    let track = config.equal(kind, "track")
+    if (!player && !track && !config.equal(kind, "group")) || (track != (req.id >= SET_TRACK)) ||
+        (req.id == SET_PRIMARY && !player) || (player && req.id >= CREATE_GROUP) { return Err(error("wrong permission subject kind")) }
+    if !permissions.valid_lua_subject(lua.value_bytes(m, id)?, player) { return Err(error("invalid permission subject")) }
+    if req.id == GROUP_EXISTS || req.id == OWN_NODES || req.id == TRACK_GROUPS {
+        if req.count != 1 { return Err(error("unexpected permission query arguments")) }
+        if req.id == GROUP_EXISTS { return Ok(HostValue.Bool(permissions.has_group(lua.value_bytes(m, id)?))) }
+        let query = if track { permissions.LuaReport.Track } else if player { permissions.LuaReport.UserNodes } else { permissions.LuaReport.GroupNodes }
+        return object_read(m, query, id)
+    }
+    let who = permission_actor(rt)?
+    var body: [u8; >..] = []
+    body.extend("{\"change\":{\"op\":")
+    let reason = if req.id <= CLEAR_SUBJECT { node_method(m, &mut body, req, player, id)? } else {
+        directory_method(m, &mut body, req, id)?
+    }
+    body.push(b'}')
+    if !is_nil(reason) { edit_field(m, &mut body, "reason", reason)? }
+    body.push(b'}')
+    submit_permission(m, &who, &body)
+}

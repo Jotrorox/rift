@@ -12,17 +12,20 @@
     ["metrics", "Metrics", "read", "M3 4v16h18 M7 15l4-6 4 3 5-7 M15 5h5v5"],
     ["servers", "Managed servers", "read servers", "M3 3h18v7H3z M3 14h18v7H3z M7 6.5h2 M7 17.5h2"],
     ["console", "Console", "logs console", "M3 4h18v16H3z M7 9l3 3-3 3 M13 15h4"],
+    ["files", "Files", "files", "M3 5h7l2 3h9v12H3z M3 11h18"],
     ["backups", "Backups", "backups", "M3 4h18v5H3z M5 9v11h14V9 M10 13h4"],
-    ["plugins", "Plugins", "read plugins execute", "M4 13V5h7v3a2 2 0 0 0 4 0V5h5v6h-2a2 2 0 0 0 0 4h2v5H4z"],
+    ["plugins", "Plugins", "read plugins execute logs", "M4 13V5h7v3a2 2 0 0 0 4 0V5h5v6h-2a2 2 0 0 0 0 4h2v5H4z"],
     ["perms", "Permissions", "perms", "M12 2l8 3v6c0 5-5 9-8 11-3-2-8-6-8-11V5z M8 12l3 3 5-6"],
     ["bus", "Messages", "bus", "M3 4h18v13H9l-5 4v-4H3z M7 9h10 M7 13h6"],
     ["cluster", "Cluster", "cluster", "M9 3h6v5H9z M3 16h6v5H3z M15 16h6v5h-6z M6 16v-4h12v4 M12 8v4"],
+    ["definitions", "Definitions", "config", "M4 3h16v18H4z M4 9h16 M10 9v12 M14 13h3 M14 17h3"],
     ["config", "Configuration", "config", "M8 6l-6 6 6 6 M16 6l6 6-6 6 M14 3l-4 18"],
     ["directory", "Player history", "audit", "M3 4h13v6M3 4v16h8M7 8h5M7 12h3M20 16a5 5 0 1 1-10 0 5 5 0 1 1 10 0M15 13v3l2 1"],
     ["audit", "Audit log", "audit", "M5 3h14v18H5z M9 8h6 M9 12h6 M9 16h4"],
     ["actions", "Operations", "maintenance drain transfer shutdown reload", "M3 7h7 M14 7h7 M3 17h3 M10 17h11 M14 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M10 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0"],
   ];
   let token = "", grants = new Set(), current = "", serial = 0, generation = 0;
+  let scoped = false;
   let dirty = false, inFlight = false, activeServer = "", timer;
   let playerQuery = "", metricQuery = "", backupServer = "", followLogs = false, readLogs = null;
   let transitioning = false, lastResult = "", followUntil = 0;
@@ -161,6 +164,8 @@
     generation++;
     serial++;
     token = ""; grants.clear(); current = ""; dirty = false; activeServer = ""; inFlight = false;
+    scoped = false;
+    editors.reset();
     playerQuery = ""; metricQuery = ""; backupServer = ""; readLogs = null;
     followLogs = false; transitioning = false; lastResult = ""; followUntil = 0;
     if (modal.open) modal.close();
@@ -175,33 +180,37 @@
   async function request(route, method = "GET", data, revision) {
     const stamp = generation;
     const headers = {Authorization: "Bearer " + token};
-    if (data !== undefined) headers["Content-Type"] = "text/plain; charset=utf-8";
+    if (data !== undefined) headers["Content-Type"] = typeof data === "string" ? "text/plain; charset=utf-8" : "application/octet-stream";
     if (revision) headers["If-Match"] = '"' + revision + '"';
     const response = await fetch("/api/" + route, {
       method, headers, body: data, mode: "same-origin", credentials: "omit",
-      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(20000),
+      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(route.startsWith("files/") ? 125000 : 20000),
     });
-    const text = await response.text();
+    const type = response.headers.get("Content-Type") || "";
+    const binary = response.ok && type.startsWith("application/octet-stream");
+    const text = binary ? await response.blob() : await response.text();
     if (stamp !== generation) throw new DOMException("Signed out", "AbortError");
     if (response.status === 401) {
       clearSession("Check the web token and sign in again.");
       throw new DOMException("Unauthorized", "AbortError");
     }
-    const result = response.headers.get("Content-Type")?.includes("application/json") ? JSON.parse(text) : text;
-    if (!response.ok) throw Error(result.error || "Request failed (" + response.status + ").");
+    const result = type.includes("application/json") ? JSON.parse(text) : text;
+    if (!response.ok) throw Object.assign(Error(result.error || "Request failed (" + response.status + ")."), {status: response.status});
     return result;
   }
   const command = line => request("command", "POST", line);
   async function refreshAccess() {
     const access = await request("access");
     grants = new Set(access.permissions);
-    $("#operator").textContent = access.name;
+    scoped = Array.isArray(access.groups);
+    $("#operator").replaceChildren(access.name, scoped && el("small", "scope",
+      access.groups.length ? access.groups.join(", ") : "No groups") || "");
     await navigate(current || location.hash.slice(1));
   }
   async function act(line, confirm) {
     if (confirm && !await ask(confirm[0], confirm[1], confirm[2], null, true)) return;
     const reply = await command(line);
-    if (line === "shutdown") { clearSession("Rift is shutting down."); return; }
+    if (line === "shutdown" || line === "shutdown all") { clearSession("Rift is shutting down."); return; }
     // The supervisor can accept a command before its process changes state.
     // Keep checking through that gap, then return to the idle interval.
     if (["servers", "backups", "cluster"].includes(current)) followUntil = Date.now() + 10000;
@@ -210,7 +219,7 @@
     else await render();
   }
   function readNav() {
-    const allowed = pages.filter(([, , roles]) => enabled(roles));
+    const allowed = pages.filter(([id, , roles]) => enabled(roles) && !(scoped && ["plugins", "directory"].includes(id)));
     const links = allowed.map(([id, name,, shape]) => {
       const a = el("a", "", glyph(shape), name);
       a.href = "#" + id;
@@ -224,7 +233,7 @@
     $("nav").replaceChildren(...links);
     return allowed;
   }
-  async function navigate(id) {
+  async function navigate(id, select) {
     if (dirty && !await ask("Discard unsaved changes?", "Leave this page without saving your edits.", "Discard", null, true)) return;
     const allowed = readNav();
     const page = allowed.find(row => row[0] === id) || allowed[0];
@@ -240,6 +249,7 @@
       $("#refresh").hidden = true;
       return;
     }
+    if (page[0] === id && select) select();
     dirty = false;
     setMenu(false);
     current = page[0];
@@ -286,13 +296,16 @@
 
   function backendList(status) {
     return table(["Backend", "Address", "State", "Players", ""], status.backends.map(b => [
-      b.name, el("code", "", b.address),
-      b.draining ? tag("Draining", "attention") : b.group_draining ? tag("Group draining", "attention") :
+      el("div", "", b.name, b.service_state && el("small", "", b.service_state),
+        ...Object.entries(b.properties || {}).map(([k, v]) => el("small", "", k + " · " + v))),
+      el("code", "", b.address),
+      el("div", "", b.draining ? tag("Draining", "attention") : b.group_draining ? tag("Group draining", "attention") :
         !b.healthy ? tag("Unhealthy", "attention") : b.available ? tag("Available") : tag("Unavailable", "attention"),
+        b.self_draining && el("small", "", "Requested by game")),
       el("span", "", number(b.players) + (b.capacity ? " / " + number(b.capacity) : ""),
-        b.queued > 0 && el("small", "", number(b.queued) + " queued")), has("drain") && group(button(b.draining ? "Resume" : "Drain", () => act(
-        "drain " + b.name + (b.draining ? " off" : " on"),
-        b.draining ? null : ["Drain " + b.name + "?", "New players will go elsewhere. Connected players can stay.", "Drain"]))),
+        b.queued > 0 && el("small", "", number(b.queued) + " queued")), has("drain") && group(button(b.operator_draining ? "Resume" : "Drain", () => act(
+        "drain " + b.name + (b.operator_draining ? " off" : " on"),
+        b.operator_draining ? null : ["Drain " + b.name + "?", "New players will go elsewhere. Connected players can stay.", "Drain"]))),
     ]), "No backends configured.");
   }
   async function overview() {
@@ -327,7 +340,7 @@
   async function players() {
     if (!has("read")) return [
       tool("Message a player", "message", "player message"),
-      tool("Message everyone", "broadcast", "message"),
+      ...(!scoped ? [tool("Message everyone", "broadcast", "message")] : []),
       tool("Kick a player", "kick", "player reason"),
     ];
     const data = await request("status");
@@ -362,7 +375,7 @@
     }
     search.oninput = list;
     list();
-    return [el("div", "tools", search, has("console") && button("Message everyone", () => send("broadcast"))), results];
+    return [el("div", "tools", search, !scoped && has("console") && button("Message everyone", () => send("broadcast"))), results];
   }
 
   async function metrics() {
@@ -414,6 +427,66 @@
       ];
     }));
   }
+  const moving = server => ["stopping", "copying", "committing"].includes(server.move?.phase);
+  function moveProgress(move) {
+    const bytesMoved = move.copied + move.reused_bytes;
+    const message = move.error || move.cleanup_error;
+    return el("div", "", el("small", "", move.from + " → " + move.to + " · " + move.phase),
+      move.total_bytes > 0 && el("small", "", bytes(bytesMoved) + " / " + bytes(move.total_bytes) +
+        " · " + bytes(move.reused_bytes) + " reused"),
+      message && el("small", "warning", message));
+  }
+  async function moveGame(name, peer, owner) {
+    if (!peer) {
+      peer = await ask("Move " + name, "Enter the destination host" + (owner ? " for the game on " + owner : "") + ".",
+        "Continue", field("Destination host", {pattern: "[A-Za-z0-9._\\-]+", maxLength: 64}));
+      if (!peer) return;
+    }
+    const method = el("select");
+    method.setAttribute("aria-label", "Source handling");
+    method.add(new Option("Copy, then remove the source after success", "copy"));
+    method.add(new Option("Copy and keep the original", "--keep-source"));
+    method.add(new Option("Use the existing destination files", "--no-copy"));
+    const mode = await ask("Move " + name + " to " + peer + "?",
+      "Rift stops an empty game before moving its world. Use existing files only after fencing the former host and restoring the complete world at the destination.",
+      "Move", method, true);
+    if (mode) await act("move " + name + " " + peer + (mode === "copy" ? "" : " " + mode));
+  }
+  function hostControls(fleet) {
+    const hosts = table(["Host", "Scheduling", "Instances", "Memory", "Templates", ""], fleet.nodes, "", h => {
+      const queued = h.schedule_result === "pending";
+      const error = ["refused", "unknown"].includes(h.schedule_result);
+      const schedule = (verb, label, detail) => button(label,
+        () => act("node " + verb + " " + h.name, detail && [label + " " + h.name + "?", detail, label]));
+      return [
+        el("div", "", h.name, el("small", "", h.state)),
+        el("div", "", tag(h.drained ? "Drained" : h.schedule, h.schedule === "active" ? "" : "attention"),
+          (queued || error) && el("small", error ? "warning" : "", h.schedule_result)),
+        number(h.instances) + (h.max_instances ? " / " + number(h.max_instances) : ""),
+        number(h.allocated_mb) + (h.memory_mb ? " / " + number(h.memory_mb) : "") + " MiB",
+        el("div", "", ...h.templates.map(t => el("small", "", t.name + " · " + t.cache))),
+        h.can_control && !queued && group(
+          h.schedule === "active" && schedule("cordon", "Cordon", "New games will be placed on other hosts."),
+          h.schedule !== "draining" && schedule("drain", "Drain host", "Pause new placements and drain games on this host."),
+          h.schedule !== "active" && schedule("uncordon", "Resume scheduling")),
+      ];
+    });
+    const spread = field("Maximum memory spread (%)", {type: "number", value: 20, min: 0, max: 100});
+    const result = el("div", "stack");
+    const plan = button("Plan moves", async () => {
+      if (!spread.reportValidity()) return;
+      const preview = await command("node plan --spread " + spread.valueAsNumber);
+      result.replaceChildren(el("p", "muted", "Memory spread " + preview.spread_percent + "% now · " +
+        preview.planned_spread_percent + "% after the proposed moves"),
+        table(["Server", "From", "To", "Memory", "Players", ""], preview.moves, "No moves proposed.", move => [
+          move.server, move.from, move.to, number(move.memory_mb) + " MiB", move.players,
+          !move.players && button("Move", () => moveGame(move.server, move.to, move.from)),
+        ]));
+    });
+    return [block("Host scheduling", el("div", "stack", hosts, el("div", "tools",
+      el("label", "", "Maximum memory spread (%)", spread), plan), result),
+      fleet.nodes.some(n => n.can_control && n.templates.length) && button("Warm caches", () => act("warm")))];
+  }
   function assetStatus(item) {
     return el("div", "", item.job !== "idle" ? tag(item.job) :
       item.synced || item.cached ? tag("Ready") : tag("Not cached", "idle"),
@@ -426,9 +499,10 @@
     return text;
   }
   async function servers() {
-    const [data, assets] = await Promise.all([request("servers"), request("templates")]);
+    const [data, assets, fleet] = await Promise.all([request("servers"),
+      scoped ? {sources: [], software: []} : request("templates"), has("servers") && !scoped && request("nodes")]);
     const manage = has("servers");
-    transitioning = data.servers.some(s => ["starting", "stopping"].includes(s.state) ||
+    transitioning = data.servers.some(s => moving(s) || ["starting", "stopping"].includes(s.state) ||
       (s.backup_job && s.backup_job !== "idle")) || data.groups.some(g => g.retiring > 0 ||
         g.hosts?.some(h => ["queued", "sent"].includes(h.result))) ||
       [...assets.sources, ...assets.software].some(item => item.job !== "idle");
@@ -440,11 +514,16 @@
       return [
         el("div", "", g.name, g.scaling && el("small", "", "Autoscaling"),
           g.placement && el("small", "", "Placement · " + g.placement)),
-        unavailable ? tag("Unreachable", "attention") : g.enabled ? tag("Active") : tag("Paused", "idle"),
+        unavailable ? tag("Unreachable", "attention") : g.mode === "dev" ? tag("Development", "attention") :
+          g.enabled ? tag("Active") : tag("Paused", "idle"),
         el("div", "", g.instances + " / " + g.max_instances,
           g.retiring > 0 && el("small", "", number(g.retiring) + " retiring")),
         number(g.waiting),
         group(canCreate && button("Create", () => act("create " + g.name)),
+          has("config") && button("Edit", () => editors.showDefinition("service_groups", g.name)),
+          canChange && button(g.mode === "dev" ? "Go active" : "Development", () => act(
+            "group mode " + g.name + (g.mode === "dev" ? " active" : " dev"), g.mode !== "dev" &&
+            ["Limit " + g.name + " to developers?", "Automatic scaling will pause. New logins will require developer access.", "Enable"])),
           canChange && button(g.enabled ? "Stop group" : "Start group", () => act("group " + (g.enabled ? "stop " : "start ") + g.name,
             g.enabled && ["Stop " + g.name + "?", "Occupied instances will drain first.", "Stop group"]))),
       ];
@@ -453,12 +532,17 @@
       const name = server.name, running = server.state === "running", stopped = ["stopped", "failed", "sleeping"].includes(server.state);
       const job = server.backup_job && server.backup_job !== "idle";
       const host = data.groups.find(g => g.name === server.group)?.hosts?.find(h => h.peer === server.owner);
-      const control = manage && (!server.remote || (server.can_control && host?.reachable)) && !job;
+      const control = manage && (!server.remote || (server.can_control && host?.reachable !== false)) && !job && !moving(server);
       const canStop = control && running && !server.reservations && !server.players;
       const canStart = control && !host?.paused && (stopped || (server.remote && server.state === "blocked"));
       const controls = group(
         !server.remote && enabled("logs console") && button("Console", () => { activeServer = name; return navigate("console"); }),
-        !server.remote && has("backups") && server.storage === "persistent" && button("Backups", () => { backupServer = name; return navigate("backups"); }),
+        has("files") && button("Files", () => editors.showFiles(name)),
+        has("backups") && (server.remote || server.storage === "persistent") && button("Backups", () => { backupServer = name; return navigate("backups"); }),
+        manage && moving(server) && server.move.phase !== "committing" &&
+          button("Cancel move", () => act("move " + name + " --cancel", ["Cancel this move?", "Keep " + name + " at its current host.", "Cancel move"]), "danger"),
+        manage && !moving(server) && !server.players && !server.reservations && !job && (server.owner || server.remote) &&
+          button("Move", () => moveGame(name, "", server.owner)),
         canStart && button("Start", () => act("start " + name)),
         canStop && button("Restart", () => act("restart " + name, ["Restart " + name + "?", "Rift will restart this managed process.", "Restart"])),
         canStop && button("Stop", () => stopServer(name), "danger"),
@@ -470,6 +554,8 @@
         el("div", "", tag(server.state, running ? "" : stopped ? "idle" : "attention"),
           job && el("small", "", server.backup_job + " in progress"),
           server.pid > 0 && el("small", "", "PID " + server.pid),
+          server.keep_running && el("small", "", server.reattached ? "Reattached" : "Keep running"),
+          server.move && moveProgress(server.move),
           server.automatic_enabled === false && el("small", "", "Automatic start paused"),
           server.restart_exhausted && el("small", "warning", "Restart limit reached"),
           server.last_error && el("small", "warning", server.last_error)),
@@ -480,6 +566,7 @@
       block("Service groups", table(["Group", "State", "Instances", "Waiting", ""], groups, "No service groups configured."))];
     const hosts = hostRows(data.groups, manage);
     if (hosts.length) sections.push(block("Group hosts", table(["Host", "State", "Group slots", "Host allocation", ""], hosts)));
+    if (fleet?.nodes?.length) sections.push(...hostControls(fleet));
     if (assets.sources.length) sections.push(block("Git templates",
       table(["Source", "State", "Commit", ""], assets.sources, "", s => [
         s.name, assetStatus(s), fingerprint(s.commit),
@@ -513,33 +600,57 @@
     transitioning = !!job || ["starting", "stopping"].includes(process?.state);
     const controls = el("div", "tools", selector);
     if (has("servers") && process && !job) {
-      if (process.state === "running" && !process.reservations) controls.append(button("Stop server", () => stopServer(name), "danger"));
+      if (process.state === "running" && !process.players && !process.reservations) controls.append(button("Stop server", () => stopServer(name), "danger"));
       if (process.state === "stopped") controls.append(button("Start server", () => act("start " + name)));
     }
     if (server.eligible) controls.append(button("Create backup", () => act("backup " + name,
-      ["Back up " + name + "?", "Rift keeps up to " + data.keep + " snapshots of this server.", "Create backup"]), "primary"));
+      ["Back up " + name + "?", "Rift will copy changed files and keep up to " + data.keep + " snapshots of this server.", "Create backup"]), "primary"));
     const sections = [controls];
     if (job) sections.push(el("p", "muted", "Running " + job.job + " for " + job.name + ". Checking progress…"));
     else if (!server.eligible) {
-      const hint = process?.reservations > 0 ? "Drain the server and wait for players and pending connections to leave." :
-        "Start the server at least once, then stop it before taking a backup or restoring one.";
-      sections.push(el("p", "muted", hint));
+      sections.push(el("p", "muted", "Creating a snapshot requires a stable, initialized persistent server on a connected host."));
     }
+    if (process?.players || process?.reservations) sections.push(el("p", "muted", "Backups can run during play. Restoring requires an empty server."));
+    if (server.skipped?.length) sections.push(el("p", "warning", "Skipped during the last backup · " + server.skipped.join(", ")));
     if (server.last_error) sections.push(el("p", "warning", server.last_error));
     const cloud = server.s3;
+    const placement = !scoped && data.placement;
+    const canRestore = server.eligible && !process?.players && !process?.reservations;
+    const toHost = (snapshot, remote, here = false) => button("Restore on host", async () => {
+      const peer = await ask("Recover " + name, "Enter an eligible host. First fence the former owner so two copies of the world cannot run.",
+        "Continue", field("Destination host", {pattern: "[A-Za-z0-9._\\-]+", maxLength: 64}));
+      if (peer) await act("restore " + name + (remote ? " s3 " : " ") + snapshot.id + (here ? " --from-here" : "") + " --node " + peer,
+        ["Restore on " + peer + "?", "Recover from " + (here ? "this controller" : remote ? "S3" : "the destination repository") +
+          " and assign the game to " + peer + ".", "Restore"]);
+    });
     const restore = (snapshot, remote) => button("Restore", () =>
       act("restore " + name + (remote ? " s3 " : " ") + snapshot.id,
         ["Restore " + name + "?", "Replace the server's current files with the " + (remote ? "S3" : "local") +
           " snapshot from " + date(snapshot.created) + ". Changes since that snapshot may be lost.", "Restore"]), "danger");
+    const forget = id => button(id === "all" ? "Forget all" : "Forget", () => act("backups forget " + name + " " + id,
+      ["Forget " + (id === "all" ? "all snapshots of " + name : "snapshot " + id) + "?",
+        "This deletes stored snapshots and releases unreferenced objects. The live game is unchanged.", "Forget"]), "danger");
     const rows = server.snapshots.map(snapshot => [
-      date(snapshot.created), el("code", "", snapshot.id), number(snapshot.files), bytes(snapshot.bytes),
-      server.eligible && group(cloud && button("Upload", () => act("backup " + name + " upload " + snapshot.id,
+      el("div", "", date(snapshot.created), el("small", "", snapshot.live ? snapshot.flushed ? "Live · flushed" : "Live" : "Stopped"),
+        snapshot.owner && el("small", "", snapshot.owner)),
+      el("code", "", snapshot.id), el("div", "", number(snapshot.files),
+        snapshot.skipped > 0 && el("small", "warning", number(snapshot.skipped) + " skipped")),
+      el("div", "", bytes(snapshot.bytes), el("small", "", bytes(snapshot.changed_bytes) + " changed · " + number(snapshot.new_objects) + " new objects")),
+      group(server.eligible && cloud && button("Upload", () => act("backup " + name + " upload " + snapshot.id,
         ["Upload to S3?", "Rift keeps up to " + data.keep + " remote snapshots for " + name + ".", "Upload"])),
-        restore(snapshot, false)),
+        canRestore && restore(snapshot, false), placement && toHost(snapshot, false), !job && forget(snapshot.id)),
     ]);
     const state = process && tag(process.state, process.state === "running" ? "" : "idle");
     sections.push(block(cloud ? "Local snapshots" : "Snapshots", table(["Created", "ID", "Files", "Size", ""], rows,
-      "No completed backups for this server."), state));
+      "No completed backups for this server."), group(state, !job && server.snapshots.length > 1 && forget("all"))));
+    if (placement) {
+      const here = el("div", "stack");
+      sections.push(block("Controller copies", here, button("List copies", async () => {
+        const catalog = await command("backups " + name + " --from-here");
+        here.replaceChildren(table(["Created", "ID", "Size", ""], catalog.servers[0]?.snapshots || [], "No controller copies.",
+          item => [date(item.created), item.id, bytes(item.bytes), toHost(item, false, true)]));
+      })));
+    }
     if (cloud) {
       const storage = el("div", "stack");
       if (!cloud.refreshed) storage.append(el("p", "muted", cloud.snapshots.length ?
@@ -547,7 +658,7 @@
       if (cloud.refreshed || cloud.snapshots.length) storage.append(table(["Created", "ID", "Archive size", ""],
         cloud.snapshots, "No snapshots found in S3.", snapshot => [
           date(snapshot.created), el("code", "", snapshot.id), bytes(snapshot.archive_bytes),
-          server.eligible && cloud.refreshed && restore(snapshot, true),
+          cloud.refreshed && group(canRestore && restore(snapshot, true), placement && toHost(snapshot, true)),
         ]));
       sections.push(block("S3 snapshots", storage, server.eligible &&
         button("Refresh list", () => act("backup " + name + " refresh"))));
@@ -626,20 +737,45 @@
   }
   async function plugins() {
     const execute = has("execute") && tool("Plugin command", "plugins run", "Command and arguments");
-    if (!enabled("read plugins")) return [execute];
+    if (!enabled("read plugins")) {
+      if (!has("logs")) return [execute];
+      const output = code("");
+      const form = commandForm("Plugin name", "Plugin name", async name => {
+        const log = await command("plugins logs " + name.trim());
+        output.textContent = log.lines.join("\n") || "No output from this worker.";
+      });
+      return [execute, block("Plugin logs", el("div", "stack", form, output))].filter(Boolean);
+    }
     const data = await request("plugins");
     const consoleNames = new Set(data.console_commands);
     const scripts = data.plugins.filter(name => !data.components.some(c => c.name === name));
+    const detail = el("div", "stack plugin-inspector");
+    const inspect = async (c, log) => {
+      const state = await command("plugins " + (log ? "logs" : "status") + " " + c.name);
+      if (!detail.isConnected) return;
+      const close = button("Close", () => detail.replaceChildren());
+      const panel = log ? code(state.lines.join("\n") || "No output from this worker.") :
+        el("div", "stack", facts([["Engine", state.engine], ["Restarts", state.restarts],
+          ["Pending jobs", state.jobs_pending], ["Hot reload", state.hot_reload ? "Yes" : "No"]]),
+          code({hooks: state.hooks, commands: state.commands, capabilities: state.capabilities}));
+      detail.replaceChildren(block(c.name + (log ? " · Log tail" : " · Worker details"), panel, group(
+        button("Refresh", () => inspect(c, log)), close)));
+      detail.scrollIntoView({block: "nearest"});
+    };
     const workers = data.components.map(c => [
-      c.name, c.running ? tag("Running") : tag("Stopped", "attention"), number(c.callbacks), number(c.failures),
-      has("plugins") && button("Restart", () => act("plugins restart " + c.name, [
+      el("div", "", c.name, el("small", "", (c.engine === "luajit" ? "LuaJIT" : "Wasm") + (c.version ? " · " + c.version : ""))),
+      el("div", "", tag(c.status || (c.running ? "Running" : "Stopped"), c.running ? "" : "attention"),
+        c.retry_ms > 0 && el("small", "", "Retry in " + number(c.retry_ms) + " ms"),
+        c.last_error && el("small", "warning", c.last_error)), number(c.callbacks), number(c.failures),
+      group(button("Details", () => inspect(c, false)), enabled("logs plugins") && button("Logs", () => inspect(c, true)),
+        has("plugins") && button("Restart", () => act("plugins restart " + c.name, [
         "Restart " + c.name + "?", "The worker may reject requests while it restarts. Other plugins will keep running.", "Restart",
-      ])),
+      ]))),
     ]);
     return [
       facts([["Configured plugins", data.plugins.length], ["Timers", number(data.timers)], ["Callbacks", number(data.callbacks)], ["Failures", number(data.failures)]]),
       execute,
-      block("Wasm components", table(["Component", "State", "Callbacks", "Failures", ""], workers, "No Wasm components configured.")),
+      block("Persistent plugins", table(["Plugin", "State", "Callbacks", "Failures", ""], workers, "No persistent plugins configured.")), detail,
       block("Lua plugins", table(["Name"], scripts.map(name => [name]), "No Lua plugins loaded.")),
       block("Commands", table(["Command", "Operator access"], data.commands.map(cmd =>
         [el("code", "", cmd), consoleNames.has(cmd) ? "Console enabled" : "Player only"]), "No commands registered.")),
@@ -662,8 +798,103 @@
     });
     return block(label, el("div", "stack", run, output));
   }
+  function bulkEditor() {
+    const form = el("form", "stack definition-form");
+    const choose = (label, choices) => {
+      const input = el("select");
+      input.setAttribute("aria-label", label);
+      for (const [value, title] of choices) input.add(new Option(title, value));
+      return input;
+    };
+    const operation = choose("Edit type", [["permission", "Grant or deny a permission"], ["inherit", "Add a parent group"],
+      ["unset", "Remove a permission"], ["create", "Create a group"], ["bulk", "Bulk edit"], ["typed", "Typed change"]]);
+    const scope = choose("Subject type", [["user", "User"], ["group", "Group"]]);
+    const subject = field("Subject", {maxLength: 64, placeholder: "Name or UUID"});
+    const key = field("Permission or group", {placeholder: "game.build"});
+    const allow = choose("Decision", [["allow", "Allow"], ["deny", "Deny"]]);
+    const contexts = field("Contexts", {placeholder: '{"server":"lobby"}', required: false});
+    const reason = field("Reason", {maxLength: 256, required: false, placeholder: "Optional audit note"});
+    const body = el("textarea", "mono");
+    body.rows = 7;
+    body.setAttribute("aria-label", "Edit JSON");
+    body.spellcheck = false;
+    const fields = el("div", "definition-grid");
+    const output = el("div", "stack");
+    const label = (title, input) => el("label", "editor-label", title, input);
+    let version = 0;
+    const invalidate = () => { version++; output.replaceChildren(); };
+    const mode = () => {
+      invalidate();
+      const op = operation.value;
+      const active = [label("Edit type", operation), label("Reason", reason)];
+      if (op === "bulk" || op === "typed") {
+        body.value = JSON.stringify(op === "bulk" ? {filter: {subjects: "users", kind: "permission", source: "store",
+          key_like: "example.%"}, patch: {value: false}} : {op: "create_group", name: "builders"}, null, 2);
+        active.push(el("label", "editor-label wide", op === "bulk" ? "Filter and patch · JSON" : "Change · JSON", body));
+      } else {
+        if (op !== "create") active.push(label("Subject type", scope));
+        active.push(label(op === "create" ? "Group name" : "Subject", subject));
+        if (op !== "create") {
+          active.push(label(op === "inherit" ? "Parent group" : "Permission", key), label("Contexts · JSON", contexts));
+          if (op === "permission") active.push(label("Decision", allow));
+        }
+      }
+      fields.replaceChildren(...active);
+    };
+    operation.onchange = mode;
+    form.oninput = invalidate;
+    form.onchange = invalidate;
+    form.onsubmit = e => e.preventDefault();
+    mode();
+    function edit() {
+      const op = operation.value;
+      if (op === "bulk") {
+        const selection = JSON.parse(body.value);
+        if (!selection?.filter || !selection.patch || Object.keys(selection).some(k => k !== "filter" && k !== "patch")) {
+          throw Error("Enter an object with a filter and a patch.");
+        }
+        return selection;
+      }
+      if (op === "typed") return {change: JSON.parse(body.value)};
+      const who = subject.value.trim();
+      if (op === "create") return {change: {op: "create_group", name: who}};
+      const target = {[scope.value]: who};
+      const conditions = contexts.value.trim() ? {contexts: JSON.parse(contexts.value)} : {};
+      const name = key.value.trim();
+      if (op === "unset") return {change: {op: "unset_node", subject: target, kind: "permission", key: name, ...conditions}};
+      const node = op === "inherit" ? {kind: "inherit", group: name, value: true} :
+        {kind: "permission", key: name, value: allow.value === "allow"};
+      return {change: {op: "set_node", subject: target, node: {...node, ...conditions}}};
+    }
+    const preview = button("Preview changes", async () => {
+      if (!form.reportValidity()) return;
+      invalidate();
+      const seen = version;
+      const route = "perms/" + (operation.value === "bulk" ? "bulk" : "apply");
+      const payload = {...edit(), reason: reason.value.trim() || undefined};
+      const result = await request(route, "POST", JSON.stringify({...payload, dry_run: true}));
+      if (seen !== version || !form.isConnected) return;
+      const apply = button("Apply changes", async () => {
+        if (!await ask("Apply permission changes?", "Apply " + number(result.count) + " operations from revision " +
+          result.revision + ".", "Apply", null, true) || !form.isConnected || seen !== version) return;
+        const saved = await request(route, "POST", JSON.stringify({...payload, if_revision: result.revision}));
+        if (!form.isConnected) return;
+        notify(saved.queued ? "Waiting for a cluster majority." : "Permissions updated.");
+        await render();
+      }, "primary");
+      apply.disabled = !result.count;
+      output.replaceChildren(el("div", "revision", el("p", "muted", number(result.count) + " proposed changes · revision " +
+        number(result.revision)), apply), table(["Subject", "Before", "After"], result.ops || [], "No changes match.",
+        op => [JSON.stringify(op.subject || op.name || op.op), code(op.before ?? "—"), code(op.after ?? "—")]));
+      if (result.ops_truncated) output.append(el("p", "warning", "Showing a partial list. The total above includes every proposed change."));
+    });
+    form.append(fields, group(preview), output);
+    return block("Edit permissions", form);
+  }
   async function permissions() {
     const data = await request("perms");
+    const [nodes, registry] = data.ready ? await Promise.all([request("perms/backends"), request("perms/registered")]) :
+      [{backends: []}, {registered: []}];
     const details = el("div", "stack");
     const inspect = (name, nodes) => {
       if (!nodes.length) return "0";
@@ -690,9 +921,23 @@
       ["Groups", number(Object.keys(data.groups).length)], ["Users", number(Object.keys(data.users).length)]]);
     return [summary, !data.ready && el("p", "warning", "Permission synchronization is pending. These records may be stale."),
       tool("Permission command", "perms", "listgroups"),
+      data.ready && bulkEditor(),
       block("Groups", groupTable), block("Users", userTable), details,
       block("Tracks", table(["Track", "Groups"], tracks, "No promotion tracks.")),
       block("Destination rules", destinations),
+      block("Connected backends", table(["Principal", "Client", "Revision", "Last seen", "Requests"], nodes.backends,
+        "No backends have announced a permission client.", b => [el("div", "", b.principal, el("small", "", b.server)),
+          b.client_version || "—", tag(number(b.revision), b.stale ? "attention" : ""),
+          b.last_seen ? date(b.last_seen) : "—", number(b.requests)]),
+        data.ready && button("Force sync", async () => {
+          if (!await ask("Refresh permission clients?", "Request a fresh snapshot from every connected backend.", "Force sync")) return;
+          await request("perms/sync", "POST", "{}");
+          notify("Permission refresh requested.");
+          await render();
+        })),
+      block("Registered permissions", table(["Permission", "Plugin", "Backend", "Default"], registry.registered,
+        "No permissions registered by backends.", r => [el("div", "", r.node, el("small", "", r.description)),
+          r.plugin || "—", r.owner, r.default])),
       block("Recent changes", table(["Revision", "Time", "Actor", "Command"], data.changes.reverse(),
         "No changes recorded.", e => [e.revision, date(e.time), e.actor, el("code", "", e.command)]))].filter(Boolean);
   }
@@ -847,7 +1092,9 @@
     if (has("transfer")) panels.push(tool("Transfer a player", "transfer", "player server"));
     if (has("reload")) panels.push(block("Configuration", group(button("Reload from disk", () => act("reload")))));
     if (has("shutdown")) panels.push(block("Proxy process", group(button("Shut down Rift", () => act("shutdown",
-      ["Shut down Rift?", "New connections will stop and existing sessions will drain. Start Rift on the host to bring it back.", "Shut down"]), "danger"))));
+      ["Shut down Rift?", "New connections will stop and existing sessions will drain. Start Rift on the host to bring it back.", "Shut down"]), "danger"),
+      button("Shut down all", () => act("shutdown all", ["Stop Rift and its managed games?",
+        "The proxy will also stop local games configured to keep running across proxy restarts.", "Shut down all"]), "danger"))));
     return panels;
   }
   async function configuration() {
@@ -913,7 +1160,12 @@
     ];
   }
 
-  const views = {overview, players, directory, metrics, servers, backups, console: consoleView, plugins, perms: permissions,
+  const editors = window.createRiftEditors({el, glyph, button, field, ask, group, block, table, bytes, notify, problem,
+    fingerprint, request, navigate, render, refreshAccess, has,
+    mark: value => { dirty = value; }, edited: () => dirty, ticket: () => serial});
+  delete window.createRiftEditors;
+  const views = {overview, players, directory, metrics, servers, backups, files: editors.files, definitions: editors.definitions,
+    console: consoleView, plugins, perms: permissions,
     bus, cluster, config: configuration, audit, actions: operations};
   $("#host").textContent = location.host;
   $("#login").onsubmit = async e => {
@@ -939,7 +1191,7 @@
     clearSession();
   };
   $("#refresh").onclick = async () => {
-    if (dirty && !await ask("Reload source?", "Unsaved changes will be discarded.", "Reload", null, true)) return;
+    if (dirty && !await ask("Reload this view?", "Unsaved changes will be discarded.", "Reload", null, true)) return;
     dirty = false;
     await render();
   };
@@ -952,6 +1204,7 @@
     ticks++;
     if (token && !document.hidden && current === "console" && followLogs && readLogs) readLogs();
     if (!token || inFlight || document.hidden || modal.open || view.contains(document.activeElement)) return;
+    if (current === "plugins" && $(".plugin-inspector:not(:empty)")) return;
     if (ticks % 5 && !transitioning && Date.now() >= followUntil) return;
     if (["overview", "servers", "players", "metrics", "backups", "plugins", "cluster"].includes(current)) render(true);
   }, 2000);

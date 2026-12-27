@@ -1,9 +1,47 @@
 // Operator commands and /perms share one parser and authorization path.
+use encoding.json
 use str
 use str.utf8
 
 struct Span { start: usize, end: usize }
 struct Args { data: [u8; ..1024], spans: [Span; ..64] }
+
+// Backends may already have tokenized the command. Preserve those argument
+// boundaries unless a quoted argument was split at whitespace by the server.
+pub fn backend_line(req: json.Value, out: &mut [u8; ..1024]) -> bool {
+    if !json_fields(req, "actor actor_uuid line args") || json.has(req, "line") == json.has(req, "args") ||
+        (json.has(req, "actor") && json.has(req, "actor_uuid")) { return false }
+    var scratch: [u8; 1024] = [0; 1024]
+    if json.has(req, "line") {
+        let line = match req.get("line").text(&mut scratch) { Some(v) => v, None => return false }
+        if line.len() > 1024 { return false }
+        out.extend(line)
+        return true
+    }
+    let args = req.get("args")
+    if !args.is_array() || json.len(args) > 64 { return false }
+    var scan = json.iter(args)
+    var rejoin = false
+    while let Some(item) = scan.next() {
+        let part = match item.text(&mut scratch) { Some(v) => v, None => return false }
+        if str.find(part, b'"').is_some() { rejoin = true }
+    }
+    var words = json.iter(args)
+    var first = true
+    while let Some(item) = words.next() {
+        let part = match item.text(&mut scratch) { Some(v) => v, None => return false }
+        if !first {
+            if out.len() == 1024 { return false }
+            out.push(32)
+        }
+        first = false
+        if rejoin {
+            if part.len() + out.len() > 1024 { return false }
+            out.extend(part)
+        } else if !script_argument(out, part) { return false }
+    }
+    true
+}
 
 fn parse(line: &[u8]) -> Option<Args> {
     if line.len() > 1024 || !utf8.valid(line) { return None }

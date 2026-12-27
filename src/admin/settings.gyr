@@ -44,14 +44,18 @@ const BACKUPS: u32 = 16384
 const PLUGINS: u32 = 32768
 const EXECUTE: u32 = 65536
 const HTTP_EXTENSION: u32 = 131072
-static GRANTS: [&[u8]; 18] = [
+const FILES: u32 = 262144
+static GRANTS: [&[u8]; 19] = [
     "read", "maintenance", "drain", "transfer", "reload", "shutdown",
     "servers", "logs", "console", "config", "audit", "perms", "bus", "cluster", "backups", "plugins",
-    "execute", "http",
+    "execute", "http", "files",
 ]
-const ALL: u32 = (HTTP_EXTENSION << 1) - 1
+const ALL: u32 = (FILES << 1) - 1
 
-struct Actor { name: [u8; ..32], grants: u32 }
+struct Actor {
+    name: [u8; ..32], grants: u32, limited: bool,
+    groups: [[u8; ..32]; ..config.MAX_BACKENDS],
+}
 struct Account { actor: Actor, digest: [u8; 32], service: usize }
 struct Service { addr: Option<socket.SocketAddr>, ui: bool, metrics: bool }
 struct Certificate {
@@ -178,7 +182,8 @@ fn add_account(m: &mut lua.VM, t: HostValue, service: usize, name: &[u8], defaul
     for acct in NEXT.accounts {
         if hkdf.ct_eq(&digest, &acct.digest) { return Ok(invalid("each operator must use a distinct token")) }
     }
-    var actor = Actor { name: [], grants: mask }
+    var actor = Actor { name: [], grants: mask, limited: false, groups: [] }
+    if !read_scope(m, t, &mut actor)? { return Ok(false) }
     actor.name.extend(name)
     NEXT.accounts.push(Account { service: service, actor: actor, digest: digest })
     Ok(true)
@@ -203,7 +208,7 @@ fn operators(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         }
         var copy: [u8; ..32] = []
         copy.extend(name)
-        if !fields(m, v, &["token_env", "permissions"])? { return Ok(false) }
+        if !fields(m, v, &["token_env", "permissions", "groups"])? { return Ok(false) }
         if !add_account(m, v, WEB, &copy, "", READ)? { return Ok(false) }
         count += 1
     }
@@ -307,17 +312,15 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     for i in 0..3 {
         let v = lua.get_field(m, t, SERVICES[i])?
         if !settings(m, v, i)? { return Ok(false) }
-        if RUNNING && !same(NEXT.services[i].addr, LIVE.services[i].addr) {
-            return Ok(invalid("changing admin, web or status listener addresses requires a restart"))
-        }
     }
-    if RUNNING && (NEXT.cert.key_len == 0) != (LIVE.cert.key_len == 0) {
-        return Ok(invalid("enabling or disabling web TLS requires a restart"))
-    }
+    capture_records(m, t)
     Ok(true)
 }
 
-pub fn commit() { LIVE = NEXT }
+pub fn commit() {
+    LIVE = NEXT
+    if RUNNING { publish_listeners() }
+}
 
 // The operator identity on a Lua extension was authenticated by the
 // service that queued it. Recheck its current permission before editing.

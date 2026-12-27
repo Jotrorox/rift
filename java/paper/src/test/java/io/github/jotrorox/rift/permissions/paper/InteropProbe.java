@@ -2,6 +2,7 @@ package io.github.jotrorox.rift.permissions.paper;
 
 import io.github.jotrorox.rift.control.ControlException;
 import io.github.jotrorox.rift.control.RiftControl;
+import io.github.jotrorox.rift.control.RiftEvents;
 import io.github.jotrorox.rift.messaging.Json;
 import io.github.jotrorox.rift.messaging.MessagingClient;
 import io.github.jotrorox.rift.network.RiftNetwork;
@@ -11,6 +12,7 @@ import io.github.jotrorox.rift.permissions.client.PermissionsClient;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import net.milkbowl.vault.chat.Chat;
@@ -105,13 +107,19 @@ public final class InteropProbe {
             bus.connected().get(15, TimeUnit.SECONDS);
             var control = new RiftControl(bus);
             check(control.status().join().backends() == 2, "control status");
-            check(control.nodes().join().isEmpty(), "cluster peers");
+            check(control.nodes().join().isEmpty(), "managed hosts");
+            check(control.peers().join().isEmpty() && control.members().join().isEmpty(), "cluster peers");
+            check(control.components().join().isEmpty() && !control.restartPlugin("missing").join(), "component list");
             check(control.plugins().join().get("plugins") instanceof Json.Arr, "plugin directory");
             check(control.servers().join().get("servers") instanceof Json.Arr, "managed servers");
             check(control.groups().join().get("groups") instanceof Json.Arr, "managed groups");
             check(control.templates().join().get("sources") instanceof Json.Arr, "software and Git sources");
             check(!control.sync("missing").join() && !control.download("missing", true).join(), "unknown sources");
+            var change = new CompletableFuture<RiftEvents.Control>();
+            var stream = RiftEvents.control(bus, change::complete).join();
             check(control.maintenance(true).join() && control.status().join().maintenance(), "maintenance on");
+            check(new RiftEvents.Control("maintenance", true).equals(change.get(5, TimeUnit.SECONDS)), "control event");
+            stream.close();
             check(control.maintenance(false).join() && !control.status().join().maintenance(), "maintenance off");
             check(control.drain("games", true).join() && control.drain("games", false).join(), "drain");
             try {

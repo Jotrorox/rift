@@ -1,0 +1,155 @@
+// A controller polls the exported owner's manifest list to catch scheduled
+// backups or a missed transfer after a disconnect. A manual backup starts
+// the same pull immediately. Incomplete copies cannot be listed or restored.
+use bytes
+use config
+use control
+use hal.timer
+use managed
+use mem
+use os.clock
+use os.file
+
+const COPY_RPC: u8 = 13
+const COPY_HEADER: usize = 82
+
+fn copy_message(peer: usize, request: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    if request.len() <= COPY_HEADER || request.len() > COPY_HEADER + 32 { return 400 }
+    let i = config.backend(&request[COPY_HEADER..request.len()]).unwrap_or(config.NONE)
+    if i >= GAMES || service_role(i) != EXPORT || !controlled_by(i, peer) ||
+        !equal_bytes(&request[2..34], managed.service_contract(i)) { return 403 }
+    var digest: [u8; 32] = [0; 32]
+    for j in 0..32 { digest[j] = request[34 + j] }
+    managed.export_backup(i, request[0], bytes.get_u64be(request, 66), &digest, bytes.get_u64be(request, 74), reply)
+}
+
+struct CopySource { game: usize, peer: usize, id: u64, name: [u8; ..64], cloud: bool }
+
+async fn fetch_backup(source: &CopySource, kind: u8, hash: &[u8; 32], pos: u64, reply: &mut mem.Buffer<u8>) -> u16 {
+    let i = source.game
+    if !file_peer(source.peer) || !managed.can_control(i) || managed.moving(i) || service_role(i) != (source.peer + 1) as u8 ||
+        !equal_bytes(&source.name, &LIVE.members[source.peer].name) { return 503 }
+    var header: [u8; COPY_HEADER] = [0; COPY_HEADER]
+    header[0] = kind
+    for j, b in managed.service_contract(i) { header[2 + j] = b }
+    for j, b in hash { header[34 + j] = b }
+    bytes.set_u64be(&mut header, 66, source.id)
+    bytes.set_u64be(&mut header, 74, pos)
+    var request = mem.empty<u8>()
+    mem.clear(reply)
+    let sent = mem.try_extend(&mut request, &header).is_ok() && mem.try_extend(&mut request, &config.BACKENDS[i].name).is_ok() &&
+        await file_call(source.peer, COPY_RPC, &request, reply)
+    let _ = mem.release(request)
+    if !sent || mem.len(reply) < FILE_RESULT { return 503 }
+    bytes.get_u16be(mem.values(reply), 0)
+}
+
+async fn fetch_content(source: &mut CopySource, kind: u8, item: &managed.BackupContent, writer: &mut file.File,
+    reply: &mut mem.Buffer<u8>) -> bool {
+    var pos: u64 = 0
+    var expected = item.size
+    let deadline = clock.monotonic_us() + 3600000000
+    loop {
+        let status = await fetch_backup(source, kind, &item.digest, pos, reply)
+        if status == 425 && kind == managed.COPY_MANIFEST && pos == 0 && clock.monotonic_us() < deadline {
+            await timer.after(120.ms())
+            continue
+        }
+        if status != 200 { return false }
+        let total = bytes.get_u64be(mem.values(reply), 2)
+        if pos == 0 && kind == managed.COPY_MANIFEST {
+            if total == 0 || total > managed.manifest_limit() { return false }
+            expected = total
+            source.cloud = mem.values(reply)[10] == 1
+        }
+        let n = mem.len(reply) - FILE_RESULT
+        if total != expected || n != (expected - pos).min(managed.FILE_PART as u64) as usize { return false }
+        if file.write(writer, &mem.values(reply)[FILE_RESULT..FILE_RESULT + n]).is_err() { return false }
+        pos += n as u64
+        if pos == expected { return (await file.sync_async(writer)).is_ok() }
+    }
+}
+
+async fn collect_content(source: &mut CopySource, item: &managed.BackupContent, reply: &mut mem.Buffer<u8>) -> bool {
+    match await managed.copy_present(source.game, item) {
+        Ok(true) => return true,
+        Ok(false) => {}
+        Err(_) => return false,
+    }
+    var path: [u8; ..1024] = []
+    var writer = match managed.copy_stage(source.game, &mut path) { Ok(f) => f, Err(_) => return false }
+    let got = await fetch_content(source, managed.COPY_OBJECT, item, &mut writer, reply)
+    let closed = file.close(writer)
+    if !got || closed.is_err() || (await managed.copy_store(source.game, item, &path)).is_err() {
+        let _ = file.remove(&path)
+        return false
+    }
+    true
+}
+
+async fn receive_backup(source: &mut CopySource, reply: &mut mem.Buffer<u8>) -> bool {
+    var path: [u8; ..1024] = []
+    var writer = match managed.copy_stage(source.game, &mut path) { Ok(f) => f, Err(_) => return false }
+    let manifest = managed.BackupContent { digest: [0; 32], size: 0 }
+    var content = mem.empty<managed.BackupContent>()
+    var valid = await fetch_content(source, managed.COPY_MANIFEST, &manifest, &mut writer, reply)
+    if valid { valid = (await managed.copy_index(source.game, source.id, &mut writer, &mut content)).is_ok() }
+    if file.close(writer).is_err() { valid = false }
+    if valid {
+        for j in 0..mem.len(&content) {
+            let item = mem.values(&content)[j]
+            if !await collect_content(source, &item, reply) { valid = false; break }
+        }
+    }
+    let _ = mem.release(content)
+    if valid { valid = (await managed.copy_publish(source.game, source.id, &path, source.cloud)).is_ok() }
+    if !valid { let _ = file.remove(&path) }
+    valid
+}
+
+static var NEXT_COPY: Option<CopySource> = None
+
+fn copy_new(i: usize, peer: usize, id: u64) {
+    if NEXT_COPY.is_none() && managed.copy_begin(i, id) {
+        NEXT_COPY = Some(CopySource { game: i, peer: peer, id: id, name: LIVE.members[peer].name, cloud: false })
+    }
+}
+
+// One worker serves manual copies and periodically reconciles the owner
+// catalogs. Use the same single-writer reservation as local backups.
+#[pool(1)]
+async fn poll_backups() {
+    var reply = mem.empty<u8>()
+    var next = clock.monotonic_us() + 10000000
+    loop {
+        if let Some(job) = NEXT_COPY {
+            NEXT_COPY = None
+            var source = job
+            let copied = !control.DRAINING && await receive_backup(&mut source, &mut reply)
+            managed.copy_done(source.game, copied)
+            continue
+        }
+        if control.DRAINING { break }
+        if clock.monotonic_us() < next {
+            await timer.after(50.ms())
+            continue
+        }
+        next = clock.monotonic_us() + 10000000
+        for i in 0..config.NBACKENDS {
+            if NEXT_COPY.is_some() || control.DRAINING { break }
+            if !managed.copy_allowed(i) { continue }
+            let role = service_role(i)
+            if role == 0 || role == EXPORT { continue }
+            let peer = role as usize - 1
+            let source = CopySource { game: i, peer: peer, id: 0, name: LIVE.members[peer].name, cloud: false }
+            if await fetch_backup(&source, managed.COPY_CATALOG, &[0; 32], 0, &mut reply) != 200 { continue }
+            var at = FILE_RESULT
+            while at + 8 <= mem.len(&reply) {
+                let id = bytes.get_u64be(mem.values(&reply), at)
+                if managed.copy_required(i, id) { copy_new(i, peer, id); break }
+                at += 8
+            }
+        }
+    }
+    let _ = mem.release(reply)
+}

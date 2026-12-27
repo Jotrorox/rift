@@ -13,8 +13,11 @@ services you need in the Lua configuration. The
 
 Each service is off when omitted. Set `admin`, `web` or `status` to `false` or
 add `enabled = false` to disable one. A listen port of `0` lets the OS choose
-a free port. Rift prints the bound addresses on startup. Adding, removing
-or moving listeners and changing between HTTP and HTTPS require a restart.
+a free port. Rift prints the bound addresses on startup. Reload to add,
+remove, move or swap services, or change the web TLS configuration. Rift
+binds new addresses before accepting the change. If a port is unavailable
+the previous services keep running. Check `services` in `rift admin status`
+for the active endpoints.
 
 ## Operator accounts
 
@@ -44,6 +47,9 @@ variable names. Keep the token values out of the source and command line.
   alongside them. Names use 1–32 ASCII letters, digits, hyphens or underscores.
   `admin` and `web` are reserved. Up to 18 accounts are supported in total,
   including the primary web account and the local admin account.
+- Named web accounts can restrict access with `groups = { "arena" }`.
+  This also filters player lists, files, metrics and backups. See the
+  [operator guide](admin.md) for the grants allowed in a group scope.
 - Each token works on its own listener. The [permission table](admin.md#commands-and-permissions)
   applies to both. The server checks authorization on every API call.
   A reload updates grants and can switch to another variable already present
@@ -54,7 +60,8 @@ variable names. Keep the token values out of the source and command line.
   always requires its API.
 
 The dashboard offers views for live traffic and routes, player transfers,
-managed processes and consoles, backups, Lua plugins, permissions, messaging,
+managed processes and consoles, files, backups, Lua and Wasm workers,
+structured configuration editors, permissions, messaging,
 cluster state, configuration history, audit events and shutdown. The available
 sections depend on the account's grants. **Metrics** filters samples by name
 or label. Enable **Follow logs** in the console to read new output every two
@@ -107,22 +114,25 @@ seconds unless the field is a duration.
 
 | Path | Grant | Returns |
 | --- | --- | --- |
-| `/api/access` | Any authenticated account | Name and effective permission list |
+| `/api/access` | Any authenticated account | Name, effective permissions and optional group scope |
 | `/api/status` | `read` | Traffic, generation, listeners, routes, backends, queue sizes and online players |
 | `/api/players` | `read` | Players with connection IDs, UUIDs, names, protocol versions, languages and current servers |
-| `/api/directory`, `/api/directory/PLAYER` | `audit` | The 20 most recent [player records](database.md#player-directory) or one account by name or UUID, including its last IP address |
-| `/api/plugins` | `read` or `plugins` | Plugin names, Wasm worker state, commands, console commands, HTTP route IDs, timers and callback counts |
+| `/api/directory`, `/api/directory/PLAYER` | `audit` | The 20 most recent [player records](database.md#player-directory) or one account by name or UUID. New observations have an empty `last_ip` when `players.record_ip = false` |
+| `/api/plugins` | `read` or `plugins` | Plugin names, worker state, commands, console commands, HTTP route IDs, timers and callback counts |
 | `/api/plugins/ID/PATH` | `http` | An explicitly registered extension's response to GET or POST |
 | `/api/metrics` | `read` | Prometheus text |
 | `/api/metrics.json` | `read` | Timestamped JSON samples with metric names, labels and values |
 | `/api/servers`, `/api/groups` | `read` or `servers` | Managed processes and service groups |
 | `/api/templates` | `read` or `servers` | [Template sources, cached software and installer jobs](templates.md#sync-or-download-ahead-of-time) |
+| `/api/files` | `files` | Authorized server names and whether the template directory is visible |
+| `/api/files/templates[/PATH]`, `/api/files/servers/SERVER[/PATH]` | `files` | [List or download template and game files](#template-and-server-files) |
 | `/api/backups`, `/api/backups/SERVER` | `backups` | Backup eligibility, active job, last error and saved snapshots |
 | `/api/perms` | `perms` | Store readiness, replication mode, groups, users, tracks, nodes, destination rules and changes |
 | `/api/bus` | `bus` | Connections, subscriptions and delivery counters |
 | `/api/cluster` | `cluster` | Peer status and replicated state summary |
 | `/api/audit` | `audit` | Recent operator events |
 | `/api/config` | `config` | Current file as `source`, its SHA-256 `revision` and optional `cluster` deployment state |
+| `/api/definitions` | `config` | Active service groups, templates, server list and tab list with their [revision for edits](admin.md) |
 | `/api/history` | `config` | Archived revisions with timestamps and byte sizes |
 | `/api/history/REVISION` | `config` | Verified archived source and revision |
 
@@ -158,6 +168,49 @@ Snapshot IDs are strings. When [S3 mirroring](backups.md#mirror-snapshots-to-s3)
 is enabled, each eligible server has a separate `s3.snapshots` catalog.
 Check `s3.refreshed` to distinguish an empty catalog from one that has
 yet to be loaded. Use `backup SERVER refresh` to request a listing.
+
+### Template and server files
+
+Use the `files` grant with an operator token. A scoped operator can access
+only games in their assigned groups. Template access requires unrestricted
+scope. Writing plugins or startup configuration can run code with the
+game's operating system identity. Treat this grant as carefully as console access.
+
+| Target | Directory |
+| --- | --- |
+| `/api/files/templates` | [Template storage](templates.md), by default `local/templates` beside the configuration |
+| `/api/files/servers/SERVER` | The active managed game's working directory on the owning peer |
+
+Append a relative path, encoding each segment as UTF-8 URL data. For
+example, `/api/files/servers/lobby/config/message%20of%20the%20day.txt`
+identifies one game file. Each method uses the same path.
+
+| Method | Result |
+| --- | --- |
+| GET a directory | JSON with `files` and `truncated`. Each entry has `name`, `directory`, `bytes` and `modified` in Unix milliseconds. Lists are capped at 2,000 entries |
+| GET a file | An `application/octet-stream` attachment |
+| GET a template directory with `?manifest` | The tree's `directories` and `files`, with relative paths, file sizes and SHA-256 digests. Up to 20,000 entries |
+| PUT a file | Write the raw request body to a temporary file and rename it into place. Missing parent directories are created |
+| PUT with `?directory=1` | Create a directory with an empty request body |
+| DELETE | Remove a file or a directory and its contents |
+
+A successful mutation returns `{"ok":true}`. File uploads and downloads
+are limited to 64 MiB. Rift admits up to two concurrent file requests per
+process. On [managed peers](managed-peers.md) the operator's peer must have
+control of the game. The owner checks that permission again and transfers
+files in parts of up to 512 KiB. A download can return 409 if the file
+changes between parts.
+
+The selected root itself cannot be replaced or deleted. Paths reject
+symlinks, special files, empty or dot segments, backslashes, colons, control
+characters and reserved `.rift-*` names. Top-level template names cannot
+begin with a dot. Keep configuration, registration state and backups
+outside the served directories. A game reads edited files on its own
+schedule, often at reload or restart.
+
+Rift records mutations as `PUT files` or `DELETE files` in the audit log.
+When template replication is enabled, Rift publishes the updated template
+before acknowledging the edit and rolls back a failed publication.
 
 ### Plugin extensions
 
@@ -245,7 +298,8 @@ is true, review the file and the committed `cluster.revision` before sending
 
 A connection handles one request. Use a fixed content length for request
 bodies. Chunked requests are rejected. Handshakes, headers, body reads and
-response writes each have a five-second timeout. The operator services limit
+response writes each have a five-second timeout. File requests allow up to
+120 seconds for body reads and response writes. The operator services limit
 simultaneous connections to eight on `admin`, sixteen on `web` and sixteen
 on `status`. The standalone metrics listener allows eight connections.
 Requests beyond these limits may be disconnected.

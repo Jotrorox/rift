@@ -4,6 +4,7 @@ use control
 pub use database_io.{Component, Backend, Settings, DEFAULT, identifier, CAPACITY}
 use database_io.{BLOCK, Boot, Job, Op, Reply, valid_payload}
 use fmt
+use logger
 use os
 use str
 use thread
@@ -61,7 +62,7 @@ fn reply(job: Job, ok: bool, data: &[u8]) {
 fn lost() {
     if LOST { return }
     LOST = true
-    fmt.eprintln("rift: database session failed, stopping the controller to prevent conflicting ownership")
+    logger.error("database session failed, stopping the controller to prevent conflicting ownership")
     control.stop()
     control.FORCED = true
 }
@@ -125,7 +126,7 @@ pub fn open(settings: Settings) -> bool {
     loop {
         match thread.qget<Boot>() {
             Boot.Ready => {
-                if waiting { fmt.eprintln("rift: took over instance database") }
+                if waiting { logger.info("took over instance database") }
                 OWNER = Some(owner)
                 return true
             }
@@ -136,7 +137,7 @@ pub fn open(settings: Settings) -> bool {
                     return false
                 }
                 if control.SIGNALS.load() != 0 { os.exit(0) }
-                if !waiting { fmt.eprintln("rift: standing by until the database owner releases its lock") }
+                if !waiting { logger.info("standing by until the database owner releases its lock") }
                 waiting = true
             }
             Boot.Failed => { thread.join(owner); return false }

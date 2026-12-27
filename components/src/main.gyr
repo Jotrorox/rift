@@ -36,6 +36,24 @@ fn send() -> bool {
     ipc.finish(&mut OUT) && stdio.write_out(&OUT.data[0..OUT.end]).is_ok()
 }
 
+fn log_line(level: &[u8], text: &[u8]) -> Result<(), wasm.Error> {
+    ipc.start(&mut OUT, ipc.LOGGED)
+    ipc.bytes(&mut OUT, level)
+    ipc.bytes(&mut OUT, &text[0..text.len().min(4096)])
+    if !send() { return Err(wasm.Error.Host) }
+    Ok(())
+}
+
+fn captured(c: &mut wasi.Context) -> Result<(), wasm.Error> {
+    if wasi.stdout(c).len() > 0 { log_line("stdout", wasi.stdout(c))? }
+    if wasi.stderr(c).len() > 0 { log_line("stderr", wasi.stderr(c))? }
+    wasi.reset_stdio(c)
+    Ok(())
+}
+
+static var ENVIRONMENT: [[u8; ..8256]; ..16] = []
+static var NETWORK: [u8; ..4096] = []
+
 fn fail(msg: &[u8]) -> u8 {
     ipc.start(&mut OUT, ipc.FAIL)
     ipc.bytes(&mut OUT, &msg[0..msg.len().min(512)])
@@ -76,14 +94,33 @@ fn main() -> u8 {
     RELEASE.extend(release)
     let name = ipc.read(&IN, &mut r)
     let config = ipc.read(&IN, &mut r)
-    let store_path = ipc.read(&IN, &mut r)
+    let root = ipc.read(&IN, &mut r)
+    if root.len() > 960 { return fail("plugin path is too long") }
+    ROOT.extend(root)
     let allowed = match grants(ipc.read(&IN, &mut r)) {
         Some(mask) => mask,
         None => return fail("unknown, unsupported or duplicate component import"),
     }
+    HAS_DATA = allowed & rift.grant(rift.META_DATA_DIR) != 0
+    HAS_CONFIG = allowed & rift.grant(rift.META_CONFIG_DIR) != 0
+    let routes = ipc.read(&IN, &mut r)
+    if routes.len() > 4096 { return fail("network grants exceed 4096 bytes") }
+    NETWORK.extend(routes)
+    let timeout = ipc.read_number(&IN, &mut r)
+    if timeout == 0 || timeout > 60000 { return fail("invalid worker timeout") }
+    POLICY.timeout_ns = (if timeout <= 1000 { timeout.min(500) } else { timeout - 100 }) as u64 * 1000000
+    loop {
+        let key = ipc.read(&IN, &mut r)
+        if key.len() == 0 { break }
+        let value = ipc.read(&IN, &mut r)
+        if ENVIRONMENT.len() == 16 || key.len() + value.len() >= 8256 { return fail("invalid environment") }
+        var item: [u8; ..8256] = []
+        item.extend(key)
+        item.push(b'=')
+        item.extend(value)
+        ENVIRONMENT.push(item)
+    }
     if name.len() == 0 || name.len() > 32 || !ipc.done(&IN, &r) { return fail("invalid component settings") }
-    if WORKER && store_path.len() != 0 { return fail("job runners have no store") }
-    if !WORKER && !restore(store_path) { return fail("cannot read the private component store") }
     var binary: [u8; >..] = []
     if !load(&path, &mut binary) { return fail("cannot read the component file") }
     var code = wasi.linked()

@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 import zipfile
 
-from package import VERSION, TARGETS, entries, executable_target, native
+from package import VERSION, TARGETS, check_executable, entries, native
 
 
 def verify(archive):
@@ -63,9 +63,8 @@ def verify(archive):
         suffix = ".exe" if windows else ""
         if target != "source":
             for program in ("rift", "rift-component", "rift-database"):
-                if executable_target(root / (program + suffix)) != target:
-                    raise ValueError(f"wrong executable for {target}")
-        if target == native():
+                check_executable(root / (program + suffix), target, program)
+        if target.removesuffix("-musl") == native():
             def request(*args):
                 return subprocess.run([root / ("rift" + suffix), *args], cwd=directory, check=True,
                                       text=True, capture_output=True, timeout=15).stdout

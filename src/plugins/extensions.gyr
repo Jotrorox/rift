@@ -14,6 +14,10 @@ use wire
 const LIMIT_HTTP: usize = 32768
 const INVALID: &[u8] = "Invalid plugin response."
 const UNAVAILABLE: &[u8] = "Plugin unavailable."
+// Local decision for a Lua callback which failed while awaiting Raft.
+// Never expose an arbitrary Lua error or a guest's private response here.
+const STORE_UNCONFIRMED: u8 = 255
+const STORE_WARNING: &[u8] = "Storage write unconfirmed. Check the current value before retrying."
 const NOT_FOUND: &[u8] = "Plugin endpoint not found."
 static var HTTP_NODES: [json.Node; 16385] = [json.NODE; 16385]
 
@@ -29,6 +33,7 @@ fn operator_slot(owner: usize) -> Option<usize> {
 
 fn console_result(decision: &Decision, out: &mut mem.Buffer<u8>) -> u16 {
     match decision.action {
+        STORE_UNCONFIRMED => write_out(out, 503, STORE_WARNING),
         ipc.CONTINUE => write_out(out, 200, "Command completed."),
         ipc.MESSAGE | ipc.DENY => {
             var text: [u8; >..] = []
@@ -65,7 +70,7 @@ pub async fn run(actor: &[u8], line: &[u8], out: &mut mem.Buffer<u8>) -> u16 {
     ipc.bytes(f, actor)
     if let Some(n) = registration { ipc.bytes(f, &COMMANDS[n].canonical) } else { ipc.bytes(f, &config.COMMANDS[index]) }
     ipc.bytes(f, str.trim(&line[cut..line.len()]))
-    let result = if await answered(k, event.now() +% 1000000) {
+    let result = if await answered(k, queue_deadline(owner, ipc.COMMAND)) {
         console_result(&REQUESTS[k].result, out)
     } else { write_out(out, 503, UNAVAILABLE) }
     close(guard)
@@ -78,6 +83,7 @@ fn error_http(out: &mut mem.Buffer<u8>, status: u16, text: &[u8]) -> (u16, bool)
 
 fn http_result(k: usize, out: &mut mem.Buffer<u8>) -> (u16, bool) {
     let kind = REQUESTS[k].result.action
+    if kind == STORE_UNCONFIRMED { return error_http(out, 503, STORE_WARNING) }
     if kind == ipc.CONTINUE { return error_http(out, 404, NOT_FOUND) }
     if kind != ipc.RESPONSE { return error_http(out, 502, INVALID) }
     let f = &QUEUE[k]
@@ -108,7 +114,7 @@ pub async fn request(actor: &[u8], plugin: &[u8], method: &[u8], path: &[u8], bo
     for name in &config.HTTP { if config.equal(&name, plugin) { registered = true; break } }
     if !registered { return error_http(out, 404, NOT_FOUND) }
     var owner = MAX
-    for i in 0..COUNT { if config.equal(&LIVE[i].name, plugin) { owner = i; break } }
+    for i in &ORDER { if config.equal(&LIVE[i].name, plugin) { owner = i; break } }
     let k = match operator_slot(owner) { Some(k) => k, None => return error_http(out, 503, UNAVAILABLE) }
     let guard = Reservation { slot: k }
     let f = &mut QUEUE[k]
@@ -130,7 +136,7 @@ pub async fn request(actor: &[u8], plugin: &[u8], method: &[u8], path: &[u8], bo
         ctx.extend("\"}")
         ipc.bytes(f, &ctx)
     }
-    let response = if await answered(k, event.now() +% 1000000) {
+    let response = if await answered(k, queue_deadline(owner, ipc.HTTP)) {
         http_result(k, out)
     } else { error_http(out, 503, UNAVAILABLE) }
     close(guard)
@@ -162,7 +168,16 @@ pub fn extension() -> Option<Extension> {
 
 pub fn extension_pending() -> bool { next(MAX).is_some() }
 
-pub fn extension_error(slot: usize) { deliver(slot, REJECT) }
+// A Lua callback can now suspend on a replicated write. A timeout may
+// release and reuse its request slot before the callback resumes.
+pub fn extension_ticket(slot: usize) -> u64 {
+    let request = &REQUESTS[slot]
+    if request.owner == MAX && request.state == Status.Active { request.serial } else { 0 }
+}
+
+pub fn extension_error(slot: usize, unconfirmed: bool) {
+    if unconfirmed { deliver(slot, Decision { action: STORE_UNCONFIRMED, value: [] }) } else { deliver(slot, REJECT) }
+}
 
 pub fn extension_command(slot: usize, deny: bool, text: &[u8]) {
     if text.len() == 0 { deliver(slot, PASS); return }

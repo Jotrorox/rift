@@ -1,18 +1,33 @@
 // Public plugin inventory. The script owner publishes these only after
 // validation. Names are restricted to ASCII letters, digits, dot, - and _.
 use str
+use str.utf8
+use wire
 
-pub const MAX_PLUGINS: usize = 32
+pub const MAX_PLUGINS: usize = 64
 pub static var PLUGINS: [[u8; ..128]; MAX_PLUGINS] = [[]; MAX_PLUGINS]
 pub static var NPLUGINS: usize = 0
-pub const MAX_COMPONENTS: usize = 3
+// A reload can prepare a complete new set before retiring any live worker.
+// Only indices in COMPONENT_INDEX[0..NCOMPONENTS] are published.
+pub const MAX_ACTIVE_COMPONENTS: usize = 32
+pub const MAX_COMPONENTS: usize = MAX_ACTIVE_COMPONENTS * 2
+pub static var COMPONENT_INDEX: [usize; MAX_ACTIVE_COMPONENTS] = [0; MAX_ACTIVE_COMPONENTS]
 pub struct ComponentStatus {
     pub name: [u8; ..32], pub running: bool,
     pub callbacks: u64, pub failures: u64,
     pub background: bool, pub worker_running: bool,
     pub jobs: u64, pub jobs_pending: usize, pub job_errors: u64,
+    pub engine: [u8; ..8], pub version: [u8; ..64], pub state: [u8; ..16],
+    pub policy: [u8; ..16], pub restarts: u64, pub retry_ms: u64,
+    pub last_error: [u8; ..300], pub hooks: [u8; ..384], pub commands: [u8; ..2112],
+    pub grants: [u8; ..4096], pub ffi: bool, pub native_modules: bool,
+    pub data: bool, pub config: bool, pub network: bool, pub hot_reload: bool,
 }
-const EMPTY_COMPONENT: ComponentStatus = ComponentStatus { name: [], running: false, callbacks: 0, failures: 0, background: false, worker_running: false, jobs: 0, jobs_pending: 0, job_errors: 0 }
+pub const EMPTY_COMPONENT: ComponentStatus = ComponentStatus { name: [], running: false, callbacks: 0, failures: 0, background: false, worker_running: false, jobs: 0, jobs_pending: 0, job_errors: 0,
+    engine: [], version: [], state: [], policy: [], restarts: 0, retry_ms: 0,
+    last_error: [], hooks: [], commands: [], grants: [], ffi: false, native_modules: false,
+    data: false, config: false, network: false, hot_reload: false,
+}
 pub static var COMPONENTS: [ComponentStatus; MAX_COMPONENTS] = [EMPTY_COMPONENT; MAX_COMPONENTS]
 pub static var NCOMPONENTS: usize = 0
 pub const MAX_HTTP: usize = 32
@@ -55,27 +70,8 @@ pub fn plugins(out: &mut [u8; >..]) {
     }
     out.extend("],\"components\":[")
     for i in 0..NCOMPONENTS {
-        let c = &COMPONENTS[i]
         if i > 0 { out.push(b',') }
-        out.extend("{\"name\":\"")
-        out.extend(&c.name)
-        out.extend("\",\"running\":")
-        out.extend(if c.running { "true" } else { "false" })
-        out.extend(",\"callbacks\":")
-        str.push_u64(out, c.callbacks)
-        out.extend(",\"failures\":")
-        str.push_u64(out, c.failures)
-        out.extend(",\"background\":")
-        out.extend(if c.background { "true" } else { "false" })
-        out.extend(",\"worker_running\":")
-        out.extend(if c.worker_running { "true" } else { "false" })
-        out.extend(",\"jobs\":")
-        str.push_u64(out, c.jobs)
-        out.extend(",\"jobs_pending\":")
-        str.push_u64(out, c.jobs_pending as u64)
-        out.extend(",\"job_errors\":")
-        str.push_u64(out, c.job_errors)
-        out.push(b'}')
+        describe(&COMPONENTS[COMPONENT_INDEX[i]], out, false)
     }
     out.extend("],\"timers\":")
     str.push_u64(out, TIMERS as u64)
@@ -87,3 +83,140 @@ pub fn plugins(out: &mut [u8; >..]) {
     str.push_u64(out, EVENT_DROPS)
     out.push(b'}')
 }
+
+pub fn find_component(name: &[u8]) -> Option<usize> {
+    for k in 0..NCOMPONENTS {
+        let i = COMPONENT_INDEX[k]
+        if equal(name, &COMPONENTS[i].name) { return Some(i) }
+    }
+    None
+}
+
+fn plugin_words(out: &mut [u8; >..], value: &[u8]) {
+    out.push(b'[')
+    var it = str.fields(value)
+    var comma = false
+    while let Some(word) = it.next() {
+        if comma { out.push(b',') }
+        comma = true
+        out.push(b'"')
+        wire.put_escaped(out, word)
+        out.push(b'"')
+    }
+    out.push(b']')
+}
+
+fn describe(c: &ComponentStatus, out: &mut [u8; >..], detail: bool) {
+    out.extend("{\"name\":\"")
+    out.extend(&c.name)
+    out.extend("\",\"running\":")
+    out.extend(if c.running { "true" } else { "false" })
+    out.extend(",\"callbacks\":")
+    str.push_u64(out, c.callbacks)
+    out.extend(",\"failures\":")
+    str.push_u64(out, c.failures)
+    out.extend(",\"background\":")
+    out.extend(if c.background { "true" } else { "false" })
+    out.extend(",\"worker_running\":")
+    out.extend(if c.worker_running { "true" } else { "false" })
+    out.extend(",\"jobs\":")
+    str.push_u64(out, c.jobs)
+    out.extend(",\"jobs_pending\":")
+    str.push_u64(out, c.jobs_pending as u64)
+    out.extend(",\"job_errors\":")
+    str.push_u64(out, c.job_errors)
+    out.extend(",\"engine\":\"")
+    out.extend(&c.engine)
+    out.extend("\",\"mode\":\"persistent\",\"version\":\"")
+    wire.put_escaped(out, &c.version)
+    out.extend("\",\"status\":\"")
+    out.extend(&c.state)
+    out.extend("\",\"restart\":\"")
+    out.extend(&c.policy)
+    out.extend("\",\"restartable\":true,\"restarts\":")
+    str.push_u64(out, c.restarts)
+    out.extend(",\"retry_ms\":")
+    str.push_u64(out, c.retry_ms)
+    out.extend(",\"last_error\":")
+    if c.last_error.len() == 0 { out.extend("null") } else {
+        out.push(b'"')
+        wire.put_escaped(out, &c.last_error)
+        out.push(b'"')
+    }
+    if detail {
+        out.extend(",\"hooks\":")
+        plugin_words(out, &c.hooks)
+        out.extend(",\"commands\":")
+        plugin_words(out, &c.commands)
+        out.extend(",\"capabilities\":{\"allow\":")
+        plugin_words(out, &c.grants)
+        out.extend(",\"ffi\":")
+        out.extend(if c.ffi { "true" } else { "false" })
+        out.extend(",\"native_modules\":")
+        out.extend(if c.native_modules { "true" } else { "false" })
+        out.extend(",\"data\":")
+        out.extend(if c.data { "true" } else { "false" })
+        out.extend(",\"config\":")
+        out.extend(if c.config { "true" } else { "false" })
+        out.extend(",\"network\":")
+        out.extend(if c.network { "true" } else { "false" })
+        out.extend("},\"hot_reload\":")
+        out.extend(if c.hot_reload { "true" } else { "false" })
+    }
+    out.push(b'}')
+}
+
+pub fn plugin_status(name: &[u8], out: &mut [u8; >..]) -> bool {
+    let i = match find_component(name) { Some(j) => j, None => return false }
+    describe(&COMPONENTS[i], out, true)
+    true
+}
+
+// Keep diagnostics separate from the public inventory. The logs permission
+// is checked by the operator endpoint before it can read this ring.
+const TAIL: usize = 200
+struct Tail { count: usize, next: usize, lines: [[u8; ..300]; TAIL] }
+const EMPTY_TAIL: Tail = Tail { count: 0, next: 0, lines: [[]; TAIL] }
+static var LOGS: [Tail; MAX_COMPONENTS] = [EMPTY_TAIL; MAX_COMPONENTS]
+
+pub fn clear_plugin_logs(i: usize) {
+    LOGS[i].count = 0
+    LOGS[i].next = 0
+}
+
+pub fn plugin_log(i: usize, line: &[u8]) {
+    let tail = &mut LOGS[i]
+    let text = &mut tail.lines[tail.next]
+    text.clear()
+    // Limit encoded size as well as storage. A complete log tail fits in
+    // one 64 KiB control response even if lines contain quotes or slashes.
+    var size: usize = 0
+    for b in line {
+        size += if b == b'"' || b == b'\\' { 2 } else { 1 }
+        if size > 300 { break }
+        text.push(if b < 32 || b == 127 { b' ' } else { b })
+    }
+    if !utf8.valid(text) {
+        while text.len() != 0 && !utf8.valid(text) { let _ = text.pop() }
+    }
+    tail.count = (tail.count + 1).min(TAIL)
+    tail.next = (tail.next + 1) % TAIL
+}
+
+pub fn plugin_logs(name: &[u8], out: &mut [u8; >..]) -> bool {
+    let i = match find_component(name) { Some(j) => j, None => return false }
+    let tail = &LOGS[i]
+    out.extend("{\"name\":\"")
+    out.extend(&COMPONENTS[i].name)
+    out.extend("\",\"lines\":[")
+    for n in 0..tail.count {
+        if n > 0 { out.push(b',') }
+        out.push(b'"')
+        wire.put_escaped(out, &tail.lines[(tail.next + TAIL - tail.count + n) % TAIL])
+        out.push(b'"')
+    }
+    out.extend("]}")
+    true
+}
+
+pub fn copy_plugin_logs(source: usize, to: usize) { LOGS[to] = LOGS[source] }

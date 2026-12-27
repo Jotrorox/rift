@@ -1,0 +1,192 @@
+// A template image names only files below one validated top-level name.
+// Never replicate a host path, a link, a server tree, or a Git credential.
+// The Git marker is regenerated with the receiving peer's absolute path.
+use bus
+use bytes
+use config
+use hal.host.Errno
+use hal.timer
+use os.dir
+use os.file
+use mem
+use os.path
+use str
+
+pub const TREE_LIMIT: usize = 128 * 1024 * 1024
+const REPLICA_DIRECTORY: u8 = 1
+const REPLICA_FILE: u8 = 2
+const REPLICA_DELETE: u8 = 3
+
+pub fn valid_template_name(name: &[u8]) -> bool {
+    name.len() != 0 && name[0] != b'.' && str.find(name, b'/').is_none() && file_relative(name)
+}
+
+fn tree_string(image: &mut mem.Buffer<u8>, value: &[u8]) -> Result<(), Errno> {
+    var len: [u8; 2] = [0; 2]
+    bytes.set_u16be(&mut len, 0, value.len() as u16)
+    mem.try_extend(image, &len)?
+    mem.try_extend(image, value)
+}
+
+fn capture_item(full: &[u8], name: &[u8], image: &mut mem.Buffer<u8>) -> Result<(), Errno> {
+    let st = file.lstat(full)?
+    if st.kind != file.Kind.File && st.kind != file.Kind.Dir || !file_relative(name) { return Err(INVALID) }
+    if mem.len(image) + name.len() + 7 > TREE_LIMIT { return Err(TOO_LARGE) }
+    mem.try_push(image, if st.kind == file.Kind.File { REPLICA_FILE } else { REPLICA_DIRECTORY })?
+    tree_string(image, name)?
+    var length: [u8; 4] = [0; 4]
+    if st.kind == file.Kind.Dir { mem.try_extend(image, &length)?; return Ok(()) }
+    if st.size > FILE_LIMIT as u64 || st.size as usize + mem.len(image) + 4 > TREE_LIMIT { return Err(TOO_LARGE) }
+    let n = st.size as usize
+    bytes.set_u32be(&mut length, 0, n as u32)
+    mem.try_extend(image, &length)?
+    let start = mem.len(image)
+    mem.try_extend_zeroed(image, n)?
+    let stream = file.open(full)?
+    let read = file.read_exact_at(&stream, &mut mem.values_mut(image)[start..start + n], 0)
+    file.close(stream)?
+    read?
+    let after = file.lstat(full)?
+    if st.mtime != after.mtime || st.size != after.size { return Err(CONFLICT) }
+    Ok(())
+}
+
+pub async fn capture_template(source: &[u8], image: &mut mem.Buffer<u8>) -> Result<(), Errno> {
+    let name = path.basename(source)
+    let root = files_root(config.NONE, false)?
+    if !valid_template_name(name) || !str.eq(&file_path(&root, name)?, source) { return Err(INVALID) }
+    if absent(source) { mem.try_push(image, REPLICA_DELETE)?; return Ok(()) }
+    if file.lstat(source)?.kind == file.Kind.File {
+        mem.try_push(image, REPLICA_FILE)?
+        return capture_item(source, "", image)
+    }
+    if file.lstat(source)?.kind != file.Kind.Dir { return Err(INVALID) }
+    mem.try_push(image, REPLICA_DIRECTORY)?
+    let owned = !absent(&file_path(source, ".rift-source")?)
+    if owned {
+        let marker = checkout_at(source, source)?
+        tree_string(image, &marker.key)?
+        tree_string(image, &marker.commit)?
+    } else {
+        tree_string(image, "")?
+        tree_string(image, "")?
+    }
+    var walk = dir.walk(source)?
+    var count: usize = 0
+    var result: Result<(), Errno> = Ok(())
+    loop {
+        let entry = match dir.walk_next(&mut walk) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        let full = dir.walk_path(&walk)
+        let relative = &full[source.len() + 1..full.len()]
+        if str.eq(relative, ".rift-source") && owned { continue }
+        if entry.kind != dir.Kind.File && entry.kind != dir.Kind.Dir { result = Err(INVALID); break }
+        count += 1
+        if count > 20000 { result = Err(TOO_LARGE); break }
+        result = capture_item(full, relative, image)
+        if result.is_err() { break }
+        if count % 32 == 0 { await timer.after(1.ms()) }
+    }
+    dir.walk_close(walk)?
+    result
+}
+
+// Parse independently of local files and configured paths. Every voter,
+// including a witness, must make exactly the same decision on application.
+pub fn check_template(data: &[u8]) -> Result<(), bytes.Error> {
+    var r = bytes.reader(data)
+    let kind = r.read_u8()?
+    if kind == REPLICA_DELETE && r.is_done() { return Ok(()) }
+    if kind == REPLICA_DIRECTORY {
+        let key = bus.read_string(&mut r)?
+        let rev = bus.read_string(&mut r)?
+        if key.len() != 0 || rev.len() != 0 {
+            if !valid_digest(key, 64) || !valid_digest(rev, 40) && !valid_digest(rev, 64) { return Err(bytes.Error.Tag) }
+        }
+    } else if kind != REPLICA_FILE || r.is_done() { return Err(bytes.Error.Tag) }
+    var count: usize = 0
+    while !r.is_done() {
+        let entry = r.read_u8()?
+        let relative = bus.read_string(&mut r)?
+        let size = r.read_u32be()? as usize
+        if entry != REPLICA_FILE && entry != REPLICA_DIRECTORY || entry == REPLICA_DIRECTORY && size != 0 ||
+            size > FILE_LIMIT || !file_relative(relative) || count == 20000 { return Err(bytes.Error.Tag) }
+        let _ = r.read_bytes(size)?
+        if kind == REPLICA_FILE && (!r.is_done() || entry != REPLICA_FILE || relative.len() != 0) ||
+            kind == REPLICA_DIRECTORY && relative.len() == 0 { return Err(bytes.Error.Tag) }
+        count += 1
+    }
+    Ok(())
+}
+
+async fn extract_replica(name: &[u8], target: &[u8], data: &[u8]) -> Result<(), Errno> {
+    // The complete image passed check_template before entering the image.
+    var r = bytes.reader(data)
+    let kind = r.read_u8().unwrap()
+    if kind == REPLICA_DELETE { return Ok(()) }
+    if kind == REPLICA_DIRECTORY {
+        dir.create(target)?
+        let key = bus.read_string(&mut r).unwrap()
+        let rev = bus.read_string(&mut r).unwrap()
+        if key.len() != 0 {
+            // A deployment can change the Git ref before the next fetch.
+            // Keep the old source identity so the checkout remains owned
+            // but is reported as stale until a matching sync completes.
+            let destination = file_path(&file_template_root(), name)?
+            mark_checkout(target, &destination, key, rev)?
+        }
+    }
+    var count: usize = 0
+    while !r.is_done() {
+        let entry = r.read_u8().unwrap()
+        let relative = bus.read_string(&mut r).unwrap()
+        let size = r.read_u32be().unwrap() as usize
+        let value = r.read_bytes(size).unwrap()
+        let child = if relative.len() == 0 { file_path(path.dirname(target), path.basename(target))? } else { file_path(target, relative)? }
+        if entry == REPLICA_DIRECTORY { dir.create_all(&child)? } else {
+            dir.create_all(path.dirname(&child))?
+            if !absent(&child) { return Err(INVALID) }
+            file.write_atomic_mode(&child, value, 0x180)?
+        }
+        count += 1
+        if count % 32 == 0 { await timer.after(1.ms()) }
+    }
+    Ok(())
+}
+
+async fn install_replica(root: &[u8], stage: &[u8], name: &[u8], data: &[u8]) -> Result<(), Errno> {
+    let tree = file_path(stage, "new")?
+    await extract_replica(name, &tree, data)?
+    let current = files_root(config.NONE, true)?
+    if EDIT.token != 0 || !str.eq(&current, root) { return Err(CONFLICT) }
+    let target = target_file(root, name, false)?
+    let old = file_path(stage, "old")?
+    let replacing = !absent(&target)
+    if replacing { file.rename(&target, &old)? }
+    if data[0] != REPLICA_DELETE {
+        if let Err(e) = file.rename(&tree, &target) {
+            if replacing { let _ = file.rename(&old, &target) }
+            return Err(e)
+        }
+    }
+    let k = source_index(name)
+    if k != config.NONE { REVISIONS[k] = installed_revision(k) }
+    Ok(())
+}
+
+pub async fn install_template(name: &[u8], data: &[u8]) -> bool {
+    if EDIT.token != 0 || !valid_template_name(name) || check_template(data).is_err() { return false }
+    let root = match files_root(config.NONE, true) { Ok(p) => p, Err(_) => return false }
+    if file.lstat(&root).is_err() || file.is_link(&root) { return false }
+    let stage = match private_stage(&root, ".rift-replicate-") { Ok(p) => p, Err(_) => return false }
+    let result = await install_replica(&root, &stage, name, data)
+    // Keep an old tree if restoring it failed. A later successful commit
+    // can still materialize the authoritative version from the Raft image.
+    if result.is_ok() || absent(&file_path(&stage, "old").unwrap()) {
+        let _ = await remove_tree(&stage, false)
+    }
+    result.is_ok()
+}

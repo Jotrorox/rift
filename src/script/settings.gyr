@@ -4,6 +4,7 @@
 use admin
 use bus
 use cluster
+use history
 use config
 use plugins
 use fmt
@@ -50,6 +51,7 @@ fn begin() {
 }
 
 fn revert() {
+    admin.cancel_listeners()
     config.LISTENERS = OLD_LISTENERS
     config.BACKENDS = OLD_BACKENDS
     config.BACKEND_HOSTS = OLD_DNS
@@ -77,11 +79,14 @@ fn commit(rt: &Runtime) {
     config.ON_STATUS = rt.counts[STATUS] > 0
     config.ON_ROUTE = rt.counts[ROUTE] > 0
     LIVE_HOOKS = rt.counts
+    if rt.providers.len() > 0 { LIVE_HOOKS[JOIN] += 1; LIVE_HOOKS[SWITCH] += 1 }
+    permissions.observe_changes(rt.counts[PERMISSION_CHANGE] > 0)
+    provider_policy(rt.providers.len() > 0)
     POLICIES = NEXT_DECISIONS
     config.ON_LOGIN = rt.counts[LOGIN] > 0 || rt.counts[INITIAL] > 0 || remote_enabled(LOGIN) || remote_enabled(INITIAL)
     config.ON_TRANSFER = rt.counts[TRANSFER] > 0 || remote_enabled(TRANSFER)
-    config.ON_SWITCH = rt.counts[SWITCH] > 0
-    config.ON_JOIN = rt.counts[JOIN] > 0
+    config.ON_SWITCH = LIVE_HOOKS[SWITCH] > 0
+    config.ON_JOIN = LIVE_HOOKS[JOIN] > 0
     config.ON_LEAVE = rt.counts[LEAVE] > 0
     config.ON_KICK = rt.counts[KICK] > 0 || remote_enabled(KICK)
     config.ON_CHAT = rt.counts[CHAT] > 0
@@ -91,6 +96,8 @@ fn commit(rt: &Runtime) {
     permissions.commit()
     bus.commit()
     cluster.commit()
+    history.RECORD_IP = NEXT_RECORD_IP
+    history.REPLICATED = cluster.persistent()
     if config.REVISION != 0 { presentation.retire_owner(0) }
     presentation.commit()
     admin.commit()
@@ -287,23 +294,41 @@ fn metrics(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
             if config.overlaps(addr, config.LISTENERS[i].addr) { return Ok(bad("metrics overlaps a Minecraft listener")) }
         }
     }
-    if config.REVISION != 0 {
-        let unchanged = match (config.METRICS, OLD_METRICS) {
-            (Some(a), Some(b)) => config.same(a, b),
-            (None, None) => true,
-            _ => false,
+    Ok(true)
+}
+
+static var NEXT_RECORD_IP: bool = true
+
+fn directory_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    NEXT_RECORD_IP = true
+    let opts = lua.get_field(m, t, "players")?
+    if !is_nil(opts) {
+        if !is_table(m, opts) || !keys(m, opts, "record_ip", "unknown player directory option")? {
+            return Ok(bad("players must be a table containing record_ip"))
         }
-        if !unchanged { return Ok(bad("changing the metrics listener needs a restart")) }
+        NEXT_RECORD_IP = match lua.get_field(m, opts, "record_ip")? {
+            HostValue.Nil => true,
+            HostValue.Bool(b) => b,
+            _ => return Ok(bad("players.record_ip must be a boolean")),
+        }
+    }
+    if config.REVISION == 0 {
+        // managed.configure opens the instance database before cluster.commit.
+        // On a clustered node the local SQL rows are a projection, never the
+        // source from which a new Raft state machine is seeded.
+        let group = lua.get_field(m, t, "cluster")?
+        history.REPLICATED = is_table(m, group) && !is_nil(lua.get_field(m, group, "storage_path")?)
     }
     Ok(true)
 }
 
 fn read_config(m: &mut lua.VM, rt: &mut Runtime) -> Result<bool, lua.Error> {
     let t = rt.root
-    let allowed = "jobs storage integrations listeners backends routes metrics authentication forwarding fallback fallbacks translation health health_check proxy_protocol limits rate_limit login_rate_limit maintenance shutdown shutdown_timeout_ms status_cache_ms status_cache draining network queue backups database managed_state managed_servers service_groups templates template_sources template_storage software_cache permissions admin web status messaging cluster server_list tab_list text on_status on_route on_login on_initial_server on_join on_leave on_disconnect on_transfer on_before_transfer on_switch on_after_transfer on_kick on_chat on_command on_message on_menu on_dialog on_event commands plugins components"
+    let allowed = "players jobs storage integrations listeners backends routes metrics authentication forwarding fallback fallbacks translation health health_check proxy_protocol limits rate_limit login_rate_limit maintenance shutdown shutdown_timeout_ms status_cache_ms status_cache draining network queue backups database managed_state managed_servers service_groups templates template_sources template_storage software_cache permissions admin web status messaging cluster server_list tab_list text on_status on_route on_login on_initial_server on_join on_leave on_disconnect on_transfer on_before_transfer on_switch on_after_transfer on_kick on_chat on_command on_message on_menu on_dialog on_event on_permission_change context_providers extensions commands plugins components"
     if !keys(m, t, allowed, "unknown setting")? { return Ok(false) }
     if !register_hooks(m, rt)? || !listeners(m, t)? || !backends(m, t)? { return Ok(false) }
     rt.declared = config.NBACKENDS
+    if !directory_settings(m, t)? { return Ok(false) }
     if !managed.configure(m, t)? { return Ok(bad("invalid managed server configuration")) }
     if !targets() || !routes(m, t, rt.counts[ROUTE] > 0)? || !metrics(m, t)? { return Ok(false) }
     let groups = managed.pending_groups()
@@ -321,5 +346,8 @@ fn read_config(m: &mut lua.VM, rt: &mut Runtime) -> Result<bool, lua.Error> {
     if !plugins.configure(m, t)? || !plugins.compatible(&rt.names[0..rt.ncommands], &rt.plugins[0..rt.nplugins]) { return Ok(false) }
     if !plugins.check_http(&rt.http_ids) { return Ok(false) }
     if !admin.configure(m, t)? { return Ok(bad("invalid administration settings")) }
+    if config.REVISION == 0 {
+        for i in 0..rt.ncommands { permissions.check_command_grant(&rt.names[i], &DETAILS[i].permission) }
+    }
     Ok(true)
 }

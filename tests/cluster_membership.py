@@ -251,8 +251,8 @@ async def disaster(node, late, backend):
         assert await fetch(c) == []
     print("ok: fenced one-voter recovery, snapshots, permissions and stream redelivery")
 
-    # A missing learner's last claim remains in the log until an
-    # operator fences that machine and explicitly retires it.
+    # Before automatic expiry, retiring an explicitly fenced learner
+    # immediately releases its last claim.
     late.env["RIFT_CLUSTER_TOKEN"] = node.env["RIFT_CLUSTER_TOKEN"]
     edit(node, f"add {late.name} {HOST}:{late.peer}")
     await eventually(lambda: members(node), lambda rows: late.name in rows)
@@ -331,9 +331,13 @@ async def dynamic(nodes, backend):
     edit(seed, f"promote {w.name}")
     roles[w.name] = "witness"
     await converge([seed, a, w], roles)
+    # A transfer may be requested while the application and audit logs
+    # are advancing. The campaign must wait for these writes to replicate.
+    marker(seed, "handoff")
     seed.command(f"cluster transfer-leader {w.name}", ok=False)
     edit(seed, f"transfer-leader {a.name}")
     await converge([seed, a, w], roles, leader=a)
+    await wait_value([seed, a, w], "handoff")
     edit(a, f"demote {seed.name}")
     roles[seed.name] = "learner"
     await converge([seed, a, w], roles, leader=a)
@@ -350,7 +354,7 @@ async def dynamic(nodes, backend):
     d.start(source(d, True))
     roles[d.name] = "learner"
     await converge([a, w, d], roles, leader=a)
-    await wait_value([d], "before")
+    await wait_value([d], "handoff")
     edit(a, f"promote {d.name}")
     roles[d.name] = "voter"
     await converge([a, w, d], roles, leader=a)
@@ -452,20 +456,27 @@ end})
     assert await acquire() > fence
     print("ok: corruption rejection, deployed source export, new group and lease fencing")
 
-    # Check every slot boundary, including the last allocation and
-    # refusal to reuse a tombstone. Dormant learners never affect quorum.
-    ports = addresses(9, socket.SOCK_DGRAM)
-    for i, port in enumerate(ports[:8], start=2):
+    # Dormant learners never affect quorum. A retired physical slot can
+    # accept a new logical identity without reviving the old name.
+    slots = node.command("cluster members")["slots"]
+    assert slots == 31
+    ports = addresses(slots, socket.SOCK_DGRAM)
+    for i, port in enumerate(ports[:-1], start=2):
         edit(node, f"add learner{i} {HOST}:{port}")
         await eventually(lambda: members(node), lambda rows: len(rows) == i)
     edit(node, "remove learner4")
     await eventually(lambda: members(node), lambda rows: rows["learner4"]["role"] == "removed")
-    node.command(f"cluster add extra {HOST}:{ports[-1]}", ok=False)
-    assert node.command("cluster members")["slots"] == len(members(node)) == 9
+    assert node.metrics()["rift_cluster_membership_slots_free"] == 1
+    edit(node, f"add extra {HOST}:{ports[-1]}")
+    rows = await eventually(lambda: members(node), lambda r: "extra" in r)
+    assert rows["extra"]["slot"] == rows["learner4"]["slot"] == 4
+    assert rows["extra"]["id"] == slots + 1 and rows["learner4"]["role"] == "removed"
+    node.command(f"cluster add overflow {HOST}:{ports[2]}", ok=False)
+    assert node.command("cluster members")["slots"] == slots
     assert node.metrics()["rift_cluster_membership_slots_free"] == 0
     marker(node, "full")
     await wait_value(nodes, "full")
-    print("ok: full roster, unreused slots and quorum with offline learners")
+    print("ok: full roster, recycled physical slot and quorum with offline learners")
 
 
 async def replace_and_leave(nodes, backend):

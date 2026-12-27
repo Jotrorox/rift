@@ -2,6 +2,42 @@ use str
 use translate
 
 #[test]
+fn translation_staged_routes_release_their_own_state() {
+    let bytes = translate.retained_bytes()
+    let live = translate.live_stages()
+    var active = translate.route(756)
+    assert(translate.target(&mut active, 755))
+    // A large cursor stack retains a page until this route is reset.
+    var item: [u8; ..1100] = [22, 255, 255, 255, 1, 1, 1, 10, 0, 0, 7, 0, 1, 120, 0, 0, 4, 0]
+    for i in 0..1024 { item.push(i as u8) }
+    item.push(0)
+    var out: [u8; >..<] = []
+    translate.single(&mut active, &item, true, translate.PLAY, &mut out).unwrap()
+    let held = translate.retained_bytes()
+    assert(held > bytes && translate.live_stages() == live + 1)
+
+    var candidate = translate.route(335)
+    for _ in 0..16 {
+        assert(translate.target(&mut candidate, 777))
+        assert(translate.live_stages() == live + 27)
+        assert(!translate.target(&mut candidate, 334))
+        assert(translate.target(&mut candidate, 335))
+        assert(translate.live_stages() == live + 1 && translate.retained_bytes() == held)
+    }
+    translate.close(candidate)
+    out.clear()
+    translate.single(&mut active, &[20, 1, 0, 0], true, translate.PLAY, &mut out).unwrap()
+    assert(out.len() == item.len() && str.eq(&out[4..out.len()], &item[4..item.len()]))
+
+    // Growing the mapping must keep ownership of the first hop's pages.
+    assert(translate.append_stage(&mut active, 754))
+    assert(translate.retained_bytes() == held && translate.live_stages() == live + 2)
+    translate.reset(&mut active)
+    assert(translate.retained_bytes() == bytes && translate.live_stages() == live)
+    translate.close(active)
+}
+
+#[test]
 fn translation_nether_large_override() {
     let before = translate.retained_bytes()
     var up = translate.new(751, 736)

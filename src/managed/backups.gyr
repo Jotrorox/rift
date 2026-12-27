@@ -2,9 +2,11 @@
 // view of the last complete on-disk catalogs and current operation.
 use config
 use fmt
+use logger
 use hal.host.Errno
 use hal.timer
 use lua
+use mem
 use os
 use os.clock
 use os.dir
@@ -15,26 +17,58 @@ use str
 use s3
 use wire
 
-enum Job { Idle, Backup, Restore, Download, Upload, Refresh }
+enum Job { Idle, Backup, Restore, Download, Upload, Refresh, Forget, Moving, Copy }
 struct BackupPolicy {
     directory: [u8; ..1024],
     keep: usize,
     interval: usize,
     bytes: u64,
     files: usize,
+    save_commands: bool,
+    flush_ms: usize,
+    scheduled: [bool; MAX],
 }
-const NO_BACKUPS: BackupPolicy = BackupPolicy { directory: [], keep: 7, interval: 0, bytes: 0, files: 0 }
-const KEEP_MAX: usize = 64
+const NO_BACKUPS: BackupPolicy = BackupPolicy { directory: [], keep: 7, interval: 0, bytes: 0, files: 0, save_commands: true, flush_ms: 60000, scheduled: [true; MAX] }
+const KEEP_MAX: usize = 1000
 static var BACKUP: BackupPolicy = NO_BACKUPS
 static var NEXT_BACKUP: BackupPolicy = NO_BACKUPS
 static var JOB: Job = Job.Idle
 static var OWNER: usize = config.NONE
 static var REQUESTED: u64 = 0
-static var BACKUP_ERRORS: [[u8; ..192]; MAX] = [[]; MAX]
+static var BACKUP_ERRORS: [[u8; ..192]; MAX + 1] = [[]; MAX + 1]
+static var SKIPPED: [[[u8; ..1024]; ..16]; MAX + 1] = [[]; MAX + 1]
+static var LAST_ATTEMPT: [u64; MAX + 1] = [0; MAX + 1]
+static var ORPHAN_NAME: [u8; ..32] = []
+static var SAVE_PENDING: bool = false
+static var HALT_BACKUPS: bool = false
 static var DUE: [u64; MAX] = [0; MAX]
 
-struct Snapshot { id: u64, size: u64, files: u32, entries: u32 }
-static var CATALOG: [[Snapshot; ..KEEP_MAX]; MAX] = [[]; MAX]
+struct Snapshot {
+    id: u64, size: u64, files: u32, entries: u32, live: bool, flushed: bool,
+    changed: u64, objects: u32, skipped: u32, owner: [u8; ..64],
+}
+static var CATALOG: [[Snapshot; ..KEEP_MAX]; MAX + 1] = [[]; MAX + 1]
+
+fn backup_name(i: usize) -> &[u8] {
+    if i == MAX { return &ORPHAN_NAME }
+    &config.BACKENDS[i].name
+}
+
+fn schedule_groups(m: &mut lua.VM, group_list: lua.HostValue, d: &mut BackupPolicy) -> Result<(), lua.Error> {
+    if missing(group_list) { return Ok(()) }
+    d.scheduled = [false; MAX]
+    let n = count_array(m, group_list, MAX, "backups.groups")?
+    for k in 0..n {
+        let value = lua.table_get(m, group_list, lua.HostValue.Integer(k as i64 + 1))?
+        let name = lua.value_bytes(m, value)?
+        let i = config.backend(name).unwrap_or(config.NONE)
+        if i >= config.NBACKENDS || NEXT[i].group.slots == 0 || NEXT[i].group.first != i || d.scheduled[i] {
+            return Err(invalid("backups.groups requires distinct service group names", name))
+        }
+        for j in i..i + NEXT[i].group.slots { d.scheduled[j] = true }
+    }
+    Ok(())
+}
 
 fn check_backups(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
     let t = lua.get_field(m, root, "backups")?
@@ -42,12 +76,15 @@ fn check_backups(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
     NEXT_S3 = s3.NONE
     let d = &mut NEXT_BACKUP
     if !missing(t) {
-        fields(m, t, "directory keep interval_ms max_bytes max_files s3")?
+        fields(m, t, "directory keep interval_ms max_bytes max_files s3 groups save_commands flush_timeout_ms")?
         s3_settings(m, lua.get_field(m, t, "s3")?)?
         d.directory = resolved(&value(m, t, "directory", "backups")?)?
         if d.directory.len() > 900 { return Err(invalid("backup path exceeds 900 bytes", "")) }
         d.keep = count(m, t, "keep", 7, 1, KEEP_MAX)?
-        d.interval = count(m, t, "interval_ms", 0, 0, 30 * DAY)?
+        d.save_commands = flag(m, t, "save_commands", true)?
+        d.flush_ms = count(m, t, "flush_timeout_ms", 60000, 100, 60000)?
+        schedule_groups(m, lua.get_field(m, t, "groups")?, d)?
+        d.interval = count(m, t, "interval_ms", 21600000, 0, 30 * DAY)?
         if d.interval > 0 && d.interval < 60000 { return Err(invalid("backup interval must be zero or at least one minute", "")) }
         d.bytes = count(m, t, "max_bytes", 68719476736, 1, 1099511627776)? as u64
         d.files = count(m, t, "max_files", 100000, 1, 1000000)?
@@ -73,8 +110,13 @@ fn check_backups(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
             }
         }
     }
-    if CONFIGURED && (!s3.same(&NEXT_S3, &S3) || !str.eq(&d.directory, &BACKUP.directory) || d.keep != BACKUP.keep || d.interval != BACKUP.interval ||
-        d.bytes != BACKUP.bytes || d.files != BACKUP.files) {
+    if CONFIGURED {
+        for i in 0..MAX {
+            if BACKUP.scheduled[i] != d.scheduled[i] { return Err(invalid("changing backup groups requires a restart", "")) }
+        }
+    }
+    if CONFIGURED && (!s3.same(&NEXT_S3, &S3) || !config.equal(&d.directory, &BACKUP.directory) || d.keep != BACKUP.keep || d.interval != BACKUP.interval ||
+        d.bytes != BACKUP.bytes || d.files != BACKUP.files || d.flush_ms != BACKUP.flush_ms || d.save_commands != BACKUP.save_commands) {
         return Err(invalid("changing backups requires a restart", ""))
     }
     Ok(())
@@ -89,73 +131,177 @@ fn job_name(i: usize) -> &[u8] {
         Job.Download => "download",
         Job.Upload => "upload",
         Job.Refresh => "refresh",
+        Job.Forget => "forget",
+        Job.Moving => "moving",
+        Job.Copy => "copy",
     }
+}
+
+fn backup_blocks(i: usize) -> bool {
+    OWNER == i && !(JOB == Job.Backup && running(i)) && JOB != Job.Refresh && JOB != Job.Upload && JOB != Job.Forget && JOB != Job.Copy
 }
 
 fn backup_eligible(i: usize) -> bool {
-    if BACKUP.directory.len() == 0 || !owns(i) || CLOSING || JOB != Job.Idle { return false }
+    if BACKUP.directory.len() == 0 || i >= config.NBACKENDS || !owns(i) || CLOSING || HALT_BACKUPS ||
+        JOB != Job.Idle || moving(i) { return false }
     let s = &SERVERS[i]
-    LIVE[i].policy.storage == Storage.Persistent && s.active && s.state == State.Stopped &&
-        !s.start && !s.stopping && !s.removing && s.pid == 0 && s.reservations == 0 && s.retry_at == 0 &&
-        world_offline(i) && owned(i)
+    if LIVE[i].policy.storage != Storage.Persistent || !s.active || s.start || s.stopping || s.removing ||
+        s.retry_at != 0 || !owned(i) || uploading(&LIVE[i].directory) { return false }
+    if s.state == State.Running { return s.pid > 0 }
+    s.state == State.Stopped && s.pid == 0 && s.reservations == 0 && world_offline(i)
+}
+
+fn backup_row(i: usize, out: &mut [u8; >..]) {
+    fmt.push(out, "{{\"name\":\"{}\",\"eligible\":{},\"job\":\"{}\",\"last_attempt\":{},\"last_error\":\"", backup_name(i), backup_eligible(i), job_name(i), LAST_ATTEMPT[i] / 1000)
+    wire.put_escaped(out, &BACKUP_ERRORS[i])
+    out.extend("\",\"skipped\":[")
+    for j in 0..SKIPPED[i].len() {
+        if j != 0 { out.push(b',') }
+        out.push(b'"')
+        wire.put_escaped(out, &SKIPPED[i][j])
+        out.push(b'"')
+    }
+    out.extend("],\"snapshots\":[")
+    for j, entry in CATALOG[i] {
+        if j != 0 { out.push(b',') }
+        fmt.push(out, "{{\"id\":\"{}\",\"created\":{},\"bytes\":{},\"files\":{},", entry.id, entry.id / 1000, entry.size, entry.files)
+        fmt.push(out, "\"live\":{},\"flushed\":{},\"changed_bytes\":{},\"new_objects\":{},\"skipped\":{},\"owner\":\"", entry.live, entry.flushed, entry.changed, entry.objects, entry.skipped)
+        wire.put_escaped(out, &entry.owner)
+        out.extend("\"}")
+    }
+    out.push(b']')
+    cloud_json(i, out)
+    out.push(b'}')
+}
+
+fn archived_slot(name: &[u8]) -> usize {
+    if let Some(i) = config.backend(name) {
+        if owns(i) || distributed(i) || delegated(i) || LIVE[i].name.len() != 0 { return i }
+    }
+    if BACKUP.directory.len() == 0 || name.len() == 0 || name.len() > 32 || !str.is_alnum(name[0]) { return config.NONE }
+    for c in name { if !str.is_alnum(c) && c != b'_' && c != b'-' && c != b'.' { return config.NONE } }
+    if !safe_relative(name) { return config.NONE }
+    if config.equal(name, &ORPHAN_NAME) { return MAX }
+    if JOB != Job.Idle { return config.NONE }
+    ORPHAN_NAME = []
+    ORPHAN_NAME.extend(name)
+    BACKUP_ERRORS[MAX] = []
+    LAST_ATTEMPT[MAX] = 0
+    REFRESHED[MAX] = false
+    REMOTE_CATALOG[MAX].objects.clear()
+    if scan_snapshots(MAX).is_err() || !cloud_enabled() && CATALOG[MAX].len() == 0 { ORPHAN_NAME = []; return config.NONE }
+    MAX
+}
+
+fn append_retired_row(comma: bool, out: &mut mem.Buffer<u8>) -> bool {
+    var row: [u8; >..] = []
+    if comma { row.push(b',') }
+    backup_row(MAX, &mut row)
+    mem.len(out) + row.len() <= 64 * 1024 * 1024 && mem.try_extend(out, &row).is_ok()
+}
+
+// A retired game's directory is still a recovery source. Use the same
+// validated, single-slot catalog as a direct lookup instead of reserving
+// a managed process slot for every name ever seen in the repository.
+pub async fn append_retired(var comma: bool, out: &mut mem.Buffer<u8>) -> bool {
+    if STARTUP != 1 || BACKUP.directory.len() == 0 || CLOSING { return true }
+    var folder = match dir.open(&BACKUP.directory) { Ok(d) => d, Err(_) => return false }
+    var name: [u8; 256] = [0; 256]
+    var scanned: usize = 0
+    var ok = true
+    loop {
+        let entry = match dir.next(&mut folder, &mut name) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(_) => { ok = false; break }
+        }
+        scanned += 1
+        if scanned > 8192 { ok = false; break }
+        if entry.len > 32 || entry.len == 0 || name[0] == b'.' { continue }
+        let key = &name[0..entry.len]
+        if archived_slot(key) != MAX || CATALOG[MAX].len() == 0 { continue }
+        if !append_retired_row(comma, out) { ok = false; break }
+        comma = true
+        await timer.after(1.ms())
+        if CLOSING { break }
+    }
+    dir.close(folder).is_ok() && ok
 }
 
 pub fn backups(name: &[u8], out: &mut [u8; >..]) -> bool {
-    if name.len() > 0 && !owns(config.backend(name).unwrap_or(config.NONE)) { return reject(out, "Unknown managed server.") }
     let enabled = BACKUP.directory.len() != 0
+    let selected = if name.len() > 0 { archived_slot(name) } else { config.NONE }
+    if name.len() > 0 && selected == config.NONE { return reject(out, "Unknown managed server or backup set.") }
     fmt.push(out, "{{\"enabled\":{},\"keep\":{},\"servers\":[", enabled, BACKUP.keep)
     var comma = false
-    for i in 0..config.NBACKENDS {
-        let d = &LIVE[i]
-        if !enabled || !owns(i) || d.policy.storage != Storage.Persistent { continue }
-        if name.len() > 0 && !str.eq(name, &d.name) { continue }
-        if comma { out.push(b',') }
-        comma = true
-        fmt.push(out, "{{\"name\":\"{}\",\"eligible\":{},\"job\":\"{}\",\"last_error\":\"", &d.name, backup_eligible(i), job_name(i))
-        wire.put_escaped(out, &BACKUP_ERRORS[i])
-        out.extend("\",\"snapshots\":[")
-        for j, entry in CATALOG[i] {
-            if j != 0 { out.push(b',') }
-            fmt.push(out, "{{\"id\":\"{}\",\"created\":{},\"bytes\":{},\"files\":{}}}", entry.id, entry.id / 1000, entry.size, entry.files)
+    if enabled && selected != config.NONE {
+        backup_row(selected, out)
+    } else if enabled {
+        for i in 0..config.NBACKENDS {
+            if !owns(i) && CATALOG[i].len() == 0 || LIVE[i].policy.storage != Storage.Persistent { continue }
+            if comma { out.push(b',') }
+            comma = true
+            backup_row(i, out)
         }
-        out.push(b']')
-        cloud_json(i, out)
-        out.push(b'}')
     }
     out.extend("]}")
+    true
+}
+
+pub fn forget_backups(name: &[u8], which: &[u8], out: &mut [u8; >..]) -> bool {
+    if BACKUP.directory.len() == 0 || STARTUP != 1 || CLOSING || JOB != Job.Idle { return reject(out, "Backups disabled or busy.") }
+    let i = archived_slot(name)
+    if i == config.NONE || i < MAX && moving(i) { return reject(out, "Unknown or moving backup set.") }
+    REQUESTED = 0
+    if !config.equal(which, "all") {
+        REQUESTED = str.parse_u64(which).unwrap_or(0)
+        if REQUESTED == 0 || which.len() > 16 || !config.equal(which, fmt.text(n = 24, "{}", REQUESTED).bytes()) {
+            return reject(out, "Use backups forget NAME ID|all.")
+        }
+        if !cloud_enabled() && snapshot_info(i, REQUESTED).is_none() { return reject(out, "Unknown backup ID.") }
+    }
+    OWNER = i
+    JOB = Job.Forget
+    BACKUP_ERRORS[i] = []
+    out.extend("Backup deletion requested.")
     true
 }
 
 fn backup_error(i: usize, message: &[u8]) {
     BACKUP_ERRORS[i] = []
     BACKUP_ERRORS[i].extend(&message[0..message.len().min(192)])
-    fmt.eprintln("rift: server {}: {}", &LIVE[i].name, &BACKUP_ERRORS[i])
+    logger.error(fmt.text(n = 1024, "server {}: {}", backup_name(i), &BACKUP_ERRORS[i]).bytes())
 }
 
 fn backup_request(i: usize, restore: bool, which: &[u8], out: &mut [u8; >..]) -> bool {
     if BACKUP.directory.len() == 0 { return reject(out, "Backups are disabled.") }
     if STARTUP != 1 { return reject(out, "The backup repository is starting.") }
     if JOB != Job.Idle { return reject(out, "A backup or restore is already in progress.") }
-    if !backup_eligible(i) { return reject(out, "Stop the persistent server and verify its ownership marker first.") }
-    if !port_free(i) { return reject(out, "The server port is occupied.") }
+    if !backup_eligible(i) { return reject(out, "Verify that the persistent server is stable and has an ownership marker.") }
+    if restore && (SERVERS[i].players != 0 || SERVERS[i].reservations != 0) { return reject(out, "Server has players or pending connections.") }
+    if !running(i) && !port_free(i) { return reject(out, "The server port is occupied.") }
     let (verb, arg) = str.split_once(which, b' ').unwrap_or((which, ""))
     if restore && config.equal(verb, "s3") { return remote_request(i, Job.Download, arg, out) }
     if !restore && config.equal(verb, "upload") { return remote_request(i, Job.Upload, arg, out) }
     if !restore && config.equal(which, "refresh") { return remote_request(i, Job.Refresh, "", out) }
     if restore {
         if CATALOG[i].len() == 0 { return reject(out, "No backup available for this server.") }
-        if which.len() == 0 || str.eq(which, "latest") {
+        if which.len() == 0 || config.equal(which, "latest") {
             REQUESTED = CATALOG[i][0].id
         } else {
             var found = false
             for entry in CATALOG[i] {
                 let id = fmt.text(n = 24, "{}", entry.id)
-                if str.eq(id.bytes(), which) { REQUESTED = entry.id; found = true; break }
+                if config.equal(id.bytes(), which) { REQUESTED = entry.id; found = true; break }
             }
             if !found { return reject(out, "Unknown backup ID.") }
         }
         if !absent(&rollback_path(i)) { return reject(out, "An earlier restore still has a rollback directory.") }
     } else if which.len() != 0 { return reject(out, "Use backup NAME.") }
+    if !restore {
+        REQUESTED = clock.realtime_ns() / 1000000
+        if CATALOG[i].len() > 0 { REQUESTED = REQUESTED.max(CATALOG[i][0].id + 1) }
+    }
     OWNER = i
     JOB = if restore { Job.Restore } else { Job.Backup }
     BACKUP_ERRORS[i] = []
@@ -194,8 +340,8 @@ fn backup_lock() -> Result<file.File, Errno> {
 
 fn load_backups() -> bool {
     for i in 0..config.NBACKENDS {
-        if !owns(i) || LIVE[i].policy.storage != Storage.Persistent { continue }
-        if !recover_restore(i) || scan_snapshots(i, false).is_err() {
+        if (!owns(i) && !distributed(i) && !delegated(i)) || LIVE[i].policy.storage != Storage.Persistent { continue }
+        if owns(i) && !recover_restore(i) || scan_snapshots(i).is_err() {
             backup_error(i, "cannot safely open backups or recover a previous restore")
             return false
         }
@@ -207,11 +353,11 @@ fn load_backups() -> bool {
 fn schedule_backup(now: u64) {
     if BACKUP.interval == 0 { return }
     for i in 0..config.NBACKENDS {
-        if now < DUE[i] || !backup_eligible(i) { continue }
+        if !BACKUP.scheduled[i] || now < DUE[i] || !backup_eligible(i) { continue }
         var reply: [u8; >..] = []
         if !backup_request(i, false, "", &mut reply) {
             backup_error(i, &reply)
-            DUE[i] = now + 60000
+            DUE[i] = now + 900000
         }
         return
     }
@@ -223,29 +369,171 @@ async fn backup_worker() {
         let now = clock.realtime_ns() / 1000000
         if JOB == Job.Idle && now >= scan_at {
             schedule_backup(now)
-            scan_at = now + 5000
+            scan_at = now + 60000
         }
-        if JOB == Job.Idle { await timer.after(50.ms()); continue }
+        if JOB == Job.Idle || JOB == Job.Moving || JOB == Job.Copy { await timer.after(50.ms()); continue }
         let i = OWNER
+        LAST_ATTEMPT[i] = now
         let result = match JOB {
-            Job.Backup => await take_snapshot(i, now),
-            Job.Restore => await restore_snapshot(i, REQUESTED),
+            Job.Backup => await take_snapshot(i, REQUESTED),
+            Job.Restore => await recover_game(i, REQUESTED, false),
             Job.Upload => await mirror(i, REQUESTED, true),
             Job.Refresh => await refresh_cloud(i, 0),
-            Job.Download => await restore_cloud(i, REQUESTED),
-            Job.Idle => Err(INVALID),
+            Job.Download => await recover_game(i, REQUESTED, true),
+            Job.Forget => await forget_snapshots(i, REQUESTED),
+            Job.Idle | Job.Moving | Job.Copy => Err(INVALID),
         }
         if let Err(e) = result {
-            let reason = if e.code == sys.E2BIG { "configured size or entry limit exceeded" } else if e.code == sys.EIO { "snapshot verification or file I/O failed" } else if e.code == sys.EINVAL { "unsupported file, unsafe path or wrong snapshot identity" } else { os.strerror(e) }
+            let reason = if e.code == sys.E2BIG { "configured size or entry limit exceeded" } else if e.code == sys.ENOSPC {
+                "insufficient disk space including the 256 MiB reserve"
+            } else if e.code == sys.EIO { "snapshot verification or file I/O failed" } else if e.code == sys.EINVAL {
+                "unsupported file, unsafe path or wrong snapshot identity"
+            } else { os.strerror(e) }
             let text = fmt.text(n = 192, "{} failed: {}", job_name(i), reason)
             if BACKUP_ERRORS[i].len() == 0 { backup_error(i, text.bytes()) }
             if JOB == Job.Backup { DUE[i] = now + 900000 }
         } else {
             if JOB == Job.Backup { DUE[i] = clock.realtime_ns() / 1000000 + BACKUP.interval as u64 }
-            fmt.eprintln("rift: {} complete for {}", job_name(i), &LIVE[i].name)
+            logger.info(fmt.text(n = 1024, "{} complete for {}", job_name(i), backup_name(i)).bytes())
         }
         OWNER = config.NONE
         JOB = Job.Idle
     }
     WORKERS -= 1
+}
+
+enum SaveReply { Other, Flushed, Queued }
+
+// Match a complete console reply. A player's chat or an echoed command
+// containing the same words must not release the save barrier.
+fn save_reply(raw: &[u8]) -> SaveReply {
+    var plain: [u8; ..1024] = []
+    var at: usize = 0
+    while at < raw.len() {
+        if raw[at] == 27 && at + 1 < raw.len() && raw[at + 1] == b'[' {
+            at += 2
+            while at < raw.len() && (str.is_digit(raw[at]) || raw[at] == b';') { at += 1 }
+            if at == raw.len() || raw[at] != b'm' { return SaveReply.Other }
+        } else {
+            if plain.len() == 1024 { return SaveReply.Other }
+            plain.push(raw[at])
+        }
+        at += 1
+    }
+    let text = str.trim(&plain)
+    let (prefix, reply) = match str.strip_suffix(text, "Saved the game") {
+        Some(v) => (v, SaveReply.Flushed),
+        None => match str.strip_suffix(text, "Saved the world") {
+            Some(v) => (v, SaveReply.Queued),
+            None => return SaveReply.Other,
+        },
+    }
+    // Recent Paper builds prefix command output with "System chat:".
+    let part = str.trim(prefix)
+    let tag = str.trim(str.strip_suffix(part, "System chat:").unwrap_or(part))
+    if tag.len() == 0 { return reply }
+    if tag.len() < 15 || tag[0] != b'[' || tag[3] != b':' || tag[6] != b':' { return SaveReply.Other }
+    for j in 1..9 {
+        if j != 3 && j != 6 && !str.is_digit(tag[j]) { return SaveReply.Other }
+    }
+    let rest = &tag[9..tag.len()]
+    if str.eq(rest, " INFO]:") || str.eq(rest, " INFO]") || str.eq(rest, "] [Server thread/INFO]:") { return reply }
+    SaveReply.Other
+}
+
+// Both a direct child and a reattached keeper append to the same log.
+// Only consume bytes written after this request. A reply can span reads.
+async fn pause_saves(i: usize, pid: i32, guard: &mut WorldStamp) -> Result<(), Errno> {
+    if !BACKUP.save_commands || pid == 0 { return Ok(()) }
+    let log = file_path(&LIVE[i].directory, "rift-server.log")?
+    let cursor = regular(&log, sys.O_RDONLY)?
+    let size = file.size(&cursor)
+    let _ = file.close(cursor)
+    var offset = size?
+    let queue = &mut SERVERS[i].console
+    if !running(i) || SERVERS[i].pid != pid || queue.len() > MAX_QUEUE - 64 { return Err(CONFLICT) }
+    queue.extend("save-off\nsave-all flush\n")
+    SAVE_PENDING = true
+    var line: [u8; ..1024] = []
+    var overflow = false
+    let deadline = now_ms() + BACKUP.flush_ms as u64
+    while !CLOSING && !HALT_BACKUPS && running(i) && SERVERS[i].pid == pid && now_ms() < deadline {
+        await timer.after(20.ms())
+        let f = regular(&log, sys.O_RDONLY)?
+        let end = file.size(&f).unwrap_or(0)
+        if end < offset { offset = 0; line.clear(); overflow = false }
+        let count = file.read_at(&f, &mut ARCHIVE_BUFFER, offset)
+        let _ = file.close(f)
+        let n = count?
+        offset += n as u64
+        for c in &ARCHIVE_BUFFER[0..n] {
+            if c == b'\n' {
+                if !overflow {
+                    match save_reply(&line) {
+                        SaveReply.Flushed => return Ok(()),
+                        SaveReply.Queued => return await wait_for_regions(i, pid, deadline, guard),
+                        SaveReply.Other => {}
+                    }
+                }
+                line.clear()
+                overflow = false
+            } else if line.len() < 1024 { line.push(c) } else { overflow = true }
+        }
+    }
+    backup_error(i, "save-all flush was not confirmed by the game")
+    Err(DAMAGED)
+}
+
+async fn resume_saves(i: usize, pid: i32) -> Result<(), Errno> {
+    if !SAVE_PENDING { return Ok(()) }
+    var sent = false
+    if running(i) && SERVERS[i].pid == pid {
+        SERVERS[i].console.extend("save-on\n")
+        let deadline = now_ms() + 2000
+        while running(i) && SERVERS[i].pid == pid && SERVERS[i].console.len() != 0 && now_ms() < deadline {
+            await timer.after(10.ms())
+        }
+        sent = SERVERS[i].console.len() == 0 && SERVERS[i].pid == pid
+    }
+    SAVE_PENDING = false
+    if sent { return Ok(()) }
+    backup_error(i, "could not confirm delivery of save-on, check the game console")
+    Err(DAMAGED)
+}
+
+// A running game may only be restored with no players or in-flight logins.
+// Hold the admission fence through both renames, including all error paths.
+async fn recover_game(i: usize, id: u64, cloud: bool) -> Result<(), Errno> {
+    if SERVERS[i].reservations != 0 || SERVERS[i].players != 0 { return Err(CONFLICT) }
+    let restart = running(i)
+    if restart {
+        request_stop(i, false)
+        let deadline = now_ms() + LIVE[i].policy.stop_ms as u64 + 5000
+        while SERVERS[i].state != State.Stopped && now_ms() < deadline && !CLOSING { await timer.after(25.ms()) }
+    }
+    let result: Result<(), Errno> = if CLOSING || SERVERS[i].pid != 0 || SERVERS[i].state != State.Stopped || !world_offline(i) {
+        Err(CONFLICT)
+    } else if cloud { await restore_cloud(i, id) } else { await restore_snapshot(i, id) }
+    if restart && !CLOSING && !SERVERS[i].disabled && !paused(i) { request_start(i) }
+    result
+}
+
+pub const BACKUP_STATUS: u8 = 1
+pub const BACKUP_CREATE: u8 = 2
+pub const BACKUP_RESTORE: u8 = 3
+pub const BACKUP_FORGET: u8 = 4
+pub const BACKUP_ROW: u8 = 5
+
+pub fn backup_limits() -> (bool, usize) { (BACKUP.directory.len() != 0, BACKUP.keep) }
+
+pub fn backup_operation(i: usize, action: u8, options: &[u8], out: &mut [u8; >..]) -> bool {
+    if i >= config.NBACKENDS || !owns(i) { return reject(out, "Unknown managed server.") }
+    if action == BACKUP_STATUS { return backups(backup_name(i), out) }
+    if action == BACKUP_ROW {
+        if BACKUP.directory.len() != 0 && LIVE[i].policy.storage == Storage.Persistent { backup_row(i, out) }
+        return true
+    }
+    if action == BACKUP_FORGET { return forget_backups(backup_name(i), options, out) }
+    if action != BACKUP_CREATE && action != BACKUP_RESTORE { return false }
+    backup_request(i, action == BACKUP_RESTORE, options, out)
 }

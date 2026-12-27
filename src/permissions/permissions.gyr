@@ -13,6 +13,29 @@ fn current() -> &State {
 // Publish a fully validated candidate. Only called after every module
 // accepted the new configuration, or after an operator write was saved.
 pub fn commit() {
+    let active = &STATES[LIVE]
+    let next = &mut STATES[1 - LIVE]
+    // A validated configuration can replace grants without a command. Keep
+    // it observable, but never synthesize an edit on startup, for a Raft
+    // install, or for an identical reload.
+    if active.groups.len() > 0 && !next.replicated && next.revision > active.revision &&
+        (next.log.len() == 0 || next.log[next.log.len() - 1].revision <= active.revision) {
+        collect_effects(active, next)
+        if EFFECTS.len() > 0 { record_change(next, "system:config", "reload", "") }
+        activate(true)
+    } else { activate(false) }
+}
+
+fn activate(prepared: bool) {
+    let active = &STATES[LIVE]
+    let next = &STATES[1 - LIVE]
+    if NEXT_SWEEP == 0 || active.limits.sweep_ms != next.limits.sweep_ms { schedule_sweep(next.limits.sweep_ms) }
+    if active.groups.len() == 0 {
+        SENT = next.revision
+    } else if next.revision > active.revision && next.log.len() > 0 && next.log[next.log.len() - 1].revision == next.revision {
+        if !prepared { collect_effects(active, next) }
+        notify_effects(active, next, &next.log[next.log.len() - 1])
+    }
     if NEXT_REPORT != 0 && !same_context_policy(&STATES[LIVE], &STATES[1 - LIVE]) { revoke_reports() }
     LIVE = 1 - LIVE
     SNAPSHOT_ID +%= 1
@@ -41,6 +64,7 @@ fn schedule_expiry(at: u64) {
 pub fn tick() {
     expire_reports()
     let active = ready()
+    if active { sweep_expired() }
     if active != WAS_READY {
         WAS_READY = active
         players.refresh()
@@ -95,6 +119,13 @@ pub fn meta(player: &[u8], key: &[u8], server: &[u8]) -> [u8; ..256] {
 fn listed(list: &[Name], player: &[u8], s: &State, owner: usize) -> bool {
     for i in 0..list.len() {
         if str.eq_ignore_case(&list[i], player) || (owner != NO && owner == user(s, &list[i])) { return true }
+        // A UUID selector is also meaningful before a player has a saved
+        // identity. Accept both dashed and compact forms in that case.
+        if owner == NO && list[i].len() >= 32 {
+            if let Some(id) = uuid(player) {
+                if let Some(selected) = uuid(&list[i]) { if equal(&selected, &id) { return true } }
+            }
+        }
     }
     false
 }
@@ -104,8 +135,18 @@ fn listed(list: &[Name], player: &[u8], s: &State, owner: usize) -> bool {
 pub fn allowed(player: &[u8], destination: &[u8], server: &[u8]) -> bool {
     if !ready() { return false }
     let s = current()
-    if s.access.len() == 0 { return true }
     let service = service_group(destination)
+    if let Some(i) = config.backend(destination) {
+        if managed.dev_mode(i) {
+            if service.len() == 0 { return false }
+            var node: [u8; ..47] = []
+            node.extend("rift.group.")
+            node.extend(&service)
+            node.extend(".dev")
+            if !has(player, &node, server) { return false }
+        }
+    }
+    if s.access.len() == 0 { return true }
     for i in 0..s.access.len() {
         let a = &s.access[i]
         if !str.eq_ignore_case(destination, &a.destination) && !str.eq_ignore_case(&service, &a.destination) { continue }

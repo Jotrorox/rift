@@ -3,6 +3,7 @@
 use auth
 use config
 use fmt
+use logger
 use lua
 use lua.HostValue
 use permissions
@@ -26,9 +27,10 @@ const MENU: usize = 11
 const DIALOG: usize = 12
 const STATUS: usize = 13
 const LOCAL_EVENT: usize = 14
-const EVENTS: usize = 15
+const PERMISSION_CHANGE: usize = 15
+const EVENTS: usize = 16
 const MAX_HANDLERS: usize = 32
-const EVENTS_BY_NAME: [&[u8]; EVENTS] = ["route", "login", "initial_server", "join", "leave", "transfer", "switch", "chat", "command", "kick", "message", "menu", "dialog", "status", "event"]
+const EVENTS_BY_NAME: [&[u8]; EVENTS] = ["route", "login", "initial_server", "join", "leave", "transfer", "switch", "chat", "command", "kick", "message", "menu", "dialog", "status", "event", "permission_change"]
 
 struct Runtime {
     api: HostValue,
@@ -49,6 +51,7 @@ struct Runtime {
     loading: bool,
     declared: usize,
     counts: [usize; EVENTS],
+    providers: [[u8; ..64]; ..16],
     names: [[u8; ..32]; config.MAX_COMMANDS],
     ncommands: usize,
     current_job: JobRun,
@@ -66,7 +69,7 @@ fn runtime() -> Runtime {
         loaded: HostValue.Nil, bundles: HostValue.Nil, handlers: HostValue.Nil,
         commands: HostValue.Nil, http: HostValue.Nil, http_ids: [], suggesters: HostValue.Nil, functions: HostValue.Nil,
         plugins: [[]; config.MAX_PLUGINS], nplugins: 0, files: 0, bytes: 0, loading: true, declared: 0,
-        counts: [0; EVENTS], names: [[]; config.MAX_COMMANDS], ncommands: 0,
+        counts: [0; EVENTS], providers: [], names: [[]; config.MAX_COMMANDS], ncommands: 0,
         current_job: NO_JOB, edits: 0, timers: [EMPTY_TIMER; MAX_TIMERS], ntimers: 0, serial: 0, subject: [], server: [],
     }
 }
@@ -193,6 +196,7 @@ fn commands(m: &mut lua.VM, rt: &mut Runtime, table: HostValue) -> Result<(), lu
 fn register_hooks(m: &mut lua.VM, rt: &mut Runtime) -> Result<bool, lua.Error> {
     NEXT_DECISIONS = [NO_POLICY; 4]
     let conf = rt.root
+    permission_hooks(m, rt, conf)?
     let direct = lua.get_field(m, conf, "commands")?
     commands(m, rt, direct)?
     let plugins = lua.get_field(m, conf, "plugins")?
@@ -276,7 +280,7 @@ fn context(m: &mut lua.VM, rt: &mut Runtime, s: &Slot) -> Result<HostValue, lua.
         put(m, t, if q.ask == Ask.Login || q.ask == Ask.Initial { "default_server" } else { "target" }, &config.BACKENDS[s.target].name)?
     }
     match q.ask {
-        Ask.Chat | Ask.Command | Ask.Suggest => {
+        Ask.Chat | Ask.BackendCommand | Ask.Command | Ask.Suggest => {
             put(m, t, "text", &s.line)?
             put(m, t, "kind", if q.ask == Ask.Chat { "message" } else { "command" })?
             if q.ask != Ask.Chat {
@@ -349,9 +353,10 @@ fn player_call(m: &mut lua.VM, rt: &mut Runtime, i: usize) -> Result<Invocation,
     let s = &ASKS[i]
     if s.q.ask == Ask.Status { return ping(m, rt, i) }
     if s.q.ask == Ask.Suggest { return complete_command(m, rt, i) }
-    let ctx = context(m, rt, s)?
     let event = event_for(s.q.ask)
     if event == EVENTS { return Err(error("unexpected event")) }
+    if rt.providers.len() > 0 && (event == JOIN || event == SWITCH) { provide_contexts(m, rt, s.player)? }
+    let ctx = context(m, rt, s)?
     if event == COMMAND {
         if let Some(k) = command_index(rt, command_name(&s.line)) {
             let node = &config.COMMAND_INFO[k].permission
@@ -367,5 +372,5 @@ fn player_call(m: &mut lua.VM, rt: &mut Runtime, i: usize) -> Result<Invocation,
 
 fn failed(e: &lua.Error) {
     config.FAILURES += 1
-    fmt.eprintln("rift: error: Lua hook failed at line {}: {}", e.line, &e.message)
+    logger.error(fmt.text(n = 1024, "Lua hook failed at line {}: {}", e.line, &e.message).bytes())
 }

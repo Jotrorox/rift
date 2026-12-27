@@ -16,7 +16,7 @@ import threading
 
 from bus_gyr import (BIG, HOST, binary_argument, echo_config, network, publish, read_frame,
                      request, service, subscribe, unpack_message)
-from minecraft import ROOT
+from minecraft import ROOT, client_settings
 from proxy import Backend, Player, offline
 
 
@@ -45,6 +45,79 @@ def source(node, nodes, backend, bootstrap):
     if node is nodes[-1]:
         return echo_config(node, "remote:", cluster=cluster, backend=backend.port)
     return node.source(cluster=cluster, backend=backend.port)
+
+
+def directory_source(node, nodes, backend, bootstrap):
+    node.env.setdefault("RIFT_LOBBY", secrets.token_hex(24))
+    node.env.setdefault("RIFT_OTHER", secrets.token_hex(24))
+    identity = """
+      {name="server.lobby", preset="backend", token_env="RIFT_LOBBY"},
+      {name="server.other", preset="backend", token_env="RIFT_OTHER"},
+    """
+    rules = """
+    permissions = {
+        report_contexts = {"region"},
+        users = { ["%s"] = { permissions = {
+            ["rift.perms.check"] = {value=true,contexts={region="spawn"}},
+            ["rift.perms.group.create"] = {value=true,contexts={region="spawn"}},
+            ["chat.read"] = true,
+        }, meta = {
+            ["rift.visible-to"] = {value="staff.see",contexts={region="spawn"}},
+        }} },
+    },
+    """ % offline("PlayerA")
+    cfg = source(node, nodes, backend, bootstrap).replace("principals = {", "principals = {" + identity)
+    return cfg.replace("backends = {", rules + f'backends = {{ other = "{HOST}:{backend.port}",')
+
+
+async def backend_actions(bravo, p, row, events):
+    actor = row["uuid"]
+    connection = {"connection_id": row["connection_id"]}
+    check = {"line": f"check {actor} chat.read", "actor_uuid": actor}
+    context = {"uuid": actor, "contexts": {"region": "Spawn"}}
+    create = {"actor_uuid": actor, "change": {"op": "create_group", "name": "remotechange"}}
+    async with bravo.client("RIFT_LOBBY") as client, bravo.client("RIFT_OTHER") as other:
+        async def visibility(expected):
+            notice = json.loads(unpack_message(await asyncio.wait_for(read_frame(events), 4))[2])
+            assert notice["event"] == "visibility" and notice["visible_to"] == expected, notice
+            until = time.monotonic() + 4
+            while True:
+                result = await service(client, "rift.network.player", connection)
+                if result and result["visible_to"] == expected:
+                    assert result["listed"] == (expected is None)
+                    return
+                assert time.monotonic() < until, result
+                await asyncio.sleep(.025)
+
+        assert not (await service(client, "rift.perms.command", check))["accepted"]
+        await service(client, "rift.perms.apply", create, ok=False)
+        await service(other, "rift.perms.context", context, ok=False)
+        await service(other, "rift.perms.command", check, ok=False)
+        await service(other, "rift.network.connect", dict(connection, server="lobby"), ok=False)
+        await service(client, "rift.perms.context", dict(context, contexts={"bad": "value"}), ok=False)
+        assert await service(client, "rift.perms.context", context)
+        await visibility("staff.see")
+        result = await service(client, "rift.perms.command", check)
+        assert result["accepted"] and result["text"].endswith(" = true"), result
+        assert (await service(client, "rift.perms.apply", create))["changed"]
+        assert await service(client, "rift.perms.context", dict(context, contexts={}))
+        await visibility(None)
+        assert not (await service(client, "rift.perms.command", check))["accepted"]
+        await publish(client, "rift.perms.context", json.dumps(context).encode())
+        await visibility("staff.see")
+        assert (await service(client, "rift.perms.command", check))["accepted"]
+        assert await service(client, "rift.network.connect", dict(connection, server="other"))
+        p.moved()
+        assert p.where() == "lobby"
+        notice = json.loads(unpack_message(await read_frame(events))[2])
+        assert notice["event"] == "switch" and notice["server"] == "other" and notice["previous"] == "lobby"
+        await visibility(None)
+        await eventually(lambda: bravo.command("cluster players"), lambda x: x and x[0]["server"] == "other")
+        await service(client, "rift.perms.context", context, ok=False)
+        await service(client, "rift.perms.command", check, ok=False)
+        await service(client, "rift.network.connect", dict(connection, server="lobby"), ok=False)
+        assert not (await service(other, "rift.perms.command", check))["accepted"]
+
 
 
 async def ready(node):
@@ -84,14 +157,21 @@ async def federation(nodes):
 
 async def directory(nodes):
     alpha, bravo, _ = nodes
-    async with bravo.client() as client:
+    async with bravo.client() as client, bravo.client("RIFT_LOBBY") as backend:
         events, hold = await subscribe(client, "rift.events.players")
-        await asyncio.sleep(.1)
+        compiled = f"rift.perms.update.{offline('PlayerA').hex}"
+        pushes, updates = await subscribe(backend, compiled)
+        await asyncio.sleep(.2)
         p = Player(alpha.game, "PlayerA", 767)
         try:
             assert p.kicked is None and p.where() == "lobby"
             subject, _, body = unpack_message(await read_frame(events))
             assert subject == b"rift.events.players" and json.loads(body)["name"] == "PlayerA"
+            assert json.loads(body)["connection_id"] > 0 and json.loads(body)["visible_to"] is None
+            event, _, snapshot = unpack_message(await asyncio.wait_for(read_frame(pushes), 3))
+            assert event == compiled.encode() and json.loads(snapshot)["uuid"] == offline("PlayerA").hex
+            p.client.send(10, client_settings(767).replace(b"en_us", b"fr_ca"))
+            assert p.where() == "lobby"
             remote = await eventually(lambda: bravo.command("cluster players"), lambda x: len(x) == 1)
             assert remote[0]["name"] == "PlayerA" and remote[0]["server"] == "lobby", remote
             assert bravo.command("cluster")["players"] == 1
@@ -106,6 +186,18 @@ async def directory(nodes):
                 assert row["name"] == "PlayerA" and row["peer"] == "alpha"
                 assert await service(operator, "rift.players.message", {"target": compact, "text": "from-bus"})
                 assert b"from-bus" in p.message()
+                target = {"connection_id": row["connection_id"]}
+                until = time.monotonic() + 4
+                while (await service(operator, "rift.network.player", target))["locale"] != "fr_ca":
+                    assert time.monotonic() < until
+                    await asyncio.sleep(.025)
+                assert await service(operator, "rift.players.action-bar-json", dict(target, text={"text":"Remote"}))
+                bar = p.message()
+                assert b"Remote" in bar and bar[-1] == 1
+                assert await service(operator, "rift.players.broadcast", {"text":"scoped", "server":"LOBBY"}) == 1
+                assert b"scoped" in p.message()
+                assert (await service(operator, "rift.control.status"))["connections"][0]["connection_id"] == row["connection_id"]
+                await backend_actions(bravo, p, row, events)
             assert bravo.command("cluster message PlayerA hello-across-peers")["queued"]
             assert b"hello-across-peers" in p.message()
             assert bravo.command(f"cluster kick {remote[0]['uuid']} goodbye")["queued"]
@@ -116,6 +208,7 @@ async def directory(nodes):
         assert json.loads(unpack_message(await read_frame(events))[2])["event"] == "leave"
         await eventually(lambda: bravo.command("cluster players"), lambda x: not x)
         hold.write_eof()
+        updates.write_eof()
 
 
 async def replicated_state(nodes, backend):
@@ -144,7 +237,7 @@ async def replicated_state(nodes, backend):
                              lambda s: s["value"] == f"revision-{i}")
     for node in followers:
         await eventually(lambda: node.command("cluster get greeting"), lambda s: s["value"] == "revision-69")
-    leader.start(source(leader, nodes, backend, False))
+    leader.start(directory_source(leader, nodes, backend, False))
     await ready(leader)
     await eventually(lambda: leader.command("cluster get greeting"), lambda s: s["value"] == "revision-69")
     assert leader.command("cluster delete greeting")["queued"]
@@ -155,21 +248,21 @@ async def replicated_state(nodes, backend):
 
 async def test(nodes, backend):
     for node in nodes:
-        cfg = source(node, nodes, backend, True)
+        cfg = directory_source(node, nodes, backend, True)
         node.check(cfg, True)
         node.check(cfg.replace('ca = "ca.pem"', 'ca = "missing.pem"'), False)
     first, second, isolated = nodes
     for node in (first, second):
-        node.start(source(node, nodes, backend, True))
+        node.start(directory_source(node, nodes, backend, True))
     # A certificate signed by the correct CA alone is insufficient.
     correct = isolated.env["RIFT_CLUSTER_TOKEN"]
     isolated.env["RIFT_CLUSTER_TOKEN"] = secrets.token_hex(24)
-    isolated.start(source(isolated, nodes, backend, True))
+    isolated.start(directory_source(isolated, nodes, backend, True))
     await eventually(lambda: first.command("cluster"), lambda s: s["state"]["leader"])
     assert not any(p["connected"] for p in isolated.command("cluster")["peers"])
     isolated.stop()
     isolated.env["RIFT_CLUSTER_TOKEN"] = correct
-    isolated.start(source(isolated, nodes, backend, False))
+    isolated.start(directory_source(isolated, nodes, backend, False))
     for node in nodes:
         await ready(node)
     await federation(nodes)

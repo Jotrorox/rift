@@ -438,7 +438,7 @@ fn command_suggestions_observe_visibility_permissions_and_current_server() {
     check_suggestion(alice, "/ask ", &[15, 8, 5, 0, 1, 4, 103, 97, 109, 101, 0])
     check_suggestion(alice, "/server h", &[15, 8, 8, 1, 0])
     check_suggestion(alice, "/server   g", &[15, 8, 10, 1, 1, 4, 103, 97, 109, 101, 0])
-    check_suggestion(alice, "/server Bob g", &[15, 8, 8, 5, 0])
+    check_suggestion(alice, "/server Bob g", &[15, 8, 12, 1, 0])
     check_suggestion(alice, "/queue l", &[15, 8, 7, 1, 1, 5, 108, 101, 97, 118, 101, 0])
     config.COMMAND_INFO[0].suggest = config.Suggest.Values
     var word: [u8; ..64] = []
@@ -523,4 +523,71 @@ fn plugin_messages_use_the_recipients_protocol_and_literal_text() {
     assert(bye[0] == 64 && bye[1] == 14 && equal(&bye[2..bye.len()], "{\"text\":\"Bye\"}"))
     players.release(sender)
     players.release(target)
+}
+
+#[test]
+fn signed_chat_envelopes_keep_an_independent_acknowledgement() {
+    for version in 759..778 {
+        let v = version as i32
+        let signed: u8 = if v == 759 { 3 } else if v <= 765 { 4 } else if v <= 767 { 5 } else if v <= 770 { 6 } else if v <= 774 { 7 } else { 8 }
+        let session: u8 = if v == 761 { 0x20 } else { signed + 2 }
+        assert(network.session_update(v, &[session]) == (v >= 761))
+        assert(!network.session_update(v, &[signed + 1]))
+        for command in [false, true] {
+            var packet: [u8; >..] = []
+            packet.push(if command { signed } else { signed + 1 })
+            wire.put_string(&mut packet, "hello")
+            for _i in 0..16 { packet.push(0) }
+            if command {
+                packet.push(1)
+                wire.put_string(&mut packet, "name")
+            }
+            if v <= 760 { wire.put_string(&mut packet, "signature") } else {
+                if !command { packet.push(1) }
+                for _i in 0..256 { packet.push(99) }
+            }
+            if v <= 760 {
+                packet.push(0)
+                if v == 760 { packet.extend(&[0, 0]) }
+            } else {
+                packet.extend(&[2, 0, 0, 0])
+                if v >= 770 { packet.push(1) }
+            }
+            assert(forwarded(v, &packet))
+            match network.inspect(v, &packet, false, true) {
+                network.Incoming.Message(line) => {
+                    assert(line.command == command && line.signed && equal(&line.text, "hello"))
+                    if v == 759 { assert(line.ack.len() == 0) } else if v == 760 { assert(equal(&line.ack, &[3, 0, 0])) } else { assert(equal(&line.ack, &[if v >= 766 { signed - 2 } else { signed - 1 }, 2])) }
+                }
+                _ => assert(false),
+            }
+            match network.inspect(v, &packet[0..packet.len() - 1], false, true) {
+                network.Incoming.Invalid => {}
+                _ => assert(false),
+            }
+        }
+    }
+}
+
+#[test]
+fn transfer_packet_ids_and_varint_port_follow_the_client_phase() {
+    let ids: [i32; 12] = [115, 115, 122, 122, 122, 122, 122, 127, 127, 129, 129, 132]
+    for v in 765..778 {
+        for play in [false, true] {
+            var packet: [u8; >..] = []
+            if v == 765 {
+                assert(!network.transfer_packet(765, play, "other.test", 25565, &mut packet))
+                assert(packet.len() == 0)
+                continue
+            }
+            assert(network.transfer_packet(v as i32, play, "other.test", 25565, &mut packet))
+            var r = wire.reader()
+            let id: i32 = if play { ids[v as usize - 766] } else if v == 777 { 12 } else { 11 }
+            assert(wire.varint(&packet, &mut r) == id)
+            let (a, b) = wire.string(&packet, &mut r, 255)
+            assert(equal(&packet[a..b], "other.test"))
+            assert(wire.varint(&packet, &mut r) == 25565)
+            assert(!r.bad && r.at == packet.len())
+        }
+    }
 }

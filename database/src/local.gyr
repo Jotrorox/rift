@@ -14,7 +14,7 @@ use str
 
 const CREATE_LOCAL: &[u8] = "CREATE TABLE rift_state(slot INTEGER PRIMARY KEY, format INTEGER NOT NULL, payload TEXT NOT NULL)"
 const COUNT_SQL: &[u8] = "SELECT COUNT(*) FROM rift_state"
-const INVALID_SQL: &[u8] = "SELECT COUNT(*) FROM rift_state WHERE slot IS NULL OR slot < 1 OR slot > 16387 OR format IS NULL OR format <> 1 OR payload IS NULL OR length(payload) = 0"
+const INVALID_SQL: &[u8] = "SELECT COUNT(*) FROM rift_state WHERE slot IS NULL OR slot < 1 OR slot > 65538 OR format IS NULL OR format <> 1 OR payload IS NULL OR length(payload) = 0"
 
 fn fail_local(e: sqlite.Error) -> bool {
     match e {

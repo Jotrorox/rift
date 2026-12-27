@@ -1,0 +1,97 @@
+// A seen event deliberately omits language. Re-reading the current language
+// at commit prevents an older concurrent login from undoing an operator edit.
+use bus
+use bytes
+use cluster
+use database
+use str.utf8
+
+fn encode_record(record: &Record, buf: &mut [u8; >..]) {
+    buf.extend(&record.uuid)
+    var times: [u8; 24] = [0; 24]
+    bytes.set_u64be(&mut times, 0, record.first_seen)
+    bytes.set_u64be(&mut times, 8, record.last_seen)
+    bytes.set_u64be(&mut times, 16, record.stamp)
+    buf.extend(&times)
+    bus.put_string(buf, &record.name)
+    bus.put_string(buf, &record.last_ip)
+    bus.put_string(buf, &record.last_server)
+}
+
+fn decode_record(r: &mut bytes.Reader) -> Result<Record, bytes.Error> {
+    var record = EMPTY
+    r.read_into(&mut record.uuid)?
+    record.first_seen = r.read_u64be()?
+    record.last_seen = r.read_u64be()?
+    record.stamp = r.read_u64be()?
+    let name = bus.read_string(r)?
+    let ip = bus.read_string(r)?
+    let server = bus.read_string(r)?
+    if record.first_seen > record.last_seen || record.stamp == 0 || record.stamp > 9223372036854775807 ||
+        name.len() == 0 || name.len() > 16 || ip.len() > 47 || server.len() > 63 ||
+        !utf8.valid(name) || !utf8.valid(ip) || !utf8.valid(server) { return Err(bytes.Error.Tag) }
+    record.name.extend(name)
+    record.last_ip.extend(ip)
+    record.last_server.extend(server)
+    Ok(record)
+}
+
+pub fn apply_record(r: &mut bytes.Reader) -> Result<cluster.Outcome, bytes.Error> {
+    let record = decode_record(r)?
+    if !r.is_done() { return Err(bytes.Error.Length) }
+    observe(record)
+    Ok(cluster.APPLIED_WRITE)
+}
+
+pub fn apply_language(r: &mut bytes.Reader) -> Result<cluster.Outcome, bytes.Error> {
+    var uuid: [u8; 16] = [0; 16]
+    r.read_into(&mut uuid)?
+    let lang = r.rest()
+    if !valid_language(lang) { return Err(bytes.Error.Tag) }
+    let i = match by_uuid(&uuid) { Some(v) => v, None => return Ok(cluster.REFUSED_WRITE) }
+    let _ = update_language(i, lang)
+    Ok(cluster.APPLIED_WRITE)
+}
+
+pub fn image(buf: &mut [u8; >..]) {
+    var size: [u8; 2] = [0; 2]
+    bytes.set_u16be(&mut size, 0, COUNT as u16)
+    buf.extend(&size)
+    for i in 0..COUNT {
+        encode_record(&RECORDS[i], buf)
+        bus.put_string(buf, &RECORDS[i].language)
+    }
+}
+
+static var MIRROR: usize = 0
+static var THROUGH: usize = 0
+
+pub fn restore_image(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let n = r.read_u16be()? as usize
+    if n > CAPACITY { return Err(bytes.Error.Length) }
+    COUNT = 0
+    HEADS = [0; CAPACITY]
+    LATEST = 0
+    for i in 0..n {
+        var record = decode_record(r)?
+        let lang = bus.read_string(r)?
+        if !valid_language(lang) || by_uuid(&record.uuid).is_some() { return Err(bytes.Error.Tag) }
+        record.language.extend(lang)
+        insert(i, record)
+    }
+    refresh_languages()
+    MIRROR = 0
+    THROUGH = n
+    Ok(())
+}
+
+// Rebuild optional SQL projections in bounded batches after installing an
+// image. Replaying a portable backup cannot perform any database writes.
+pub fn project() {
+    if !database.enabled() || !database.track_players() || database.CHECK_ONLY || cluster.is_witness() { return }
+    for _ in 0..2 {
+        if MIRROR >= THROUGH { break }
+        if !store(MIRROR, &RECORDS[MIRROR]) { break }
+        MIRROR += 1
+    }
+}

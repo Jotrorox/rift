@@ -32,7 +32,7 @@ static var WAITING: u32 = 0
 
 fn available(i: usize) -> bool {
     if i == MAX { return !CLOSING && LUA_OWNER != 0 }
-    !CLOSING && WANTED[i] == ATTEMPT[i] && WORKERS[i].state == State.Running
+    PUBLISHED[i] && !stopping(i) && WANTED[i] == ATTEMPT[i] && WORKERS[i].state == State.Running
 }
 
 fn acquire(i: usize, who: u32) -> Option<usize> {
@@ -54,7 +54,9 @@ fn acquire(i: usize, who: u32) -> Option<usize> {
 // Do not drop a valid login just because other sessions filled the mailbox.
 // A deadline bounds the wait even if a slow guest keeps accepting new work.
 async fn reserve(i: usize, deadline: u32) -> Option<usize> {
-    while available(i) && (deadline -% event.now()) as i32 > 0 {
+    while (deadline -% event.now()) as i32 > 0 {
+        if !available(i) && (i == MAX || !PUBLISHED[i] || stopping(i) ||
+            (WORKERS[i].state == State.Stopped && ATTEMPT[i] == WANTED[i])) { return None }
         if let Some(k) = acquire(i, event.me()) {
             REQUESTS[k].deadline = deadline
             return Some(k)
@@ -123,6 +125,18 @@ fn read_decision(i: usize, r: &mut ipc.Reader) -> Option<Decision> {
 }
 
 fn decision(i: usize, r: &mut ipc.Reader) -> bool {
+    // A protected handler failure rejects only this invocation. The same
+    // running LuaJIT process remains available for subsequent requests.
+    if r.at < RX[i].end && RX[i].data[r.at] == ipc.FAIL {
+        let _ = ipc.byte(&RX[i], r)
+        let reason = ipc.read(&RX[i], r)
+        if !ipc.done(&RX[i], r) { return false }
+        component_error(i, reason)
+        config.COMPONENTS[i].failures += 1
+        config.FAILURES += 1
+        ANSWERS[i] = REJECT
+        return true
+    }
     let result = match read_decision(i, r) { Some(d) => d, None => return false }
     ANSWERS[i] = result
     true
@@ -218,15 +232,18 @@ fn snapshot(f: &mut ipc.Frame, ctx: &Context, canonical: &[u8], id: u64, current
 }
 
 async fn ask(i: usize, ctx: &Context, canonical: &[u8]) -> Decision {
-    let deadline = event.now() +% 1000000
-    let slot = match await reserve(i, deadline) { Some(k) => k, None => return REJECT }
+    let deadline = queue_deadline(i, ctx.kind)
+    let slot = match await reserve(i, deadline) {
+        Some(k) => k,
+        None => return failed_decision(i, (deadline -% event.now()) as i32 <= 0),
+    }
     let guard = Reservation { slot: slot }
     header(&mut QUEUE[slot], ctx, canonical)
     if QUEUE[slot].bad { close(guard); return REJECT }
-    if !await answered(slot, deadline) { close(guard); return REJECT }
+    if !await answered(slot, deadline) { close(guard); return failed_decision(i, true) }
     let d = REQUESTS[slot].result
     close(guard)
-    d
+    if d.action == ipc.FAIL { failed_decision(i, WORKERS[i].timed_out) } else { d }
 }
 
 fn answer(ctx: &Context, d: &Decision) -> Answer {
@@ -268,19 +285,19 @@ async fn registered(ctx: &Context) -> Answer {
     answer(ctx, &d)
 }
 
-pub async fn dispatch(ctx: &Context) -> Answer {
-    if COUNT == 0 { return EMPTY }
+pub async fn dispatch(ctx: &Context, backend_command_only: bool = false) -> Answer {
+    if ORDER.len() == 0 { return EMPTY }
     var current: Context = ctx
     // A registered command belongs to its owner. Only commands still bound
     // for the backend reach components that opted in to chat moderation.
     var backend_command: &[u8] = ""
-    if ctx.kind == ipc.COMMAND {
+    if ctx.kind == ipc.COMMAND || backend_command_only {
         backend_command = &ctx.line[0..str.find(ctx.line, b' ').unwrap_or(ctx.line.len())]
-        if command(backend_command).is_some() { return await registered(ctx) }
+        if !backend_command_only && command(backend_command).is_some() { return await registered(ctx) }
         if backend_command.len() == 0 { return EMPTY }
         current.kind = ipc.CHAT
     }
-    for i in 0..COUNT {
+    for i in &ORDER {
         if !requested(i, current.kind) { continue }
         let d = await ask(i, &current, backend_command)
         if d.action != ipc.CONTINUE { return answer(&current, &d) }

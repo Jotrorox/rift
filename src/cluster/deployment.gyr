@@ -8,14 +8,15 @@ use control
 use crypto.sha256
 use encoding.hex
 use fmt
+use logger
 use hal.timer
 use os.clock
 use raft
 use str.utf8
 
 const DEPLOY: u8 = 6
-const HISTORY: usize = 16
-const PROPOSAL_BYTES: usize = config.MAX_SOURCE + 9
+const HISTORY: usize = 64
+const PROPOSAL_BYTES: usize = config.MAX_SOURCE + 17
 const PROBE_WINDOW: u64 = 4000000
 const COMMIT_WINDOW: u64 = 8000000
 // Only the consensus task advances deployed. The configuration worker
@@ -27,6 +28,11 @@ struct Sources {
     candidate: [u8; ..PROPOSAL_BYTES],
 }
 static var SOURCES: Sources = Sources { deployed: [], previous: [], initial: [], candidate: [] }
+// Source bytes live alongside their hashes, so a learner joining after
+// compaction can inspect and roll back every retained deployment.
+static var ARCHIVES: [[u8; ..config.MAX_SOURCE]; HISTORY] = [[]; HISTORY]
+static var ARCHIVED_AT: [u64; HISTORY] = [0; HISTORY]
+static var OLDEST: usize = 0
 static var REVISION: u64 = 0
 static var FILE_HASH: [u8; 32] = [0; 32]
 static var DEPLOYED_HASH: [u8; 32] = [0; 32]
@@ -114,10 +120,34 @@ pub fn adopt(id: &[u8]) -> bool {
 
 pub fn installed() { ADOPTING = false }
 
+pub fn archived_source(id: &[u8]) -> Option<&[u8]> {
+    for k in 0..SOURCES.previous.len() {
+        let i = SOURCES.previous.len() - k - 1
+        if equal_bytes(id, &hex_hash(&SOURCES.previous[i])) { return Some(&ARCHIVES[(OLDEST + i) % HISTORY]) }
+    }
+    None
+}
+
+pub fn archived_json(out: &mut [u8; >..], var comma: bool) {
+    for k in 0..SOURCES.previous.len() {
+        let i = SOURCES.previous.len() - k - 1
+        let pos = (OLDEST + i) % HISTORY
+        if comma { out.push(b',') }
+        comma = true
+        fmt.push(out, "{{\"revision\":\"{}\",\"time\":{},\"bytes\":{}}}",
+            &hex_hash(&SOURCES.previous[i]), ARCHIVED_AT[pos], ARCHIVES[pos].len())
+    }
+}
+
 fn put_deployment(buf: &mut [u8; >..]) {
     put_number(buf, REVISION)
     buf.push(SOURCES.previous.len() as u8)
-    for i in 0..SOURCES.previous.len() { buf.extend(&SOURCES.previous[i]) }
+    for i in 0..SOURCES.previous.len() {
+        let pos = (OLDEST + i) % HISTORY
+        put_number(buf, ARCHIVED_AT[pos])
+        put_number(buf, ARCHIVES[pos].len() as u64)
+        buf.extend(&ARCHIVES[pos])
+    }
     put_number(buf, SOURCES.deployed.len() as u64)
     buf.extend(&SOURCES.deployed)
 }
@@ -127,10 +157,16 @@ fn restore_deployment(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
     let count = r.read_u8()? as usize
     if count > HISTORY { return Err(bytes.Error.Length) }
     SOURCES.previous.clear()
-    for _ in 0..count {
-        var hash: [u8; 32] = [0; 32]
-        r.read_into(&mut hash)?
-        SOURCES.previous.push(hash)
+    OLDEST = 0
+    for i in 0..count {
+        ARCHIVED_AT[i] = r.read_u64be()?
+        let n = r.read_u64be()?
+        if n == 0 || n > config.MAX_SOURCE as u64 { return Err(bytes.Error.Length) }
+        let source = r.read_bytes(n as usize)?
+        if !utf8.valid(source) { return Err(bytes.Error.Tag) }
+        ARCHIVES[i].clear()
+        ARCHIVES[i].extend(source)
+        SOURCES.previous.push(sha256.digest_of(source))
     }
     let size = r.read_u64be()?
     if size > config.MAX_SOURCE as u64 || (size == 0) != (index == 0) { return Err(bytes.Error.Length) }
@@ -144,18 +180,23 @@ fn restore_deployment(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
 }
 
 fn apply_deployment(data: &[u8], index: u64) -> Result<(), bytes.Error> {
-    if !LIVE.configuration || data.len() < 9 || data.len() > config.MAX_SOURCE + 8 { return Err(bytes.Error.Length) }
+    if !LIVE.configuration || data.len() < 17 || data.len() > config.MAX_SOURCE + 16 { return Err(bytes.Error.Length) }
     let base = bytes.get_u64be(data, 0)
     // Two validated changes may race. Only the first command for this
     // base revision can win, even across a change of leader.
     if base != REVISION { return Ok(()) }
-    let source = &data[8..data.len()]
+    let source = &data[16..data.len()]
     if !utf8.valid(source) { return Err(bytes.Error.Tag) }
     if REVISION != 0 {
         if SOURCES.previous.len() == HISTORY {
             for j in 1..HISTORY { SOURCES.previous[j - 1] = SOURCES.previous[j] }
             let _ = SOURCES.previous.pop()
+            OLDEST = (OLDEST + 1) % HISTORY
         }
+        let pos = (OLDEST + SOURCES.previous.len()) % HISTORY
+        ARCHIVED_AT[pos] = bytes.get_u64be(data, 8)
+        ARCHIVES[pos].clear()
+        ARCHIVES[pos].extend(&SOURCES.deployed)
         SOURCES.previous.push(DEPLOYED_HASH)
     }
     SOURCES.deployed.clear()
@@ -178,9 +219,10 @@ fn stage_deployment(base: u64, source: &[u8], ticket: &[u8], approvals: u32) -> 
     CANDIDATE_BASE = base
     // Queue the complete Raft entry so submission never needs a second
     // full-sized copy of the proposed file.
-    var header: [u8; 9] = [0; 9]
+    var header: [u8; 17] = [0; 17]
     header[0] = DEPLOY
     bytes.set_u64be(&mut header, 1, base)
+    bytes.set_u64be(&mut header, 9, clock.realtime_ns() / 1000000000)
     SOURCES.candidate.extend(&header)
     SOURCES.candidate.extend(source)
     true
@@ -333,7 +375,7 @@ fn reject_deployment(reason: &[u8], peer: &[u8]) -> bool {
     config.LAST_ERROR.clear()
     config.LAST_ERROR.extend(reason)
     config.LAST_ERROR.extend(peer)
-    fmt.eprintln("rift: deployment: {}", &config.LAST_ERROR)
+    logger.warn(fmt.text(n = 1024, "deployment: {}", &config.LAST_ERROR).bytes())
     false
 }
 

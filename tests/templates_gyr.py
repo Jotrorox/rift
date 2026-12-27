@@ -176,7 +176,9 @@ def check_config(binary, root):
             p.request("reload")
             for old, new in (("releases/game", "another"), (PIN, "f" * 64)):
                 p.path.write_text(p.source.replace(old, new))
-                p.request("reload", success=False)
+                p.request("reload")
+                assert not status(p, "world", "sources")["synced"]
+                assert not status(p, "seed")["cached"]
         p.path.write_text(p.source.replace("admin={listen=", "admin={permissions={'read','shutdown'},listen="))
         with p.running():
             assert status(p, "seed")["job"] == "idle"
@@ -230,12 +232,23 @@ def check_git(binary, root):
     p = make_proxy(binary, root, settings, {"one": "layer", "two": "layer", "three": "path",
                                            "four": "whole", "five": "layer"})
     p.check()
+    moved = p.source.replace("directory='game-one'", "directory='moved-game-one'")
+    assert moved != p.source
+    p.path.write_text(moved)
+    p.check()
+    p.path.write_text(p.source)
     exports = root / "checkouts"
     tree = exports / "world"
     assert not exports.exists()
     with p.running():
         a = start(p, "one")
         assert complete(p, "world", "sources")["commit"] == first
+        # A valid layout cannot move a live server or rewrite its files.
+        p.path.write_text(moved)
+        p.request("reload", success=False)
+        p.path.write_text(p.source)
+        p.wait("one", "running")
+        assert not (root / "moved-game-one").exists()
         assert (a / "motd.txt").read_text() == "initial"
         assert (a / "extra").read_text() == "layer"
         assert (a / "plugins/test.jar").read_bytes() == b"plugin"

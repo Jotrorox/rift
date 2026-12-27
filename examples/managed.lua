@@ -28,7 +28,7 @@ return {
         },
     },
 
-    -- Optional local snapshots of stopped persistent servers.
+    -- Optional manual snapshots of running or stopped persistent servers.
     -- backups = { directory = "backups", keep = 7, interval_ms = 0 },
     -- Set RIFT_ADMIN_TOKEN before enabling the operator API.
     -- admin = { listen = "127.0.0.1:9091" },

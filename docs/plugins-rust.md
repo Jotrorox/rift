@@ -154,7 +154,8 @@ within 2,048 encoded bytes per response.
 See [component lifecycle and services](plugins.md#component-lifecycle-and-services)
 for grants and limits. Host calls return a `Result` when the WIT operation
 can fail. Test the returned boolean for actions that require an online
-player or an available screen. The component has no filesystem preopens.
+player or an available screen. File access requires explicit
+[preopen grants](plugins.md#filesystem-environment-and-network).
 Use the private store for small durable values. Enable
 [background jobs](plugins.md#background-jobs) for work that can finish
 after the current callback returns.

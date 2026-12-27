@@ -8,6 +8,7 @@ use encoding.json
 use exec.event
 use exec.full.with_timeout
 use fmt
+use logger
 use http
 use link
 use link.{Fault, Link}
@@ -55,7 +56,7 @@ pub fn configure() -> bool {
     var url: [u8; 257] = [0; 257]
     if let Some(n) = env.get("RIFT_TEST_SESSION_URL", &mut url) {
         if n <= 256 && test_server(&url[0..n]) {
-            fmt.eprintln("rift: warning: RIFT_TEST_SESSION_URL is set. A local test server will verify logins.")
+            logger.warn("RIFT_TEST_SESSION_URL is set. A local test server will verify logins.")
             return true
         }
         fmt.eprintln("rift: error: RIFT_TEST_SESSION_URL must be http://127.0.0.1:PORT/PATH")
@@ -264,7 +265,7 @@ async fn ask(name: &[u8; ..16], hash: &[u8; ..41], uuid: &mut [u8; 16], props: &
     if ok { None } else if status == 204 || status == 403 || status == 200 { says(FAILED) } else { says(DOWN) }
 }
 
-#[pool(4)]
+#[pool(dynamic, stack = lookups)]
 async fn lookup(i: usize) {
     WORKERS |= event.me()
     loop {

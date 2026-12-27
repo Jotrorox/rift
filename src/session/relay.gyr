@@ -1,10 +1,14 @@
 // Process a bounded batch of complete packets per direction, then flush
 // both sockets together. Each read is cancellation-safe. No competing
 // writer can interleave a proxy message with a partially sent frame.
+use bus
+use cluster
+use config
 use exec.event
 use exec.full.{join, with_timeout}
 use link
 use link.{Fault, Link}
+use logger
 use mem
 use network
 use os.clock
@@ -18,7 +22,7 @@ use str.utf8
 use translate
 use wire
 
-enum Flow { Continue, Close, Lost, Kicked, Reconfigure, Move(usize) }
+enum Flow { Continue, Close, Lost, Kicked, Reconfigure, Reattach, Move(usize, bool) }
 
 // Bound uninterrupted CPU time even when every socket operation succeeds
 // immediately. A single packet is always translated and queued atomically.
@@ -35,9 +39,7 @@ fn settings(p: &mut Player, s: &[u8]) {
     var r = wire.reader()
     let (a, b) = wire.string(s, &mut r, 32)
     if !r.bad && utf8.valid(&s[a..b]) {
-        let loc = &mut players.SLOTS[p.slot].locale
-        loc.clear()
-        loc.extend(&s[a..b])
+        bus.player_locale(p.slot, &s[a..b])
     }
 }
 
@@ -80,11 +82,17 @@ fn remember_brand(p: &mut Player, packet: &[u8]) {
     }
 }
 
-async fn line(p: &Player, c: &mut Link, b: &mut Link, t: &mut translate.Route,
+async fn line(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Route,
     data: &network.Line) -> Result<Command, Fault> {
-    let result = (await handle(p, c, data.command, &data.text))?
+    let result = (await handle(p, c, data.command, data.signed, &data.text))?
     if let Command.Pass = result { return Ok(result) }
     if data.ack.len() > 0 { translate.queue(t, b, &data.ack, false, translate.PLAY)? }
+    if data.signed && p.signed_chat {
+        // Stop this batch immediately after the acknowledgement. No further
+        // packet may reach a backend missing a link in its signature chain.
+        p.signed_chat = false
+        return Ok(Command.Reattach)
+    }
     Ok(result)
 }
 
@@ -114,18 +122,26 @@ async fn upstream(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.
         if before == translate.LOGIN { offer_world(p, c, t)?; return Ok(Flow.Continue) }
         if in_play(p) { return finish_world(p, c, b, t) }
     }
+    if before == translate.PLAY && !p.signed_chat && network.session_update(p.protocol, packet) {
+        return Ok(Flow.Continue)
+    }
     if before == translate.PLAY && presentation.intercept(p.slot, p.protocol, packet) { return Ok(Flow.Continue) }
     if before != translate.LOGIN {
-        let decision = match network.inspect(p.protocol, packet, before == translate.CONFIG) {
+        // While another destination is being staged, a signed packet on
+        // an intact chain must pass unchanged. Unsigned input remains safe.
+        let moderate = config.ON_CHAT && (!p.signed_chat || (p.playing && !moving(p.slot)))
+        let decision = match network.inspect(p.protocol, packet, before == translate.CONFIG, moderate) {
             network.Incoming.Brand => { remember_brand(p, packet); Command.Pass }
             network.Incoming.Message(data) => (await line(p, c, b, t, &data))?,
             network.Incoming.Suggest(request) => (await suggest(c, p, &request))?,
             network.Incoming.Forward => Command.Pass,
+            network.Incoming.Invalid => return Err(Fault.Invalid),
             network.Incoming.Drop => return Ok(Flow.Continue),
         }
         match decision {
             Command.Handled => return Ok(Flow.Continue),
-            Command.Move(to) => return Ok(Flow.Move(to)),
+            Command.Reattach => return Ok(Flow.Reattach),
+            Command.Move(to) => return Ok(Flow.Move(to, false)),
             Command.Pass => {}
         }
     }
@@ -264,7 +280,10 @@ async fn flush(c: &mut Link, b: &mut Link) -> Flow {
 enum Ready { Client(Result<(), Fault>), Backend(Result<(), Fault>), Action, Idle }
 
 async fn wake(slot: usize, active: bool) {
-    while !completed(slot) && (!active || !players.pending(slot)) { await event.pending() }
+    while !completed(slot) && (!active || !players.pending(slot)) {
+        if cluster.partitioned() || players.closing(slot) || (cluster.draining() && players.drain_wake(slot)) { return }
+        await event.pending()
+    }
 }
 
 // select polls ready arms in order. Alternate the first read so sustained
@@ -281,6 +300,13 @@ async fn read(c: &mut Link, b: &mut Link, slot: usize, active: bool, backend_fir
         r = link.fill(c) => Ready.Client(r),
         r = link.fill(b) => Ready.Backend(r),
         _ = wake(slot, active) => Ready.Action,
+    }
+}
+
+async fn configuration_read(c: &mut Link, slot: usize) -> bool {
+    select {
+        filled = link.fill(c) => filled.is_ok(),
+        _ = wake(slot, false) => true,
     }
 }
 
@@ -304,6 +330,49 @@ async fn available(l: &mut Link) -> bool {
     }
 }
 
+// Only this task writes to the client. A peer handoff is a final
+// phase-specific packet on the current encrypted/compressed connection.
+fn leave_peer(p: &Player, c: &mut Link) -> Result<bool, Fault> {
+    if cluster.partitioned() {
+        if in_play(p) { network.close_bundle(p.slot, c)? }
+        disconnect(p, c, cluster.partition_key(), cluster.partition_message())?
+        return Ok(true)
+    }
+    if players.closing(p.slot) {
+        var data: [u8; >..] = []
+        if in_play(p) { network.close_bundle(p.slot, c)? }
+        if let Some(action) = players.take(p.slot, &mut data) {
+            if let players.Action.Kick = action { disconnect(p, c, cluster.leave_key(&data), &data)? } else if in_play(p) { link.queue(c, &data)? } else { disconnect(p, c, "", "Disconnected by the proxy.")? }
+        }
+        return Ok(true)
+    }
+    if p.protocol < 766 || phase(p) == translate.LOGIN { return Ok(false) }
+    var packet: [u8; >..] = []
+    let (host, port) = match cluster.handoff(p.slot) { Some(dest) => dest, None => return Ok(false) }
+    if !network.transfer_packet(p.protocol, in_play(p), host, port, &mut packet) { return Ok(false) }
+    if in_play(p) { network.close_bundle(p.slot, c)? }
+    link.queue(c, &packet)?
+    Ok(true)
+}
+
+// Ordinary EOF and write-side closes are routine. Report malformed frames
+// and invalid state transitions separately from these transport closes.
+fn packet_failure(p: &Player, fault: Fault, from_client: bool) -> Flow {
+    if let Fault.Invalid = fault {
+        let stage: &[u8] = match p.phase {
+            Phase.Play => "play",
+            Phase.Config | Phase.Finishing => "configuration",
+            _ => "login",
+        }
+        if from_client {
+            logger.failed(&p.trace, stage, "client_packet_error", "InvalidData", "Could not process the client packet.")
+        } else {
+            logger.failed(&p.trace, stage, "backend_packet_error", "InvalidData", "Could not process the backend packet.")
+        }
+    }
+    Flow.Close
+}
+
 async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Route,
     body: &mut mem.Buffer<u8>) -> Flow {
     var left = false
@@ -311,6 +380,11 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
     var final_batches: usize = 0
     var work_us: u64 = 0
     loop {
+        if (cluster.draining() || cluster.partitioned() || players.closing(p.slot)) && leave_peer(p, c).unwrap_or(true) {
+            let _ = await with_timeout(5.s(), link.flush(c))
+            let _ = tcp.shutdown(&c.sock)
+            return Flow.Close
+        }
         var result = Flow.Continue
         var processed: usize = 0
         if !t.configuring && in_play(p) && players.pending(p.slot) {
@@ -334,10 +408,13 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
                 match link.pop(c, body) {
                     Ok(true) => {
                         consumed = true
-                        result = (await upstream(p, c, b, t, mem.values(body), start)).unwrap_or(Flow.Close)
+                        result = match await upstream(p, c, b, t, mem.values(body), start) {
+                            Ok(flow) => flow,
+                            Err(fault) => packet_failure(p, fault, true),
+                        }
                     }
                     Ok(false) => {}
-                    Err(_) => return Flow.Close,
+                    Err(fault) => return packet_failure(p, fault, true),
                 }
             }
             if !continuing(result) { break }
@@ -354,10 +431,13 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
             match link.pop(b, body, link.MAX_PACKET, terrain) {
                 Ok(true) => {
                     consumed = true
-                    result = downstream(p, c, b, t, body, start).unwrap_or(Flow.Close)
+                    result = match downstream(p, c, b, t, body, start) {
+                        Ok(flow) => flow,
+                        Err(fault) => packet_failure(p, fault, false),
+                    }
                 }
                 Ok(false) => {}
-                Err(_) => return Flow.Close,
+                Err(fault) => return packet_failure(p, fault, false),
             }
             if !consumed { break }
             processed += 1
@@ -366,14 +446,17 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
         }
         if processed > 0 { work_us += clock.monotonic_us() - started }
         if moving(p.slot) {
-            if let Flow.Move(_) = result {
+            if let Flow.Move(_, _) = result {
                 result = Flow.Continue
                 if tell(p, c, "server.switching", "A transfer is in progress.").is_err() { return Flow.Close }
             }
         }
         let sent = match await with_timeout(15.s(), flush(c, b)) {
             Ok(flow) => flow,
-            Err(_) => return Flow.Close,
+            Err(_) => {
+                logger.failed(&p.trace, "session", "write_timeout", "TimedOut", "The connection stopped accepting packets.")
+                return Flow.Close
+            }
         }
         if !continuing(sent) {
             // The client has left the play packet namespace. It cannot
@@ -405,10 +488,8 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
             }
         }
         if !in_play(p) && translate.old_backend(t) {
-            match await with_timeout(30.s(), link.fill(c)) {
-                Ok(Ok(_)) => continue,
-                _ => return Flow.Close,
-            }
+            if !(await with_timeout(30.s(), configuration_read(c, p.slot))).unwrap_or(false) { return Flow.Close }
+            continue
         }
         let ms = if in_play(p) && !t.configuring { policy.CURRENT.idle_ms } else { 30000 }
         let ready = if ms == 0 { await read(c, b, p.slot, in_play(p) && !t.configuring, backend_first) } else {
@@ -432,6 +513,7 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
             Ready.Client(Err(_)) => return Flow.Close,
             Ready.Backend(Err(_)) => return Flow.Lost,
             Ready.Idle => {
+                logger.failed(&p.trace, "session", "idle_timeout", "TimedOut", "The connection timed out.")
                 await kick(p, c, "connection.timeout", "The connection timed out.")
                 return Flow.Close
             }

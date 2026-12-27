@@ -426,3 +426,35 @@ fn export_file(a: &Args, out: &mut [u8; >..]) -> bool {
     if missing != 0 { fmt.push(out, " Skipped {} users without UUIDs.", missing) }
     true
 }
+
+fn download(gzip: bool, out: &mut [u8; >..]) -> u16 {
+    var data: [u8; >..] = []
+    if lp_document(current(), &mut data).is_none() {
+        out.extend("LuckPerms cannot represent a context requiring several values of one key.")
+        return 409
+    }
+    if data.len() > MAX_FILE { return 413 }
+    if gzip { let _ = flate.gzip_compress(&mut PACKER, &data, out, flate.LEVEL_DEFAULT) } else { out.extend(&data) }
+    200
+}
+
+fn upload(raw: &[u8], replace: bool, actor: &[u8], out: &mut [u8; >..]) -> u16 {
+    if raw.len() > MAX_FILE { return 413 }
+    let s = &mut STATES[1 - LIVE]
+    copy_state(s, current())
+    var report = Imported { nodes: 0, expired: 0 }
+    let ok = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        var unpacked: [u8; >..] = []
+        flate.gzip_decompress(raw, &mut unpacked, MAX_FILE).is_ok() && import_json(s, &unpacked, replace, &mut report)
+    } else { import_json(s, raw, replace, &mut report) }
+    if !ok { IMPORT_FAILURES +%= 1; out.extend("Invalid or oversized LuckPerms document."); return 400 }
+    let label = if replace { "api import --replace" } else { "api import" }
+    collect_effects(&STATES[LIVE], s)
+    var msg: [u8; >..] = []
+    if EFFECTS.len() > 0 && !publish_change(s, actor, label, "", &mut msg) { IMPORT_FAILURES +%= 1; out.extend(&msg); return 409 }
+    IMPORTS +%= 1
+    fmt.push(out, "{{\"revision\":{},\"ops\":{},\"groups\":{},\"users\":{},\"tracks\":{},",
+        s.revision, EFFECTS.len(), s.groups.len(), s.users.len(), s.tracks.len())
+    fmt.push(out, "\"nodes\":{},\"expired\":{},\"queued\":{}}}", report.nodes, report.expired, s.replicated && EFFECTS.len() > 0)
+    200
+}

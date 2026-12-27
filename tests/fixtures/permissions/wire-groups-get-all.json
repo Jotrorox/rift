@@ -1,0 +1,9 @@
+{
+  "kind": "wire",
+  "name": "groups-get-all",
+  "description": "A typed request lists every group without permission nodes.",
+  "type": "groups_get_request",
+  "json": {
+    "typed": true
+  }
+}

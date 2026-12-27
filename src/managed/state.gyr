@@ -5,6 +5,7 @@ use config
 use database
 use encoding.json
 use fmt
+use logger
 use hal.host.Errno
 use hal.timer
 use lua
@@ -18,25 +19,27 @@ use wire
 
 // Even if every slot is mid-removal, each record fits a JSON-escaped
 // path (960 bytes before escaping) and the bounded registration fields.
-const MAX_STATE: usize = 160 * 1024
+const MAX_STATE: usize = MAX * 2560
 static var STATE_BYTES: [u8; MAX_STATE + 1] = [0; MAX_STATE + 1]
 static var STATE: [u8; ..1024] = []
 static var NEXT_STATE: [u8; ..1024] = []
 static var STARTUP: u8 = 0
 static var DONE: bool = false
 
-struct Registration { known: bool, active: bool, disabled: bool, paused: bool, removing: bool }
-const UNSET: Registration = Registration { known: false, active: false, disabled: false, paused: false, removing: false }
+struct Registration { known: bool, active: bool, disabled: bool, paused: bool, dev: bool, removing: bool }
+const UNSET: Registration = Registration { known: false, active: false, disabled: false, paused: false, dev: false, removing: false }
 static var SAVED: [Registration; MAX] = [UNSET; MAX]
+static var SAVED_PLACEMENT: [u64; MAX] = [0; MAX]
+static var SAVED_ENDPOINT: [bool; MAX] = [false; MAX]
 
-enum Change { Current, Start, Stop, Resume, Pause, Add, Remove, Purge }
+enum Change { Current, Start, Stop, Resume, Pause, Dev, Active, Add, Remove, Purge }
 
 fn change_at(i: usize, target: usize, change: Change) -> Registration {
     let s = &SERVERS[i]
-    var r = Registration { known: true, active: s.active, disabled: s.disabled, paused: s.paused, removing: s.removing }
+    var r = Registration { known: true, active: s.active, disabled: s.disabled, paused: s.paused, dev: s.dev, removing: s.removing }
     if i == target {
         match change {
-            Change.Current => {}
+            Change.Current | Change.Dev | Change.Active => {}
             Change.Start => { r.disabled = false }
             Change.Stop => { r.disabled = true }
             Change.Resume => { r.paused = false }
@@ -53,6 +56,8 @@ fn change_at(i: usize, target: usize, change: Change) -> Registration {
     if group_base(i) == target && i == pause_slot(LIVE[i].group) {
         if change == Change.Resume { r.paused = false }
         if change == Change.Pause { r.paused = true }
+        if change == Change.Dev { r.dev = true }
+        if change == Change.Active { r.dev = false }
     }
     if group_base(i) == target && r.active {
         if change == Change.Resume { r.disabled = false }
@@ -74,9 +79,10 @@ fn persist(target: usize, change: Change) -> bool {
         if count > 0 { out.push(b',') }
         count += 1
         let r = change_at(i, target, change)
-        fmt.push(&mut out, "{{\"name\":\"{}\",\"group\":\"{}\",\"port\":{},", &d.name, &config.BACKENDS[d.group.first].name, config.BACKENDS[i].addr.port)
+        if r.dev { out.extend("{\"dev\":true,") } else { out.push(b'{') }
+        fmt.push(&mut out, "\"name\":\"{}\",\"group\":\"{}\",\"port\":{},", &d.name, &config.BACKENDS[d.group.first].name, config.BACKENDS[i].addr.port)
         fmt.push(&mut out, "\"active\":{},\"disabled\":{},\"paused\":{},\"removing\":{}", r.active, r.disabled, r.paused, r.removing)
-        if distributed(i) { fmt.push(&mut out, ",\"owner\":\"{}\"", &LIVE[i].place.owner) }
+        if distributed(i) { fmt.push(&mut out, ",\"owner\":\"{}\",\"placement\":{}", &LIVE[i].place.owner, PLACEMENT_REVISION[i]) }
         if r.removing {
             out.extend(",\"pending_directory\":\"")
             wire.put_escaped(&mut out, &d.directory)
@@ -84,11 +90,11 @@ fn persist(target: usize, change: Change) -> bool {
         }
         out.push(b'}')
     }
-    fmt.push(&mut out, "],\"slot_count\":{}}}\n", count)
+    fmt.push(&mut out, "],\"slot_count\":{},\"schedule\":{}}}\n", count, SCHEDULE)
     if out.len() > MAX_STATE { return false }
     if database.enabled() { return database.write(database.Component.Managed, &out) }
     if let Err(e) = file.write_atomic_mode(&STATE, &out, 0x180) {
-        fmt.eprintln("rift: cannot save managed_state: {}", os.strerror(e))
+        logger.error(fmt.text(n = 1024, "cannot save managed_state: {}", os.strerror(e)).bytes())
         return false
     }
     true
@@ -100,21 +106,44 @@ fn read_record(v: json.Value) -> bool {
     if i == config.NONE || SAVED[i].known { return false }
     let g = NEXT[i].group
     if g.slots == 0 || NEXT[i].name.len() == 0 || !json.eq(json.get(v, "group"), &config.BACKENDS[g.first].name) { return false }
-    if !config.equal(json.get(v, "owner").as_str().unwrap_or(""), &NEXT[i].place.owner) { return false }
-    if json.get(v, "port").as_u16().unwrap_or(0) != config.BACKENDS[i].addr.port { return false }
+    let version = json.get(v, "placement")
+    let owner = json.get(v, "owner")
+    if version.exists() && version.as_u64().is_none() || owner.exists() && !owner.is_string() { return false }
+    let revision = version.as_u64().unwrap_or(0)
+    let peer = owner.as_str().unwrap_or("")
+    let port = json.get(v, "port").as_u16().unwrap_or(0)
+    var endpoint = i
+    if revision == 0 {
+        let home = &STAGED_ENDPOINTS[i]
+        if home.home.len() != 0 && !NEXT_EXPORT[i] || !config.equal(peer, &home.home) ||
+            port != (if home.home.len() != 0 { home.addr.port } else { config.BACKENDS[i].addr.port }) { return false }
+    } else {
+        endpoint = config.NONE
+        for j in g.first..g.first + g.slots {
+            let home = &STAGED_ENDPOINTS[j]
+            if NEXT_EXPORT[j] && config.equal(peer, &home.home) && port == home.addr.port { endpoint = j; break }
+        }
+    }
+    if endpoint == config.NONE || SAVED_ENDPOINT[endpoint] { return false }
+    SAVED_ENDPOINT[endpoint] = true
+    SAVED_PLACEMENT[i] = revision
     let active = match json.get(v, "active").as_bool() { Some(b) => b, None => return false }
     let disabled = match json.get(v, "disabled").as_bool() { Some(b) => b, None => return false }
     let paused = match json.get(v, "paused").as_bool() { Some(b) => b, None => return false }
     let removing = match json.get(v, "removing").as_bool() { Some(b) => b, None => return false }
-    if paused && !valid_pause_slot(i, g) { return false }
+    let mode = json.get(v, "dev")
+    if mode.exists() && mode.as_bool().is_none() { return false }
+    let dev = mode.as_bool().unwrap_or(false)
     if removing && (active || !disabled || NEXT[i].policy.storage != Storage.Disposable ||
         !json.eq(json.get(v, "pending_directory"), &NEXT[i].directory)) { return false }
-    SAVED[i] = Registration { known: true, active: active, disabled: disabled, paused: paused, removing: removing }
+    SAVED[i] = Registration { known: true, active: active, disabled: disabled, paused: paused, dev: dev, removing: removing }
     true
 }
 
 fn load_state(name: &[u8]) -> bool {
     SAVED = [UNSET; MAX]
+    SAVED_PLACEMENT = [0; MAX]
+    SAVED_ENDPOINT = [false; MAX]
     if database.enabled() {
         let n = match database.read_into(database.Component.Managed, &mut STATE_BYTES[0..MAX_STATE]) {
             Some(n) => n, None => return false,
@@ -130,15 +159,23 @@ fn load_state(name: &[u8]) -> bool {
 }
 
 fn parse_state(data: &[u8]) -> bool {
-    var nodes: [json.Node; 1600] = [json.NODE; 1600]
+    var nodes: [json.Node; MAX * 26] = [json.NODE; MAX * 26]
     let obj = match json.parse(data, &mut nodes) { Ok(v) => v, Err(_) => return false }
     let entries = obj.get("slots")
+    let schedule_ = obj.get("schedule")
+    if schedule_.exists() && schedule_.as_u32().is_none() { return false }
+    let mode = schedule_.as_u32().unwrap_or(0)
+    if mode > EVACUATING as u32 { return false }
+    if STARTUP == 0 { SCHEDULE = mode as u8 }
     if obj.get("version").as_u32() != Some(1) || !entries.is_array() { return false }
     var it = entries.iter()
     var count: u32 = 0
     while let Some(record) = it.next() {
         if !read_record(record) { return false }
         count += 1
+    }
+    for i in 0..config.NBACKENDS {
+        if (SAVED[i].paused || SAVED[i].dev) && !valid_pause_slot(i, NEXT[i].group) { return false }
     }
     obj.get("slot_count").as_u32() == Some(count)
 }
@@ -174,7 +211,7 @@ fn recover() -> bool {
     }
     for i in 0..config.NBACKENDS {
         let r = SAVED[i]
-        if !r.known { continue }
+        if !r.known || !owns(i) || SAVED_PLACEMENT[i] != PLACEMENT_REVISION[i] { continue }
         if r.removing && (!may_remove(i) || !port_free(i)) {
             fmt.eprintln("rift: cannot safely finish retiring {}", &LIVE[i].name)
             return false
@@ -183,6 +220,7 @@ fn recover() -> bool {
         s.active = r.active
         s.disabled = r.disabled
         s.paused = r.paused
+        s.dev = r.dev
         s.removing = r.removing
         s.start = r.active && !r.disabled && (LIVE[i].group.scale || LIVE[i].policy.autostart)
     }

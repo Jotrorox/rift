@@ -64,15 +64,19 @@ fn job_done(i: usize, k: usize, ticket: u64, ok: bool, bytes: &[u8]) {
 
 async fn job_exchange(i: usize, feed: &file.File, capture: &mut file.File) -> bool {
     let channel = i + MAX
-    if !await send(channel, feed) || !await receive(channel, capture) { return fail(i, "background worker pipe closed") }
-    let f = &RX[channel]
-    var r = ipc.reader()
-    if ipc.byte(f, &mut r) == ipc.FAIL { return fail(i, ipc.read(f, &mut r)) }
-    true
+    loop {
+        if !await send(channel, feed) || !await receive(channel, capture) { return fail(i, "background worker pipe closed") }
+        let f = &RX[channel]
+        var r = ipc.reader()
+        let tag = ipc.byte(f, &mut r)
+        if tag == ipc.FAIL { return fail(i, ipc.read(f, &mut r)) }
+        if tag != ipc.SERVICE { return true }
+        if !await service(channel, &mut r) { return false }
+    }
 }
 
 async fn job_call(i: usize, feed: &file.File, capture: &mut file.File, starting: bool) -> bool {
-    let limit = if starting { 5.s() } else { 1.s() }
+    let limit = (budget(i, if starting { INIT } else { WORK }) as u64).ms()
     match await with_timeout(limit, job_exchange(i, feed, capture)) {
         Ok(ok) => ok,
         Err(_) => fail(i, "background worker deadline exceeded"),
@@ -81,6 +85,7 @@ async fn job_call(i: usize, feed: &file.File, capture: &mut file.File, starting:
 
 async fn run_jobs(i: usize, child: &mut process.Child, feed: &file.File, capture: &mut file.File) -> bool {
     let channel = i + MAX
+    if !await bridge(channel, feed) { return fail(i, "cannot start LuaJIT job worker") }
     boot(i, true)
     if !await job_call(i, feed, capture, true) { return false }
     if RX[channel].end != 3 || RX[channel].data[2] != ipc.READY { return fail(i, "invalid work-init response") }
@@ -117,7 +122,6 @@ async fn run_jobs(i: usize, child: &mut process.Child, feed: &file.File, capture
     true
 }
 
-#[pool(3)]
 async fn job_worker(i: usize) {
     JOB_TASK[i] = event.me()
     match open(i, true) {
@@ -127,8 +131,10 @@ async fn job_worker(i: usize) {
             let ok = await run_jobs(i, &mut child, &feed, &mut capture)
             config.COMPONENTS[i].worker_running = false
             if !ok && JOB_STATE[i] == JobState.Running {
-                config.FAILURES += 1
-                config.COMPONENTS[i].failures += 1
+                if LIVE[i].restart == Restart.Never {
+                    config.FAILURES += 1
+                    config.COMPONENTS[i].failures += 1
+                }
                 for k in 0..CAPACITY {
                     if REQUESTS[k].owner == i && REQUESTS[k].state == Status.Working {
                         job_done(i, k, REQUESTS[k].serial, false, "background worker stopped")
@@ -148,7 +154,7 @@ async fn job_worker(i: usize) {
 async fn start_jobs(i: usize) -> bool {
     if !LIVE[i].background { return true }
     JOB_STATE[i] = JobState.Starting
-    if (spawn job_worker(i)).is_err() {
+    if (spawn task(i + MAX)).is_err() {
         JOB_STATE[i] = JobState.Off
         return fail(i, "no task slot for background worker")
     }

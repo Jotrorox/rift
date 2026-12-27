@@ -116,7 +116,8 @@ fn local_event_queue_is_bounded_and_never_replays_to_replacements() {
     // Cross the end of the ring before replacing one of two observers.
     for _i in 0..127 {
         config.player_event("advance")
-        assert(config.take_notice().unwrap().audience == 3)
+        let next = config.take_notice().unwrap()
+        assert(next.script && next.audience == 1)
     }
     config.player_event("first")
     config.player_event("second")
@@ -126,20 +127,28 @@ fn local_event_queue_is_bounded_and_never_replays_to_replacements() {
     let first = config.take_notice().unwrap()
     let second = config.take_notice().unwrap()
     let third = config.take_notice().unwrap()
-    assert(first.audience == 1 && config_equal(&first.payload, "first"))
-    assert(second.audience == 1 && config_equal(&second.payload, "second"))
-    assert(third.audience == 3 && config_equal(&third.payload, "third"))
+    assert(first.script && first.audience == 0 && config_equal(&first.payload, "first"))
+    assert(second.script && second.audience == 0 && config_equal(&second.payload, "second"))
+    assert(third.script && third.audience == 1 && config_equal(&third.payload, "third"))
 
     for _i in 0..128 { config.player_event("queued") }
     config.player_event("overflow")
     assert(config.EVENT_DROPS == drops + 1)
     config.observe(0, true)
-    for _i in 0..128 { assert(config.take_notice().unwrap().audience == 2) }
+    for _i in 0..128 {
+        let queued = config.take_notice().unwrap()
+        assert(!queued.script && queued.audience == 1)
+    }
     assert(config.take_notice().is_none())
-    let oversized: [u8; 513] = [65; 513]
+    let oversized: [u8; 4097] = [65; 4097]
     config.player_event(&oversized)
     assert(config.EVENT_DROPS == drops + 2 && !config.notices())
     config.observe(0, false)
     config.observe(1, false)
     assert(!config.observing())
+    config.observe(64, true)
+    config.player_event("highest worker")
+    let last = config.take_notice().unwrap()
+    assert(!last.script && last.audience == (1 as u64) << 63)
+    config.observe(64, false)
 }

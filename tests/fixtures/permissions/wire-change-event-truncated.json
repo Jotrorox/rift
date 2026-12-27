@@ -1,0 +1,14 @@
+{
+  "kind": "wire",
+  "name": "change-event-truncated",
+  "type": "change_event",
+  "json": {
+    "revision": 414,
+    "at": 1762800001,
+    "actor": "system",
+    "ops": [],
+    "changed": [],
+    "groups": [],
+    "subjects_truncated": true
+  }
+}

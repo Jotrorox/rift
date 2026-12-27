@@ -1,5 +1,6 @@
 use hal.host.Errno
 use os.process
+use os.sys
 
 // Darwin fcntl.h.
 const NOFOLLOW: i32 = 0x0100
@@ -9,3 +10,16 @@ const CGROUPS: bool = false
 
 fn protect_child(i: usize, cmd: &mut process.Command) -> Result<(), Errno> { Ok(()) }
 async fn finish_limits(i: usize) {}
+
+// The LP64 statvfs prefix contains the fragment size followed by
+// block counts. Darwin counts are 32-bit.
+extern "C" {
+    fn statvfs(folder: &u8, data: &mut [u64; 32]) -> i32
+}
+
+fn free_space(folder: &[u8]) -> u64 {
+    let cpath = match sys.cpath(folder) { Ok(v) => v, Err(_) => return 0 }
+    var data: [u64; 32] = [0; 32]
+    if statvfs(sys.first(&cpath), &mut data) != 0 { return 0 }
+    space_bytes(data[1], data[3] & 0xffffffff)
+}

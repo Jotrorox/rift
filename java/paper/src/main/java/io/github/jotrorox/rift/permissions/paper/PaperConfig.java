@@ -1,7 +1,9 @@
 package io.github.jotrorox.rift.permissions.paper;
 
 import io.github.jotrorox.rift.permissions.ContextSet;
+import io.github.jotrorox.rift.permissions.client.OfflinePolicy;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
@@ -24,7 +26,9 @@ import org.bukkit.configuration.ConfigurationSection;
  * @param tokenEnv the environment variable holding the bus token
  * @param joinTimeout how long a joining player waits for a snapshot
  * @param requestTimeout how long requests to the proxy wait
- * @param lastSnapshot keep the last in-memory subject during a connection failure
+ * @param offlinePolicy what to serve during a connection failure
+ * @param peers alternate bus addresses for a clustered deployment
+ * @param registerPermissions announce plugin declarations on the bus
  * @param reportContexts custom calculator keys to send to this player's proxy
  * @param vault Vault providers, write access and decoration priority
  * @param placeholders register the PlaceholderAPI expansion when installed
@@ -41,12 +45,30 @@ record PaperConfig(
         String tokenEnv,
         Duration joinTimeout,
         Duration requestTimeout,
-        boolean lastSnapshot,
+        OfflinePolicy offlinePolicy,
+        List<Address> peers,
+        boolean registerPermissions,
         Set<String> reportContexts,
         Vault vault,
         boolean placeholders,
         Chat chat,
         Tab tab) {
+
+    record Address(String host, int port) {
+        static Address parse(String address) {
+            int colon = address.lastIndexOf(':');
+            int port;
+            try {
+                port = colon < 1 ? 0 : Integer.parseInt(address.substring(colon + 1));
+            } catch (NumberFormatException e) {
+                port = 0;
+            }
+            if (port < 1 || port > 65535) throw new IllegalArgumentException("Expected bus address host:port");
+            String host = address.substring(0, colon).replace("[", "").replace("]", "");
+            if (host.isBlank()) throw new IllegalArgumentException("Missing host in bus address");
+            return new Address(host, port);
+        }
+    }
 
     record Vault(boolean enabled, boolean writes, int decorationPriority) {}
 
@@ -87,25 +109,19 @@ record PaperConfig(
      * @throws IllegalArgumentException for a missing or malformed setting
      */
     static PaperConfig load(ConfigurationSection config, Path folder, Function<String, String> variables) {
-        String address = setting(config, "bus.address", variables, "RIFT_BUS_ADDRESS");
-        int colon = address.lastIndexOf(':');
-        if (colon <= 0) {
-            throw new IllegalArgumentException("bus.address must be host:port, got \"" + address + "\"");
-        }
-        int port;
-        try {
-            port = Integer.parseInt(address.substring(colon + 1));
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("bus.address must be host:port, got \"" + address + "\"", e);
-        }
-        String host = address.substring(0, colon).replace("[", "").replace("]", "");
-        if (host.isBlank() || port < 1 || port > 65535) {
-            throw new IllegalArgumentException("Invalid bus.address");
-        }
-        boolean lastSnapshot = switch (config.getString("offline_policy", "deny")) {
-            case "deny" -> false;
-            case "last_snapshot" -> true;
-            default -> throw new IllegalArgumentException("offline_policy must be deny or last_snapshot");
+        String address = optional(config, "bus.address");
+        if (address == null) address = variable(variables, "RIFT_BUS_ADDRESSES");
+        if (address == null) address = setting(config, "bus.address", variables, "RIFT_BUS_ADDRESS");
+        List<Address> addresses = new ArrayList<>();
+        for (String value : address.split(",", -1)) addresses.add(Address.parse(value.strip()));
+        Address first = addresses.removeFirst();
+        String host = first.host();
+        int port = first.port();
+        OfflinePolicy policy = switch (config.getString("offline_policy", "deny")) {
+            case "deny" -> OfflinePolicy.deny();
+            case "last_snapshot" -> OfflinePolicy.lastSnapshot(folder.resolve(config.getString("snapshot_file", "replica.json")));
+            case "fallback_file" -> OfflinePolicy.fallbackFile(folder.resolve(config.getString("fallback_file", "fallback.json")));
+            default -> throw new IllegalArgumentException("offline_policy must be deny, last_snapshot or fallback_file");
         };
         long join = config.getLong("join_timeout_ms", 2000);
         long request = config.getLong("request_timeout_ms", 5000);
@@ -135,7 +151,9 @@ record PaperConfig(
                 tokenEnv != null ? tokenEnv : "RIFT_BUS_TOKEN",
                 Duration.ofMillis(join),
                 Duration.ofMillis(request),
-                lastSnapshot,
+                policy,
+                List.copyOf(addresses),
+                config.getBoolean("register_permissions", false),
                 reportKeys(config),
                 new Vault(config.getBoolean("vault.enabled", true), config.getBoolean("vault.writes", false),
                         config.getInt("vault.decoration_priority", 100)),

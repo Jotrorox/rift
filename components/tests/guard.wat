@@ -226,7 +226,11 @@
   (func (export "rift:plugin/handler@0.3.0#after-transfer") (param i32))
   (func (export "rift:plugin/handler@0.3.0#disconnect") (param i32))
   (func (export "rift:plugin/handler@0.3.0#event") (param i32 i32 i32 i32)
-    local.get 1 i32.const 19 i32.ne if unreachable end
+    ;; Other local admin, cluster and lifecycle events can follow a player
+    ;; notification. This endpoint keeps only rift.events.players.
+    local.get 1 i32.const 19 i32.ne if return end
+    local.get 0 i32.load offset=12 i32.const 0x79616c70 i32.ne if return end
+    local.get 0 i32.load offset=15 i32.const 0x73726579 i32.ne if return end
     local.get 3 i32.const 512 i32.gt_u if unreachable end
     i32.const 3000 local.get 2 local.get 3 memory.copy
     local.get 3 global.set $event-size)

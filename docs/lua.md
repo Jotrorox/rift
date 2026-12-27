@@ -59,7 +59,7 @@ a backend. A Lua route callback can also replace a configured match.
 
 Rift validates references, duplicate addresses, host patterns, handler types
 and unknown configuration keys before activating a configuration. The limits
-are 16 listeners, 64 backend slots including managed targets and 256 explicit
+are 64 listeners, 256 backend slots including managed targets and 256 explicit
 host patterns. A listener's default route uses no pattern slot.
 
 ## Hooks
@@ -396,8 +396,10 @@ the replacement in a fresh VM and validates every subsystem. Failed edits
 preserve the live callbacks, closures, timers, command metadata and routes.
 Successful edits replace the Lua state and timers together. Rift closes
 screens owned by the retired Lua VM and discards its pending screen events.
-Existing component screens remain usable. Listener and metrics address
-changes, backend removal and changes to Wasm definitions
-require a process restart. Existing backend names keep their slot numbers
+See [worker reload](plugins.md) for the lifetime of component screens.
+Rift can rebind admin, web, status and metrics listeners, replace workers and
+update compatible [launch definitions](managed-servers.md). Changing gameplay
+listeners or removing a backend requires a process restart.
+Existing backend names keep their slot numbers
 when the table is reordered. Subsystems that require a restart reject a
 reload with a diagnostic.

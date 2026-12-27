@@ -2,6 +2,7 @@
 // tree and ownership record have all been verified. Git's control files
 // and command output never enter the exported directory.
 use config
+use cluster
 use crypto.sha256
 use fmt
 use hal.host.Errno
@@ -26,12 +27,16 @@ fn read_small(name: &[u8], data: &mut [u8]) -> Result<usize, Errno> {
 struct Checkout { commit: [u8; ..64], key: [u8; ..64] }
 
 fn checkout(source: &GitSource, folder: &[u8]) -> Result<Checkout, Errno> {
+    checkout_at(folder, &source.folder)
+}
+
+fn checkout_at(folder: &[u8], destination: &[u8]) -> Result<Checkout, Errno> {
     if file.lstat(folder)?.kind != file.Kind.Dir { return Err(INVALID) }
     var buf: [u8; 256] = [0; 256]
     let n = read_small(&file_path(folder, ".rift-source")?, &mut buf)?
     var lines = str.lines(&buf[0..n])
     if !config.equal(lines.next().unwrap_or(""), "rift-source-v1") ||
-        !config.equal(lines.next().unwrap_or(""), &hex_digest(&sha256.digest_of(&source.folder))) { return Err(INVALID) }
+        !config.equal(lines.next().unwrap_or(""), &hex_digest(&sha256.digest_of(destination))) { return Err(INVALID) }
     let key = lines.next().unwrap_or("")
     let revision = lines.next().unwrap_or("")
     if !valid_digest(key, 64) || !valid_digest(revision, 40) && !valid_digest(revision, 64) { return Err(INVALID) }
@@ -189,9 +194,9 @@ fn git_revision(root: &[u8], source: &GitSource) -> Result<[u8; ..64], Errno> {
     Ok(result)
 }
 
-fn mark_checkout(root: &[u8], source: &GitSource, revision: &[u8]) -> Result<(), Errno> {
+fn mark_checkout(root: &[u8], destination: &[u8], key: &[u8], revision: &[u8]) -> Result<(), Errno> {
     var marker: [u8; >..] = []
-    fmt.push(&mut marker, "rift-source-v1\n{}\n{}\n{}\n", &hex_digest(&sha256.digest_of(&source.folder)), &source.key, revision)
+    fmt.push(&mut marker, "rift-source-v1\n{}\n{}\n{}\n", &hex_digest(&sha256.digest_of(destination)), key, revision)
     file.write_atomic_mode(&file_path(root, ".rift-source")?, &marker, 0x180)
 }
 
@@ -224,7 +229,7 @@ async fn update_checkout(k: usize, root: &[u8], old: &[u8]) -> Result<(), Errno>
     let rev = git_revision(root, s)?
     await run_git(s, root, GitStep.Export)?
     await inspect_checkout(&tree)?
-    mark_checkout(&tree, s, &rev)?
+    mark_checkout(&tree, &s.folder, &s.key, &rev)?
     await before_replace(&s.folder)?
     let replace = !absent(&s.folder)
     if replace {
@@ -234,6 +239,10 @@ async fn update_checkout(k: usize, root: &[u8], old: &[u8]) -> Result<(), Errno>
     if let Err(e) = file.rename(&tree, &s.folder) {
         if replace { let _ = file.rename(old, &s.folder) }
         return Err(e)
+    }
+    if !await cluster.publish_template(&s.folder) {
+        if file.rename(&s.folder, &tree).is_ok() && replace { let _ = file.rename(old, &s.folder) }
+        return Err(install_failed("no quorum to publish the template checkout"))
     }
     REVISIONS[k] = rev
     if replace { let _ = await discard_checkout(old) }
@@ -257,7 +266,13 @@ async fn ensure_checkout(k: usize, refresh: bool) -> Result<(), Errno> {
         return Err(e)
     }
     REVISIONS[k] = installed_revision(k)
-    if !refresh && REVISIONS[k].len() != 0 { return Ok(()) }
+    if !refresh && REVISIONS[k].len() != 0 {
+        if cluster.distributed() && cluster.template_revision(&source.name) == 0 &&
+            !await cluster.publish_template(&source.folder) {
+            return Err(install_failed("cannot publish the cached Git checkout"))
+        }
+        return Ok(())
+    }
     let root = private_stage(&ASSETS.storage, ".rift-fetch-")?
     let result = await update_checkout(k, &root, &old)
     let _ = await remove_tree(&root, false)
@@ -265,8 +280,28 @@ async fn ensure_checkout(k: usize, refresh: bool) -> Result<(), Errno> {
 }
 
 async fn git_sync(k: usize, refresh: bool) -> Result<(), Errno> {
-    let lock = install_lock(&ASSETS.storage, ".rift-sources.lock")?
-    let result = await ensure_checkout(k, refresh)
-    let _ = file.close(lock)
+    let source = &ASSETS.sources[k]
+    if cluster.distributed() && !cluster.active_leader() {
+        let before = cluster.template_revision(&source.name)
+        if !refresh && before != 0 && cluster.template_ready(&source.name) && installed_revision(k).len() != 0 { return Ok(()) }
+        if !cluster.request_template(&source.name) { return Err(install_failed("no leader available for template sync")) }
+        while !install_stopped() && cluster.waiting_for_template(&source.name) {
+            if cluster.fetched_template(&source.name) {
+                if installed_revision(k).len() != 0 { return Ok(()) }
+                return Err(install_failed("the published checkout does not match the configured Git source"))
+            }
+            await timer.after(25.ms())
+        }
+        return Err(install_failed("leader did not publish the requested template"))
+    }
+    let result = match install_lock(&ASSETS.storage, ".rift-sources.lock") {
+        Ok(lock) => {
+            let outcome = await ensure_checkout(k, refresh)
+            let _ = file.close(lock)
+            outcome
+        }
+        Err(e) => Err(e),
+    }
+    cluster.finished_template_sync(&source.name, result.is_ok())
     result
 }

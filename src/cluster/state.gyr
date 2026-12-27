@@ -5,7 +5,6 @@ use bytes
 use config
 use control
 use permissions
-use players
 use str
 use str.utf8
 
@@ -15,13 +14,13 @@ const CHANGE: usize = VALUE + 69
 const ASSIGN: u8 = 1
 const ACCESS: u8 = 2
 const ADMISSION: u8 = 3
-const VERSION: [u8] = "RCS6"
+const VERSION: [u8] = "RCS8"
 static var COMPACT_NOW: bool = false
 struct Entry { key: [u8; ..64], value: [u8; ..VALUE] }
 // The committed vectors are reconstructed together on snapshot install.
 // Keep them separate from speculative requests and per-connection state.
 struct Committed {
-    entries: [Entry; ..KEYS], seats: [Seat; ..players.MAX],
+    entries: [Entry; ..KEYS], seats: [Seat; ..SEATS],
     permissions: [u8; ..PERMISSION_LIMIT], advertised: [u8; ..255],
 }
 static var IMAGE: Committed = Committed { entries: [], seats: [], permissions: [], advertised: [] }
@@ -95,7 +94,7 @@ fn restore_control(key: &[u8], value: &[u8]) {
     let enabled = equal_bytes(value, "on")
     if equal_bytes(key, "control.maintenance") { control.MAINTENANCE = enabled }
     if str.starts_with(key, "control.cordon.") {
-        if let Some(i) = config.backend(&key[15..key.len()]) { control.CORDON[i] = enabled }
+        if let Some(i) = config.backend(&key[15..key.len()]) { control.cordon(i, enabled) }
     }
 }
 
@@ -145,10 +144,14 @@ fn apply_change(data: &[u8], index: u64) -> Result<(), bytes.Error> {
             COMPACT_NOW = true
         }
         DEPLOY => return apply_deployment(r.rest(), index),
+        BACKUP_BARRIER => return apply_barrier(r.rest(), index),
+        EXPIRE_OWNER => return apply_expiry(&mut r),
         ADMISSION => return apply_admission(r.rest(), index),
+        SHARED => return apply_shared(&mut r),
+        RELOCATE => return apply_relocation(&mut r),
         STREAM => return apply_stream_request(&mut r),
         LUA_LEASE => return apply_lua_lease(&mut r),
-        MEMBERSHIP => return apply_membership(&mut r),
+        MEMBERSHIP => return apply_membership(&mut r, index),
         _ => return Err(bytes.Error.Tag),
     }
     Ok(())
@@ -158,21 +161,27 @@ fn restore_checkpoint(data: &[u8]) -> Result<(), bytes.Error> {
     var r = bytes.reader(data)
     if !equal_bytes(r.read_bytes(4)?, &VERSION) { return Err(bytes.Error.Tag) }
     restore_membership(&mut r)?
+    read_payload(&mut r, false)
+}
+
+fn read_payload(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
     let keys = r.read_u8()? as usize
     if keys > KEYS { return Err(bytes.Error.Tag) }
     IMAGE.entries.clear()
     for _ in 0..keys {
-        let key = bus.read_string(&mut r)?
-        let value = bus.read_string(&mut r)?
+        let key = bus.read_string(r)?
+        let value = bus.read_string(r)?
         if !valid_change(key, value) || value.len() == 0 || get(key).is_some() { return Err(bytes.Error.Tag) }
         update(key, value)
     }
     let size = r.read_u32be()? as usize
     if size != 0 && !restore_permissions(r.read_bytes(size)?) { return Err(bytes.Error.Tag) }
-    if coordinated() { restore_admission(&mut r)? }
-    if LIVE.configuration { restore_deployment(&mut r)? }
-    restore_leases(&mut r)?
-    bus.restore_streams(&mut r)?
+    if !portable && coordinated() { restore_admission(r)? }
+    if LIVE.configuration { restore_deployment(r)? }
+    restore_leases(r)?
+    restore_shared(r, portable)?
+    restore_placements(r)?
+    bus.restore_streams(r)?
     STREAM_LOG_BYTES = 0
     if !r.is_done() { return Err(bytes.Error.Tag) }
     Ok(())
@@ -181,6 +190,14 @@ fn restore_checkpoint(data: &[u8]) -> Result<(), bytes.Error> {
 fn checkpoint(buf: &mut [u8; >..]) {
     buf.extend(&VERSION)
     membership_image(buf)
+    write_payload(buf, false)
+    // Bound the dirty log without hashing hundreds of MiB for every
+    // couple of maximum-sized publications on a full journal.
+    STREAM_COMPACT_AT = (buf.len() / 16).max(2 * BLOCK).min(8 * BLOCK)
+    STREAM_LOG_BYTES = 0
+}
+
+fn write_payload(buf: &mut [u8; >..], portable: bool) {
     buf.push(IMAGE.entries.len() as u8)
     for i in 0..IMAGE.entries.len() {
         bus.put_string(buf, &IMAGE.entries[i].key)
@@ -190,9 +207,14 @@ fn checkpoint(buf: &mut [u8; >..]) {
     bytes.set_u32be(&mut size, 0, IMAGE.permissions.len() as u32)
     buf.extend(&size)
     buf.extend(&IMAGE.permissions)
-    if coordinated() { admission_image(buf) }
+    if !portable && coordinated() { admission_image(buf) }
     if LIVE.configuration { put_deployment(buf) }
-    lease_image(buf)
+    if portable {
+        // Preserve the high-water mark but never restore a live holder.
+        put_number(buf, FENCE)
+        buf.push(0)
+    } else { lease_image(buf) }
+    shared_image(buf, portable)
+    placement_image(buf, portable)
     bus.stream_image(buf)
-    STREAM_LOG_BYTES = 0
 }

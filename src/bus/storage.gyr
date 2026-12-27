@@ -1,81 +1,74 @@
-// A single checkpoint holds the retained records, pull cursors and pending
-// acknowledgements. Commit it before exposing any accepted change. The lock
-// lives on a separate inode because publishing a checkpoint replaces the file.
+// Snapshots and incremental operations share the same record and consumer
+// encoding. Only a leader supplies delivery deadlines for replicated data.
+// Each proxy keeps its permission change feed and cursors independently.
 use bytes
 use math.crc32c
-use os.file
-use os.path as paths
-use os.sys
+use mem
 use str
 
-const MAGIC: [u8] = "RBS1"
-const REPLICATED_MAGIC: [u8] = "RBR1"
-// Bound the on-disk input using the larger replicated encoding. The payload
-// ring is shared by all records of one journal. Each pending entry carries
-// its sequence, delivery count and deadline.
-const RECORD_HEADER: usize = 8 + 4 + 2 * (2 + SUBJECT)
+const MAGIC: [u8] = "RBS2"
+const REPLICATED_MAGIC: [u8] = "RBR2"
+const CHANGE_MAGIC: [u8] = "RPC1"
 const CONSUMER_SIZE: usize = 2 * (2 + NAME) + 2 + SUBJECT + 8 + 4 + 4 + 8 + 1 + PENDING * (8 + 4 + 8)
-const JOURNAL_SIZE: usize = 2 + NAME + 8 + 8 + PAYLOAD + RECORDS * RECORD_HEADER + 1 + CONSUMERS * CONSUMER_SIZE
-const MAX_CHECKPOINT: usize = 4 + 8 + 1 + STORES * JOURNAL_SIZE + 4
-static var STORAGE_FAILED: bool = false
+// Occupancy charges at least as much as an encoded record (16 header bytes).
+const MAX_CHECKPOINT: usize = AGGREGATE + STORES * (128 + CONSUMERS * CONSUMER_SIZE) + 32
 
-fn checkpoint(out: &mut [u8; >..]) {
-    if LIVE.replicated {
+fn write_consumer(c: &Consumer, remote: bool, out: &mut [u8; >..]) {
+    put_string(out, &c.owner)
+    put_string(out, &c.name)
+    put_string(out, &c.filter)
+    put_id(out, c.start)
+    word(out, c.wait)
+    word(out, c.limit)
+    put_id(out, c.cursor)
+    out.push(c.pending.len() as u8)
+    for k in 0..c.pending.len() {
+        put_id(out, c.pending[k].sequence)
+        word(out, c.pending[k].count)
+        if remote { put_id(out, c.pending[k].due) }
+    }
+}
+
+fn encode_record(index: usize, sequence: u64, out: &mut [u8; >..]) {
+    let item = record_at(index, sequence)
+    put_id(out, item.time)
+    word(out, item.size as u32)
+    record_body(index, &item, out)
+}
+
+fn checkpoint(changes: bool, out: &mut [u8; >..]) {
+    let start = out.len()
+    let remote = LIVE.replicated && !changes
+    if changes {
+        out.extend(&CHANGE_MAGIC)
+        put_id(out, CHANGE_REVISION)
+    } else if remote {
         out.extend(&REPLICATED_MAGIC)
         put_id(out, DELIVERY_TERM)
     } else { out.extend(&MAGIC) }
-    out.push(LIVE.retained.len() as u8)
-    for i in 0..LIVE.retained.len() {
+    let count: usize = if changes { 1 } else { LIVE.retained.len() }
+    out.push(count as u8)
+    for at in 0..count {
+        let i = if changes { CHANGES_SLOT } else { at }
         let s = &LOG[i]
-        put_string(out, &LIVE.retained[i].name)
+        let rule = retention_rule(&LIVE, i)
+        put_string(out, &rule.name)
         put_id(out, s.first)
         put_id(out, s.next)
-        for sequence in s.first..s.next {
-            let item = &s.records[sequence as usize % RECORDS]
-            put_id(out, item.time)
-            word(out, item.size as u32)
-            record_body(i, item, out)
-        }
+        for sequence in s.first..s.next { encode_record(i, sequence, out) }
         out.push(s.consumers.len() as u8)
-        for j in 0..s.consumers.len() {
-            let c = &s.consumers[j]
-            put_string(out, &c.owner)
-            put_string(out, &c.name)
-            put_string(out, &c.filter)
-            put_id(out, c.start)
-            word(out, c.wait)
-            word(out, c.limit)
-            put_id(out, c.cursor)
-            out.push(c.pending.len() as u8)
-            for k in 0..c.pending.len() {
-                put_id(out, c.pending[k].sequence)
-                word(out, c.pending[k].count)
-                if LIVE.replicated { put_id(out, c.pending[k].due) }
-            }
-        }
+        for j in 0..s.consumers.len() { write_consumer(&s.consumers[j], remote, out) }
     }
-    let crc = crc32c.of(out)
+    let crc = crc32c.of(&out[start..out.len()])
     word(out, crc)
 }
 
-fn persist() -> bool {
-    if LIVE.storage.len() == 0 { return true }
-    var buf: [u8; >..] = []
-    checkpoint(&mut buf)
-    if buf.len() > MAX_CHECKPOINT || file.write_atomic_mode(&LIVE.storage, &buf, 0x180).is_err() { return false }
-    let parent = paths.dirname(&LIVE.storage)
-    let name: &[u8] = if parent.len() == 0 { "." } else { parent }
-    let dir = match file.open_with(name, sys.O_RDONLY | sys.O_DIRECTORY, 0) { Ok(d) => d, Err(_) => return false }
-    let flushed = file.sync(&dir).is_ok()
-    file.close(dir).is_ok() && flushed
-}
-
-fn read_consumer(rule: &Retention, s: &mut Journal, r: &mut bytes.Reader, replicated: bool) -> Result<(), bytes.Error> {
+fn read_consumer(index: usize, rule: &Retention, r: &mut bytes.Reader, remote: bool, replace: bool) -> Result<(), bytes.Error> {
+    let s = &mut LOG[index]
     let owner = read_string(r)?
     let name = read_string(r)?
     let filter = read_string(r)?
-    if !valid_name(owner) || !valid_name(name) || !valid_subject(filter, true) ||
-        consumer(s, owner, name).is_some() { return Err(bytes.Error.Tag) }
+    if !valid_name(owner) || !valid_name(name) || !valid_subject(filter, true) { return Err(bytes.Error.Tag) }
     var c = NO_CONSUMER
     c.owner.extend(owner)
     c.name.extend(name)
@@ -91,116 +84,130 @@ fn read_consumer(rule: &Retention, s: &mut Journal, r: &mut bytes.Reader, replic
     for _ in 0..n {
         let seq = r.read_u64be()?
         let count = r.read_u32be()?
-        if seq <= last || seq < s.first || seq < c.start || seq >= c.cursor || seq >= s.next ||
-            count == 0 || !covers(&c.filter, &s.records[seq as usize % RECORDS].subject) { return Err(bytes.Error.Tag) }
-        // Local monotonic deadlines expire on restart. A Raft snapshot
-        // preserves the leader's deadlines until a new term begins.
-        let due = if replicated { r.read_u64be()? } else { 0 }
+        if seq <= last || seq < s.first || seq < c.start || seq >= c.cursor || seq >= s.next || count == 0 { return Err(bytes.Error.Tag) }
+        let item = record_at(index, seq)
+        if !covers(&c.filter, &item.subject) { return Err(bytes.Error.Tag) }
+        let due = if remote { r.read_u64be()? } else { 0 }
         c.pending.push(Delivery { sequence: seq, due: due, count: count })
         last = seq
     }
-    s.consumers.push(c)
+    if let Some(i) = consumer(s, owner, name) {
+        if !replace { return Err(bytes.Error.Tag) }
+        s.consumers[i] = c
+    } else {
+        if s.consumers.len() >= rule.consumers { return Err(bytes.Error.Tag) }
+        s.consumers.push(c)
+    }
     Ok(())
 }
 
-fn decode(settings: &Settings, data: &[u8]) -> Result<(), bytes.Error> {
+fn read_record(index: usize, rule: &Retention, r: &mut bytes.Reader, compact: bool) -> Result<(), bytes.Error> {
+    let timestamp = r.read_u64be()?
+    let size = r.read_u32be()? as usize
+    let subject = read_string(r)?
+    let reply = read_string(r)?
+    let payload = r.read_bytes(size)?
+    let needed = size + subject.len() + reply.len() + OVERHEAD
+    if size > rule.payload || !valid_subject(subject, false) || !authorized(&rule.subjects, subject) ||
+        (index != CHANGES_SLOT && builtin(subject)) || (reply.len() > 0 && !valid_subject(reply, false)) ||
+        (compact && LOG[index].occupied + needed > rule.size) || !make_room(index, rule, needed) { return Err(bytes.Error.Tag) }
+    append_record(index, subject, reply, timestamp, payload)
+    Ok(())
+}
+
+fn decode(settings: &Settings, changes: bool, image: &[u8]) -> Result<(), bytes.Error> {
+    if image.len() < 9 || image.len() > MAX_CHECKPOINT { return Err(bytes.Error.Length) }
+    let data = &image[0..image.len() - 4]
+    if bytes.get_u32be(image, data.len()) != crc32c.of(data) { return Err(bytes.Error.Tag) }
     var r = bytes.reader(data)
-    if settings.replicated {
+    let remote = settings.replicated && !changes
+    if changes {
+        if !str.eq(r.read_bytes(4)?, &CHANGE_MAGIC) { return Err(bytes.Error.Tag) }
+        CHANGE_REVISION = r.read_u64be()?
+    } else if remote {
         if !str.eq(r.read_bytes(4)?, &REPLICATED_MAGIC) { return Err(bytes.Error.Tag) }
         DELIVERY_TERM = r.read_u64be()?
     } else if !str.eq(r.read_bytes(4)?, &MAGIC) { return Err(bytes.Error.Tag) }
-    if r.read_u8()? as usize != settings.retained.len() { return Err(bytes.Error.Tag) }
-    var seen: [bool; STORES] = [false; STORES]
-    for _ in 0..settings.retained.len() {
+    let count: usize = if changes { 1 } else { settings.retained.len() }
+    if r.read_u8()? as usize != count { return Err(bytes.Error.Tag) }
+    var seen: [bool; STORES + 1] = [false; STORES + 1]
+    for _ in 0..count {
         let index = match lookup(settings, read_string(&mut r)?) { Some(j) => j, None => return Err(bytes.Error.Tag) }
-        if seen[index] { return Err(bytes.Error.Tag) }
+        if seen[index] || changes != (index == CHANGES_SLOT) { return Err(bytes.Error.Tag) }
         seen[index] = true
-        let rule = &settings.retained[index]
+        let rule = retention_rule(settings, index)
         let s = &mut LOG[index]
         s.first = r.read_u64be()?
         s.next = s.first
         let end = r.read_u64be()?
         if s.first == 0 || s.first > end || end > MAX_SEQUENCE || end - s.first > rule.records as u64 { return Err(bytes.Error.Tag) }
-        while s.next < end {
-            let time = r.read_u64be()?
-            let size = r.read_u32be()? as usize
-            let subject = read_string(&mut r)?
-            let reply = read_string(&mut r)?
-            if size > rule.payload || size + s.size > rule.size || !valid_subject(subject, false) ||
-                !authorized(&rule.subjects, subject) || builtin(subject) ||
-                (reply.len() > 0 && !valid_subject(reply, false)) { return Err(bytes.Error.Tag) }
-            append_record(index, subject, reply, time, r.read_bytes(size)?)
-        }
-        let count = r.read_u8()? as usize
-        if count > rule.consumers { return Err(bytes.Error.Tag) }
-        for _ in 0..count { read_consumer(rule, s, &mut r, settings.replicated)? }
+        while s.next < end { read_record(index, rule, &mut r, true)? }
+        let n = r.read_u8()? as usize
+        if n > rule.consumers { return Err(bytes.Error.Tag) }
+        for _ in 0..n { read_consumer(index, rule, &mut r, remote, false)? }
     }
     if r.is_done() { Ok(()) } else { Err(bytes.Error.Tag) }
 }
 
-fn regular_file(name: &[u8], flags: i32) -> Option<file.File> {
-    match file.lstat(name) {
-        Ok(meta) => if meta.kind != file.Kind.File { return None },
-        Err(e) => if e.code != sys.ENOENT { return None },
+fn clear_journals(settings: &Settings, changes: bool) {
+    if changes {
+        CHANGE_REVISION = 0
+        reset_journal(CHANGES_SLOT, &CHANGE_RULE)
+        return
     }
-    let f = match file.open_with(name, flags | sys.O_NONBLOCK, 0x180) { Ok(v) => v, Err(_) => return None }
-    if let Ok(meta) = file.fstat(&f) {
-        if meta.kind == file.Kind.File { return Some(f) }
-    }
-    let _ = file.close(f)
-    None
-}
-
-fn clear_journals(settings: &Settings) {
-    for i in 0..settings.retained.len() {
-        let s = &mut LOG[i]
-        s.first = 1
-        s.next = 1
-        s.size = 0
-        s.written = 0
-        s.consumers.clear()
-    }
+    for i in 0..settings.retained.len() { reset_journal(i, &settings.retained[i]) }
 }
 
 pub fn stream_image(buf: &mut [u8; >..]) {
     if !LIVE.replicated { return }
-    var image: [u8; >..] = []
-    checkpoint(&mut image)
-    word(buf, image.len() as u32)
-    buf.extend(&image)
+    // Encode in place so a full journal does not require a second
+    // 256 MiB allocation or copy while the consensus owner is paused.
+    let at = buf.len()
+    word(buf, 0)
+    checkpoint(false, buf)
+    let size = buf.len() - at - 4
+    bytes.set_u32be(buf, at, size as u32)
+}
+
+// A snapshot can pass its outer framing and still contain a bad cursor,
+// unknown subject or damaged record. Hold the previous rings until the
+// entire snapshot decodes. Only the replicated streams participate here,
+// never the local permissions feed. This path does not yield.
+static var PREVIOUS_LOG: [Journal; STORES] = [BLANK; STORES]
+
+fn swap_stream_rows(other: &mut mem.Rows<u8>) {
+    var current = take_data()
+    for i in 0..mem.count(other).min(mem.count(&current)) {
+        var buffer = mem.empty<u8>()
+        mem.swap_row(&mut current, i, &mut buffer)
+        mem.swap_row(other, i, &mut buffer)
+        mem.swap_row(&mut current, i, &mut buffer)
+        let _ = mem.release(buffer)
+    }
+    RINGS = Some(current)
 }
 
 pub fn restore_streams(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
     if !LIVE.replicated { return Ok(()) }
     let size = r.read_u32be()? as usize
-    if size < 17 || size > MAX_CHECKPOINT { return Err(bytes.Error.Length) }
     let image = r.read_bytes(size)?
-    let body = &image[0..size - 4]
-    if bytes.get_u32be(image, size - 4) != crc32c.of(body) { return Err(bytes.Error.Tag) }
-    clear_journals(&LIVE)
-    decode(&LIVE, body)
-}
-
-fn restore(settings: &Settings) -> bool {
-    clear_journals(settings)
-    if settings.storage.len() == 0 { return true }
-    let name = &settings.storage
-    if let Err(e) = file.lstat(name) { return e.code == sys.ENOENT }
-    var f = match regular_file(name, sys.O_RDONLY) { Some(v) => v, None => return false }
-    var data: [u8; >..] = []
-    let size = file.size(&f).unwrap_or(0) as usize
-    let valid = size >= 9 && size <= MAX_CHECKPOINT && file.read_to_end(&mut f, &mut data).unwrap_or(0) == size
-    let _ = file.close(f)
-    if !valid || bytes.get_u32be(&data, size - 4) != crc32c.of(&data[0..size - 4]) { return false }
-    decode(settings, &data[0..size - 4]).is_ok()
-}
-
-fn acquire_storage() -> Option<file.File> {
-    var name: [u8; >..] = []
-    name.extend(&LIVE.storage)
-    name.extend(".lock")
-    let lock = match regular_file(&name, sys.O_CREAT | sys.O_RDWR) { Some(f) => f, None => return None }
-    if file.try_lock(&lock).unwrap_or(false) && restore(&LIVE) && persist() { return Some(lock) }
-    let _ = file.close(lock)
-    None
+    let term = DELIVERY_TERM
+    var previous = mem.rows<u8>()
+    for i in 0..LIVE.retained.len() {
+        if mem.add_row(&mut previous).is_err() {
+            let _ = mem.release_rows(previous)
+            return Err(bytes.Error.Length)
+        }
+        PREVIOUS_LOG[i] = LOG[i]
+    }
+    swap_stream_rows(&mut previous)
+    clear_journals(&LIVE, false)
+    let result = decode(&LIVE, false, image)
+    if result.is_err() {
+        swap_stream_rows(&mut previous)
+        for i in 0..LIVE.retained.len() { LOG[i] = PREVIOUS_LOG[i] }
+        DELIVERY_TERM = term
+    }
+    let _ = mem.release_rows(previous)
+    result
 }

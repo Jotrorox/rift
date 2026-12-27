@@ -103,6 +103,7 @@ struct Server {
     limited: bool,
     removing: bool,
     paused: bool,          // stored on the first locally owned group slot
+    dev: bool,
     // Scaling deadlines and queue depth live at the routing name.
     scale_at: u64,
     waiting: usize,
@@ -112,28 +113,44 @@ struct Server {
 const DOWN: Server = Server {
     state: State.Stopped, active: false, disabled: false, stopping: false, start: false, deadline: 0, pid: 0,
     reservations: 0, players: 0, empty_since: 0, attempts: 0, retry_at: 0, error: [], console: [], workdir: [], temporary: false, limited: false, removing: false,
-    paused: false, scale_at: 0, waiting: 0, remote_waiting: 0,
+    paused: false, dev: false, scale_at: 0, waiting: 0, remote_waiting: 0,
 }
 
 static var SERVERS: [Server; MAX] = [DOWN; MAX]
 static var CLOSING: bool = false
+static var STOP_KEPT: bool = false
 static var WORKERS: usize = 0
+
+pub fn shutdown_all() { STOP_KEPT = true }
 
 fn now_ms() -> u64 { clock.monotonic_us() / 1000 }
 
-// Existing processes are never redefined on reload. Configure compares
-// against the live specs, so a failed load cannot touch worker state.
+// Publish all staged launch settings in one synchronous operation.
 pub fn commit() {
-    if CONFIGURED { return }
+    if CONFIGURED {
+        for i in 0..config.NBACKENDS {
+            if !same(&LIVE[i], &NEXT[i]) { LIVE[i] = NEXT[i]; WARM[i] = 0 }
+        }
+        if !same_inventory() {
+            ASSETS = NEXT_ASSETS
+            WARM = [0; MAX]
+            FETCH = [NO_TASK; TASKS]
+            REVISIONS = [[]; MAX]
+            ARTIFACTS = [NO_ARTIFACT; MAX]
+            inventory_changed()
+        }
+        return
+    }
+    EXPORTED = NEXT_EXPORT
+    ENDPOINTS = STAGED_ENDPOINTS
     for i in 0..config.NBACKENDS {
-        if NEXT[i].name.len() == 0 && NEXT[i].group.slots == 0 { continue }
+        if NEXT[i].name.len() == 0 && NEXT[i].group.slots == 0 && NEXT[i].place.owner.len() == 0 { continue }
         LIVE[i] = NEXT[i]
         if !owns(i) { continue }
         let g = LIVE[i].group
         if initial_registration(i, &LIVE[i]) { activate(i, g.scale) }
     }
     HOST = NEXT_HOST
-    EXPORTED = NEXT_EXPORT
     STATE = NEXT_STATE
     ASSETS = NEXT_ASSETS
     BACKUP = NEXT_BACKUP
@@ -141,7 +158,7 @@ pub fn commit() {
     CONFIGURED = true
 }
 
-pub fn owns(i: usize) -> bool { i < MAX && LIVE[i].name.len() != 0 }
+pub fn owns(i: usize) -> bool { local_launch(i) && (!distributed(i) || EXPORTED[i]) }
 
 pub fn registered(i: usize) -> bool {
     if i >= config.NBACKENDS { return false }
@@ -156,12 +173,31 @@ fn paused(i: usize) -> bool {
     g.slots > 0 && SERVERS[pause_slot(g)].paused
 }
 
+// Use the most restrictive known mode during a partial fan-out or
+// reconnect. Never clear a developer gate merely because a peer vanished.
+pub fn dev_mode(i: usize) -> bool {
+    if i >= config.NBACKENDS { return false }
+    let g = LIVE[i].group
+    if g.slots == 0 { return false }
+    if SERVERS[pause_slot(g)].dev { return true }
+    for j in g.first..g.first + g.slots {
+        if delegated(j) && REMOTE[j].dev { return true }
+    }
+    false
+}
+
+pub fn owner_dev(i: usize) -> bool {
+    let g = LIVE[i].group
+    g.slots > 0 && SERVERS[pause_slot(g)].dev
+}
+
 fn exhausted(i: usize) -> bool { SERVERS[i].state == State.Failed && SERVERS[i].retry_at == 0 }
 
 // A stopped backend with start_on_connect is available even when a TCP
 // health check could not possibly connect to it yet.
 pub fn eligible(i: usize) -> bool {
-    if CLOSING || i >= config.NBACKENDS || i == OWNER { return false }
+    if moving(i) { return false }
+    if CLOSING || i >= config.NBACKENDS || backup_blocks(i) || owns(i) && evacuating(i) { return false }
     if delegated(i) { return remote_status(i) >= SLEEPING }
     if !owns(i) { return !distributed(i) }
     if distributed(i) && !SERVERS[i].active { return vacancy(i) == VACANT }
@@ -261,10 +297,8 @@ async fn run_workers() {
 
 async fn start_workers() {
     if CLOSING { return }
-    var scaling = false
     for i in 0..config.NBACKENDS {
-        if !owns(i) { continue }
-        if LIVE[i].group.scale { scaling = true }
+        if !local_launch(i) { continue }
         let needs_lock = guarded(i)
         if needs_lock { CLAIMING += 1 }
         match spawn supervise(i, needs_lock) {
@@ -287,14 +321,17 @@ async fn start_workers() {
         while WORKERS > 0 { await timer.after(10.ms()) }
         return
     }
-    if ASSETS.packages.len() > 0 || ASSETS.sources.len() > 0 { spawn installer(); WORKERS += 1 }
+    spawn installer()
+    WORKERS += 1
     if BACKUP.directory.len() != 0 { spawn backup_worker(); WORKERS += 1 }
     DISCOVERY_UNTIL = now_ms() + 1000
     STARTUP = 1
-    while (scaling || STATE.len() > 0 || database.enabled()) && !CLOSING {
+    while !CLOSING {
         let now = now_ms()
         database.tick(now)
+        expire_uploads()
         for i in 0..config.NBACKENDS {
+            if SCHEDULE == EVACUATING { drain_empty(i) }
             let g = LIVE[i].group
             if g.scale && g.first == i && !paused(i) && now >= SERVERS[i].scale_at {
                 scale(g, now)
@@ -310,6 +347,11 @@ async fn start_workers() {
 // Stop in parallel. Each worker applies its own deadline, forcibly ends
 // the group if necessary, then reaps the child before it counts down.
 pub async fn shutdown() {
+    // Let the console worker deliver save-on before handing a live game
+    // back to a keeper or replacing its pending commands with stop.
+    HALT_BACKUPS = true
+    let until = now_ms() + 2500
+    while SAVE_PENDING && now_ms() < until { await timer.after(10.ms()) }
     CLOSING = true
     while WORKERS > 0 || !DONE && STARTUP == 1 { await timer.after(10.ms()) }
 }
@@ -320,6 +362,7 @@ pub fn running(i: usize) -> bool {
 }
 
 pub fn group_name(i: usize) -> [u8; ..32] {
+    if i == 0 && KEEPER_GROUP.len() > 0 { return KEEPER_GROUP }
     if i < MAX && LIVE[i].group.slots > 0 { return config.BACKENDS[LIVE[i].group.first].name }
     var empty: [u8; ..32] = []
     empty

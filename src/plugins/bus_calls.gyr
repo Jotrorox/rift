@@ -3,6 +3,18 @@ use component_io as ipc
 
 const BUS_WAIT_MS: usize = 400
 
+// A component with a restricted import list must not regain player
+// directory or transfer access by addressing a built-in bus service.
+fn network_access(owner: usize, subject: &[u8]) -> bool {
+    let grant = match subject {
+        "rift.network.player" => "players.get",
+        "rift.network.players" => "players.list",
+        "rift.network.connect" => "players.transfer",
+        _ => return true,
+    }
+    granted(&LIVE[owner], "*") || explicitly_granted(owner, grant)
+}
+
 fn bus_result(i: usize, ok: bool, sequence: u64, body: &[u8]) -> bool {
     ipc.start(&mut TX[i], ipc.REPLY)
     ipc.put(&mut TX[i], if ok { 1 } else { 0 })
@@ -12,7 +24,7 @@ fn bus_result(i: usize, ok: bool, sequence: u64, body: &[u8]) -> bool {
 }
 
 async fn bus_call(i: usize, r: &mut ipc.Reader) -> bool {
-    if i >= MAX { return false }
+    let owner = i % MAX
     let frame = &RX[i]
     let kind = ipc.byte(frame, r)
     if kind != 1 && kind != 2 { return false }
@@ -20,15 +32,15 @@ async fn bus_call(i: usize, r: &mut ipc.Reader) -> bool {
     let subject = ipc.read(frame, r)
     let payload = ipc.read(frame, r)
     if !ipc.done(frame, r) { return false }
-    if WORKERS[i].state != State.Running || CLOSING {
+    if !available(owner) {
         return bus_result(i, false, 0, "bus calls require an active component")
     }
     let operation: &[u8] = if kind == 1 { "bus.request" } else { "bus.stream-publish" }
-    if !explicitly_granted(i, operation) { return bus_result(i, false, 0, "bus operation requires an explicit grant") }
+    if !explicitly_granted(owner, operation) { return bus_result(i, false, 0, "bus operation requires an explicit grant") }
     if !bus.valid_subject(subject, false) { return bus_result(i, false, 0, "invalid bus subject") }
     if ms == 0 { return bus_result(i, false, 0, "invalid subject or timeout") }
     if kind == 2 {
-        return match await bus.component_append(&LIVE[i].name, subject, payload, ms) {
+        return match await bus.component_append(&LIVE[owner].name, subject, payload, ms) {
             Ok(n) => bus_result(i, true, n, ""),
             Err(message) => bus_result(i, false, 0, message),
         }
@@ -40,8 +52,9 @@ async fn bus_call(i: usize, r: &mut ipc.Reader) -> bool {
             return bus_result(i, false, 0, "cannot request a subject handled by this component")
         }
     }
+    if !network_access(owner, subject) { return bus_result(i, false, 0, "network request requires the matching player import") }
     var body: [u8; ..ipc.LIMIT] = []
-    match await bus.component_request(subject, payload, ms, ipc.LIMIT - 12, &mut body) {
+    match await bus.component_request(subject, payload, ms, ipc.LIMIT - 12, &mut body, &LIVE[owner].name) {
         Ok(_) => bus_result(i, true, 0, &body),
         Err(message) => bus_result(i, false, 0, message),
     }

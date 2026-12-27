@@ -9,8 +9,9 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
 };
 
-use crate::{ContextSet, subject::RESERVED};
+use crate::ContextSet;
 use pumpkin_util::GameMode;
+use rift_permissions::context::RESERVED;
 
 /// What the adapter reads from a Pumpkin player for the reserved contexts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

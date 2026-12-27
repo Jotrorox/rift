@@ -1,0 +1,91 @@
+use cluster
+use config
+use fmt
+use managed
+use mem
+
+fn local_backup(i: usize, name: &[u8], action: u8, options: &[u8], result: &mut mem.Buffer<u8>) -> u16 {
+    var text: [u8; >..] = []
+    let ok = if action == managed.BACKUP_STATUS {
+        managed.backups(name, &mut text)
+    } else if action == managed.BACKUP_FORGET {
+        managed.forget_backups(name, options, &mut text)
+    } else { managed.backup_operation(i, action, options, &mut text) }
+    if mem.try_extend(result, &text).is_err() { return 503 }
+    if ok { 200 } else { 400 }
+}
+
+async fn all_backups(who: &Actor, reply: &mut mem.Buffer<u8>) -> u16 {
+    let (enabled, keep) = managed.backup_limits()
+    var row = mem.empty<u8>()
+    var count: usize = 0
+    var ok = true
+    for i in 0..config.NBACKENDS {
+        let name = &config.BACKENDS[i].name
+        if !allows_server(who, name) { continue }
+        mem.clear(&mut row)
+        let code: u16 = if managed.delegated(i) {
+            await cluster.remote_backup(i, managed.BACKUP_ROW, "", &mut row)
+        } else if managed.owns(i) {
+            local_backup(i, name, managed.BACKUP_ROW, "", &mut row)
+        } else { 404 }
+        if code != 200 || mem.len(&row) == 0 { continue }
+        if count == 0 {
+            let prefix = fmt.text(n = 96, "{{\"enabled\":true,\"keep\":{},\"placement\":{},\"servers\":[", keep, !scoped(who) && cluster.local_name().len() > 0)
+            ok = mem.try_extend(reply, prefix.bytes()).is_ok()
+        } else { ok = mem.try_push(reply, b',').is_ok() }
+        if !ok || mem.try_extend(reply, mem.values(&row)).is_err() { ok = false; break }
+        count += 1
+    }
+    let _ = mem.release(row)
+    if !ok { mem.clear(reply); return fail(reply, 503, "Backup listing too large.") }
+    if count == 0 {
+        let prefix = fmt.text(n = 96, "{{\"enabled\":{},\"keep\":{},\"placement\":{},\"servers\":[", enabled, keep, !scoped(who) && cluster.local_name().len() > 0)
+        if mem.try_extend(reply, prefix.bytes()).is_err() { return 503 }
+    }
+    if enabled && !scoped(who) && !await managed.append_retired(count > 0, reply) {
+        mem.clear(reply)
+        return fail(reply, 503, "Cannot list the retained backup sets.")
+    }
+    if mem.try_extend(reply, "]}").is_err() { return 503 }
+    200
+}
+
+fn backup_reply(status: u16, action: u8, text: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    if status == 403 { return fail(reply, 403, "Owner has not granted control of this server.") }
+    if status == 503 { return fail(reply, 503, "Backup owner unavailable.") }
+    if status != 200 && text.len() == 0 { return fail(reply, 400, "Backup operation rejected.") }
+    if status != 200 { return fail(reply, 400, text) }
+    if action == managed.BACKUP_STATUS {
+        if mem.try_extend(reply, text).is_err() { return 503 }
+        return 200
+    }
+    var data: [u8; >..] = []
+    let code = reply_text(&mut data, true, text)
+    if mem.try_extend(reply, &data).is_err() { return 503 }
+    code
+}
+
+async fn backup_route(who: &Actor, op: &[u8], args: &[u8], read: bool, reply: &mut mem.Buffer<u8>) -> u16 {
+    if who.grants & BACKUPS == 0 { return fail(reply, 403, "Permission denied.") }
+    if cluster.is_witness() { return fail(reply, 409, "A witness cannot manage backups.") }
+    if config.equal(op, "backups") && args.len() == 0 { return await all_backups(who, reply) }
+    let (first, rest) = words(args)
+    let forget = !read && config.equal(op, "backups") && config.equal(first, "forget") && rest.len() > 0
+    let (name, options) = if forget { words(rest) } else { (first, rest) }
+    if name.len() == 0 || read && !config.equal(args, name) { return fail(reply, 400, "Expected a server name.") }
+    if !allows_server(who, name) { return fail(reply, 403, "Permission denied.") }
+    let action = if forget { managed.BACKUP_FORGET } else if config.equal(op, "backup") { managed.BACKUP_CREATE } else if config.equal(op, "restore") {
+        managed.BACKUP_RESTORE
+    } else { managed.BACKUP_STATUS }
+    let here = !read && action == managed.BACKUP_STATUS && config.equal(options, "--from-here")
+    if action == managed.BACKUP_STATUS && options.len() != 0 && !here { return fail(reply, 400, "Use backups [NAME [--from-here]].") }
+    let i = config.backend(name).unwrap_or(config.NONE)
+    var result = mem.empty<u8>()
+    let code = if !here && i < config.NBACKENDS && managed.delegated(i) {
+        await cluster.remote_backup(i, action, options, &mut result)
+    } else { local_backup(i, name, action, options, &mut result) }
+    let status = backup_reply(code, action, mem.values(&result), reply)
+    let _ = mem.release(result)
+    status
+}

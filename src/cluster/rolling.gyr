@@ -1,0 +1,132 @@
+// Rolling shutdown keeps the committed membership intact. The proxy can
+// reopen its existing disk as soon as the operator restarts the service.
+use bus
+use config
+use control
+use fmt
+use logger
+use os.clock
+use players
+use str
+
+struct Destination { address: [u8; ..263], at: u64, next: u64 }
+const NO_HANDOFF_DESTINATION: Destination = Destination { address: [], at: 0, next: 0 }
+static var ENDPOINTS: [Destination; bus.PEERS] = [NO_HANDOFF_DESTINATION; bus.PEERS]
+static var NEXT_DESTINATION: usize = 0
+static var DRAIN_STARTED: u64 = 0
+static var PROBE_UNTIL: u64 = 0
+static var DRAIN_DEADLINE: u64 = 0
+static var NOMINATED: bool = false
+static var RETRY_DRAIN: u64 = 0
+static var ROUTED_AWAY: [u64; players.MAX] = [0; players.MAX]
+static var TRANSFERRED: usize = 0
+static var DISCONNECTED_ON_LEAVE: usize = 0
+const RESTART: [u8] = "This proxy is restarting. Please reconnect."
+
+// Public endpoints are resolved by the Minecraft client. Internal DNS need
+// not be able to resolve the operator's external name.
+fn transfer_address(value: &[u8]) -> Option<(&[u8], u16)> {
+    let host = match config.host_part(value) { Some(v) => v, None => return None }
+    if host.len() > 255 || equal_bytes(host, "0.0.0.0") || equal_bytes(host, "::") { return None }
+    for c in host {
+        if !str.is_alnum(c) && c != b'-' && c != b'_' && c != b'.' && c != b':' { return None }
+    }
+    let start = host.len() + if value[0] == b'[' { 3 } else { 1 }
+    let port = str.parse_u32(&value[start..value.len()]).unwrap_or(0)
+    if port == 0 || port > 65535 { return None }
+    Some((host, port as u16))
+}
+
+fn can_receive(peer: usize) -> bool {
+    let dest = &ENDPOINTS[peer]
+    serving_peer(peer) && dest.at >= DRAIN_STARTED && dest.address.len() != 0 &&
+        clock.monotonic_us() - dest.at < LEASE_US
+}
+
+pub fn draining() -> bool { DRAIN_STARTED != 0 }
+
+pub fn leave_key(reason: &[u8]) -> &[u8] {
+    if draining() && equal_bytes(reason, &RESTART) { "cluster.leaving" } else { "" }
+}
+
+pub fn handoff(slot: usize) -> Option<(&[u8], u16)> {
+    if DRAIN_STARTED == 0 || slot >= players.limit() || !players.SLOTS[slot].active ||
+        players.SLOTS[slot].protocol < 766 || partitioned() || ROUTED_AWAY[slot] == players.SLOTS[slot].id {
+        return None
+    }
+    // A follower can briefly decline joins while applying the latest
+    // admission or during the leadership handoff. Allow a second probe
+    // before distributing everyone across only the fastest responders.
+    // Always reserve time to use the available subset and disconnect.
+    if clock.monotonic_us() < PROBE_UNTIL {
+        for i in 0..LIVE.members.len() {
+            if serving_peer(i) && !can_receive(i) { return None }
+        }
+    }
+    for _ in 0..LIVE.members.len() {
+        let i = NEXT_DESTINATION % LIVE.members.len()
+        NEXT_DESTINATION = i + 1
+        if !can_receive(i) { continue }
+        ROUTED_AWAY[slot] = players.SLOTS[slot].id
+        TRANSFERRED += 1
+        return transfer_address(&ENDPOINTS[i].address)
+    }
+    None
+}
+
+fn leave_peer(name: &[u8]) -> bool {
+    if LIVE.name.len() == 0 || control.DRAINING || !allocated(LIVE.id) { return false }
+    if equal_bytes(name, &LIVE.name) { control.stop(); return true }
+    let i = match member(name) { Some(i) => i, None => return false }
+    allocated(LIVE.members[i].id) && LINKS[i].inbound && LINKS[i].outbound &&
+        bus.send_action(i, "drain", "", name)
+}
+
+fn receive_drain(peer: usize, name: &[u8]) -> bool {
+    if !allocated(LIVE.members[peer].id) || !equal_bytes(name, &LIVE.name) { return false }
+    if !control.DRAINING { control.stop() }
+    true
+}
+
+pub fn begin_drain(until: u64) {
+    if LIVE.name.len() == 0 || DRAIN_STARTED != 0 { return }
+    let now = clock.monotonic_us()
+    DRAIN_STARTED = now
+    // Leave time for the disconnect and the final admission release.
+    DRAIN_DEADLINE = now + ((until.max(now) - now) * 3 / 4).min(5000000)
+    PROBE_UNTIL = now + ((DRAIN_DEADLINE - now) / 2).min(LEASE_US)
+    for i in 0..LIVE.members.len() { ENDPOINTS[i].next = 0 }
+    if active_leader() && writable_roster() { NOMINATED = choose_successor() }
+    drain_tick()
+}
+
+fn awaiting_successor() -> bool {
+    // Even an empty proxy must let the outbound task deliver its campaign
+    // request before stopping. Keep the wait within the operator deadline.
+    if DRAIN_STARTED == 0 || clock.monotonic_us() - DRAIN_STARTED >= LEASE_US { return false }
+    if !NOMINATED && active_leader() && writable_roster() { NOMINATED = choose_successor() }
+    NOMINATED && (LEADER == 0 || LEADER == LIVE.id)
+}
+
+pub fn drain_tick() {
+    let now = clock.monotonic_us()
+    if DRAIN_STARTED == 0 || now < RETRY_DRAIN { return }
+    RETRY_DRAIN = now + 100000
+    for i in 0..players.limit() {
+        let p = &players.SLOTS[i]
+        if !p.active || ROUTED_AWAY[i] == p.id { continue }
+        if p.protocol < 766 || now >= DRAIN_DEADLINE {
+            if players.kick(i, &RESTART) {
+                DISCONNECTED_ON_LEAVE += 1
+                ROUTED_AWAY[i] = p.id
+            }
+        }
+        players.wake(i)
+    }
+}
+
+fn drain_summary() {
+    if DRAIN_STARTED != 0 {
+        logger.info(fmt.text(n = 256, "cluster: leaving: transferred {} players to other peers and disconnected {}", TRANSFERRED, DISCONNECTED_ON_LEAVE).bytes())
+    }
+}

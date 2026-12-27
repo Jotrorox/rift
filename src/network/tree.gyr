@@ -188,7 +188,7 @@ pub fn command_tree(protocol: i32, packet: &[u8], out: &mut [u8; >..]) -> bool {
     append("server", "name", true)
     append("hub", "", false)
     append("lobby", "", false)
-    append("perms", "args", false)
+    append("perms", "args", true)
     append("queue", "name", true)
     for k in 0..config.NCOMMANDS {
         let name = &config.COMMANDS[k]

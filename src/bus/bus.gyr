@@ -5,7 +5,6 @@ use config
 use exec.event
 use lua
 use str
-use wire
 
 static var PUBLISHED: u64 = 0
 static var DELIVERED: u64 = 0
@@ -85,25 +84,15 @@ fn publish_as(subject: &[u8], payload: &[u8], reply: &[u8], principal: &[u8]) ->
     Some(count)
 }
 
-pub fn publish(subject: &[u8], payload: &[u8], reply: &[u8]) -> usize {
-    publish_as(subject, payload, reply, "").unwrap_or(0)
+pub fn host_publish(subject: &[u8], payload: &[u8], reply: &[u8], caller: &[u8] = "") -> usize {
+    if under(subject, "rift.network") { return publish_network(caller, subject, payload, reply) }
+    if config.equal(subject, SERVER_STATE) { return local_report(payload, reply) }
+    if builtin(subject) || under(subject, "rift.events") || under(subject, "rift.node") || under(subject, "rift.server") { return 0 }
+    publish(subject, payload, reply)
 }
 
-pub fn player(action: &[u8], name: &[u8], uuid: &[u8], backend: &[u8]) {
-    PLAYERS_REVISION += 1
-    if USED == 0 && CONNECTED == 0 && !config.observing() { return }
-    var json: [u8; >..] = []
-    json.extend("{\"event\":\"")
-    wire.put_escaped(&mut json, action)
-    json.extend("\",\"name\":\"")
-    wire.put_escaped(&mut json, name)
-    json.extend("\",\"uuid\":\"")
-    wire.put_escaped(&mut json, uuid)
-    json.extend("\",\"server\":\"")
-    wire.put_escaped(&mut json, backend)
-    json.extend("\"}")
-    config.player_event(&json)
-    if USED != 0 || CONNECTED != 0 { let _ = publish(config.PLAYER_SUBJECT, &json, "") }
+pub fn publish(subject: &[u8], payload: &[u8], reply: &[u8]) -> usize {
+    publish_as(subject, payload, reply, "").unwrap_or(0)
 }
 
 pub fn bind() {

@@ -1,7 +1,9 @@
-// Snapshots are private, self-contained files. Never trust a user-supplied
-// pathname or prune unrelated files that happen to live in the repository.
+// Only canonical manifest names are retained or pruned. Content is
+// shared within each logical game, including across owner changes.
 use fmt
 use hal.host.Errno
+use hal.timer
+use mem
 use os.dir
 use os.file
 use os.path
@@ -13,7 +15,7 @@ fn bucket(i: usize) -> [u8; ..1024] {
     var p: [u8; ..1024] = []
     p.extend(&BACKUP.directory)
     p.push(b'/')
-    p.extend(&LIVE[i].name)
+    p.extend(backup_name(i))
     p
 }
 
@@ -47,11 +49,16 @@ fn snapshot_info(i: usize, id: u64) -> Option<Snapshot> {
 // A bounded, newest-first cache avoids walking large worlds or hashing
 // multi-gigabyte archives in the operator request path. Restore verifies
 // every byte before changing the game directory.
-fn scan_snapshots(i: usize, prune: bool) -> Result<(), Errno> {
-    if !repository(i, false)? { CATALOG[i] = []; return Ok(()) }
+const MAX_MANIFESTS: usize = 2048
+static var LOCAL_IDS: [u64; ..MAX_MANIFESTS] = []
+static var LOCAL_DAMAGED: bool = false
+
+fn scan_snapshots(i: usize) -> Result<(), Errno> {
+    LOCAL_IDS.clear()
+    LOCAL_DAMAGED = false
+    if !repository(i, false)? { CATALOG[i].clear(); return Ok(()) }
     var folder = dir.open(&bucket(i))?
     var name: [u8; 256] = [0; 256]
-    var found: [Snapshot; ..128] = []
     var result: Result<(), Errno> = Ok(())
     var inspected: usize = 0
     loop {
@@ -61,30 +68,28 @@ fn scan_snapshots(i: usize, prune: bool) -> Result<(), Errno> {
             Err(e) => { result = Err(e); break }
         }
         inspected += 1
-        if inspected > 512 { result = Err(TOO_LARGE); break }
+        if inspected > 8192 { result = Err(TOO_LARGE); break }
         let n = item.len
         if n <= 4 || n > 20 || !str.ends_with(&name[0..n], ".rfb") || name[0] == b'0' { continue }
         let id = str.parse_u64(&name[0..n - 4]).unwrap_or(0)
         if id == 0 { continue }
         let expected = fmt.text(n = 32, "{}.rfb", id)
         if !str.eq(expected.bytes(), &name[0..n]) { continue }
-        let s = match snapshot_info(i, id) { Some(s) => s, None => continue }
-        var index = found.len()
-        if index == 128 { result = Err(TOO_LARGE); break }
-        found.push(s)
-        while index > 0 && found[index - 1].id < id {
-            found[index] = found[index - 1]
+        if snapshot_info(i, id).is_none() { LOCAL_DAMAGED = true; continue }
+        var index = LOCAL_IDS.len()
+        if index == MAX_MANIFESTS { result = Err(TOO_LARGE); break }
+        LOCAL_IDS.push(id)
+        while index > 0 && LOCAL_IDS[index - 1] < id {
+            LOCAL_IDS[index] = LOCAL_IDS[index - 1]
             index -= 1
         }
-        found[index] = s
+        LOCAL_IDS[index] = id
     }
     dir.close(folder)?
     result?
-    CATALOG[i] = []
-    for j, s in found {
-        if j < BACKUP.keep { CATALOG[i].push(s) } else if prune && file.remove(&archive_path(i, s.id)).is_err() {
-            backup_error(i, "snapshot saved, cannot remove older backup")
-        }
+    CATALOG[i].clear()
+    for j in 0..LOCAL_IDS.len().min(BACKUP.keep) {
+        if let Some(s) = snapshot_info(i, LOCAL_IDS[j]) { CATALOG[i].push(s) } else { LOCAL_DAMAGED = true }
     }
     Ok(())
 }
@@ -97,23 +102,61 @@ fn make_archive(i: usize, out: &mut [u8; ..1024]) -> Result<file.File, Errno> {
 }
 
 async fn take_snapshot(i: usize, now: u64) -> Result<(), Errno> {
-    if !world_offline(i) || !owned(i) || !port_free(i) { return Err(CONFLICT) }
+    let pid = SERVERS[i].pid
+    let live = pid > 0
+    if !owned(i) || live && !running(i) || !live && (!world_offline(i) || !port_free(i)) { return Err(CONFLICT) }
     let _ = repository(i, true)?
     var id = now
     if CATALOG[i].len() > 0 { id = id.max(CATALOG[i][0].id + 1) }
     let destination = archive_path(i, id)
     if !absent(&destination) { return Err(CONFLICT) }
+    SKIPPED[i].clear()
+    (await snapshot_capacity(i))?
     var staged: [u8; ..1024] = []
     var writer = make_archive(i, &mut staged)?
-    var result = await encode_snapshot(i, id, &mut writer)
+    var pending = mem.empty<[u8; 32]>()
+    var guard = EMPTY_STAMP
+    var result = await pause_saves(i, pid, &mut guard)
+    if result.is_ok() { result = await encode_snapshot(i, id, &mut writer, live, &mut pending) }
+    if result.is_ok() && guard.active { result = await check_regions(i, &guard) }
+    let resumed = await resume_saves(i, pid)
+    if result.is_ok() { result = resumed }
     if result.is_ok() { result = await verify_snapshot(i, id, &writer) }
     let closed = file.close(writer)
     if result.is_ok() { result = closed }
-    if result.is_ok() && (CLOSING || !owned(i) || !port_free(i) || !absent(&destination)) { result = Err(CONFLICT) }
+    if result.is_ok() && (CLOSING || !owned(i) || SERVERS[i].pid != pid || !live && !port_free(i) || !absent(&destination)) {
+        result = Err(CONFLICT)
+    }
     if result.is_ok() { result = file.rename(&staged, &destination) }
+    if result.is_err() {
+        for j in 0..mem.len(&pending) {
+            if let Ok(name) = object_name(i, &mem.values(&pending)[j]) { let _ = file.remove(&name) }
+            if j % 128 == 127 { await timer.after(1.ms()) }
+        }
+    }
+    let _ = mem.release(pending)
     if result.is_err() { let _ = file.remove(&staged); return result }
-    scan_snapshots(i, true)?
+    scan_snapshots(i)?
+    if LOCAL_IDS.len() > BACKUP.keep {
+        if LOCAL_DAMAGED { return Err(DAMAGED) }
+        (await collect_objects(i, &LOCAL_IDS, false, false, 0))?
+    }
     if cloud_enabled() { return await mirror(i, id, false) }
+    Ok(())
+}
+
+async fn forget_snapshots(i: usize, id: u64) -> Result<(), Errno> {
+    scan_snapshots(i)?
+    if LOCAL_DAMAGED { return Err(DAMAGED) }
+    var found = false
+    if cloud_enabled() {
+        (await refresh_cloud(i, 0))?
+        found = (await collect_objects(i, &CLOUD_IDS, true, true, id))?
+        if found { (await refresh_cloud(i, 0))? }
+    }
+    let local = (await collect_objects(i, &LOCAL_IDS, false, true, id))?
+    scan_snapshots(i)?
+    if id != 0 && !local && !found { backup_error(i, "unknown snapshot ID"); return Err(INVALID) }
     Ok(())
 }
 
@@ -142,6 +185,7 @@ fn recover_restore(i: usize) -> bool {
 
 fn restore_stage(i: usize) -> Result<[u8; ..1024], Errno> {
     var name: [u8; >..] = []
+    dir.create_all(path.dirname(&LIVE[i].directory))?
     temp.create_dir_in(path.dirname(&LIVE[i].directory), ".rift-restore-", &mut name)?
     var stage: [u8; ..1024] = []
     stage.extend(&name)
@@ -150,7 +194,10 @@ fn restore_stage(i: usize) -> Result<[u8; ..1024], Errno> {
 
 fn install_restore(i: usize, stage: &[u8], old: &[u8]) -> Result<(), Errno> {
     let destination = &LIVE[i].directory
-    if CLOSING || !world_offline(i) || !owned(i) || !owned_at(i, stage) || !absent(old) || !port_free(i) { return Err(CONFLICT) }
+    if JOB == Job.Moving && OWNER == i && !moving(i) { return Err(STOPPED) }
+    if CLOSING || !world_offline(i) || SERVERS[i].pid != 0 || !owned_at(i, stage) || !absent(old) || !port_free(i) { return Err(CONFLICT) }
+    if moving(i) && absent(destination) { return file.rename(stage, destination) }
+    if !owned(i) { return Err(CONFLICT) }
     file.rename(destination, old)?
     if let Err(e) = file.rename(stage, destination) {
         if !absent(destination) || file.rename(old, destination).is_err() {
@@ -163,25 +210,46 @@ fn install_restore(i: usize, stage: &[u8], old: &[u8]) -> Result<(), Errno> {
 }
 
 async fn restore_snapshot(i: usize, id: u64) -> Result<(), Errno> {
-    if !owned(i) || !port_free(i) || !repository(i, false)? { return Err(CONFLICT) }
+    if !restore_target(i) || !repository(i, false)? { return Err(CONFLICT) }
     let old = rollback_path(i)
     if !absent(&old) { return Err(CONFLICT) }
     var archive = regular(&archive_path(i, id), sys.O_RDONLY)?
-    let result = await restore_from(i, id, &mut archive)
+    let result = await restore_from(i, id, &mut archive, false)
     let _ = file.close(archive)
     result
 }
 
-async fn restore_from(i: usize, id: u64, archive: &mut file.File) -> Result<(), Errno> {
+fn restore_target(i: usize) -> bool {
+    !CLOSING && SERVERS[i].pid == 0 && world_offline(i) && port_free(i) &&
+        !uploading(&LIVE[i].directory) && (owned(i) || moving(i) && absent(&LIVE[i].directory)) && absent(&rollback_path(i))
+}
+
+fn bind_restored(i: usize, stage: &[u8]) -> Result<(), Errno> {
+    let record = file_path(stage, ".rift-instance")?
+    if !absent(&record) && file.lstat(&record)?.kind != file.Kind.File { return Err(INVALID) }
+    if LIVE[i].recipe.name.len() > 0 || moving(i) && !absent(&file_path(stage, "server.properties")?) {
+        let saved = SERVERS[i].workdir
+        SERVERS[i].workdir = []
+        SERVERS[i].workdir.extend(stage)
+        let result = properties(i)
+        SERVERS[i].workdir = saved
+        result?
+    }
+    file.write_atomic_mode(&record, &marker(i), 0x180)
+}
+
+async fn restore_from(i: usize, id: u64, archive: &mut file.File, cloud: bool) -> Result<(), Errno> {
     let old = rollback_path(i)
     let stage = restore_stage(i)?
-    var result = await decode_snapshot(i, id, &stage, archive)
+    var result = await decode_snapshot(i, id, &stage, archive, cloud)
+    if JOB == Job.Moving && !moving(i) { result = Err(STOPPED) }
+    if result.is_ok() { result = bind_restored(i, &stage) }
     if result.is_ok() { result = install_restore(i, &stage, &old) }
     if result.is_err() {
         let _ = await remove_tree(&stage, false)
         return result
     }
-    if !owned_at(i, &old) || (await remove_tree(&old, true)).is_err() {
+    if !absent(&old) && (!owned_at(i, &old) || (await remove_tree(&old, true)).is_err()) {
         backup_error(i, "restore complete, inspect the retained rollback directory")
     }
     Ok(())

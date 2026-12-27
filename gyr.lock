@@ -37,6 +37,11 @@ size = 10
 sha256 = "0653d78fc91bad233cd3a1c68b155d4698acae9d9b7640786e647b2cb426f35d"
 
 [[read]]
+path = "components/src/bridge.lua"
+size = 41340
+sha256 = "ffc8f6541fc78539fd2a629a907b1a3945872ba769adb5580511b16c9721dcd7"
+
+[[read]]
 path = "data/translation/clocks.nbt"
 size = 4863
 sha256 = "9e454e981fd33f62403cafd15ddd323b1c96c436b244094b44b7d7be09a5696a"
@@ -113,18 +118,23 @@ sha256 = "083c12169a0dc00e5cddb49756a71fd25c07e8f098bbe82e1a3df6606224aa08"
 
 [[read]]
 path = "src/web/app.css"
-size = 13425
-sha256 = "73c0e6772adc4d6657f381a10920c4cf7e0e005cc8cc492b8ac14b6c6fbcf2bd"
+size = 16007
+sha256 = "b496ccce2600df4f81a39bc2a90b1d85b28bf1f64abf8466ec4de619f883053f"
 
 [[read]]
 path = "src/web/app.js"
-size = 54938
-sha256 = "14a15e50e932e515c21f08f727a13dcdb7267ce591e115098a25a48b4ff351f6"
+size = 72808
+sha256 = "6ccd7ca98655b0ff544ee55776bb86d1f7ff243e2a1ac6ef93b26d2a91ab52e0"
+
+[[read]]
+path = "src/web/editors.js"
+size = 25948
+sha256 = "9e71b628e79659bcf5c36350320be49027ec0e5da0458c9104c4252df727e8b9"
 
 [[read]]
 path = "src/web/index.html"
-size = 2543
-sha256 = "41cd49df137b1e47f07d61cdbb26e9f066d07420df02f94db0ee11b800c6ab52"
+size = 2587
+sha256 = "fb063ce7167a6d0910d16370fb8029482e470914c855959861357f0445ee4597"
 
 [[read]]
 path = "src/web/portal.svg"

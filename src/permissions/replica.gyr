@@ -42,6 +42,8 @@ pub fn replicated_config(digest: &mut [u8; 32]) -> bool {
     encode_replica(candidate, &mut definition)
     if definition.len() + HEADER > IMAGE_LIMIT { return bad("permission rules exceed the cluster image limit") }
     write_access(candidate, &mut definition)
+    write_limits(&candidate.limits, &mut definition)
+    fmt.push(&mut definition, "{}", candidate.limits.sweep_ms)
     for i in 0..candidate.report_contexts.len() {
         definition.push(0)
         definition.extend(&candidate.report_contexts[i])
@@ -80,6 +82,7 @@ pub fn install_replica(image: &[u8]) -> bool {
     let s = &mut STATES[1 - LIVE]
     fresh(s)
     s.replicated = true
+    s.limits = live.limits
     s.baseline = live.baseline
     s.loaded = true
     s.backing = digest
@@ -87,7 +90,7 @@ pub fn install_replica(image: &[u8]) -> bool {
         s.log[s.log.len() - 1].revision != s.revision || !portable_users(s) { return false }
     for i in 0..live.access.len() { s.access.push(live.access[i]) }
     s.report_contexts = live.report_contexts
-    if !bind_online(s) { return false }
+    if !bind_online(s) || !within_limits(s) { return false }
     commit()
     MUTATIONS +%= 1
     players.refresh()

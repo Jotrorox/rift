@@ -1,0 +1,209 @@
+// Read the four declarative sections from the same evaluated table used to
+// configure this generation. Never re-run a user's Lua from an HTTP handler.
+use config
+use encoding.json
+use http
+use lua
+use lua.HostValue
+use managed
+use mem
+use presentation
+use str
+use str.utf8
+
+const DEFINITIONS: &[u8] = "/api/definitions"
+const RECORD_BYTES: usize = 524288
+static SECTIONS: [&[u8]; 4] = ["service_groups", "templates", "server_list", "tab_list"]
+static var CURRENT_RECORDS: [u8; ..RECORD_BYTES] = []
+static var NEXT_RECORDS: [u8; ..RECORD_BYTES] = []
+static var RECORD_ID: [u8; 64] = [0; 64]
+
+fn capture_records(m: &mut lua.VM, t: HostValue) {
+    NEXT_RECORDS.clear()
+    // A configuration can be valid Lua yet lack a JSON representation.
+    // In that case the source editor is still available.
+    var data: [u8; >..] = []
+    for section in SECTIONS {
+        let mark = lua.value_mark(m)
+        data.push(b',')
+        quote(&mut data, section)
+        data.push(b':')
+        let value = match lua.get_field(m, t, section) { Ok(v) => v, Err(_) => return }
+        let ok = presentation.record_json(m, value, &mut data, RECORD_BYTES).unwrap_or(false)
+        if lua.release_values(m, mark).is_err() || !ok || data.len() > RECORD_BYTES { return }
+    }
+    NEXT_RECORDS.extend(&data)
+}
+
+pub fn publish_records(source: &[u8]) {
+    CURRENT_RECORDS.clear()
+    CURRENT_RECORDS.extend(&NEXT_RECORDS)
+    RECORD_ID = hash(source)
+}
+
+fn definitions_json(out: &mut [u8; >..]) -> u16 {
+    if CURRENT_RECORDS.len() == 0 { return error(out, 409, "Use the Lua editor for definitions that cannot be represented as JSON.") }
+    var disk: [u8; >..] = []
+    if !read_source(&config.PATH, &mut disk) { return error(out, 503, "Cannot read the active configuration file.") }
+    if !str.eq(&hash(&disk), &RECORD_ID) { return error(out, 409, "The configuration on disk has changed. Reload it before editing definitions.") }
+    out.extend("{\"revision\":")
+    quote(out, &RECORD_ID)
+    out.extend(&CURRENT_RECORDS)
+    out.push(b'}')
+    200
+}
+
+// A generated assignment always fits on one physical line. Lua decimal
+// escapes are exactly three digits even when followed by a decimal digit.
+fn lua_literal(out: &mut [u8; >..], s: &[u8]) {
+    out.push(b'"')
+    for b in s {
+        if b == b'"' || b == b'\\' {
+            out.push(b'\\')
+            out.push(b)
+        } else if b < 32 || b == 127 {
+            out.push(b'\\')
+            out.push(b'0' + b / 100)
+            out.push(b'0' + b / 10 % 10)
+            out.push(b'0' + b % 10)
+        } else { out.push(b) }
+    }
+    out.push(b'"')
+}
+
+// These buffers only live through the synchronous request-to-source
+// conversion. Concurrent requests never share a parsed value across an await.
+static var EDIT_NODES: [json.Node; 32768] = [json.NODE; 32768]
+static var EDIT_ESCAPES: [u8; MAX_SOURCE] = [0; MAX_SOURCE]
+
+#[recursive(max_depth = 24)]
+fn lua_definition(out: &mut [u8; >..], v: json.Value, depth: usize) -> bool {
+    if depth >= 16 || out.len() > MAX_SOURCE { return false }
+    if v.is_null() { out.extend("nil"); return depth == 0 }
+    if v.is_bool() || v.is_number() { out.extend(v.raw()); return true }
+    if let Some(s) = v.text(&mut EDIT_ESCAPES) {
+        if !utf8.valid(s) { return false }
+        lua_literal(out, s)
+        return true
+    }
+    if !v.is_object() && !v.is_array() { return false }
+    out.push(b'{')
+    var it = v.iter()
+    var first = true
+    while let Some(item) = it.next() {
+        if !first { out.push(b',') }
+        first = false
+        if v.is_object() {
+            let key = match item.key().text(&mut EDIT_ESCAPES) { Some(k) => k, None => return false }
+            if !utf8.valid(key) { return false }
+            out.push(b'[')
+            lua_literal(out, key)
+            out.extend("]=")
+        }
+        if !lua_definition(out, item, depth + 1) { return false }
+    }
+    out.push(b'}')
+    true
+}
+
+const START_WRAPPER: &[u8] = "-- Rift structured definitions v1\nlocal __rift_operator_config = (function()\n"
+const END_WRAPPER: &[u8] = "\nend)() or rift.config\n-- Rift structured overrides\n"
+const RETURN_CONFIG: &[u8] = "return __rift_operator_config\n"
+const CHECKSUM: &[u8] = " -- rift:"
+
+// Preserve the complete original program and every other assignment.
+// Identify each generated line by its left side and verify its checksum
+// before replacing it, so an operator's hand edits are never discarded.
+fn override_source(source: &[u8], prefix: &[u8], assignment: &[u8], out: &mut [u8; >..]) -> bool {
+    if str.starts_with(source, START_WRAPPER) {
+        if !str.ends_with(source, RETURN_CONFIG) { return false }
+        let i = match str.rfind_str(source, END_WRAPPER) { Some(n) => n + END_WRAPPER.len(), None => return false }
+        let end = source.len() - RETURN_CONFIG.len()
+        if i > end { return false }
+        out.extend(&source[0..i])
+        var lines = str.lines(&source[i..end])
+        while let Some(line) = lines.next() {
+            if str.starts_with(line, prefix) {
+                let j = match str.rfind_str(line, CHECKSUM) { Some(n) => n, None => return false }
+                if !str.eq(&hash(&line[0..j]), &line[j + CHECKSUM.len()..line.len()]) { return false }
+            } else {
+                out.extend(line)
+                out.push(b'\n')
+            }
+        }
+    } else {
+        out.extend(START_WRAPPER)
+        out.extend(source)
+        out.extend(END_WRAPPER)
+    }
+    out.extend(assignment)
+    out.extend(CHECKSUM)
+    out.extend(&hash(assignment))
+    out.push(b'\n')
+    out.extend(RETURN_CONFIG)
+    true
+}
+
+fn prepare_definition(path: &[u8], header: &[u8], body: &mut mem.Buffer<u8>, tag: &mut [u8; ..66], reply: &mut mem.Buffer<u8>) -> u16 {
+    let (section, name) = str.split_once(path, b'/').unwrap_or((path, ""))
+    let named = str.eq(section, "service_groups") || str.eq(section, "templates")
+    if !(if named { managed.valid_name(name) } else { str.eq(path, "server_list") || str.eq(path, "tab_list") }) {
+        return fail(reply, 400, "Invalid definition section or name.")
+    }
+    var document: [u8; >..] = []
+    document.extend(mem.values(body))
+    let req = match json.parse(&document, &mut EDIT_NODES) {
+        Ok(v) => v,
+        Err(_) => return fail(reply, 400, "Expected JSON with a definition and a revision."),
+    }
+    let object = req.get("definition")
+    if !object.is_object() && !object.is_null() { return fail(reply, 400, "The definition must be an object or null.") }
+    if req.len() != (if req.has("revision") { 2 } else { 1 }) { return fail(reply, 400, "Unexpected field in definition request.") }
+    if header.len() != 0 && !matches_revision(header, &RECORD_ID) ||
+        req.has("revision") && !req.get("revision").eq(&RECORD_ID) ||
+        header.len() == 0 && !req.has("revision") {
+        return fail(reply, 412, "Load the latest definitions before saving.")
+    }
+    var source: [u8; >..] = []
+    if !read_source(&config.PATH, &mut source) { return fail(reply, 503, "Cannot read the current configuration.") }
+    if !str.eq(&hash(&source), &RECORD_ID) { return fail(reply, 412, "The file has changed. Reload it before saving.") }
+    tag.push(b'"')
+    tag.extend(&RECORD_ID)
+    tag.push(b'"')
+    var prefix: [u8; >..] = []
+    prefix.extend("__rift_operator_config.")
+    prefix.extend(section)
+    if named {
+        prefix.extend(" = __rift_operator_config.")
+        prefix.extend(section)
+        prefix.extend(" or rift.config.")
+        prefix.extend(section)
+        prefix.extend(" or {} ; __rift_operator_config.")
+        prefix.extend(section)
+        prefix.push(b'[')
+        lua_literal(&mut prefix, name)
+        prefix.push(b']')
+    }
+    prefix.extend(" = ")
+    var assignment: [u8; >..] = []
+    assignment.extend(&prefix)
+    if !lua_definition(&mut assignment, object, 0) { return fail(reply, 400, "Invalid nested value or oversized definition.") }
+    var edited: [u8; >..] = []
+    if !override_source(&source, &prefix, &assignment, &mut edited) { return fail(reply, 409, "The structured override was edited. Use the Lua editor.") }
+    if edited.len() > MAX_SOURCE { return fail(reply, 413, "The resulting Lua configuration exceeds 256 KiB.") }
+    mem.clear(body)
+    if mem.try_extend(body, &edited).is_err() { return 503 }
+    200
+}
+
+async fn definition_route(who: &Actor, req: &http.MessageHead, body: &mut mem.Buffer<u8>, reply: &mut mem.Buffer<u8>) -> u16 {
+    let preview = req.method == http.Post
+    if !preview && req.method != http.Put { return fail(reply, 405, "Use POST to validate or PUT to apply.") }
+    var tag: [u8; ..66] = []
+    var code = if who.grants & CONFIG == 0 || scoped(who) { fail(reply, 403, "Permission denied.") } else {
+        prepare_definition(&req.path[DEFINITIONS.len() + 1..req.path.len()], http.get(&req.headers, "if-match").unwrap_or(""), body, &mut tag, reply)
+    }
+    if code == 200 { code = await edit_config(&tag, body, preview, false, reply) }
+    audit(who, if preview { "validate_definition" } else { "save_definition" }, "", code)
+    code
+}

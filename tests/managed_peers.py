@@ -420,8 +420,8 @@ def maximum_snapshot(binary):
     # one QUIC datagram. Reverse the declaration order on the owner.
     with network(binary, ["alpha", "bravo"]) as nodes:
         alpha, bravo = nodes
-        first = free_range(64)
-        ports = {f"world_{i:026}": first + i for i in range(64)}
+        first = free_range(256)
+        ports = {f"world_{i:026}": first + i for i in range(256)}
         target = next(reversed(ports))
         for node in nodes:
             names = list(reversed(ports)) if node is bravo else list(ports)
@@ -447,7 +447,7 @@ return {{
         rows = alpha.command("cluster")["services"]
         assert len(rows) == len(ports)
         assert [r["name"] for r in rows if r["status"] != "sleeping"] == [target]
-    print("ok maximum snapshot with 64 independent 32-byte names", flush=True)
+    print("ok maximum snapshot with 256 independent 32-byte names", flush=True)
 
 
 def main():

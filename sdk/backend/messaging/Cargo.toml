@@ -1,0 +1,23 @@
+[package]
+name = "rift-messaging"
+description = "Client, frame codec and TLS setup of Rift's QUIC messaging protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+default = ["aws-lc-rs"]
+aws-lc-rs = ["quinn/rustls-aws-lc-rs", "rustls/aws_lc_rs"]
+ring = ["quinn/rustls-ring", "rustls/ring"]
+
+[dependencies]
+bytes.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "net"] }
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

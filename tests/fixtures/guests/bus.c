@@ -40,6 +40,20 @@ void exports_rift_plugin_handler_command(rift_context_t *ctx, rift_decision_t *r
         rift_bytes_t response;
         if (rift_bus_request("game.echo", oversized, sizeof oversized, 100, &response, &error))
             abort();
+    } else if (rift_string_eq(arg, "network")) {
+        const char request[] = "{\"player\":\"Tester\"}";
+        rift_bytes_t reply;
+        if (rift_bus_request("rift.network.player", request, sizeof request - 1, 150, &reply, &error)) {
+            rift_decision_message(ret, rift_text_plain_n((const char *)reply.ptr, reply.len));
+            rift_bytes_free(&reply);
+        }
+    } else if (rift_string_eq(arg, "report")) {
+        const char data[] = "{\"server\":\"lobby\",\"state\":\"ROUND\",\"draining\":true}";
+        rift_bytes_t body = rift_bytes_view(data, sizeof data - 1);
+        rift_string_t subject = rift_str("rift.server.state");
+        uint32_t delivered = 0;
+        if (rift_plugin_bus_publish(&subject, &body, NULL, &delivered, &error))
+            rift_decision_message_fmt(ret, "reported %u", delivered);
     } else {
         const char *subject = rift_string_eq(arg, "invalid") ? "game.*" :
                               rift_string_eq(arg, "absent") ? "game.none" :

@@ -99,6 +99,19 @@ public final class MessagingClient implements AutoCloseable {
         return connected.copy();
     }
 
+    /**
+     * A manual reply subject under the named backend's private inbox. The request API
+     * allocates its own inbox and does not require this helper.
+     */
+    public static String privateInbox(String server, String suffix) {
+        String inbox = "_INBOX.server." + Objects.requireNonNull(server) + "." + Objects.requireNonNull(suffix);
+        if (inbox.length() > Frames.MAX_SUBJECT || inbox.endsWith(".") || inbox.contains("..")
+                || inbox.chars().anyMatch(c -> c < 33 || c > 126 || c == '*' || c == '>')) {
+            throw new IllegalArgumentException("Expected a literal private inbox subject of at most 255 bytes");
+        }
+        return inbox;
+    }
+
     /** @return whether a connection is established */
     public boolean isConnected() {
         return !closed && session != null;
@@ -180,6 +193,9 @@ public final class MessagingClient implements AutoCloseable {
             String pattern, String queue, SubscriptionScope scope, Consumer<Message> handler) {
         Managed managed = new Managed(pattern, queue, Objects.requireNonNull(scope, "scope"), handler);
         subscriptions.add(managed);
+        managed.first.whenComplete((subscription, error) -> {
+            if (managed.first.isCancelled()) managed.close();
+        });
         if (closed) {
             managed.close();
             return managed.first;

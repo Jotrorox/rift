@@ -20,22 +20,28 @@ use str
 struct Peer { name: [u8; ..64], address: [u8; ..255], id: usize }
 struct Settings {
     services: ServicePlan, configuration: bool,
+    max_players: usize, timeout: u64, grace: u64, partition_message: [u8; ..1024],
+    public_address: [u8; ..263],
+    birth: [[u8; ..64]; ..SLOTS], birth_witnesses: u32, seeded: bool, portable: [u8; 32],
     founders: usize, bound: usize, voters: u32, witnesses: u32, omitted: u32,
     name: [u8; ..64], group: [u8; ..64], listen: [u8; ..255],
     certificate: [u8; ..2048], key: [u8; ..2048], ca: [u8; ..2048],
     token: [u8; ..1024], identity: [u8; 32], members: [Peer; ..bus.PEERS],
     store: [u8; ..2048], bootstrap: bool, id: usize, group_id: u64,
     permissions: bool, queues: bool, claims: bool, baseline: [u8; 32],
-    groups: [u8; config.MAX_BACKENDS], limits: [usize; config.MAX_BACKENDS], queue_limit: usize,
+    groups: [u16; config.MAX_BACKENDS], limits: [usize; config.MAX_BACKENDS], queue_limit: usize,
 }
 const DEFAULT: Settings = Settings {
     services: NO_SERVICES, configuration: false,
+    max_players: 0, timeout: 10000000, grace: 60000000, partition_message: [], public_address: [],
+    birth: [], birth_witnesses: 0, seeded: false, portable: [0; 32],
     founders: 0, bound: 0, voters: 0, witnesses: 0, omitted: 0,
     name: [], group: [], listen: [], certificate: [], key: [], ca: [], token: [], identity: [0; 32], members: [],
     store: [], bootstrap: false, id: 0, group_id: 0, permissions: false, queues: false, claims: false, baseline: [0; 32],
     groups: [0; config.MAX_BACKENDS], limits: [0; config.MAX_BACKENDS], queue_limit: 0,
 }
 static var LIVE: Settings = DEFAULT
+static var ORIGINAL: Settings = DEFAULT
 static var NEXT: Settings = DEFAULT
 static var INITIALIZED: bool = false
 
@@ -62,7 +68,7 @@ fn read_peers(m: &mut lua.VM, table: HostValue) -> Result<bool, lua.Error> {
         let address: &[u8] = if omitted { "" } else { lua.value_bytes(m, value)? }
         if !bus.valid_name(name) || equal_bytes(name, &NEXT.name) || NEXT.members.len() == bus.PEERS ||
             address.len() > 255 || str.find(address, 0).is_some() {
-            return Ok(bad("peers must map at most eight other peer names to addresses"))
+            return Ok(bad("peers must map at most 30 other peer names to addresses"))
         }
         if !omitted {
             let addr = match config.address(address) { Some(a) => a, None => return Ok(bad("cannot resolve a peer address")) }
@@ -88,23 +94,22 @@ fn read_peers(m: &mut lua.VM, table: HostValue) -> Result<bool, lua.Error> {
 fn roster() {
     var buf: [u8; >..] = []
     bus.put_string(&mut buf, &NEXT.group)
-    buf.extend("membership-v1")
+    buf.extend("membership-v3")
+    buf.push(SLOTS as u8)
     buf.push(NEXT.founders as u8)
     put_number(&mut buf, NEXT.voters as u64)
-    put_number(&mut buf, (NEXT.witnesses & prefix(NEXT.founders)) as u64)
-    for i in 1..NEXT.founders + 1 {
-        if i == NEXT.id {
-            bus.put_string(&mut buf, &NEXT.name)
-        } else {
-            let j = if i < NEXT.id { i - 1 } else { i - 2 }
-            bus.put_string(&mut buf, &NEXT.members[j].name)
-        }
-    }
+    put_number(&mut buf, NEXT.birth_witnesses as u64)
+    for i in 0..NEXT.birth.len() { bus.put_string(&mut buf, &NEXT.birth[i]) }
     // Bind disk and peer identities to the shared state-machine inputs.
+    let start = buf.len()
     bus.stream_settings(&mut buf)
     if NEXT.configuration { buf.extend("configuration-v1") }
     buf.push(if NEXT.permissions { 1 } else { 0 })
     if NEXT.permissions { buf.extend(&NEXT.baseline) }
+    NEXT.portable = sha256.digest_of(&buf[start..buf.len()])
+    put_number(&mut buf, NEXT.max_players as u64)
+    put_number(&mut buf, NEXT.timeout)
+    put_number(&mut buf, NEXT.grace)
     buf.push(if NEXT.claims { 1 } else { 0 })
     buf.push(if NEXT.queues { 1 } else { 0 })
     if NEXT.queues {
@@ -112,13 +117,13 @@ fn roster() {
         put_number(&mut buf, NEXT.queue_limit as u64)
         for i in 0..config.NBACKENDS {
             let group = managed.candidate_group_base(i)
-            NEXT.groups[i] = (group + 1) as u8
+            NEXT.groups[i] = (group + 1) as u16
             var cap = policy.candidate_capacity(i)
             if cap == 0 { cap = policy.candidate_capacity(group) }
             if cap == 0 { cap = managed.candidate_capacity(i) }
             NEXT.limits[i] = cap
             bus.put_string(&mut buf, &config.BACKENDS[i].name)
-            buf.push(NEXT.groups[i])
+            put_number(&mut buf, NEXT.groups[i] as u64)
             put_number(&mut buf, cap as u64)
         }
     }
@@ -135,8 +140,47 @@ fn roster() {
     NEXT.identity = sha256.digest_of(&buf)
 }
 
+fn admission_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    match lua.get_field(m, t, "max_players")? {
+        HostValue.Nil => {}
+        HostValue.Integer(n) => {
+            if n < 1 || n > 100000000 { return Ok(bad("max_players must be between 1 and 100000000")) }
+            NEXT.max_players = n as usize
+            NEXT.claims = true
+        }
+        _ => return Ok(bad("max_players must be an integer")),
+    }
+    match lua.get_field(m, t, "peer_timeout_ms")? {
+        HostValue.Nil => {}
+        HostValue.Integer(n) => {
+            if n < 2000 || n > 3600000 { return Ok(bad("peer_timeout_ms must be between 2000 and 3600000")) }
+            NEXT.timeout = n as u64 * 1000
+        }
+        _ => return Ok(bad("peer_timeout_ms must be an integer")),
+    }
+    match lua.get_field(m, t, "partition_grace_ms")? {
+        HostValue.Nil => {}
+        HostValue.Integer(n) => {
+            if n < 0 || n > 86400000 { return Ok(bad("partition_grace_ms must be between 0 and 86400000")) }
+            NEXT.grace = n as u64 * 1000
+        }
+        _ => return Ok(bad("partition_grace_ms must be an integer")),
+    }
+    if !bus.setting(m, t, "partition_message", &mut NEXT.partition_message, true)? ||
+        (NEXT.partition_message.len() > 0 && str.trim(&NEXT.partition_message).len() == 0) {
+        return Ok(bad("partition_message must be 1 to 1024 bytes of text"))
+    }
+    if !bus.setting(m, t, "public_address", &mut NEXT.public_address, true)? ||
+        (NEXT.public_address.len() > 0 && transfer_address(&NEXT.public_address).is_none()) {
+        return Ok(bad("public_address must be a public Minecraft HOST:PORT"))
+    }
+    Ok(true)
+}
+
 fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
-    let allowed: [&[u8]; 18] = [
+    let allowed: [&[u8]; 25] = [
+        "founders", "slots",
+        "max_players", "peer_timeout_ms", "partition_grace_ms", "partition_message", "public_address",
         "configuration",
         "peer", "group", "listen", "certificate", "private_key", "ca", "peers", "token_env", "storage_path", "bootstrap", "permissions", "queues", "claims", "services", "join", "learners", "witnesses",
     ]
@@ -164,7 +208,7 @@ fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     let storage = lua.get_field(m, t, "storage_path")?
     if let HostValue.Nil = storage {} else {
         if !disk.SUPPORTED { return Ok(bad("Raft storage is unavailable on this platform")) }
-        if !bus.path(m, t, "storage_path", &mut NEXT.store)? || !file.is_dir(&NEXT.store) {
+        if !bus.path(m, t, "storage_path", &mut NEXT.store)? || (!file.is_dir(&NEXT.store) && !(RESTORING && missing(&NEXT.store))) {
             return Ok(bad("storage_path must be an existing private directory"))
         }
     }
@@ -188,6 +232,7 @@ fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         HostValue.Bool(b) => { NEXT.claims = b }
         _ => return Ok(bad("claims must be a boolean")),
     }
+    if !admission_settings(m, t)? { return Ok(false) }
     if (NEXT.bootstrap || NEXT.permissions || NEXT.queues || NEXT.claims) && NEXT.store.len() == 0 {
         return Ok(bad("bootstrap, replicated permissions, queues and claims require storage_path"))
     }
@@ -210,8 +255,11 @@ fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
 }
 
 fn same(a: &Settings, b: &Settings) -> bool {
-    if !equal_bytes(&a.services.roles, &b.services.roles) || !equal_bytes(&a.services.controllers, &b.services.controllers) ||
-        a.services.wait_ms != b.services.wait_ms { return false }
+    if !equal_bytes(&a.services.roles, &b.services.roles) || a.services.wait_ms != b.services.wait_ms { return false }
+    for i in 0..GAMES {
+        if a.services.controllers[i] != b.services.controllers[i] { return false }
+    }
+    if !equal_bytes(&a.public_address, &b.public_address) || !equal_bytes(&a.partition_message, &b.partition_message) { return false }
     if !equal_bytes(&a.name, &b.name) || !equal_bytes(&a.listen, &b.listen) || !equal_bytes(&a.certificate, &b.certificate) ||
         !equal_bytes(&a.key, &b.key) || !equal_bytes(&a.ca, &b.ca) || !equal_bytes(&a.store, &b.store) ||
         !hkdf.ct_eq(&a.identity, &b.identity) || !hkdf.ct_eq(&a.token, &b.token) ||
@@ -230,13 +278,19 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         HostValue.Bool(false) => {}
         v => if !read(m, v)? { return Ok(false) },
     }
+    for i in 0..config.NBACKENDS {
+        if bus.candidate_delegated(i) && (NEXT.services.roles[i] == 0 || NEXT.services.roles[i] == EXPORT) {
+            return Ok(bad("messaging.delegated requires a matching service owner"))
+        }
+    }
     if bus.candidate_streams() && NEXT.store.len() == 0 { return Ok(bad("replicated_streams requires cluster.storage_path")) }
-    if INITIALIZED && !same(&LIVE, &NEXT) { return Ok(bad("changing cluster settings requires a restart")) }
+    if INITIALIZED && !same(&ORIGINAL, &NEXT) { return Ok(bad("changing cluster settings requires a restart")) }
     Ok(true)
 }
 
 pub fn commit() {
     if !INITIALIZED {
+        ORIGINAL = NEXT
         LIVE = NEXT
         initial_membership()
         if !is_witness() { start_services() }

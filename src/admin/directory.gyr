@@ -1,5 +1,6 @@
 // Retained addresses are visible only to an authenticated audit reader.
 use history
+use mem
 use str
 use wire
 
@@ -26,13 +27,14 @@ fn directory_json(args: &[u8], out: &mut [u8; >..]) -> u16 {
     200
 }
 
-fn change_language(args: &[u8], out: &mut [u8; >..]) -> u16 {
+async fn change_language(args: &[u8], out: &mut mem.Buffer<u8>) -> u16 {
     let (target, language) = words(args)
     if language.len() == 0 || !history.valid_language(language) {
-        return error(out, 400, "Use language PLAYER LOCALE or language PLAYER default.")
+        return fail(out, 400, "Use language PLAYER LOCALE or language PLAYER default.")
     }
     let tag: &[u8] = if wire.equal(language, "default") { "" } else { language }
-    if history.lookup(target).is_none() { return error(out, 404, "Unknown player.") }
-    if !history.set_language(target, tag) { return error(out, 503, "Unable to save player language.") }
-    reply_text(out, true, "Player language updated.")
+    if history.lookup(target).is_none() { return fail(out, 404, "Unknown player.") }
+    if !await history.change_language(target, tag) { return fail(out, 503, "Unable to save player language.") }
+    if mem.try_extend(out, "{\"ok\":true,\"message\":\"Player language updated.\"}").is_err() { return 503 }
+    200
 }

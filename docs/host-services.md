@@ -56,10 +56,10 @@ outbound endpoints intact.
 
 ## Persistent state
 
-Each Rift process has one Lua store. All its Lua callbacks and folder plugins
-share that store. Namespaces separate keys for different purposes. Only give
-trusted code access to the Lua interpreter. [Wasm components](plugins.md)
-have separate private storage.
+The main Lua callbacks and folder plugins share one store. Namespaces
+separate keys for different purposes. Only give trusted code access to
+the Lua interpreter. [Isolated plugins](plugins.md) have separate private
+storage.
 
 | Call | Result |
 | --- | --- |
@@ -70,11 +70,21 @@ have separate private storage.
 
 The current value, delta and result of an increment must be integers in
 −9,007,199,254,740,991 through 9,007,199,254,740,991. Use `increment` for
-a counter that multiple callbacks can change. A quota violation, invalid
-integer or failed write raises a Lua error and leaves the active value intact.
-Use `pcall` when you can handle that failure.
+a counter that multiple callbacks can change. A quota violation or invalid
+integer raises a Lua error and leaves the active value intact. Use `pcall`
+when you can handle a failed write.
 
-Choose one persistence mode in the top-level configuration.
+With `cluster.storage_path`, the [shared store](shared-data.md) persists
+in Raft automatically. A write suspends the callback until the local peer
+applies the committed result. Concurrent increments on different peers
+return distinct values. A write that times out after five seconds may
+still commit. Check the current value before retrying. If a timeout
+escapes a main Lua console command or HTTP callback, the admin service
+returns HTTP 503. Handling the error with `pcall` lets the callback
+return its own result. `storage.database = true` maintains a local SQL
+copy. A separate `storage.path` is invalid in this mode.
+
+Otherwise choose one persistence mode in the top-level configuration.
 
 | Setting | Lifetime |
 | --- | --- |
@@ -89,9 +99,7 @@ Rift writes a checksummed snapshot to a private sibling, syncs it and
 atomically renames it over the previous file. Keep the data file when moving
 a stopped proxy. A SQL-backed store commits a complete snapshot through the
 database owner. Writes complete synchronously, so keep high-volume history
-in a separate service. Replicating cluster configuration leaves each
-peer's Lua storage local. Use [cluster state](clustering.md) to share
-small committed settings between active proxies.
+in a separate service.
 
 ```lua
 storage = {

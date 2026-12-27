@@ -25,7 +25,10 @@ enter `backend=lobby` to see just that backend.
 
 For a local Prometheus collector, add these fields to the table returned
 by the Lua configuration. Use different ports for the two services.
-Adding or moving a listener requires a restart.
+Reload the configuration to enable, disable or move either listener.
+If Rift cannot bind a new address, the reload fails and the previous
+listeners stay active. Update the collector's target after a successful
+address change.
 
 ```lua
 metrics = "127.0.0.1:9092",
@@ -175,6 +178,31 @@ errors, revision changes, backend health transitions, Lua failures and
 managed process events. Capture standard output too if your Lua code writes
 there. On a host using a systemd unit named `rift`, inspect recent messages
 with `journalctl -u rift --since '10 minutes ago' --no-pager`.
+
+Set `RIFT_LOG_LEVEL` in the proxy environment to `error`, `warn`,
+`info` (default) or `debug`. Debug includes backend joins by connection
+ID. `RIFT_LOG_FORMAT=plain` is the default. Use `journal` for systemd
+priority prefixes on each diagnostic line, with priorities 3, 4, 6 and 7
+respectively. Invalid values stop startup. Restart to apply changes.
+The diagnostic threshold leaves CLI output, audit records and connection
+events intact.
+
+Rift emits one JSON object per connection event on standard error in
+either format. Use `connection_id` to correlate attempts with Lua events
+and admin player listings. In a cluster the number includes the owning
+peer ID and a short process tag. Include the timestamp when comparing
+logs across restarts. Each record includes `timestamp_unix_ms`, elapsed `duration_ms`,
+`listener`, `peer`, `stage`, `failure`, `error_kind` and `message`. The
+`backend` and `backend_address` fields are null until a backend is known.
+Protect these logs as they can include IP addresses and rejection text.
+
+| Event | Interpretation |
+| --- | --- |
+| `connection_rejected` | Admission was refused. Rift logs at most 20 per second and reports the skipped count in `suppressed` on the next record of this type. Counters still include every rejection. |
+| `connection_failed` | A handshake, login, routing or relay failure ended the connection. |
+| `backend_attempt_failed` | One candidate failed. A fallback can still succeed. |
+| `backend_switch_failed` | A transfer failed. Check the target name, error kind and the preceding attempts for the same connection. |
+| `status_hook_failed` | The status hook failed and Rift can try another status source. |
 
 - For a failed deploy, compare `rift admin status` with the last
   `reloaded configuration, revision` line and inspect any configuration

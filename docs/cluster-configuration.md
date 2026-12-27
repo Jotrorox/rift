@@ -69,8 +69,8 @@ a deployment. A reload of the committed source refreshes the local Lua VM.
    different changes based on the same revision cannot both win. If the
    leader changes or the request times out while committing, inspect the
    current revision before retrying.
-3. Each peer validates again, archives a replaced file locally, writes the
-   new file atomically and activates the new interpreter. A successful save
+3. Raft archives the replaced source. Each peer validates again, writes
+   the new file atomically and activates the new interpreter. A successful save
    confirms the commit and installation on the submitting peer. The other
    peers apply it independently. A disconnected voter does not block a
    deployment while the group retains quorum. It catches up from the log or
@@ -82,7 +82,7 @@ Check `rift admin cluster configuration` on each peer. The `revision` is the
 committed source hash and `local` identifies the running source. The
 `installed` index catches up to `index` after a successful reload. A failed
 reload leaves the previous interpreter running and sets `failed`. A peer
-with `conflict` has a local edit outside the current and last 16 deployed
+with `conflict` has a local edit outside the current and last 64 deployed
 source hashes. Rift preserves that file.
 
 Inspect the edit before choosing which version to use. To deploy the local
@@ -90,9 +90,11 @@ version, submit a reload from that peer. To install the committed version
 instead, use `rift admin config adopt REVISION` with the exact current
 cluster revision and the `config` grant. This queues a local installation
 and archives the previous file. Verify `ready` and the local hash afterward.
-Local history and operator audit records stay on the host that recorded
-them. A host that was offline throughout a deployment can lack that
-intermediate revision in its local history.
+The previous 64 deployed sources and the last 1,024 committed operator
+audit records are [shared across the cluster](shared-data.md). Peers
+that were offline during a deployment recover those revisions from the
+log or a snapshot. A hand edit saved during adoption remains in that
+host's local archive.
 
 The metrics endpoint exposes `rift_cluster_configuration_index`,
 `rift_cluster_configuration_installed` and

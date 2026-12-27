@@ -1,6 +1,7 @@
 // The command, Lua and session paths must all consult the same committed
 // permission state. Tests use an in-memory store and a fresh process each.
 use config
+use encoding.json
 use lua
 use permissions
 use players
@@ -343,4 +344,69 @@ fn permissions_doctor_reports_inactive_group_references() {
     assert(perms_run("group helper create"))
     assert(permissions.allowed("Alice", "staff", "lobby"))
     perms_expect("doctor", "0 missing groups")
+}
+
+#[test]
+fn permissions_network_access_normalizes_uuids_and_denies_before_allow() {
+    perms_servers()
+    assert(perms_load("return {network={access={staff={allow={'Ada','00000000-0000-0000-0000-000000000001'},deny={'00000000000000000000000000000002'},groups={'member'},permission='staff.enter'}}}}"))
+    assert(permissions.allowed("00000000000000000000000000000001", "staff", ""))
+    assert(permissions.allowed("ada", "staff", ""))
+    assert(permissions.remember("Ada", "00000000-0000-0000-0000-000000000002"))
+    assert(!permissions.allowed("Ada", "staff", ""))
+    perms_batch(&["group member create", "user Bob parent add member", "user Dave permission set staff.enter server=lobby"], true)
+    assert(permissions.allowed("Bob", "staff", ""))
+    assert(!permissions.allowed("Dave", "staff", ""))
+    assert(permissions.allowed("Dave", "staff", "lobby"))
+    assert(!perms_load("return {network={access={staff={}}},permissions={access={staff={}}}}"))
+    assert(!permissions.allowed("Ada", "staff", ""))
+}
+
+#[test]
+fn permissions_limits_bound_nodes_contexts_parents_and_compiled_entries() {
+    assert(perms_load("return {permissions={limits={groups=3,group_nodes=1,user_nodes=2,parents=1,contexts=1,tracks=1,compiled_entries=2,batch=1}}}"))
+    perms_batch(&["group a create", "group b create", "group default permission set base", "track ranks create a b"], true)
+    assert(permissions.has("Visitor", "base", ""))
+    assert(permissions.batch_limit() == 1)
+    assert(perms_run("user Alice parent add a"))
+    let before = permissions.revision()
+    perms_batch(&[
+        "group c create",
+        "group default permission set extra",
+        "track another create",
+        "user Alice parent add b",
+        "user Alice permission set extra true server=lobby region=spawn",
+    ], false)
+    assert(permissions.revision() == before)
+    // Both memberships plus the inherited grant exceed the compiled quota.
+    assert(permissions.check("Alice", "base", "").is_none())
+    assert(perms_run("user Alice permission set extra"))
+    assert(!perms_load("return {permissions={limits={user_nodes=1}}}"))
+    assert(permissions.batch_limit() == 1)
+    assert(perms_load("return {permissions={}}"))
+    assert(permissions.has("Alice", "base", "") && permissions.has("Alice", "extra", ""))
+}
+
+fn apply_permission_request(actor: &[u8], payload: &[u8]) -> u16 {
+    var body: [u8; ..1024] = []
+    body.extend(payload)
+    var nodes: [json.Node; 128] = [json.NODE; 128]
+    let req = json.parse(&body, &mut nodes).unwrap()
+    var out: [u8; >..] = []
+    permissions.apply(req, actor, "", actor, false, 65536, &mut out)
+}
+
+#[test]
+fn permissions_reject_malformed_batches_and_keep_temporary_verbs_separate() {
+    assert(perms_load("return {permissions={users={Alice={permissions={['rift.perms.user.permission.set']=true,['event.enter']=true}},Bob={permissions={['rift.perms.user.permission.settemp']=true,['event.enter']=true}}}}}"))
+    let before = permissions.revision()
+    let invalid = "{\"change\":{\"op\":\"batch\",\"changes\":[{\"op\":\"create_group\",\"name\":\"lost\"},{\"op\":\"set_weight\",\"group\":\"lost\",\"weigth\":4}]}}"
+    assert(apply_permission_request("", invalid) == 400)
+    assert(!perms_run("group lost info"))
+    let temp = "{\"change\":{\"op\":\"set_node\",\"subject\":{\"user\":\"Pat\"},\"node\":{\"kind\":\"permission\",\"key\":\"event.enter\",\"value\":true,\"expires_at\":4102444800}}}"
+    assert(apply_permission_request("Alice", temp) == 403)
+    assert(permissions.revision() == before)
+    assert(apply_permission_request("Bob", temp) == 200)
+    assert(permissions.revision() == before + 1)
+    assert(permissions.has("Pat", "event.enter", ""))
 }

@@ -16,15 +16,23 @@ and a separate data directory. Keep a copy of existing worlds and state.
   properties and return command tooltips. Permission edits, managed
   server controls, broker requests and durable stream writes need
   [explicit import grants](docs/plugins.md#install-a-wasm-component).
-- The proxy includes local server supervision, templates, service groups,
-  scaling, stopped-server backups, permission storage, queues, QUIC messaging
-  and optional Raft coordination. A proxy can [wake games on a trusted
-  peer](docs/managed-peers.md). Named persistent servers on Linux and macOS
-  can stay up through a proxy restart. The dashboard and CLI share operator APIs.
+- [Chat moderation](docs/authentication.md) supports unsigned sessions
+  and recovery after denied signed messages. Permission gates control
+  self-service and privileged in-game transfers.
+- The [dashboard and CLI](docs/admin.md) support group-scoped operators,
+  remote files, structured definitions, permission previews and live worker
+  management. The HTTP services and metrics endpoint can change on reload.
+- Managed games support development mode, scaling, moves, host maintenance,
+  cache warming and [live incremental backups](docs/backups.md). On Linux
+  and macOS a keeper can supervise named games and group instances across
+  restarts. `shutdown all` stops them too.
 - Clusters can add learners, promote voters and witnesses, transfer leadership
   and recover when a majority returns. Raft can also coordinate
-  [shared configuration](docs/cluster-configuration.md), durable streams
-  and named leases.
+  [shared configuration](docs/cluster-configuration.md), [player history,
+  templates, stores and audit](docs/shared-data.md), durable streams, leases
+  and a global login cap. Failed peers lose stale claims. A rolling restart
+  hands eligible clients off to another proxy. Portable backups initialize
+  a new cluster.
 - [Managed hosts](docs/managed-peers.md) can place service groups across
   peers with instance and memory budgets. They can sync Git templates,
   download game software and [mirror backups to S3](docs/backups.md#mirror-snapshots-to-s3).
@@ -33,9 +41,18 @@ and a separate data directory. Keep a copy of existing worlds and state.
 - [Lua services](docs/host-services.md) include persistent storage, outbound
   HTTP and leader jobs. [Remote decisions](docs/remote-decisions.md) cover
   login, initial routing, transfers and kicks.
+- Managed games receive individual [broker identities](docs/messaging.md).
+  They can report map properties and stop new admissions independently.
+  Permission edits publish a retained change feed and live updates.
+- The optional [LuaJIT runtime](docs/plugins-lua.md) runs trusted plugins in
+  separate processes. Workers support log tails, replacement, backoff and
+  explicit file access. Proxy logs support structured and journal output.
 - Releases include sources, tests, licenses, the Gyr workers, the
   [guest SDKs](docs/plugins.md#guest-sdks), the [Java network client](docs/network-java.md)
-  and [backend permission adapters](docs/permissions-backends.md).
+  and [backend permission adapters](docs/permissions-backends.md). Both
+  Linux architectures also have static musl builds. SDKs include
+  [Rust and C clients](docs/permissions-clients.md) and Java and Rust test
+  implementations. Release jobs build standalone jars and a Maven archive.
 
 ### Deployment changes
 

@@ -29,8 +29,8 @@ pub fn old_backend(r: &Route) -> bool { r.client >= 764 && r.backend < 764 }
 pub fn old_client(r: &Route) -> bool { r.client < 764 && r.backend >= 764 }
 
 fn transition(r: &Route) -> Result<usize, Fault> {
-    for i in 0..r.steps.len() {
-        let t = &STATES[r.steps[i]]
+    for i in 0..count_steps(r) {
+        let t = read_step(&r.steps, i)
         if (t.client < 764) != (t.backend < 764) { return Ok(i) }
     }
     Err(Fault.Invalid)
@@ -46,7 +46,7 @@ pub fn hold_announcement(r: &mut Route, packet: &[u8]) -> Result<(), Fault> {
     var cuts: [usize; >..<] = []
     // This is always play traffic. Enter the same traversal as the other
     // bridge packets to keep the transfer path within Gyr's call-depth limit.
-    traverse(r, 0, r.steps.len(), true, PLAY, packet, &mut data, &mut cuts)?
+    traverse(r, 0, count_steps(r), true, PLAY, packet, &mut data, &mut cuts)?
     if cuts.len() != 0 && cuts[0] != data.len() { return Err(Fault.Invalid) }
     if data.len() == 0 { return Ok(()) }
     if data.len() > link.MAX_PACKET { return Err(Fault.Invalid) }
@@ -75,10 +75,16 @@ pub fn take_announcements(r: &mut Route, out: &mut [u8; >..], cuts: &mut [usize;
 }
 
 fn remember_play(r: &mut Route, index: usize, packet: &[u8]) -> Result<bool, Fault> {
+    var t = read_step(&r.steps, index)
+    let result = remember_packet(r, &mut t, packet)
+    write_step(&mut r.steps, index, t)
+    result
+}
+
+fn remember_packet(r: &mut Route, t: &mut State, packet: &[u8]) -> Result<bool, Fault> {
     var p = wire.reader()
     let id = wire.varint(packet, &mut p)
     if p.bad || id < 0 { return Err(Fault.Invalid) }
-    let t = &mut STATES[r.steps[index]]
     // A server can fence login on a play ping before Join. The client
     // has no play namespace yet. Reply at this edge and let the earlier
     // stages convert the response (including a pre-340 VarInt token).
@@ -118,7 +124,7 @@ pub fn prime(r: &mut Route, packet: &[u8]) -> Result<bool, Fault> {
     let index = transition(r)?
     var data: [u8; >..<] = []
     var cuts: [usize; >..<] = []
-    traverse(r, index + 1, r.steps.len(), true, PLAY, packet, &mut data, &mut cuts)?
+    traverse(r, index + 1, count_steps(r), true, PLAY, packet, &mut data, &mut cuts)?
     var pos: usize = 0
     var ready = false
     for i in 0..cuts.len() + 1 {
@@ -150,7 +156,7 @@ pub fn collect_configuration(r: &mut Route, packet: &[u8], finish: bool) -> Resu
     let index = transition(r)?
     var data: [u8; >..<] = []
     var cuts: [usize; >..<] = []
-    traverse(r, index, r.steps.len(), true, CONFIG, packet, &mut data, &mut cuts)?
+    traverse(r, index, count_steps(r), true, CONFIG, packet, &mut data, &mut cuts)?
     var pos: usize = 0
     for i in 0..cuts.len() + 1 {
         let end = if i == cuts.len() { data.len() } else { cuts[i] }
@@ -162,13 +168,13 @@ pub fn collect_configuration(r: &mut Route, packet: &[u8], finish: bool) -> Resu
         pos = end
     }
     if finish {
-        if STATES[r.steps[index]].cached == 0 { return Err(Fault.Invalid) }
+        if read_step(&r.steps, index).cached == 0 { return Err(Fault.Invalid) }
         r.configuring = false
     }
     Ok(())
 }
 
-fn replay_saved(r: &Route, index: usize, phase: u8, data: &[u8],
+fn replay_saved(r: &mut Route, index: usize, phase: u8, data: &[u8],
     out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
     var pos: usize = 0
     while pos < data.len() {

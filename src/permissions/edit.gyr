@@ -23,7 +23,7 @@ fn save_node(s: &mut State, n: Node) -> Edit {
     if i != NO {
         let cur = &s.nodes[i]
         if cur.source == CONFIG { return Err(Issue.Configured) }
-        if cur.allow == n.allow && cur.exp == n.exp && cur.source == n.source && equal(&cur.text, &n.text) {
+        if same_value(cur, &n) {
             return Ok(false)
         }
     }
@@ -32,12 +32,26 @@ fn save_node(s: &mut State, n: Node) -> Edit {
 }
 
 fn allowed_grant(actor: &[u8], n: &Node) -> bool {
-    if actor.len() == 0 || !n.allow { return true }
+    if actor.len() == 0 || !n.allow || (n.kind != PERM && n.kind != PARENT) { return true }
+    // Test the requested destination first. The actor's current contexts
+    // supply missing keys, including all values of a custom multi-value key.
+    // Never let the actor's current server replace an explicit destination.
+    let active = match active_context(actor) { Some(ctx) => ctx, None => return false }
+    var target = n.ctx
+    var live = str.fields(&active.text)
+    while let Some(pair) = live.next() {
+        let (key, _) = str.split_once(pair, b'=').unwrap()
+        var existing = str.fields(&n.ctx.text)
+        var present = false
+        while let Some(item) = existing.next() {
+            if str.starts_with(item, &pair[0..key.len() + 1]) { present = true; break }
+        }
+        if !present && !add_pair(&mut target, pair) { return false }
+    }
     let s = current()
     if !compile_subject(s, user(s, actor), now()) { return false }
-    if n.kind == PERM { return winner(s, &n.key, &n.ctx).allow }
-    if n.kind == PARENT { return member(s, &n.key, &n.ctx) }
-    true
+    if n.kind == PERM { return winner(s, &n.key, &target).allow }
+    member(s, &n.key, &target)
 }
 
 fn clear_nodes(s: &mut State, owner: usize, ctx: &Context, all_contexts: bool, kind: u8) -> Edit {
@@ -215,10 +229,14 @@ fn edit_track(s: &mut State, a: &Args) -> Edit {
 }
 
 fn move_track(s: &mut State, owner: usize, actor: &[u8], a: &Args) -> Edit {
-    let ti = track(s, arg(a, 3))
-    if ti == NO { return Err(Issue.Missing) }
     var ctx = GLOBAL
     if !context_args(a, 4, &mut ctx) { return Err(Issue.Syntax) }
+    move_on_track(s, owner, actor, arg(a, 3), ctx, is(a, 2, "promote"))
+}
+
+fn move_on_track(s: &mut State, owner: usize, actor: &[u8], name: &[u8], ctx: Context, promote: bool) -> Edit {
+    let ti = track(s, name)
+    if ti == NO { return Err(Issue.Missing) }
     let t = &s.tracks[ti]
     let at = now()
     var old = NO
@@ -236,11 +254,16 @@ fn move_track(s: &mut State, owner: usize, actor: &[u8], a: &Args) -> Edit {
         index = i
     }
     if index == NO { index = default_at }
-    if is(a, 2, "promote") {
+    if promote {
         index = if index == NO { 0 } else { index + 1 }
         if index >= t.groups.len() { return Err(Issue.TrackEnd) }
     } else {
-        if index == NO || index == 0 { return Err(Issue.TrackEnd) }
+        if index == NO || (index == 0 && old == NO) { return Err(Issue.TrackEnd) }
+        if index == 0 {
+            if s.nodes[old].source == CONFIG { return Err(Issue.Configured) }
+            remove_node(s, old)
+            return Ok(true)
+        }
         index -= 1
     }
     var target = node(owner, PARENT, STORE)

@@ -66,10 +66,13 @@ rift admin drain games off
 rift admin status
 ```
 
-Take a [backup](admin.md#back-up-a-managed-server) before a change that
-could affect world data. Backup and restore jobs require a stopped,
-persistent server and a configured repository. Verify that the job has
-returned to `idle` and check `last_error` before starting the process.
+Take a [backup](backups.md#take-a-snapshot) before a change that could
+affect world data. A persistent game with a configured repository can
+stay online while Rift flushes saves and copies changed files. For a
+[restore](backups.md#restore-a-snapshot), drain the server first and wait
+for players and pending connections to leave. Rift stops a running game
+and restarts it afterward. Check that the job has returned to `idle`
+and inspect `last_error` before reopening admission.
 
 ## Pause logins on the whole proxy
 
@@ -131,9 +134,10 @@ or certificate file.
 | --- | --- |
 | Routes, unmanaged backend addresses, access settings, limits, Lua hooks and plugins | Reload. Existing sockets stay connected. A route change alone does not move players. |
 | Web grants, operator token variable names and renewed TLS files | Reload. The running process must already have the new variables. |
-| Gameplay, admin, web, status or metrics listening addresses, or switching web TLS on or off | Restart. |
-| Online authentication mode, removing a backend, managed server definitions, managed state, database, template sources, software or backup policy | Restart. |
-| Wasm component declarations, messaging or cluster settings, replicated permission or capacity rules shared by peers | Plan a coordinated restart of affected processes. |
+| Admin, web, public status or metrics addresses and web TLS | Reload. A bind failure leaves the existing services in place. |
+| Component code, worker settings, template recipes and compatible group changes | Reload. Check [plugin](plugins.md) and [game](managed-servers.md) lifecycle rules before changing a running service. |
+| Gameplay listeners, online authentication mode, removing a backend, incompatible launch settings, managed state, database or backup policy | Restart. |
+| Broker transport or cluster settings, replicated admission and permission settings | Plan a coordinated restart of affected processes. Individual managed login grants can change on reload. |
 
 ## Recover from a backend failure
 
@@ -158,7 +162,8 @@ successful recoveries.
 ## Recover a component
 
 Use `rift admin plugins` to check component names, `running`, `callbacks`
-and `failures`. Inspect the proxy log if a component trapped. To restart
+and `failures`. Inspect a worker with `rift admin plugins status guard`
+and `rift admin plugins logs guard`. To restart
 an unchanged component named `guard`, run the following.
 
 ```sh
@@ -180,6 +185,12 @@ For [cluster](clustering.md) operations, use `rift admin cluster` for peers
 and quorum, `rift admin cluster players` for remote players and
 `rift admin cluster transfer Alice lobby` for a network transfer.
 
+For a [rolling restart](clustering.md#rolling-restarts), set each proxy's
+`cluster.public_address` to an address players can use to reach that
+specific proxy. Run `rift admin cluster leave alpha` to drain and stop
+`alpha` while keeping its membership. Omitting the name requests permanent
+retirement of the local member.
+
 With replicated state configured, `rift admin cluster maintenance on` and
 `rift admin cluster cordon games` submit changes to the cluster. Check
 `rift admin cluster state` and each proxy's status before proceeding.
@@ -192,14 +203,17 @@ after a reload.
 Remove the process from new traffic and notify players before shutdown.
 Use `rift admin shutdown`, SIGINT or SIGTERM. Rift stops admitting connections
 and waits up to `shutdown.timeout_ms` for active connections to finish.
+In a cluster it transfers eligible 1.20.5+ clients to ready peers and
+sends a reconnect notice to clients it cannot transfer.
 The default is 30 seconds. A further interrupt or termination signal ends
 the wait early. Rift then shuts down plugin workers and ordinarily stops
 managed processes. Allow time for this cleanup in the service manager.
 Check the process exit before launching a replacement that uses the same
 ports and state files.
 
-On Linux and macOS, a named persistent server with [`keep_running`](managed-servers.md#keep-a-world-online-during-a-proxy-restart)
-can stay online across proxy restarts. A separate keeper process owns
+On Linux and macOS, persistent and disposable games, including group instances,
+can stay online across proxy restarts with [`keep_running`](managed-servers.md#keep-a-world-online-during-a-proxy-restart).
+A separate keeper process owns
 the game. Restart the proxy with the same server definition before
-`keep_timeout_ms` expires. To shut down the game too, stop it explicitly
-before shutting down the proxy.
+`keep_timeout_ms` expires. Use `rift admin shutdown all` to stop the
+local games including those with keepers when shutting down the proxy.

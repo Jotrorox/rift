@@ -163,7 +163,7 @@ def challenge(client, start, modern=False):
     return key, token
 
 
-def signed_login(binary):
+def signed_login(binary, signed=True):
     # The profile-key challenge is independent of the session-service lookup.
     # This fixture signs its own challenge with a freshly generated test key.
     with TemporaryDirectory() as directory, verifier() as (url, seen, _), \
@@ -173,7 +173,8 @@ def signed_login(binary):
         public = openssl("pkey", "-in", key, "-pubout", "-outform", "DER")
         expires = struct.pack(">q", int(time.time() * 1000) + 3600000)
         profile = expires + blob(public) + blob(b"test-profile-signature")
-        source = config(ports, "authentication={online_mode=true},forwarding={mode='velocity'}")
+        setting = "" if signed else ",signed_chat=false"
+        source = config(ports, "authentication={online_mode=true" + setting + "},forwarding={mode='velocity'}")
         with proxy(binary, source, RIFT_TEST_SESSION_URL=url) as (port, _):
             for protocol, version in ((759, 2), (760, 3)):
                 name = f"Tester{protocol}"
@@ -190,9 +191,11 @@ def signed_login(binary):
                     client.threshold = read_varint(io.BytesIO(body))
                     assert client.receive() == (2, player_id + string(name) + b"\0")
                     assert seen[-1][0] == name
-                    forwarded = varint(version) + string("127.0.0.1") + player_id + string(name) + b"\0"
-                    assert lobby.forwarded[-1] == forwarded + profile + suffix
-    print("ok: 1.19 chat-key challenge and Velocity v2/v3 profiles")
+                    forwarded = varint(version if signed else 1) + string("127.0.0.1") + player_id + string(name) + b"\0"
+                    material = profile + suffix if signed else b""
+                    assert lobby.forwarded[-1] == forwarded + material
+                    assert lobby.login_starts[-1] == (b"\1" + profile if signed else b"\0") + suffix
+    print("ok: 1.19 login challenge with", "signed chat" if signed else "unsigned chat")
 
 
 def auth_budget(binary):
@@ -261,3 +264,4 @@ if __name__ == "__main__":
     exe = parser.parse_args().binary.resolve(strict=True)
     for check in (extensions, local_endpoint, signed_login, auth_budget):
         check(exe)
+    signed_login(exe, signed=False)

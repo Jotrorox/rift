@@ -3,6 +3,7 @@
 // share the same operation. Supervisors copy complete generations only.
 use config
 use fmt
+use logger
 use hal.host.Errno
 use hal.timer
 use os
@@ -107,6 +108,14 @@ pub fn sync_source(name: &[u8]) -> bool {
     install_request("sync", name, "", &mut reply)
 }
 
+// Requests from several peers may join the same explicit Git refresh.
+pub fn queue_source_sync(name: &[u8]) -> bool {
+    let k = source_index(name)
+    if k == config.NONE { return false }
+    if FETCH[k].operator && FETCH[k].state != Fetch.Idle { return true }
+    sync_source(name)
+}
+
 pub fn download(name: &[u8], refresh: bool) -> bool {
     var reply: [u8; >..] = []
     install_request("download", name, if refresh { "refresh" } else { "" }, &mut reply)
@@ -193,17 +202,22 @@ async fn perform_install(id: usize) {
             let _ = install_failed(msg.bytes())
         }
         let name = if id < MAX { &ASSETS.sources[id].name } else { &ASSETS.packages[id - MAX].name }
-        fmt.eprintln("rift: template {}: {}", name, &task.error)
+        logger.error(fmt.text(n = 1024, "template {}: {}", name, &task.error).bytes())
     }
     task.operator = false
     task.state = Fetch.Idle
 }
 
-async fn installer() {
+fn inventory_changed() {
     for i in 0..ASSETS.sources.len() { REVISIONS[i] = installed_revision(i) }
     for i in 0..ASSETS.packages.len() { ARTIFACTS[i] = cache_info(i).unwrap_or(NO_ARTIFACT) }
+}
+
+async fn installer() {
+    inventory_changed()
     var cursor: usize = 0
     while !CLOSING {
+        if cleanup_needed() { await clean_transfer() }
         var found = false
         for _ in 0..TASKS {
             let i = cursor

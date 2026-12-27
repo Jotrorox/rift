@@ -53,22 +53,26 @@ public class RiftPermsPlugin extends JavaPlugin {
         }
         boolean vault = config.vault().enabled() && getServer().getPluginManager().isPluginEnabled("Vault");
         try {
-            bus = MessagingClient.builder()
+            var connection = MessagingClient.builder()
                     .address(config.host(), config.port())
                     .serverName(config.serverName())
                     .trust(config.certificate())
-                    .token(token)
-                    .build();
-            client = PermissionsClient.builder()
+                    .token(token);
+            for (var peer : config.peers()) connection.addAddress(peer.host(), peer.port());
+            bus = connection.build();
+            var permissionsBuilder = PermissionsClient.builder()
                     .messaging(bus)
                     .server(config.server())
                     .group(config.group())
                     .requestTimeout(config.requestTimeout())
-                    .lastSnapshot(config.lastSnapshot())
+                    .offlinePolicy(config.offlinePolicy())
                     .groupDirectory(vault || config.tab().enabled() && config.tab().sort())
                     .logger(getLogger())
-                    .platform(permissions -> new PaperPlatform(permissions, config.server(), getLogger()))
-                    .build();
+                    .platform(permissions -> new PaperPlatform(permissions, config.server(), getLogger()));
+            if (config.registerPermissions()) {
+                permissionsBuilder.permissions(PermissionRegistrar.collect(getServer().getPluginManager().getPlugins()));
+            }
+            client = permissionsBuilder.build();
         } catch (IOException | RuntimeException e) {
             getLogger().log(Level.SEVERE, "Cannot start Rift permissions; RiftPerms stays disabled", e);
             if (bus != null) {

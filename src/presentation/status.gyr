@@ -250,7 +250,7 @@ static var HIDDEN_REV: u64 = 0
 static var HIDDEN_UNTIL: u64 = 0
 
 pub fn visible_count(online: usize) -> usize {
-    if !permissions.has_visibility() { return online }
+    if !permissions.has_visibility() && !cluster.restricted_rows() { return online }
     let now = clock.realtime_ns()
     let count = online
     if HIDDEN_REV != permissions.revision() || count != HIDDEN_COUNT || now >= HIDDEN_UNTIL {
@@ -264,7 +264,7 @@ pub fn visible_count(online: usize) -> usize {
         }
         for i in 0..cluster.count() {
             if let Some(p) = cluster.remote(i) {
-                if !permissions.visible("", "", &p.name, &p.backend) { HIDDEN += 1 }
+                if !cluster.remote_visible(&p, "", "") { HIDDEN += 1 }
             }
         }
     }

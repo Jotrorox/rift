@@ -1,0 +1,164 @@
+// Transfers use one authenticated RPC per chunk. Only a matching committed
+// placement ticket authorizes a write. Between chunks the route services
+// election traffic and keeper leases normally.
+use bytes
+use config
+use crypto.sha256
+use hal.timer
+use managed
+use mem
+use os.dir
+use os.file
+use str
+
+const WORLD_PART_HEADER: usize = 60
+static var WORLD_BYTES: [u8; managed.FILE_PART] = [0; managed.FILE_PART]
+struct TreeSource {
+    game: usize, peer: usize, ticket: u64,
+    files: u64, sent: u64, reused: u64, matched: u64, total_bytes: u64, total_files: u64,
+}
+
+// Inspect the whole offline tree before committing the receiver's disk
+// budget. Yield during large walks to keep peer leases and cancels live.
+async fn inspect_tree(source: &mut TreeSource, root: &[u8]) -> bool {
+    var walk = match dir.walk(root) { Ok(w) => w, Err(_) => return false }
+    var ok = true
+    var scanned: usize = 0
+    loop {
+        match dir.walk_next(&mut walk) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => { ok = false; break }
+        }
+        let full = dir.walk_path(&walk)
+        let name = &full[root.len() + 1..full.len()]
+        if str.eq_ignore_case(name, ".rift-instance") { continue }
+        if !managed.file_relative(name) { ok = false; break }
+        let m = match file.lstat(full) { Ok(meta) => meta, Err(_) => { ok = false; break } }
+        if m.kind == file.Kind.File {
+            if m.size > 1099511627776 - source.total_bytes || source.total_files == 1000000 { ok = false; break }
+            source.total_bytes += m.size
+            source.total_files += 1
+        } else if m.kind != file.Kind.Dir { ok = false; break }
+        scanned += 1
+        if scanned % 128 == 0 {
+            await timer.after(1.ms())
+            if world_cancelled(source.game, source.ticket) { ok = false; break }
+        }
+    }
+    dir.walk_close(walk).is_ok() && ok
+}
+
+fn world_message(peer: usize, packet: &[u8]) -> u16 {
+    if packet.len() < WORLD_PART_HEADER { return 400 }
+    let ticket = bytes.get_u64be(packet, 4)
+    let name_end = WORLD_PART_HEADER + packet[1] as usize
+    let path_end = name_end + bytes.get_u16be(packet, 2) as usize
+    if path_end > packet.len() || path_end - name_end > 1023 { return 400 }
+    let i = config.backend(&packet[WORLD_PART_HEADER..name_end]).unwrap_or(config.NONE)
+    if i >= GAMES || !receiving_world(i, peer, ticket) { return 403 }
+    var digest: [u8; 32] = [0; 32]
+    for j in 0..32 { digest[j] = packet[28 + j] }
+    var relative: [u8; ..1024] = []
+    relative.extend(&packet[name_end..path_end])
+    managed.receive_tree(i, ticket, packet[0], &relative, bytes.get_u64be(packet, 12), bytes.get_u64be(packet, 20),
+        &digest, &packet[path_end..packet.len()])
+}
+
+async fn send_tree_part(source: &TreeSource, action: u8, path: &[u8], size: u64, offset: u64, chunk: usize) -> u16 {
+    // Membership may reuse a physical route during a long copy. Bind
+    // every request to the destination in the committed transaction.
+    if world_cancelled(source.game, source.ticket) || !serving_peer(source.peer) ||
+        !equal_bytes(&JOB_MOVE.target, &LIVE.members[source.peer].name) { return 409 }
+    let name = &config.BACKENDS[source.game].name
+    var header: [u8; WORLD_PART_HEADER] = [0; WORLD_PART_HEADER]
+    header[0] = action
+    header[1] = name.len() as u8
+    bytes.set_u16be(&mut header, 2, path.len() as u16)
+    bytes.set_u64be(&mut header, 4, source.ticket)
+    bytes.set_u64be(&mut header, 12, size)
+    bytes.set_u64be(&mut header, 20, offset)
+    if chunk > 0 {
+        let hash = sha256.digest_of(&WORLD_BYTES[0..chunk])
+        for j in 0..32 { header[28 + j] = hash[j] }
+    }
+    var packet = mem.empty<u8>()
+    var answer = mem.empty<u8>()
+    let ready = mem.try_extend(&mut packet, &header).is_ok() && mem.try_extend(&mut packet, name).is_ok() &&
+        mem.try_extend(&mut packet, path).is_ok() && (action != managed.WORLD_PART_DATA || mem.try_extend(&mut packet, &WORLD_BYTES[0..chunk]).is_ok())
+    let ok = ready && await file_call(source.peer, WORLD_RPC, &packet, &mut answer)
+    let status: u16 = if ok && mem.len(&answer) >= FILE_RESULT { bytes.get_u16be(mem.values(&answer), 0) } else { 503 }
+    let _ = mem.release(answer)
+    let _ = mem.release(packet)
+    status
+}
+
+async fn send_tree_file(source: &mut TreeSource, full: &[u8], name: &[u8]) -> bool {
+    let m = match file.lstat(full) { Ok(m) => m, Err(_) => return false }
+    if m.kind == file.Kind.Dir {
+        return await send_tree_part(source, managed.WORLD_PART_DIR, name, 0, 0, 0) == 200
+    }
+    if m.kind != file.Kind.File { return false }
+    let before = source.sent
+    let action = if m.mode & 0x49 == 0 { managed.WORLD_PART_FILE } else { managed.WORLD_PART_EXEC }
+    if await send_tree_part(source, action, name, m.size, 0, 0) != 200 { return false }
+    var pos: u64 = 0
+    while pos < m.size {
+        if world_cancelled(source.game, source.ticket) { return false }
+        let length = (m.size - pos).min(managed.FILE_PART as u64) as usize
+        if !managed.read_world_part(full, pos, &mut WORLD_BYTES[0..length]) { return false }
+        let reused = await send_tree_part(source, managed.WORLD_PART_CHECK, "", 0, pos, length)
+        if reused == 200 { source.reused += length as u64 } else {
+            if reused != 404 || await send_tree_part(source, managed.WORLD_PART_DATA, "", 0, pos, length) != 200 { return false }
+            source.sent += length as u64
+        }
+        pos += length as u64
+        world_progress(source)
+    }
+    let after = match file.lstat(full) { Ok(info) => info, Err(_) => return false }
+    if after.kind != file.Kind.File || after.size != m.size || after.mtime != m.mtime { return false }
+    source.files += 1
+    if source.sent == before && m.size != 0 { source.matched += 1 }
+    world_progress(source)
+    true
+}
+
+async fn send_tree(i: usize, peer: usize, ticket: u64, root: &[u8]) -> bool {
+    if root.len() == 0 { return false }
+    var source = TreeSource { game: i, peer: peer, ticket: ticket, files: 0, sent: 0, reused: 0, matched: 0, total_bytes: 0, total_files: 0 }
+    if !await inspect_tree(&mut source, root) { return false }
+    world_progress(&source)
+    if await send_tree_part(&source, managed.WORLD_PART_BEGIN, "", source.total_bytes, source.total_files, 0) != 200 { return false }
+    var walk = match dir.walk(root) { Ok(w) => w, Err(_) => return false }
+    var ok = true
+    loop {
+        match dir.walk_next(&mut walk) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => { ok = false; break }
+        }
+        let full = dir.walk_path(&walk)
+        let path = &full[root.len() + 1..full.len()]
+        if str.eq_ignore_case(path, ".rift-instance") { continue }
+        if !managed.file_relative(path) || !await send_tree_file(&mut source, full, path) { ok = false; break }
+    }
+    if dir.walk_close(walk).is_err() { ok = false }
+    if !ok || source.files != source.total_files || source.sent + source.reused != source.total_bytes {
+        let _ = await send_tree_part(&source, managed.WORLD_PART_ABORT, "", 0, 0, 0)
+        return false
+    }
+    await send_tree_part(&source, managed.WORLD_PART_COMMIT, "", source.sent + source.reused, source.files, 0) == 200
+}
+
+pub async fn send_world(i: usize, peer: usize, ticket: u64) -> bool {
+    let root = managed.outgoing_world(i)
+    await send_tree(i, peer, ticket, &root)
+}
+
+pub async fn send_backup(i: usize, peer: usize, ticket: u64, which: &[u8]) -> bool {
+    var root: [u8; ..1024] = []
+    let prepared = await managed.saved_world(i, which, true, &mut root)
+    let sent = prepared && await send_tree(i, peer, ticket, &root)
+    await managed.release_saved_world(i, &root)
+    sent
+}

@@ -135,8 +135,10 @@ async def clustered(nodes, guest, backend):
 
     shutil.copyfile(guest, nodes[0].root / "permissions.wasm")
     extra = f'components = {{ ranker={{ path="permissions.wasm", allow={lua(READS + WRITES)} }} }},'
-    for node in nodes:
-        node.start(config(node, nodes, backend, True, RULES + extra))
+    # Persistent plugin initialization reads the replicated store before
+    # binding administration. Start peers together so they can elect a leader.
+    await asyncio.gather(*(asyncio.to_thread(node.start, config(node, nodes, backend, True, RULES + extra))
+                           for node in nodes))
     for node in nodes:
         await ready(node)
     leader = await elect(nodes)

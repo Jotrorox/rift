@@ -68,3 +68,16 @@ async fn finish_limits(i: usize) {
     }
     record(i, "cannot remove managed cgroup")
 }
+
+// The LP64 statvfs prefix contains the fragment size followed by
+// block counts. Linux counts are 64-bit on both supported targets.
+extern "C" {
+    fn statvfs(folder: &u8, data: &mut [u64; 32]) -> i32
+}
+
+fn free_space(folder: &[u8]) -> u64 {
+    let cpath = match sys.cpath(folder) { Ok(v) => v, Err(_) => return 0 }
+    var data: [u64; 32] = [0; 32]
+    if statvfs(sys.first(&cpath), &mut data) != 0 { return 0 }
+    space_bytes(data[1], data[4])
+}

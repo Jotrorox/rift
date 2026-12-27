@@ -12,7 +12,10 @@ const OP_START: u8 = 3
 const OP_STOP: u8 = 4
 const OP_RESTART: u8 = 5
 const OP_PAUSE: u8 = 6
-pub const OP_RESUME: u8 = 7
+const OP_RESUME: u8 = 7
+const OP_DEV: u8 = 8
+const OP_ACTIVE: u8 = 9
+pub const OP_LAST: u8 = OP_ACTIVE
 
 enum OperationOutcome { Idle, Queued, Sent, Accepted, Refused, Cancelled, Unknown }
 struct Operation { code: u8, outcome: OperationOutcome, sequence: u64 }
@@ -20,7 +23,7 @@ const IDLE_OP: Operation = Operation { code: 0, outcome: OperationOutcome.Idle, 
 static var OP_SEQUENCE: u64 = 0
 
 pub fn can_control(i: usize) -> bool {
-    if !distributed(i) { return false }
+    if !distributed(i) && !delegated(i) { return false }
     if owns(i) { return true }
     remote_status(i) > UNEXPORTED && REMOTE[i].control
 }
@@ -62,6 +65,8 @@ pub fn operation_name(i: usize) -> &[u8] {
         OP_RESTART => "restart",
         OP_PAUSE => "group stop",
         OP_RESUME => "group start",
+        OP_DEV => "group dev",
+        OP_ACTIVE => "group active",
         _ => "",
     }
 }
@@ -81,9 +86,14 @@ pub fn operation_status(i: usize) -> &[u8] {
 // Apply owner-side rules again when the request actually arrives. A
 // stale snapshot cannot remove an occupied game or disturb a backup.
 pub fn apply_operation(i: usize, code: u8) -> bool {
+    if moving_group(i) { return false }
     if !distributed(i) || !owns(i) || !EXPORTED[i] || CLOSING || control.DRAINING || !control.READY || OWNER == i { return false }
     var out: [u8; >..] = []
     let g = LIVE[i].group
+    if g.slots == 0 && (code == OP_CREATE || code == OP_PAUSE || code == OP_RESUME) { return false }
+    if code == OP_DEV || code == OP_ACTIVE {
+        return g.slots > 0 && group_action(g, if code == OP_DEV { "dev" } else { "active" }, &mut out)
+    }
     if code == OP_PAUSE || code == OP_RESUME {
         return group_action(g, if code == OP_PAUSE { "stop" } else { "start" }, &mut out)
     }
@@ -119,11 +129,11 @@ fn remote_action(i: usize, verb: &[u8], out: &mut [u8; >..]) -> bool {
 }
 
 fn create_on(g: Group, host: &[u8], out: &mut [u8; >..]) -> bool {
-    var excluded: u64 = 0
+    var excluded: [bool; MAX] = [false; MAX]
     for j in g.first..g.first + g.slots {
-        if !possible(j) || host.len() > 0 && !config.equal(host, &LIVE[j].place.owner) { excluded |= 1 << (j as u64) }
+        if !possible(j) || host.len() > 0 && !config.equal(host, &LIVE[j].place.owner) { excluded[j] = true }
     }
-    let i = match choose_open(g, excluded, true) {
+    let i = match choose_open(g, &excluded, true) {
         Some(i) => i,
         None => return reject(out, "No free instance on a reachable host with control granted."),
     }
@@ -144,9 +154,11 @@ fn group_on(g: Group, action: &[u8], host: &[u8], out: &mut [u8; >..]) -> bool {
     let code = match action {
         "start" => OP_RESUME,
         "stop" => OP_PAUSE,
+        "dev" => OP_DEV,
+        "active" => OP_ACTIVE,
         _ => return reject(out, "Use group start|stop NAME [PEER]."),
     }
-    var targets: [usize; 9] = [config.NONE; 9]
+    var targets: [usize; config.CLUSTER_MEMBERS] = [config.NONE; config.CLUSTER_MEMBERS]
     var count: usize = 0
     for j in g.first..g.first + g.slots {
         if host.len() > 0 && !config.equal(host, &LIVE[j].place.owner) { continue }
@@ -169,7 +181,7 @@ fn group_on(g: Group, action: &[u8], host: &[u8], out: &mut [u8; >..]) -> bool {
 // receipt here without needing permission to inspect the whole cluster.
 fn group_hosts(g: Group, out: &mut [u8; >..]) {
     out.extend("\"hosts\":[")
-    var seen: [bool; 9] = [false; 9]
+    var seen: [bool; config.CLUSTER_MEMBERS] = [false; config.CLUSTER_MEMBERS]
     var comma = false
     for i in g.first..g.first + g.slots {
         let peer = REMOTE[i].route

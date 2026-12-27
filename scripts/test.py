@@ -15,6 +15,8 @@ WIRE = [
     ("login",),
     ("operations",),
     ("stress", "--players", "64"),
+    ("session_gyr",),
+    ("harness_gyr",),
     ("network_wire",),
     ("network_gyr",),
     ("network_gyr", "--translated"),
@@ -30,25 +32,35 @@ WIRE = [
     ("translate_armored",),
     ("script_gyr",),
     ("script_gyr_components",),
+    ("plugins_persistent",),
     ("presentation_gyr",),
     ("permissions_gyr",),
     ("permissions_lua",),
     ("admin_gyr",),
+    ("admin_live",),
+    ("admin_definitions",),
     ("managed_gyr",),
+    ("managed_files",),
     ("database_gyr",),
     ("host_services",),
     ("s3_gyr",),
 ]
 QUIC = [
     ("bus_gyr",),
+    ("instance_logins",),
     ("cluster_gyr",),
     ("permissions_gyr_bus",),
+    ("permissions_parity",),
     ("network_gyr_cluster",),
     ("managed_peers",),
+    ("managed_files", "--quic"),
     ("cluster_configuration",),
+    ("cluster_replication",),
     ("cluster_membership",),
+    ("cluster_operations",),
     ("cluster_streams",),
     ("managed_groups",),
+    ("managed_fleet",),
     ("templates_gyr",),
     ("s3_gyr", "--tls"),
     ("host_services_cluster",),
@@ -76,11 +88,17 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith("RIFT_")}
     failed = []
     for name, *flags in suites:
-        script = ROOT / "tests" / (name + ".py")
         label = " ".join((name, *flags))
         print(f"\n--- {label} ---", flush=True)
         started = time.monotonic()
-        result = subprocess.run([sys.executable, "-u", script, "--binary", binary, *flags], cwd=ROOT, env=env)
+        if name == "harness_gyr":
+            # The authenticated, headless and Velocity drivers have independent
+            # offline checks. These need no game files, accounts or Java.
+            command = [sys.executable, "-u", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
+        else:
+            script = ROOT / "tests" / (name + ".py")
+            command = [sys.executable, "-u", script, "--binary", binary, *flags]
+        result = subprocess.run(command, cwd=ROOT, env=env)
         if result.returncode:
             failed.append(label)
         print(f"{label} finished in {time.monotonic() - started:.1f}s", flush=True)

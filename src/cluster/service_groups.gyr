@@ -35,7 +35,7 @@ fn read_controllers(m: &mut lua.VM, t: HostValue, base: usize) -> Result<bool, l
             Some(p) => p,
             None => return Ok(bad("group controller must be a configured remote peer")),
         }
-        let bit: u8 = 1 << (peer as u8)
+        let bit: u32 = 1 << peer
         if NEXT.services.controllers[base] & bit != 0 { return Ok(bad("duplicate group controller")) }
         NEXT.services.controllers[base] |= bit
     }
@@ -48,9 +48,14 @@ fn read_group_exports(m: &mut lua.VM, services: HostValue) -> Result<bool, lua.E
     for i in 0..config.NBACKENDS {
         let owner = managed.candidate_owner(i)
         if owner.len() == 0 { continue }
-        if managed.candidate_export(i) {
-            local[managed.candidate_group_base(i)] = true
-        } else {
+        if managed.candidate_launch(i) { local[managed.candidate_group_base(i)] = true }
+        for k in 0..managed.candidate_hosts(i) {
+            let who = managed.candidate_host(i, k)
+            if !equal_bytes(who, &NEXT.name) && service_peer(who).is_none() {
+                return Ok(bad("every game host must name a configured cluster peer"))
+            }
+        }
+        if !managed.candidate_export(i) {
             let peer = match service_peer(owner) {
                 Some(p) => p,
                 None => return Ok(bad("every service group host must name a configured cluster peer")),
@@ -64,7 +69,9 @@ fn read_group_exports(m: &mut lua.VM, services: HostValue) -> Result<bool, lua.E
         while let Some((key, item)) = lua.table_next(m, groups, at)? {
             at = key
             let i = config.backend(lua.value_bytes(m, key)?).unwrap_or(config.NONE)
-            if i >= GAMES || !local[i] { return Ok(bad("services.groups requires a group hosted on this peer")) }
+            if i >= GAMES || !local[i] && !(managed.candidate_export(i) && managed.candidate_group_base(i) == i) {
+                return Ok(bad("services.groups requires a group or named game hosted on this peer"))
+            }
             if !read_controllers(m, item, i)? { return Ok(false) }
             local[i] = false
         }
@@ -76,5 +83,5 @@ fn read_group_exports(m: &mut lua.VM, services: HostValue) -> Result<bool, lua.E
 }
 
 fn controlled_by(i: usize, peer: usize) -> bool {
-    managed.distributed(i) && LIVE.services.controllers[managed.group_base(i)] & (1 << peer as u8) != 0
+    LIVE.services.controllers[managed.group_base(i)] & ((1 as u32) << peer) != 0
 }

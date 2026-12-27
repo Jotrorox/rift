@@ -76,7 +76,7 @@ const ANONYMOUS: Principal = Principal { name: [], token: [0; 32], publish: [], 
 
 fn authenticate(token: &[u8]) -> Option<usize> {
     let digest = sha256.digest_of(token)
-    var principal: Option<usize> = None
+    var principal = instance_token(token, &digest)
     for i in 0..LIVE.principals.len() {
         if hkdf.ct_eq(&LIVE.principals[i].token, &digest) { principal = Some(i) }
     }
@@ -93,6 +93,7 @@ fn authorized(grants: &[[u8; ..SUBJECT]], subject: &[u8]) -> bool {
 fn can_subscribe(p: &Principal, pattern: &[u8]) -> bool {
     if !valid_subject(pattern, true) || !authorized(&p.subscribe, pattern) { return false }
     if p.control { return true }
+    if under(pattern, "rift.perms.update") || wire.equal(pattern, "rift.perms.changes") { return true }
     let restricted: [&[u8]; 12] = [
         "rift.control", "rift.control.>", "rift.players", "rift.players.>",
         "rift.network", "rift.network.>", "rift.perms", "rift.perms.>",
@@ -108,20 +109,29 @@ fn can_publish(p: &Principal, subject: &[u8], reply: &[u8]) -> bool {
     if !valid_subject(subject, false) || !authorized(&p.publish, subject) { return false }
     if reply.len() > 0 && (!str.starts_with(reply, "_INBOX.") || str.starts_with(reply, DECISION_PREFIX) ||
         !can_subscribe(p, reply) || !valid_subject(reply, false)) { return false }
+    if wire.equal(subject, SERVER_STATE) {
+        for grant in p.publish { if wire.equal(&grant, SERVER_STATE) { return p.control || str.starts_with(&p.name, "server.") } }
+        return false
+    }
     if under(subject, "rift.events") || under(subject, "rift.node") || under(subject, "rift.server") { return false }
-    if str.eq(subject, "rift.perms.command") || str.eq(subject, "rift.perms.context") {
+    if under(subject, "rift.perms") {
+        if wire.equal(subject, "rift.perms.revision") || wire.equal(subject, "rift.perms.subject.get") ||
+            wire.equal(subject, "rift.perms.subject.batch") || wire.equal(subject, "rift.perms.groups.get") ||
+            wire.equal(subject, "rift.perms.group.get") { return true }
         // A broad read grant such as rift.perms.> must never grant writes.
         // Actor ownership and the verb's permission are checked by the service.
         for i in 0..p.publish.len() {
-            if str.eq(&p.publish[i], subject) {
-                return str.starts_with(&p.name, "server.") || (p.control && str.eq(subject, "rift.perms.command"))
+            if wire.equal(&p.publish[i], subject) {
+                let backend = str.starts_with(&p.name, "server.") && p.name.len() > 7
+                return match subject {
+                    "rift.perms.hello" | "rift.perms.register" | "rift.perms.command" | "rift.perms.apply" => backend || p.control,
+                    "rift.perms.context" => backend,
+                    "rift.perms.sync" => p.control,
+                    _ => false,
+                }
             }
         }
         return false
-    }
-    if under(subject, "rift.perms") {
-        return str.eq(subject, "rift.perms.revision") || str.eq(subject, "rift.perms.subject.get") ||
-            str.eq(subject, "rift.perms.groups.get") || str.eq(subject, "rift.perms.group.get")
     }
     if under(subject, "rift.control") && !p.control { return false }
     if under(subject, "rift.players") && !p.players { return false }
@@ -139,5 +149,6 @@ fn can_publish(p: &Principal, subject: &[u8], reply: &[u8]) -> bool {
 
 // Service requests are handled by the receiving proxy.
 fn federated(subject: &[u8]) -> bool {
-    !under(subject, "rift") || under(subject, "rift.events.players") || under(subject, "rift.events.lifecycle")
+    !under(subject, "rift") || under(subject, "rift.events.players") || under(subject, "rift.events.lifecycle") ||
+        under(subject, "rift.events.plugins") || under(subject, "rift.events.control") || str.starts_with(subject, "rift.perms.update.")
 }

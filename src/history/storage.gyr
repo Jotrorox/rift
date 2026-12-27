@@ -9,7 +9,7 @@ use str
 use str.utf8
 
 fn store(i: usize, r: &Record) -> bool {
-    if !database.enabled() { return true }
+    if !database.enabled() || !database.track_players() || database.CHECK_ONLY { return true }
     var raw: [u8; 256] = [0; 256]
     var w = bytes.writer(&mut raw)
     w.write_u16be(i as u16).unwrap()
@@ -63,7 +63,7 @@ fn unpack(value: &[u8]) -> Result<Record, bytes.Error> {
 }
 
 pub fn restore() -> bool {
-    if !database.enabled() || !database.track_players() { return true }
+    if REPLICATED || !database.enabled() || !database.track_players() { return true }
     var image: [u8; >..] = []
     if !database.read(database.Component.History, &mut image) { return false }
     var at: usize = 0

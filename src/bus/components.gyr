@@ -22,8 +22,15 @@ fn component_publisher(subject: &[u8]) -> Principal {
     p
 }
 
-pub async fn component_request(subject: &[u8], data: &[u8], ms: usize, limit: usize, out: &mut [u8; ..65535]) -> Result<(), &[u8]> {
+pub async fn component_request(subject: &[u8], data: &[u8], ms: usize, limit: usize, out: &mut [u8; ..65535], caller: &[u8] = "") -> Result<(), &[u8]> {
     if !valid_subject(subject, false) || ms == 0 { return Err("invalid subject or timeout") }
+    if under(subject, "rift.network") {
+        var result: [u8; >..] = []
+        if !host_network(caller, subject, data, &mut result) { return Err("network request denied") }
+        if result.len() > limit.min(65535 - out.len()) { return Err("network reply exceeds the component frame limit") }
+        out.extend(&result)
+        return Ok(())
+    }
     if builtin(subject) { return Err("broker services require an authenticated client") }
     if !can_publish(&component_publisher(subject), subject, "") { return Err("reserved bus subject") }
     if data.len() > LIVE.payload { return Err("payload exceeds messaging limit") }
@@ -79,7 +86,7 @@ fn stored_sequence(out: &[u8]) -> Result<u64, &[u8]> {
 
 pub async fn component_append(name: &[u8], subject: &[u8], data: &[u8], ms: usize) -> Result<u64, &[u8]> {
     if !valid_subject(subject, false) || builtin(subject) { return Err("invalid stream subject") }
-    if STORAGE_FAILED { return Err("stream storage unavailable") }
+    if FAILED[0] { return Err("stream storage unavailable") }
     // The WIT supplies only a subject. Picking the first matching stream
     // would make routing depend on the order of the Lua table.
     var at = STORES

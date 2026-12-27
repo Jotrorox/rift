@@ -3,6 +3,8 @@
 
 import argparse
 import asyncio
+import errno
+from contextlib import AsyncExitStack
 import os
 from pathlib import Path
 import socket
@@ -51,12 +53,20 @@ async def echo(reader, writer):
         await close(writer)
 
 
-async def connect(port, index, slots, source):
+async def connect(port, index, slots, source, alternate):
     sock = socket.socket()
     sock.setblocking(False)
     try:
         if source:
-            sock.bind(("127.0.0.1", source + index))
+            # A local service may already own a port in a large test wave.
+            # Skip only occupied ports, leaving every other error visible.
+            for candidate in range(source + index, 65536):
+                try:
+                    sock.bind(("127.0.0.1", candidate))
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE or candidate == 65535:
+                        raise
         await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", port))
         reader, writer = await asyncio.open_connection(sock=sock)
     except BaseException:
@@ -64,7 +74,7 @@ async def connect(port, index, slots, source):
         raise
     slots[index] = reader, writer
     name = f"Player{index:05}"
-    writer.write(handshake(port) + login_start(name))
+    writer.write((handshake(port, host="v6.test") if alternate else handshake(port)) + login_start(name))
     await writer.drain()
     response = await read_frame(reader)
     if packet(response) != login_success(name):
@@ -123,7 +133,7 @@ async def wave(args, pid, port, monitor, number):
         for start in range(0, n, args.batch):
             async with asyncio.timeout(15), asyncio.TaskGroup() as group:
                 for i in range(start, min(start + args.batch, n)):
-                    group.create_task(connect(port, i, slots, args.source_port))
+                    group.create_task(connect(port, i, slots, args.source_port, args.dual and i % 2))
         await overflow(port)
         check(metrics(monitor), n, n * number, number)
         print(f"wave {number} connected {n} players, proxy RSS {resident(pid)}", flush=True)
@@ -158,10 +168,15 @@ async def wave(args, pid, port, monitor, number):
 
 
 async def run(args):
-    async with await fixture_server(echo) as server:
+    async with AsyncExitStack() as stack:
+        server = await stack.enter_async_context(await fixture_server(echo))
+        alternate = None
+        if args.dual:
+            second = await stack.enter_async_context(await asyncio.start_server(echo, "::1", 0, backlog=4096))
+            alternate = second.sockets[0].getsockname()[1]
         backend = server.sockets[0].getsockname()[1]
         with tempfile.TemporaryDirectory(prefix="rift-stress-") as work:
-            with proxy_for(args.binary.resolve(strict=True), Path(work), "rift", backend, 0, args.players) as proxy:
+            with proxy_for(args.binary.resolve(strict=True), Path(work), "rift", backend, 0, args.players, alternate=alternate) as proxy:
                 pid, port, monitor, log, _ = proxy
                 try:
                     print(f"initial proxy RSS {resident(pid)}", flush=True)
@@ -179,11 +194,12 @@ def main():
     parser.add_argument("--waves", type=positive_int, default=2)
     parser.add_argument("--batch", type=positive_int, default=64)
     parser.add_argument("--rounds", type=positive_int, default=3)
+    parser.add_argument("--dual", action="store_true", help="split backend connections between IPv4 and IPv6")
     parser.add_argument("--source-port", type=positive_int, default=None,
-                        help="bind client sockets in a contiguous range starting here")
+                        help="bind client sockets starting here, skipping occupied ports")
     args = parser.parse_args()
-    if args.players > 5120:
-        parser.error("--players must be at most 5120")
+    if args.players > 16384:
+        parser.error("--players must be at most 16384")
     if args.source_port and (args.source_port < 1024 or args.source_port + args.players > 65536):
         parser.error("client source ports must stay in the range 1024..65535")
     asyncio.run(run(args))

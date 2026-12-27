@@ -4,6 +4,7 @@ use config
 use control
 use exec.full.{join, with_timeout}
 use fmt
+use logger
 use hal.timer
 use managed
 use os.clock
@@ -25,7 +26,7 @@ fn record(i: usize, ok: bool) {
     }
     if healthy != control.HEALTHY[i] {
         control.HEALTHY[i] = healthy
-        fmt.eprintln("rift: backend {} is {}", &config.BACKENDS[i].name, if healthy { "healthy" } else { "unhealthy" })
+        logger.info(fmt.text(n = 1024, "backend {} is {}", &config.BACKENDS[i].name, if healthy { "healthy" } else { "unhealthy" }).bytes())
     }
 }
 

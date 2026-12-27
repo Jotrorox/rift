@@ -1,0 +1,187 @@
+// Server identities are independent of operator-defined principals. Only
+// the owner of the launch publishes a credential digest, and revocation
+// invalidates established connections before a slot can be reused.
+use config
+use crypto.hkdf
+use crypto.sha256
+use exec.event
+use fmt
+use lua
+use lua.HostValue
+use managed
+use os.socket
+use str
+
+const TOTAL: usize = IDENTITIES + config.MAX_BACKENDS
+static var INSTANCES: [Principal; config.MAX_BACKENDS] = [ANONYMOUS; config.MAX_BACKENDS]
+static var PROPOSED: [Principal; config.MAX_BACKENDS] = [ANONYMOUS; config.MAX_BACKENDS]
+static var ISSUED: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+static var EPOCHS: [u64; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+static var ADVERTISED: [u8; ..255] = []
+static var HOST: [u8; ..255] = []
+
+fn add_grant(out: &mut [[u8; ..SUBJECT]; ..GRANTS], grant: &[u8]) -> bool {
+    if !valid_subject(grant, true) { return false }
+    for i in 0..out.len() { if str.eq(&out[i], grant) { return true } }
+    if out.len() == GRANTS { return false }
+    var value: [u8; ..SUBJECT] = []
+    value.extend(grant)
+    out.push(value)
+    true
+}
+
+fn read_grants(m: &mut lua.VM, t: HostValue, p: &mut Principal) -> Result<bool, lua.Error> {
+    let v = lua.get_field(m, t, "preset")?
+    if !nil(v) {
+        if !str.eq(lua.value_bytes(m, v)?, "backend") || !str.starts_with(&p.name, "server.") || p.name.len() <= 7 {
+            return Ok(bad("preset must be backend on a server.NAME principal"))
+        }
+        let sends: [&[u8]; 12] = [
+            "rift.perms.revision", "rift.perms.hello", "rift.perms.subject.get", "rift.perms.subject.batch",
+            "rift.perms.groups.get", "rift.perms.group.get", "rift.perms.context", "rift.perms.register",
+            "rift.perms.command", "rift.perms.apply", "rift.network.*", "rift.server.state",
+        ]
+        let receives: [&[u8]; 4] = ["rift.perms.update", "rift.perms.update.>", "rift.events.permissions", "rift.perms.changes"]
+        for grant in sends { if !add_grant(&mut p.publish, grant) { return Ok(false) } }
+        for grant in receives { if !add_grant(&mut p.subscribe, grant) { return Ok(false) } }
+    }
+    Ok(grants(m, t, "publish", &mut p.publish)? && grants(m, t, "subscribe", &mut p.subscribe)?)
+}
+
+pub fn clear_candidates() {
+    for i in 0..config.MAX_BACKENDS {
+        if PROPOSED[i].name.len() != 0 { PROPOSED[i] = ANONYMOUS }
+    }
+}
+
+pub fn instance_settings(m: &mut lua.VM, t: HostValue, i: usize, name: &[u8]) -> Result<bool, lua.Error> {
+    let item = lua.get_field(m, t, "messaging")?
+    if nil(item) { return Ok(true) }
+    if let HostValue.Bool(false) = item { return Ok(true) }
+    instance_grants(m, item, i, name)
+}
+
+fn instance_grants(m: &mut lua.VM, item: HostValue, i: usize, name: &[u8]) -> Result<bool, lua.Error> {
+    let allowed: [&[u8]; 3] = ["preset", "publish", "subscribe"]
+    if !fields(m, item, &allowed, "instance messaging")? { return Ok(false) }
+    if name.len() > NAME - 7 || !valid_name(name) { return Ok(bad("invalid instance name")) }
+    let p = &mut PROPOSED[i]
+    p.name.extend("server.")
+    p.name.extend(name)
+    if !read_grants(m, item, p)? { return Ok(false) }
+    var private: [u8; ..SUBJECT] = []
+    private.extend("_INBOX.")
+    private.extend(&p.name)
+    private.extend(".>")
+    for grant in &p.subscribe {
+        if intersects(&grant, "_INBOX.>") && !covers(&private, &grant) {
+            return Ok(bad("instances may subscribe only to their own inbox"))
+        }
+    }
+    if !add_grant(&mut p.publish, "_INBOX.>") || !add_grant(&mut p.publish, SERVER_STATE) ||
+        !add_grant(&mut p.subscribe, &private) { return Ok(bad("too many instance grants")) }
+    Ok(true)
+}
+
+fn validate_instances() -> bool {
+    var count: usize = 0
+    for i in 0..config.MAX_BACKENDS {
+        if PROPOSED[i].name.len() == 0 { continue }
+        count += 1
+        for j in 0..NEXT.principals.len() {
+            if str.eq(&PROPOSED[i].name, &NEXT.principals[j].name) { return bad("duplicate manual and automatic server login") }
+        }
+        if INITIALIZED && ISSUED[i] && INSTANCES[i].name.len() == 0 { return bad("restart the server before adding messaging") }
+    }
+    if NEXT.listen.len() == 0 && count != 0 { return bad("instance messaging requires messaging.listen") }
+    if NEXT.listen.len() > 0 && count == 0 && NEXT.principals.len() == 0 { return bad("no principal configured") }
+    true
+}
+
+fn commit_instances() {
+    for i in 0..config.MAX_BACKENDS {
+        let p = &mut INSTANCES[i]
+        let q = &PROPOSED[i]
+        if p.name.len() == 0 && q.name.len() == 0 { continue }
+        if !str.eq(&p.name, &q.name) { revoke_login(i) } else if !same_grants(&p.publish, &q.publish) || !same_grants(&p.subscribe, &q.subscribe) { expire_sessions(i) }
+        let token = p.token
+        INSTANCES[i] = PROPOSED[i]
+        INSTANCES[i].token = token
+        if q.name.len() == 0 { drop_remote_login(i) }
+        update_export(i)
+    }
+}
+
+fn principal_at(id: usize) -> &Principal {
+    if id < IDENTITIES { return &LIVE.principals[id] }
+    &INSTANCES[id - IDENTITIES]
+}
+
+fn instance_token(token: &[u8], digest: &[u8]) -> Option<usize> {
+    // The public routing hint selects one verifier. Check the digest of
+    // the *entire* login, so altering the hint never changes its authority.
+    if token.len() < 70 || !str.starts_with(token, "ri2.") || token[token.len() - 65] != b'.' { return None }
+    let i = match config.backend(&token[4..token.len() - 65]) { Some(j) => j, None => return None }
+    if (ISSUED[i] && hkdf.ct_eq(&INSTANCES[i].token, digest) && managed.owns(i)) || failover_token(i, digest) {
+        return Some(IDENTITIES + i)
+    }
+    None
+}
+
+fn epoch(id: usize) -> u64 {
+    if id < IDENTITIES { return 0 }
+    let i = id - IDENTITIES
+    if ROUTES[i] != 0 && !remote_login(i) { drop_remote_login(i) }
+    EPOCHS[i]
+}
+
+fn expire_sessions(i: usize) {
+    EPOCHS[i] += 1
+    event.wake()
+}
+
+pub fn revoke_login(i: usize) {
+    if !ISSUED[i] { return }
+    ISSUED[i] = false
+    VERIFIERS[i] = [0; 32]
+    INSTANCES[i].token = [0; 32]
+    expire_sessions(i)
+}
+
+pub fn issue_login(i: usize, token: &[u8]) {
+    revoke_login(i)
+    drop_remote_login(i)
+    INSTANCES[i].token = sha256.digest_of(token)
+    ISSUED[i] = true
+    update_export(i)
+}
+
+pub fn instance_enabled(i: usize) -> bool { INSTANCES[i].name.len() != 0 }
+
+fn remember_bound(addr: socket.SocketAddr) {
+    ADVERTISED.clear()
+    HOST.clear()
+    if LIVE.advertise.len() != 0 {
+        ADVERTISED.extend(&LIVE.advertise)
+        HOST.extend(config.host_part(&LIVE.advertise).unwrap_or("localhost"))
+    } else {
+        let zeros: [u8; 16] = [0; 16]
+        var local = addr
+        match addr.ip {
+            socket.IpAddr.V4(b) => if str.eq(&b, &zeros[0..4]) { local.ip = socket.IpAddr.V4([127, 0, 0, 1]) },
+            socket.IpAddr.V6(b) => if str.eq(&b, &zeros) {
+                var ip: [u8; 16] = [0; 16]
+                ip[15] = 1
+                local.ip = socket.IpAddr.V6(ip)
+            },
+        }
+        ADVERTISED.extend(fmt.text(n = 255, "{}", local).bytes())
+        HOST.extend("localhost")
+    }
+    broker_addresses()
+    if LIVE.server_name.len() != 0 { HOST.clear(); HOST.extend(&LIVE.server_name) }
+}
+
+pub fn instance_address() -> &[u8] { &ADVERTISED }
+pub fn instance_host() -> &[u8] { &HOST }
+pub fn instance_cert() -> &[u8] { if LIVE.ca.len() > 0 { &LIVE.ca } else { &LIVE.certificate } }

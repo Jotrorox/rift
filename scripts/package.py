@@ -9,6 +9,8 @@ from pathlib import Path
 import platform
 import re
 import struct
+import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -17,23 +19,30 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = (ROOT / "VERSION").read_text().strip()
-TARGETS = ("linux-x86_64", "linux-aarch64", "macos-aarch64", "windows-x86_64")
+TARGETS = ("linux-x86_64", "linux-aarch64", "linux-x86_64-musl", "linux-aarch64-musl",
+           "macos-aarch64", "windows-x86_64")
 # The source is small enough to ship with the binaries. The archive can be
 # rebuilt and all relative links to the operator guides and examples work.
 FILES = (
     "README.md", "LICENSE", "THIRD_PARTY_NOTICES", "CHANGELOG.md", "SECURITY.md", "VERSION",
     "gyr.toml", "gyr.lock", "gyr.version", "Makefile",
     "scripts/bootstrap-gyr", "scripts/prepare-std", "scripts/gyr-tls-ip.patch",
+    "scripts/java-maven.py", "scripts/build-musl", "scripts/link-musl.py",
+    "scripts/musl-COPYRIGHT", "scripts/musl-ZIG-LICENSE",
+    "scripts/gyr-compiler.patch", "scripts/gyr-io-capacity.patch",
     "scripts/check-docs.py", "scripts/package.py", "scripts/test.py", "scripts/verify-package.py",
+    "scripts/nightly.py", "scripts/release.py",
+    "site/README.md", "site/package.json", "site/package-lock.json",
     "database/gyr.toml", "database/gyr.lock", "database/protocol/gyr.toml",
     "components/gyr.toml", "components/gyr.lock", "components/protocol/gyr.toml",
     "components/tests/guard.wat", "components/tests/guard.wasm",
-    "components/tests/jobs.wat", "components/tests/jobs.wasm", "wit/rift-plugin.wit",
+    "components/tests/jobs.wat", "components/tests/jobs.wasm", "components/tests/http.wit", "wit/rift-plugin.wit",
     "java/gradlew", "java/gradlew.bat", "java/gradle/wrapper/gradle-wrapper.jar",
     "java/gradle/wrapper/gradle-wrapper.properties", "java/settings.gradle.kts", "java/build.gradle.kts",
     "adapters/pumpkin/Cargo.toml", "adapters/pumpkin/Cargo.lock",
     "sdk/c/rift.h", "sdk/c/rift_plugin_defaults.c", "sdk/c/build.sh",
     "sdk/go/go.mod", "sdk/go/go.sum", "sdk/go/regenerate.sh", "sdk/go/Makefile",
+    "sdk/backend/Cargo.toml", "sdk/backend/Cargo.lock",
     "sdk/rust/Cargo.toml", "sdk/rust/Cargo.lock",
     "examples/plugins/go/go.mod", "examples/plugins/go/go.sum",
     "examples/plugins/rust/Cargo.toml", "examples/plugins/rust/Cargo.lock",
@@ -46,12 +55,19 @@ FILES = (
     "tests/minecraft_data.json", "tests/fixtures/protocols.xz",
     "tests/servers.json", "tests/requirements-quic.txt", "tests/fixtures/permissions/README.md",
     "tests/fixtures/README.md", "tests/fixtures/translate_registries.xz",
+    "scripts/fetch_velocity.py", "tests/velocity.json", "tests/online_plugins.json",
+    "tests/real_client_tools.json", "tests/REAL_CLIENT.md",
+    "tests/fixtures/online-plugin/plugin.yml", "tests/fixtures/online-plugin/RiftOnlineProbe.java",
 )
 PATTERNS = (
+    "site/*.mjs", "site/assets/*",
+    "components/src/*.lua", "components/support/*.gyr",
     "docs/*.md", "src/**/*.gyr", "components/src/*.gyr", "components/protocol/src/*.gyr",
     "database/src/**/*.gyr", "database/protocol/src/**/*.gyr",
     "java/*/build.gradle.kts", "java/*/src/**/*.java", "java/*/src/*/resources/*.yml",
     "java/*.md", "adapters/pumpkin/*.md", "adapters/pumpkin/src/**/*.rs", "adapters/pumpkin/examples/*.rs",
+    "sdk/backend/*/*.toml", "sdk/backend/*/src/**/*.rs", "sdk/backend/*/tests/**/*.rs",
+    "sdk/backend/*/examples/*.rs", "sdk/backend/ffi/include/*.h", "sdk/backend/ffi/tests/c/*.c",
     "sdk/*/*.md", "sdk/*/Makefile", "sdk/go/**/*.go", "sdk/go/**/*.s", "sdk/rust/src/**/*.rs", "sdk/rust/tests/*.rs",
     "examples/plugins/*/Makefile", "examples/plugins/**/*.lua", "examples/plugins/**/*.md",
     "examples/plugins/c/*.c", "examples/plugins/go/**/*.go", "examples/plugins/rust/src/**/*.rs",
@@ -62,7 +78,8 @@ PATTERNS = (
 )
 
 
-EXECUTABLES = {"scripts/bootstrap-gyr", "scripts/prepare-std", "java/gradlew", "sdk/c/build.sh", "sdk/go/regenerate.sh"}
+EXECUTABLES = {"scripts/bootstrap-gyr", "scripts/prepare-std", "scripts/build-musl", "java/gradlew",
+               "sdk/c/build.sh", "sdk/go/regenerate.sh"}
 
 
 def native():
@@ -87,6 +104,17 @@ def executable_target(path):
     return None
 
 
+def check_executable(path, target, program):
+    host = target.removesuffix("-musl")
+    if not path or executable_target(path) != host:
+        raise ValueError(f"{program} must be a {target} executable")
+    if target.endswith("-musl"):
+        # Inspect the program headers, Gyr image, linked imports and TLS
+        # before packing and again after extracting the final archive.
+        subprocess.run([sys.executable, ROOT / "scripts/link-musl.py", host,
+                        "--verify", path, "--program", program], check=True)
+
+
 def locked_inputs(paths):
     """Keep the source archive rebuildable with all shipped lock files."""
     for root in (ROOT, ROOT / "components", ROOT / "database"):
@@ -108,8 +136,7 @@ def entries(target, binary, component, database=None):
     if target != "source":
         suffix = ".exe" if target.startswith("windows") else ""
         for name, path in (("rift", binary), ("rift-component", component), ("rift-database", database)):
-            if not path or executable_target(path) != target:
-                raise ValueError(f"{name} must be a {target} executable")
+            check_executable(path, target, name)
             yield name + suffix, path, 0o755
     paths = {ROOT / file for file in FILES}
     for pattern in PATTERNS:

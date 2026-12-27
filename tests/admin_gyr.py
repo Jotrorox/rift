@@ -310,8 +310,11 @@ def edits(p):
     assert p.path.read_text() == p.source
     p.command("maintenance on", OBSERVER, expected=403)
     p.save("return { broken, ", rev, expected=400)
-    rejected = p.save(p.source.replace('status = { listen = "127.0.0.1:0"', 'status = { listen = "127.0.0.1:4321"'), rev, expected=400)
-    assert "requires a restart" in rejected["error"]
+    with socket.create_server(("127.0.0.1", 0)) as blocked:
+        rejected = p.save(p.source.replace('status = { listen = "127.0.0.1:0"',
+                                          'status = { listen = "127.0.0.1:%s"' % blocked.getsockname()[1]),
+                          rev, expected=400)
+        assert "cannot listen for status" in rejected["error"], rejected
     assert p.path.read_text() == p.source and not p.http("/api/history")["revisions"]
     p.http("/api/config", method="PUT", body=changed, expected=412)
     p.http("/api/config/validate", method="POST", body=p.source.ljust(262144))
@@ -702,13 +705,17 @@ def backup_control(binary, root):
         assert p.http("/ready", None, service="status")["ready"]
         assert p.cli("start", "lobby")["ok"]
         await_condition(lambda: server()["state"] == "running")
-        p.command("backup lobby", OBSERVER, expected=400)
+        assert p.command("backup lobby", OBSERVER)["ok"]
+        await_condition(lambda: catalog()["job"] == "idle")
+        live, = catalog()["snapshots"]
+        assert live["live"] and live["flushed"]
         assert p.cli("stop", "lobby")["ok"]
         await_condition(lambda: catalog()["eligible"])
         assert not p.http("/ready", None, service="status", expected=503)["ready"]
         assert p.command("backup lobby", OBSERVER)["ok"]
         await_condition(lambda: catalog()["job"] == "idle")
-        snapshot, = p.cli("backups", "lobby")["servers"][0]["snapshots"]
+        snapshots = p.cli("backups", "lobby")["servers"][0]["snapshots"]
+        snapshot, = [item for item in snapshots if not item["live"]]
         assert snapshot["files"] >= 1 and snapshot["bytes"] >= len(world.read_bytes())
         world.write_bytes(b"after backup")
         assert p.cli("restore", "lobby", snapshot["id"])["ok"]

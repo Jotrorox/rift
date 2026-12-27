@@ -34,7 +34,7 @@ pub fn missed_admission(i: usize) -> bool {
 // A group occupies consecutive slots, named "arena", "arena-2", ... .
 // Addressing the first name balances over all active members. Addressing
 // a numbered member directly bypasses balancing, never admission checks.
-pub fn choose(i: usize) -> Option<usize> { choose_except(i, 0) }
+pub fn choose(i: usize) -> Option<usize> { choose_except(i, &[false; MAX]) }
 
 // Health and command completion need an answer about the routing name.
 // They must neither register a game nor require its first host to be up.
@@ -47,11 +47,13 @@ pub fn routable(i: usize) -> bool {
 // Owner status is a snapshot. A different proxy can win the last seat
 // between selection and a fresh reservation. Retry only other members
 // of this same group, never the explicitly addressed numbered endpoint.
-pub fn choose_except(i: usize, tried: u64) -> Option<usize> {
+pub fn choose_except(i: usize, tried: &[bool; MAX]) -> Option<usize> {
     if i >= config.NBACKENDS || CLOSING { return None }
     let g = LIVE[i].group
     let across = distributed(i)
-    if tried != 0 && (!across || i != g.first) { return None }
+    if !across || i != g.first {
+        for used in tried { if used { return None } }
+    }
     if g.slots == 0 || i != g.first {
         if across && !slot_active(i) { return None }
         return if eligible(i) { Some(i) } else { None }
@@ -59,7 +61,7 @@ pub fn choose_except(i: usize, tried: u64) -> Option<usize> {
     if !across && paused(i) || across && control.CORDON[i] { return None }
     var selected = config.NONE
     for j in g.first..g.first + g.slots {
-        if tried & (1 << j as u64) != 0 || !eligible(j) || control.CORDON[j] { continue }
+        if tried[j] || !eligible(j) || control.drained(j) { continue }
         // Use the capacity already available before waking another host.
         if across && !slot_active(j) && total_demand(j).reservations == 0 { continue }
         if selected == config.NONE {
@@ -75,6 +77,9 @@ pub fn choose_except(i: usize, tried: u64) -> Option<usize> {
         } else if (if g.fill && free { busy > best } else { busy < best }) {
             selected = j
         }
+    }
+    if dev_mode(i) {
+        return if selected == config.NONE { None } else { Some(selected) }
     }
     if across {
         // Registration happens after the admission queue has granted
@@ -94,8 +99,10 @@ pub fn choose_except(i: usize, tried: u64) -> Option<usize> {
 }
 
 fn free_slot(j: usize) -> bool {
+    if moving_group(j) { return false }
+    if distributed(j) && SCHEDULE != AVAILABLE { return false }
     let s = &SERVERS[j]
-    !s.active && !s.removing && !s.stopping && s.state == State.Stopped && s.pid == 0 && !control.CORDON[j] && fits_host(j)
+    !s.active && !s.removing && !s.stopping && s.state == State.Stopped && s.pid == 0 && !control.drained(j) && fits_host(j)
 }
 
 fn free_member(g: Group) -> Option<usize> {
@@ -106,6 +113,7 @@ fn free_member(g: Group) -> Option<usize> {
 fn register(i: usize, start: bool) -> bool {
     if !owns(i) || !free_slot(i) || paused(i) || !persist(i, Change.Add) { return false }
     activate(i, start)
+    instance_event(i, "created")
     let g = LIVE[i].group
     SERVERS[g.first].scale_at = now_ms() + g.cooldown_ms as u64
     true
@@ -138,9 +146,11 @@ fn members(g: Group) -> usize {
 }
 
 fn retire(i: usize) {
+    withdraw_identity(i)
     SERVERS[i].active = false
     SERVERS[i].removing = LIVE[i].policy.storage == Storage.Disposable
     request_stop(i, true)
+    instance_event(i, "removed")
 }
 
 fn desired(g: Group, load: usize) -> usize {
@@ -152,15 +162,19 @@ fn desired(g: Group, load: usize) -> usize {
 // Scale by one member per cooldown. A manual stop stays in effect. Retire
 // the last idle member first to keep the group's first slot stable.
 fn scale(g: Group, now: u64) {
+    if dev_mode(g.first) || moving_group(g.first) { return }
     if OWNER >= g.first && OWNER < g.first + g.slots { return }
     let across = distributed(g.first)
     if across && (!control.READY || control.DRAINING || control.MAINTENANCE || control.CORDON[g.first]) { return }
     let waiting = SERVERS[g.first].waiting + SERVERS[g.first].remote_waiting
     var load: usize = if waiting >= g.queue_threshold { waiting } else { 0 }
     var live: usize = 0
+    var uncertain = false
     var last = config.NONE
     for j in g.first..g.first + g.slots {
         let s = &SERVERS[j]
+        if delegated(j) && remote_status(j) <= UNEXPORTED { uncertain = true }
+        if owns(j) && evacuating(j) { continue }
         let reservations = total_demand(j).reservations
         if !slot_active(j) {
             if across && reservations > 0 {
@@ -177,7 +191,7 @@ fn scale(g: Group, now: u64) {
         if delegated(j) {
             if remote_status(j) < SLEEPING { continue }
         } else {
-            if s.disabled || exhausted(j) || across && (s.stopping || control.CORDON[j]) { continue }
+            if s.disabled || exhausted(j) || across && (s.stopping || control.drained(j)) { continue }
             if s.state == State.Stopped && !s.stopping { SERVERS[j].start = true }
         }
         live += 1
@@ -186,13 +200,13 @@ fn scale(g: Group, now: u64) {
     if across && now < DISCOVERY_UNTIL { return }
     let need = desired(g, load)
     if live < need {
-        let free = if across { choose_open(g, 0, true) } else { free_member(g) }
+        let free = if across { choose_open(g, &[false; MAX], true) } else { free_member(g) }
         let i = match free { Some(v) => v, None => return }
         // All owners apply the same placement rule to their latest
         // snapshot. An owner may only act on its own selected slot.
         if !owns(i) { return }
         if !register(i, true) { SERVERS[g.first].scale_at = now + 5000 }
-    } else if live > need && last != config.NONE && owns(last) {
+    } else if live > need && last != config.NONE && owns(last) && !(uncertain && persistent(last)) {
         if !may_remove(last) || !persist(last, Change.Remove) { SERVERS[g.first].scale_at = now + 5000; return }
         retire(last)
         SERVERS[g.first].scale_at = now + g.cooldown_ms as u64

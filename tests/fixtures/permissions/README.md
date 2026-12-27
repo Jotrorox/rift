@@ -9,7 +9,7 @@ Every file is an object with:
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `resolve` or `luckperms` |
+| `kind` | `resolve`, `luckperms` or `wire` |
 | `name` | The file name without the `<kind>-` prefix and `.json` |
 | `description` | Optional prose |
 
@@ -68,3 +68,10 @@ with source `import` and compare with `expect` in order. With
 `service_groups` lists the network's service groups (lowercase): a
 `server=<name>` pair naming one of them becomes `group=<name>`, the reserved
 context Rift fills with a player's service group.
+
+## `wire` protocol messages
+
+The Rust and Java SDK tests use these cases for permission protocol codecs.
+The `type` selects a message and `json` contains its wire representation.
+Invalid cases must fail decoding. Run the SDK and Java checks described in
+[backend verification](../../../docs/permissions-backends.md#verify-the-integrations).

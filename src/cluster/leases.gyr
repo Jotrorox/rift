@@ -4,12 +4,16 @@
 // two contenders in the same log batch cannot both acquire the same name.
 use bus
 use bytes
+use config
 use exec.event
 use os.clock
 
 const LUA_LEASE: u8 = 7
 const MAX_LEASES: usize = 128
 pub const LEASE_CALLS: usize = 16
+// Primary and background processes use disjoint waiter slots above
+// those owned by the configuration interpreter.
+const LEASE_WAITERS: usize = LEASE_CALLS + config.MAX_COMPONENTS * 2
 const MAX_FENCE: u64 = 9007199254740991
 const DENIED: u64 = MAX_FENCE + 1
 struct Grant {
@@ -23,7 +27,7 @@ static var FENCE: u64 = 0
 // Each in-flight request has one local waiter. Epoch and ticket reject
 // replies addressed to a previous process or a retired Lua interpreter.
 struct Waiter { ticket: u64, who: u32, result: Option<u64> }
-static var LEASE_WAIT: [Waiter; LEASE_CALLS] = [Waiter { ticket: 0, who: 0, result: None }; LEASE_CALLS]
+static var LEASE_WAIT: [Waiter; LEASE_WAITERS] = [Waiter { ticket: 0, who: 0, result: None }; LEASE_WAITERS]
 
 fn find_grant(name: &[u8]) -> usize {
     for i in 0..MAX_LEASES {
@@ -102,7 +106,7 @@ fn commit_lease(want: &Grant, expected: u64) -> u64 {
 fn settle_lease(want: &Grant, ticket: u64, expected: u64) {
     let token = commit_lease(want, expected)
     if want.owner != LIVE.id || want.epoch != PLAYER_EPOCH { return }
-    for i in 0..LEASE_CALLS {
+    for i in 0..LEASE_WAITERS {
         if LEASE_WAIT[i].ticket == ticket {
             LEASE_WAIT[i].result = Some(token)
             event.wake_set(LEASE_WAIT[i].who)

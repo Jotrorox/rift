@@ -59,6 +59,14 @@ listener and hostname, and sends status requests to the listing handler.
 Login uses intent 2. Clients from protocol 766 can also arrive with transfer
 intent 3. Rift opens a separate login to each backend.
 
+When a cluster member drains for a rolling restart or leaves explicitly,
+Rift can send a Transfer packet in configuration or play to clients on
+protocol 766 or later. The client reconnects to another proxy. That proxy
+authenticates it again, obtains the cluster claim and opens a normal
+intent 2 login to the destination backend. Older clients and clients with
+no reachable replacement may need to reconnect manually. An expired
+cluster lease ends the session. See [clustering](clustering.md).
+
 Rift reserves a player name and UUID before starting the first backend login.
 Online mode verifies the profile at the proxy. Offline mode derives the
 Java offline UUID from the player name. The backend login handler supports
@@ -130,13 +138,28 @@ must supply the registry for a modern client's configuration phase.
 
 ## Proxy commands
 
-Rift recognizes `/server [name]`, `/hub`, `/lobby`, `/queue [name|leave]`,
+Rift recognizes `/server [name] [player]`, `/hub`, `/lobby`, `/queue [name|leave]`,
 `/perms` and registered Lua commands. Through protocol 758 a leading slash
 distinguishes commands from ordinary chat. Later versions send command
 packets. From protocol 766 clients can send a separate unsigned command.
 
-Signature-bearing messages and commands with argument signatures pass through
-unchanged. For an intercepted command with no signatures, protocol 760 can
+`/server` lists accessible destinations and `/server <name>` moves the
+caller. To restrict both, set `network.server_permission` to a single
+permission node, for example `"rift.command.server"`. With no node these
+forms are available to everyone. Access to the destination itself is
+checked separately. This setting leaves `/hub` and `/queue` unchanged.
+
+`/server <name> <player>` requires `rift.command.server.others`
+independently of the caller's own command gate. It can move a visible
+local or cluster player, including the caller, to a destination outside
+the target's ordinary access and development permissions. Availability,
+protocol, capacity and transfer hooks still apply. The exception lasts
+for one move. Grant this permission only to trusted operators.
+
+Commands carrying argument signatures belong to the backend. The chat
+hook can moderate these and signed messages under the
+[signed chat policy](authentication.md#signed-chat). When Rift consumes
+a command or denies a chat packet, protocol 760 can
 carry a last-seen signature list and protocols 761 onward can carry an
 acknowledgement offset. Rift preserves these acknowledgements for the
 backend that received the original chat.
@@ -149,7 +172,9 @@ unrecognized parser or malformed node leaves the original tree untouched.
 From protocol 761, the [suggestion handler](../src/network/suggest.gyr)
 answers destination prefixes for `/server` and `/queue`. It filters by
 availability and access, omits the current backend and includes `leave` for
-queue cancellation. Lua and component commands can suggest visible players,
+queue cancellation. With permission to move others, `/server` also
+suggests administrative destinations and visible player names in the
+second argument. Lua and component commands can suggest visible players,
 available servers, a fixed list or values computed for each request.
 Rift checks command permissions before invoking a callback and again before
 sending its results. A configuration reload discards outstanding callback
@@ -215,6 +240,7 @@ python3 tests/network_gyr.py --binary ./rift
 python3 tests/network_gyr.py --binary ./rift --translated
 python3 tests/network_gyr_preflight.py --binary ./rift
 python3 tests/network_wire.py --binary ./rift
+python3 tests/session_gyr.py --binary ./rift
 python3 tests/bungeecord_wire.py --binary ./rift
 python3 tests/network_gyr.py --binary ./rift --protocol 335 --backend-protocol 340
 ```
@@ -225,3 +251,6 @@ changes and failure recovery. The preflight suite also verifies delivery
 from the current backend during a transfer, simultaneous streams of
 requests and replies, and a second player's traffic during a burst of
 translated terrain. They run without Java, Minecraft downloads or an account.
+For a game client exercising the actual decoder and world loading, see the
+[headless test guide](../tests/REAL_CLIENT.md). For online evidence, see
+[checking online login and transfers](authentication.md#checking-online-login-and-transfers).

@@ -4,33 +4,43 @@
 use exec.event
 
 pub const PLAYER_SUBJECT: &[u8] = "rift.events.players"
-pub struct Notice { pub audience: u32, pub payload: [u8; ..512] }
+pub struct Notice { pub script: bool, pub audience: u64, pub subject: [u8; ..128], pub payload: [u8; ..4096] }
 const CAPACITY: usize = 128
-static var NOTICES: [Notice; CAPACITY] = [Notice { audience: 0, payload: [] }; CAPACITY]
+static var NOTICES: [Notice; CAPACITY] = [Notice { script: false, audience: 0, subject: [], payload: [] }; CAPACITY]
 static var HEAD: usize = 0
 static var USED: usize = 0
-static var AUDIENCE: u32 = 0
+static var AUDIENCE: u64 = 0
+static var SCRIPT_OBSERVER: bool = false
 static var OWNER: u32 = 0
 pub static var EVENT_DROPS: u64 = 0
 
 pub fn observe(id: usize, active: bool) {
     if id > MAX_COMPONENTS { return }
-    if id == 0 { OWNER = event.me() }
-    let bit = (1 as u32) << (id as u32)
+    if id == 0 {
+        OWNER = event.me()
+        SCRIPT_OBSERVER = active
+        for n in 0..USED { NOTICES[(HEAD + n) % CAPACITY].script = false }
+        return
+    }
+    let bit = (1 as u64) << ((id - 1) as u32)
     if AUDIENCE & bit != 0 {
         for n in 0..USED { NOTICES[(HEAD + n) % CAPACITY].audience &= ~bit }
     }
     if active { AUDIENCE |= bit } else { AUDIENCE &= ~bit }
 }
 
-pub fn observing() -> bool { AUDIENCE != 0 }
+pub fn observing() -> bool { SCRIPT_OBSERVER || AUDIENCE != 0 }
 pub fn notices() -> bool { USED != 0 }
+pub fn player_event(body: &[u8]) { local_event(PLAYER_SUBJECT, body) }
 
-pub fn player_event(body: &[u8]) {
-    if AUDIENCE == 0 { return }
-    if USED == CAPACITY || body.len() > 512 { EVENT_DROPS += 1; return }
+pub fn local_event(subject: &[u8], body: &[u8]) {
+    if !observing() { return }
+    if USED == CAPACITY || subject.len() > 128 || body.len() > 4096 { EVENT_DROPS += 1; return }
     let notice = &mut NOTICES[(HEAD + USED) % CAPACITY]
+    notice.script = SCRIPT_OBSERVER
     notice.audience = AUDIENCE
+    notice.subject.clear()
+    notice.subject.extend(subject)
     notice.payload.clear()
     notice.payload.extend(body)
     USED += 1
@@ -42,7 +52,7 @@ pub fn take_notice() -> Option<Notice> {
         let i = HEAD
         HEAD = (HEAD + 1) % CAPACITY
         USED -= 1
-        if NOTICES[i].audience != 0 { return Some(NOTICES[i]) }
+        if NOTICES[i].script || NOTICES[i].audience != 0 { return Some(NOTICES[i]) }
     }
     None
 }

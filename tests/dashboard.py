@@ -5,11 +5,12 @@ import asyncio
 from contextlib import closing
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import threading
 
-from admin_gyr import OBSERVER, WEB, configuration, run
+from admin_gyr import EXECUTOR, OBSERVER, WEB, configuration, run
 from bus_gyr import network
 from cluster_configuration import applied, source
 from managed_groups import configs, wait_count, wait_for_slots
@@ -41,7 +42,8 @@ def basic(binary):
         exercise("basic", proxy.ports["web"], status=proxy.ports["status"], viewer=OBSERVER)
         assert proxy.cli("directory", "Alicia")["player"]["language"] == "fr_CA"
         assert proxy.path.read_text() == proxy.source
-        assert proxy.cli("status")["generation"] == 3
+        # Five structured edits, one rollback and a save/restore in the source editor.
+        assert proxy.cli("status")["generation"] == 9
         assert proxy.cli("config")["source"] == proxy.source
         print("PASS restored configuration on disk and in the running proxy")
 
@@ -67,6 +69,27 @@ def cluster(binary):
         alpha.config.write_text(shared + "-- uncommitted local edit\n")
         exercise("cluster", port)
         asyncio.run(applied(nodes, shared + "-- published in dashboard\n", 123))
+
+
+def access(binary):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        shutil.copy(Path(__file__).resolve().parents[1] / "components/tests/guard.wasm", root)
+        base = free_range(5)
+        extra = f"""
+        components={{guard={{path="guard.wasm", config_json="{{}}"}}}},
+        service_groups={{
+            red={{instances=2,port_range={{{base+2},{base+3}}},{command()}}},
+            blue={{instances=1,port_range={{{base+4},{base+4}}},{command()}}}
+        }},backups={{directory="backups"}},"""
+        source = configuration(base, base+1).replace("return {", "return {" + extra)
+        source = source.replace('permissions = { "read" }', '''groups={"red"},
+            permissions={"read","servers","console","logs","audit","transfer","drain","backups","files"}''')
+        source = source.replace("operators = {", 'operators = { trace={token_env="RIFT_EXECUTOR",permissions={"logs"}},')
+        source = source.replace('public = "lobby"', 'public = {["*"]="red", ["blue.test"]="blue"}')
+        with run(binary, root, source) as proxy:
+            exercise("access", proxy.ports["web"], viewer=OBSERVER, logs=EXECUTOR)
+            assert proxy.command("plugins status guard")["restarts"] == 1
 
 
 def services(binary):
@@ -135,7 +158,7 @@ def backups(binary):
 
 
 if __name__ == "__main__":
-    suites = (basic, cluster, services, backups)
+    suites = (basic, access, cluster, services, backups)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("rift"))
     parser.add_argument("--only", choices=[f.__name__ for f in suites])

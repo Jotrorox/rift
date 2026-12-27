@@ -89,6 +89,11 @@ async fn exchange<T: Stream>(conn: &mut T, host: &[u8], req: &Request, archive: 
     STATUS = response.status
     if req.method == http.Delete && STATUS == 404 { return Ok(()) }
     if STATUS != 200 && !(req.method == http.Delete && STATUS == 204) { return Err(Error.Rejected) }
+    if req.method == http.Head {
+        let n = match response.content_length { Some(n) => n, None => return Err(Error.Response) }
+        if n as u64 != req.limit { return Err(Error.Response) }
+        return Ok(())
+    }
     if let Some(etag) = http.get(&response.headers, "etag") {
         if etag.len() > 128 { return Err(Error.Response) }
         SCRATCH.etag.extend(etag)

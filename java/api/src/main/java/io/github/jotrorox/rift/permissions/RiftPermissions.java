@@ -115,5 +115,54 @@ public interface RiftPermissions {
     /** Whether the last synchronization with the proxy succeeded. */
     boolean isAvailable();
 
+    /**
+     * Apply a change as this server.
+     *
+     * @param change the change
+     * @return the result, including whether replication is pending
+     */
+    CompletableFuture<Applied> apply(Change change);
+
+    /**
+     * Apply a change on behalf of a player, who must be online here and hold the matching
+     * {@code rift.perms.*} node on the proxy.
+     *
+     * @param actor the player, or null to act as this server
+     * @param change the change
+     * @param reason free text for the audit log, or null
+     * @return the result, including whether replication is pending
+     */
+    CompletableFuture<Applied> apply(Actor.Player actor, Change change, String reason);
+
+    /**
+     * @param uuid the player
+     * @return a handle for writing the player's nodes
+     */
+    default UserHandle user(UUID uuid) {
+        return new UserHandle(this, uuid);
+    }
+
+    /**
+     * @param name the group
+     * @return a handle for writing the group
+     */
+    default GroupHandle group(String name) {
+        return new GroupHandle(this, name);
+    }
+
+    /**
+     * @param name the track
+     * @return a handle for writing and moving along the track
+     */
+    default TrackHandle track(String name) {
+        return new TrackHandle(this, name);
+    }
+
+    /** @return change and update events */
+    EventBus events();
+
+    /** Validate and preview a change without committing it. */
+    CompletableFuture<Preview> preview(Actor.Player actor, Change change);
+
     Contexts contexts();
 }

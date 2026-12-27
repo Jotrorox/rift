@@ -1,11 +1,16 @@
 //! Rift permissions as a native Pumpkin plugin and a standalone QUIC client.
 mod config;
-mod subject;
 pub use config::{Config, Offline};
-pub use subject::{ContextSet, Metadata, Subject};
-mod bus;
+pub use rift_permissions::{
+    self, CompiledSubject as Subject, ContextSet, MetaView as Metadata, unix_now,
+    wire::CommandReply,
+};
+pub use rift_permissions_client::{self, RiftPermissions};
 mod client;
-pub use client::{Client, CommandReply, unix_now};
+pub use client::Client;
+
+#[cfg(feature = "plugin")]
+mod registry;
 
 #[cfg(feature = "pumpkin-api")]
 mod contexts;

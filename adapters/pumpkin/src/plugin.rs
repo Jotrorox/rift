@@ -9,7 +9,7 @@
 
 use std::{
     io,
-    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock},
     time::Duration,
 };
 
@@ -34,7 +34,7 @@ use pumpkin::{
 };
 use pumpkin_util::{
     PermissionLvl,
-    permission::{Permission, PermissionDefault},
+    permission::{Permission, PermissionDefault, PermissionManager},
     text::{TextComponent, color::NamedColor},
 };
 
@@ -42,11 +42,16 @@ use crate::{
     Client, Config, ContextSet, Metadata, Subject,
     contexts::{CalculatorFn, CalculatorHandle, Calculators, PlayerState, add_base_contexts},
     logging,
+    registry::{self, Registrations},
     service::{
         CommandFuture, PLUGIN_NAME, PumpkinPermissions, RiftPermissionsService, SERVICE_NAME,
     },
     unix_now,
 };
+use rift_permissions::{
+    Applied, Change, ChangeEvent, MetaView, Preview, Tristate, Uuid as Id, wire::GroupInfo,
+};
+use rift_permissions_client::{BoxFuture, Error, Listener, RiftPermissions};
 use tokio::runtime::{Handle, Runtime};
 use uuid::Uuid;
 /// The permission `/perms` requires on this backend. The proxy additionally
@@ -134,6 +139,9 @@ impl RiftPermissionsPlugin {
             client,
             runtime: runtime.handle().clone(),
             calculators: Calculators::default(),
+            permission_manager: context.permission_manager.clone(),
+            registrations: RwLock::default(),
+            discovered: tokio::sync::Notify::new(),
         });
 
         // Registered on the manager directly: `Context::register_permission`
@@ -184,6 +192,23 @@ impl RiftPermissionsPlugin {
             backend.client.joined(player.gameprofile.id);
         }
         let cfg = backend.client.config();
+        if cfg.register_permissions {
+            backend.observe(PERMS_PERMISSION);
+            let commands: Vec<String> = context
+                .server
+                .command_dispatcher
+                .load()
+                .get_all_commands()
+                .keys()
+                .map(|name| (*name).to_owned())
+                .collect();
+            for name in commands {
+                for node in registry::command_candidates(&name) {
+                    backend.observe(&node);
+                }
+            }
+            runtime.spawn(backend.clone().announce());
+        }
         if !cfg.report_contexts.is_empty() {
             runtime.spawn(
                 backend
@@ -224,9 +249,73 @@ struct Backend {
     client: Client,
     runtime: Handle,
     calculators: Calculators<Arc<Player>>,
+    permission_manager: Arc<PermissionManager>,
+    registrations: RwLock<Registrations>,
+    discovered: tokio::sync::Notify,
 }
 
 impl Backend {
+    /// Look `node` up in Pumpkin's registry the first time it is seen and
+    /// queue it for `rift.perms.register`.
+    fn observe(&self, node: &str) {
+        let registrations = || {
+            self.registrations
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if self
+            .registrations
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .was_seen(node)
+            || registrations().seen(node)
+        {
+            return;
+        }
+        let Some(registration) = self
+            .permission_manager
+            .get_permission(node)
+            .and_then(|permission| registry::registration(&permission))
+        else {
+            return;
+        };
+        if registrations().add(registration) {
+            self.discovered.notify_one();
+        }
+    }
+
+    async fn announce(self: Arc<Self>) {
+        loop {
+            self.discovered.notified().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if !self
+                .client
+                .permissions()
+                .wait_online(Duration::from_secs(5))
+                .await
+            {
+                self.discovered.notify_one();
+                continue;
+            }
+            let batch = self
+                .registrations
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take_batch();
+            if let Some(batch) = batch
+                && let Err(error) = self.client.permissions().register(&batch).await
+            {
+                log::warn!("Could not announce Pumpkin permissions: {error}");
+                self.registrations
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .mark_dirty();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                self.discovered.notify_one();
+            }
+        }
+    }
+
     /// Periodic fresh calculations are independent of permission check frequency.
     /// Never queue stale context values across a disconnect or a slow report.
     async fn report_contexts(self: Arc<Self>, server: std::sync::Weak<Server>) {
@@ -265,7 +354,92 @@ impl Backend {
     }
 }
 
+/// Run calls made by other plugins on the provider's Tokio runtime.
+struct ServiceClient {
+    client: rift_permissions_client::Client,
+    runtime: Handle,
+}
+impl ServiceClient {
+    /// Run a client future on the plugin's runtime and await its result from
+    /// any executor.
+    fn on_runtime<T: Send + 'static>(
+        &self,
+        future: impl Future<Output = Result<T, Error>> + Send + 'static,
+    ) -> BoxFuture<'_, Result<T, Error>> {
+        let task = self.runtime.spawn(future);
+        Box::pin(async move {
+            task.await
+                .unwrap_or_else(|error| Err(Error::Transport(io::Error::other(error))))
+        })
+    }
+}
+
+impl RiftPermissions for ServiceClient {
+    fn check(&self, uuid: Id, node: &str, contexts: &ContextSet) -> Tristate {
+        self.client.check(uuid, node, contexts)
+    }
+
+    fn meta(&self, uuid: Id, contexts: &ContextSet) -> Option<MetaView> {
+        self.client.meta(uuid, contexts)
+    }
+
+    fn primary_group(&self, uuid: Id) -> Option<String> {
+        self.client.primary_group(uuid)
+    }
+
+    fn groups(&self, uuid: Id, contexts: &ContextSet) -> Vec<String> {
+        self.client.groups(uuid, contexts)
+    }
+
+    fn group_list(&self) -> Arc<Vec<GroupInfo>> {
+        self.client.group_list()
+    }
+
+    fn on_change(&self, listener: Box<dyn Fn(&ChangeEvent) + Send + Sync>) -> Listener {
+        self.client.on_change(listener)
+    }
+
+    fn preview(&self, actor: Option<Id>, change: Change) -> BoxFuture<'_, Result<Preview, Error>> {
+        let client = self.client.clone();
+        self.on_runtime(async move { client.preview(actor, change).await })
+    }
+
+    fn apply_with_reason(
+        &self,
+        actor: Option<Id>,
+        change: Change,
+        reason: Option<String>,
+    ) -> BoxFuture<'_, Result<Applied, Error>> {
+        let client = self.client.clone();
+        self.on_runtime(async move { client.apply_with_reason(actor, change, reason).await })
+    }
+
+    fn revision(&self) -> u64 {
+        self.client.revision()
+    }
+}
+
 impl PumpkinPermissions for Backend {
+    fn permissions(&self) -> Arc<dyn RiftPermissions> {
+        Arc::new(ServiceClient {
+            client: self.client.permissions().clone(),
+            runtime: self.runtime.clone(),
+        })
+    }
+
+    fn refresh_contexts(&self, player: &Arc<Player>) {
+        if !self.client.config().report_contexts.is_empty() {
+            let client = self.client.clone();
+            let id = player.gameprofile.id;
+            let contexts = self.contexts(player);
+            self.runtime.spawn(async move {
+                if let Err(error) = client.report_contexts(id, &contexts).await {
+                    log::debug!("Rift did not accept the context report for {id}: {error}");
+                }
+            });
+        }
+    }
+
     fn is_available(&self) -> bool {
         self.client.is_available()
     }
@@ -304,7 +478,9 @@ impl PumpkinPermissions for Backend {
 
     fn check_player(&self, player: &Arc<Player>, node: &str) -> Option<bool> {
         match self.subject(player.gameprofile.id) {
-            Some(data) => data.check(node, &self.contexts(player), unix_now()),
+            Some(data) => data
+                .check(node, &self.contexts(player), unix_now())
+                .as_option(),
             None => Some(false),
         }
     }
@@ -312,13 +488,18 @@ impl PumpkinPermissions for Backend {
     fn meta_player(&self, player: &Arc<Player>) -> Option<Metadata> {
         Some(
             self.subject(player.gameprofile.id)?
-                .metadata(&self.contexts(player), unix_now()),
+                .meta(&self.contexts(player), unix_now()),
         )
     }
 
     fn groups_player(&self, player: &Arc<Player>) -> Vec<String> {
         self.subject(player.gameprofile.id)
-            .map(|s| s.groups(&self.contexts(player), unix_now()))
+            .map(|s| {
+                s.groups(&self.contexts(player), unix_now())
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -340,6 +521,9 @@ impl EventHandler<PlayerPermissionCheckEvent> for CheckHandler {
         _server: &'a Arc<Server>,
         event: &'a mut PlayerPermissionCheckEvent,
     ) -> PumpkinFuture<'a, ()> {
+        if self.0.client.config().register_permissions {
+            self.0.observe(&event.permission);
+        }
         if let Some(value) = self.0.check_player(&event.player, &event.permission) {
             event.result = value;
         }

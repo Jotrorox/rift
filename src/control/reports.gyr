@@ -1,0 +1,175 @@
+// Service state belongs to one run of a backend. Operator drain remains
+// independent, so a game cannot re-open a server closed by an operator.
+use config
+use encoding.json
+use str
+use wire
+
+struct Property { key: [u8; ..64], value: [u8; ..256] }
+struct Report { label: [u8; ..32], properties: [Property; ..32], draining: bool }
+const EMPTY_REPORT: Report = Report { label: [], properties: [], draining: false }
+static var REPORTS: [Report; config.MAX_BACKENDS] = [EMPTY_REPORT; config.MAX_BACKENDS]
+pub static var REPORT_VERSIONS: [u64; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+
+pub fn drained(i: usize) -> bool { CORDON[i] || REPORTS[i].draining }
+
+pub fn label(i: usize) -> &[u8] {
+    if drained(i) { return "draining" }
+    if REPORTS[i].label.len() > 0 { return &REPORTS[i].label }
+    "running"
+}
+
+fn string(out: &mut [u8; >..], value: &[u8]) {
+    out.push(b'"')
+    wire.put_escaped(out, value)
+    out.push(b'"')
+}
+
+fn fields(i: usize, out: &mut [u8; >..]) {
+    let report = &REPORTS[i]
+    if report.label.len() == 0 { out.extend("null") } else { string(out, &report.label) }
+    out.extend(",\"properties\":{")
+    for j in 0..report.properties.len() {
+        if j != 0 { out.push(b',') }
+        string(out, &report.properties[j].key)
+        out.push(b':')
+        string(out, &report.properties[j].value)
+    }
+    out.push(b'}')
+}
+
+pub fn report_json(i: usize, out: &mut [u8; >..]) {
+    out.extend(",\"service_state\":")
+    fields(i, out)
+    out.extend(",\"self_draining\":")
+    out.extend(if REPORTS[i].draining { "true" } else { "false" })
+    out.extend(",\"operator_draining\":")
+    out.extend(if CORDON[i] { "true" } else { "false" })
+}
+
+pub fn report_body(i: usize, event: bool, effective: bool, out: &mut [u8; >..]) {
+    out.push(b'{')
+    if event { out.extend("\"event\":\"state\",") }
+    out.extend("\"server\":")
+    string(out, &config.BACKENDS[i].name)
+    out.extend(",\"state\":")
+    fields(i, out)
+    if !event {
+        out.extend(",\"self_draining\":")
+        out.extend(if REPORTS[i].draining { "true" } else { "false" })
+    }
+    out.extend(",\"draining\":")
+    out.extend(if REPORTS[i].draining || !event && effective { "true" } else { "false" })
+    out.push(b'}')
+}
+
+fn changed(i: usize) {
+    REPORT_VERSIONS[i] += 1
+    var notice: [u8; >..] = []
+    report_body(i, true, false, &mut notice)
+    config.emit_event("servers", &notice)
+}
+
+pub fn cordon(i: usize, on: bool) {
+    CORDON[i] = on
+    if REPORTS[i].draining {
+        REPORTS[i].draining = false
+        changed(i)
+    }
+}
+
+pub fn clear_report(i: usize) {
+    let old = &REPORTS[i]
+    if !old.draining && old.label.len() == 0 && old.properties.len() == 0 { return }
+    REPORTS[i] = EMPTY_REPORT
+    changed(i)
+}
+
+fn report_name(value: &[u8], property: bool) -> bool {
+    if value.len() == 0 || value.len() > (if property { 64 } else { 32 }) { return false }
+    for c in value {
+        if !str.is_alnum(c) && c != b'_' && c != b'-' && !(property && c == b'.') { return false }
+    }
+    if !property {
+        var reserved = str.fields("running draining starting stopping stopped failed unknown offline")
+        while let Some(word) = reserved.next() { if str.eq_ignore_case(word, value) { return false } }
+    }
+    true
+}
+
+fn property(report: &mut Report, key: &[u8], value: json.Value) -> bool {
+    if !report_name(key, true) { return false }
+    var j: usize = 0
+    while j < report.properties.len() && !config.equal(key, &report.properties[j].key) { j += 1 }
+    if value.is_null() {
+        if j < report.properties.len() {
+            for k in j + 1..report.properties.len() { report.properties[k - 1] = report.properties[k] }
+            let _ = report.properties.pop()
+        }
+        return true
+    }
+    var buf: [u8; 256] = [0; 256]
+    let text = match value.text(&mut buf) { Some(v) => v, None => return false }
+    if text.len() > 256 || j == 32 { return false }
+    for c in text { if c < 32 || c == 127 { return false } }
+    var entry = Property { key: [], value: [] }
+    entry.key.extend(key)
+    entry.value.extend(text)
+    if j == report.properties.len() { report.properties.push(entry) } else { report.properties[j] = entry }
+    true
+}
+
+fn same_report(a: &Report, b: &Report) -> bool {
+    if a.draining != b.draining || !config.equal(&a.label, &b.label) || a.properties.len() != b.properties.len() { return false }
+    for i in 0..a.properties.len() {
+        if !config.equal(&a.properties[i].key, &b.properties[i].key) || !config.equal(&a.properties[i].value, &b.properties[i].value) { return false }
+    }
+    true
+}
+
+pub fn update_report(i: usize, req: json.Value, remote: bool, validate_only: bool = false) -> bool {
+    if !req.is_object() || i >= config.NBACKENDS { return false }
+    var next = REPORTS[i]
+    var items = req.iter()
+    while let Some(item) = items.next() {
+        match item.key().as_str().unwrap_or("") {
+            "server" | "state" | "draining" | "properties" | "replace" => {}
+            "event" => if !remote { return false },
+            _ => return false,
+        }
+    }
+    if req.has("state") {
+        next.label.clear()
+        if !req.get("state").is_null() {
+            var buf: [u8; 32] = [0; 32]
+            let text = req.get("state").text(&mut buf).unwrap_or("")
+            if !report_name(text, false) { return false }
+            next.label.extend(text)
+        }
+    }
+    if req.has("draining") {
+        next.draining = match req.get("draining").as_bool() { Some(v) => v, None => return false }
+    }
+    if req.has("replace") && !req.get("replace").is_bool() { return false }
+    if remote || req.get("replace").as_bool().unwrap_or(false) { next.properties.clear() }
+    if req.has("properties") {
+        let properties = req.get("properties")
+        if !properties.is_object() { return false }
+        // Removing a key first lets a full report replace one key with
+        // another regardless of the JSON member order.
+        for pass in 0..2 {
+            var entries = properties.iter()
+            while let Some(entry) = entries.next() {
+                if entry.is_null() != (pass == 0) { continue }
+                var key_buf: [u8; 64] = [0; 64]
+                let key = entry.key().text(&mut key_buf).unwrap_or("")
+                if !property(&mut next, key, entry) { return false }
+            }
+        }
+    }
+    if !validate_only && !same_report(&REPORTS[i], &next) {
+        REPORTS[i] = next
+        changed(i)
+    }
+    true
+}

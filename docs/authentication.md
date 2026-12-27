@@ -87,11 +87,74 @@ warning. Leave the variable **unset** in a deployment. The standard tests
 use generated keys, an independent encrypted client and a synthetic
 session response. They do not contact a player's account.
 
-## Chat
+## Signed chat
 
-Rift handles proxy commands, preserves backend acknowledgements and
-passes signed chat or argument signatures through on the native protocol.
-A plugin cannot manufacture a player's signed message. Verify policies
-that require secure chat with the chosen client and backend versions.
-See the [protocol guide](network-protocol.md#proxy-commands) for command
-handling and the [translation table](translation.md) for limitations.
+`authentication.signed_chat` defaults to `true`. Rift chooses the policy
+when the client connects. Changing it on reload restarts persistent plugins
+and applies the new policy to subsequent connections.
+For servers that accept unsigned chat, you can keep online authentication
+and disable downstream chat verification independently.
+
+```lua
+authentication = { online_mode = true, signed_chat = false },
+forwarding = { mode = "velocity", secret_env = "RIFT_FORWARDING_SECRET" },
+```
+
+In this mode Rift still completes the client's encryption and identity
+checks. On 1.19–1.19.2 it then omits the profile key from the backend
+Login Start and uses Velocity forwarding version 1. From 1.19.3 onward
+it withholds Player Session packets, including key refreshes. The backend
+cannot verify the player's chat. Clients may mark these messages as
+insecure and signed chat reports are unavailable. Configure Paper with
+`enforce-secure-profile=false` on each backend that may receive an
+unsigned session. A backend requiring secure profiles can refuse it.
+
+### Moderating signed messages
+
+The chat hook can inspect messages and backend commands, including
+commands with signed arguments. With signing enabled, allowing a message
+preserves the original signature on a native route. When a hook denies
+one, Rift sends the last-seen acknowledgement to the old backend and
+discards the message. Each signature depends on the earlier messages in
+the chain, so continuing that chain would fail verification.
+
+On the first such denial, Rift closes the backend connection and logs the
+same player into that server again without signing material. The player
+sees a world reload. Their connection to Rift, identity and reservation
+stay in place. The new login skips transfer hooks and the queue. Normal
+hub recovery applies if that login fails. Further chat remains unsigned on
+every backend until the player reconnects to Rift.
+
+During an initial join or a pending move, Rift passes messages on an
+intact signature chain through without invoking a moderation hook. For
+details see [proxy commands](network-protocol.md#proxy-commands) and the
+[translation table](translation.md).
+
+## Checking online login and transfers
+
+The [login tests](../tests/login.py) and [session tests](../tests/session_gyr.py)
+run locally with generated keys and synthetic profiles. To exercise a
+licensed Java 1.21.11 client, use the [interactive harness](../tests/manual_online.py)
+with a JDK 21 or newer and `RIFT_TEST_SESSION_URL` unset. Only pass
+`--accept-eula` after reviewing and accepting the Minecraft EULA. The
+harness downloads the pinned server and plugins, creates two temporary
+Paper worlds and starts a loopback Rift listener.
+
+```sh
+python3 tests/manual_online.py --accept-eula --binary ./rift --preflight
+python3 tests/manual_online.py --accept-eula --binary ./rift --plugin-stack baseline
+```
+
+Preflight checks the encryption challenge and the backends' rejection of
+an incorrectly signed profile. It cannot certify a player login. For the
+second command, sign in with the game launcher, join the printed address
+and follow the prompts. Supply only your public player name. The harness
+checks player identity, chat signatures, inventory, resource packs,
+permissions, failed transfers and recovery against server evidence.
+`--plugin-stack essentials` and `--plugin-stack protocol` exercise the
+additional [pinned plugin sets](../tests/online_plugins.json). Keep logs
+and evidence private because they contain player identifiers.
+
+The [observer test](../tests/online_probe_wire.py) runs against Paper
+with an unsigned wire client. The [headless client guide](../tests/REAL_CLIENT.md)
+covers offline protocol tests. Neither verifies a live account.

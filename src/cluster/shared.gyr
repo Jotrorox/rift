@@ -1,0 +1,197 @@
+// Commands use a per-request token. The result is retained in the image so
+// a follower that installs a newer snapshot instead of replaying the command
+// can finish its pending write, including a counter's exact return value.
+use bus
+use bytes
+use control
+use hal.timer
+use history
+use script
+use os.clock
+use os.sys
+use raft
+
+const SHARED: u8 = 20
+pub const PLAYER_RECORD: u8 = 1
+pub const PLAYER_LANGUAGE: u8 = 2
+pub const STORE_PRIVATE: u8 = 3
+pub const STORE_LUA: u8 = 4
+pub const RECORD_AUDIT: u8 = 5
+const TEMPLATE_PART: u8 = 6
+const TEMPLATE_INSTALL: u8 = 7
+const SHARED_MAX: usize = 1024 * 1024
+const SHARED_STAGED: usize = 4 * SHARED_MAX
+const SHARED_BATCH: usize = 128
+const RECEIPTS: usize = 2048
+const ENVELOPE: usize = 19
+pub const ACCEPTED_WRITE: u8 = 1
+pub const WRITE_CONFLICT: u8 = 2
+pub const WRITE_DENIED: u8 = 3
+pub const WRITE_NON_INTEGER: u8 = 4
+pub const WRITE_OVERFLOW: u8 = 5
+pub struct Outcome { pub status: u8, pub value: i64 }
+pub const UNCONFIRMED: Outcome = Outcome { status: 0, value: 0 }
+pub const APPLIED_WRITE: Outcome = Outcome { status: ACCEPTED_WRITE, value: 0 }
+pub const REFUSED_WRITE: Outcome = Outcome { status: WRITE_DENIED, value: 0 }
+struct Receipt { token: [u8; 16], result: Outcome }
+const NO_RECEIPT: Receipt = Receipt { token: [0; 16], result: UNCONFIRMED }
+static var LOGGED: [Receipt; RECEIPTS] = [NO_RECEIPT; RECEIPTS]
+static var RECORD_COUNT: usize = 0
+static var RECORD_HEAD: usize = 0
+static var STAGE: [u8; SHARED_STAGED] = [0; SHARED_STAGED]
+static var OFFSETS: [usize; SHARED_BATCH + 1] = [0; SHARED_BATCH + 1]
+static var STAGE_COUNT: usize = 0
+static var STAGE_TERM: u64 = 0
+static var STAGE_LAST: u64 = 0
+static var SHARED_LOG_BYTES: usize = 0
+
+pub fn persistent() -> bool { LIVE.store.len() != 0 }
+pub fn persistent_candidate() -> bool { NEXT.store.len() != 0 }
+
+fn outcome(token: &[u8]) -> Outcome {
+    for k in 0..RECORD_COUNT {
+        let i = (RECORD_HEAD + RECEIPTS - k - 1) % RECEIPTS
+        if equal_bytes(&LOGGED[i].token, token) { return LOGGED[i].result }
+    }
+    UNCONFIRMED
+}
+
+fn remember_outcome(token: &[u8], result: Outcome) {
+    for i in 0..16 { LOGGED[RECORD_HEAD].token[i] = token[i] }
+    LOGGED[RECORD_HEAD].result = result
+    RECORD_COUNT = (RECORD_COUNT + 1).min(RECEIPTS)
+    RECORD_HEAD = (RECORD_HEAD + 1) % RECEIPTS
+}
+
+fn stage_shared(origin: usize, token: &[u8], data: &[u8]) -> bool {
+    if !active_leader() || !allocated(origin) ||
+        token.len() != 16 || data.len() < 1 || data.len() > SHARED_MAX ||
+        data[0] < PLAYER_RECORD || data[0] > TEMPLATE_INSTALL ||
+        witness(origin) && data[0] != RECORD_AUDIT { return false }
+    if STAGE_TERM != TERM {
+        STAGE_TERM = TERM
+        STAGE_COUNT = 0
+        STAGE_LAST = 0
+    }
+    let start = OFFSETS[STAGE_COUNT]
+    let end = start + ENVELOPE - 1 + data.len()
+    if STAGE_COUNT == SHARED_BATCH || end > SHARED_STAGED { return false }
+    var w = bytes.writer(&mut STAGE[start..end])
+    w.write_u8(SHARED).unwrap()
+    w.write_u8(origin as u8).unwrap()
+    w.write_bytes(token).unwrap()
+    w.write_bytes(data).unwrap()
+    STAGE_COUNT += 1
+    OFFSETS[STAGE_COUNT] = end
+    true
+}
+
+fn offer_shared(token: &[u8], data: &[u8]) -> bool {
+    if !recent_quorum() || is_witness() && data[0] != RECORD_AUDIT { return false }
+    if LEADER == LIVE.id { return stage_shared(LIVE.id, token, data) }
+    bus.send_action(route_index(LEADER), "state.write", token, data)
+}
+
+pub async fn write_data(data: &[u8]) -> Outcome {
+    if !persistent() || data.len() == 0 || data.len() > SHARED_MAX ||
+        is_witness() && data[0] != RECORD_AUDIT { return REFUSED_WRITE }
+    var token: [u8; 16] = [0; 16]
+    sys.random(&mut token)
+    let deadline = clock.monotonic_us() + 5000000
+    var offered: u64 = 0
+    var previous = APPLIED
+    loop {
+        if APPLIED != previous {
+            let committed = outcome(&token)
+            if committed.status != 0 { return committed }
+            previous = APPLIED
+        }
+        if control.CLOSING || clock.monotonic_us() >= deadline { return UNCONFIRMED }
+        // Never repeat a non-idempotent request within a leadership term.
+        if offered != TERM && offer_shared(&token, data) { offered = TERM }
+        await timer.after(3.ms())
+    }
+}
+
+fn submit_shared(node: &mut raft.Node) {
+    if STAGE_COUNT == 0 { return }
+    if STAGE_TERM != raft.term(node) || LIVE.id != raft.leader(node) {
+        STAGE_COUNT = 0
+        return
+    }
+    if !recent_quorum() || STAGE_LAST > APPLIED { return }
+    var n: usize = 0
+    while n < STAGE_COUNT && raft.last_index(node) - raft.committed(node) < 128 {
+        let entry = &STAGE[OFFSETS[n]..OFFSETS[n + 1]]
+        STAGE_LAST = match raft.propose(node, entry) { Ok(index) => index, Err(_) => break }
+        n += 1
+    }
+    if n == 0 { return }
+    if n < STAGE_COUNT {
+        let start = OFFSETS[n]
+        for j in start..OFFSETS[STAGE_COUNT] { STAGE[j - start] = STAGE[j] }
+        for i in n..STAGE_COUNT + 1 { OFFSETS[i - n] = OFFSETS[i] - start }
+    }
+    STAGE_COUNT -= n
+}
+
+fn apply_shared(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let origin = r.read_u8()? as usize
+    if origin == 0 || origin > SLOTS { return Err(bytes.Error.Tag) }
+    let token = r.read_bytes(16)?
+    let kind = r.read_u8()?
+    if outcome(token).status != 0 { return Ok(()) }
+    SHARED_LOG_BYTES += r.remaining()
+    if SHARED_LOG_BYTES >= 16 * SHARED_MAX { COMPACT_NOW = true }
+    let result = match kind {
+        PLAYER_RECORD => history.apply_record(r)?,
+        PLAYER_LANGUAGE => history.apply_language(r)?,
+        TEMPLATE_PART => template_part(r)?,
+        TEMPLATE_INSTALL => template_install(origin, r)?,
+        STORE_LUA => script.apply_store(r)?,
+        STORE_PRIVATE => apply_private_store(r)?,
+        RECORD_AUDIT => apply_audit(origin, r)?,
+        _ => return Err(bytes.Error.Tag),
+    }
+    remember_outcome(token, result)
+    Ok(())
+}
+
+fn shared_image(buf: &mut [u8; >..], portable: bool) {
+    // Tokens only correlate live calls within the originating group.
+    let count = if portable { 0 } else { RECORD_COUNT }
+    put_number(buf, count as u64)
+    for k in 0..count {
+        let item = &LOGGED[(RECORD_HEAD + RECEIPTS - RECORD_COUNT + k) % RECEIPTS]
+        buf.extend(&item.token)
+        buf.push(item.result.status)
+        put_number(buf, item.result.value as u64)
+    }
+    script.store_image(buf)
+    history.image(buf)
+    private_image(buf)
+    audit_image(buf, portable)
+    template_image(buf, portable)
+    if !portable { SHARED_LOG_BYTES = 0 }
+}
+
+fn restore_shared(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
+    RECORD_COUNT = 0
+    RECORD_HEAD = 0
+    let count = r.read_u64be()?
+    if count > RECEIPTS as u64 || portable && count != 0 { return Err(bytes.Error.Length) }
+    for _ in 0..count as usize {
+        let token = r.read_bytes(16)?
+        let status = r.read_u8()?
+        let value = r.read_u64be()? as i64
+        if status < ACCEPTED_WRITE || status > WRITE_OVERFLOW { return Err(bytes.Error.Tag) }
+        remember_outcome(token, Outcome { status: status, value: value })
+    }
+    script.restore_store(r)?
+    history.restore_image(r)?
+    restore_private(r)?
+    restore_audit(r, portable)?
+    restore_templates(r, portable)?
+    SHARED_LOG_BYTES = 0
+    Ok(())
+}

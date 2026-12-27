@@ -1,0 +1,13 @@
+{
+  "kind": "wire",
+  "name": "applied-queued",
+  "type": "applied",
+  "json": {
+    "revision": 413,
+    "ops": 0,
+    "changed_users": [],
+    "changed_groups": [],
+    "queued": true,
+    "subjects_truncated": true
+  }
+}

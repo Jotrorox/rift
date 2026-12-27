@@ -166,7 +166,7 @@ def check_cli(binary):
                      (listen, dest, "--translation", "off", "--translation", "auto"),
                      (listen, dest, "--max-connections", "1", "--max-connections", "2"),
                      (listen, dest, "--metrics", "127.0.0.1:0", "--metrics", "127.0.0.1:0"),
-                     (listen, dest, "--max-connections", "5121"),
+                     (listen, dest, "--max-connections", "16385"),
                      (listen, dest, "*..test=" + dest),
                      (listen, dest, "test.=" + dest, "TEST=" + dest)):
             assert "rift: error" in cli(*args, ok=False)
@@ -174,7 +174,7 @@ def check_cli(binary):
         assert "distinct ignoring case" in cli("check", ok=False)
         path.write_text(config({"lobby": 25566}).replace("127.0.0.1:0", listen))
         assert "overlaps" in cli("check", ok=False)
-        for option in ("limits={max_players=0}", "limits={max_connections=5121}",
+        for option in ("limits={max_players=0}", "limits={max_connections=16385}",
                        "proxy_protocol={trusted_proxies={'192.0.2.1/24'}}",
                        "proxy_protocol={trusted_proxies={'localhost'}}",
                        "health={unhealthy_threshold=0}", "queue={capacity={unknown=1}}",
@@ -418,6 +418,46 @@ def check_world_deadlines(binary):
     print("ok: world setup deadlines during initial admission and transfer")
 
 
+def check_topology(binary):
+    with servers("lobby", "last") as (_, ports):
+        def topology(count, listeners=64):
+            bindings = ",".join(f"p{i}='127.0.0.1:0'" for i in range(listeners))
+            routes = ",".join(f"p{i}='lobby'" for i in range(listeners))
+            slots = {"lobby": ports["lobby"]}
+            slots.update({f"spare{i}": ports["lobby"] for i in range(min(count, 255) - 1)})
+            if count >= 256:
+                slots["last"] = ports["last"]
+            if count > 256:
+                slots["overflow"] = ports["last"]
+            backends = ",".join(f"{key}='127.0.0.1:{port}'" for key, port in slots.items())
+            return (f"return {{listeners={{{bindings}}},routes={{{routes}}},"
+                    f"backends={{{backends}}},metrics='127.0.0.1:0'}}")
+
+        with running(binary, topology(255), watch=True) as r:
+            wait(lambda: r.text().count("listening on 127.0.0.1:") == 64,
+                 "did not bind all 64 listeners")
+            bound = re.findall(r"listening on 127\.0\.0\.1:(\d+)", r.text())
+            assert len(set(bound)) == 64, bound
+            for port in bound:
+                assert status(int(port))["description"] == "lobby"
+            r.port = int(bound[-1])
+            player = r.player("HighSlot")
+            assert player.where() == "lobby"
+            # Reload preserves existing indices, forcing the appended destination
+            # into slot 256 independently of Lua table iteration order.
+            r.change(topology(256))
+            player.command("server last")
+            player.moved()
+            assert player.where() == "last"
+            r.change(topology(257), valid=False)
+            r.change(topology(256, 65), valid=False)
+            assert player.where() == "last"
+            player.command("server lobby")
+            player.moved()
+            assert player.where() == "lobby"
+    print("ok: 64 bound listeners, 256 backend slots, high-slot transfers and rejected overflow")
+
+
 def check_limits(binary):
     with servers("lobby") as (_, ports):
         for limit in ("max_connections", "max_connections_per_address"):
@@ -592,6 +632,6 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=Path("rift"))
     exe = parser.parse_args().binary.resolve(strict=True)
     for check in (check_cli, check_examples, check_watch, check_health, check_queue, check_timing,
-                  check_world_deadlines, check_limits,
+                  check_world_deadlines, check_limits, check_topology,
                   check_forwarding, check_packets, check_buffers, check_drain):
         check(exe)

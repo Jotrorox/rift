@@ -1,0 +1,100 @@
+// The keeper's private session record already has a fresh random key per
+// launch. Derive a separate credential so reattaching controllers can
+// recognize the same child without placing a secret in the game directory.
+use bus
+use control
+use crypto.hkdf
+use crypto.storage
+use encoding.hex
+use hal.host.Errno
+use os.file
+use os.process
+use str
+
+static var KEEPER_BUS: [u8; ..255] = []
+static var KEEPER_ENDPOINTS: [u8; ..bus.ADDRESS_LIST] = []
+static var KEEPER_TLS: [u8; ..255] = []
+
+fn token_for(i: usize, seed: &[u8]) -> [u8; ..128] {
+    let mac = hkdf.hmac_sha256_2(seed, "rift/instance-login/v2/", &LIVE[i].name)
+    var suffix: [u8; 64] = [0; 64]
+    let _ = hex.encode(&mac, &mut suffix)
+    var token: [u8; ..128] = []
+    token.extend("ri2.")
+    token.extend(&LIVE[i].name)
+    token.push(b'.')
+    token.extend(&suffix)
+    token
+}
+
+fn withdraw_identity(i: usize) {
+    bus.revoke_login(i)
+    control.clear_report(i)
+}
+
+fn reconnect_identity(i: usize, seed: &[u8]) {
+    if bus.instance_enabled(i) && owns(i) && SERVERS[i].active && !SERVERS[i].stopping {
+        bus.issue_login(i, &token_for(i, seed))
+    }
+}
+
+fn server_var(key: &[u8], automatic: bool) -> bool {
+    match key {
+        "RIFT_SERVER_NAME" | "RIFT_SERVER_GROUP" | "RIFT_SERVER_PORT" => true,
+        "RIFT_BUS_ADDRESS" | "RIFT_BUS_ADDRESSES" | "RIFT_BUS_SERVER_NAME" | "RIFT_BUS_TOKEN" | "RIFT_BUS_CERT" => automatic,
+        _ => false,
+    }
+}
+
+// Only copy public certificate blocks. A combined PEM may also contain
+// the broker's private key or other deployment material.
+fn public_cert(path: &[u8]) -> Result<(), Errno> {
+    let source = bus.instance_cert()
+    if (file.stat(source)?).size > 1048576 { return Err(INVALID) }
+    var raw: [u8; >..] = []
+    let _ = file.read_to(source, &mut raw)?
+    var pem: [u8; >..] = []
+    var collecting = false
+    var lines = str.split(&raw, 10)
+    while let Some(line) = lines.next() {
+        let value = str.trim(line)
+        if str.eq(value, "-----BEGIN CERTIFICATE-----") { collecting = true }
+        if !collecting { continue }
+        if str.contains(value, "PRIVATE KEY") { return Err(INVALID) }
+        pem.extend(value)
+        pem.push(10)
+        if str.eq(value, "-----END CERTIFICATE-----") { collecting = false }
+    }
+    if pem.len() == 0 || collecting { return Err(INVALID) }
+    file.write_atomic_mode(path, &pem, 0x180)
+}
+
+fn prepare_identity(i: usize) -> Result<(), Errno> {
+    withdraw_identity(i)
+    if !bus.instance_enabled(i) { return Ok(()) }
+    let path = file_path(&SERVERS[i].workdir, "rift-bus.pem")?
+    public_cert(&path)
+}
+
+fn pass_identity(i: usize, cmd: &mut process.Command) -> Result<(), Errno> {
+    let kept = KEEPER_BUS.len() != 0
+    if !kept && !bus.instance_enabled(i) { return Ok(()) }
+    let token = if kept { token_for(i, &SECRET) } else {
+        let seed = match storage.generate_key() { Ok(k) => k, Err(_) => return Err(INVALID) }
+        token_for(i, &seed)
+    }
+    if !kept { bus.issue_login(i, &token) }
+    let path = file_path(&SERVERS[i].workdir, "rift-bus.pem")?
+    if kept {
+        process.env(cmd, "RIFT_BUS_ADDRESS", &KEEPER_BUS)
+        process.env(cmd, "RIFT_BUS_SERVER_NAME", &KEEPER_TLS)
+    } else {
+        process.env(cmd, "RIFT_BUS_ADDRESS", bus.instance_address())
+        process.env(cmd, "RIFT_BUS_SERVER_NAME", bus.instance_host())
+    }
+    let endpoints: &[u8] = if kept { &KEEPER_ENDPOINTS } else { bus.instance_addresses() }
+    if endpoints.len() != 0 { process.env(cmd, "RIFT_BUS_ADDRESSES", endpoints) }
+    process.env(cmd, "RIFT_BUS_CERT", &path)
+    process.env(cmd, "RIFT_BUS_TOKEN", &token)
+    Ok(())
+}

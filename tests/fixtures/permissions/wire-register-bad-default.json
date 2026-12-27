@@ -1,0 +1,14 @@
+{
+  "kind": "wire",
+  "name": "register-bad-default",
+  "type": "register_request",
+  "json": {
+    "permissions": [
+      {
+        "node": "x",
+        "default": "maybe"
+      }
+    ]
+  },
+  "error": true
+}

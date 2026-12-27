@@ -78,3 +78,14 @@ pub fn service_reason(v: json.Value, language: &[u8], out: &mut [u8; ..1024]) ->
     out.extend(data)
     available_reason(out, language)
 }
+
+// Bus components are authored text or a complete vanilla component.
+// Validate before dispatch so malformed input cannot fall back to a
+// literal JSON document on the player's screen.
+pub fn valid_component(value: &[u8]) -> bool {
+    if !str.starts_with(value, "json:") || value.len() > 32773 { return false }
+    let root = match json.parse(&value[5..value.len()], &mut NODES) { Ok(c) => c, Err(_) => return false }
+    if !valid_reason(root) { return false }
+    var rendered: [u8; >..] = []
+    render(&mut rendered, &CONFIGS[CURRENT], value, 777, "", false) && rendered.len() <= 32768
+}

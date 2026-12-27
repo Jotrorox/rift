@@ -1,0 +1,146 @@
+// Scheduling concerns new registrations only. Drain additionally retires
+// disposable games when their last lease has left. The host rechecks
+// ownership and policy on every retirement, including after a restart.
+use config
+use fmt
+use os.file
+use str
+
+pub const AVAILABLE: u8 = 0
+pub const CORDONED: u8 = 1
+pub const EVACUATING: u8 = 2
+pub const WARMING: u8 = 1
+pub const WARMED: u8 = 2
+pub const WARM_FAILED: u8 = 3
+
+static var SCHEDULE: u8 = AVAILABLE
+static var WARM: [u8; MAX] = [0; MAX]
+
+pub fn schedule() -> u8 { SCHEDULE }
+
+pub fn schedule_name(mode: u8) -> &[u8] {
+    if mode == EVACUATING { "draining" } else if mode == CORDONED { "cordoned" } else { "active" }
+}
+
+pub fn set_schedule(mode: u8) -> bool {
+    if mode > EVACUATING || CLOSING || STARTUP != 1 { return false }
+    let old = SCHEDULE
+    SCHEDULE = mode
+    if !persist(config.NONE, Change.Current) { SCHEDULE = old; return false }
+    true
+}
+
+pub fn disposable(i: usize) -> bool { i < MAX && LIVE[i].policy.storage == Storage.Disposable }
+
+pub fn persistent(i: usize) -> bool { i < MAX && LIVE[i].policy.storage == Storage.Persistent }
+
+pub fn reservation_mb(i: usize) -> usize { LIVE[i].reservation_mb }
+
+pub fn template_name(i: usize) -> &[u8] { &LIVE[i].recipe.name }
+
+pub fn service_owner(i: usize) -> &[u8] { &LIVE[i].place.owner }
+
+pub fn local_launch(i: usize) -> bool { i < MAX && LIVE[i].name.len() != 0 }
+
+pub fn on_peer(i: usize, peer: usize) -> bool { REMOTE[i].route == peer + 1 }
+
+pub fn drained() -> bool {
+    if SCHEDULE != EVACUATING { return false }
+    for i in 0..config.NBACKENDS {
+        if owns(i) && distributed(i) && disposable(i) && charged(i) { return false }
+    }
+    true
+}
+
+fn evacuating(i: usize) -> bool {
+    SCHEDULE == EVACUATING && distributed(i) && disposable(i) && !dev_mode(i)
+}
+
+fn drain_empty(i: usize) {
+    if !owns(i) || !evacuating(i) || !SERVERS[i].active || SERVERS[i].reservations != 0 ||
+        now_ms() < RECOVER_UNTIL[i] || OWNER == i || SERVERS[i].stopping || !may_remove(i) { return }
+    if persist(i, Change.Remove) { retire(i) }
+}
+
+fn prefetch(id: usize) {
+    let task = &mut FETCH[id]
+    if task.state == Fetch.Idle {
+        task.error = []
+        task.state = Fetch.Check
+    }
+    task.operator = true
+}
+
+// Prepare the same sources and versioned software as first launch. Reuse
+// in-flight downloads, pinned hashes and cache locks. Do not start a child
+// or create a copy of a persistent world while warming.
+pub fn warm(i: usize) -> bool {
+    if CLOSING || STARTUP != 1 || !local_launch(i) || LIVE[i].recipe.name.len() == 0 { return false }
+    let r = &LIVE[i].recipe
+    for k in 0..ASSETS.sources.len() {
+        if uses_assets(&ASSETS.sources[k].folder, r) { prefetch(k) }
+    }
+    let k = package_index(&r.name)
+    if k != config.NONE { prefetch(package_task(k)) }
+    for j in 0..config.NBACKENDS {
+        if local_launch(j) && config.equal(&LIVE[j].recipe.name, &r.name) { WARM[j] = WARMING }
+    }
+    true
+}
+
+fn regular_asset(name: &[u8], allow_dir: bool) -> bool {
+    match file.lstat(name) {
+        Ok(meta) => meta.kind == file.Kind.File || allow_dir && meta.kind == file.Kind.Dir,
+        Err(_) => false,
+    }
+}
+
+fn check_warm(i: usize) -> u8 {
+    let r = &LIVE[i].recipe
+    for k in 0..ASSETS.sources.len() {
+        if !uses_assets(&ASSETS.sources[k].folder, r) { continue }
+        if FETCH[k].state != Fetch.Idle { return WARMING }
+        if FETCH[k].error.len() != 0 { return WARM_FAILED }
+    }
+    let k = package_index(&r.name)
+    if k != config.NONE {
+        let task = &FETCH[package_task(k)]
+        if task.state != Fetch.Idle { return WARMING }
+        if task.error.len() != 0 { return WARM_FAILED }
+    }
+    if r.jar.len() != 0 && !regular_asset(&r.jar, false) { return WARM_FAILED }
+    if r.map.len() != 0 && !regular_asset(&r.map, true) { return WARM_FAILED }
+    var layers = str.split(&r.layers, 0)
+    while let Some(p) = layers.next() {
+        if p.len() != 0 && !regular_asset(p, true) { return WARM_FAILED }
+    }
+    var plugins = str.split(&r.plugins, 0)
+    while let Some(p) = plugins.next() {
+        if p.len() != 0 && !regular_asset(p, true) { return WARM_FAILED }
+    }
+    WARMED
+}
+
+pub fn warm_status(i: usize) -> u8 {
+    if WARM[i] == WARMING { WARM[i] = check_warm(i) }
+    WARM[i]
+}
+
+pub fn warm_name(code: u8) -> &[u8] {
+    match code {
+        WARMING => "warming",
+        WARMED => "ready",
+        WARM_FAILED => "failed",
+        _ => "idle",
+    }
+}
+
+fn instance_event(i: usize, event: &[u8]) {
+    let d = &LIVE[i]
+    var payload: [u8; >..] = []
+    fmt.push(&mut payload, "{{\"event\":\"{}\",\"name\":\"{}\",\"group\":\"{}\",\"node\":\"{}\",", event, &d.name, &group_name(i), &d.place.owner)
+    fmt.push(&mut payload, "\"storage\":\"{}\",\"address\":\"{}\",\"port\":{}}}", storage_name(d.policy.storage), &d.address, config.BACKENDS[i].addr.port)
+    config.emit_event("instances", &payload)
+}
+
+pub fn mobile(i: usize) -> bool { i < MAX && LIVE[i].place.mobile }

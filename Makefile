@@ -1,6 +1,6 @@
 # Command-line overrides: make GYR=/path/to/gyr PYTHON=python3.12
 PIN := $(shell cat gyr.version)
-PINNED_GYR := build/.gyr-$(PIN)/bin/gyr
+PINNED_GYR := $(shell ./scripts/bootstrap-gyr --path)
 GYR := $(PINNED_GYR)
 ifndef PYTHON
 PYTHON := $(shell for python in .venv/bin/python build/venv/bin/python python3 python3.15 python3.14 python3.13 python3.12 python3.11; do \
@@ -8,6 +8,9 @@ PYTHON := $(shell for python in .venv/bin/python build/venv/bin/python python3 p
     done; echo python3)
 endif
 HOST ?= native
+MUSL_HOSTS := linux-x86_64-musl linux-aarch64-musl
+GYR_HOST := $(if $(filter $(MUSL_HOSTS),$(HOST)),$(patsubst %-musl,%,$(HOST)),$(HOST))
+ZIG ?= zig
 OUT ?= .
 DIST ?= dist
 SUFFIX := $(if $(findstring windows,$(HOST)),.exe,)
@@ -15,13 +18,14 @@ RIFT := $(OUT)/rift$(SUFFIX)
 COMPONENT := $(OUT)/rift-component$(SUFFIX)
 DATABASE := $(OUT)/rift-database$(SUFFIX)
 SDK_OUT ?= $(abspath build/sdk)
+BACKEND_OUT ?= $(abspath sdk/backend/target)
 # Linux containers may disable io_uring. Use epoll for the distributed
 # programs and the test executor, including on native Linux builders.
 LINUX_WAKE ?= epoll
 WAKE := --wake $(LINUX_WAKE)
 STD := --std "$(abspath build/.rift-std/std)"
 NATIVE_WAKE := $(if $(filter Linux,$(shell uname -s)),$(WAKE))
-FLAGS := --locked $(STD) --host $(HOST) $(if $(filter native,$(HOST)),$(NATIVE_WAKE),$(if $(filter linux-%,$(HOST)),$(WAKE)))
+FLAGS := --locked $(STD) --host $(GYR_HOST) $(if $(filter native,$(HOST)),$(NATIVE_WAKE),$(if $(filter linux-%,$(HOST)),$(WAKE)))
 SOURCES := src tests components/src components/protocol/src database/src database/protocol/src
 SUITES ?= tests src
 
@@ -33,7 +37,7 @@ ifeq ($(GYR),$(PINNED_GYR))
 toolchain: $(PINNED_GYR)
 	./scripts/prepare-std "$(GYR)"
 
-$(PINNED_GYR): gyr.version scripts/bootstrap-gyr
+$(PINNED_GYR): gyr.version scripts/bootstrap-gyr scripts/gyr-compiler.patch
 	./scripts/bootstrap-gyr
 else
 toolchain:
@@ -41,6 +45,11 @@ toolchain:
 	./scripts/prepare-std "$(GYR)"
 endif
 
+ifneq (,$(filter $(MUSL_HOSTS),$(HOST)))
+proxy component database: toolchain
+	GYR="$(GYR)" STD="$(abspath build/.rift-std/std)" PYTHON="$(PYTHON)" ZIG="$(ZIG)" LINUX_WAKE="$(LINUX_WAKE)" \
+		./scripts/build-musl "$(GYR_HOST)" "$(OUT)" "$(if $(filter proxy,$@),rift,rift-$@)"
+else
 proxy: toolchain
 	mkdir -p "$(OUT)"
 	"$(GYR)" build --release $(FLAGS) -o "$(RIFT)" .
@@ -52,6 +61,7 @@ component: toolchain
 database: toolchain
 	mkdir -p "$(OUT)"
 	"$(GYR)" build --release $(FLAGS) -o "$(DATABASE)" database
+endif
 
 check: toolchain
 	"$(GYR)" check $(FLAGS) .
@@ -67,6 +77,14 @@ fmt-check: toolchain
 docs-check:
 	"$(PYTHON)" scripts/check-docs.py
 
+.PHONY: site site-check
+site-check: docs-check
+	npm ci --prefix site --ignore-scripts --no-audit --no-fund
+	npm --prefix site test
+
+site: site-check
+	npm --prefix site run build
+
 unit: toolchain
 	"$(GYR)" test --locked $(STD) --host native $(NATIVE_WAKE) $(SUITES)
 
@@ -81,7 +99,7 @@ quic: build
 
 test: unit wire
 
-dashboard: proxy
+dashboard: build
 	npm ci --prefix tests/dashboard --ignore-scripts --no-audit --no-fund
 	"$(PYTHON)" tests/dashboard.py --binary "$(RIFT)"
 
@@ -95,7 +113,7 @@ sdk: sdk-c sdk-go sdk-rust
 sdk-c: proxy component
 	$(MAKE) -C examples/plugins/c OUT="$(SDK_OUT)/c/upper.wasm"
 	"$(PYTHON)" tests/sdk_c.py --binary "$(RIFT)" --guest "$(SDK_OUT)/c/upper.wasm"
-	@set -e; for fixture in permissions servers bus profile deferred; do \
+	@set -e; for fixture in permissions servers bus profile deferred files; do \
 		./sdk/c/build.sh -o "$(SDK_OUT)/c/$$fixture.wasm" "tests/fixtures/guests/$$fixture.c"; \
 		case "$$fixture" in permissions) set -- --cluster;; servers) set -- --quic;; *) set --;; esac; \
 		"$(PYTHON)" "tests/component_$${fixture}.py" --binary "$(RIFT)" --guest "$(SDK_OUT)/c/$$fixture.wasm" "$$@"; \
@@ -110,6 +128,14 @@ sdk-rust: proxy component
 	$(MAKE) -C sdk/rust test
 	$(MAKE) -C examples/plugins/rust OUT="$(SDK_OUT)/rust/welcome.wasm"
 	"$(PYTHON)" tests/sdk_rust.py --binary "$(RIFT)" --guest "$(SDK_OUT)/rust/welcome.wasm"
+
+# Backend clients use their own Rust workspace, independent of the guest SDK.
+.PHONY: sdk-backend
+sdk-backend: build
+	cargo test --locked --manifest-path sdk/backend/Cargo.toml --target-dir "$(BACKEND_OUT)" --workspace
+	cargo build --locked --manifest-path sdk/backend/Cargo.toml --target-dir "$(BACKEND_OUT)" --workspace --lib --example backend
+	"$(PYTHON)" tests/permissions_backends.py --binary "$(RIFT)" --sdk "$(BACKEND_OUT)/debug"
+	cargo build --locked --manifest-path sdk/backend/Cargo.toml --target-dir "$(BACKEND_OUT)" --release -p rift-permissions-ffi
 
 integration: build
 	"$(PYTHON)" tests/pumpkin.py --binary "$(RIFT)"

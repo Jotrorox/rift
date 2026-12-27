@@ -9,7 +9,7 @@ import time
 
 from bus_gyr import (
     HOST, OK, ack, consumer, fetch, network, publish, read_frame, send_one,
-    subscribe, unpack_message,
+    service, subscribe, unpack_message,
 )
 from cluster_gyr import eventually
 from cluster_streams import converge, streams
@@ -18,7 +18,7 @@ from proxy import Backend, Player
 
 BODY = b"\x00R\xffT"
 ANSWER = b"\xff\x00OK"
-GRANTS = 'allow = {"bus.subscribe", "bus.request", "bus.stream-publish"}'
+GRANTS = 'allow = {"bus.subscribe", "bus.request", "bus.publish", "bus.stream-publish"}'
 
 
 def source(node, nodes, lobby, bootstrap):
@@ -105,6 +105,7 @@ async def local(nodes, lobby):
     cfg = source(node, nodes, lobby, False)
     node.check(cfg.replace(GRANTS, ""), False)
     node.check(cfg.replace(', "bus.request"', ""), False)
+    node.check(cfg.replace(', "bus.publish"', ""), False)
     node.check(cfg.replace(', "bus.stream-publish"', ""), False)
     node.check(cfg, True)
     node.start(cfg)
@@ -117,17 +118,23 @@ async def local(nodes, lobby):
             ("self", "handled by this component"), ("missing", "no stream matches"),
             ("ambiguous", "multiple streams"), ("limit", "exceeds stream limit"),
             ("oversized", "payload exceeds the component frame"),
+            ("network", "matching player import"),
         ):
             await command(player, action, error)
         await requests(node, player, node)
         await command(player, "put", "stored 1")
+        await command(player, "report", "reported 1")
+        async with node.client("RIFT_TEST_SERVICE") as user:
+            rooms = await service(user, "rift.network.servers", {})
+            assert rooms[0]["self_draining"] and rooms[0]["service_state"] == "ROUND", rooms
     finally:
         player.close()
     node.stop()
-    node.start(cfg)
+    node.start(cfg.replace('"bus.request"', '"bus.request", "players.get"'))
     await inspect_broker(node, 1)
     player = Player(node.game, "Tester", 767)
     try:
+        await command(player, "network", "Tester")
         await command(player, "put", "stored 2")
         await inspect_broker(node, 2)
     finally:
@@ -135,8 +142,10 @@ async def local(nodes, lobby):
 
 
 async def replicated(nodes, lobby):
-    for node in nodes:
-        node.start(source(node, nodes, lobby, True))
+    # Persistent plugin initialization reads the replicated store before
+    # binding administration. Start peers together so they can elect a leader.
+    await asyncio.gather(*(asyncio.to_thread(node.start, source(node, nodes, lobby, True))
+                           for node in nodes))
     leader = await converge(nodes)
     follower = next(n for n in nodes if n is not leader)
     player = Player(follower.game, "Tester", 767)

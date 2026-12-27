@@ -145,8 +145,10 @@ async def failover(nodes, leader):
 
     # Rejoin the lagging voter without a public listener. It must install
     # every stream plus the pending delivery, even if it missed the commands.
+    term = primary.command("cluster")["state"]["term"]
     leader.start(source(leader, nodes, False, listen=False))
-    await converge(nodes)
+    assert await converge(nodes) is primary
+    assert primary.command("cluster")["state"]["term"] == term
     await committed(nodes, consumers=1, pending=1, next=5)
     for node in nodes:
         state = streams(node)

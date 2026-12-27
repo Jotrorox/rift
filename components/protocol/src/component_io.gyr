@@ -15,7 +15,7 @@ pub const ACTIVATE: u8 = 10
 pub const WORK: u8 = 11
 pub const OUTCOME: u8 = 12
 pub const JOB_LIMIT: usize = 16384
-pub const SIGNATURE: &[u8] = "rift:component/3"
+pub const SIGNATURE: &[u8] = "rift:component/4"
 
 pub const CONTINUE: u8 = 0
 pub const DENY: u8 = 1
@@ -170,3 +170,19 @@ pub fn read(f: &Frame, r: &mut Reader) -> &[u8] {
 }
 
 pub fn done(f: &Frame, r: &Reader) -> bool { !r.bad && r.at == f.end }
+
+// Private key-value operations. The proxy derives the store identity
+// from the authenticated worker slot, never a guest-supplied path.
+pub const STORE_CALL: u8 = 35
+pub const STORE_GET: u8 = 1
+pub const STORE_SET: u8 = 2
+pub const STORE_DELETE: u8 = 3
+pub const STORE_INCREMENT: u8 = 4
+pub const STORE_LIST: u8 = 5
+
+// A worker may emit zero or more diagnostics before completing any request.
+pub const RELOAD: u8 = 13
+pub const LOGGED: u8 = 14
+pub const CLOCK: u8 = 37
+pub const OUTBOUND_HTTP: u8 = 38
+pub const LEASE: u8 = 39

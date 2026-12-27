@@ -8,19 +8,25 @@ use config
 use control
 use mem
 use os.sys
+use permissions
 use players
 use str
+use str.utf8
 use wire
 
 pub struct Remote {
     pub name: [u8; ..16], pub uuid: [u8; 16], pub backend: [u8; ..32],
     pub peer: usize, pub protocol: i32, pub ip: [u8; ..47], pub port: u16,
-    id: u64,
+    pub id: u64, pub locale: [u8; ..32], restriction: usize,
 }
 
-const EMPTY: Remote = Remote { name: [], uuid: [0; 16], backend: [], peer: 0, protocol: 0, ip: [], port: 0, id: 0 }
+const EMPTY: Remote = Remote { name: [], uuid: [0; 16], backend: [], peer: 0, protocol: 0, ip: [], port: 0, id: 0, locale: [], restriction: 0 }
 const MAX: usize = bus.PEERS * players.MAX
 static var REMOTE: [Remote; ..MAX] = []
+// Only private rows touch a key slot. Keeping the labels separate from
+// Remote avoids copying 256 bytes on each player lookup and count.
+static var LABELS: [[u8; ..256]; MAX] = [[]; MAX]
+static var PRIVATE_ROWS: usize = 0
 static var REMOTE_COUNTS: [usize; bus.PEERS] = [0; bus.PEERS]
 static var PLAYER_EPOCH: u64 = 0
 static var REMOTE_EPOCH: [u64; bus.PEERS] = [0; bus.PEERS]
@@ -31,9 +37,38 @@ fn start_directory() {
     PLAYER_EPOCH = bytes.get_u64be(&seed, 0).max(1)
 }
 
+// Accepted sockets, player hooks and admin records use the same number.
+// Keep it representable exactly by JSON clients. The compact epoch tag is
+// for diagnostics only. A peer action still checks the full 64-bit epoch.
+pub fn connection_id(sequence: u64) -> u64 {
+    let mask: u64 = (1 << 37) - 1
+    let counter = (sequence.max(1) - 1) % mask + 1
+    if LIVE.name.len() == 0 { return counter }
+    ((local_allocation() as u64) << 45) | ((PLAYER_EPOCH & 255) << 37) | counter
+}
+
+pub fn account_online(uuid: &[u8; 16]) -> bool {
+    for i in 0..REMOTE.len() { if equal_bytes(&REMOTE[i].uuid, uuid) { return true } }
+    false
+}
+
 pub fn count() -> usize { REMOTE.len() }
 pub fn remote(index: usize) -> Option<Remote> {
     if index < REMOTE.len() { Some(REMOTE[index]) } else { None }
+}
+
+pub fn restricted_rows() -> bool { PRIVATE_ROWS != 0 }
+
+pub fn remote_rule(row: &Remote) -> &[u8] {
+    if row.restriction == 0 { return "" }
+    &LABELS[row.restriction - 1]
+}
+
+pub fn remote_visible(row: &Remote, viewer: &[u8], server: &[u8]) -> bool {
+    if !access_ready() { return false }
+    if row.restriction == 0 { return true }
+    let key = remote_rule(row)
+    viewer.len() != 0 && key.len() != 0 && permissions.has(viewer, key, server)
 }
 
 pub fn remote_count(backend: &[u8]) -> usize {
@@ -64,6 +99,10 @@ fn lookup(target: &[u8]) -> Option<usize> {
     None
 }
 
+pub fn find_remote(name: &[u8]) -> Option<Remote> {
+    match lookup(name) { Some(i) => Some(REMOTE[i]), None => None }
+}
+
 pub fn has(name_or_uuid: &[u8]) -> bool { lookup(name_or_uuid).is_some() }
 
 fn encode_players(out: &mut mem.Buffer<u8>) -> bool {
@@ -81,6 +120,8 @@ fn encode_players(out: &mut mem.Buffer<u8>) -> bool {
         bus.put_string(&mut buf, &p.name)
         bus.put_string(&mut buf, &config.BACKENDS[p.backend].name)
         bus.put_string(&mut buf, &p.peer)
+        bus.put_string(&mut buf, &p.locale)
+        bus.write_listing(i, &mut buf)
     }
     mem.try_extend(out, &buf).is_ok()
 }
@@ -89,6 +130,7 @@ fn clear_players(peer: usize) {
     var i: usize = 0
     while i < REMOTE.len() {
         if REMOTE[i].peer != peer { i += 1; continue }
+        if REMOTE[i].restriction != 0 { PRIVATE_ROWS -= 1 }
         let last = REMOTE.pop().unwrap()
         if i < REMOTE.len() { REMOTE[i] = last }
     }
@@ -98,6 +140,7 @@ fn clear_players(peer: usize) {
 
 fn replace_players(peer: usize, body: &[u8]) -> Result<(), bytes.Error> {
     var rows: [Remote; >..] = []
+    var rules: [[u8; ..256]; >..] = []
     var r = bytes.reader(body)
     let epoch = r.read_u64be()?
     if epoch == 0 { return Err(bytes.Error.Tag) }
@@ -115,10 +158,25 @@ fn replace_players(peer: usize, body: &[u8]) -> Result<(), bytes.Error> {
         if row.id == 0 || name.len() == 0 || name.len() > 16 || backend.len() == 0 || backend.len() > 32 || ip.len() > 47 { return Err(bytes.Error.Length) }
         row.name.extend(name)
         row.backend.extend(backend)
+        let locale = bus.read_string(&mut r)?
+        if locale.len() > 32 || !utf8.valid(locale) { return Err(bytes.Error.Length) }
         row.ip.extend(ip)
+        row.locale.extend(locale)
+        let hidden = r.read_u8()?
+        if hidden > 1 { return Err(bytes.Error.Tag) }
+        if hidden == 1 {
+            let rule = bus.read_string(&mut r)?
+            if rule.len() > 256 || !utf8.valid(rule) { return Err(bytes.Error.Length) }
+            var label: [u8; ..256] = []
+            label.extend(rule)
+            rules.push(label)
+            row.restriction = peer * players.MAX + rules.len()
+        }
         rows.push(row)
     }
     clear_players(peer)
+    for i in 0..rules.len() { LABELS[peer * players.MAX + i] = rules[i] }
+    PRIVATE_ROWS += rules.len()
     for i in 0..rows.len() { REMOTE.push(rows[i]) }
     REMOTE_COUNTS[peer] = rows.len()
     service_epoch(peer, epoch)
@@ -139,8 +197,15 @@ pub fn action(verb: &[u8], target: &[u8], argument: &[u8]) -> bool {
         if argument.len() == 0 || argument.len() > 32800 { return false }
     } else if equal_bytes(verb, "message") || equal_bytes(verb, "kick") {
         if argument.len() > 2048 { return false }
-    } else if !equal_bytes(verb, "transfer") || argument.len() > 32 || argument.len() == 0 { return false }
+    } else if (!equal_bytes(verb, "transfer") && !equal_bytes(verb, "transfer.force")) || argument.len() > 32 || argument.len() == 0 { return false }
     let i = match lookup(target) { Some(x) => x, None => return false }
+    action_at(i, verb, argument)
+}
+
+// The caller has already selected a roster row. Avoid a second name
+// lookup and bind the action to the original connection and process.
+pub fn action_at(i: usize, verb: &[u8], argument: &[u8]) -> bool {
+    if i >= REMOTE.len() { return false }
     // Connection IDs restart at one after a process restart. Matching
     // both the process epoch and session prevents late actions on a relog.
     var key: [u8; 32] = [0; 32]
@@ -156,13 +221,23 @@ fn deliver_action(peer: usize, body: &[u8]) -> Result<bool, bytes.Error> {
     let key = bus.read_string(&mut r)?
     if bus.read_string(&mut r)?.len() != 0 { return Err(bytes.Error.Tag) }
     let data = r.rest()
+    if equal_bytes(verb, "fleet.move") { return Ok(queue_relocation(&LIVE.members[peer].name, data)) }
+    if equal_bytes(verb, "fleet.progress") { return Ok(receive_progress(peer, data)) }
+    if equal_bytes(verb, "backup.barrier") { return Ok(accept_barrier(LIVE.members[peer].id, data)) }
+    if equal_bytes(verb, "drain") { return Ok(receive_drain(peer, data)) }
     if equal_bytes(verb, "membership") { return Ok(receive_membership(peer, key, data)) }
     if equal_bytes(verb, "campaign") { return Ok(receive_handoff(peer, data)) }
     if equal_bytes(verb, "admission") { return Ok(stage_batch(LIVE.members[peer].id, data)) }
     if str.starts_with(verb, "config.") { return Ok(deployment_action(peer, verb, key, data)) }
+    if equal_bytes(verb, "template.sync") { return Ok(sync_template(peer, key, data)) }
+    if equal_bytes(verb, "template.result") { return Ok(template_result(peer, key, data)) }
+    if equal_bytes(verb, "state.write") { return Ok(stage_shared(LIVE.members[peer].id, key, data)) }
     if equal_bytes(verb, "propose") { return Ok(enqueue(key, data)) }
     if equal_bytes(verb, "lua.lease") { return Ok(stage_lease(LIVE.members[peer].id, key, data)) }
+    if equal_bytes(verb, "server.state") { return Ok(accept_report(peer, key, data)) }
+    if equal_bytes(verb, "server.report") { return Ok(serving_peer(peer) && bus.relayed_report(key, data)) }
     if equal_bytes(verb, "stream") { return Ok(forwarded_stream(LIVE.members[peer].id, key, data)) }
+    if equal_bytes(verb, "player.proof") { return Ok(bus.actor_reply(peer, key, data)) }
     if equal_bytes(verb, "stream.reply") { return Ok(bus.stream_response(LIVE.members[peer].id, key, data)) }
     if equal_bytes(verb, "broadcast") && key.len() == 0 && data.len() <= 2048 {
         let _ = players.broadcast(data)
@@ -174,11 +249,18 @@ fn deliver_action(peer: usize, body: &[u8]) -> Result<bool, bytes.Error> {
     for i in 0..16 { uuid[i] = key[16 + i] }
     let slot = match players.find(&auth.dashed(&uuid)) { Some(x) => x, None => return Ok(false) }
     if !players.SLOTS[slot].joined || players.SLOTS[slot].id != bytes.get_u64be(key, 8) { return Ok(false) }
+    if equal_bytes(verb, "player.actor") { return bus.confirm_actor(peer, slot, data) }
+    if equal_bytes(verb, "player.present") { return bus.receive_text(slot, data) }
+    if equal_bytes(verb, "player.move") { return bus.receive_move(slot, data) }
     if equal_bytes(verb, "message") { return Ok(players.send(slot, data)) }
     if equal_bytes(verb, "kick") { return Ok(players.kick(slot, data)) }
     if equal_bytes(verb, "disconnect") { return Ok(players.kick_packet(slot, data)) }
     if equal_bytes(verb, "packet") { return Ok(players.packet(slot, false, data)) }
     if equal_bytes(verb, "backend") { return Ok(players.packet(slot, true, data)) }
+    if equal_bytes(verb, "transfer.force") {
+        let back = match config.backend(data) { Some(x) => x, None => return Ok(false) }
+        return Ok(control.available(back) && players.command_transfer(slot, back))
+    }
     if equal_bytes(verb, "transfer") {
         let back = match config.backend(data) { Some(x) => x, None => return Ok(false) }
         return Ok(control.available(back) && players.move_to(slot, back))

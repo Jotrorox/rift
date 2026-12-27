@@ -2,10 +2,13 @@ package io.github.jotrorox.rift.network.client;
 
 import io.github.jotrorox.rift.network.NetworkPlayer;
 import io.github.jotrorox.rift.network.ServerInfo;
+import io.github.jotrorox.rift.network.ServerReport;
 import io.github.jotrorox.rift.network.ServerState;
 import io.github.jotrorox.rift.messaging.Json;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.UUID;
@@ -15,8 +18,14 @@ import java.util.function.Function;
  * The JSON of {@code rift.network} replies. Unknown members are ignored, so the proxy can add
  * some; a missing or mistyped one is an {@link IllegalArgumentException}.
  */
-final class Wire {
-    private Wire() {}
+public final class NetworkCodec {
+    private NetworkCodec() {}
+
+    /** A session ID is distinct from a player with a numeric user name. */
+    public static Json.Num session(long connectionId) {
+        if (connectionId < 1) throw new IllegalArgumentException("Expected a positive connection ID");
+        return Json.Num.of(connectionId);
+    }
 
     static Json.Obj object(Json json) {
         if (json instanceof Json.Obj object) {
@@ -25,7 +34,7 @@ final class Wire {
         throw new IllegalArgumentException("expected an object");
     }
 
-    private static <T> List<T> list(Json json, Function<Json, T> item) {
+    public static <T> List<T> list(Json json, Function<Json, T> item) {
         if (!(json instanceof Json.Arr array)) {
             throw new IllegalArgumentException("expected an array");
         }
@@ -72,8 +81,21 @@ final class Wire {
         throw new IllegalArgumentException("expected a boolean");
     }
 
-    static List<ServerInfo> servers(Json json) {
-        return list(json, Wire::server);
+    public static List<ServerInfo> servers(Json json) {
+        return list(json, NetworkCodec::server);
+    }
+
+    private static Map<String, String> properties(Json.Obj data) {
+        if (data.get("properties") == null || data.get("properties") instanceof Json.Null) return Map.of();
+        Map<String, String> values = new LinkedHashMap<>();
+        object(data.get("properties")).members().forEach((key, value) -> values.put(key, Json.text(value)));
+        return Map.copyOf(values);
+    }
+
+    static ServerReport report(Json json) {
+        Json.Obj data = object(json);
+        return new ServerReport(string(data, "server"), optionalString(data, "state"), properties(data),
+                bool(data.get("self_draining")), bool(data.get("draining")));
     }
 
     private static ServerInfo server(Json json) {
@@ -89,15 +111,18 @@ final class Wire {
                 string(object, "name"),
                 optionalString(object, "group"),
                 state,
+                optionalString(object, "service_state").filter(value -> !value.isEmpty()),
+                properties(object),
                 count(object, "players"),
-                limit == 0 ? OptionalInt.empty() : OptionalInt.of(limit));
+                limit == 0 ? OptionalInt.empty() : OptionalInt.of(limit),
+                bool(object.get("self_draining")), bool(object.get("operator_draining")));
     }
 
-    static List<NetworkPlayer> players(Json json) {
-        return list(json, Wire::player);
+    public static List<NetworkPlayer> players(Json json) {
+        return list(json, NetworkCodec::player);
     }
 
-    static Optional<NetworkPlayer> optionalPlayer(Json json) {
+    public static Optional<NetworkPlayer> optionalPlayer(Json json) {
         return json == null || json instanceof Json.Null ? Optional.empty() : Optional.of(player(json));
     }
 
@@ -108,7 +133,8 @@ final class Wire {
                 string(object, "name"),
                 string(object, "server"),
                 optionalString(object, "peer"), count(object, "protocol"),
-                bool(object.get("listed")), optionalString(object, "visible_to"));
+                bool(object.get("listed")), optionalString(object, "visible_to"),
+                Json.number(object.get("connection_id")), optionalString(object, "locale"));
     }
 
     static String hex(UUID uuid) {

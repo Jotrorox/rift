@@ -22,6 +22,16 @@
    Verify the [readiness probe](http.md#public-status), logins and moves
    before directing public traffic at a new instance.
 
+## Limit address retention
+
+Set `players = { record_ip = false }` in the top-level configuration
+on all serving peers to omit addresses from new [directory
+observations](database.md#player-directory). The next observation clears
+that account's saved address. The setting preserves names, activity and
+language preferences. Review retention of existing database copies,
+Raft logs and backups separately. Live connection details and diagnostic
+logs can still contain addresses.
+
 ## Set admission budgets
 
 The following settings are one starting point. Size them for your
@@ -48,20 +58,22 @@ login_rate_limit = { per_ip_per_second = 5, per_ip_burst = 10 },
 
 | Setting | Default | Details |
 | --- | --- | --- |
-| `max_connections` | 5,120 | Includes handshakes and status requests |
+| `max_connections` | 16,384 | Includes handshakes and status requests |
 | `max_connections_per_address` | 256 | IPv4 address or IPv6 /64, including players behind a shared gateway |
-| `max_players` | 5,120 | Local player reservations, including pending first logins |
+| `max_players` | 16,384 | Local player reservations, including pending first logins |
 | `handshake_timeout_ms` | 5,000 | Deadline for each handshake and login start read |
 | `connect_timeout_ms` | 5,000 | Backend connection and login deadlines |
 | `idle_timeout_ms` | 0 | Maximum idle time in play. Zero disables this deadline |
 | `buffer_size` | 32,768 | Starting receive buffer size, from 1,024 to 1,048,576 bytes |
 
-The three connection and player limits each accept 1–5,120. Each live
+The three connection and player limits each accept 1–16,384. Each live
 session may wait on two sockets. Rift stages up to 1,024 transfer logins
 concurrently and keeps 1,024 I/O operations available for other work.
 Additional transfers wait while the player's current server stays live.
 Allow enough open files for both sockets per player, temporary transfer
 connections, listeners, logs, and any local services.
+Use [`cluster.max_players`](clustering.md) to set a separate admission
+budget across several proxies. A process still enforces its own limits.
 
 Either rate limit can be a table or a boolean. Omitting it disables that bucket.
 Setting it to `true` uses the values shown for `rate_limit` above.

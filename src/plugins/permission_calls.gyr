@@ -13,13 +13,18 @@ const PERM_REMOVE_GROUP: u8 = 3
 const PERM_GROUPS: u8 = 4
 const PERM_LIST_GROUPS: u8 = 5
 const PERM_SET_META: u8 = 6
+const PERM_CHECK: u8 = 7
+const PERM_PROFILE: u8 = 8
+const PERM_MEMBER: u8 = 9
+const PERM_VISIBLE: u8 = 10
+const PERM_CONTEXT_SET: u8 = 11
 
-static var GROUP_CURSORS: [permissions.GroupCursor; MAX] = [permissions.GROUP_START; MAX]
+static var GROUP_CURSORS: [permissions.GroupCursor; MAX * 2] = [permissions.GROUP_START; MAX * 2]
 
 fn permission_call(i: usize, r: &mut ipc.Reader) -> bool {
-    if i >= MAX { return false }
     let f = &RX[i]
-    let op = ipc.byte(f, r)
+    let code = ipc.byte(f, r)
+    let op = if code == PERM_CONTEXT_SET { PERM_SET } else { code }
     var out: [u8; >..] = []
     if op == PERM_LIST_GROUPS {
         let resume = ipc.byte(f, r)
@@ -32,6 +37,23 @@ fn permission_call(i: usize, r: &mut ipc.Reader) -> bool {
         return reply(i, true, status, &out)
     }
     let target = ipc.read(f, r)
+    if op >= PERM_CHECK && op <= PERM_VISIBLE {
+        if !LIVE[i % MAX].luajit { return false }
+        let key = ipc.read(f, r)
+        let contexts = ipc.read(f, r)
+        if !ipc.done(f, r) || !utf8.valid(target) || !utf8.valid(key) || !utf8.valid(contexts) { return false }
+        let backend = match lookup(target) { Some(j) => server(players.SLOTS[j].backend), None => "" }
+        if op == PERM_MEMBER { return result(i, permissions.in_group(target, key, backend)) }
+        if op == PERM_VISIBLE {
+            let other = match lookup(key) { Some(j) => server(players.SLOTS[j].backend), None => return result(i, false) }
+            return result(i, lookup(target).is_some() && permissions.visible(target, backend, key, other))
+        }
+        let n = match permissions.component_query(target, key, backend, contexts, op == PERM_PROFILE, &mut out) {
+            Some(n) => n, None => return reply(i, false, 0, "invalid permission query"),
+        }
+        if out.len() > 32768 { return reply(i, false, 0, "permission profile exceeds 32 KiB") }
+        return reply(i, true, n, &out)
+    }
     if op == PERM_GROUPS {
         if !ipc.done(f, r) || !utf8.valid(target) { return false }
         let backend = match lookup(target) { Some(j) => server(players.SLOTS[j].backend), None => "" }
@@ -41,6 +63,7 @@ fn permission_call(i: usize, r: &mut ipc.Reader) -> bool {
         for j in 0..groups.len() { ipc.bytes(&mut TX[i], &groups[j]) }
         return !TX[i].bad
     }
+    if i >= MAX { return reply(i, false, 0, "permission edits require an active primary") }
     let method = match op {
         PERM_SET => "permissions.set",
         PERM_ADD_GROUP => "permissions.add-group",
@@ -67,10 +90,10 @@ fn permission_call(i: usize, r: &mut ipc.Reader) -> bool {
         _ => return false,
     }
     let value = if action == ComponentEdit.SetMeta { ipc.read(f, r) } else { "" }
-    let contexts = if op == PERM_SET_META { ipc.read(f, r) } else { "" }
-    let expiry = if op == PERM_ADD_GROUP || op == PERM_SET_META { ipc.read_wide(f, r) } else { 0 }
+    let contexts = if op == PERM_SET_META || code == PERM_CONTEXT_SET { ipc.read(f, r) } else { "" }
+    let expiry = if op == PERM_ADD_GROUP || op == PERM_SET_META || code == PERM_CONTEXT_SET { ipc.read_wide(f, r) } else { 0 }
     if !ipc.done(f, r) || !utf8.valid(target) || !utf8.valid(key) || !utf8.valid(value) || !utf8.valid(contexts) { return false }
-    if i >= COUNT || !available(i) || !control.READY || control.DRAINING {
+    if !available(i) || !control.READY || control.DRAINING {
         return reply(i, false, 0, "permission edits require an active component")
     }
     if !explicitly_granted(i, method) { return reply(i, false, 0, "permission import not granted") }

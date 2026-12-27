@@ -125,7 +125,7 @@ fn player_list(target: &[u8], count: bool, out: &mut [u8; >..]) -> bool {
     for i in 0..cluster.count() {
         if let Some(p) = cluster.remote(i) {
             if to != config.NONE && !str.eq_ignore_case(&p.backend, &config.BACKENDS[to].name) { continue }
-            if permissions.visible("", "", &p.name, &p.backend) && !include(p.name) { return false }
+            if cluster.remote_visible(&p, "", "") && !include(p.name) { return false }
         }
     }
     if count {
@@ -163,7 +163,7 @@ fn rift_servers(target: &[u8], out: &mut [u8; >..]) -> bool {
     for i in 0..cluster.count() {
         if let Some(p) = cluster.remote(i) {
             if let Some(k) = server(&p.backend) {
-                if permissions.visible("", "", &p.name, &p.backend) { counts[k] += 1 }
+                if cluster.remote_visible(&p, "", "") { counts[k] += 1 }
             }
         }
     }
@@ -179,7 +179,7 @@ fn rift_servers(target: &[u8], out: &mut [u8; >..]) -> bool {
             if !managed.running(i) { continue }
         } else if !control.HEALTHY[i] { continue }
         if !utf(&mut entries, &config.BACKENDS[i].name) || !utf(&mut entries, &name) { return false }
-        if !utf(&mut entries, if control.CORDON[i] { "draining" } else { "running" }) { return false }
+        if !utf(&mut entries, control.label(i)) { return false }
         put_int(&mut entries, counts[i])
         let maximum = policy.capacity(i)
         put_int(&mut entries, if maximum == 0 { managed.capacity(i) } else { maximum })

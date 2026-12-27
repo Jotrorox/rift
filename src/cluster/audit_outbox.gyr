@@ -1,0 +1,166 @@
+// Append-only journal in the member's locked Raft directory. The replicated
+// sequence is the read cursor. Recovery can discard a partial last write and
+// a completed page without maintaining a separate acknowledgement file.
+use bus
+use bytes
+use control
+use fmt
+use hal.timer
+use logger
+use math.crc32c
+use os.file
+use os.sys
+use str
+
+const AUDIT_PAGE: u64 = 256
+const AUDIT_FRAME: usize = 8 + 2 + AUDIT_BYTES + 4
+static var AUDIT_TAIL: u64 = 0
+static var AUDIT_FLOOR: u64 = 0
+static var AUDIT_READY: bool = false
+
+fn audit_path(page: u64) -> [u8; ..2100] {
+    var path: [u8; ..2100] = []
+    path.extend(&LIVE.store)
+    path.extend(fmt.text(n = 48, "/audit.outbox.{}", page).bytes())
+    path
+}
+
+fn trim_audit_page(path: &[u8], n: u64) -> bool {
+    var f = match file.open_with(path, sys.O_WRONLY, 0) { Ok(v) => v, Err(_) => return false }
+    let ok = file.truncate(&mut f, n).is_ok() && file.sync(&f).is_ok()
+    file.close(f).is_ok() && ok
+}
+
+fn discard_audit_page(page: u64) -> bool {
+    let path = audit_path(page)
+    match file.lstat(&path) {
+        Ok(info) => info.kind == file.Kind.File && file.remove(&path).is_ok(),
+        Err(e) => e.code == sys.ENOENT,
+    }
+}
+
+fn resume_audit() -> bool {
+    let through = AUDITED[local_allocation()]
+    AUDIT_FLOOR = through / AUDIT_PAGE
+    if AUDIT_FLOOR > 0 && !discard_audit_page(AUDIT_FLOOR - 1) { return false }
+    var page = AUDIT_FLOOR
+    AUDIT_TAIL = through
+    loop {
+        let path = audit_path(page)
+        let info = match file.lstat(&path) {
+            Ok(v) => v,
+            Err(e) => return e.code == sys.ENOENT,
+        }
+        if info.kind != file.Kind.File || info.size > AUDIT_PAGE * AUDIT_FRAME as u64 { return false }
+        let count = info.size / AUDIT_FRAME as u64
+        let complete = count * AUDIT_FRAME as u64
+        if complete != info.size && !trim_audit_page(&path, complete) { return false }
+        AUDIT_TAIL = through.max(page * AUDIT_PAGE + count)
+        if count < AUDIT_PAGE { return true }
+        page += 1
+    }
+}
+
+fn append_audit(line: &[u8]) -> bool {
+    let path = audit_path(AUDIT_TAIL / AUDIT_PAGE)
+    let offset = AUDIT_TAIL % AUDIT_PAGE * AUDIT_FRAME as u64
+    let exists = match file.lstat(&path) {
+        Ok(info) => {
+            if info.kind != file.Kind.File || info.size > offset { return false }
+            true
+        }
+        Err(e) => { if e.code != sys.ENOENT { return false }; false }
+    }
+    var row: [u8; AUDIT_FRAME] = [0; AUDIT_FRAME]
+    bytes.set_u64be(&mut row, 0, AUDIT_TAIL + 1)
+    bytes.set_u16be(&mut row, 8, line.len() as u16)
+    for i, b in line { row[i + 10] = b }
+    let check = crc32c.of(&row[0..AUDIT_FRAME - 4])
+    bytes.set_u32be(&mut row, AUDIT_FRAME - 4, check)
+    let create = if exists { 0 } else { sys.O_CREAT | sys.O_EXCL }
+    var f = match file.open_with(&path, sys.O_WRONLY | sys.O_APPEND | create, 0x180) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let size = file.size(&f).unwrap_or(0xffffffffffffffff)
+    // An installed snapshot may cover an acknowledged prefix of this page.
+    let ready = size == offset || size < offset && AUDITED[local_allocation()] == AUDIT_TAIL &&
+        file.truncate(&mut f, offset).is_ok()
+    let written = ready && file.write(&mut f, &row).is_ok() && file.sync_data(&f).is_ok()
+    file.close(f).is_ok() && written && (exists || sync_directory(&LIVE.store))
+}
+
+pub fn enqueue_audit(line: &[u8]) -> bool {
+    if !persistent() { return true }
+    let record = str.trim(line)
+    if !AUDIT_READY || AUDIT_TAIL >= AUDIT_MAX_ID || record.len() > AUDIT_BYTES ||
+        !audit_matches(record, "") { return false }
+    if !append_audit(record) { AUDIT_READY = false; return false }
+    AUDIT_TAIL += 1
+    true
+}
+
+fn read_audit_batch(f: &file.File, first: u64, count: usize, out: &mut [u8; >..]) -> bool {
+    var row: [u8; AUDIT_FRAME] = [0; AUDIT_FRAME]
+    for i in 0..count {
+        let id = first + i as u64
+        let offset = (id - 1) % AUDIT_PAGE * AUDIT_FRAME as u64
+        if file.read_exact_at(f, &mut row, offset).is_err() || bytes.get_u64be(&row, 0) != id ||
+            bytes.get_u32be(&row, AUDIT_FRAME - 4) != crc32c.of(&row[0..AUDIT_FRAME - 4]) { return false }
+        let n = bytes.get_u16be(&row, 8) as usize
+        if n > AUDIT_BYTES || !audit_matches(&row[10..10 + n], "") { return false }
+        bus.put_string(out, &row[10..10 + n])
+    }
+    true
+}
+
+fn next_audit_batch(serial: usize, through: u64, out: &mut [u8; >..]) -> bool {
+    let room = AUDIT_PAGE - through % AUDIT_PAGE
+    let count = (AUDIT_TAIL - through).min(room).min(AUDIT_BATCH as u64)
+    out.push(RECORD_AUDIT)
+    out.push(serial as u8)
+    put_number(out, through + 1)
+    out.push(count as u8)
+    let path = audit_path(through / AUDIT_PAGE)
+    let info = match file.lstat(&path) { Ok(v) => v, Err(_) => return false }
+    if info.kind != file.Kind.File { return false }
+    let f = match file.open(&path) { Ok(v) => v, Err(_) => return false }
+    let valid = read_audit_batch(&f, through + 1, count as usize, out)
+    file.close(f).is_ok() && valid
+}
+
+#[pool(1)]
+async fn audit_worker() {
+    var batch: [u8; >..<] = []
+    var reported = false
+    while !control.CLOSING && !retired(LIVE.id) {
+        if !AUDIT_READY {
+            if !reported { logger.error("cannot replay audit outbox, check cluster storage"); reported = true }
+            await timer.after(1.s())
+            AUDIT_READY = resume_audit()
+            continue
+        }
+        let serial = local_allocation()
+        let through = AUDITED[serial]
+        if AUDIT_FLOOR < through / AUDIT_PAGE {
+            if !discard_audit_page(AUDIT_FLOOR) { AUDIT_READY = false; continue }
+            AUDIT_FLOOR += 1
+        }
+        if AUDIT_TAIL < through { AUDIT_READY = resume_audit(); continue }
+        if serial == 0 || AUDIT_TAIL == through || !recent_quorum() {
+            await timer.after(10.ms())
+            continue
+        }
+        batch.clear()
+        if !next_audit_batch(serial, through, &mut batch) { AUDIT_READY = false; continue }
+        reported = false
+        // Retry from the committed cursor. A new batch may overlap a
+        // previous one that committed after the response timed out.
+        if (await write_data(&batch)).status != ACCEPTED_WRITE { await timer.after(100.ms()) }
+    }
+}
+
+fn start_audit() {
+    AUDIT_READY = resume_audit()
+    if (spawn audit_worker()).is_err() { fatal("cannot start operator audit replication") }
+}

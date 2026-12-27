@@ -63,9 +63,9 @@ relying on membership for public traffic.
 
 | Setting | Default | Range |
 | --- | --- | --- |
-| `capacity[name]` | Unlimited for regular backends | 1–8,192 per backend or per group instance |
+| `capacity[name]` | Unlimited for regular backends | 1–16,384 per backend or per group instance |
 | `timeout_ms` | 300,000 | 100–86,400,000 |
-| `max_waiting` | 1,024 | 1–8,192 per destination |
+| `max_waiting` | 1,024 | 1–16,384 per destination |
 
 You can also set `capacity` on a backend table alongside its address.
 The queue mapping takes precedence. Service group members share one
@@ -80,8 +80,11 @@ Enable `cluster.queues` and configure storage on every member for a
 coordinated queue. Keep backend names and capacities consistent across
 members. The leader records reservations and order through Raft.
 During a loss of quorum, new coordinated reservations wait or fail.
-An abrupt outage can leave seats reserved until that proxy returns.
-See [cluster recovery](clustering.md) for the ownership rules.
+If a proxy disappears, the leader releases its reservations and waiting
+tickets after `cluster.peer_timeout_ms`. A restart can release them sooner.
+See [failure detection and fencing](clustering.md#failure-detection-and-fencing)
+for how the cluster prevents two proxies from using the same seat.
+The [network login limit](clustering.md#login-identities) applies separately.
 
 Use `rift admin status` or the [metrics endpoint](monitoring.md) to
 inspect `rift_players_queued`, `rift_backend_waiting`,

@@ -138,8 +138,8 @@ fill. In this example the first four slots have these permanent owners.
 
 Use distinct peer names and literal private or loopback IPs. Write IPv6
 addresses without brackets. Each endpoint must be unique. A group can span
-up to nine hosts. If you set `scaling.max_instances`, allow at least one
-slot per host. The total limit of 64 backends includes unregistered slots.
+up to 31 hosts. If you set `scaling.max_instances`, allow at least one
+slot per host. The total limit of 256 backends includes unregistered slots.
 Keep the group name, effective slot layout, placement, balance and scaling
 or initial instance settings identical across peers. A different layout or policy
 produces `not_exported` for that group. Use [the same queue configuration
@@ -183,7 +183,7 @@ owner's cooldown as well as startup. Size `wait_timeout_ms` accordingly.
 Hosts can briefly disagree on how many spare instances are needed after
 a disconnect. They reconcile as status reports arrive. Each slot has a
 single owner throughout. Other hosts can accept new players during an
-outage, but an existing world stays on its original host.
+outage. Scaling replaces lost disposable capacity on healthy hosts. Persistent groups avoid automatic scale-down while an owner is unreachable. An existing persistent world stays on its original host until you explicitly move or restore it.
 
 For manual membership replace `scaling` with `instances = 0` or the desired
 initial count. A controller can then register games with `create`.
@@ -191,7 +191,7 @@ initial count. A controller can then register games with `create`.
 ### Limit allocations on an owner
 
 Set either or both limits in `cluster.services.capacity` on each game host.
-`max_instances` allows 1 through 64 local allocations and `memory_mb` sets
+`max_instances` allows 1 through 256 local allocations and `memory_mb` sets
 the total reservation in MiB. An omitted limit is uncapped. The example
 above reserves 1536 MiB per game, leaving space for two games per host.
 
@@ -223,7 +223,7 @@ limit in the response means no cap was configured.
 | --- | --- |
 | `exports` | A dense list of unique, case-sensitive names from this host's `managed_servers`. Every authenticated member may request these games. Other games stay private. |
 | `owners` | Maps an existing plain backend name to a configured peer name. Each name has one owner. Use `hosts` inside a service group for its generated members. |
-| `groups` | Maps each group hosted here to a table with an optional dense `controllers` list of unique remote peer names. Omit this setting on a proxy with no local group slots. |
+| `groups` | Maps each hosted group or mobile named server to a table with an optional dense `controllers` list of unique remote peer names. Omit this setting on a proxy with no local group slots. |
 | `capacity` | Optional [host-wide budget](#limit-allocations-on-an-owner) with `max_instances` and `memory_mb`. |
 | `wait_timeout_ms` | The requesting proxy's maximum wait for readiness after reserving capacity. Defaults to 120000 ms. Accepts 1 through 86400000. Leave room for the owner's startup timeout and a refresh. |
 
@@ -239,7 +239,7 @@ Wildcard and public addresses are rejected.
 
 Restart the affected instance to change service membership or wait settings.
 A failed reload leaves active reservations and the previous configuration
-intact. Service maps are local to each peer. No Raft store is required.
+intact. Normal service admission and lifecycle control use the peer links alone. Moving a world also requires Raft storage for a durable ownership decision.
 
 ## Admission and recovery
 
@@ -311,6 +311,8 @@ rift admin stop arena-2
 rift admin remove arena-2
 rift admin group stop arena bravo
 rift admin group start arena bravo
+rift admin group mode arena dev
+rift admin group mode arena active
 ```
 
 Omit the peer from `create` to choose a host automatically. Omit it from
@@ -327,7 +329,159 @@ can cancel a queued request (`cancelled`) or leave a sent request with
 an `unknown` outcome. Each host acts independently. Check actual state on
 each owner before retrying. Rift never replays a lost operation.
 
-Use `logs`, `console`, `backup` and `restore` on the owner. Named servers
-outside a distributed group also require owner-local lifecycle commands.
-Process arguments, paths, environment variables, console commands and
-backup contents stay on the owner.
+Use `logs` and `console` on the owner. The [backup interface](backups.md)
+can also operate on controlled peers. Operators may perform local lifecycle
+actions on the owner even when no other peer has a controller grant.
+
+## Maintain a game host
+
+Use an operator with the `servers` grant on a controller. A host-wide
+schedule change requires control over every distributed game hosted there.
+The owner checks the grant again on arrival.
+
+```sh
+rift admin nodes
+rift admin warm
+rift admin warm arena-template
+rift admin node cordon bravo
+rift admin node drain bravo
+rift admin node uncordon bravo
+rift admin node plan --spread 10
+```
+
+- `warm` queues the same Git and game software cache checks used at launch,
+  once per template on each reachable host. Supply a template name to
+  limit the action. Existing game directories are left alone. Check each
+  host's `templates` in `nodes` for `queued`, `warming`, `ready` or a failure.
+- `cordon` blocks new registrations and incoming moves. Existing games still
+  accept players. `drain` also stops admission to disposable games and
+  removes them when the last player and pending reservation leave.
+  Development groups are left alone. Persistent games remain available.
+  Wait for `drained` before maintenance. `uncordon` permits placements again.
+  Check `schedule_result` for the latest request on this controller. A
+  disconnect can leave the result `unknown`. Verify the live schedule when
+  the host reconnects.
+- `node plan` simulates moves against configured memory reservations and
+  host budgets. It lists up to 20 suggestions, with commands and the number
+  of players to drain first. The default spread is 20 percentage points.
+  Hosts without a memory budget or a fresh report are listed in `notes`.
+  The plan makes no changes. Each actual move checks capacity again.
+
+The HTTP resources `GET /api/nodes` and `GET /api/nodes/plan` return the
+same reports. Use `POST /api/command` for the commands above. Service
+schedules survive restarts with a registration file or database.
+
+## Move a game
+
+Enable [durable cluster state](clustering.md#enable-durable-state) and keep
+a majority available. Use a controller granted on both game hosts. Each
+candidate supplies its own trusted launch definition. The template name,
+storage policy and file layout must be compatible. Use `{name}` in group
+directories and keep `{port}` in command arguments or environment values
+only. A directory keyed by port cannot move.
+
+```sh
+rift admin drain arena-3 on
+rift admin servers
+rift admin move arena-3 charlie
+rift admin nodes
+rift admin drain arena-3 off
+```
+
+Wait for reservations and players to reach zero before requesting the move.
+The destination must be reachable, schedulable and able to allocate the
+instance. A group move exchanges the game's configured endpoint with an
+unregistered slot on the destination. Rift prefers the same port when
+available. Group and member names remain unchanged.
+
+The command acknowledges the request. Watch `migration` in `nodes` or
+`move` in the server record. During a move the group stops scaling, and
+the owner refuses starts and new reservations for the moving member. The
+owner stops the child before transferring its directory through the
+authenticated link. The receiver verifies content hashes, builds a staging
+directory and binds the restored files to the new endpoint. Both peers
+keep launch authority fenced until the placement commits through Raft.
+The destination then starts the game if it was previously running.
+
+Use `rift admin move arena-3 --cancel` on the initiating controller before
+the committing phase to cancel. A cancelled or failed transfer restores
+the old owner's launch intent. A retry to the same host reuses matching
+verified chunks in the sibling `.rift-move-NAME` cache. For a transfer
+between peers, `total_bytes` and `total_files` come from an inspection of
+the stopped world. Add `copied` and `reused_bytes` to see the progress.
+`reused_files` counts whole files recovered from verified chunks.
+If the transfer fails, check `error` before retrying. The cluster serializes moves and
+retains committed placements across restarts without editing Lua. Preserve
+the original topology in the configuration on every peer.
+
+With `--keep-source`, the original files remain after success. Otherwise
+Rift retires only an offline source with a matching ownership marker and
+a directory basename equal to the game name. Check `source_cleanup` after
+commit. It changes from `unconfirmed` to `removed` or `retained` when the
+old owner reports the outcome. A retained directory has a `cleanup_error`.
+A deliberate `--keep-source` reports `kept`. Inspect retained directories
+before deleting any data yourself. Keepers and their private control
+directories stay on their original host.
+
+### Named games
+
+Declare the following topology on all participants. The first entry
+must match the configured backend. Each subsequent entry is a permitted
+destination on the same game port. In this example the controller is
+`alpha` and the game can run on `bravo` or `charlie`.
+
+```lua
+backends = { survival = "10.20.0.12:25566" },
+managed_servers = {
+    survival = {
+        hosts = {
+            { peer = "bravo", address = "10.20.0.12" },
+            { peer = "charlie", address = "10.20.0.13" },
+        },
+        directory = "servers/survival",
+        command = { "java", "-Xmx2G", "-jar", "server.jar", "nogui" },
+        reservation_mb = 2560,
+    },
+},
+```
+
+On the ingress-only proxy omit `directory`, `command` and `reservation_mb`,
+leaving the `hosts` array. Put `services = {}` inside its cluster settings.
+On both game hosts put this block in the cluster settings instead.
+
+```lua
+services = {
+    groups = { survival = { controllers = { "alpha" } } },
+},
+```
+
+Do not repeat a mobile game in `exports` or `owners`. With the game empty
+use `rift admin move survival charlie`. The destination checks that its
+configured port is free. In `servers`, `owner` gives the current host and
+`configured_node` gives the original home. Existing plain exports stay
+pinned to their owner.
+
+### Recover a lost host
+
+First fence the old host so it cannot serve a second copy, and confirm the
+cluster still has quorum. Keep the old host in the topology. Use one of
+these explicit recovery actions.
+
+```sh
+rift admin restore arena-3 latest --node charlie
+rift admin restore arena-3 s3 latest --node charlie
+rift admin restore arena-3 latest --from-here --node charlie
+rift admin move arena-3 charlie --no-copy
+```
+
+The first two commands use the destination's local or S3 repository.
+Replace `latest` with a snapshot ID to select an older version. With
+`--from-here` the controller reads its repository and transfers the
+restored tree. For `--no-copy` first restore a complete folder at the
+configured destination path yourself. Rift validates the directory and
+any ownership record before adopting it. Lost-host recovery leaves the old
+files untouched. A returning owner applies the committed placement before
+launching games. If a detached keeper still owns the former world, the
+returning proxy authenticates the keeper against its previous local
+endpoint and stops the child. Verify the replacement world and start it
+if necessary.

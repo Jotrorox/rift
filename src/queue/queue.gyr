@@ -1,6 +1,7 @@
 // Transfers wait in the player's current world. Every path to a backend,
 // including a first login and an operator move, acquires capacity before
 // opening its socket. A failed transfer releases the pending reservation.
+use bus
 use config
 use cluster
 use control
@@ -190,6 +191,7 @@ fn dispatch() {
 pub async fn run() {
     while !control.DRAINING {
         permissions.tick()
+        bus.flush_permissions()
         if QUEUED != 0 { dispatch() }
         await timer.after(250.ms())
     }

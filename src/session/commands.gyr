@@ -1,4 +1,7 @@
+use bus
+use cluster
 use config
+use control
 use exec.full.with_timeout
 use fmt
 use link
@@ -44,7 +47,7 @@ async fn kick(p: &Player, c: &mut Link, key: &[u8], s: &[u8]) {
 fn tell(p: &Player, c: &mut Link, key: &[u8], s: &[u8]) -> Result<(), Fault> {
     var packet: [u8; >..] = []
     wire.put_varint(&mut packet, p.ids.system_chat)
-    let n = utf8.valid_up_to(&s[0..s.len().min(32767)])
+    let n = utf8.valid_up_to(&s[0..s.len().min(if str.starts_with(s, "json:") { 32773 } else { 32767 })])
     component(p, &mut packet, key, &s[0..n], p.protocol >= 765)
     if p.protocol < 759 {
         packet.push(1)    // legacy system message
@@ -91,7 +94,77 @@ fn wait_line(p: &Player, c: &mut Link, name: &[u8]) -> Result<(), Fault> {
     tell(p, c, "", line.bytes())
 }
 
-enum Command { Pass, Handled, Move(usize) }
+enum Command { Pass, Handled, Reattach, Move(usize) }
+
+struct Recipient {
+    slot: usize,
+    name: [u8; ..16],
+    server: [u8; ..32],
+    protocol: i32,
+}
+
+fn recipient(p: &Player, name: &[u8]) -> Option<Recipient> {
+    if name.len() == 0 || name.len() > 16 { return None }
+    let who = if let Some(i) = players.find(name) {
+        let local = &players.SLOTS[i]
+        if !local.joined || local.backend >= config.NBACKENDS { return None }
+        Recipient { slot: i, name: local.name, server: config.BACKENDS[local.backend].name, protocol: local.protocol }
+    } else {
+        let other = match cluster.find_remote(name) { Some(other) => other, None => return None }
+        Recipient { slot: config.NONE, name: other.name, server: other.backend, protocol: other.protocol }
+    }
+    let current = &config.BACKENDS[players.SLOTS[p.slot].backend].name
+    if !permissions.visible(&p.name, current, &who.name, &who.server) { return None }
+    Some(who)
+}
+
+// All rejection messages about a target follow visibility checks. The final
+// receiver repeats availability, version, capacity and transfer-hook checks.
+fn send_player(p: &Player, c: &mut Link, server: &[u8], name: &[u8]) -> Result<(), Fault> {
+    let who = match recipient(p, name) {
+        Some(who) => who,
+        None => {
+            let msg = fmt.text(n = 1100, "Player {} is not online.", name)
+            return tell(p, c, "", msg.bytes())
+        }
+    }
+    let to = target(server).unwrap_or(config.NONE)
+    if str.eq_ignore_case(server, &who.server) {
+        let msg = fmt.text(n = 128, "{} is already on {}.", &who.name, &who.server)
+        return tell(p, c, "", msg.bytes())
+    }
+    var available = control.available(to) && control.available(managed.group_base(to)) && managed.routable(to)
+    if available {
+        let version = policy.CURRENT.versions[to]
+        if version != 0 && !translate.accepts(policy.clients(to), who.protocol, version) { available = false }
+    }
+    if !available {
+        let msg = fmt.text(n = 1100, "Cannot send {} to {}. The server is unavailable.", &who.name, server)
+        return tell(p, c, "", msg.bytes())
+    }
+    let dest = &config.BACKENDS[to].name
+    let ok = if who.slot == config.NONE {
+        cluster.action("transfer.force", &who.name, dest)
+    } else {
+        players.command_transfer(who.slot, to)
+    }
+    let message = if ok { fmt.text(n = 128, "Sending {} to {}.", &who.name, dest) } else { fmt.text(n = 128, "Could not send {} to {}.", &who.name, dest) }
+    tell(p, c, "", message.bytes())
+}
+
+fn server_command(p: &Player, c: &mut Link, args: &[u8]) -> Result<Command, Fault> {
+    var words = str.fields(args)
+    let server = words.next().unwrap_or("")
+    let name = words.next()
+    if !network.server_command(p.slot, name.is_some()) {
+        tell(p, c, "command.denied", "You do not have permission to use this command.")?
+    } else if let Some(player) = name {
+        if words.next().is_some() { tell(p, c, "", "Use /server <server> <player>.")? } else { send_player(p, c, server, player)? }
+    } else if let Some(to) = target(server) {
+        return Ok(Command.Move(to))
+    } else { servers(p, c)? }
+    Ok(Command.Handled)
+}
 
 fn builtin(p: &Player, c: &mut Link, s: &[u8]) -> Result<Command, Fault> {
     let line = str.trim(s)
@@ -100,8 +173,7 @@ fn builtin(p: &Player, c: &mut Link, s: &[u8]) -> Result<Command, Fault> {
     let args = str.trim(&line[cut..line.len()])
     let current = players.SLOTS[p.slot].backend
     if str.eq_ignore_case(name, "server") {
-        if let Some(to) = target(args) { return Ok(Command.Move(to)) }
-        servers(p, c)?
+        return server_command(p, c, args)
     } else if str.eq_ignore_case(name, "hub") || str.eq_ignore_case(name, "lobby") {
         var to = policy.hub()
         if to == config.NONE { to = config.route(p.listener, &p.host).unwrap_or(config.NONE) }
@@ -117,16 +189,19 @@ fn builtin(p: &Player, c: &mut Link, s: &[u8]) -> Result<Command, Fault> {
     Ok(Command.Handled)
 }
 
-async fn handle(p: &Player, c: &mut Link, command: bool, line: &[u8]) -> Result<Command, Fault> {
-    if command {
+async fn handle(p: &Player, c: &mut Link, command: bool, signed: bool, line: &[u8]) -> Result<Command, Fault> {
+    // Rift advertises unsigned arguments. A command carrying argument
+    // signatures belongs to the backend and can only be moderated.
+    var kind = if command { script.Ask.BackendCommand } else { script.Ask.Chat }
+    if command && !signed {
         let decision = builtin(p, c, line)?
         match decision {
             Command.Pass => {}
             _ => return Ok(decision),
         }
-        if !config.ON_COMMAND { return Ok(Command.Pass) }
-    } else if !config.ON_CHAT { return Ok(Command.Pass) }
-    let kind = if command { script.Ask.Command } else { script.Ask.Chat }
+        if config.ON_COMMAND { kind = script.Ask.Command }
+    }
+    if kind != script.Ask.Command && !config.ON_CHAT { return Ok(Command.Pass) }
     let a = await script.hook(kind, p.slot, players.SLOTS[p.slot].backend, line)
     if a.failed {
         tell(p, c, "command.failed", "The proxy could not run that command.")?
@@ -150,7 +225,8 @@ fn actions(p: &Player, c: &mut Link, b: &mut Link, t: &mut translate.Route) -> R
                 disconnect(p, c, "", &data)?
                 return Ok(Flow.Close)
             }
-            players.Action.Move(to) => return Ok(Flow.Move(to)),
+            players.Action.Move(to) => return Ok(Flow.Move(to, false)),
+            players.Action.CommandTransfer(to) => return Ok(Flow.Move(to, true)),
             players.Action.ToClient => link.queue(c, &data)?,
             players.Action.ToBackend(at) => {
                 if at == players.SLOTS[p.slot].backend { translate.queue(t, b, &data, false, translate.PLAY)? }
@@ -160,7 +236,10 @@ fn actions(p: &Player, c: &mut Link, b: &mut Link, t: &mut translate.Route) -> R
                 link.queue(c, &data)?
                 return Ok(Flow.Close)
             }
-            players.Action.Refresh => if p.playing { presentation.refresh(p.slot, c, false)? },
+            players.Action.Refresh => {
+                bus.visibility(p.slot)
+                if p.playing { presentation.refresh(p.slot, c, false)? }
+            }
         }
     }
     Ok(Flow.Continue)
