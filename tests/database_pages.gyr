@@ -1,0 +1,48 @@
+use database_io as db
+use database_io.{Op, Component, Job}
+use str
+
+#[test]
+fn history_worker_checks_dense_32_bit_slot_numbers() {
+    // Record keys are the first four bytes of the base64 data. The
+    // controller verifies the record and CRC after the worker checks order.
+    assert(db.record_index("AAAA").is_none())
+    assert(db.record_index("AAAAAA==") == Some(0))
+    assert(db.record_index("AAEAAA==") == Some(65536))
+    assert(db.record_index("AD///w==") == Some(db.CAPACITY - 1))
+    assert(db.record_index("AEAAAA==").is_none())
+    assert(db.key(Component.History, "AD///w==") == Some(4194307))
+    var out: [u8; >..] = []
+    assert(db.append_row(&mut out, "AAAAAA==", 4, 0))
+    assert(!db.append_row(&mut out, "AAAAAQ==", 4, 1))
+    assert(!db.append_row(&mut out, "AAAAAg==", 5, 1))
+    assert(db.append_row(&mut out, "AAAAAQ==", 5, 1))
+    assert(str.eq(&out, "AAAAAA==\nAAAAAQ=="))
+}
+
+#[test]
+fn directory_paging_requires_a_valid_cursor_and_write_access_for_import() {
+    assert(db.page_start("") == Some(0))
+    assert(db.page_start("4096") == Some(db.HISTORY_PAGE))
+    assert(db.page_start("4190208") == Some(db.CAPACITY - db.HISTORY_PAGE))
+    assert(db.page_start("0").is_none() && db.page_start("4097").is_none())
+    assert(db.page_start("4194304").is_none() && db.page_start("4294971392").is_none())
+    assert(db.page_start("4096 extra").is_none())
+    var j = Job { op: Op.Get, slot: Component.History, size: 4 }
+    assert(db.decode(&db.request(j), true).unwrap().size == 4)
+    j.slot = Component.Managed
+    assert(db.decode(&db.request(j), false).is_none())
+    for op in [Op.Import, Op.Mirror] {
+        j = Job { op: op, slot: Component.Managed, size: 4 }
+        assert(db.decode(&db.request(j), false).is_none())
+        j.slot = Component.History
+        assert(db.decode(&db.request(j), true).is_none())
+        assert(db.decode(&db.request(j), false).unwrap().op == op)
+        j.size = 0
+        assert(db.decode(&db.request(j), false).is_none())
+        j.size = db.IMPORT_ROWS * 345
+        assert(db.decode(&db.request(j), false).is_none())
+        j.size -= 1
+        assert(db.decode(&db.request(j), false).is_some())
+    }
+}

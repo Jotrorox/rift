@@ -14,12 +14,12 @@ static var EVENTS: [[u8; ..AUDIT_BYTES]; AUDIT_RECORDS] = [[]; AUDIT_RECORDS]
 static var EVENT_HEAD: usize = 0
 static var EVENT_COUNT: usize = 0
 
-// Logical allocation numbers survive restarts and are never reused in a
+// Permanent member IDs survive restarts and are never reused in a
 // group. An acknowledgement must outlive both the visible audit window
 // and the short-lived shared request receipts.
-static var AUDITED: [u64; ALLOCATION_LIMIT + 1] = [0; ALLOCATION_LIMIT + 1]
+static var AUDITED: [u64; SLOTS + 1] = [0; SLOTS + 1]
 
-fn reset_audit_sequences() { AUDITED = [0; ALLOCATION_LIMIT + 1] }
+fn reset_audit_sequences() { AUDITED = [0; SLOTS + 1] }
 
 pub fn audit_matches(line: &[u8], actor: &[u8]) -> bool {
     var nodes: [json.Node; 20] = [json.NODE; 20]
@@ -44,7 +44,7 @@ fn apply_audit(origin: usize, r: &mut bytes.Reader) -> Result<Outcome, bytes.Err
     let count = r.read_u8()? as usize
     if serial == 0 || count == 0 || count > AUDIT_BATCH || first == 0 ||
         first > AUDIT_MAX_ID - count as u64 + 1 { return Err(bytes.Error.Length) }
-    if serial != SERIALS[origin] || first > AUDITED[serial] + 1 { return Ok(REFUSED_WRITE) }
+    if serial != origin || first > AUDITED[serial] + 1 { return Ok(REFUSED_WRITE) }
     for i in 0..count {
         let line = bus.read_string(r)?
         let id = first + i as u64
@@ -77,7 +77,7 @@ fn audit_image(buf: &mut [u8; >..], portable: bool) {
     put_number(buf, EVENT_COUNT as u64)
     for i in 0..EVENT_COUNT { bus.put_string(buf, audit_record(i)) }
     if portable { return }
-    for i in 1..ALLOCATION_LIMIT + 1 { put_number(buf, AUDITED[i]) }
+    for i in 1..SLOTS + 1 { put_number(buf, AUDITED[i]) }
 }
 
 fn restore_audit(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
@@ -88,9 +88,9 @@ fn restore_audit(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error
     for _ in 0..n as usize { retain_audit(bus.read_string(r)?)? }
     reset_audit_sequences()
     if portable { return Ok(()) }
-    for i in 1..ALLOCATION_LIMIT + 1 {
+    for i in 1..SLOTS + 1 {
         let id = r.read_u64be()?
-        if id > AUDIT_MAX_ID || i > LEDGER.len() && id != 0 { return Err(bytes.Error.Tag) }
+        if id > AUDIT_MAX_ID || i > ALLOCATED && id != 0 { return Err(bytes.Error.Tag) }
         AUDITED[i] = id
     }
     Ok(())

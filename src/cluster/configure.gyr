@@ -14,6 +14,7 @@ use permissions
 use policy
 use managed
 use quic
+use raft
 use raft.disk
 use str
 
@@ -22,8 +23,8 @@ struct Settings {
     services: ServicePlan, configuration: bool,
     max_players: usize, timeout: u64, grace: u64, partition_message: [u8; ..1024],
     public_address: [u8; ..263],
-    birth: [[u8; ..64]; ..SLOTS], birth_witnesses: u32, seeded: bool, portable: [u8; 32],
-    founders: usize, bound: usize, voters: u32, witnesses: u32, omitted: u32,
+    portable: [u8; 32],
+    founders: usize, voters: raft.Members, witnesses: raft.Members, omitted: raft.Members,
     name: [u8; ..64], group: [u8; ..64], listen: [u8; ..255],
     certificate: [u8; ..2048], key: [u8; ..2048], ca: [u8; ..2048],
     token: [u8; ..1024], identity: [u8; 32], members: [Peer; ..bus.PEERS],
@@ -34,8 +35,8 @@ struct Settings {
 const DEFAULT: Settings = Settings {
     services: NO_SERVICES, configuration: false,
     max_players: 0, timeout: 10000000, grace: 60000000, partition_message: [], public_address: [],
-    birth: [], birth_witnesses: 0, seeded: false, portable: [0; 32],
-    founders: 0, bound: 0, voters: 0, witnesses: 0, omitted: 0,
+    portable: [0; 32],
+    founders: 0, voters: raft.EMPTY_MEMBERS, witnesses: raft.EMPTY_MEMBERS, omitted: raft.EMPTY_MEMBERS,
     name: [], group: [], listen: [], certificate: [], key: [], ca: [], token: [], identity: [0; 32], members: [],
     store: [], bootstrap: false, id: 0, group_id: 0, permissions: false, queues: false, claims: false, baseline: [0; 32],
     groups: [0; config.MAX_BACKENDS], limits: [0; config.MAX_BACKENDS], queue_limit: 0,
@@ -68,7 +69,7 @@ fn read_peers(m: &mut lua.VM, table: HostValue) -> Result<bool, lua.Error> {
         let address: &[u8] = if omitted { "" } else { lua.value_bytes(m, value)? }
         if !bus.valid_name(name) || equal_bytes(name, &NEXT.name) || NEXT.members.len() == bus.PEERS ||
             address.len() > 255 || str.find(address, 0).is_some() {
-            return Ok(bad("peers must map at most 30 other peer names to addresses"))
+            return Ok(bad("peers must map at most 254 other peer names to addresses"))
         }
         if !omitted {
             let addr = match config.address(address) { Some(a) => a, None => return Ok(bad("cannot resolve a peer address")) }
@@ -94,12 +95,19 @@ fn read_peers(m: &mut lua.VM, table: HostValue) -> Result<bool, lua.Error> {
 fn roster() {
     var buf: [u8; >..] = []
     bus.put_string(&mut buf, &NEXT.group)
-    buf.extend("membership-v3")
+    buf.extend("membership-v4")
     buf.push(SLOTS as u8)
     buf.push(NEXT.founders as u8)
-    put_number(&mut buf, NEXT.voters as u64)
-    put_number(&mut buf, NEXT.birth_witnesses as u64)
-    for i in 0..NEXT.birth.len() { bus.put_string(&mut buf, &NEXT.birth[i]) }
+    buf.extend(&raft.encode_members(NEXT.voters))
+    buf.extend(&raft.encode_members(raft.intersect(NEXT.witnesses, raft.prefix(NEXT.founders))))
+    for id in 1..NEXT.founders + 1 {
+        if id == NEXT.id {
+            bus.put_string(&mut buf, &NEXT.name)
+        } else {
+            let i = if id < NEXT.id { id - 1 } else { id - 2 }
+            bus.put_string(&mut buf, &NEXT.members[i].name)
+        }
+    }
     // Bind disk and peer identities to the shared state-machine inputs.
     let start = buf.len()
     bus.stream_settings(&mut buf)
@@ -132,7 +140,7 @@ fn roster() {
     var disk_id: [u8; >..] = []
     disk_id.extend(&buf)
     bus.put_string(&mut disk_id, &NEXT.name)
-    put_number(&mut disk_id, NEXT.witnesses as u64)
+    disk_id.extend(&raft.encode_members(NEXT.witnesses))
     NEXT.group_id = bytes.get_u64be(&sha256.digest_of(&disk_id), 0).max(1)
     buf.push(if NEXT.store.len() != 0 { 1 } else { 0 })
     buf.push(if config.ONLINE { 1 } else { 0 })
@@ -178,8 +186,7 @@ fn admission_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
 }
 
 fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
-    let allowed: [&[u8]; 25] = [
-        "founders", "slots",
+    let allowed: [&[u8]; 23] = [
         "max_players", "peer_timeout_ms", "partition_grace_ms", "partition_message", "public_address",
         "configuration",
         "peer", "group", "listen", "certificate", "private_key", "ca", "peers", "token_env", "storage_path", "bootstrap", "permissions", "queues", "claims", "services", "join", "learners", "witnesses",
@@ -257,13 +264,14 @@ fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
 fn same(a: &Settings, b: &Settings) -> bool {
     if !equal_bytes(&a.services.roles, &b.services.roles) || a.services.wait_ms != b.services.wait_ms { return false }
     for i in 0..GAMES {
-        if a.services.controllers[i] != b.services.controllers[i] { return false }
+        if !raft.equal(a.services.controllers[i], b.services.controllers[i]) { return false }
     }
     if !equal_bytes(&a.public_address, &b.public_address) || !equal_bytes(&a.partition_message, &b.partition_message) { return false }
     if !equal_bytes(&a.name, &b.name) || !equal_bytes(&a.listen, &b.listen) || !equal_bytes(&a.certificate, &b.certificate) ||
         !equal_bytes(&a.key, &b.key) || !equal_bytes(&a.ca, &b.ca) || !equal_bytes(&a.store, &b.store) ||
         !hkdf.ct_eq(&a.identity, &b.identity) || !hkdf.ct_eq(&a.token, &b.token) ||
-        a.bound != b.bound || a.id != b.id || a.witnesses != b.witnesses || a.omitted != b.omitted { return false }
+        a.members.len() != b.members.len() || a.id != b.id || !raft.equal(a.witnesses, b.witnesses) ||
+        !raft.equal(a.omitted, b.omitted) { return false }
     for i in 0..b.members.len() {
         if !equal_bytes(&a.members[i].name, &b.members[i].name) ||
             (b.members[i].address.len() != 0 && !equal_bytes(&a.members[i].address, &b.members[i].address)) { return false }

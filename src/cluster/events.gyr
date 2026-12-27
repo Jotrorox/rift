@@ -2,12 +2,13 @@
 // authoritative view for subscribers that reconnect or miss an event.
 use config
 use fmt
+use raft
 
 static var REPORTED_LEADER: usize = 0
 static var REPORTED_TERM: u64 = 0
-static var REPORTED_VOTERS: u32 = 0
+static var REPORTED_VOTERS: raft.Members = raft.EMPTY_MEMBERS
 static var REPORTED_MEMBERS: usize = 0
-static var REPORTED_RETIRED: u32 = 0
+static var REPORTED_RETIRED: raft.Members = raft.EMPTY_MEMBERS
 
 fn peer_event(kind: &[u8], id: usize, incarnation: u64) {
     var out: [u8; >..] = []
@@ -40,9 +41,9 @@ fn report_cluster() {
         leader.push(b'}')
         config.emit_event("cluster", &leader)
     }
-    if VOTERS == REPORTED_VOTERS && LEDGER.len() == REPORTED_MEMBERS && RETIRED == REPORTED_RETIRED { return }
+    if raft.equal(VOTERS, REPORTED_VOTERS) && ALLOCATED == REPORTED_MEMBERS && raft.equal(RETIRED, REPORTED_RETIRED) { return }
     REPORTED_VOTERS = VOTERS
-    REPORTED_MEMBERS = LEDGER.len()
+    REPORTED_MEMBERS = ALLOCATED
     REPORTED_RETIRED = RETIRED
     var out: [u8; >..] = []
     out.extend("{\"event\":\"membership\",\"voters\":[")

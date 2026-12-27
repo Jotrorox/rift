@@ -1,0 +1,66 @@
+// Amortize one log round trip across independent small writes. Keep the
+// original frames intact, including their origins, request IDs, stream
+// timestamps and per-operation result semantics. A large item or a fetch
+// that can generate a large reply still travels as a single entry.
+use bus
+use bytes
+use raft
+
+const BATCHED: u8 = 21
+const BATCH_ITEMS: usize = 64
+const BATCH_BYTES: usize = 64 * 1024
+
+fn batchable(item: &[u8]) -> bool {
+    if item.len() == 0 { return false }
+    if item[0] == SHARED {
+        return item.len() > ENVELOPE && item[1] != 0 &&
+            item[ENVELOPE - 1] >= PLAYER_RECORD && item[ENVELOPE - 1] <= TEMPLATE_INSTALL
+    }
+    // Stream opcode 10 is an append. Its reply is a sequence number.
+    item[0] == STREAM && item.len() > STREAM_HEADER && item[9] != 0 && item[STREAM_HEADER] == 10
+}
+
+fn batch_end(data: &[u8], offsets: &[usize], first: usize, total: usize) -> usize {
+    var end = first
+    // Command and count, followed by one u16 length and frame per item.
+    var size: usize = 2
+    while end < total && end - first < BATCH_ITEMS {
+        let item = &data[offsets[end]..offsets[end + 1]]
+        size += 2 + item.len()
+        if size > BATCH_BYTES || !batchable(item) { break }
+        end += 1
+    }
+    end.max(first + 1)
+}
+
+fn propose_staged(node: &mut raft.Node, data: &[u8], offsets: &[usize], first: usize, end: usize) -> u64 {
+    if end == first + 1 { return raft.propose(node, &data[offsets[first]..offsets[end]]).unwrap_or(0) }
+    var packet: [u8; >..] = []
+    packet.push(BATCHED)
+    packet.push((end - first) as u8)
+    for i in first..end { bus.put_string(&mut packet, &data[offsets[i]..offsets[i + 1]]) }
+    raft.propose(node, &packet).unwrap_or(0)
+}
+
+fn apply_batch(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    if r.remaining() >= BATCH_BYTES { return Err(bytes.Error.Length) }
+    let count = r.read_u8()? as usize
+    if count < 2 || count > BATCH_ITEMS { return Err(bytes.Error.Length) }
+    // Check every boundary before applying anything. No nested batches,
+    // mixed command families, truncated frames or trailing bytes.
+    var check = bytes.reader(r.rest())
+    var family: u8 = 0
+    for _ in 0..count {
+        let item = bus.read_string(&mut check)?
+        if !batchable(item) || family != 0 && family != item[0] { return Err(bytes.Error.Tag) }
+        family = item[0]
+        if family == STREAM && bytes.get_u64be(item, 1) == 0 { return Err(bytes.Error.Tag) }
+    }
+    if !check.is_done() { return Err(bytes.Error.Length) }
+    for _ in 0..count {
+        let item = bus.read_string(r)?
+        var body = bytes.reader(&item[1..item.len()])
+        if family == SHARED { apply_shared(&mut body)? } else { apply_stream_request(&mut body)? }
+    }
+    Ok(())
+}

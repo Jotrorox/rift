@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Exercise durable shared state across three real Rift processes and an offline voter."""
+"""Exercise durable shared state, or an optional full-mesh deployment workload."""
 
+import argparse
 import asyncio
-from contextlib import closing
+from contextlib import AsyncExitStack, closing
 import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
 import shutil
+import struct
 import subprocess
 import tempfile
 
-from bus_gyr import binary_argument, network, publish, read_frame, service, subscribe, unpack_message
+from bus_gyr import (CLUSTER_MEMBERS, OK, consumer, frame, high_slot_members, network, publish,
+                     read_frame, send_one, service, store, string, subscribe, unpack_message)
 from cluster_configuration import applied, edit, fingerprint, source, start
 from cluster_gyr import eventually, ready
 from proxy import Backend, Player
@@ -39,7 +42,10 @@ def settings(nodes, backend, repo, *, record_ip=True, generation=0):
     if not p.language then assert(rift.players.set_language(ctx.uuid, "fr_CA")) end
   end,
 """
-    return f"-- generation {generation}\n" + """
+    return f"-- generation {generation}\n" + COUNTER + base.replace("  listeners =", extra + "  listeners =")
+
+
+COUNTER = """
 rift.command("counter", {console=true, run=function(p)
   local store = rift.store
   if p.args == "increment" then return "count/" .. store.increment("game", "score", 1) end
@@ -60,7 +66,7 @@ rift.command("counter", {console=true, run=function(p)
   if p.args == "size" then return "size/" .. #store.get("game", "large") end
   return "count/" .. tostring(store.get("game", "score"))
 end})
-""" + base.replace("  listeners =", extra + "  listeners =")
+"""
 
 
 def http(node, route, method="GET", body=None, *, status=200):
@@ -95,6 +101,118 @@ def directory(node):
 
 def ledgers(nodes):
     return [http(n, "audit")["events"] for n in nodes]
+
+
+async def highest_voters(nodes):
+    """Keep 252 learners offline and use IDs 253–255 for real RPCs."""
+    absent = high_slot_members(nodes)[:-len(nodes)]
+    routes = ", ".join(f"{n.name} = {{ peer = {n.peer} }}" for n in absent)
+    learners = ", ".join(f'"{n.name}"' for n in absent)
+    original = source(nodes, 123).replace("local nodes = { ", "local nodes = { " + routes + ", ").replace(
+        "peers = peers,", f"peers = peers, learners = {{ {learners} }},")
+    ports = ", ".join(f"{n.name} = {n.bus}" for n in nodes)
+    original = COUNTER + original.replace("  listeners =", f"""
+  messaging = {{
+    listen = "127.0.0.1:" .. ({{ {ports} }})[rift.peer],
+    certificate = rift.peer .. ".pem", private_key = rift.peer .. ".key",
+    principals = {{{{name="operator", token_env="RIFT_TEST_BUS", control=true,
+                     publish={{"game.>"}}, subscribe={{"game.>"}}}}}},
+    replicated_streams = true, streams = {{ jobs = {{ subjects = {{"game.>"}} }} }},
+  }},
+  listeners =""")
+    start(nodes, original)
+    live = {n.name for n in nodes}
+
+    def summary():
+        rows = []
+        for node in nodes:
+            data = node.command("cluster")
+            state = data["state"]
+            connected = {p["name"] for p in data["peers"] if p["connected"]}
+            rows.append((data["slot"], state["leader"], state["term"], state["voters"],
+                         state["ready"] and connected == live - {node.name} and len(data["peers"]) == 254))
+        return rows
+
+    def ready_through_last(rows):
+        return rows[0][1] in live and all(
+            row == (253 + i, rows[0][1], rows[0][2], [253, 254, 255], True) for i, row in enumerate(rows))
+
+    rows = await eventually(summary, ready_through_last, timeout=30)
+    await applied(nodes, original, 123)
+    last = nodes[-1]
+    if rows[0][1] == last.name:
+        await eventually(lambda: last.command("cluster members")["members"],
+                         lambda rows: rows[-3].get("lag") == 0)
+        assert last.command("cluster transfer-leader " + nodes[0].name)["queued"]
+        rows = await eventually(summary, lambda r: ready_through_last(r) and r[0][1] != last.name)
+    leader = next(n for n in nodes if n.name == rows[0][1])
+    # This proposal needs both a large data buffer and the high bit of the
+    # final approval word when the last member forwards it to the leader.
+    changed = original.replace("max_players = 123", "max_players = 124") + "--" + "x" * 150_000 + "\n"
+    assert edit(last, changed)["applied"]
+    await applied(nodes, changed, 124)
+    records = await simultaneous_writes(nodes)
+    last.command("sync from255", ok=False)
+
+    def received(n):
+        return sum(e.get("target") == "from255" and e["action"] == "sync" for e in http(n, "audit")["events"])
+
+    for node in nodes:
+        await eventually(lambda: received(node), lambda count: count == 1)
+    last.stop()
+    for i in range(72):
+        assert leader.command(f"cluster set checkpoint step-{i}")["queued"]
+        if i % 12 == 11:
+            await eventually(lambda: leader.command("cluster get checkpoint"), lambda row: row["value"] == f"step-{i}")
+    # Reconnect through the last route and recover a compacted image larger
+    # than a control frame. Its audit high-water mark must still be valid.
+    last.start(changed)
+    await eventually(summary, ready_through_last, timeout=30)
+    await eventually(lambda: last.command("cluster get checkpoint"), lambda row: row["value"] == "step-71")
+    assert counter(last) == "count/32"
+    await replay_stamps(last, records)
+    last.command("sync from255", ok=False)
+    for node in nodes:
+        await eventually(lambda: received(node), lambda count: count == 2)
+    print("ok: voters 253–255, 252 offline learners, full-width approvals and large snapshot replay", flush=True)
+
+
+async def simultaneous_writes(nodes):
+    """Every result belongs to one request, including rejected mutations."""
+    for i in range(16):
+        requests = [asyncio.to_thread(counter, n, "bad" if j == i % 3 else "increment")
+                    for j, n in enumerate(nodes)]
+        replies = await asyncio.gather(*requests)
+        assert replies.pop(i % 3) == "kept/9007199254740991"
+        assert sorted(replies) == sorted([f"count/{2*i+1}", f"count/{2*i+2}"]), replies
+
+    async def put(client, i):
+        body = f"request-{i}".encode()
+        reply = await send_one(client, store("game.job", body))
+        assert len(reply) == 17 and reply[0] == 11, reply
+        sequence, stamp = struct.unpack_from(">QQ", reply, 1)
+        assert stamp > 1_000_000_000_000
+        return sequence, stamp, body
+
+    async with AsyncExitStack() as stack:
+        clients = [await stack.enter_async_context(n.client()) for n in nodes]
+        records = await asyncio.gather(*(put(clients[i % 3], i) for i in range(24)))
+    assert sorted(row[0] for row in records) == list(range(1, 25))
+    return sorted(records)
+
+
+async def replay_stamps(node, expected):
+    """Compare every sequence, timestamp and payload after snapshot replay."""
+    async with node.client() as client:
+        assert await send_one(client, consumer(pending=len(expected))) == OK
+        reader, writer = await client.create_stream()
+        writer.write(frame(13, string("jobs"), string("worker"), struct.pack(">I", len(expected))))
+        writer.write_eof()
+        for sequence, stamp, body in expected:
+            row = await read_frame(reader)
+            assert row[0] == 14 and struct.unpack_from(">QQI", row, 1) == (sequence, stamp, 1), row
+            assert unpack_message(b"\x07" + row[21:]) == (b"game.job", b"", body)
+        assert await read_frame(reader) == OK
 
 
 async def audit_outage(nodes):
@@ -500,8 +618,61 @@ async def private_stores(nodes):
     print("ok: portable recovery rejects malformed plugin images and preserves valid private data", flush=True)
 
 
+async def deployment_mesh(nodes):
+    """Make every validator inspect both large, committed revisions."""
+    root = nodes[0].root
+    modules = root / "lua"
+    modules.mkdir()
+    original = source(nodes, 123)
+    for node in nodes:
+        node.env["RIFT_PEER"] = node.name
+        (root / f"state-{node.name}").mkdir()
+        (modules / f"initial_{node.name}.lua").write_text("return true")
+    await asyncio.gather(*(asyncio.to_thread(node.start, original) for node in nodes))
+    for node in nodes:
+        (modules / f"initial_{node.name}.lua").write_text("return false")
+
+    def summary():
+        rows = []
+        for node in nodes:
+            data = node.command("cluster")
+            state = data["state"]
+            rows.append((state["leader"], state["term"], state["ready"],
+                         sum(p["connected"] and p["voter"] for p in data["peers"])))
+        return rows
+
+    def ready_throughout(rows):
+        return rows[0][0] and all(row == (*rows[0][:2], True, len(nodes) - 1) for row in rows)
+
+    rows = await eventually(summary, ready_throughout, timeout=60, interval=.25)
+    leader = next(n for n in nodes if n.name == rows[0][0])
+    follower = next(n for n in reversed(nodes) if n is not leader)
+    await applied(nodes, original, 123)
+    for origin, value in ((follower, 124), (leader, 125)):
+        text = original.replace("max_players = 123", f"max_players = {value}") + "--" + "x" * 210_000 + "\n"
+        assert edit(origin, text)["applied"]
+        await applied(nodes, text, value)
+        assert summary() == rows
+    print(f"ok: {len(nodes)} voters, {len(nodes)*(len(nodes)-1)} routes, large follower and leader deployments")
+
+
 def main():
-    binary = binary_argument()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=Path("rift"))
+    parser.add_argument("--deployment-peers", type=int, help="run only the deployment workload on 3 to 255 voters")
+    args = parser.parse_args()
+    if args.deployment_peers is not None and not 3 <= args.deployment_peers <= CLUSTER_MEMBERS:
+        parser.error("--deployment-peers must be between 3 and 255")
+    binary = args.binary.resolve(strict=True)
+    if args.deployment_peers is not None:
+        with network(binary, [f"node{i:03}" for i in range(args.deployment_peers)]) as nodes:
+            try:
+                asyncio.run(asyncio.wait_for(deployment_mesh(nodes), 180))
+            finally:
+                for node in nodes:
+                    if node.process is not None and node.process.poll() is None:
+                        node.process.terminate()
+        return
     with tempfile.TemporaryDirectory() as work, network(binary, ["alpha", "bravo", "charlie"]) as nodes:
         repo, _ = repository(Path(work))
         with closing(Backend("lobby")) as backend:
@@ -517,6 +688,8 @@ def main():
             asyncio.run(private_stores(nodes))
     with network(binary, ["alpha", "bravo", "charlie"]) as nodes:
         asyncio.run(audit_outage(nodes))
+    with network(binary, ["alpha", "bravo", "charlie"]) as nodes:
+        asyncio.run(highest_voters(nodes))
 
 
 if __name__ == "__main__":

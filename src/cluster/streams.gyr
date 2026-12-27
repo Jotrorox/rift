@@ -10,7 +10,7 @@ use raft
 const STREAM: u8 = 5
 const STAGED_BYTES: usize = 4 * 1024 * 1024
 const STREAM_HEADER: usize = 1 + 8 + 1 + 16
-const STREAM_BATCH: usize = 64
+const STREAM_BATCH: usize = 512
 // Offset zero stays at zero. Resetting the count reuses the whole arena
 // without moving entries or zeroing four MiB between consecutive batches.
 static var STREAM_DATA: [u8; STAGED_BYTES] = [0; STAGED_BYTES]
@@ -82,15 +82,19 @@ fn submit_streams(node: &mut raft.Node) {
     let current = STREAM_TERM == raft.term(node) && LIVE.id == raft.leader(node) && recent_quorum()
     // Limit memory held by uncommitted stream data during an outage.
     if current && STREAM_LAST > APPLIED { return }
-    for i in 0..STREAM_COUNT {
-        let item = &mut STREAM_DATA[STREAM_OFFSETS[i]..STREAM_OFFSETS[i + 1]]
-        if current && raft.last_index(node) - raft.committed(node) < 128 {
-            bytes.set_u64be(item, 1, clock.realtime_ns() / 1000)
-            if let Ok(index) = raft.propose(node, item) {
-                STREAM_LAST = index
-                continue
-            }
+    var first: usize = 0
+    while current && first < STREAM_COUNT && raft.last_index(node) - raft.committed(node) < 128 {
+        let end = batch_end(&STREAM_DATA, &STREAM_OFFSETS, first, STREAM_COUNT)
+        for i in first..end {
+            bytes.set_u64be(&mut STREAM_DATA, STREAM_OFFSETS[i] + 1, clock.realtime_ns() / 1000)
         }
+        let index = propose_staged(node, &STREAM_DATA, &STREAM_OFFSETS, first, end)
+        if index == 0 { break }
+        STREAM_LAST = index
+        first = end
+    }
+    for i in first..STREAM_COUNT {
+        let item = &STREAM_DATA[STREAM_OFFSETS[i]..STREAM_OFFSETS[i + 1]]
         let _ = stream_reply(item[9] as usize, &item[10..STREAM_HEADER], &[4])
     }
     STREAM_COUNT = 0

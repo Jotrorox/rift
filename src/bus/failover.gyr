@@ -9,6 +9,10 @@ use lua.HostValue
 use managed
 use str
 
+// The launch environment holds one primary and up to 30 comma-separated
+// fallback addresses of 255 bytes each. A game can still be hosted on any
+// cluster route. ROUTES uses the peer index plus one, reserving zero.
+const ALTERNATES: usize = 30
 pub const ADDRESS_LIST: usize = 8192
 const NIL_LOGIN: [u8; 32] = [0; 32]
 static var ADDRESSES: [u8; ..ADDRESS_LIST] = []
@@ -30,7 +34,7 @@ fn failover_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         while let Some((id, item)) = lua.table_next(m, endpoints, at)? {
             at = id
             let addr = lua.value_bytes(m, item)?
-            if !valid_address(addr) || NEXT.alternates.len() == 30 { return Ok(bad("expected up to 30 failover addresses")) }
+            if !valid_address(addr) || NEXT.alternates.len() == ALTERNATES { return Ok(bad("expected up to 30 failover addresses")) }
             for other in &NEXT.alternates {
                 if str.eq(&other, addr) { return Ok(bad("duplicate failover address")) }
             }

@@ -21,8 +21,8 @@ const TEMPLATE_PART: u8 = 6
 const TEMPLATE_INSTALL: u8 = 7
 const SHARED_MAX: usize = 1024 * 1024
 const SHARED_STAGED: usize = 4 * SHARED_MAX
-const SHARED_BATCH: usize = 128
-const RECEIPTS: usize = 2048
+const SHARED_BATCH: usize = 512
+const RECEIPTS: usize = 16384
 const ENVELOPE: usize = 19
 pub const ACCEPTED_WRITE: u8 = 1
 pub const WRITE_CONFLICT: u8 = 2
@@ -33,9 +33,12 @@ pub struct Outcome { pub status: u8, pub value: i64 }
 pub const UNCONFIRMED: Outcome = Outcome { status: 0, value: 0 }
 pub const APPLIED_WRITE: Outcome = Outcome { status: ACCEPTED_WRITE, value: 0 }
 pub const REFUSED_WRITE: Outcome = Outcome { status: WRITE_DENIED, value: 0 }
-struct Receipt { token: [u8; 16], result: Outcome }
-const NO_RECEIPT: Receipt = Receipt { token: [0; 16], result: UNCONFIRMED }
+// The ring determines retention. The bucket links are local acceleration
+// data rebuilt from the same ordered tokens on every snapshot install.
+struct Receipt { token: [u8; 16], result: Outcome, newer: u16, older: u16 }
+const NO_RECEIPT: Receipt = Receipt { token: [0; 16], result: UNCONFIRMED, newer: 0, older: 0 }
 static var LOGGED: [Receipt; RECEIPTS] = [NO_RECEIPT; RECEIPTS]
+static var RECEIPT_INDEX: [u16; RECEIPTS] = [0; RECEIPTS]
 static var RECORD_COUNT: usize = 0
 static var RECORD_HEAD: usize = 0
 static var STAGE: [u8; SHARED_STAGED] = [0; SHARED_STAGED]
@@ -48,17 +51,40 @@ static var SHARED_LOG_BYTES: usize = 0
 pub fn persistent() -> bool { LIVE.store.len() != 0 }
 pub fn persistent_candidate() -> bool { NEXT.store.len() != 0 }
 
+fn clear_receipts() {
+    RECORD_COUNT = 0
+    RECORD_HEAD = 0
+    RECEIPT_INDEX = [0; RECEIPTS]
+}
+
+fn receipt_bucket(token: &[u8]) -> usize { bytes.get_u32be(token, 0) as usize % RECEIPTS }
+
 fn outcome(token: &[u8]) -> Outcome {
-    for k in 0..RECORD_COUNT {
-        let i = (RECORD_HEAD + RECEIPTS - k - 1) % RECEIPTS
-        if equal_bytes(&LOGGED[i].token, token) { return LOGGED[i].result }
+    var link = RECEIPT_INDEX[receipt_bucket(token)]
+    while link != 0 {
+        let item = &LOGGED[link as usize - 1]
+        if equal_bytes(&item.token, token) { return item.result }
+        link = item.older
     }
     UNCONFIRMED
 }
 
 fn remember_outcome(token: &[u8], result: Outcome) {
-    for i in 0..16 { LOGGED[RECORD_HEAD].token[i] = token[i] }
-    LOGGED[RECORD_HEAD].result = result
+    let item = &mut LOGGED[RECORD_HEAD]
+    if RECORD_COUNT == RECEIPTS {
+        // The oldest receipt is always the tail of its bucket.
+        if item.newer == 0 { RECEIPT_INDEX[receipt_bucket(&item.token)] = 0 } else {
+            LOGGED[item.newer as usize - 1].older = 0
+        }
+    }
+    let bucket = receipt_bucket(token)
+    let link = (RECORD_HEAD + 1) as u16
+    item.older = RECEIPT_INDEX[bucket]
+    item.newer = 0
+    if item.older != 0 { LOGGED[item.older as usize - 1].newer = link }
+    RECEIPT_INDEX[bucket] = link
+    for i in 0..16 { item.token[i] = token[i] }
+    item.result = result
     RECORD_COUNT = (RECORD_COUNT + 1).min(RECEIPTS)
     RECORD_HEAD = (RECORD_HEAD + 1) % RECEIPTS
 }
@@ -92,23 +118,31 @@ fn offer_shared(token: &[u8], data: &[u8]) -> bool {
     bus.send_action(route_index(LEADER), "state.write", token, data)
 }
 
+struct PendingWrite { token: [u8; 16], offered: bool, previous: u64, deadline: u64 }
+
+fn progress_write(pending: &mut PendingWrite, data: &[u8], now: u64) -> Option<Outcome> {
+    if APPLIED != pending.previous {
+        let committed = outcome(&pending.token)
+        if committed.status != 0 { return Some(committed) }
+        pending.previous = APPLIED
+    }
+    if control.CLOSING || now >= pending.deadline { return Some(UNCONFIRMED) }
+    // A transport enqueue can precede a leadership change. Even a fresh
+    // snapshot missing our token cannot prove it was never applied, since
+    // its receipt might have aged out. Never resubmit an accepted offer.
+    if !pending.offered { pending.offered = offer_shared(&pending.token, data) }
+    None
+}
+
 pub async fn write_data(data: &[u8]) -> Outcome {
     if !persistent() || data.len() == 0 || data.len() > SHARED_MAX ||
         is_witness() && data[0] != RECORD_AUDIT { return REFUSED_WRITE }
-    var token: [u8; 16] = [0; 16]
-    sys.random(&mut token)
-    let deadline = clock.monotonic_us() + 5000000
-    var offered: u64 = 0
-    var previous = APPLIED
+    var pending = PendingWrite {
+        token: [0; 16], offered: false, previous: APPLIED, deadline: clock.monotonic_us() + 5000000,
+    }
+    sys.random(&mut pending.token)
     loop {
-        if APPLIED != previous {
-            let committed = outcome(&token)
-            if committed.status != 0 { return committed }
-            previous = APPLIED
-        }
-        if control.CLOSING || clock.monotonic_us() >= deadline { return UNCONFIRMED }
-        // Never repeat a non-idempotent request within a leadership term.
-        if offered != TERM && offer_shared(&token, data) { offered = TERM }
+        if let Some(result) = progress_write(&mut pending, data, clock.monotonic_us()) { return result }
         await timer.after(3.ms())
     }
 }
@@ -122,9 +156,11 @@ fn submit_shared(node: &mut raft.Node) {
     if !recent_quorum() || STAGE_LAST > APPLIED { return }
     var n: usize = 0
     while n < STAGE_COUNT && raft.last_index(node) - raft.committed(node) < 128 {
-        let entry = &STAGE[OFFSETS[n]..OFFSETS[n + 1]]
-        STAGE_LAST = match raft.propose(node, entry) { Ok(index) => index, Err(_) => break }
-        n += 1
+        let end = batch_end(&STAGE, &OFFSETS, n, STAGE_COUNT)
+        let index = propose_staged(node, &STAGE, &OFFSETS, n, end)
+        if index == 0 { break }
+        STAGE_LAST = index
+        n = end
     }
     if n == 0 { return }
     if n < STAGE_COUNT {
@@ -176,15 +212,14 @@ fn shared_image(buf: &mut [u8; >..], portable: bool) {
 }
 
 fn restore_shared(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
-    RECORD_COUNT = 0
-    RECORD_HEAD = 0
+    clear_receipts()
     let count = r.read_u64be()?
     if count > RECEIPTS as u64 || portable && count != 0 { return Err(bytes.Error.Length) }
     for _ in 0..count as usize {
         let token = r.read_bytes(16)?
         let status = r.read_u8()?
         let value = r.read_u64be()? as i64
-        if status < ACCEPTED_WRITE || status > WRITE_OVERFLOW { return Err(bytes.Error.Tag) }
+        if status < ACCEPTED_WRITE || status > WRITE_OVERFLOW || outcome(token).status != 0 { return Err(bytes.Error.Tag) }
         remember_outcome(token, Outcome { status: status, value: value })
     }
     script.restore_store(r)?

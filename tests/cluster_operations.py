@@ -1,4 +1,4 @@
-"""Exercise rolling restarts, fenced admission leases, portable exports and slot churn."""
+"""Exercise rolling restarts, fenced admission leases, portable exports and permanent identities."""
 
 import asyncio
 import io
@@ -6,7 +6,6 @@ import json
 import os
 import secrets
 import signal
-import socket
 import subprocess
 import time
 from types import SimpleNamespace
@@ -16,10 +15,10 @@ from bus_gyr import (
     HOST,
     OK,
     ack,
-    addresses,
     binary_argument,
     consumer,
     fetch,
+    high_slot_members,
     network,
     read_frame,
     send_one,
@@ -36,6 +35,7 @@ from cluster_membership import (
     edit,
     marker,
     members,
+    recover,
     wait_value,
 )
 from minecraft import Client, login_start, read_varint
@@ -84,22 +84,45 @@ async def capacity(nodes, backend):
 async def highest_target(nodes, lobby):
     # Backend numbers in a replicated admission are one-based. Keep the
     # highest backend distinct from "no target" even on the last proxy.
-    seed, remote = nodes
+    seed, middle, remote = nodes
     games = Backend("games")
-    clients = []
+    clients, sources = [], []
+    roles = {n.name: "voter" for n in nodes}
+    voters = [1, 128, 255]
     try:
         routes = ", ".join(f'b{i} = "{HOST}:{games.port}"' for i in range(255))
         caps = ", ".join(f"b{i} = 1" for i in range(255))
-        used = {port for n in nodes for port in (n.bus, n.peer)}
-        ports = [p for p in addresses(29 + len(used), socket.SOCK_DGRAM) if p not in used][:29]
-        dormant = [SimpleNamespace(name=f"learner{i}", peer=port) for i, port in enumerate(ports)]
+        dormant = high_slot_members(nodes)[:-len(nodes)]
+        for i, peer in zip((i for i in range(2, 255) if i != 128), dormant, strict=True):
+            peer.name = f"peer{i:03}".ljust(64, "_")
+        # Cross all four 64-bit words, including both sides of word boundaries.
+        witness_ids = {64, 65, 127, 129, 192, 193, 254}
+        witnesses = [n for n in dormant if int(n.name[4:7]) in witness_ids]
+        hook = """
+rift.on("event", function(e)
+    if e.subject == "rift.events.cluster" and #e.payload_json > 16000 then
+        print("wide-membership-" .. #e.payload_json)
+    end
+end)
+"""
         for node in nodes:
-            src = config(node, [*nodes, *dormant], lobby, learners=dormant)
-            node.start(src.replace("backends = {", f"backends = {{ {routes}, ").replace(
+            src = config(node, [*nodes, *dormant], lobby, learners=dormant, witnesses=witnesses)
+            src = src.replace("claims = true", f'public_address = "{HOST}:{node.game}", claims = true')
+            sources.append(hook + src.replace("backends = {", f"backends = {{ {routes}, ").replace(
                 "return {", "return { fallback = false, queue = { capacity = { lobby = 3, " + caps +
                 " }, max_waiting = 5 },", 1))
-        await converge(nodes, {n.name: "voter" for n in nodes})
-        assert seed.command("cluster")["slot"] == 1 and remote.command("cluster")["slot"] == 31
+            node.start(sources[-1])
+        leader = await converge(nodes, roles)
+        assert [node.command("cluster")["id"] for node in nodes] == voters
+        state = seed.command("cluster")["state"]
+        assert state["voters"] == voters and not state["outgoing_voters"]
+        assert seed.metrics()["rift_cluster_raft_learners"] == 252
+        rows = members(seed)
+        assert {r["id"] for r in rows.values() if r["witness"]} == witness_ids
+        leader.command(f"cluster add extra {HOST}:1", ok=False)
+        if leader is not remote:
+            edit(leader, f"transfer-leader {remote.name}")
+            await converge(nodes, roles, leader=remote)
         targets = [e["name"] for e in seed.command("status")["backends"]]
         assert len(targets) == 256
         destination = targets[-1]
@@ -125,7 +148,55 @@ async def highest_target(nodes, lobby):
             p.close()
         games.close()
     await active_claims(nodes, 0)
-    print("ok: the 256th backend retains reservations and queue positions across proxies 1 and 31")
+    edit(remote, f"demote {middle.name}")
+    roles[middle.name] = "learner"
+    await converge(nodes, roles, leader=remote)
+    assert middle.command("cluster")["state"]["voters"] == [1, 255]
+    edit(remote, f"promote {middle.name}")
+    roles[middle.name] = "voter"
+    await converge(nodes, roles, leader=remote)
+    async with seed.client() as client:
+        reader, writer = await subscribe(client, "rift.events.cluster")
+        edit(remote, f"remove {dormant[-1].name}")
+        while True:
+            subject, _, body = unpack_message(await read_frame(reader))
+            assert subject == b"rift.events.cluster"
+            change = json.loads(body)
+            if change["event"] == "membership" and len(change["learners"]) == 251:
+                break
+        assert len(body) > 16000
+        assert change["voters"] == [node.name for node in nodes]
+        assert change["learners"] == [node.name for node in dormant[:-1]]
+        await eventually(seed.log.read_text, lambda log: f"wide-membership-{len(body)}" in log)
+        writer.write_eof()
+    marker(remote, "high-voter")
+    await wait_value(nodes, "high-voter")
+    crash(remote)
+    next_leader = await converge(nodes[:2], {n.name: "voter" for n in nodes[:2]})
+    marker(next_leader, "after-loss")
+    await wait_value(nodes[:2], "after-loss")
+    remote.start(sources[-1].replace("bootstrap = true", "bootstrap = false"))
+    await converge(nodes, roles)
+    await wait_value(nodes, "after-loss")
+    rows = members(remote)
+    assert rows[dormant[-1].name]["role"] == "removed" and rows[dormant[-1].name]["witness"]
+    # Nonleader advertisements can be older in a large mesh. Draining
+    # must immediately ask again before redirecting the first player.
+    await eventually(lambda: remote.command("cluster"),
+                     lambda s: sum(p["accepts_transfers"] for p in s["peers"]) == 2)
+    remaining = Player(remote.game, "HighRoll", 767)
+    try:
+        remaining.echo(b"last member")
+        middle.command("maintenance on")
+        remote.process.terminate()
+        assert transfer_target(remaining.client) == seed.game
+        assert remote.process.wait(timeout=10) == 0
+    finally:
+        remaining.close()
+        middle.command("maintenance off")
+    remote.stop()
+    await active_claims(nodes[:2], 0)
+    print("ok: voters 1, 128 and 255, 252 learners, 256th backend, Lua and bus events, failover and handoff")
 
 
 async def expiry(nodes, lobby):
@@ -425,31 +496,20 @@ async def portable(nodes, backend):
     print("ok: live follower export, no overwrite, corruption checks, independent bootstrap, durable data")
 
 
-async def recycle(nodes, backend, former, slot):
-    seed, old, new = nodes
-    capacity = seed.command("cluster members")["slots"]
-    assert capacity == 31
-    ports = addresses(capacity - 2, socket.SOCK_DGRAM)
-    for i, port in enumerate(ports, 3):
-        edit(seed, f"add slot{i} {HOST}:{port}")
-        await eventually(lambda: members(seed), lambda r, expected=i: len(r) == expected)
+async def reuse_address(nodes, backend, former, founding):
+    seed, old, new = nodes[:3]
     new.peer = old.peer
     edit(seed, f"add {new.name} {HOST}:{new.peer}")
     rows = await eventually(lambda: members(seed), lambda r: new.name in r)
-    assert rows[old.name]["slot"] == rows[new.name]["slot"] == slot and rows[new.name]["id"] == capacity + 1
+    assert rows[old.name]["role"] == "removed" and rows[old.name]["slot"] == (1 if founding else 2)
+    assert rows[new.name]["id"] == rows[new.name]["slot"] == 3
     old.start(former.replace("bootstrap = true", "bootstrap = false"))
     await asyncio.sleep(.65)
     closed_ports(old)
     assert not old.command("cluster")["state"]["ready"]
     old.stop()
-    aliases = [f"slot{i}" for i in range(3, capacity + 1)]
-    routes = ", ".join(f'{name} = "{HOST}:{port}"' for name, port in zip(aliases, ports, strict=True))
-    order = [new.name, seed.name] if slot == 1 else [seed.name, new.name]
-    slots = ", ".join(f'"{name}"' for name in [*order, *aliases])
-    founders = '"old", "seed"' if slot == 1 else '"seed"'
-    src = config(new, [seed], backend, additions=[new])
-    src = src.replace("peers = { ", f"peers = {{ {routes}, ").replace(
-        'join = {"new"}', f'founders = {{{founders}}}, slots = {{{slots}}}')
+    src = config(new, [old, seed] if founding else [seed], backend,
+                 additions=[new] if founding else [old, new], retired=[old])
     new.start(src)
     roles = {seed.name: "voter", new.name: "learner"}
     await converge([seed, new], roles)
@@ -458,6 +518,13 @@ async def recycle(nodes, backend, former, slot):
     roles[new.name] = "voter"
     await converge([seed, new], roles)
     return src, roles
+
+
+async def fill_checkpoint(seed):
+    async with seed.client() as client:
+        for i in range(5):
+            payload = BIG + BIG[:-1] + bytes([i])
+            assert (await send_one(client, store("game.job", payload)))[0] == 11
 
 
 async def retired_voter(nodes, backend):
@@ -481,13 +548,10 @@ async def retired_voter(nodes, backend):
     old.stop()
     edit(seed, f"remove {old.name}")
     await eventually(lambda: members(seed), lambda r: r[old.name]["role"] == "removed")
-    # Keep compaction active while the remaining slots fill. A reclaimed
-    # voter slot must wait for an image containing the new allocation.
-    async with seed.client() as client:
-        for i in range(5):
-            payload = BIG + BIG[:-1] + bytes([i])
-            assert (await send_one(client, store("game.job", payload)))[0] == 11
-    src, roles = await recycle(nodes, backend, former, 1)
+    # Force a lagging replacement to install a large checkpoint before
+    # becoming a voter, with the old voter permanently fenced.
+    await fill_checkpoint(seed)
+    src, roles = await reuse_address(nodes, backend, former, True)
     assert list((new.root / f"state-{new.name}").glob("raft.blob.*"))
     async with new.client() as client:
         assert await send_one(client, consumer(pending=1)) == OK
@@ -502,7 +566,7 @@ async def retired_voter(nodes, backend):
 
 
 async def churn(nodes, backend):
-    seed, old, new = nodes
+    seed, old, new, last = nodes
     original = config(seed, [seed], backend)
     seed.start(original)
     await converge([seed], {seed.name: "voter"})
@@ -538,7 +602,7 @@ async def churn(nodes, backend):
         assert await change() == {"event": "membership", "voters": [seed.name], "learners": []}
         await eventually(lambda: members(seed), lambda r: r[old.name]["role"] == "removed")
         writer.write_eof()
-    src, roles = await recycle(nodes, backend, former, 2)
+    src, roles = await reuse_address(nodes, backend, former, False)
     edit(seed, f"demote {new.name}")
     roles[new.name] = "learner"
     await converge([seed, new], roles)
@@ -550,23 +614,86 @@ async def churn(nodes, backend):
     new.start(src.replace("bootstrap = true", "bootstrap = false"))
     await converge([seed, new], roles)
     new.stop()
-    current = "slot3"
-    for serial in range(seed.command("cluster members")["allocations"] + 1, 256):
-        name = f"learner{serial}"
-        edit(seed, f"replace {current} {name} --fenced")
+    await eventually(lambda: seed.command("cluster"),
+                     lambda s: all(not p["inbound"] and not p["outbound"] for p in s["peers"]))
+    current = new.name
+    last.peer = old.peer
+    aliases = [SimpleNamespace(name=f"learner{i}", peer=old.peer) for i in range(4, 255)]
+    for serial, replacement in enumerate(aliases, 4):
+        edit(seed, f"replace {current} {replacement.name} --fenced")
         await eventually(lambda: seed.command("cluster members"),
                          lambda r, expected=serial: r["allocations"] == expected, interval=.01)
-        current = name
+        current = replacement.name
+    # The final allocation forces a checkpoint that cannot fit inline.
+    await fill_checkpoint(seed)
+    edit(seed, f"replace {current} {last.name} --fenced")
+    current = last.name
+    await eventually(lambda: seed.command("cluster members"), lambda r: r["allocations"] == 255)
     seed.command(f"cluster replace {current} extra --fenced", ok=False)
     assert seed.metrics()["rift_cluster_allocations_left"] == 0
     seed.stop()
-    seed.start(original.replace("bootstrap = true", "bootstrap = false"))
+    rejoin = original.replace("bootstrap = true", "bootstrap = false")
+    seed.start(rejoin)
     await converge([seed], {seed.name: "voter"})
     rows = members(seed)
-    assert len(rows) == 255 and rows[current]["id"] == 255 and rows[current]["slot"] == 3
-    assert rows["old"]["role"] == "removed"
+    retired = [old, new, *aliases]
+    assert len(rows) == 255 and rows[current]["id"] == rows[current]["slot"] == 255
+    assert all(rows[node.name]["role"] == "removed" for node in retired)
     await wait_value([seed], "before-churn")
-    print("ok: 255 durable logical identities, fenced slot reuse, voter promotion and restart")
+    src = config(last, [seed], backend, additions=[*retired, last], retired=retired)
+    last.start(src)
+    roles = {seed.name: "voter", last.name: "learner"}
+    await converge([seed, last], roles)
+    await wait_value([last], "before-churn")
+    assert list((last.root / f"state-{last.name}").glob("raft.blob.*"))
+    edit(seed, f"promote {last.name}")
+    roles[last.name] = "voter"
+    await converge([seed, last], roles)
+    assert last.command("cluster")["state"]["voters"] == [1, 255]
+    edit(seed, f"transfer-leader {last.name}")
+    await converge([seed, last], roles, leader=last)
+    marker(last, "highest")
+    await wait_value([seed, last], "highest")
+    last.stop()
+    seed.stop()
+    seed.start(rejoin)
+    last.start(src.replace("bootstrap = true", "bootstrap = false"))
+    leader = await converge([seed, last], roles)
+    await wait_value([seed, last], "highest")
+    rows = members(last)
+    assert len(rows) == 255 and all(rows[n.name]["role"] == "removed" for n in retired)
+    leader.command(f"cluster add extra {HOST}:1", ok=False)
+    if leader is not seed:
+        edit(leader, f"transfer-leader {seed.name}")
+        await converge([seed, last], roles, leader=seed)
+    # A follower at ID 255 must be able to submit a read barrier and
+    # export without carrying 253 retired identities into the new group.
+    archive = last.root / "high.rift"
+    result = last.command(f"cluster backup {archive}")
+    assert result["ok"] and result["bytes"] == archive.stat().st_size > 5 * 1024 * 1024
+    last.stop()
+    seed.stop()
+    recover(last, "survivor", "survivor", True)
+    for node, group in ((last, "survivor"), (old, "restored")):
+        node.env["RIFT_CLUSTER_TOKEN"] = secrets.token_hex(24)
+        fresh = config(node, [node], backend, group=group, storage=group, bootstrap=False)
+        if group == "restored":
+            dest = node.root / group
+            dest.rmdir()
+            node.config.write_text(fresh)
+            restore(node, archive, dest, group, True)
+        node.start(fresh)
+        await converge([node], {node.name: "voter"})
+        await wait_value([node], "highest")
+        assert node.command("cluster")["state"]["voters"] == [1]
+        assert list(members(node)) == [node.name]
+        async with node.client() as client:
+            assert await send_one(client, consumer(pending=1)) == OK
+            for i in range(5):
+                assert await fetch(client) == [(i + 1, 1, BIG + BIG[:-1] + bytes([i]))]
+                assert await send_one(client, ack(i + 1)) == OK
+        node.stop()
+    print("ok: 255 permanent identities, high-ID promotion, transfer, restart, backup and survivor recovery")
 
 
 def main():
@@ -574,12 +701,12 @@ def main():
     backend = Backend("lobby", session_seconds=150)
     try:
         for run, names in ((capacity, ("alpha", "bravo", "charlie")),
-                           (highest_target, ("alpha", "zulu")),
+                           (highest_target, ("peer001", "peer128", "peer255")),
                            (expiry, ("alpha", "bravo", "charlie")),
                            (rolling, ("alpha", "bravo", "charlie")),
                            (portable, ("alpha", "bravo", "charlie", "fresh")),
                            (retired_voter, ("seed", "old", "new")),
-                           (churn, ("seed", "old", "new"))):
+                           (churn, ("seed", "old", "new", "last"))):
             with network(binary, names) as nodes:
                 try:
                     asyncio.run(asyncio.wait_for(run(nodes, backend), 150))

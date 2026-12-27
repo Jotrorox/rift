@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import closing
+from contextlib import closing, ExitStack
 import json
 from pathlib import Path
 import shutil
@@ -14,7 +14,7 @@ from admin_gyr import EXECUTOR, OBSERVER, WEB, configuration, run
 from bus_gyr import network
 from cluster_configuration import applied, source
 from managed_groups import configs, wait_count, wait_for_slots
-from managed_gyr import Proxy, command, free_range, wait_job
+from managed_gyr import Proxy, await_condition, command, free_range, wait_job
 from managed_peers import until
 from proxy import Backend, Player
 import s3_gyr as s3
@@ -49,11 +49,11 @@ def basic(binary):
 
 
 def cluster(binary):
-    with network(binary, ["alpha", "bravo", "charlie"]) as nodes:
+    with closing(Backend("lobby")) as lobby, network(binary, ["alpha", "bravo", "charlie"]) as nodes:
         alpha = nodes[0]
         port = free_range(1)
         alpha.env["RIFT_WEB_TOKEN"] = WEB
-        shared = source(nodes, 123).replace("  admin =", f"""
+        shared = source(nodes, 123).replace(":25566", f":{lobby.port}").replace("  admin =", f"""
   web = rift.peer == "alpha" and {{listen = "127.0.0.1:{port}"}} or false,
   admin =""")
         modules = alpha.root / "lua"
@@ -67,7 +67,12 @@ def cluster(binary):
             initial.write_text("return false")
         asyncio.run(applied(nodes, shared, 123))
         alpha.config.write_text(shared + "-- uncommitted local edit\n")
-        exercise("cluster", port)
+        with ExitStack() as visitors:
+            for i in range(81):
+                client = visitors.enter_context(closing(Player(nodes[1].game, f"Visitor{i:02d}", 774)))
+                assert client.where() == "lobby"
+            await_condition(lambda: alpha.command("cluster")["remote_players"] == 81)
+            exercise("cluster", port)
         asyncio.run(applied(nodes, shared + "-- published in dashboard\n", 123))
 
 

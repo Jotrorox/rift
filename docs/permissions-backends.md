@@ -52,6 +52,10 @@ to integrate another server. The clients all speak the proxy's native messaging 
 | `RIFT_BUS_TOKEN` | `bus.token_env` | `token_env` | The setting names the variable containing the secret |
 
 A comma-separated `RIFT_BUS_ADDRESSES` takes precedence over `RIFT_BUS_ADDRESS`.
+For managed launches, Rift supplies the advertised broker followed by up to
+30 endpoints from `messaging.failover`. The cluster can have up to 255
+members regardless of how many brokers appear in the connection list.
+
 [Managed instances](managed-servers.md) can request a per-launch bus login
 with `messaging = { preset = "backend" }` in their launch configuration.
 Rift passes the server name, group, assigned `RIFT_SERVER_PORT`, endpoints,
@@ -312,6 +316,11 @@ advertised endpoint. The Java suite also checks player packets, all typed
 permission edits, managed instance events and leadership transfer between
 three proxies. Build `rift-component` next to `rift` to include the Wasm
 component inventory, logs, restart and lifecycle notifications.
+
+The directory test starts voting proxies 254 and 255 in a full cluster
+configuration. The 253 learners stay offline.
+The test targets a remote player on the last proxy, checks delivery in
+the game connection and verifies backend failover and state reports.
 
 ```sh
 cargo test --locked --manifest-path sdk/backend/Cargo.toml --workspace

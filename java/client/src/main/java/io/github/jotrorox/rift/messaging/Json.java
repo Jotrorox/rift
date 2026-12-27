@@ -1,6 +1,7 @@
 package io.github.jotrorox.rift.messaging;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -50,6 +51,15 @@ public sealed interface Json {
             }
         }
         throw new IllegalArgumentException("Expected a JSON number");
+    }
+
+    /** @return an exact nonnegative number in the unsigned 64-bit range */
+    static BigInteger unsigned(Json item) {
+        if (item instanceof Num n && n.value().scale() <= 0 && n.value().signum() >= 0) {
+            BigInteger value = n.value().toBigIntegerExact();
+            if (value.bitLength() <= 64) return value;
+        }
+        throw new IllegalArgumentException("Expected an unsigned 64-bit integer");
     }
 
     /** @return the compact serialisation */

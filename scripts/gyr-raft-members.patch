@@ -1,0 +1,649 @@
+--- a/src/disk/disk.gyr
++++ b/src/disk/disk.gyr
+@@ -192,7 +192,7 @@
+     Ok(())
+ }
+ 
+-fn create(s: &mut Store, n: &mut raft.Node, seed: u64, voters: Option<u32>) -> Result<(), Error> {
++fn create(s: &mut Store, n: &mut raft.Node, seed: u64, voters: Option<raft.Members>) -> Result<(), Error> {
+     var name: [u8; >..] = []
+     state_path(s, &mut name)
+     if regular(&name)? || io(file.size(&s.lock))? != 0 { return Err(Error.Exists) }
+@@ -232,7 +232,7 @@
+     pair(s, n)
+ }
+ 
+-pub fn start_group(s: &mut Store, n: &mut raft.Node, seed: u64, voters: u32) -> Result<(), Error> {
++pub fn start_group(s: &mut Store, n: &mut raft.Node, seed: u64, voters: raft.Members) -> Result<(), Error> {
+     if s.phase != Phase.Open { return Err(Error.InvalidState) }
+     s.phase = Phase.Failed
+     create(s, n, seed, Some(voters))?
+--- a/src/journal.gyr
++++ b/src/journal.gyr
+@@ -31,7 +31,7 @@
+     if n.id != 0 || h.id != id || h.members != members { return Err(Error.InvalidConfig) }
+     if h.vote > members || (h.term == 0 && h.vote != 0) || h.base_term > h.term ||
+         (h.base == 0) != (h.base_term == 0) || !valid_config(h.config, members) ||
+-        (h.base == 0 && (image.len() != 0 || h.config.outgoing != 0)) ||
++        (h.base == 0 && (image.len() != 0 || any(h.config.outgoing))) ||
+         h.base > h.commit || h.commit > h.last || h.last > MAX_INDEX || h.last - h.base != rows.len() as u64 {
+         return Err(Error.Corrupt)
+     }
+@@ -41,7 +41,7 @@
+     for i, e in rows {
+         if e.index != h.base + 1 + i as u64 || e.term == 0 || e.term < prev || e.term > h.term ||
+             (e.noop && e.data.len() != 0) { return Err(Error.Corrupt) }
+-        if e.config.voters != 0 || e.config.outgoing != 0 {
++        if any(e.config.voters) || any(e.config.outgoing) {
+             if e.noop || e.data.len() != 0 || !valid_config(e.config, members) || !follows(prior, e.config) {
+                 return Err(Error.Corrupt)
+             }
+--- a/src/limits.gyr
++++ b/src/limits.gyr
+@@ -1,2 +1,2 @@
+ // Fixed peer pool, with server IDs 1 through members. Zero means unknown.
+-pub const MEMBERS_MAX: usize = 31
++pub const MEMBERS_MAX: usize = 255
+--- /dev/null
++++ b/src/members.gyr
+@@ -0,0 +1,114 @@
++use std.bytes
++
++// IDs are one-based. Word zero holds 1..64, word three holds 193..255.
++// The last bit is reserved. Never truncate a set read from disk or a peer.
++pub struct Members {
++    pub words: [u64; 4],
++}
++
++pub const EMPTY_MEMBERS: Members = Members { words: [0; 4] }
++pub const MEMBERS_BYTES: usize = 32
++
++pub fn member(id: usize) -> Members { add(EMPTY_MEMBERS, id) }
++
++pub fn prefix(n: usize) -> Members {
++    var m = EMPTY_MEMBERS
++    if n > MEMBERS_MAX { return m }
++    for i in 0..n / 64 { m.words[i] = 0xFFFFFFFFFFFFFFFF }
++    m.words[n / 64] = ((1 as u64) << (n % 64)) - 1
++    m
++}
++
++pub fn has(m: Members, id: usize) -> bool {
++    if id == 0 || id > MEMBERS_MAX { return false }
++    m.words[(id - 1) / 64] & ((1 as u64) << ((id - 1) % 64)) != 0
++}
++
++pub fn add(m: Members, id: usize) -> Members {
++    if id == 0 || id > MEMBERS_MAX { return m }
++    var out = m
++    out.words[(id - 1) / 64] |= (1 as u64) << ((id - 1) % 64)
++    out
++}
++
++pub fn remove(m: Members, id: usize) -> Members {
++    if id == 0 || id > MEMBERS_MAX { return m }
++    var out = m
++    out.words[(id - 1) / 64] &= ~((1 as u64) << ((id - 1) % 64))
++    out
++}
++
++pub fn toggle(m: Members, id: usize) -> Members {
++    if id == 0 || id > MEMBERS_MAX { return m }
++    var out = m
++    out.words[(id - 1) / 64] ^= (1 as u64) << ((id - 1) % 64)
++    out
++}
++
++pub fn combine(a: Members, b: Members) -> Members {
++    var out = a
++    for i in 0..4 { out.words[i] |= b.words[i] }
++    out
++}
++
++pub fn intersect(a: Members, b: Members) -> Members {
++    var out = a
++    for i in 0..4 { out.words[i] &= b.words[i] }
++    out
++}
++
++pub fn difference(a: Members, b: Members) -> Members {
++    var out = a
++    for i in 0..4 { out.words[i] &= ~b.words[i] }
++    out
++}
++
++pub fn any(m: Members) -> bool {
++    m.words[0] | m.words[1] | m.words[2] | m.words[3] != 0
++}
++
++pub fn equal(a: Members, b: Members) -> bool {
++    for i in 0..4 {
++        if a.words[i] != b.words[i] { return false }
++    }
++    true
++}
++
++pub fn subset(a: Members, b: Members) -> bool {
++    for i in 0..4 {
++        if a.words[i] & ~b.words[i] != 0 { return false }
++    }
++    true
++}
++
++pub fn count(m: Members) -> usize {
++    var total: usize = 0
++    for i in 0..4 {
++        var word = m.words[i]
++        while word != 0 {
++            word &= word - 1
++            total += 1
++        }
++    }
++    total
++}
++
++// A mask is exactly four big-endian words in increasing slot order.
++pub fn encode_members(m: Members) -> [u8; MEMBERS_BYTES] {
++    var out: [u8; MEMBERS_BYTES] = [0; MEMBERS_BYTES]
++    for i in 0..4 { bytes.set_u64be(&mut out, i * 8, m.words[i]) }
++    out
++}
++
++fn read_members(data: &[u8], at: usize) -> Members {
++    var m = EMPTY_MEMBERS
++    for i in 0..4 { m.words[i] = bytes.get_u64be(data, at + i * 8) }
++    m
++}
++
++pub fn decode_members(data: &[u8]) -> Option<Members> {
++    if data.len() != MEMBERS_BYTES { return None }
++    let m = read_members(data, 0)
++    if !subset(m, prefix(MEMBERS_MAX)) { return None }
++    Some(m)
++}
+--- a/src/membership.gyr
++++ b/src/membership.gyr
+@@ -1,29 +1,24 @@
+ // Bit zero names server 1. Slots outside the active voter sets are
+ // learners. They receive the log but cannot campaign or form a quorum.
+ pub struct Config {
+-    pub voters: u32,
+-    pub outgoing: u32,
++    pub voters: Members,
++    pub outgoing: Members,
+ }
+ 
+-const NONE: Config = Config { voters: 0, outgoing: 0 }
+-
+-pub fn member(id: usize) -> u32 {
+-    if id == 0 || id > MEMBERS_MAX { return 0 }
+-    (1 as u32) << (id - 1)
+-}
++const NONE: Config = Config { voters: EMPTY_MEMBERS, outgoing: EMPTY_MEMBERS }
+ 
+ fn valid_config(c: Config, slots: usize) -> bool {
+     if slots == 0 || slots > MEMBERS_MAX { return false }
+-    c.voters != 0 && c.voters != c.outgoing && (c.voters | c.outgoing) >> slots == 0
++    any(c.voters) && !equal(c.voters, c.outgoing) && subset(combine(c.voters, c.outgoing), prefix(slots))
+ }
+ 
+ fn follows(old: Config, next: Config) -> bool {
+-    if old.outgoing == 0 { return next.outgoing == old.voters }
+-    next.outgoing == 0 && next.voters == old.voters
++    if !any(old.outgoing) { return equal(next.outgoing, old.voters) }
++    !any(next.outgoing) && equal(next.voters, old.voters)
+ }
+ 
+ pub fn config(n: &Node) -> Config { n.active }
+-pub fn is_voter(n: &Node, id: usize) -> bool { (n.active.voters | n.active.outgoing) & member(id) != 0 }
++pub fn is_voter(n: &Node, id: usize) -> bool { has(n.active.voters, id) || has(n.active.outgoing, id) }
+ 
+ pub fn matched(n: &Node, id: usize) -> u64 {
+     if n.role != Role.Leader || id == 0 || id > n.members { return 0 }
+@@ -37,7 +32,7 @@
+     var i = index
+     while i > n.base {
+         let c = n.log[(i - n.base - 1) as usize].config
+-        if c.voters != 0 { return (c, i) }
++        if any(c.voters) { return (c, i) }
+         i -= 1
+     }
+     (n.base_config, n.base)
+@@ -49,60 +44,67 @@
+     n.config_index = index
+ }
+ 
+-fn won(n: &Node, mask: u32) -> bool {
++fn won(n: &Node, mask: Members) -> bool {
+     var votes: usize = 0
+     var count: usize = 0
+     for id in 1..n.members + 1 {
+-        if mask & member(id) == 0 { continue }
++        if !has(mask, id) { continue }
+         count += 1
+         if id == n.id || n.peers[id].voted { votes += 1 }
+     }
+     votes > count / 2
+ }
+ 
+-// Bound work by the voter count even after a long partition.
+-fn quorum_index(n: &Node, mask: u32) -> u64 {
++// Every voter counts toward the threshold. Only matches above the
++// existing commit can advance it, so omit the rest from the sort. If
++// fewer than a majority remain, the committed prefix stays unchanged.
++fn quorum_index(n: &Node, mask: Members) -> u64 {
+     var matches: [u64; MEMBERS_MAX] = [0; MEMBERS_MAX]
+-    var count: usize = 0
++    var voters: usize = 0
++    var votes: usize = 0
+     for id in 1..n.members + 1 {
+-        if mask & member(id) == 0 { continue }
++        if !has(mask, id) { continue }
++        voters += 1
+         let v = matched(n, id)
+-        var j = count
++        if v <= n.commit { continue }
++        var j = votes
+         while j > 0 && matches[j - 1] < v {
+             matches[j] = matches[j - 1]
+             j -= 1
+         }
+         matches[j] = v
+-        count += 1
++        votes += 1
+     }
+-    matches[count / 2]
++    if votes <= voters / 2 { return n.commit }
++    matches[voters / 2]
+ }
+ 
+ // Both sides must agree on the joint entry. A new leader's no-op
+ // completes any inherited joint change under the same quorum rule.
+ fn advance(n: &mut Node) -> Result<(), Error> {
+     loop {
++        if n.commit == last_index(n) { return Ok(()) }
+         var index = quorum_index(n, n.active.voters)
+-        if n.active.outgoing != 0 { index = index.min(quorum_index(n, n.active.outgoing)) }
++        if any(n.active.outgoing) { index = index.min(quorum_index(n, n.active.outgoing)) }
+         if index <= n.commit || term_at(n, index) != n.term { return Ok(()) }
+         commit_to(n, index)
+         broadcast(n)
+         if index < n.config_index { return Ok(()) }
+-        if n.active.outgoing == 0 {
++        if !any(n.active.outgoing) {
+             if !is_voter(n, n.id) { follow(n, n.term) }
+             return Ok(())
+         }
+-        let final = Config { voters: n.active.voters, outgoing: 0 }
++        let final = Config { voters: n.active.voters, outgoing: EMPTY_MEMBERS }
+         append_after(n, last_index(n), n.term, false, final, "")?
+         // The new set may already have a majority of one.
+     }
+ }
+ 
+-pub fn changing(n: &Node) -> bool { n.active.outgoing != 0 || n.config_index > n.commit }
++pub fn changing(n: &Node) -> bool { any(n.active.outgoing) || n.config_index > n.commit }
+ 
+ // Return the joint entry's index. Wait for the final stable config
+ // update before reporting the change as complete.
+-pub fn reconfigure(n: &mut Node, voters: u32) -> Result<u64, Error> {
++pub fn reconfigure(n: &mut Node, voters: Members) -> Result<u64, Error> {
+     if n.role != Role.Leader { return Err(Error.NotLeader) }
+     if changing(n) || n.commit == 0 || term_at(n, n.commit) != n.term { return Err(Error.Busy) }
+     let joint = Config { voters: voters, outgoing: n.active.voters }
+@@ -111,7 +113,7 @@
+     if prev >= MAX_INDEX - 1 { return Err(Error.Exhausted) }
+     if !n.log.try_reserve(2) { return Err(Error.NoSpace) }
+     for id in 1..n.members + 1 {
+-        if voters & member(id) != 0 && !is_voter(n, id) && matched(n, id) < prev { return Err(Error.Lagging) }
++        if has(voters, id) && !is_voter(n, id) && matched(n, id) < prev { return Err(Error.Lagging) }
+     }
+     append_after(n, prev, n.term, false, joint, "")?
+     broadcast(n)
+@@ -124,7 +126,7 @@
+ // the transition using only votes and acks from the new majority.
+ fn can_campaign(n: &Node) -> bool {
+     if is_voter(n, n.id) { return true }
+-    if n.active.outgoing != 0 || n.config_index <= n.commit { return false }
++    if any(n.active.outgoing) || n.config_index <= n.commit { return false }
+     let (joint, _) = config_at(n, n.config_index - 1)
+-    joint.outgoing & member(n.id) != 0
++    has(joint.outgoing, n.id)
+ }
+--- a/src/raft.gyr
++++ b/src/raft.gyr
+@@ -15,8 +15,8 @@
+     pub log_term: u64,
+     pub commit: u64,
+     pub entry_term: u64,
+-    pub voters: u32,
+-    pub outgoing: u32,
++    pub voters: Members,
++    pub outgoing: Members,
+     pub data: &[u8],
+ }
+ 
+@@ -60,7 +60,7 @@
+     if applied < n.base { return Some(Update.Snapshot(snapshot(n).unwrap())) }
+     let e = entry(n, applied + 1).unwrap()
+     if e.noop { return Some(Update.Noop(e.index)) }
+-    if e.config.voters != 0 { return Some(Update.Config(e)) }
++    if any(e.config.voters) { return Some(Update.Config(e)) }
+     Some(Update.Command(e))
+ }
+ 
+@@ -184,11 +184,11 @@
+ 
+ pub fn init(n: &mut Node, id: usize, members: usize, seed: u64) -> Result<(), Error> {
+     if members > MEMBERS_MAX { return Err(Error.InvalidConfig) }
+-    init_group(n, id, members, seed, ((1 as u32) << members) - 1)
+-}
+-
+-pub fn init_group(n: &mut Node, id: usize, members: usize, seed: u64, voters: u32) -> Result<(), Error> {
+-    let initial = Config { voters: voters, outgoing: 0 }
++    init_group(n, id, members, seed, prefix(members))
++}
++
++pub fn init_group(n: &mut Node, id: usize, members: usize, seed: u64, voters: Members) -> Result<(), Error> {
++    let initial = Config { voters: voters, outgoing: EMPTY_MEMBERS }
+     if n.id != 0 || id == 0 || id > members || !valid_config(initial, members) { return Err(Error.InvalidConfig) }
+     n.base_config = initial
+     n.active = initial
+@@ -234,11 +234,11 @@
+     let reuse = n.data.len() - end
+     if keep == n.log.len() && !n.log.try_reserve(1) { return Err(Error.NoSpace) }
+     if data.len() > reuse && !n.data.try_reserve(data.len() - reuse) { return Err(Error.NoSpace) }
+-    if c.voters != 0 || prev < n.config_index {
++    if any(c.voters) || prev < n.config_index {
+         let (before, index) = config_at(n, prev)
+-        if c.voters != 0 && !follows(before, c) { return Err(Error.InvalidConfig) }
+-        n.active = if c.voters == 0 { before } else { c }
+-        n.config_index = if c.voters == 0 { index } else { prev + 1 }
++        if any(c.voters) && !follows(before, c) { return Err(Error.InvalidConfig) }
++        n.active = if !any(c.voters) { before } else { c }
++        n.config_index = if !any(c.voters) { index } else { prev + 1 }
+     }
+     n.stable = n.stable.min(prev)
+     vec.truncate(&mut n.data, end)
+@@ -250,7 +250,7 @@
+ }
+ 
+ fn elect(n: &mut Node) -> Result<(), Error> {
+-    if !won(n, n.active.voters) || (n.active.outgoing != 0 && !won(n, n.active.outgoing)) { return Ok(()) }
++    if !won(n, n.active.voters) || (any(n.active.outgoing) && !won(n, n.active.outgoing)) { return Ok(()) }
+     let prev = last_index(n)
+     append_after(n, prev, n.term, true, NONE, "")?
+     n.role = Role.Leader
+--- a/src/rpc.gyr
++++ b/src/rpc.gyr
+@@ -3,43 +3,55 @@
+ pub fn poll(n: &mut Node) -> Option<Request> {
+     for _ in 0..n.members {
+         n.cursor = n.cursor % n.members + 1
+-        let id = n.cursor
+-        if !n.peers[id].pending { continue }
+-        n.peers[id].pending = false
+-        let last = last_index(n)
+-        var r = Request {
+-            kind: Kind.Vote, sender: n.id, target: id, term: n.term,
+-            index: last, log_term: term_at(n, last), commit: n.commit, entry_term: 0, voters: 0, outgoing: 0, data: "",
+-        }
+-        if n.role == Role.Candidate { return Some(r) }
+-        let next = n.peers[id].next
+-        if next <= n.base {
+-            r.kind = Kind.Snapshot
+-            r.commit = n.base
+-            r.index = n.base
+-            r.log_term = n.base_term
+-            r.voters = n.base_config.voters
+-            r.outgoing = n.base_config.outgoing
+-            r.data = &n.image
+-        } else if next <= last {
+-            let e = entry(n, next).unwrap()
+-            r.commit = n.commit.min(next)
+-            r.kind = if e.noop { Kind.Noop } else { Kind.Command }
+-            if e.config.voters != 0 {
+-                r.kind = Kind.Config
+-                r.voters = e.config.voters
+-                r.outgoing = e.config.outgoing
+-            }
+-            r.index = next - 1
+-            r.log_term = term_at(n, r.index)
+-            r.entry_term = e.term
+-            r.data = e.data
+-        } else {
+-            r.kind = Kind.Heartbeat
+-        }
+-        return Some(r)
++        if n.peers[n.cursor].pending { return poll_peer(n, n.cursor) }
+     }
+     None
++}
++
++// A bounded transport may scan its own rotating subset without consuming
++// the pending bits of peers it cannot yet serve.
++pub fn poll_peer(n: &mut Node, id: usize) -> Option<Request> {
++    if id == 0 || id > n.members || id == n.id || !n.peers[id].pending { return None }
++    n.peers[id].pending = false
++    let last = last_index(n)
++    var r = Request {
++        kind: Kind.Vote, sender: n.id, target: id, term: n.term,
++        index: last, log_term: term_at(n, last), commit: n.commit, entry_term: 0, voters: EMPTY_MEMBERS, outgoing: EMPTY_MEMBERS, data: "",
++    }
++    if n.role == Role.Candidate { return Some(r) }
++    let next = n.peers[id].next
++    if next <= n.base {
++        r.kind = Kind.Snapshot
++        r.commit = n.base
++        r.index = n.base
++        r.log_term = n.base_term
++        r.voters = n.base_config.voters
++        r.outgoing = n.base_config.outgoing
++        r.data = &n.image
++    } else if next <= last {
++        let e = entry(n, next).unwrap()
++        r.commit = n.commit.min(next)
++        r.kind = if e.noop { Kind.Noop } else { Kind.Command }
++        if any(e.config.voters) {
++            r.kind = Kind.Config
++            r.voters = e.config.voters
++            r.outgoing = e.config.outgoing
++        }
++        r.index = next - 1
++        r.log_term = term_at(n, r.index)
++        r.entry_term = e.term
++        r.data = e.data
++    } else {
++        r.kind = Kind.Heartbeat
++    }
++    Some(r)
++}
++
++// Retry from current state instead of retaining a borrowed log slice.
++pub fn retry_peer(n: &mut Node, id: usize) {
++    if id > 0 && id <= n.members && id != n.id && n.role != Role.Follower {
++        n.peers[id].pending = true
++    }
+ }
+ 
+ fn addressed(n: &Node, sender: usize, target: usize) -> bool {
+@@ -52,7 +64,7 @@
+     if r.kind != Kind.Command && r.kind != Kind.Snapshot && r.data.len() != 0 { return false }
+     if r.kind == Kind.Config || r.kind == Kind.Snapshot {
+         if !valid_config(Config { voters: r.voters, outgoing: r.outgoing }, n.members) { return false }
+-    } else if r.voters != 0 || r.outgoing != 0 { return false }
++    } else if any(r.voters) || any(r.outgoing) { return false }
+     if r.kind == Kind.Command || r.kind == Kind.Noop || r.kind == Kind.Config {
+         return r.index < MAX_INDEX && r.entry_term > 0 && r.entry_term >= r.log_term && r.entry_term <= r.term
+     }
+@@ -143,7 +155,7 @@
+ 
+ // An authenticated follower may include its next available index when
+ // rejecting a missing predecessor. Never trust a hint to advance or to
+-// undo a match. Zero selects the one-index fallback used by GRF2.
++// undo a match. Zero selects the one-index fallback used by GRF3.
+ pub fn respond_hint(n: &mut Node, r: Reply, hint: u64) -> Result<(), Error> {
+     if !addressed(n, r.sender, r.target) || r.term == 0 || r.index > MAX_INDEX { return Err(Error.InvalidMessage) }
+     if r.term > n.term { follow(n, r.term) }
+--- a/src/storage.gyr
++++ b/src/storage.gyr
+@@ -1,12 +1,23 @@
+ use std.bytes
+ use std.math.crc32c
+ 
+-// GRS2, id, members, vote, reserved, then six little-endian u64s and two voter masks.
++// GRS3, id, members, vote, reserved, six little-endian u64s, then two
++// canonical 32-byte voter masks (see encode_members).
+ // The record table holds (term, exclusive byte end, noop flag, voter masks).
+ // Snapshot and log bytes follow the table, then a CRC32C of the whole body.
+-const MAGIC: u32 = 0x32535247
+-const HEADER: usize = 64
+-const RECORD: usize = 25
++const MAGIC: u32 = 0x33535247
++const HEADER: usize = 56 + 2 * MEMBERS_BYTES
++const RECORD: usize = 17 + 2 * MEMBERS_BYTES
++
++fn write_config(out: &mut [u8], at: usize, c: Config) {
++    for i, b in encode_members(c.voters) { out[at + i] = b }
++    for i, b in encode_members(c.outgoing) { out[at + MEMBERS_BYTES + i] = b }
++}
++
++// validate_log checks both sets against the actual number of slots.
++fn read_config(buf: &[u8], at: usize) -> Config {
++    Config { voters: read_members(buf, at), outgoing: read_members(buf, at + MEMBERS_BYTES) }
++}
+ 
+ fn store(out: &mut [u8; >..], data: &[u8]) -> Result<(), Error> {
+     if !out.try_reserve(data.len()) { return Err(Error.NoSpace) }
+@@ -30,16 +41,14 @@
+     bytes.set_u64le(&mut header, 32, n.base_term)
+     bytes.set_u64le(&mut header, 40, n.image.len() as u64)
+     bytes.set_u64le(&mut header, 48, n.log.len() as u64)
+-    bytes.set_u32le(&mut header, 56, n.base_config.voters)
+-    bytes.set_u32le(&mut header, 60, n.base_config.outgoing)
++    write_config(&mut header, 56, n.base_config)
+     store(out, &header)?
+     for r in n.log {
+         var row: [u8; RECORD] = [0; RECORD]
+         bytes.set_u64le(&mut row, 0, r.term)
+         bytes.set_u64le(&mut row, 8, r.end as u64)
+         if r.noop { row[16] = 1 }
+-        bytes.set_u32le(&mut row, 17, r.config.voters)
+-        bytes.set_u32le(&mut row, 21, r.config.outgoing)
++        write_config(&mut row, 17, r.config)
+         store(out, &row)?
+     }
+     store(out, &n.image)?
+@@ -55,12 +64,12 @@
+         term: bytes.get_u64le(buf, at),
+         end: bytes.get_u64le(buf, at + 8) as usize,
+         noop: buf[at + 16] == 1,
+-        config: Config { voters: bytes.get_u32le(buf, at + 17), outgoing: bytes.get_u32le(buf, at + 21) },
++        config: read_config(buf, at + 17),
+     }
+ }
+ 
+ fn base_config(buf: &[u8]) -> Config {
+-    Config { voters: bytes.get_u32le(buf, 56), outgoing: bytes.get_u32le(buf, 60) }
++    read_config(buf, 56)
+ }
+ 
+ // Give the record walk its own frame. Keeping restore's u64 header
+@@ -68,7 +77,7 @@
+ #[noinline]
+ fn validate_log(buf: &[u8], members: usize, count: usize, len: usize) -> Result<(), Error> {
+     let initial = base_config(buf)
+-    if !valid_config(initial, members) || (bytes.get_u64le(buf, 24) == 0 && initial.outgoing != 0) { return Err(Error.Corrupt) }
++    if !valid_config(initial, members) || (bytes.get_u64le(buf, 24) == 0 && any(initial.outgoing)) { return Err(Error.Corrupt) }
+     var prior = initial
+     var prev_term = bytes.get_u64le(buf, 32)
+     var prev_end: usize = 0
+@@ -79,7 +88,7 @@
+         if r.term == 0 || r.term < prev_term || r.end < prev_end || (r.noop && r.end != prev_end) {
+             return Err(Error.Corrupt)
+         }
+-        if r.config.voters != 0 || r.config.outgoing != 0 {
++        if any(r.config.voters) || any(r.config.outgoing) {
+             if r.noop || r.end != prev_end || !valid_config(r.config, members) || !follows(prior, r.config) {
+                 return Err(Error.Corrupt)
+             }
+--- a/src/transport/transport.gyr
++++ b/src/transport/transport.gyr
+@@ -138,7 +138,7 @@
+     Ok(index)
+ }
+ 
+-pub fn reconfigure(s: &mut disk.Store, n: &mut raft.Node, voters: u32) -> Result<u64, Error> {
++pub fn reconfigure(s: &mut disk.Store, n: &mut raft.Node, voters: raft.Members) -> Result<u64, Error> {
+     if !disk.paired(s, n) { return Err(Error.Config) }
+     let index = match raft.reconfigure(n, voters) {
+         Ok(v) => v,
+@@ -295,7 +295,7 @@
+             let probe = raft.Request {
+                 kind: raft.Kind.Heartbeat, sender: r.sender, target: r.target, term: r.term,
+                 index: r.index, log_term: r.log_term, commit: r.commit.min(r.index),
+-                entry_term: 0, voters: 0, outgoing: 0, data: "",
++                entry_term: 0, voters: raft.EMPTY_MEMBERS, outgoing: raft.EMPTY_MEMBERS, data: "",
+             }
+             let size = wire.encode_request(&probe, &mut frame).unwrap()
+             send(t, r.target, &frame[0..size])
+--- a/src/wire/batch.gyr
++++ b/src/wire/batch.gyr
+@@ -19,7 +19,7 @@
+         let e = raft.entry(n, index + 1).unwrap()
+         if e.data.len() > out.len() - end - REQUEST_HEADER { break }
+         var kind = if e.noop { Kind.Noop } else { Kind.Command }
+-        if e.config.voters != 0 { kind = Kind.Config }
++        if raft.any(e.config.voters) { kind = Kind.Config }
+         let r = Request {
+             kind: kind, sender: first.sender, target: first.target, term: first.term, index: index,
+             log_term: prev, commit: raft.committed(n).min(e.index), entry_term: e.term,
+--- a/src/wire/wire.gyr
++++ b/src/wire/wire.gyr
+@@ -6,14 +6,15 @@
+ 
+ pub enum Error { ShortBuffer, TooLarge, Malformed }
+ 
+-// GRF2, message type, kind, sender, target, term, index. A request adds
++// GRF3, message type, kind, sender, target, term, index. A request adds
+ // log_term, commit, entry_term, a u32 length, two voter masks and data.
+-const MAGIC: u32 = 0x47524632
++const MAGIC: u32 = 0x47524633
+ const REQUEST: u8 = 0
+ const REJECTED: u8 = 1
+ const ACCEPTED: u8 = 2
+ pub const REPLY_SIZE: usize = 24
+-pub const REQUEST_HEADER: usize = 60
++const OUTGOING: usize = 52 + raft.MEMBERS_BYTES
++pub const REQUEST_HEADER: usize = OUTGOING + raft.MEMBERS_BYTES
+ 
+ fn tag(kind: Kind) -> u8 {
+     match kind {
+@@ -58,13 +59,14 @@
+ pub fn encode_request(r: &Request, out: &mut [u8]) -> Result<usize, Error> {
+     if r.data.len() as u64 > 0xFFFFFFFF { return Err(Error.TooLarge) }
+     if out.len() < REQUEST_HEADER || out.len() - REQUEST_HEADER < r.data.len() { return Err(Error.ShortBuffer) }
++    if !raft.subset(raft.combine(r.voters, r.outgoing), raft.prefix(raft.MEMBERS_MAX)) { return Err(Error.Malformed) }
+     prefix(out, REQUEST, r.kind, r.sender, r.target, r.term, r.index)?
+     bytes.set_u64be(out, 24, r.log_term)
+     bytes.set_u64be(out, 32, r.commit)
+     bytes.set_u64be(out, 40, r.entry_term)
+     bytes.set_u32be(out, 48, r.data.len() as u32)
+-    bytes.set_u32be(out, 52, r.voters)
+-    bytes.set_u32be(out, 56, r.outgoing)
++    for i, b in raft.encode_members(r.voters) { out[52 + i] = b }
++    for i, b in raft.encode_members(r.outgoing) { out[OUTGOING + i] = b }
+     for i, b in r.data { out[REQUEST_HEADER + i] = b }
+     Ok(REQUEST_HEADER + r.data.len())
+ }
+@@ -83,8 +85,8 @@
+         log_term: bytes.get_u64be(frame, 24),
+         commit: bytes.get_u64be(frame, 32),
+         entry_term: bytes.get_u64be(frame, 40),
+-        voters: bytes.get_u32be(frame, 52),
+-        outgoing: bytes.get_u32be(frame, 56),
++        voters: match raft.decode_members(&frame[52..OUTGOING]) { Some(m) => m, None => return Err(Error.Malformed) },
++        outgoing: match raft.decode_members(&frame[OUTGOING..REQUEST_HEADER]) { Some(m) => m, None => return Err(Error.Malformed) },
+         data: &frame[REQUEST_HEADER..frame.len()],
+     })
+ }

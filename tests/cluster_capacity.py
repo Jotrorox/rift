@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Exercise a full Raft mesh, large checkpoint transfers and portable recovery.
 
-Run separately from timing-sensitive suites. Up to 31 proxies plus two
-loopback game fixtures run locally with fresh identity and state directories.
+Run separately from timing-sensitive suites. The default mesh runs 31 proxies
+and two game fixtures locally. Budget N*(N-1) UDP source ports for N proxies.
 """
 
 import argparse
@@ -10,9 +10,10 @@ import asyncio
 import secrets
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from bus_gyr import BIG, HOST, OK, ack, consumer, fetch, network, send_one
+from bus_gyr import BIG, HOST, OK, ack, consumer, fetch, high_slot_members, network, send_one
 from cluster_configuration import applied
 from cluster_gyr import eventually, queues_ready
 from cluster_membership import config, edit, marker, members, wait_value
@@ -187,7 +188,7 @@ async def run(nodes, lobby, games, rounds):
 
 
 def check_hosts(nodes, text):
-    # Exercise every host range and all 30 distinct controller bits. A
+    # Exercise every host range and all 254 distinct controller bits. A
     # narrow controller mask would alias at least two of these grants.
     node = nodes[0]
     (node.root / "seed").mkdir()
@@ -205,33 +206,47 @@ def check_hosts(nodes, text):
 
 
 async def mesh(nodes, backend):
-    """Use every vote, authenticated route and owner slot, including bit 30."""
+    """Run a complete voting mesh and validate maximum configuration sizes."""
     count = len(nodes)
-    mask = (1 << count) - 1
+    voters = list(range(1, count + 1))
     sources = [config(node, nodes, backend) for node in nodes]
-    if count == 31:
-        nodes[0].check(sources[0].replace("peers = { ", 'peers = { overflow = "127.0.0.1:1", '), False)
-        check_hosts(nodes, sources[0])
-    for node, source_text in zip(nodes, sources, strict=True):
-        node.start(source_text)
+    seed = nodes[0]
+    roster = [seed, *high_slot_members([seed])[:-1]]
+    for i, peer in enumerate(roster[1:], 2):
+        peer.name = f"peer{i:03}"
+    full = config(seed, roster, backend)
+    seed.check(full, True)
+    seed.check(full.replace("peers = { ", 'peers = { overflow = "127.0.0.1:1", '), False)
+    check_hosts(roster, full)
+    # Bring listeners up in parallel. Waiting on every local admin port
+    # before launching the next process makes early voters spend most of
+    # the startup window repeatedly dialing peers that have yet to start.
+    loop = asyncio.get_running_loop()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        await asyncio.gather(*(loop.run_in_executor(pool, node.start, text)
+                               for node, text in zip(nodes, sources, strict=True)))
+
+    def observe(node):
+        data = node.command("cluster")
+        state = data["state"]
+        connected = sum(row["connected"] for row in data["peers"])
+        assert state["voters"] == voters, (node.name, state["voters"])
+        ready = state["ready"] and data["claims"]["ready"] and not state["changing"]
+        return node.name, state["leader"], state["term"], connected, ready
 
     def summary():
-        rows = []
-        for node in nodes:
-            data = node.command("cluster")
-            state = data["state"]
-            connected = sum(row["connected"] for row in data["peers"])
-            rows.append((node.name, state["leader"], state["term"], connected, state["voter_mask"],
-                         state["ready"] and data["claims"]["ready"] and not state["changing"]))
-        return rows
+        # Sample members close together so an election does not make
+        # the first observations stale by the end of a large sweep.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            return list(pool.map(observe, nodes))
 
     def ready(rows):
-        return rows[0][1] and all(row[1:3] == rows[0][1:3] and row[3:] == (count - 1, mask, True)
+        return rows[0][1] and all(row[1:3] == rows[0][1:3] and row[3:] == (count - 1, True)
                                   for row in rows)
 
     rows = await eventually(summary, ready, timeout=60, interval=.25)
     leader = next(node for node in nodes if node.name == rows[0][1])
-    assert leader.command("cluster")["admission_slots"] == 31 * 16384
+    assert leader.command("cluster")["admission_slots"] == 255 * 16384
     assert nodes[-1].command("cluster")["slot"] == count
     await eventually(lambda: members(leader), lambda r: all(p["lag"] == 0 for p in r.values()))
     if leader is not nodes[-1]:
@@ -340,13 +355,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("rift"))
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--mesh-size", type=int, default=31, help="3 to 31 voting proxies")
+    parser.add_argument("--mesh-size", type=int, default=31, help="3 to 255 voting proxies")
     parser.add_argument("--journal-mib", type=int, default=64, help="retained data, 8 to 256 MiB")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
-    if not 3 <= args.mesh_size <= 31 or not 8 <= args.journal_mib <= 256:
-        parser.error("expect --mesh-size 3 through 31 and --journal-mib 8 through 256")
+    if not 3 <= args.mesh_size <= 255 or not 8 <= args.journal_mib <= 256:
+        parser.error("expect --mesh-size 3 through 255 and --journal-mib 8 through 256")
     binary = args.binary.resolve(strict=True)
     lobby, games = Backend("lobby", session_seconds=TIMEOUT), Backend("games", session_seconds=TIMEOUT)
     try:
@@ -358,7 +373,7 @@ def main():
                     if node.log.exists():
                         print(node.name, node.log.read_text()[-2048:])
                 raise
-        with network(binary, [f"peer{i:02}" for i in range(1, args.mesh_size + 1)]) as nodes:
+        with network(binary, [f"peer{i:03}" for i in range(1, args.mesh_size + 1)]) as nodes:
             try:
                 asyncio.run(asyncio.wait_for(mesh(nodes, lobby), TIMEOUT))
             finally:

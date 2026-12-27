@@ -101,6 +101,9 @@ def check_config(nodes, first, cfg):
         alpha.check(consumer.replace(f"address='{HOST}'", f"address='{invalid}'"), False)
     for invalid in ("memory_mb=-1", "max_instances=0", "memory_mb=0", "max_instances=257", "unknown=1024"):
         bravo.check(host.replace(EXPORT, EXPORT + f",capacity={{{invalid}}}"), False)
+    for threshold, valid in ((65536, True), (255 * 16384, True), (255 * 16384 + 1, False)):
+        scaling = f"scaling={{capacity_per_instance=5,queue_threshold={threshold}}}"
+        alpha.check(consumer.replace("instances=0", scaling), valid)
     bravo.check(host.replace("template='game'", "template='game',reservation_mb=0"), False)
     # Private game networks can reuse a port on different machines.
     for node in nodes:
@@ -497,8 +500,8 @@ def spare_and_queues(nodes, first, lobby):
     print("ok automatic spare, shared claims, queue dispatch and cross-host retirement", flush=True)
 
 
-def run(binary, case):
-    with network(binary, ["alpha", "bravo", "charlie"]) as nodes, closing(Backend("lobby")) as lobby:
+def run(binary, case, names=("alpha", "bravo", "charlie")):
+    with network(binary, names) as nodes, closing(Backend("lobby")) as lobby:
         try:
             case(nodes, free_range(5), lobby.port)
             assert not lobby.errors, lobby.errors

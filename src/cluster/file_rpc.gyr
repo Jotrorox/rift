@@ -21,16 +21,55 @@ const FILE_HEAD: usize = 62
 const FILE_RESULT: usize = 19
 
 struct FileRequest {
-    serial: u64, sent: bool, complete: bool, code: u8, peer: [u8; ..64],
-    packet: [u8; ..FILE_REQUEST_MAX], answer: [u8; ..FILE_ANSWER_MAX],
+    serial: u64, sent: bool, complete: bool, code: u8, peer: [u8; ..64], received: usize,
 }
 
-const NO_FILE_RPC: FileRequest = FileRequest { serial: 0, sent: false, complete: false, code: 0, peer: [], packet: [], answer: [] }
+const NO_FILE_RPC: FileRequest = FileRequest { serial: 0, sent: false, complete: false, code: 0, peer: [], received: 0 }
 static var FILE_RPCS: [FileRequest; bus.PEERS] = [NO_FILE_RPC; bus.PEERS]
 static var FILE_SERIAL: u64 = 0
 
+// One row per active call. The sender takes the request before suspension
+// and puts back only the corresponding reply. An idle route owns no data.
+// Neither the rows directory nor a view of its contents crosses an await.
+static var FILE_PAYLOADS: Option<mem.Rows<u8>> = None
+
+fn take_file_rows() -> mem.Rows<u8> {
+    let rows = FILE_PAYLOADS
+    FILE_PAYLOADS = None
+    match rows { Some(r) => r, None => mem.rows<u8>() }
+}
+
+fn store_file_request(peer: usize, packet: &mem.Buffer<u8>) -> bool {
+    var rows = take_file_rows()
+    while mem.count(&rows) <= peer {
+        if mem.add_row(&mut rows).is_err() { FILE_PAYLOADS = Some(rows); return false }
+    }
+    var owned = mem.empty<u8>()
+    let ok = mem.try_extend(&mut owned, mem.values(packet)).is_ok()
+    if ok { mem.swap_row(&mut rows, peer, &mut owned) }
+    let _ = mem.release(owned)
+    FILE_PAYLOADS = Some(rows)
+    ok
+}
+
+fn swap_file_payload(peer: usize, payload: &mut mem.Buffer<u8>) {
+    var rows = take_file_rows()
+    mem.swap_row(&mut rows, peer, payload)
+    FILE_PAYLOADS = Some(rows)
+}
+
+fn collect_file_reply(peer: usize, answer: &mut mem.Buffer<u8>) -> bool {
+    let n = FILE_RPCS[peer].received
+    if n <= 1 { return false }
+    let rows = take_file_rows()
+    let payload = mem.row(&rows, peer)
+    let ok = n <= payload.len() && mem.try_extend(answer, &payload[1..n]).is_ok()
+    FILE_PAYLOADS = Some(rows)
+    ok
+}
+
 fn file_peer(peer: usize) -> bool {
-    serving_peer(peer) && !retired(LIVE.id) && !retired(LIVE.members[peer].id) && !control.DRAINING
+    peer < LIVE.members.len() && serving_peer(peer) && !retired(LIVE.id) && !retired(LIVE.members[peer].id) && !control.DRAINING
 }
 
 fn queued_files(peer: usize, serial: u64) -> bool {
@@ -41,7 +80,11 @@ fn queued_files(peer: usize, serial: u64) -> bool {
 affine struct FileWait { peer: usize, serial: u64 }
 fn close(pending: FileWait) {
     let FileWait { peer, serial } = pending
-    if FILE_RPCS[peer].serial == serial { FILE_RPCS[peer].serial = 0 }
+    if FILE_RPCS[peer].serial != serial { return }
+    FILE_RPCS[peer] = NO_FILE_RPC
+    var old = mem.empty<u8>()
+    swap_file_payload(peer, &mut old)
+    let _ = mem.release(old)
 }
 
 async fn file_call(peer: usize, kind: u8, packet: &mem.Buffer<u8>, answer: &mut mem.Buffer<u8>) -> bool {
@@ -52,7 +95,7 @@ async fn file_call(peer: usize, kind: u8, packet: &mem.Buffer<u8>, answer: &mut 
         if clock.monotonic_us() >= deadline || !file_peer(peer) { return false }
         await timer.after(2.ms())
     }
-    if !file_peer(peer) || !equal_bytes(&name, &LIVE.members[peer].name) { return false }
+    if !file_peer(peer) || !equal_bytes(&name, &LIVE.members[peer].name) || !store_file_request(peer, packet) { return false }
     FILE_SERIAL += 1
     let serial = FILE_SERIAL
     let req = &mut FILE_RPCS[peer]
@@ -61,34 +104,37 @@ async fn file_call(peer: usize, kind: u8, packet: &mem.Buffer<u8>, answer: &mut 
     req.code = kind
     req.sent = false
     req.complete = false
-    req.packet.clear()
-    req.packet.extend(mem.values(packet))
-    req.answer.clear()
+    req.received = 0
     let wait = FileWait { peer: peer, serial: serial }
     while !FILE_RPCS[peer].complete && queued_files(peer, serial) && clock.monotonic_us() < deadline {
         await timer.after(1.ms())
     }
-    let valid = queued_files(peer, serial) && FILE_RPCS[peer].complete && FILE_RPCS[peer].answer.len() > 0 &&
-        mem.try_extend(answer, &FILE_RPCS[peer].answer).is_ok()
+    let valid = queued_files(peer, serial) && FILE_RPCS[peer].complete && collect_file_reply(peer, answer)
     close(wait)
     valid
 }
 
-async fn send_files(peer: usize, route: &mut peers.Route, buf: &mut mem.Buffer<u8>) -> bool {
+async fn send_files(peer: usize, route: &mut peers.Route) -> bool {
     let req = &mut FILE_RPCS[peer]
     let serial = req.serial
     if serial == 0 || req.sent || !queued_files(peer, serial) { return true }
     req.sent = true
     let kind = peers.Kind { code: req.code, class: peers.Class.Control }
-    mem.clear(buf)
+    let limit = if req.code == WORLD_RPC { FILE_RESULT } else if req.code == COPY_RPC { FILE_RESULT + managed.FILE_PART } else { FILE_ANSWER_MAX }
+    var packet = mem.empty<u8>()
+    swap_file_payload(peer, &mut packet)
     var answer = mem.empty<u8>()
     var ok = true
-    if mem.try_extend(buf, &req.packet).is_ok() && mem.try_extend_zeroed(&mut answer, FILE_ANSWER_MAX + 1).is_ok() {
-        match await peers.call(route, kind, mem.values(buf), mem.values_mut(&mut answer), RPC_TIMEOUT) {
-            Ok(n) => if n > 1 && queued_files(peer, serial) { FILE_RPCS[peer].answer.extend(&mem.values(&answer)[1..n]) },
+    if mem.try_extend_zeroed(&mut answer, limit + 1).is_ok() {
+        match await peers.call(route, kind, mem.values(&packet), mem.values_mut(&mut answer), RPC_TIMEOUT) {
+            Ok(n) => if n > 1 && queued_files(peer, serial) {
+                swap_file_payload(peer, &mut answer)
+                FILE_RPCS[peer].received = n
+            },
             Err(_) => { ok = false }
         }
     }
+    let _ = mem.release(packet)
     let _ = mem.release(answer)
     if queued_files(peer, serial) { FILE_RPCS[peer].complete = true }
     ok

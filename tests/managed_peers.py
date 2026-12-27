@@ -34,6 +34,14 @@ def membership(node, nodes, services, storage=""):
   }},"""
 
 
+def high_slots(source, voters=3):
+    """Keep live voters at the top of the 255-member roster using idle learners."""
+    learners = [f"a{i:03}" for i in range(255 - voters)]
+    names = ",".join(f"'{name}'" for name in learners)
+    routes = ",".join(f"{name}='{HOST}:{10001 + i}'" for i, name in enumerate(learners))
+    return source.replace("peers={", f"learners={{{names}}},peers={{{routes},")
+
+
 def source(node, nodes, ports, *, wait=5000, queues=False):
     backends = ",".join(f"{name}='{HOST}:{port}'" for name, port in ports.items())
     routes = ",".join(f"{name}='{name}'" for name in ports)
@@ -433,21 +441,24 @@ def maximum_snapshot(binary):
                 games = "managed_servers={" + defs + "},"
             else:
                 services = "owners={" + ",".join(f"{key}='bravo'" for key in names) + "}"
-            node.start(f"""
+            storage = f"storage_path='state-{node.name}',bootstrap=true,"
+            (node.root / f"state-{node.name}").mkdir()
+            node.start(high_slots(f"""
 return {{
   listeners={{play='{HOST}:{node.game}'}}, admin={{listen='{HOST}:{node.admin}'}},
   backends={{{servers}}}, routes={{play='{target}'}},
   {games}
-  {membership(node, nodes, services)}
+  {membership(node, nodes, services, storage)}
 }}
-""")
+""", voters=2))
         online(alpha, "sleeping", target)
+        assert [node.command("cluster")["slot"] for node in nodes] == [254, 255]
         bravo.command(f"stop {target}")
         online(alpha, "blocked", target)
         rows = alpha.command("cluster")["services"]
         assert len(rows) == len(ports)
         assert [r["name"] for r in rows if r["status"] != "sleeping"] == [target]
-    print("ok maximum snapshot with 256 independent 32-byte names", flush=True)
+    print("ok maximum snapshot with 256 independent 32-byte names on remote route 254", flush=True)
 
 
 def main():

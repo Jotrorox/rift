@@ -9,13 +9,14 @@ No shared database, credentials, fixed ports or pre-existing server required.
 import asyncio
 from contextlib import AsyncExitStack
 import json
+import re
 import secrets
 import subprocess
 import time
 import threading
 
-from bus_gyr import (BIG, HOST, binary_argument, echo_config, network, publish, read_frame,
-                     request, service, subscribe, unpack_message)
+from bus_gyr import (BIG, CLUSTER_MEMBERS, HOST, binary_argument, echo_config, high_slot_members,
+                     network, publish, read_frame, request, service, subscribe, unpack_message)
 from minecraft import ROOT, client_settings
 from proxy import Backend, Player, offline
 
@@ -175,12 +176,43 @@ async def directory(nodes):
             remote = await eventually(lambda: bravo.command("cluster players"), lambda x: len(x) == 1)
             assert remote[0]["name"] == "PlayerA" and remote[0]["server"] == "lobby", remote
             assert bravo.command("cluster")["players"] == 1
+            assert bravo.command("cluster")["remote_players"] == 1
+            assert bravo.command("cluster players 0 1") == remote
+            assert bravo.command("cluster players 1") == []
+            for args in ("0 0", "0 4097", "-1", "4294967296", "0 2 extra"):
+                bravo.command("cluster players " + args, ok=False)
+            for query, code, expected in (
+                ("", 200, remote), ("?limit=1&offset=0", 200, remote), ("?offset=1", 200, []),
+                ("?limit=0", 400, None), ("?limit=4097", 400, None), ("?offset=x", 400, None),
+                ("?offset=1&offset=2", 400, None), ("?start=1", 400, None),
+            ):
+                conn = bravo.admin_client()
+                try:
+                    conn.request("GET", "/api/cluster/players" + query, headers={
+                        "Authorization": "Bearer " + bravo.env["RIFT_ADMIN_TOKEN"], "Connection": "close"})
+                    response = conn.getresponse()
+                    body = response.read()
+                    assert response.status == code, (query, response.status, body)
+                    if code == 200:
+                        assert json.loads(body) == expected
+                finally:
+                    conn.close()
+            result = subprocess.run([bravo.binary, "admin", "--address", f"{HOST}:{bravo.admin}",
+                                     "cluster", "players", "0", "1"], env=bravo.env, cwd=bravo.root,
+                                    check=True, capture_output=True, timeout=5)
+            assert json.loads(result.stdout) == remote
             duplicate = Player(bravo.game, "PlayerA", 767)
             try:
                 assert duplicate.kicked is not None
             finally:
                 duplicate.close()
             async with bravo.client("RIFT_TEST_SERVICE") as operator:
+                page = {"command": "players", "args": ["0", "1"]}
+                assert await service(operator, "rift.control.cluster", page) == remote
+                assert await service(operator, "rift.control.cluster", dict(page, args=["1"])) == []
+                await service(operator, "rift.control.cluster", dict(page, args=["-1"]), ok=False)
+                assert await service(operator, "rift.players.list", {"offset": 1}) == []
+                assert (await service(operator, "rift.control.status", {"offset": 1}))["connections"] == []
                 compact = remote[0]["uuid"].replace("-", "")
                 row = await service(operator, "rift.network.player", {"player": compact})
                 assert row["name"] == "PlayerA" and row["peer"] == "alpha"
@@ -517,6 +549,68 @@ async def shared_queues(nodes, lobby, games):
     assert not lobby.errors and not games.errors, (lobby.errors, games.errors)
 
 
+async def last_owner_queue(nodes, lobby, games):
+    """Keep the live voter at slot 255 and exercise rank changes across rotations."""
+    node, = nodes
+    members = high_slot_members(nodes)
+    seats = CLUSTER_MEMBERS * 16384
+    learners = ", ".join(json.dumps(m.name) for m in members[:-1])
+    priorities = [(i * 13) % 7 - 3 for i in range(25)]
+    users = ", ".join(f'["{offline(f"Queue{i}")}"] = {{meta = {{queue_priority = "{priority}"}}}}'
+                      for i, priority in enumerate(priorities))
+    cfg = queued_source(node, members, lobby, games, True)
+    cfg = cfg.replace("storage_path =", f"learners = {{{learners}}}, storage_path =")
+    cfg = cfg.replace("lobby = 2", "lobby = 32").replace("max_waiting = 3", f"max_waiting = {seats}")
+    cfg = cfg.replace("fallback = false", f"permissions = {{users = {{{users}}}}}, fallback = false")
+    node.start(cfg)
+    await queues_ready(nodes)
+    info = node.command("cluster")
+    assert info["id"] == CLUSTER_MEMBERS and info["admission_slots"] == seats, info["id"]
+    assert node.metrics()["rift_cluster_admission_slots"] == seats
+    clients = []
+    try:
+        holder = Player(node.game, "Holder", 767)
+        clients.append(holder)
+        holder.command("server games")
+        holder.moved()
+        assert holder.where() == "games"
+        for i in range(len(priorities)):
+            p = Player(node.game, f"Queue{i}", 767)
+            clients.append(p)
+            assert not p.kicked, p.kicked
+            p.command("queue games")
+            assert b"position" in p.message()
+        waiting = sorted(range(len(priorities)), key=lambda i: (-priorities[i], i))
+
+        async def verify():
+            await queues_ready(nodes, len(clients), len(waiting))
+            for rank, i in enumerate(waiting, 1):
+                p = clients[i + 1]
+                p.command("queue")
+                reply = p.message()
+                match = re.search(rb"\bposition (\d+)\b", reply)
+                assert match and int(match.group(1)) == rank, (rank, i, reply)
+
+        await verify()
+        # Delete interior entries and both ends, preserving FIFO among ties.
+        for i in [waiting[0], waiting[-1], *waiting[2:-1:3]]:
+            waiting.remove(i)
+            p = clients[i + 1]
+            p.command("queue leave")
+            assert b"left" in p.message()
+        await verify()
+        holder.close()
+        first = clients[waiting.pop(0) + 1]
+        first.moved()
+        assert first.where() == "games"
+        await queues_ready(nodes, len(clients) - 1, len(waiting))
+    finally:
+        for p in clients:
+            p.close()
+    await active_claims(nodes, 0)
+    await queues_ready(nodes)
+
+
 def check_examples(nodes):
     examples = ROOT / "examples/cluster"
     module = nodes[0].root / "lua/local_cluster.lua"
@@ -541,6 +635,8 @@ def main():
             asyncio.run(asyncio.wait_for(shared_queues(nodes, backend, games), 90))
         with network(binary, ["alpha", "bravo", "charlie"]) as nodes:
             asyncio.run(asyncio.wait_for(claims(nodes, backend), 90))
+        with network(binary, ["last"]) as nodes:
+            asyncio.run(asyncio.wait_for(last_owner_queue(nodes, backend, games), 60))
     finally:
         backend.close()
         games.close()

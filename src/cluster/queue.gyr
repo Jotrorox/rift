@@ -61,8 +61,10 @@ fn prepare(slot: usize) {
 }
 
 fn assigned(slot: usize) -> Option<usize> {
-    let i = INDEX[LIVE.id][slot] as usize
-    if i == 0 || IMAGE.seats[i - 1].id != players.SLOTS[slot].id { None } else { Some(i - 1) }
+    if LIVE.id == 0 || slot >= players.MAX { return None }
+    let i = seat_number(LIVE.id, slot)
+    let id = seat_at(i).id
+    if id == 0 || id != players.SLOTS[slot].id { None } else { Some(i) }
 }
 
 pub fn queue_enter(slot: usize, group: usize, priority: i32, limit: usize) -> bool {
@@ -94,7 +96,7 @@ pub fn queue_pending(slot: usize) -> bool {
 pub fn queue_accepted(slot: usize) -> bool {
     if slot >= players.MAX || DESIRED[slot].ticket == 0 || queue_pending(slot) { return false }
     let i = match assigned(slot) { Some(j) => j, None => return false }
-    IMAGE.seats[i].ticket == DESIRED[slot].ticket
+    seat_at(i).ticket == DESIRED[slot].ticket
 }
 
 pub fn queue_position(slot: usize) -> usize {
@@ -102,12 +104,9 @@ pub fn queue_position(slot: usize) -> usize {
     let target = DESIRED[slot].ticket
     if queue_pending(slot) { return WAITING[target as usize] + 1 }
     let i = match assigned(slot) { Some(j) => j, None => return 0 }
-    if IMAGE.seats[i].ticket != target { return 0 }
-    var position: usize = 1
-    for j in 0..IMAGE.seats.len() {
-        if IMAGE.seats[j].ticket == target && ahead(&IMAGE.seats[j], &IMAGE.seats[i]) { position += 1 }
-    }
-    position
+    let s = seat_at(i)
+    if s.ticket != target { return 0 }
+    ticket_rank((i + 1) as u32, &s)
 }
 
 pub fn queue_waiting(group: usize) -> usize {
@@ -155,7 +154,7 @@ pub async fn reserve(slot: usize, to: usize, group: usize, capacity: usize, bypa
     DESIRED[slot].reserve_until = 0
     if owner_ready() && DESIRED[slot].ack >= request && players.SLOTS[slot].active && players.SLOTS[slot].id == id {
         if let Some(i) = assigned(slot) {
-            if IMAGE.seats[i].pending as usize == to + 1 { return true }
+            if seat_at(i).pending as usize == to + 1 { return true }
         }
     }
     release(slot, to)
@@ -255,7 +254,7 @@ fn acknowledge_admission() {
         if d.request == 0 || d.request > sent.version { continue }
         d.queue_until = 0
         if let Some(i) = assigned(sent.slot) {
-            if IMAGE.seats[i].ticket == d.ticket { continue }
+            if seat_at(i).ticket == d.ticket { continue }
         }
         d.ticket = 0
         d.request = 0
@@ -347,4 +346,164 @@ pub async fn shutdown(until: u64) {
         if control.forced() || partitioned() || clock.monotonic_us() >= end { return }
         await timer.after(10.ms())
     }
+}
+
+// One order-statistic AVL tree per queue. Both a rank query and removing
+// the head visit a logarithmic number of seats, even for one busy group.
+// Subtree sizes, parent links and heights are rebuilt on snapshot install.
+fn ahead(a: &Seat, b: &Seat) -> bool {
+    if (a.pending != 0) != (b.pending != 0) { return a.pending != 0 }
+    if a.priority != b.priority { return a.priority > b.priority }
+    if a.order != b.order { return a.order < b.order }
+    a.owner < b.owner || (a.owner == b.owner && a.slot < b.slot)
+}
+
+fn ticket(link: u32) -> Seat {
+    if link == 0 { VACANT } else { seat_at(link as usize - 1) }
+}
+
+fn first_ticket(root: u32) -> u32 {
+    var link = root
+    while link != 0 {
+        let left = ticket(link).left
+        if left == 0 { break }
+        link = left
+    }
+    link
+}
+
+fn ticket_rank(link: u32, s: &Seat) -> usize {
+    var rank = ticket(s.left).size as usize + 1
+    var child = link
+    var at = s.parent
+    while at != 0 {
+        let parent = ticket(at)
+        if parent.right == child { rank += ticket(parent.left).size as usize + 1 }
+        child = at
+        at = parent.parent
+    }
+    rank
+}
+
+fn ticket_parent(link: u32, parent: u32) {
+    if link == 0 { return }
+    var child = ticket(link)
+    child.parent = parent
+    write_seat(link as usize - 1, child)
+}
+
+fn attach_ticket(group: usize, parent: u32, old: u32, child: u32) {
+    if parent == 0 { ROOTS[group] = child; return }
+    var p = ticket(parent)
+    if p.left == old { p.left = child } else { p.right = child }
+    write_seat(parent as usize - 1, p)
+}
+
+fn store_ticket(link: u32, s: Seat) {
+    var next = s
+    let a = ticket(s.left)
+    let b = ticket(s.right)
+    next.height = a.height.max(b.height) + 1
+    next.size = a.size + b.size + 1
+    write_seat(link as usize - 1, next)
+}
+
+// Lift one child, moving its inner subtree under the former root.
+fn rotate_ticket(link: u32, lift_left: bool) {
+    var s = ticket(link)
+    let child = if lift_left { s.left } else { s.right }
+    var p = ticket(child)
+    attach_ticket(s.ticket as usize, s.parent, link, child)
+    p.parent = s.parent
+    s.parent = child
+    if lift_left {
+        s.left = p.right
+        ticket_parent(s.left, link)
+        p.right = link
+    } else {
+        s.right = p.left
+        ticket_parent(s.right, link)
+        p.left = link
+    }
+    store_ticket(link, s)
+    store_ticket(child, p)
+}
+
+fn fix_tickets(start: u32) {
+    var link = start
+    while link != 0 {
+        let s = ticket(link)
+        let a = ticket(s.left)
+        let b = ticket(s.right)
+        if a.height > b.height + 1 {
+            if ticket(a.right).height > ticket(a.left).height { rotate_ticket(s.left, false) }
+            rotate_ticket(link, true)
+        } else if b.height > a.height + 1 {
+            if ticket(b.left).height > ticket(b.right).height { rotate_ticket(s.right, true) }
+            rotate_ticket(link, false)
+        } else {
+            var next = s
+            next.height = a.height.max(b.height) + 1
+            next.size = a.size + b.size + 1
+            write_seat(link as usize - 1, next)
+        }
+        link = s.parent
+    }
+}
+
+fn insert_ticket(i: usize, s: Seat) {
+    let group = s.ticket as usize
+    let link = (i + 1) as u32
+    var entry = s
+    var parent = ROOTS[group]
+    entry.height = 1
+    entry.size = 1
+    while parent != 0 {
+        var p = ticket(parent)
+        let left = ahead(&entry, &p)
+        let child = if left { p.left } else { p.right }
+        if child != 0 { parent = child; continue }
+        if left { p.left = link } else { p.right = link }
+        write_seat(parent as usize - 1, p)
+        break
+    }
+    if parent == 0 { ROOTS[group] = link }
+    entry.parent = parent
+    write_seat(i, entry)
+    WAITING[group] += 1
+    if HEAD[group] == 0 || ahead(&s, &ticket(HEAD[group] as u32)) { HEAD[group] = i + 1 }
+    fix_tickets(parent)
+}
+
+fn remove_ticket(i: usize, s: &Seat) {
+    let group = s.ticket as usize
+    let link = (i + 1) as u32
+    var repair = s.parent
+    if s.left == 0 || s.right == 0 {
+        let child = if s.left == 0 { s.right } else { s.left }
+        attach_ticket(group, s.parent, link, child)
+        ticket_parent(child, s.parent)
+    } else {
+        // Move the successor's links only. Its claim, owner and slot stay
+        // put, so no client can acquire a different connection's ticket.
+        let replacement = first_ticket(s.right)
+        var r = ticket(replacement)
+        if r.parent == link {
+            repair = replacement
+        } else {
+            repair = r.parent
+            attach_ticket(group, r.parent, replacement, r.right)
+            ticket_parent(r.right, r.parent)
+            r.right = s.right
+            ticket_parent(r.right, replacement)
+        }
+        r.left = s.left
+        ticket_parent(r.left, replacement)
+        r.parent = s.parent
+        attach_ticket(group, s.parent, link, replacement)
+        write_seat(replacement as usize - 1, r)
+    }
+    WAITING[group] -= 1
+    fix_tickets(repair)
+    if HEAD[group] == i + 1 { HEAD[group] = first_ticket(ROOTS[group]) as usize }
 }

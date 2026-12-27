@@ -1,10 +1,11 @@
 // Backend inventory and advertised defaults are advisory. They never add a
 // grant to a subject or change the resolver's answer for an undefined node.
+use config
 use encoding.json
 use fmt
 use str
 
-const MAX_BACKENDS: usize = 128
+const MAX_BACKENDS: usize = config.MAX_BACKENDS
 const MAX_REGISTERED: usize = 8192
 const MAX_PER_BACKEND: usize = 4096
 struct Backend {

@@ -400,6 +400,15 @@ async function connectedTest(w, $) {
       assert.ok(view().includes(name), view());
     }
     assert.equal(buttons("Add learner").length, 1);
+    assert.match(view(), /1–80 of 81/);
+    assert.match(view(), /Visitor00/);
+    assert.doesNotMatch(view(), /Visitor80/);
+    await action("Next");
+    assert.match(view(), /81–81 of 81/);
+    assert.match(view(), /Visitor80/);
+    assert.doesNotMatch(view(), /Visitor00/);
+    await action("Previous");
+    assert.match(view(), /1–80 of 81/);
     await navigate("config");
     assert.match(view(), /Local changes/);
     await action("Adopt revision", 0, /archive the previous file/);

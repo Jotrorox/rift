@@ -30,7 +30,7 @@ fn cluster_request(req: json.Value, out: &mut [u8; >..]) -> bool {
     let command = req.get("command")
     let op = if command.exists() { command.as_str().unwrap_or("") } else { "status" }
     match op {
-        "status" | "members" | "add" | "promote" | "demote" | "remove" | "replace" | "leave" | "transfer-leader" => {}
+        "status" | "members" | "players" | "add" | "promote" | "demote" | "remove" | "replace" | "leave" | "transfer-leader" => {}
         _ => return false,
     }
     var line: [u8; ..1024] = []
@@ -59,7 +59,7 @@ fn control_result(p: &Principal, subject: &[u8], req: json.Value, ok: bool) {
         "plugins" => if !str.eq(req.get("action").as_str().unwrap_or(""), "restart") { return },
         "cluster" => {
             let command = req.get("command").as_str().unwrap_or("status")
-            if str.eq(command, "status") || str.eq(command, "members") { return }
+            if str.eq(command, "status") || str.eq(command, "members") || str.eq(command, "players") { return }
         }
         "maintenance" | "drain" | "transfer" | "reload" | "sync" | "download" | "start" | "stop" | "restart" | "create" | "remove" => {}
         _ => return,

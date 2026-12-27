@@ -4,6 +4,7 @@
 use admin
 use cluster
 use config
+use config.Interpreter
 use control
 use plugins
 use exec.event
@@ -18,14 +19,13 @@ use os.stdio
 use presentation
 use str
 
-pub static var READY: u8 = 0
 static var STARTER: u32 = 0
 static var OWNER: u32 = 0
 
 pub async fn configured() -> bool {
     STARTER = event.me()
-    while READY == 0 { await event.pending() }
-    READY == 1
+    while config.INTERPRETER == Interpreter.Starting { await event.pending() }
+    config.INTERPRETER == Interpreter.Active
 }
 
 fn bad(what: &[u8]) -> bool {
@@ -67,7 +67,7 @@ fn put(m: &mut lua.VM, t: HostValue, name: &[u8], value: &[u8]) -> Result<(), lu
 pub static var CHECK_ONLY: bool = false
 
 fn staging() -> bool {
-    READY != 0 && cluster.distributed() &&
+    config.INTERPRETER == Interpreter.Active && cluster.distributed() &&
         (config.REQUEST == config.Request.Read || config.REQUEST == config.Request.Write)
 }
 
@@ -156,7 +156,7 @@ async fn prepare(m: &mut lua.VM, rt: &mut Runtime, check_only: bool) -> bool {
     let stage = staging()
     if !parse_candidate(m, rt) { return false }
     if check_only { return true }
-    let changing = READY != 0 && !cluster.is_witness()
+    let changing = config.INTERPRETER == Interpreter.Active && !cluster.is_witness()
     let verify = config.REQUEST == config.Request.Validate || config.REQUEST == config.Request.Probe || stage
     // Binding can fail. Reserve the candidate's sockets before a replacement
     // worker activates its store and data files, and release them on revert.
@@ -234,11 +234,11 @@ pub async fn run(path: [u8; ..1024]) {
     config.set_path(&path)
     config.WORKERS |= event.me()
     loop {
-        while READY != 0 && (!config.PENDING || OWNER == event.me()) { await event.pending() }
+        while config.INTERPRETER == Interpreter.Active && (!config.PENDING || OWNER == event.me()) { await event.pending() }
         var vm = lua.create()
         var rt = runtime()
         var ok = await prepare(&mut vm, &mut rt, CHECK_ONLY)
-        if READY == 0 && ok && !CHECK_ONLY {
+        if config.INTERPRETER == Interpreter.Starting && ok && !CHECK_ONLY {
             let storage: Result<Option<file.File>, lua.Error> = if cluster.is_witness() { Ok(None) } else { open_storage() }
             match storage {
                 Ok(lock) => if let Err(busy) = spawn standby(lock) {
@@ -250,7 +250,7 @@ pub async fn run(path: [u8; ..1024]) {
         }
         await worker(&mut vm, &mut rt, ok)
         retire(&mut vm)
-        if READY == 2 || CHECK_ONLY { return }
+        if config.INTERPRETER == Interpreter.Failed || CHECK_ONLY { return }
     }
 }
 
@@ -281,7 +281,8 @@ async fn worker(m: &mut lua.VM, rt: &mut Runtime, var ok: bool) {
     }
     if config.REQUEST == config.Request.Probe { cluster.validated_probe(ok) }
     if config.REQUEST == config.Request.Install { cluster.installed() }
-    if READY == 0 && ok && !CHECK_ONLY && !cluster.is_witness() && cluster.persistent() && plugins.configured() {
+    let starting = config.INTERPRETER == Interpreter.Starting
+    if starting && ok && !CHECK_ONLY && !cluster.is_witness() && cluster.persistent() && plugins.configured() {
         // Component init reads and stages its private store. Catch up before
         // exposing an empty or stale value to a new worker generation.
         ok = cluster.start()
@@ -290,7 +291,7 @@ async fn worker(m: &mut lua.VM, rt: &mut Runtime, var ok: bool) {
             await timer.after(10.ms())
         }
     }
-    if READY == 0 && ok && !cluster.is_witness() {
+    if starting && ok && !cluster.is_witness() {
         ok = await plugins.start(CHECK_ONLY, &rt.names[0..rt.ncommands], &rt.plugins[0..rt.nplugins])
     }
     let activate = ok && !CHECK_ONLY && config.REQUEST != config.Request.Validate && config.REQUEST != config.Request.Probe
@@ -304,8 +305,8 @@ async fn worker(m: &mut lua.VM, rt: &mut Runtime, var ok: bool) {
         }
         event.wake_set(config.WORKERS)
     }
-    if READY == 0 {
-        READY = if ok { 1 } else { 2 }
+    if starting {
+        config.INTERPRETER = if ok { Interpreter.Active } else { Interpreter.Failed }
         event.wake_set(STARTER)
     } else {
         if activate { logger.info(fmt.text(n = 1024, "reloaded configuration, revision {}", config.REVISION).bytes()) }

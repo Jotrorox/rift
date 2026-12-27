@@ -39,7 +39,7 @@ fn decode_record(r: &mut bytes.Reader) -> Result<Record, bytes.Error> {
 pub fn apply_record(r: &mut bytes.Reader) -> Result<cluster.Outcome, bytes.Error> {
     let record = decode_record(r)?
     if !r.is_done() { return Err(bytes.Error.Length) }
-    observe(record)
+    if !observe(record) { return Err(bytes.Error.Length) }
     Ok(cluster.APPLIED_WRITE)
 }
 
@@ -54,12 +54,13 @@ pub fn apply_language(r: &mut bytes.Reader) -> Result<cluster.Outcome, bytes.Err
 }
 
 pub fn image(buf: &mut [u8; >..]) {
-    var size: [u8; 2] = [0; 2]
-    bytes.set_u16be(&mut size, 0, COUNT as u16)
+    var size: [u8; 4] = [0; 4]
+    bytes.set_u32be(&mut size, 0, COUNT as u32)
     buf.extend(&size)
     for i in 0..COUNT {
-        encode_record(&RECORDS[i], buf)
-        bus.put_string(buf, &RECORDS[i].language)
+        let r = record_at(i)
+        encode_record(&r, buf)
+        bus.put_string(buf, &r.language)
     }
 }
 
@@ -67,18 +68,17 @@ static var MIRROR: usize = 0
 static var THROUGH: usize = 0
 
 pub fn restore_image(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
-    let n = r.read_u16be()? as usize
+    let n = r.read_u32be()? as usize
     if n > CAPACITY { return Err(bytes.Error.Length) }
-    COUNT = 0
-    HEADS = [0; CAPACITY]
-    LATEST = 0
+    clear_directory()
     for i in 0..n {
         var record = decode_record(r)?
         let lang = bus.read_string(r)?
-        if !valid_language(lang) || by_uuid(&record.uuid).is_some() { return Err(bytes.Error.Tag) }
+        if !valid_language(lang) || by_uuid(&record.uuid).is_some() || !reserve(i) { return Err(bytes.Error.Tag) }
         record.language.extend(lang)
         insert(i, record)
     }
+    restore_order()
     refresh_languages()
     MIRROR = 0
     THROUGH = n
@@ -87,11 +87,22 @@ pub fn restore_image(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
 
 // Rebuild optional SQL projections in bounded batches after installing an
 // image. Replaying a portable backup cannot perform any database writes.
+pub fn pending_projection() -> usize {
+    if MIRROR >= THROUGH || !database.enabled() || !database.track_players() ||
+        database.CHECK_ONLY || cluster.is_witness() { return 0 }
+    THROUGH - MIRROR
+}
+
 pub fn project() {
-    if !database.enabled() || !database.track_players() || database.CHECK_ONLY || cluster.is_witness() { return }
-    for _ in 0..2 {
-        if MIRROR >= THROUGH { break }
-        if !store(MIRROR, &RECORDS[MIRROR]) { break }
-        MIRROR += 1
+    if pending_projection() == 0 { return }
+    let end = (MIRROR + database.IMPORT_ROWS).min(THROUGH)
+    var data: [u8; >..] = []
+    var encoded: [u8; 344] = [0; 344]
+    for i in MIRROR..end {
+        let record = record_at(i)
+        let n = encode_row(i, &record, &mut encoded)
+        if i > MIRROR { data.push(10) }
+        data.extend(&encoded[0..n])
     }
+    if database.mirror_players(&data) { MIRROR = end }
 }

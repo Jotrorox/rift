@@ -14,7 +14,7 @@ import sys
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
-from bus_gyr import HOST, failure, network, request, service
+from bus_gyr import CLUSTER_MEMBERS, HOST, failure, high_slot_members, network, request, service
 from managed_gyr import free_range
 from proxy import Backend, Player, offline
 
@@ -236,7 +236,7 @@ async def probe(node, source, cmd, java):
             await process.wait()
 
 
-async def c_client(node, target):
+async def c_client(node, target, rejected=None):
     """Call the installed ABI through the exact shared library produced by Cargo."""
     library = {"darwin": "librift_perms.dylib", "win32": "rift_perms.dll"}.get(sys.platform, "librift_perms.so")
     abi = c.CDLL(str((target / library).resolve(strict=True)))
@@ -269,6 +269,9 @@ async def c_client(node, target):
 
     config = dict(address=f"{HOST}:{node.bus}", server_name="localhost", ca=str(node.root / "ca.pem"),
                   server="lobby", token_env="RIFT_OPERATOR_TOKEN", join_timeout_ms=5000)
+    if rejected:
+        config["addresses"] = [config["address"]]
+        config["address"] = f"{HOST}:{rejected.bus}"
     error = ptr()
     with patch.dict(os.environ, RIFT_OPERATOR_TOKEN=node.env["RIFT_OPERATOR_TOKEN"]):
         handle = connect(json.dumps(config).encode(), c.byref(error))
@@ -345,17 +348,68 @@ def operator_events(source):
                      'control=true, players=true, subscribe={"rift.events.>", "rift.perms.update", "rift.perms.update.>"}}'))
 
 
-async def java_control(node, jar, *args):
+async def control_probe(node, cmd, *args, rejected=None, token="RIFT_TEST_SERVICE"):
     env = dict(os.environ, RIFT_BUS_ADDRESS=f"{HOST}:{node.bus}", RIFT_BUS_SERVER_NAME="localhost",
-               RIFT_BUS_CERT=str(node.root / "ca.pem"), RIFT_BUS_TOKEN=node.env["RIFT_TEST_SERVICE"])
+               RIFT_BUS_CERT=str(node.root / "ca.pem"), RIFT_BUS_TOKEN=node.env[token],
+               RIFT_SERVER_NAME="lobby", RIFT_SERVER_GROUP="")
     env.pop("RIFT_BUS_ADDRESSES", None)
-    process = await asyncio.create_subprocess_exec(*java_command(jar, "ControlProbe"), *args, cwd=node.root, env=env)
+    if rejected:
+        env["RIFT_BUS_ADDRESS"] = f"{HOST}:{rejected.bus}"
+        env["RIFT_BUS_ADDRESSES"] = f"{HOST}:{rejected.bus},{HOST}:{node.bus}"
+    process = await asyncio.create_subprocess_exec(*cmd, *args, cwd=node.root, env=env)
     try:
         assert await asyncio.wait_for(process.wait(), 40) == 0, node.log.read_text()
     finally:
         if process.returncode is None:
             process.kill()
             await process.wait()
+
+
+async def java_control(node, jar, *args, rejected=None, token="RIFT_TEST_SERVICE"):
+    await control_probe(node, java_command(jar, "ControlProbe"), *args, rejected=rejected, token=token)
+
+
+async def directory_control(args, slots):
+    """Keep the two highest voter IDs live with all lower IDs assigned to offline learners."""
+    from cluster_gyr import eventually
+    from managed_peers import membership
+
+    with closing(Backend("lobby")) as lobby, closing(Backend("games")) as games:
+        with network(args.binary.resolve(strict=True), ["first", "last"]) as (first, last):
+            members = high_slot_members((first, last))
+            learners = ",".join(f'"{peer.name}"' for peer in members[:-2])
+            for node in (first, last):
+                store = f"state-{node.name}"
+                (node.root / store).mkdir()
+                storage = f'storage_path="{store}", bootstrap=true, learners={{{learners}}},'
+                cluster = membership(node, members, "", storage)
+                source = configuration(node, lobby, games).replace("return {", "return {" + cluster, 1)
+                node.start(source)
+            status = await eventually(lambda: first.command("cluster"), lambda s: s["state"]["ready"])
+            assert status["state"]["voters"] == [slots - 1, slots], status["state"]
+            with closing(Player(last.game, "Builder", 774)) as player:
+                assert player.where() == "lobby"
+                async with first.client("RIFT_TEST_SERVICE") as observer:
+                    async with asyncio.timeout(10):
+                        while not (row := await service(observer, "rift.network.player", {"player": ID})):
+                            await asyncio.sleep(.05)
+                    session = row["connection_id"]
+                    assert row["peer"] == "last" and session >> 45 == slots and session < 2**53, row
+                if args.java:
+                    version = (ROOT / "VERSION").read_text().strip()
+                    jar = java_output("client") / "libs" / f"rift-client-{version}-all.jar"
+                    await java_control(first, jar, "directory", str(slots), str(session), rejected=last)
+                    assert b"java.directory" in player.message()
+                    await java_control(last, jar, "report", str(session), rejected=first, token="RIFT_BACKEND_TOKEN")
+                if args.sdk:
+                    exe = "backend.exe" if os.name == "nt" else "backend"
+                    backend = (args.sdk / "examples" / exe).resolve(strict=True)
+                    await control_probe(first, [backend], "--directory", str(slots), str(session), rejected=last)
+                    assert b"rust.directory" in player.message()
+                    await c_client(last, args.sdk, rejected=first)
+                if args.pumpkin:
+                    await control_probe(last, [args.pumpkin.resolve(strict=True)], "--directory", ID, rejected=first)
+    print(f"Passed SDK failover and remote session checks at peer slot {slots} with two live proxies.")
 
 
 async def cluster_control(binary, jar):
@@ -449,6 +503,8 @@ async def run(args):
                          '{"region","REGION"}', '{"not a key"}', '{"region",false}']:
                 node.check(source.replace('{"region", "tag"}', keys), False)
             node.start(source)
+            slots = node.command("cluster members")["slots"]
+            assert slots == CLUSTER_MEMBERS, slots
             with closing(Player(node.game, "Builder", 774)) as player:
                 assert player.where() == "lobby"
                 await permissions(node)
@@ -476,6 +532,8 @@ async def run(args):
                 print("Passed Pumpkin client permission checks, edits and reconnect.")
             assert not lobby.errors and not games.errors, (lobby.errors, games.errors)
     await managed_clients(args)
+    if args.java or args.sdk or args.pumpkin:
+        await directory_control(args, slots)
 
 
 def main():

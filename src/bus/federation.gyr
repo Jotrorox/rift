@@ -6,12 +6,39 @@ use mem
 use str
 
 struct Remote {
-    interests: [Interest; ..SUBSCRIPTIONS], recipients: [u64; CAPACITY],
-    messages: Queue, online: bool,
+    recipients: [u64; CAPACITY], messages: Queue, online: bool,
 }
-const OFFLINE: Remote = Remote { interests: [], recipients: [0; CAPACITY], messages: NO_QUEUE, online: false }
+const OFFLINE: Remote = Remote { recipients: [0; CAPACITY], messages: NO_QUEUE, online: false }
 static var REMOTE: [Remote; PEERS] = [OFFLINE; PEERS]
 static var CONNECTED: usize = 0
+
+// Allocate a row only when a peer advertises subscriptions. Each row has
+// at most SUBSCRIPTIONS entries. All row views end before the executor can
+// run another publication or replace a peer's interests.
+struct RemoteInterest {
+    id: u64, served: u64, subject: [u8; SUBJECT], queue: [u8; NAME],
+    subject_len: u8, queue_len: u8,
+}
+static var INTERESTS: Option<mem.Rows<RemoteInterest>> = None
+static var STAGING: Option<mem.Buffer<RemoteInterest>> = None
+
+fn take_interests() -> mem.Rows<RemoteInterest> {
+    let rows = INTERESTS
+    INTERESTS = None
+    match rows { Some(r) => r, None => mem.rows<RemoteInterest>() }
+}
+
+fn remote_interested(rows: &mem.Rows<RemoteInterest>, subject: &[u8]) -> bool {
+    for peer in 0..mem.count(rows) {
+        if !REMOTE[peer].online { continue }
+        let items = mem.row(rows, peer)
+        for i in 0..items.len() {
+            let item = &items[i]
+            if covers(&item.subject[0..item.subject_len as usize], subject) { return true }
+        }
+    }
+    false
+}
 
 pub fn put_string(out: &mut [u8; >..], s: &[u8]) {
     out.push((s.len() >> 8) as u8)
@@ -42,35 +69,58 @@ pub fn interests(out: &mut mem.Buffer<u8>) -> bool {
     mem.try_extend(out, &buf).is_ok()
 }
 
-pub fn install(peer: usize, packet: &[u8]) -> Result<(), bytes.Error> {
-    if peer >= PEERS { return Err(bytes.Error.Tag) }
+fn parse_interests(packet: &[u8], old: &[RemoteInterest], next: &mut mem.Buffer<RemoteInterest>) -> Result<(), bytes.Error> {
     var r = bytes.reader(packet)
-    let target = &mut REMOTE[peer]
-    var next: [Interest; ..SUBSCRIPTIONS] = []
     while !r.is_done() {
-        if next.len() == SUBSCRIPTIONS { return Err(bytes.Error.Length) }
-        var interest = NO_INTEREST
-        interest.id = r.read_u64be()?
+        if mem.len(next) == SUBSCRIPTIONS { return Err(bytes.Error.Length) }
+        let id = r.read_u64be()?
         let subject = read_string(&mut r)?
         let group = read_string(&mut r)?
-        if interest.id == 0 || !valid_subject(subject, true) || (group.len() > 0 && !valid_name(group)) { return Err(bytes.Error.Tag) }
-        interest.filter.subject.extend(subject)
-        interest.filter.queue.extend(group)
-        for i in 0..next.len() {
-            if next[i].id == interest.id { return Err(bytes.Error.Tag) }
+        if id == 0 || !valid_subject(subject, true) || (group.len() > 0 && !valid_name(group)) { return Err(bytes.Error.Tag) }
+        let entries = mem.values(next)
+        for i in 0..entries.len() {
+            if entries[i].id == id { return Err(bytes.Error.Tag) }
         }
+        var interest = RemoteInterest { id: id, served: 0, subject: [0; SUBJECT], queue: [0; NAME],
+            subject_len: subject.len() as u8, queue_len: group.len() as u8 }
+        for i in 0..subject.len() { interest.subject[i] = subject[i] }
+        for i in 0..group.len() { interest.queue[i] = group[i] }
         // Opening an unrelated reply inbox must not reset which worker
         // was served most recently on this peer.
         if group.len() != 0 {
-            for i in 0..target.interests.len() {
-                let old = &target.interests[i]
-                if old.id == interest.id { interest.served = old.served; break }
+            for i in 0..old.len() {
+                if old[i].id == id { interest.served = old[i].served; break }
             }
         }
-        next.push(interest)
+        if mem.try_push(next, interest).is_err() { return Err(bytes.Error.Length) }
     }
-    target.interests = next
     Ok(())
+}
+
+// Check the complete update before swapping it in. The previous row
+// becomes the next scratch buffer, so inbox churn avoids fresh mappings
+// and only one broker-sized staging area is needed across all routes.
+fn replace_interests(rows: &mut mem.Rows<RemoteInterest>, peer: usize, packet: &[u8]) -> Result<(), bytes.Error> {
+    while mem.count(rows) <= peer {
+        if mem.add_row(rows).is_err() { return Err(bytes.Error.Length) }
+    }
+    let staging = STAGING
+    STAGING = None
+    var next = match staging { Some(buffer) => buffer, None => mem.empty<RemoteInterest>() }
+    mem.clear(&mut next)
+    let result = parse_interests(packet, mem.row(rows, peer), &mut next)
+    if result.is_ok() { mem.swap_row(rows, peer, &mut next) }
+    STAGING = Some(next)
+    result
+}
+
+pub fn install(peer: usize, packet: &[u8]) -> Result<(), bytes.Error> {
+    if peer >= PEERS { return Err(bytes.Error.Tag) }
+    if packet.len() == 0 { forget(peer); return Ok(()) }
+    var rows = take_interests()
+    let result = replace_interests(&mut rows, peer, packet)
+    INTERESTS = Some(rows)
+    result
 }
 
 pub fn online(peer: usize, owner: u32) {
@@ -85,7 +135,15 @@ pub fn offline(peer: usize) {
     clear(&mut REMOTE[peer].messages)
 }
 
-pub fn forget(peer: usize) { REMOTE[peer].interests.clear() }
+pub fn forget(peer: usize) {
+    var rows = take_interests()
+    if peer < mem.count(&rows) {
+        var old = mem.empty<RemoteInterest>()
+        mem.swap_row(&mut rows, peer, &mut old)
+        let _ = mem.release(old)
+    }
+    INTERESTS = Some(rows)
+}
 
 fn forward(peer: usize, recipient: u64, id: usize) -> bool {
     let remote = &mut REMOTE[peer]

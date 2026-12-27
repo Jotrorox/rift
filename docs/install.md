@@ -89,8 +89,12 @@ Make prepares a project-local copy of the standard library under
 `build/.rift-std/` for both compiler choices. The [TLS fix](../scripts/gyr-tls-ip.patch)
 checks literal addresses against IP certificate entries and omits DNS
 server names on those connections. It uses the proxy's [address parser](../src/proxyproto/address.gyr).
-The private copy includes the [I/O capacity patch](../scripts/gyr-io-capacity.patch)
-and the worker's [WASI file support](../components/support/wasi_files.gyr).
+The private copy includes the [I/O capacity patch](../scripts/gyr-io-capacity.patch),
+[255-member Raft support](../scripts/gyr-raft-members.patch),
+the worker's [WASI file support](../components/support/wasi_files.gyr)
+and a [QUIC receive buffer patch](../scripts/gyr-quic-poll.patch).
+Each UDP socket reuses a 64 KiB buffer across polls. This avoids clearing
+the whole buffer every time an idle route checks for new data.
 The original compiler and standard library stay unchanged. Use the Make
 targets so all programs and tests pick up the same library.
 
@@ -156,6 +160,13 @@ rift --config rift.lua --watch
 listens on `127.0.0.1:25565`. Connect a client that uses the backend's
 protocol. An offline-mode warning is expected in this local example.
 For a public listener, follow [authentication](authentication.md) first.
+
+When `rift-database` is beside the proxy, `init` enables [SQLite](database.md).
+The first start creates `rift.sqlite3` beside the configuration. Back it up
+with the rest of the instance data. To keep addresses out of the player
+directory, uncomment `players = { record_ip = false }` before the first login.
+With the standalone proxy alone, `init` comments out the database setting
+and reports that the directory lives in memory.
 
 A listener port of `0` requests an available port. Rift prints its bound
 address. Backend ports must be nonzero. IPv6 literals need brackets,

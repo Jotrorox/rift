@@ -14,16 +14,16 @@ const CHANGE: usize = VALUE + 69
 const ASSIGN: u8 = 1
 const ACCESS: u8 = 2
 const ADMISSION: u8 = 3
-const VERSION: [u8] = "RCS8"
+const VERSION: [u8] = "RCS9"
 static var COMPACT_NOW: bool = false
 struct Entry { key: [u8; ..64], value: [u8; ..VALUE] }
 // The committed vectors are reconstructed together on snapshot install.
 // Keep them separate from speculative requests and per-connection state.
 struct Committed {
-    entries: [Entry; ..KEYS], seats: [Seat; ..SEATS],
+    entries: [Entry; ..KEYS],
     permissions: [u8; ..PERMISSION_LIMIT], advertised: [u8; ..255],
 }
-static var IMAGE: Committed = Committed { entries: [], seats: [], permissions: [], advertised: [] }
+static var IMAGE: Committed = Committed { entries: [], permissions: [], advertised: [] }
 static var REQUESTS: [[u8; ..CHANGE]; ..64] = []
 static var LEADER: usize = 0
 static var TERM: u64 = 0
@@ -148,10 +148,11 @@ fn apply_change(data: &[u8], index: u64) -> Result<(), bytes.Error> {
         EXPIRE_OWNER => return apply_expiry(&mut r),
         ADMISSION => return apply_admission(r.rest(), index),
         SHARED => return apply_shared(&mut r),
+        BATCHED => return apply_batch(&mut r),
         RELOCATE => return apply_relocation(&mut r),
         STREAM => return apply_stream_request(&mut r),
         LUA_LEASE => return apply_lua_lease(&mut r),
-        MEMBERSHIP => return apply_membership(&mut r, index),
+        MEMBERSHIP => return apply_membership(&mut r),
         _ => return Err(bytes.Error.Tag),
     }
     Ok(())

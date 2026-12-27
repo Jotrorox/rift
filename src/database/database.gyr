@@ -1,7 +1,7 @@
 // Only the database thread owns the worker pipes. A mutation waits for
 // the database commit before publishing the corresponding in-memory state.
 use control
-pub use database_io.{Component, Backend, Settings, DEFAULT, identifier, CAPACITY}
+pub use database_io.{Component, Backend, Settings, DEFAULT, identifier, CAPACITY, HISTORY_PAGE, IMPORT_ROWS}
 use database_io.{BLOCK, Boot, Job, Op, Reply, valid_payload}
 use fmt
 use logger
@@ -79,8 +79,9 @@ fn exchange(op: Op, item: Component, input: &[u8]) -> Option<usize> {
 
 fn command(op: Op) -> bool { exchange(op, Component.Managed, "").is_some() }
 
-pub fn read(item: Component, out: &mut [u8; >..]) -> bool {
-    let n = match exchange(Op.Get, item, "") { Some(v) => v, None => return false }
+pub fn read(item: Component, out: &mut [u8; >..], first: usize = 0) -> bool {
+    let cursor = fmt.text(n = 24, "{}", first)
+    let n = match exchange(Op.Get, item, if first == 0 { "" } else { cursor.bytes() }) { Some(v) => v, None => return false }
     receive(n, out)
     true
 }
@@ -102,6 +103,10 @@ pub fn read_into(item: Component, out: &mut [u8]) -> Option<usize> {
 
 pub fn write(item: Component, data: &[u8]) -> bool {
     !CHECK_ONLY && valid_payload(data) && exchange(Op.Put, item, data).is_some()
+}
+
+pub fn mirror_players(data: &[u8]) -> bool {
+    !CHECK_ONLY && valid_payload(data) && exchange(Op.Mirror, Component.History, data).is_some()
 }
 
 pub fn open(settings: Settings) -> bool {

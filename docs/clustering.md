@@ -91,7 +91,7 @@ cluster = {
 },
 ```
 
-* Use 2–31 members, or start with one voter and a Raft directory.
+* Use 2–255 members, or start with one voter and a Raft directory.
   Each peer and group name contains 1–64 ASCII letters,
   digits, dots, underscores or hyphens. The default group is `rift`.
   Listen and peer ports must be nonzero. Allow UDP in both directions.
@@ -107,9 +107,9 @@ cluster = {
 * Give every member the same 16–1,024 byte secret through the environment.
   The default variable is `RIFT_CLUSTER_TOKEN`. Use a random high-entropy
   value, such as the output of `openssl rand -hex 32`. The peer handshake
-  checks the secret, group, founding names and roles, slot, witness status,
+  checks the secret, group, founding names and roles, ID, witness status,
   online mode, forwarding secret and shared-state settings. It uses ALPN
-  `rift-cluster/4`. Use the same Rift build throughout the group.
+  `rift-cluster/5`. Use the same Rift build throughout the group.
 * Treat every member as a trusted operator. Peers can send player actions,
   relay plugin messages and submit shared changes. Restrict the network to
   the configured hosts and protect the private CA. Use the same backend names
@@ -142,7 +142,7 @@ endpoint accepts the same lines.
 | Command after `rift admin` | Result |
 | --- | --- |
 | `cluster`, `cluster status` | Membership, connection counters, player count, Raft leader, term, applied index and queue status |
-| `cluster members` | Ordered identities, physical slots, names, routes, current and initial voter status, witness flags and removals. The leader also reports matched log indices and lag |
+| `cluster members` | Ordered permanent IDs, names, routes, current and initial voter status, witness flags and removals. The leader also reports matched log indices and lag |
 | `cluster add NAME HOST:PORT [--witness]` | Allocate a learner slot, optionally reserved for a witness |
 | `cluster promote NAME`, `cluster demote NAME` | Change one member's vote through joint consensus |
 | `cluster transfer-leader [NAME]` | Ask the named serving voter to campaign, or pick a caught-up serving voter |
@@ -150,9 +150,9 @@ endpoint accepts the same lines.
 | `cluster leave PEER` | Drain and stop the named proxy for a rolling restart. Keep its membership |
 | `cluster leave` | Demote and permanently retire this drained follower |
 | `cluster backup FILE` | Fetch a committed snapshot on this peer and write a new portable archive |
-| `cluster replace OLD NEW --fenced` | Replace a fenced learner at the same address, with a new logical identity and name |
+| `cluster replace OLD NEW --fenced` | Replace a fenced learner at the same address, with a new ID and name |
 | `cluster configuration` | Inspect the committed and locally installed Lua revisions |
-| `cluster players` | Remote players with name, UUID, proxy and backend |
+| `cluster players [OFFSET [LIMIT]]` | One page of remote players with name, UUID, proxy and backend |
 | `cluster message TARGET TEXT` | Send a message to a remote name or dashed UUID. `ALL` broadcasts to remote peers |
 | `cluster kick TARGET REASON` | Disconnect a remote session |
 | `cluster transfer TARGET BACKEND` | Request a backend move on the owning proxy |
@@ -160,6 +160,14 @@ endpoint accepts the same lines.
 | `cluster set KEY VALUE`, `cluster delete KEY` | Queue an update or deletion |
 | `cluster maintenance on`, `cluster maintenance off` | Change maintenance state across the group |
 | `cluster cordon SERVER`, `cluster uncordon SERVER` | Stop or resume new admissions on a named backend across the group |
+
+The `cluster` summary reports the combined `players` count and the
+`remote_players` count. The remote directory starts at offset zero and
+returns up to 4,096 rows by default. Choose a limit from 1 to 4,096.
+For example, `rift admin cluster players 200 100` skips the first 200 rows
+and reads the next 100. Increase the offset by the number returned until
+the page is shorter than requested. Joins and departures can move rows
+between page requests.
 
 Remote actions include the process identity, player UUID and connection ID. A new session
 cannot consume an action addressed to its predecessor. The directory is a
@@ -174,7 +182,10 @@ waiting tickets. Check `state.ready` as well as `state.leader`. An isolated
 member can still remember the previous leader. Track
 `rift_cluster_raft_voters`, `rift_cluster_raft_learners`,
 `rift_cluster_membership_changing`, `rift_cluster_membership_slots_free`
-and `rift_cluster_allocations_left` when planning a replacement.
+and `rift_cluster_allocations_left` when planning a replacement. The last
+two count IDs that have never been allocated. Retiring a member does not
+increase either count.
+
 Each replica publishes `rift.events.cluster` to its own subscribers. A
 `leader` event carries the local `peer`, `term` and observed `leader`. A
 `membership` event lists `voters` and `learners`. The `peer_added`,
@@ -240,7 +251,7 @@ serving proxy's applied index and can lag another member. Keep secrets out of th
 ### Choose the initial roles
 
 The founding set consists of the local member and the names in `peers`.
-Rift assigns them slots in name order. By default all founders vote and
+Rift assigns them permanent IDs in name order. By default all founders vote and
 serve players. Set these optional lists identically on every founder.
 
 ```lua
@@ -288,49 +299,31 @@ has checked catch-up and quorum.
    and run `rift admin cluster promote charlie`. Once it reports
    `role = "witness"`, the group can survive one voter failure.
 
-For the first 31 allocations, copy the founding names and initial role
-lists. In `join`, list every post-founding allocation in slot order through the
-new local name, including removed names. In `peers`, give a route for each
-other slot. A joining member can use `false` for a retired slot. Rift checks
+When joining a group, copy the founding names and initial role lists.
+In `join`, list every post-founding allocation in ID order through the new
+local name, including removed names. Give a route in `peers` for every
+other member. A joining member can use `false` for a retired ID. Rift checks
 those omissions against the committed roster before serving clients. Use
-the recorded addresses for earlier additions. Include each
-added witness in `witnesses`. Keep this seed configuration across restarts.
-The committed roster and its subsequent changes arrive through Raft.
+the recorded addresses for earlier additions. Include each added witness
+in `witnesses`. Keep this seed configuration across restarts. The committed
+roster and subsequent changes arrive through Raft.
 
-A group supports **31 simultaneous members and 255 lifetime allocations**.
+A roster can contain **255 active members** and has a lifetime limit of
+**255 allocations**, including learners and witnesses. In
+`cluster members`, `id` and `slot` both give the permanent one-based ID.
+Removing a member retires its name and ID forever. A replacement gets a
+fresh ID and starts as a learner. If you have allocated all 255 IDs,
+move to a fresh group using a [portable backup](#portable-backups)
+before adding any more members.
+
 Every pair maintains two directed QUIC routes. At full capacity each member
-has 30 outgoing and 30 incoming routes, plus room for reconnections.
-Use learners for replicas that do not need a vote. Voters determine the
-quorum required for every shared write.
-Each `id` in `cluster members` identifies one allocation forever. After the
-first 31 allocations the leader can reuse a retired physical `slot`.
-Removed names remain reserved. A replacement starts as a learner and must
-receive a fresh snapshot before promotion. Old routes, service grants and
-in-flight requests cannot authorize the new occupant.
-
-For allocation 32 and later, omit `join`. List the original founding names
-in `founders`, sorted in their initial order. List the latest occupant of
-each physical slot in `slots`, including yourself. Supply the 30 other
-routes in `peers`, with `false` for retired slots. Keep the original
-`learners` list. Include both original and current witnesses in `witnesses`.
-For example, suppose `alpha` founded the group, the second slot is being
-replaced by `juliet`, and the other slots are named `peer3` through `peer31`.
-The new learner can build the seed lists before returning its configuration.
-
-```lua
-local slots = { "alpha", "juliet" }
-local peers = { alpha = "10.0.0.11:7444" }
-for i = 3, 31 do
-    slots[i] = "peer" .. i
-    peers[slots[i]] = "10.0.0." .. (10 + i) .. ":7444"
-end
-
--- In the cluster table, alongside the local address, TLS and storage settings
--- peer = "juliet", founders = { "alpha" }, slots = slots, peers = peers, bootstrap = true,
-```
-
-As for earlier additions, change `bootstrap` to `false` after the first
-start and keep this peer's original seed lists for its next restart.
+has 254 outgoing and 254 incoming routes, for 64,770 directed routes across
+the group. Budget UDP sockets, source ports, file descriptors and bandwidth
+accordingly. Test capacity on your deployment before scaling. Keep a small
+odd number of voters across independent failure domains. Use learners for
+other replicas. The `cluster` command lists the active voter IDs in
+`state.voters` and the previous voter IDs in `state.outgoing_voters`
+during a joint membership change.
 
 Each promotion or demotion changes one vote. Raft requires majorities of
 both the old and new voter sets during the transition. A learner must be
@@ -376,7 +369,7 @@ learner `delta`. Use a fresh certificate and directory. If `alpha` was the
 only founder and `bravo` was the first addition, configure `delta` with
 `peers = { alpha = "10.0.0.11:7444", bravo = false }` and
 `join = { "bravo", "delta" }`. Check catch-up and promote as usual. The
-old store cannot authenticate as the new slot. If you also need a new
+old store cannot authenticate as the new member. If you also need a new
 address, retire the old learner and add the replacement separately.
 
 ### Login identities
@@ -441,7 +434,7 @@ partition_message = "This proxy lost contact with the network. Please reconnect.
 When `queues = true`, configure identical backend names, order, group
 assignments, capacities and `queue.max_waiting` on all peers. These settings
 form part of the durable identity. Backend addresses may differ. The shared
-admission table holds up to 507,904 distinct sessions across 31 members
+admission table holds up to 4,177,920 distinct sessions across 255 members
 with 16,384 slots each, including login claims and waiting players. A session can
 hold its current backend and one pending destination while switching.
 
@@ -490,6 +483,10 @@ replies and rotates among connected player proxies advertising
 `public_address`. It allows up to 500 ms for peers to confirm readiness
 before using the available destinations. A witness, a draining proxy or a peer in maintenance
 or at its local player limit cannot be selected.
+With at least 31 remote IDs in the roster, the `accepts_transfers` status
+uses advertisements up to three seconds old. Draining triggers an immediate
+probe of connected peers. Only replies to probes sent during that drain
+and less than 500 ms old can authorize a transfer.
 The receiving proxy authenticates the new connection and waits briefly
 for release of the original claim. It sends a normal login to the backend.
 A client-provided transfer intent never overrides a live claim.
@@ -578,7 +575,7 @@ the recovered `deployed.lua` and adapt the configuration for the new group.
 
 Keep the survivor's peer name and replicated settings, set
 `group = "production-recovered"`, `storage_path = "state-recovered"`,
-`peers = {}` and `bootstrap = false`, and remove `join`, `slots`, `founders`, `learners` and `witnesses`.
+`peers = {}` and `bootstrap = false`, and remove `join`, `learners` and `witnesses`.
 Rotate the cluster token before starting. Check the recovered settings,
 permissions and retained messages, then add other members with fresh
 stores. Keep the abandoned group fenced permanently.
@@ -593,4 +590,33 @@ recovery. Run it from the repository root.
 "$DEMO/venv/bin/python" tests/cluster_membership.py --binary ./rift
 "$DEMO/venv/bin/python" tests/cluster_operations.py --binary ./rift
 "$DEMO/venv/bin/python" tests/permissions_gyr_bus.py --binary ./rift
+```
+
+The [admission capacity test](../tests/cluster_admission_capacity.py)
+fills all 4,177,920 session slots in a temporary build, restores the claim
+checkpoint and releases the final owner. It also checks 254 busy replication
+routes, queue ranks after removal and recovery, a private roster of 16,384
+players, and the final page of a 4,161,536-player remote directory. It fills
+all 4,194,304 player history slots, restores the directory and checks which
+account is evicted next. This exercises the storage and lookup code in one
+process without opening client sockets. Allow 2 GiB for the test process.
+
+```sh
+make toolchain
+python3 tests/cluster_admission_capacity.py
+```
+
+The [operations test](../tests/cluster_operations.py) runs voters 1, 128 and
+255 with 252 offline learners. It exercises membership events, elections,
+restarts and recovery after all 255 IDs have been allocated.
+
+Run the [capacity test](../tests/cluster_capacity.py) separately to bring
+up a complete voting mesh on one machine. Choose `--mesh-size` between 3
+and 255. The default of 31 opens 930 directed peer routes. Increase this
+only when the host has enough memory, file descriptors and UDP source
+ports for all processes. A single host with the usual ephemeral port range
+cannot open all 64,770 routes of a 255-process mesh.
+
+```sh
+"$DEMO/venv/bin/python" tests/cluster_capacity.py --binary ./rift --mesh-size 31
 ```

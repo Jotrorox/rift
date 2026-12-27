@@ -31,7 +31,10 @@ rift --watch
 ```
 
 Connect Minecraft to `127.0.0.1:25565`. The starter accepts offline
-identities on loopback. **For public traffic, enable [online authentication
+identities on loopback. With `rift-database` installed, `rift init` enables
+[SQLite](docs/database.md) so player history and language choices survive
+restarts. Set `players = { record_ip = false }` to omit player addresses.
+**For public traffic, enable [online authentication
 and forwarding](docs/authentication.md) and restrict access to all backend
 ports.** The proxy itself needs neither Java nor a separately installed Lua
 runtime. Individual game servers can have their own runtime requirements.

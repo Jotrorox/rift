@@ -37,7 +37,7 @@ def config(node, founders, backend, *, additions=(), learners=(), witnesses=(), 
 def members(node):
     status = node.command("cluster members")
     rows = status["members"]
-    assert [row["id"] for row in rows] == list(range(1, len(rows) + 1)), rows
+    assert all(row["id"] == row["slot"] == i for i, row in enumerate(rows, 1)), rows
     return {row["name"]: row for row in rows}
 
 
@@ -117,7 +117,7 @@ async def initial_roles(nodes, backend):
     assert observer.metrics()["rift_cluster_raft_voters"] == 3
     assert observer.metrics()["rift_cluster_raft_learners"] == 1
     assert w.command("cluster")["voter"]
-    assert observer.command("cluster")["state"]["voter_mask"] == 7
+    assert observer.command("cluster")["state"]["voters"] == [1, 2, 3]
     marker(observer, "initial")
     await wait_value(nodes, "initial")
     first = Player(observer.game, "Learner", 767)
@@ -172,17 +172,17 @@ async def initial_roles(nodes, backend):
     crash(primary)
     survivors = [n for n in nodes if n is not primary]
     states = await eventually(lambda: [n.command("cluster") for n in survivors],
-                              lambda result: len({s["state"]["voter_mask"] for s in result}) == 1
+                              lambda result: len({tuple(s["state"]["voters"]) for s in result}) == 1
                               and all(s["state"]["term"] > old_term and s["state"]["leader"] != primary.name
                                       and s["state"]["ready"] and not s["state"]["changing"] for s in result),
                               timeout=18)
-    mask = states[0]["state"]["voter_mask"]
-    assert mask in (7, 15), states
-    if mask == 15:
+    voters = states[0]["state"]["voters"]
+    assert voters in ([1, 2, 3], [1, 2, 3, 4]), states
+    if len(voters) == 4:
         roles[observer.name] = "voter"
     active = {n.name: roles[n.name] for n in survivors}
     new_leader = await converge(survivors, active)
-    if mask == 7:
+    if len(voters) == 3:
         edit(new_leader, "promote observer")
         active[observer.name] = roles[observer.name] = "voter"
         await converge(survivors, active)
@@ -456,27 +456,26 @@ end})
     assert await acquire() > fence
     print("ok: corruption rejection, deployed source export, new group and lease fencing")
 
-    # Dormant learners never affect quorum. A retired physical slot can
-    # accept a new logical identity without reviving the old name.
-    slots = node.command("cluster members")["slots"]
-    assert slots == 31
-    ports = addresses(slots, socket.SOCK_DGRAM)
+    # Dormant learners do not affect quorum. Removal frees an address,
+    # while the original identity and name stay retired.
+    assert node.command("cluster members")["slots"] == 255
+    ports = [p for p in addresses(35, socket.SOCK_DGRAM) if p not in (node.peer, node.bus)][:33]
     for i, port in enumerate(ports[:-1], start=2):
         edit(node, f"add learner{i} {HOST}:{port}")
         await eventually(lambda: members(node), lambda rows: len(rows) == i)
     edit(node, "remove learner4")
     await eventually(lambda: members(node), lambda rows: rows["learner4"]["role"] == "removed")
-    assert node.metrics()["rift_cluster_membership_slots_free"] == 1
-    edit(node, f"add extra {HOST}:{ports[-1]}")
+    assert node.metrics()["rift_cluster_membership_slots_free"] == 255 - 33
+    node.command(f"cluster add learner4 {HOST}:{ports[-1]}", ok=False)
+    edit(node, f"add extra {HOST}:{ports[2]}")
     rows = await eventually(lambda: members(node), lambda r: "extra" in r)
-    assert rows["extra"]["slot"] == rows["learner4"]["slot"] == 4
-    assert rows["extra"]["id"] == slots + 1 and rows["learner4"]["role"] == "removed"
-    node.command(f"cluster add overflow {HOST}:{ports[2]}", ok=False)
-    assert node.command("cluster members")["slots"] == slots
-    assert node.metrics()["rift_cluster_membership_slots_free"] == 0
+    assert rows["extra"]["slot"] == rows["extra"]["id"] == 34
+    assert rows["learner4"]["slot"] == 4 and rows["learner4"]["role"] == "removed"
+    node.command(f"cluster add duplicate {HOST}:{ports[2]}", ok=False)
+    assert node.metrics()["rift_cluster_membership_slots_free"] == 255 - 34
     marker(node, "full")
     await wait_value(nodes, "full")
-    print("ok: full roster, recycled physical slot and quorum with offline learners")
+    print("ok: retired identities, address reuse and quorum with offline learners")
 
 
 async def replace_and_leave(nodes, backend):
@@ -539,7 +538,7 @@ async def replace_and_leave(nodes, backend):
     new.stop()
     new.start(source(new, False))
     await converge([new], {new.name: "voter"})
-    assert new.command("cluster")["state"]["voter_mask"] == 4
+    assert new.command("cluster")["state"]["voters"] == [3]
     await wait_value([new], "successor")
     print("ok: fenced address replacement, old-store rejection and graceful voter leave")
 

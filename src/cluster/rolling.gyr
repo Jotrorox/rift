@@ -39,8 +39,12 @@ fn transfer_address(value: &[u8]) -> Option<(&[u8], u16)> {
 
 fn can_receive(peer: usize) -> bool {
     let dest = &ENDPOINTS[peer]
+    // Large rosters advertise less often while idle. The wider window
+    // is for operator status only. Every actual transfer requires a
+    // response to a probe sent after this drain began.
+    let ttl: u64 = if !draining() && LIVE.members.len() > 30 { 3000000 } else { LEASE_US }
     serving_peer(peer) && dest.at >= DRAIN_STARTED && dest.address.len() != 0 &&
-        clock.monotonic_us() - dest.at < LEASE_US
+        clock.monotonic_us() - dest.at < ttl
 }
 
 pub fn draining() -> bool { DRAIN_STARTED != 0 }
@@ -95,7 +99,10 @@ pub fn begin_drain(until: u64) {
     // Leave time for the disconnect and the final admission release.
     DRAIN_DEADLINE = now + ((until.max(now) - now) * 3 / 4).min(5000000)
     PROBE_UNTIL = now + ((DRAIN_DEADLINE - now) / 2).min(LEASE_US)
-    for i in 0..LIVE.members.len() { ENDPOINTS[i].next = 0 }
+    for i in 0..LIVE.members.len() {
+        ENDPOINTS[i].next = 0
+        if LINKS[i].outbound { notify_route(i) }
+    }
     if active_leader() && writable_roster() { NOMINATED = choose_successor() }
     drain_tick()
 }

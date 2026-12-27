@@ -192,11 +192,11 @@ public final class RiftEvents {
     static Cluster cluster(Json.Obj e) {
         String kind = text(e, "event");
         return switch (kind) {
-            case "leader" -> new Leader(unsigned(e, "term"), optional(e, "leader").filter(s -> !s.isEmpty()),
+            case "leader" -> new Leader(Json.unsigned(e.get("term")), optional(e, "leader").filter(s -> !s.isEmpty()),
                     text(e, "peer"));
             case "membership" -> new Membership(names(e, "voters"), names(e, "learners"));
             case "peer_added", "peer_joined", "peer_expired" ->
-                    new Peer(kind, text(e, "name"), Optional.of(unsigned(e, "incarnation")));
+                    new Peer(kind, text(e, "name"), Optional.of(Json.unsigned(e.get("incarnation"))));
             case "peer_removed" -> new Peer(kind, text(e, "name"), Optional.empty());
             default -> throw new IllegalArgumentException("Unknown cluster event");
         };
@@ -216,17 +216,5 @@ public final class RiftEvents {
             return array.items().stream().map(Json::text).toList();
         }
         throw new IllegalArgumentException("Expected a list of names in " + field);
-    }
-
-    private static BigInteger unsigned(Json.Obj e, String field) {
-        if (e.get(field) instanceof Json.Num n) {
-            try {
-                BigInteger value = n.value().toBigIntegerExact();
-                if (value.signum() >= 0 && value.bitLength() <= 64) return value;
-            } catch (ArithmeticException ignored) {
-                // Fractional value.
-            }
-        }
-        throw new IllegalArgumentException("Expected an unsigned 64-bit number in " + field);
     }
 }

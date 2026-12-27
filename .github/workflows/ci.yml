@@ -60,10 +60,11 @@ jobs:
         run: |
           ulimit -n 8192
           python tests/translate_matrix.py --binary ./rift --deep --concurrent
-      - name: Test large cluster checkpoints and the dashboard
+      - name: Test cluster capacity, paged directories and the dashboard
         if: matrix.host == 'linux-x86_64'
         run: |
-          python tests/cluster_capacity.py --binary ./rift
+          ulimit -n 8192
+          make -o build PYTHON=python capacity
           npm ci --prefix tests/dashboard --ignore-scripts --no-audit --no-fund
           python tests/dashboard.py --binary ./rift
       - name: Package and verify the native programs

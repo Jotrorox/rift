@@ -59,7 +59,7 @@ fn detail(f: &mut ipc.Frame, j: usize) {
 }
 
 fn player_record(f: &mut ipc.Frame, index: usize) {
-    let p = &history.RECORDS[index]
+    let p = history.record_at(index)
     var uuid: [u8; 32] = [0; 32]
     let _ = hex.encode(&p.uuid, &mut uuid)
     ipc.bytes(f, &uuid)

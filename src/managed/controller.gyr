@@ -42,7 +42,7 @@ fn previous_keeper(i: usize, digest: &[u8]) -> bool {
     if owns(i) || PLACEMENT_REVISION[i] == 0 || !SERVERS[i].stopping { return false }
     let current = LIVE[i].address
     let peer = cluster.local_name()
-    for host in &ENDPOINTS[i].hosts {
+    for host in &ENDPOINTS[group_base(i)].hosts {
         if !str.eq(&host.peer, peer) { continue }
         for offset in 0..host.count.min(MAX) {
             if let Some(addr) = selected_address(i, peer, (host.first + offset) as u16) {

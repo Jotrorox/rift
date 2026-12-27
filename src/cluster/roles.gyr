@@ -8,36 +8,35 @@ const ALLOCATE: u8 = 1
 const REMOVE: u8 = 2
 const REPLACE: u8 = 3
 static var ALLOCATED: usize = 0
-static var RETIRED: u32 = 0
-static var WITNESSES: u32 = 0
-static var VOTERS: u32 = 0
-static var LEAVING: u32 = 0
+static var RETIRED: raft.Members = raft.EMPTY_MEMBERS
+static var WITNESSES: raft.Members = raft.EMPTY_MEMBERS
+static var VOTERS: raft.Members = raft.EMPTY_MEMBERS
+static var LEAVING: raft.Members = raft.EMPTY_MEMBERS
 static var MATCHED: [u64; SLOTS + 1] = [0; SLOTS + 1]
 static var LAST_LOG: u64 = 0
 static var JOINT: bool = false
 
 fn initial_membership() {
     ALLOCATED = LIVE.founders
-    VOTERS = if LIVE.store.len() == 0 { 0 } else { LIVE.voters }
+    VOTERS = if LIVE.store.len() == 0 { raft.EMPTY_MEMBERS } else { LIVE.voters }
     WITNESSES = LIVE.witnesses
-    RETIRED = 0
-    LEAVING = 0
+    RETIRED = raft.EMPTY_MEMBERS
+    LEAVING = raft.EMPTY_MEMBERS
     IMAGE.advertised.clear()
-    init_ledger()
 }
 
 fn allocated(id: usize) -> bool {
-    id != 0 && id <= ALLOCATED && RETIRED & raft.member(id) == 0
+    id != 0 && id <= ALLOCATED && !retired(id)
 }
 
-fn retired(id: usize) -> bool { RETIRED & raft.member(id) != 0 }
-fn omitted(id: usize) -> bool { LIVE.omitted & raft.member(id) != 0 }
-fn witness(id: usize) -> bool { WITNESSES & raft.member(id) != 0 }
-fn voter(id: usize) -> bool { VOTERS & raft.member(id) != 0 }
+fn retired(id: usize) -> bool { raft.has(RETIRED, id) }
+fn omitted(id: usize) -> bool { raft.has(LIVE.omitted, id) }
+fn witness(id: usize) -> bool { raft.has(WITNESSES, id) }
+fn voter(id: usize) -> bool { raft.has(VOTERS, id) }
 fn route_index(id: usize) -> usize { if id < LIVE.id { id - 1 } else { id - 2 } }
 
 pub fn is_witness() -> bool { witness(LIVE.id) }
-pub fn local_allocation() -> usize { SERIALS[LIVE.id] }
+pub fn local_allocation() -> usize { LIVE.id }
 pub fn candidate_has_leader() -> bool { NEXT.name.len() == 0 || NEXT.store.len() != 0 }
 pub fn active_leader() -> bool { LEADER == LIVE.id && recent_quorum() }
 pub fn job_leader() -> bool { LIVE.name.len() == 0 || (active_leader() && !is_witness() && configuration_ready()) }
@@ -63,32 +62,39 @@ fn address_for(id: usize) -> &[u8] {
     if IMAGE.advertised.len() == 0 { &LIVE.listen } else { &IMAGE.advertised }
 }
 
-fn role_json(out: &mut [u8; >..], id: usize) {
-    let logical = if SERIALS[id] == 0 { id } else { SERIALS[id] }
-    fmt.push(out, ",\"id\":{},\"slot\":{},\"role\":\"{}\",\"voter\":{},\"witness\":{}", logical, id, role(id), voter(id), witness(id))
-    if active_leader() && allocated(id) {
+fn role_json(out: &mut [u8; >..], id: usize, leading: bool) {
+    fmt.push(out, ",\"id\":{},\"slot\":{},\"role\":\"{}\",\"voter\":{},\"witness\":{}", id, id, role(id), voter(id), witness(id))
+    if leading && allocated(id) {
         fmt.push(out, ",\"matched\":{},\"lag\":{}", MATCHED[id], LAST_LOG - MATCHED[id].min(LAST_LOG))
     }
 }
 
+// Use ascending numeric IDs in JSON. A 255-bit set cannot be represented
+// exactly as a JSON number by the operator dashboard or Lua.
+fn voter_ids(out: &mut [u8; >..], ids: raft.Members) {
+    out.push(b'[')
+    var comma = false
+    for id in 1..ALLOCATED + 1 {
+        if !raft.has(ids, id) { continue }
+        if comma { out.push(b',') }
+        comma = true
+        fmt.push(out, "{}", id)
+    }
+    out.push(b']')
+}
+
 fn roster_json_all(out: &mut [u8; >..]) {
+    let leading = active_leader()
     fmt.push(out, "{{\"founders\":{},\"slots\":{},\"allocation_limit\":{},\"allocations\":{},\"members\":[",
-        LIVE.founders, SLOTS, ALLOCATION_LIMIT, LEDGER.len())
-    for i in 0..LEDGER.len() {
-        if i != 0 { out.push(b',') }
-        let row = &LEDGER[i]
-        let id = row.slot
-        let latest = SERIALS[id] == i + 1
+        LIVE.founders, SLOTS, ALLOCATION_LIMIT, ALLOCATED)
+    for id in 1..ALLOCATED + 1 {
+        if id != 1 { out.push(b',') }
         out.extend("{\"name\":")
-        quoted(out, &row.name)
+        quoted(out, label(id))
         out.extend(",\"address\":")
-        if latest && id <= ALLOCATED { quoted(out, address_for(id)) } else { quoted(out, &row.address) }
-        fmt.push(out, ",\"initial_voter\":{}", i < LIVE.founders && LIVE.store.len() != 0 && LIVE.voters & raft.member(id) != 0)
-        if latest {
-            role_json(out, id)
-        } else {
-            fmt.push(out, ",\"id\":{},\"slot\":{},\"role\":\"removed\",\"voter\":false,\"witness\":{}", i + 1, id, row.observer)
-        }
+        quoted(out, address_for(id))
+        fmt.push(out, ",\"initial_voter\":{}", LIVE.store.len() != 0 && raft.has(LIVE.voters, id))
+        role_json(out, id, leading)
         out.push(b'}')
     }
     out.extend("]}")
@@ -104,8 +110,8 @@ fn metadata(id: usize) -> [u8; ..48] {
 }
 
 fn committed_roles(c: raft.Config) {
-    let both = c.voters | c.outgoing
-    if both & (prefix(ALLOCATED) ^ RETIRED) != both {
+    let both = raft.combine(c.voters, c.outgoing)
+    if !raft.subset(both, raft.difference(raft.prefix(ALLOCATED), RETIRED)) {
         fatal("consensus configuration contains an unallocated voter")
     }
     VOTERS = c.voters

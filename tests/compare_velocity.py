@@ -30,7 +30,7 @@ import time
 import tomllib
 import uuid
 
-from bench import (HOSTNAME, LOOPBACK_MSS, Resources, SAMPLE_INTERVAL, fixture_server,
+from bench import (LOOPBACK_MSS, Resources, SAMPLE_INTERVAL, fixture_server,
                    handshake, login_name, login_start, login_success, new_player_name,
                    packet, percentile, read_frame, tcp_socket)
 from minecraft import ROOT, process, read_varint, string, unused_port, wait_ready

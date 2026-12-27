@@ -3,6 +3,8 @@
 import asyncio
 import hashlib
 import json
+from pathlib import Path
+import shutil
 import socket
 
 from bus_gyr import HOST, binary_argument, network
@@ -178,7 +180,7 @@ return {{'''
                              next(p for p in c["peers"] if p["name"] == n.name)["voter"])
         for n in nodes:
             await eventually(lambda: n.command("cluster"),
-                             lambda s: s["state"]["ready"] and s["state"]["voter_mask"] == 7)
+                             lambda s: s["state"]["ready"] and s["state"]["voters"] == [1, 2, 3])
         assert not next(p for p in writer.command("cluster")["peers"] if p["name"] == validator.name)["connected"]
 
         broken = candidate('(rift.peer == "charlie" and 0 or 321)')
@@ -201,9 +203,68 @@ return {{'''
         print("ok: follower edit preflights through the leader, disconnected voter catches up")
 
 
+async def component_catchup(nodes):
+    """A returning peer may learn of a deployment before its first worker starts."""
+    root = nodes[0].root
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "components/tests/guard.wasm", root / "guard.wasm")
+    modules = root / "lua"
+    modules.mkdir()
+    for node in nodes:
+        node.env["RIFT_PEER"] = node.name
+        (root / ("state-" + node.name)).mkdir()
+        (modules / f"initial_{node.name}.lua").write_text("return true")
+
+    def candidate(limit):
+        setup = """
+local store = require("rift.store")
+rift.command("probe", {console = true, run = function(p)
+  if p.args == "tick" then store.increment("example", "visits", 1) end
+  return "visits/" .. (store.get("example", "visits") or "0")
+end})
+return {
+  database = { backend = "sqlite", permissions = false, file = "db-" .. rift.peer .. ".sqlite3" },
+  storage = { database = true },
+  components = { guard = {path = "guard.wasm"} },
+"""
+        return source(nodes, limit).replace("return {", setup, 1)
+
+    original = candidate(123)
+    await asyncio.gather(*(asyncio.to_thread(n.start, original) for n in nodes))
+    for n in nodes:
+        (modules / f"initial_{n.name}.lua").write_text("return false")
+    state = await ready(nodes[0])
+    await applied(nodes, original, 123)
+    leader = next(n for n in nodes if n.name == state["state"]["leader"])
+    survivors = [n for n in nodes if n is not leader]
+    assert leader.command("plugins run probe tick") == "visits/1"
+    leader.stop()
+    for n in survivors:
+        await eventually(lambda: n.command("cluster"),
+                         lambda s: s["state"]["ready"] and s["state"]["leader"] != leader.name and
+                         not next(p for p in s["peers"] if p["name"] == leader.name)["connected"])
+    update = candidate(72)
+    assert edit(survivors[0], update)["applied"]
+    await applied(survivors, update, 72)
+    assert survivors[1].command("plugins run probe tick") == "visits/2"
+    leader.start(original)
+    await ready(leader)
+    await applied(nodes, update, 72)
+    # A stuck reload can report the new source as installed while both
+    # interpreters still believe they own startup. Exercise both callbacks
+    # immediately, then require another deployment from the returning peer.
+    assert leader.command("plugins run probe show") == "visits/2"
+    assert leader.command("plugins run greet online") == "online"
+    latest = candidate(95)
+    assert edit(leader, latest)["applied"]
+    await applied(nodes, latest, 95)
+    for n in nodes:
+        assert n.command("plugins run probe show") == "visits/2"
+    print("ok: SQLite mirrors, Wasm and Lua callbacks and redeployment after a leader missed an edit")
+
+
 if __name__ == "__main__":
     binary = binary_argument()
-    for case in (run, partial_mesh):
+    for case in (run, partial_mesh, component_catchup):
         with network(binary, ["alpha", "bravo", "charlie"]) as proxies:
             try:
                 asyncio.run(case(proxies))

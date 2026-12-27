@@ -50,7 +50,17 @@ fn argument(i: usize) -> [u8; ..1024] {
     out
 }
 
+// Choose the storage policy once, when writing a new configuration. A
+// missing worker on a subsequent start must never hide an existing database.
+fn write_starter(out: &mut file.File, sqlite: bool) -> bool {
+    if sqlite { return file.write(out, &TEMPLATE).is_ok() }
+    let at = match str.find_str(&TEMPLATE, "database = {") { Some(v) => v, None => return false }
+    file.write(out, &TEMPLATE[0..at]).is_ok() && file.write(out, "-- ").is_ok() &&
+        file.write(out, &TEMPLATE[at..TEMPLATE.len()]).is_ok()
+}
+
 fn initialize(path: &[u8]) -> never {
+    let sqlite = config.worker_path("rift-database").is_some()
     let f = match file.open_with(path, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, 0x180) {
         Ok(handle) => handle,
         Err(e) => {
@@ -59,13 +69,18 @@ fn initialize(path: &[u8]) -> never {
         }
     }
     var out = f
-    let ok = file.write(&mut out, &TEMPLATE).is_ok() && file.sync(&out).is_ok()
+    let ok = write_starter(&mut out, sqlite) && file.sync(&out).is_ok()
     if file.close(out).is_err() || !ok {
         let _ = file.remove(path)
         fmt.eprintln("rift: error: cannot write {}", path)
         os.exit(1)
     }
     fmt.println("Created {}. Edit your listener and backend, then run 'rift check {}'.", path, path)
+    if sqlite {
+        stdio.out("Rift will keep player history in rift.sqlite3 beside the configuration.\n")
+    } else {
+        stdio.out("No rift-database worker found. Player history will stay in memory.\n")
+    }
     os.exit(0)
 }
 

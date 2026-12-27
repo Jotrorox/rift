@@ -5,6 +5,10 @@ return {
     backends = { lobby = "127.0.0.1:25566" },
     routes = { public = "lobby" },
 
+    -- Keep player history and language choices across restarts with rift-database.
+    database = { backend = "sqlite" },
+    -- players = { record_ip = false },
+
     limits = {
         max_connections = 1024,
         max_connections_per_address = 256,

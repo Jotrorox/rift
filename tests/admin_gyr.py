@@ -192,6 +192,9 @@ def access(p):
     p.http("/api/status", method="POST", expected=405)
     p.http("/api/missing", expected=404)
     p.http("/api/config", OBSERVER, expected=403)
+    p.http("/api/cluster/players?offset=0&limit=1", OBSERVER, expected=403)
+    p.http("/api/command", OBSERVER, method="POST", body="cluster players 0 1", expected=403)
+    assert p.http("/api/cluster/players?limit=1") == []
     p.http("/api/history", OBSERVER, expected=403)
     p.http("/api/history/", expected=404)
     p.http("/api/audit", OBSERVER, expected=403)

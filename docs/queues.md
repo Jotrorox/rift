@@ -63,9 +63,9 @@ relying on membership for public traffic.
 
 | Setting | Default | Range |
 | --- | --- | --- |
-| `capacity[name]` | Unlimited for regular backends | 1–16,384 per backend or per group instance |
+| `capacity[name]` | Unlimited for regular backends | 1–16,384 locally or 1–4,177,920 with shared queues, per backend or group instance |
 | `timeout_ms` | 300,000 | 100–86,400,000 |
-| `max_waiting` | 1,024 | 1–16,384 per destination |
+| `max_waiting` | 1,024 | 1–16,384 locally or 1–4,177,920 with shared queues, per destination |
 
 You can also set `capacity` on a backend table alongside its address.
 The queue mapping takes precedence. Service group members share one
@@ -78,7 +78,9 @@ and a pending reservation at the destination until the new login succeeds.
 
 Enable `cluster.queues` and configure storage on every member for a
 coordinated queue. Keep backend names and capacities consistent across
-members. The leader records reservations and order through Raft.
+members. The shared maximum counts 16,384 session slots on each of 255
+members. A smaller network or a lower login limit reduces the number of
+players who can actually join. The leader records reservations and order through Raft.
 During a loss of quorum, new coordinated reservations wait or fail.
 If a proxy disappears, the leader releases its reservations and waiting
 tickets after `cluster.peer_timeout_ms`. A restart can release them sooner.

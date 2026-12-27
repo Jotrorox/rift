@@ -1,5 +1,6 @@
 use config
 use control
+use players
 use policy
 
 // Give remote owners a heartbeat to report their initial registrations
@@ -133,10 +134,10 @@ fn admit_local(i: usize, increase: usize) -> bool {
     register(i, true)
 }
 
-// Queue lengths include only players still waiting for a transfer.
-// Stored on the first slot to match the queue's group-wide ordering.
+// Only this proxy's tickets belong in the contribution it advertises.
+// Owner aggregates include other proxies through replace_waiting.
 pub fn set_waiting(i: usize, n: usize) {
-    if i < MAX && LIVE[i].group.slots > 0 { SERVERS[group_base(i)].waiting = n.min(65535) }
+    if i < MAX && LIVE[i].group.slots > 0 { SERVERS[group_base(i)].waiting = n.min(players.MAX) }
 }
 
 fn members(g: Group) -> usize {

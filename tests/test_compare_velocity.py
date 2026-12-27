@@ -1,7 +1,6 @@
 """Protect fair comparison accounting, resource units, and protocol validation."""
 
 import argparse
-import asyncio
 from contextlib import redirect_stderr
 import io
 import json

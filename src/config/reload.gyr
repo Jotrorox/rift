@@ -6,6 +6,8 @@ use os.file
 
 pub const MAX_SOURCE: usize = 262144
 pub enum Request { Read, Validate, Write, Probe, Install }
+pub enum Interpreter { Starting, Active, Failed }
+pub static var INTERPRETER: Interpreter = Interpreter.Starting
 pub static var PUBLISHED_STAMP: file.Stamp = file.Stamp { mtime: 0, size: 0 }
 pub static var RELOADS: u64 = 0
 pub static var RELOAD_FAILURES: u64 = 0
@@ -21,7 +23,12 @@ static var WAITER: u32 = 0
 static var COMPLETED: [u64; 32] = [0; 32]
 
 fn submit(kind: Request, source: &[u8], who: u32) -> bool {
-    if PENDING || RESTARTING_COMPONENT || REVISION == 0 || WORKERS == 0 || PATH.len() == 0 || source.len() > MAX_SOURCE { return false }
+    // Raft may already be catching up while the first interpreter waits
+    // for a private store or a plugin worker. A second initial publication
+    // would leave its reload ticket pending and race the first plugin plan.
+    // The deployment supervisor retries an unsubmitted install on its next tick.
+    if INTERPRETER != Interpreter.Active || PENDING || RESTARTING_COMPONENT ||
+        REVISION == 0 || WORKERS == 0 || PATH.len() == 0 || source.len() > MAX_SOURCE { return false }
     if kind == Request.Write || kind == Request.Install {
         let st = match file.stat(&PATH) { Ok(st) => st, Err(_) => return false }
         if st.kind != file.Kind.File { return false }

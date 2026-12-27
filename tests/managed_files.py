@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Exercise binary file API, containment, manifests, scopes and owner routing."""
 import argparse
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, ExitStack
 from hashlib import sha256
 import http.client
 import json
@@ -10,7 +11,7 @@ from pathlib import Path
 import tempfile
 from urllib.parse import quote
 
-from managed_gyr import Proxy, command, free_range, template
+from managed_gyr import Proxy, await_condition, command, free_range, template
 
 
 def request(proxy, path, method="GET", body=None, *, status=200, token=None, port=None):
@@ -24,6 +25,38 @@ def request(proxy, path, method="GET", body=None, *, status=200, token=None, por
             assert response.getheader("Content-Disposition") == "attachment"
             return data
         return json.loads(data)
+
+
+def saturated_uploads(proxy, directory):
+    auth = "Bearer " + proxy.env["RIFT_ADMIN_TOKEN"]
+
+    def full():
+        with closing(http.client.HTTPConnection("127.0.0.1", proxy.admin, timeout=5)) as probe:
+            probe.request("GET", "/api/files/servers/lobby", headers={"Authorization": auth})
+            response = probe.getresponse()
+            response.read()
+            assert response.status in (200, 503)
+            return response.status == 503
+
+    with ExitStack() as stack:
+        held = []
+        for i in range(2):
+            conn = stack.enter_context(closing(http.client.HTTPConnection("127.0.0.1", proxy.admin, timeout=10)))
+            conn.putrequest("PUT", f"/api/files/servers/lobby/held-{i}")
+            conn.putheader("Authorization", auth)
+            conn.putheader("Content-Length", "2")
+            conn.endheaders(b"a")
+            held.append(conn)
+        await_condition(full)
+        request(proxy, "servers/lobby/rejected", "PUT", b"x" * (1024 * 1024), status=503)
+        assert not (directory / "rejected").exists()
+        for i, conn in enumerate(held):
+            conn.send(b"b")
+            response = conn.getresponse()
+            assert response.status == 200 and json.loads(response.read())["ok"]
+            assert (directory / f"held-{i}").read_bytes() == b"ab"
+    for i in range(2):
+        request(proxy, f"servers/lobby/held-{i}", "DELETE")
 
 
 def exercise(proxy, base, directory):
@@ -68,6 +101,7 @@ def local(binary, root):
         assert not request(proxy, "templates")["files"]
         exercise(proxy, "templates/arena", root / "local/templates/arena")
         exercise(proxy, "servers/lobby", root / "game")
+        saturated_uploads(proxy, root / "game")
         request(proxy, "templates", token="bad" * 12, status=401)
         for token in (proxy.env["VIEW"], proxy.env["BUILD"]):
             for path in ("templates", "servers/lobby"):
@@ -97,36 +131,60 @@ def local(binary, root):
             stream.truncate(64 * 1024 * 1024 + 1)
         request(proxy, "servers/lobby/large", status=413)
         assert not list((root / "local/templates").glob(".rift-edit-*"))
-    print("ok local files, manifests, containment, binary uploads, limits and grants")
+    print("ok local files, manifests, containment, binary uploads, busy response, limits and grants")
 
 
 def remote(nodes, first, lobby):
     from managed_groups import configs, operation, wait_for_slots
-    from managed_peers import online, state, until
-    alpha, bravo, charlie = nodes
-    sources = configs(nodes, first, lobby)
+    from managed_peers import high_slots, online, state, until
+    controller, bravo, charlie = nodes
+    sources = configs(nodes, first, lobby, shared=True)
     for node in nodes:
         backup = f"backups={{directory='backups-{node.name}',interval_ms=0}},"
-        node.start(sources[node].replace("return {", "return {" + backup, 1))
-    wait_for_slots(alpha, "inactive")
-    alpha.command("create arena bravo")
-    operation(alpha, "arena", "create")
-    alpha.command("start arena")
-    online(alpha, "running", "arena")
-    exercise(alpha, "servers/arena", bravo.root / "bravo/arena")
+        source = high_slots(sources[node]).replace("controllers={'alpha'}", "controllers={'zulu'}")
+        node.start(source.replace("return {", "return {" + backup, 1))
+    for node in nodes:
+        until(lambda: node.command("status"), lambda status: status["admission"] != "startup")
+    assert [node.command("cluster")["slot"] for node in nodes] == [255, 253, 254]
+    wait_for_slots(controller, "inactive")
+    controller.command("create arena bravo")
+    operation(controller, "arena", "create")
+    controller.command("start arena")
+    online(controller, "running", "arena")
+    exercise(controller, "servers/arena", bravo.root / "bravo/arena")
     request(charlie, "servers/arena/marker", status=403)
-    assert request(alpha, "servers/arena/marker") == b"trusted game template"
+    assert request(controller, "servers/arena/marker") == b"trusted game template"
+
+    # On each owner the controller grant uses the final remote bit.
+    # On the controller, charlie has the highest one-based route (254).
+    controller.command("create arena charlie")
+    operation(controller, "arena-2", "create")
+    controller.command("start arena-2")
+    online(controller, "running", "arena-2")
+    paths = ["servers/arena/part-1", "servers/arena-2/part-2", "servers/arena/part-3"]
+    chunks = [os.urandom(524288 + 203 + i) for i in range(len(paths))]
+    # The HTTP listener admits two transfers. Upload on both routes,
+    # then overlap two reads that queue on the same route.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(request, controller, path, "PUT", data) for path, data in zip(paths, chunks)]
+        for job in jobs:
+            job.result()
+        order = (0, 2, 1)
+        jobs = [pool.submit(request, controller, paths[i]) for i in order]
+        assert [job.result() for job in jobs] == [chunks[i] for i in order]
+    for path in paths:
+        request(controller, path, "DELETE")
 
     def idle():
-        return until(lambda: alpha.command("backups arena")["servers"][0], lambda row: row["job"] == "idle")
+        return until(lambda: controller.command("backups arena")["servers"][0], lambda row: row["job"] == "idle")
 
-    alpha.command("backup arena")
+    controller.command("backup arena")
     status = idle()
     assert not status["last_error"] and status["snapshots"][0]["flushed"], status
-    mirror = alpha.root / "backups-alpha/arena"
+    mirror = controller.root / f"backups-{controller.name}/arena"
     owner = bravo.root / "backups-bravo/arena"
     manifest = status["snapshots"][0]["id"] + ".rfb"
-    local = alpha.command("backups arena --from-here")["servers"][0]
+    local = controller.command("backups arena --from-here")["servers"][0]
     assert not local["last_error"] and local["snapshots"] == status["snapshots"], local
     assert (mirror / manifest).read_bytes() == (owner / manifest).read_bytes()
     digest = sha256(b"trusted game template").hexdigest()
@@ -134,23 +192,23 @@ def remote(nodes, first, lobby):
     assert (mirror / blob).read_bytes() == b"trusted game template"
     assert not (charlie.root / "backups-charlie/arena" / manifest).exists()
     original = (mirror / blob).stat()
-    alpha.command("backup arena")
+    controller.command("backup arena")
     second = idle()
     assert len(second["snapshots"]) == 2, second
     reused = (mirror / blob).stat()
     assert (original.st_ino, original.st_mtime_ns) == (reused.st_ino, reused.st_mtime_ns)
-    alpha.command("backups forget arena " + status["snapshots"][0]["id"])
+    controller.command("backups forget arena " + status["snapshots"][0]["id"])
     assert idle()["snapshots"] == second["snapshots"][:1]
     for folder in (mirror, owner):
         assert not (folder / manifest).exists() and (folder / blob).is_file()
     manifest = second["snapshots"][0]["id"] + ".rfb"
-    request(alpha, "servers/arena/marker", "PUT", b"new data")
-    alpha.command("restore arena")
+    request(controller, "servers/arena/marker", "PUT", b"new data")
+    controller.command("restore arena")
     assert not idle()["last_error"]
     state(bravo, "running", "arena")
-    online(alpha, "running", "arena")
-    assert request(alpha, "servers/arena/marker") == b"trusted game template"
-    alpha.command("backups forget arena all")
+    online(controller, "running", "arena")
+    assert request(controller, "servers/arena/marker") == b"trusted game template"
+    controller.command("backups forget arena all")
     assert not idle()["snapshots"]
     for folder in (mirror, owner):
         assert not (folder / manifest).exists() and not (folder / blob).exists()
@@ -162,13 +220,14 @@ def remote(nodes, first, lobby):
     manifest = status["snapshots"][0]["id"] + ".rfb"
     until(lambda: (mirror / manifest).is_file(), bool, timeout=20)
     bravo.stop()
-    online(alpha, "unreachable", "arena")
+    online(controller, "unreachable", "arena")
     assert idle()["snapshots"][0]["id"] + ".rfb" == manifest
-    alpha.stop()
-    alpha.start(alpha.config.read_text())
+    controller.stop()
+    controller.start(controller.config.read_text().replace("bootstrap=true,", ""))
+    until(lambda: controller.command("status"), lambda status: status["admission"] != "startup")
     assert idle()["snapshots"][0]["id"] + ".rfb" == manifest
     assert (mirror / blob).read_bytes() == b"trusted game template"
-    print("ok remote files, owner authorization, save, restore, forget and offline controller copies")
+    print("ok concurrent remote files, slot 255 authorization, save, restore, forget and offline controller copies")
 
 
 def main():
@@ -181,7 +240,7 @@ def main():
         local(binary, Path(root))
     if args.quic:
         from managed_groups import run
-        run(binary, remote)
+        run(binary, remote, names=("zulu", "bravo", "charlie"))
 
 
 if __name__ == "__main__":

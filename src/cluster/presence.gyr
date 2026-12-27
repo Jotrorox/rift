@@ -17,6 +17,7 @@ const EXPIRE_OWNER: u8 = 12
 const PING_US: u64 = 200000
 static var RENEWED: u64 = 0
 static var LEADER_CONTACT: u64 = 0
+static var CONTACT_ID: usize = 0
 static var FENCED: bool = false
 static var FENCE_RETRY: u64 = 0
 static var LEASE_TERM: u64 = 0
@@ -159,11 +160,30 @@ fn presence_reply(peer: usize, request: &[u8], reply: &mut [u8; ..SERVICE_REPLY]
     true
 }
 
+fn wide_group() -> bool { LIVE.store.len() != 0 && LIVE.members.len() >= 64 }
+
+fn advertisement_interval(peer: usize, urgent: bool) -> u64 {
+    if urgent || LIVE.members.len() <= 8 { return PING_US }
+    let remote_id = LIVE.members[peer].id
+    let skew = ((remote_id * 16381 + LIVE.id * 11443) % 50000) as u64
+    // Keep an extra second of headroom inside the three-second status
+    // window for every known transfer destination, even on a slow link.
+    if wide_group() && ENDPOINTS[peer].address.len() == 0 { return 2200000 + 6 * skew }
+    if LIVE.members.len() > 30 { return 1400000 + 8 * skew }
+    if quorum_route(remote_id) { PING_US } else { 270000 + skew }
+}
+
 async fn check_presence(peer: usize, route: &mut peers.Route) -> bool {
     let now = clock.monotonic_us()
-    if now < ENDPOINTS[peer].next { return true }
-    ENDPOINTS[peer].next = now + PING_US
     let remote_id = LIVE.members[peer].id
+    // A leader change must bring the next lease renewal forward, even
+    // when the previous term scheduled a much later advertisement.
+    let urgent = draining() || remote_id == LEADER || (LEADER == 0 && remote_id == CONTACT_ID)
+    if now < ENDPOINTS[peer].next && (!urgent || now - ENDPOINTS[peer].at < PING_US) { return true }
+    // Only the leader renews seats. Stagger routine endpoint updates so
+    // a large voting group does not send five probes per ordered pair
+    // per second. A drain explicitly refreshes every potential target.
+    ENDPOINTS[peer].next = now + advertisement_interval(peer, urgent)
     let remote_name = LIVE.members[peer].name
     let term = TERM
     let epoch = BOOT
@@ -174,7 +194,10 @@ async fn check_presence(peer: usize, route: &mut peers.Route) -> bool {
     var buf: [u8; 265] = [0; 265]
     let n = (await peers.call(route, kind, &request, &mut buf, 1.s())).unwrap_or(0)
     if n < 2 || buf[1] > 3 || !equal_bytes(&remote_name, &LIVE.members[peer].name) || retired(remote_id) { return false }
-    if buf[1] & 2 != 0 && voter(remote_id) { LEADER_CONTACT = now }
+    if buf[1] & 2 != 0 && voter(remote_id) {
+        LEADER_CONTACT = now
+        CONTACT_ID = remote_id
+    }
     if buf[1] & 1 != 0 && term == TERM && remote_id == LEADER && epoch != 0 && epoch == BOOT &&
         EPOCHS[LIVE.id] == epoch && !partitioned() && clock.monotonic_us() - now < LIVE.timeout / 2 {
         RENEWED = now

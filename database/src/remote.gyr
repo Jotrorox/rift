@@ -1,7 +1,7 @@
 // Both SQL clients run over a persistent, authenticated stream. Advisory
 // ownership and every state write use this very same connection. No pooled
 // connection or transparent reconnect can accidentally bypass the lock.
-use database_io.{Settings, Backend, MAX}
+use database_io.{Settings, Backend, MAX, CAPACITY, HISTORY_PAGE, page_start}
 use exec.full.with_timeout
 use database_io.{Start, Boot, Job, Op, Component, slot, valid_payload, key, append_row}
 use fmt
@@ -43,15 +43,16 @@ fn sql(settings: &Settings, op: Statement, item: Component, row: i64, out: &mut 
             if pg { out.extend("TEXT NOT NULL)") } else { out.extend("LONGTEXT CHARACTER SET utf8mb4 NOT NULL) ENGINE=InnoDB") }
         }
         Statement.Validate => {
-            fmt.push(out, "SELECT COUNT(*) FROM {} WHERE slot IS NULL OR slot < 1 OR slot > 65538 OR format IS NULL OR format <> 1 OR payload IS NULL OR LENGTH(payload) = 0", name)
+            fmt.push(out, "SELECT COUNT(*) FROM {} WHERE slot IS NULL OR slot < 1 OR slot > {} OR format IS NULL OR (slot < 4 AND format <> 1) OR (slot >= 4 AND format <> 2) OR payload IS NULL OR LENGTH(payload) = 0", name, CAPACITY + 3)
         }
         Statement.Get => {
             if item == Component.History {
-                fmt.push(out, "SELECT payload,slot FROM {} WHERE slot>=4 AND format=1 ORDER BY slot", name)
+                fmt.push(out, "SELECT payload,slot FROM {} WHERE slot>={} AND format=2 ORDER BY slot LIMIT {}", name, row, HISTORY_PAGE)
             } else { fmt.push(out, "SELECT payload FROM {} WHERE slot={} AND format=1", name, slot(item)) }
         }
         Statement.Put => {
-            fmt.push(out, "INSERT INTO {}(slot,format,payload) VALUES({},1,", name, row)
+            let version: i64 = if item == Component.History { 2 } else { 1 }
+            fmt.push(out, "INSERT INTO {}(slot,format,payload) VALUES({},{},", name, row, version)
             if pg { out.extend("$1) ON CONFLICT(slot) DO UPDATE SET payload=EXCLUDED.payload") } else { out.extend("?) ON DUPLICATE KEY UPDATE payload=VALUES(payload)") }
         }
         Statement.Ping => {
@@ -65,8 +66,8 @@ fn sql(settings: &Settings, op: Statement, item: Component, row: i64, out: &mut 
     }
 }
 
-async fn pg_statement<T: Stream>(c: &mut postgres.Client, s: &mut T, buf: &mut [u8], text: &[u8], data: &[u8], out: &mut [u8; >..], many: bool) -> Result<(), postgres.Error> {
-    var count: usize = 0
+async fn pg_statement<T: Stream>(c: &mut postgres.Client, s: &mut T, buf: &mut [u8], text: &[u8], data: &[u8], out: &mut [u8; >..], cursor: Option<usize>) -> Result<(), postgres.Error> {
+    var count = cursor.unwrap_or(0)
     if data.len() > 0 {
         let args: [Option<&[u8]>; 1] = [Some(data)]
         await postgres.query(c, s, buf, text, &args)?
@@ -75,7 +76,7 @@ async fn pg_statement<T: Stream>(c: &mut postgres.Client, s: &mut T, buf: &mut [
         match await postgres.next(c, s, buf)? {
             postgres.Event.Row(row) => {
                 let col = match postgres.get(&row, 0)? { Some(v) => v, None => return Err(postgres.Error.Protocol) }
-                if many {
+                if cursor.is_some() {
                     let id = match postgres.get(&row, 1)? { Some(v) => v, None => return Err(postgres.Error.Protocol) }
                     let n = str.parse_u32(id).unwrap_or(0) as i64
                     if !append_row(out, col, n, count) { return Err(postgres.Error.Protocol) }
@@ -91,8 +92,8 @@ async fn pg_statement<T: Stream>(c: &mut postgres.Client, s: &mut T, buf: &mut [
     }
 }
 
-async fn my_statement<T: Stream>(c: &mut mysql.Client, s: &mut T, buf: &mut [u8], text: &[u8], data: &[u8], out: &mut [u8; >..], many: bool) -> Result<(), mysql.Error> {
-    var count: usize = 0
+async fn my_statement<T: Stream>(c: &mut mysql.Client, s: &mut T, buf: &mut [u8], text: &[u8], data: &[u8], out: &mut [u8; >..], cursor: Option<usize>) -> Result<(), mysql.Error> {
+    var count = cursor.unwrap_or(0)
     if data.len() > 0 {
         let stmt = await mysql.prepare_cached(c, s, buf, text)?
         let args = [mysql.Param.Text(data)]
@@ -102,7 +103,7 @@ async fn my_statement<T: Stream>(c: &mut mysql.Client, s: &mut T, buf: &mut [u8]
         match await mysql.next(c, s, buf)? {
             mysql.Event.Row(row) => {
                 let col = match mysql.get(&row, 0)? { Some(v) => v, None => return Err(mysql.Error.Protocol) }
-                if many {
+                if cursor.is_some() {
                     let id = match mysql.get(&row, 1)? { Some(v) => v, None => return Err(mysql.Error.Protocol) }
                     let n = str.parse_u32(id).unwrap_or(0) as i64
                     if !append_row(out, col, n, count) { return Err(mysql.Error.Protocol) }
@@ -125,20 +126,23 @@ async fn my_statement<T: Stream>(c: &mut mysql.Client, s: &mut T, buf: &mut [u8]
 // the account name, query arguments and parts of the stored data.
 async fn statement<T: Stream>(cfg: &Settings, c: &mut Drivers, s: &mut T, op: Statement, item: Component, data: &[u8], out: &mut [u8; >..]) -> bool {
     var text: [u8; >..] = []
-    let many = op == Statement.Get && item == Component.History
-    let row = if op == Statement.Put { key(item, data).unwrap_or(0) } else { slot(item) }
+    let cursor = if op == Statement.Get && item == Component.History {
+        match page_start(data) { Some(i) => Some(i), None => return false }
+    } else { None }
+    let row = if op == Statement.Put { key(item, data).unwrap_or(0) } else { slot(item) + cursor.unwrap_or(0) as i64 }
+    let param = if op == Statement.Put { data } else { "" }
     if row == 0 { return false }
     sql(cfg, op, item, row, &mut text)
     let wait = (cfg.timeout_ms as u64).ms()
     if cfg.backend == Backend.Postgres {
-        match await with_timeout(wait, pg_statement(&mut c.pg, s, &mut c.scratch, &text, data, out, many)) {
+        match await with_timeout(wait, pg_statement(&mut c.pg, s, &mut c.scratch, &text, param, out, cursor)) {
             Ok(Ok(_)) => return true,
             Ok(Err(postgres.Error.Server(e))) => fmt.eprintln("rift: PostgreSQL statement failed (SQLSTATE {})", &e.code),
             Ok(Err(_)) => fmt.eprintln("rift: PostgreSQL session error"),
             Err(_) => fmt.eprintln("rift: PostgreSQL statement timed out"),
         }
     } else {
-        match await with_timeout(wait, my_statement(&mut c.maria, s, &mut c.scratch, &text, data, out, many)) {
+        match await with_timeout(wait, my_statement(&mut c.maria, s, &mut c.scratch, &text, param, out, cursor)) {
             Ok(Ok(_)) => return true,
             Ok(Err(mysql.Error.Server(e))) => fmt.eprintln("rift: MariaDB statement failed (error {})", e.code),
             Ok(Err(_)) => fmt.eprintln("rift: MariaDB session error"),
@@ -221,7 +225,22 @@ async fn session<T: Stream>(start: &Start, c: &mut Drivers, s: &mut T) {
         var input: [u8; >..] = []
         var out: [u8; >..] = []
         receive(job.size, &mut input)
-        if healthy && (job.op != Op.Get || exists) {
+        if healthy && (job.op == Op.Import || job.op == Op.Mirror) {
+            let mirror = job.op == Op.Mirror
+            let wait = (start.settings.timeout_ms as u64).ms()
+            if let Some(b) = batch(&input) {
+                if start.settings.backend == Backend.Postgres {
+                    healthy = match await with_timeout(wait, import_pg(&mut c.pg, s, &mut c.scratch, &start.settings.schema, &b, &input, mirror)) {
+                        Ok(Ok(_)) => true, _ => false,
+                    }
+                } else {
+                    healthy = match await with_timeout(wait, import_maria(&mut c.maria, s, &mut c.scratch, &b, &input, mirror)) {
+                        Ok(Ok(_)) => true, _ => false,
+                    }
+                }
+            } else { healthy = false }
+            if !healthy { fmt.eprintln("rift: player directory batch write failed") }
+        } else if healthy && (job.op != Op.Get || exists) {
             healthy = await statement(&start.settings, c, s, query_op(job.op), job.slot, &input, &mut out)
             if job.op == Op.Ping && !scalar(&out, b'1') { healthy = false }
         }

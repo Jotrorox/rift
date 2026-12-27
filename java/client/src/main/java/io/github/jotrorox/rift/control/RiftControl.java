@@ -63,6 +63,7 @@ public final class RiftControl {
 
     public CompletableFuture<Json.Obj> cluster() { return snapshot("cluster"); }
     public CompletableFuture<List<PeerInfo>> peers() { return cluster().thenApply(PeerInfo::list); }
+    public CompletableFuture<VotingState> votingState() { return cluster().thenApply(VotingState::read); }
     public CompletableFuture<List<NodeInfo>> nodes() { return snapshot("nodes").thenApply(NodeInfo::list); }
     public CompletableFuture<Json.Obj> plugins() { return snapshot("plugins"); }
     public CompletableFuture<Json.Obj> servers() { return snapshot("servers"); }

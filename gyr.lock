@@ -113,8 +113,8 @@ sha256 = "9a499584be37fbf6f32552daea8c88e9dc7214715763c0ed3a84b892b781ac1a"
 
 [[read]]
 path = "examples/rift.lua"
-size = 900
-sha256 = "083c12169a0dc00e5cddb49756a71fd25c07e8f098bbe82e1a3df6606224aa08"
+size = 1064
+sha256 = "642b937f7ed6bda84b41c91313f10e876739ab9e0659c58f80651aa88e9838ca"
 
 [[read]]
 path = "src/web/app.css"
@@ -123,8 +123,8 @@ sha256 = "b496ccce2600df4f81a39bc2a90b1d85b28bf1f64abf8466ec4de619f883053f"
 
 [[read]]
 path = "src/web/app.js"
-size = 72808
-sha256 = "6ccd7ca98655b0ff544ee55776bb86d1f7ff243e2a1ac6ef93b26d2a91ab52e0"
+size = 73310
+sha256 = "44344c48dc3de81537a8046823ca227a82d7f1bf6003ed01a8a81d2965feeaf0"
 
 [[read]]
 path = "src/web/editors.js"

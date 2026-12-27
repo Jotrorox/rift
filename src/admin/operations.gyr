@@ -505,7 +505,21 @@ async fn command(who: &Actor, body: &[u8], reply: &mut mem.Buffer<u8>, stop: &mu
     code
 }
 
-fn get_json(who: &Actor, route: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+fn remote_players(query: &[u8], out: &mut [u8; >..]) -> bool {
+    var offset: Option<u64> = None
+    var limit: Option<u64> = None
+    if query.len() > 0 {
+        var items = str.split(query, b'&')
+        while let Some(field) = items.next() {
+            let (key, value) = match str.split_once(field, b'=') { Some(v) => v, None => return false }
+            let n = match str.parse_u64(value) { Some(v) => v, None => return false }
+            if str.eq(key, "offset") && offset.is_none() { offset = Some(n) } else if str.eq(key, "limit") && limit.is_none() { limit = Some(n) } else { return false }
+        }
+    }
+    cluster.roster_page(offset.unwrap_or(0), limit.unwrap_or(cluster.PLAYER_PAGE), out)
+}
+
+fn get_json(who: &Actor, route: &[u8], query: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
     var out: [u8; >..] = []
     var code: u16 = 200
     if !str.eq(route, "access") && !within_scope(who, route, "") {
@@ -514,6 +528,9 @@ fn get_json(who: &Actor, route: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
     }
     if str.eq(route, "access") {
         actor_json(who, &mut out)
+    } else if str.eq(route, "cluster/players") {
+        if who.grants & CLUSTER == 0 { return fail(reply, 403, "Permission denied.") }
+        if !remote_players(query, &mut out) { return fail(reply, 400, "Use a nonnegative offset and a limit from 1 to 4096.") }
     } else if str.eq(route, "files") {
         if who.grants & FILES == 0 { return fail(reply, 403, "Permission denied.") }
         file_roots(who, &mut out)

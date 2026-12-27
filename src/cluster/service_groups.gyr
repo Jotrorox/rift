@@ -8,7 +8,7 @@ use lua.HostValue
 use managed
 use raft
 
-fn service_witness(id: usize) -> bool { NEXT.witnesses & raft.member(id) != 0 }
+fn service_witness(id: usize) -> bool { raft.has(NEXT.witnesses, id) }
 
 fn service_peer(name: &[u8]) -> Option<usize> {
     for j in 0..NEXT.members.len() {
@@ -35,9 +35,9 @@ fn read_controllers(m: &mut lua.VM, t: HostValue, base: usize) -> Result<bool, l
             Some(p) => p,
             None => return Ok(bad("group controller must be a configured remote peer")),
         }
-        let bit: u32 = 1 << peer
-        if NEXT.services.controllers[base] & bit != 0 { return Ok(bad("duplicate group controller")) }
-        NEXT.services.controllers[base] |= bit
+        let current = NEXT.services.controllers[base]
+        if raft.has(current, peer + 1) { return Ok(bad("duplicate group controller")) }
+        NEXT.services.controllers[base] = raft.add(current, peer + 1)
     }
     if last != count { return Ok(bad("sparse group controller list")) }
     Ok(true)
@@ -83,5 +83,5 @@ fn read_group_exports(m: &mut lua.VM, services: HostValue) -> Result<bool, lua.E
 }
 
 fn controlled_by(i: usize, peer: usize) -> bool {
-    LIVE.services.controllers[managed.group_base(i)] & ((1 as u32) << peer) != 0
+    peer < LIVE.members.len() && raft.has(LIVE.services.controllers[managed.group_base(i)], peer + 1)
 }

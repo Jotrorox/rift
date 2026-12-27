@@ -10,24 +10,24 @@ const PRIVATE_STORES: usize = 128
 const PRIVATE_BYTES: usize = 65537
 struct PrivateStore { name: [u8; ..128], data: [u8; ..PRIVATE_BYTES] }
 static var PRIVATE: [PrivateStore; PRIVATE_STORES] = [PrivateStore { name: [], data: [] }; PRIVATE_STORES]
-static var PRIVATE_COUNT: usize = 0
+static var PRIVATE_STORE_COUNT: usize = 0
 
 fn private_index(name: &[u8]) -> usize {
-    for i in 0..PRIVATE_COUNT {
+    for i in 0..PRIVATE_STORE_COUNT {
         if equal_bytes(name, &PRIVATE[i].name) { return i }
     }
-    PRIVATE_COUNT
+    PRIVATE_STORE_COUNT
 }
 
 pub fn private_store(name: &[u8]) -> &[u8] {
     let i = private_index(name)
-    if i == PRIVATE_COUNT { return "" }
+    if i == PRIVATE_STORE_COUNT { return "" }
     &PRIVATE[i].data
 }
 
 fn private_set(i: usize, name: &[u8], data: &[u8]) {
-    if i == PRIVATE_COUNT {
-        PRIVATE_COUNT += 1
+    if i == PRIVATE_STORE_COUNT {
+        PRIVATE_STORE_COUNT += 1
         PRIVATE[i].name.clear()
         PRIVATE[i].name.extend(name)
     }
@@ -50,8 +50,8 @@ fn apply_private_store(r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
 }
 
 fn private_image(buf: &mut [u8; >..]) {
-    buf.push(PRIVATE_COUNT as u8)
-    for i in 0..PRIVATE_COUNT {
+    buf.push(PRIVATE_STORE_COUNT as u8)
+    for i in 0..PRIVATE_STORE_COUNT {
         bus.put_string(buf, &PRIVATE[i].name)
         put_number(buf, PRIVATE[i].data.len() as u64)
         buf.extend(&PRIVATE[i].data)
@@ -61,7 +61,7 @@ fn private_image(buf: &mut [u8; >..]) {
 fn restore_private(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
     let count = r.read_u8()? as usize
     if count > PRIVATE_STORES { return Err(bytes.Error.Length) }
-    PRIVATE_COUNT = 0
+    PRIVATE_STORE_COUNT = 0
     for i in 0..count {
         let name = bus.read_string(r)?
         let len = r.read_u64be()?

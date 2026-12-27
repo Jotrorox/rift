@@ -6,12 +6,57 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.jotrorox.rift.messaging.Json;
+import java.math.BigInteger;
 import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 
 class DirectoryTest {
     private static Json.Obj object(String body) {
         return Json.object(Json.parse(body));
+    }
+
+    @Test
+    void fullMembershipDirectoryPreservesHighSlotNumbers() {
+        String peers = IntStream.rangeClosed(2, 255).mapToObj(id -> """
+                {"name":"proxy%1$d","id":%1$d,"slot":%1$d,"connected":true,"players":2,"connections":1,
+                 "received":19,"sent":31,"lost":0,"role":"voter","voter":true,"witness":false,
+                 "inbound":true,"outbound":true,"accepts_transfers":true,"public_address":"proxy%1$d.example:25565"}
+                """.formatted(id)).collect(Collectors.joining(","));
+        assertTrue(peers.length() > 65_535);
+        var rows = PeerInfo.list(object("{\"peers\":[" + peers + "]}"));
+        assertEquals(254, rows.size());
+        assertEquals(128, rows.get(126).slot());
+        assertEquals(255, rows.getLast().slot());
+        assertEquals(255, rows.getLast().id());
+        String names = IntStream.rangeClosed(1, 255).mapToObj(id -> "\"proxy" + id + "\"")
+                .collect(Collectors.joining(","));
+        var membership = (RiftEvents.Membership) RiftEvents.cluster(object(
+                "{\"event\":\"membership\",\"voters\":[" + names + "],\"learners\":[]}"));
+        assertEquals(255, membership.voters().size());
+        assertEquals(rows.getLast().name(), membership.voters().getLast());
+    }
+
+    @Test
+    void jointConsensusKeepsBothVoterListsAndExactUnsignedCounters() {
+        String ids = IntStream.rangeClosed(1, 255).mapToObj(Integer::toString).collect(Collectors.joining(","));
+        String cluster = """
+                {"state":{"enabled":true,"leader":"proxy255","term":18446744073709551615,
+                 "applied":9223372036854775808,"changing":true,"voters":[%s],"outgoing_voters":[1,128,255],
+                 "ready":true,"permissions":true}}
+                """;
+        var state = VotingState.read(object(cluster.formatted(ids)));
+        assertEquals("proxy255", state.leader().orElseThrow());
+        assertEquals(new BigInteger("18446744073709551615"), state.term());
+        assertEquals(new BigInteger("9223372036854775808"), state.applied());
+        assertTrue(state.changing());
+        assertEquals(255, state.voters().size());
+        assertEquals(255L, state.voters().getLast());
+        assertEquals(List.of(1L, 128L, 255L), state.outgoingVoters());
+        for (String invalid : List.of("0", "256", "1.5", "4294967297")) {
+            assertThrows(IllegalArgumentException.class, () -> VotingState.read(object(cluster.formatted(invalid))));
+        }
     }
 
     @Test
@@ -57,7 +102,7 @@ class DirectoryTest {
     @Test
     void peerCountersAndRetiredMembersAreSeparateFromHosts() {
         var peer = PeerInfo.list(object("""
-                {"peers":[{"name":"proxy","id":5,"slot":4,"connected":true,"players":3,"connections":8,
+                {"peers":[{"name":"proxy","id":5,"slot":5,"connected":true,"players":3,"connections":8,
                  "received":4294967296,"sent":7,
                  "lost":4,"role":"voter","voter":true,"witness":false,"inbound":true,"outbound":false,
                  "accepts_transfers":false,"public_address":""}]}
@@ -69,10 +114,11 @@ class DirectoryTest {
         var members = ClusterMember.list(object("""
                 {"members":[{"name":"old","address":"localhost:7000","id":4,"slot":4,"role":"removed",
                  "initial_voter":true,"voter":false,"witness":false},
-                 {"name":"new","address":"localhost:7000","id":5,"slot":4,"role":"learner",
+                 {"name":"new","address":"localhost:7000","id":5,"slot":5,"role":"learner",
                  "initial_voter":false,"voter":false,"witness":true,"matched":18,"lag":2}]}
                 """));
-        assertEquals(members.getFirst().slot(), members.getLast().slot());
+        assertEquals(members.getFirst().address(), members.getLast().address());
+        assertEquals(5, members.getLast().slot());
         assertEquals(peer.id(), members.getLast().id());
         assertTrue(members.getFirst().lag().isEmpty());
         assertEquals(2, members.getLast().lag().orElseThrow());

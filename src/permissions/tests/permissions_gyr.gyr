@@ -2,10 +2,27 @@
 // permission state. Tests use an in-memory store and a fresh process each.
 use config
 use encoding.json
+use fmt
 use lua
 use permissions
 use players
 use str
+
+#[test]
+fn backend_inventory_fits_every_configured_server() {
+    assert(perms_load("return {permissions={}}"))
+    for i in 0..config.MAX_BACKENDS {
+        permissions.backend_seen(fmt.text(n = 32, "server.game{}", i).bytes())
+    }
+    permissions.backend_seen("server.game0")
+    var out: [u8; >..] = []
+    permissions.backend_directory(&mut out)
+    for i in 0..config.MAX_BACKENDS {
+        let key = fmt.text(n = 48, "\"principal\":\"server.game{}\"", i)
+        assert(str.contains(&out, key.bytes()))
+    }
+    assert(str.contains(&out, "\"requests\":2,"))
+}
 
 fn perms_load(source: &[u8]) -> bool {
     var vm = lua.create()

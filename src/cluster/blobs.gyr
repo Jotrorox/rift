@@ -2,9 +2,11 @@
 // manifest of immutable SHA-256 blocks. Publish blocks *before* compacting
 // or accepting a snapshot. A peer can therefore restart at every durable
 // boundary, and a disconnected peer can skip blocks it has already saved.
+use bus
 use bytes
 use crypto.sha256
 use encoding.hex
+use hal.timer
 use os.clock
 use os.dir
 use os.file
@@ -17,7 +19,7 @@ use str
 const BLOCK_RPC: u8 = 21
 const BLOCK: usize = 1024 * 1024
 const INLINE_IMAGE: usize = 4 * BLOCK
-const MAX_IMAGE: usize = 1024 * BLOCK
+const MAX_IMAGE: usize = 2048 * BLOCK
 const MANIFEST: [u8] = "RBL1"
 const PAYLOAD: usize = 9 + wire.REQUEST_HEADER
 const MORE: u8 = 3
@@ -117,10 +119,9 @@ fn load_blocks(root: &[u8], data: &[u8], image: &mut [u8; >..]) -> bool {
     image.len() == size
 }
 
-fn restore_snapshot(root: &[u8], data: &[u8]) -> bool {
+fn restore_snapshot(root: &[u8], data: &[u8], image: &mut [u8; >..]) -> bool {
     if !external_image(data) { return restore_checkpoint(data).is_ok() }
-    var image: [u8; >..] = []
-    load_blocks(root, data, &mut image) && restore_checkpoint(&image).is_ok()
+    load_blocks(root, data, image) && restore_checkpoint(image).is_ok()
 }
 
 fn equal_snapshot(root: &[u8], data: &[u8], image: &[u8]) -> bool {
@@ -137,23 +138,38 @@ fn equal_snapshot(root: &[u8], data: &[u8], image: &[u8]) -> bool {
     true
 }
 
-fn references_block(data: &[u8], hash: &[u8]) -> bool {
-    if image_size(data) == 0 { return false }
-    for i in 0..(data.len() - 8) / 32 {
-        if equal_bytes(&data[8 + 32 * i..40 + 32 * i], hash) { return true }
+// Index the active manifests once per collection. A slow learner can
+// still be reading an older image. A linear search for each file scales
+// quadratically in image size, multiplied by all simultaneous transfers.
+// A pin addresses the original digest in a mailbox or the current snapshot.
+// The supervisor never awaits while these addresses are in use.
+const IMAGE_BLOCKS: usize = MAX_IMAGE / BLOCK
+const PIN_COUNT: usize = (bus.PEERS + 1) * IMAGE_BLOCKS
+const PIN_TABLE: usize = 2 * PIN_COUNT
+static var BLOCK_PINS: [u32; PIN_TABLE] = [0; PIN_TABLE]
+
+fn pin_position(current: &[u8], hash: &[u8]) -> usize {
+    var pos = bytes.get_u32be(hash, 0) as usize % PIN_TABLE
+    while BLOCK_PINS[pos] != 0 {
+        let key = BLOCK_PINS[pos] as usize - 1
+        let owner = key / IMAGE_BLOCKS
+        let at = 8 + 32 * (key % IMAGE_BLOCKS)
+        if owner == bus.PEERS {
+            if equal_bytes(&current[at..at + 32], hash) { break }
+        } else if equal_bytes(&OUT[owner].data[PAYLOAD + at..PAYLOAD + at + 32], hash) { break }
+        pos = (pos + 1) % PIN_TABLE
     }
-    false
+    pos
 }
 
-// A disconnected learner can leave a snapshot queued for a long time.
-// Retain the blocks its request actually names without pinning every
-// intervening checkpoint on the leader.
-fn outgoing_block(hash: &[u8]) -> bool {
-    for i in 0..LIVE.members.len() {
-        let slot = &OUT[i]
-        if slot.blocks && slot.len > PAYLOAD && references_block(&slot.data[PAYLOAD..slot.len], hash) { return true }
+fn pin_manifest(current: &[u8], owner: usize, data: &[u8], used: &mut [u32; >..]) {
+    if image_size(data) == 0 { return }
+    for i in 0..(data.len() - 8) / 32 {
+        let pos = pin_position(current, &data[8 + 32 * i..40 + 32 * i])
+        if BLOCK_PINS[pos] != 0 { continue }
+        BLOCK_PINS[pos] = (1 + owner * IMAGE_BLOCKS + i) as u32
+        used.push(pos as u32)
     }
-    false
 }
 
 // A crash can leave unreferenced blocks, but must never orphan a published
@@ -162,54 +178,91 @@ fn collect_blocks(node: &raft.Node) {
     if RECEIVING != 0 && clock.monotonic_us() < RECEIVING + 10000000 { return }
     let snap = match raft.snapshot(node) { Some(s) => s, None => return }
     var folder = match dir.open(&LIVE.store) { Ok(d) => d, Err(_) => return }
+    var used: [u32; >..] = []
+    pin_manifest(snap.data, bus.PEERS, snap.data, &mut used)
+    for i in 0..LIVE.members.len() {
+        let slot = &OUT[i]
+        if !slot.blocks || slot.len <= PAYLOAD { continue }
+        let data = &slot.data[PAYLOAD..slot.len]
+        if !str.eq(data, snap.data) { pin_manifest(snap.data, i, data, &mut used) }
+    }
     var name: [u8; 256] = [0; 256]
     var hash: [u8; 32] = [0; 32]
     loop {
         let entry = match dir.next(&mut folder, &mut name) { Ok(Some(e)) => e, _ => break }
         if entry.kind != dir.Kind.File || entry.len != BLOB_NAME.len() + 64 || !str.starts_with(&name, &BLOB_NAME) { continue }
         if hex.decode(&name[BLOB_NAME.len()..entry.len], &mut hash).is_err() ||
-            references_block(snap.data, &hash) || outgoing_block(&hash) { continue }
+            BLOCK_PINS[pin_position(snap.data, &hash)] != 0 { continue }
         let _ = file.remove(&block_path(&LIVE.store, &hash))
     }
     let _ = dir.close(folder)
+    for pos in used { BLOCK_PINS[pos as usize] = 0 }
+}
+
+// Transfers take a fresh ticket for each RPC, so a learner joining
+// during a long transfer can start before that transfer finishes.
+const BLOCK_SLOTS: usize = 32
+const BLOCK_FRAME: usize = CONTROL_FRAME + 2 + BLOCK
+static var BLOCK_SEND: [[u8; BLOCK_FRAME]; BLOCK_SLOTS] = [[0; BLOCK_FRAME]; BLOCK_SLOTS]
+static var BLOCK_BUSY: [bool; BLOCK_SLOTS] = [false; BLOCK_SLOTS]
+static var BLOCK_TICKET: u64 = 0
+static var BLOCK_TURN: u64 = 0
+
+async fn claim_block_buffer() -> usize {
+    let ticket = BLOCK_TICKET
+    BLOCK_TICKET += 1
+    loop {
+        if ticket == BLOCK_TURN {
+            let lease = acquire_buffer(&mut BLOCK_BUSY, BLOCK_SLOTS)
+            if lease != 0 { BLOCK_TURN += 1; return lease - 1 }
+        }
+        await timer.after(1.ms())
+    }
+}
+
+async fn send_block(slot: &mut Outbox, route: &mut peers.Route, size: usize, index: usize, frame: &mut [u8], reply: &mut [u8]) -> bool {
+    let n = slot.len
+    for i in 0..n { frame[i] = slot.data[i] }
+    bytes.set_u16be(frame, n, index as u16)
+    var end = n + 2
+    if index != BLOCK_PROBE {
+        if index * BLOCK >= size { return false }
+        let at = PAYLOAD + 8 + index * 32
+        let path = block_path(&LIVE.store, &slot.data[at..at + 32])
+        let count = (size - index * BLOCK).min(BLOCK)
+        if !regular_block(&path, count) { return false }
+        let f = match file.open(&path) { Ok(f) => f, Err(_) => return false }
+        let ok = file.read_exact_at(&f, &mut frame[end..end + count], 0).is_ok()
+        if file.close(f).is_err() || !ok { return false }
+        end += count
+    }
+    let kind = peers.Kind { code: BLOCK_RPC, class: peers.Class.Control }
+    slot.sent = clock.monotonic_us()
+    (await peers.call(route, kind, &frame[0..end], reply, 5.s())).unwrap_or(0) == reply.len()
 }
 
 // One extra u16 after the complete encoded request identifies the block.
 // A probe asks which block to send next. A MORE response carries only
 // progress, never a Raft acknowledgement or a quorum lease.
 async fn send_blocks(peer: usize, slot: &mut Outbox, route: &mut peers.Route) -> bool {
-    let n = slot.len
-    let size = image_size(&slot.data[PAYLOAD..n])
+    let size = image_size(&slot.data[PAYLOAD..slot.len])
     if size == 0 { return false }
     let term = TERM
-    let kind = peers.Kind { code: BLOCK_RPC, class: peers.Class.Control }
     var index = BLOCK_PROBE
-    // Membership can change between calls on a long transfer. Stop as
-    // soon as the route is retired or its slot gets another occupant.
     while LEADER == LIVE.id && term == TERM && current_route(peer) {
-        bytes.set_u16be(&mut slot.data, n, index as u16)
-        var end = n + 2
-        if index != BLOCK_PROBE {
-            if index * BLOCK >= size { return false }
-            let at = PAYLOAD + 8 + index * 32
-            let path = block_path(&LIVE.store, &slot.data[at..at + 32])
-            let count = (size - index * BLOCK).min(BLOCK)
-            if !regular_block(&path, count) { return false }
-            let f = match file.open(&path) { Ok(f) => f, Err(_) => return false }
-            let ok = file.read_exact_at(&f, &mut slot.data[end..end + count], 0).is_ok()
-            if file.close(f).is_err() || !ok { return false }
-            end += count
-        }
+        let i = await claim_block_buffer()
+        if LEADER != LIVE.id || term != TERM || !current_route(peer) { BLOCK_BUSY[i] = false; break }
         var buf: [u8; wire.REPLY_SIZE + 1] = [0; wire.REPLY_SIZE + 1]
-        slot.sent = clock.monotonic_us()
-        if (await peers.call(route, kind, &slot.data[0..end], &mut buf, 5.s())).unwrap_or(0) != buf.len() { return false }
+        let sent = await send_block(slot, route, size, index, &mut BLOCK_SEND[i], &mut buf)
+        BLOCK_BUSY[i] = false
+        if !sent { return false }
         if buf[1] == MORE {
             let next = bytes.get_u16be(&buf, 2) as usize
             if index != BLOCK_PROBE && next <= index { return false }
             index = next
             continue
         }
-        for i in 0..wire.REPLY_SIZE { slot.result[i] = buf[i + 1] }
+        for j in 0..wire.REPLY_SIZE { slot.result[j] = buf[j + 1] }
         slot.answered = true
         break
     }
@@ -258,18 +311,17 @@ fn receive_blocks(node: &mut raft.Node, request: &raft.Request, part: &[u8], out
     sync_directory(&LIVE.store)
 }
 
-fn handle_inbox(node: &mut raft.Node, remote_id: usize, recv: &mut Inbox) {
-    let packet = &recv.data
+fn handle_inbox(node: &mut raft.Node, remote_id: usize, blocks: bool, packet: &[u8], result: &mut [u8]) {
     var end = packet.len()
-    if recv.blocks {
+    if blocks {
         if end < PAYLOAD { return }
         end = PAYLOAD + bytes.get_u32be(packet, 9 + 48) as usize
         if end > packet.len() { return }
     }
     let request = match wire.decode_request(&packet[9..end]) { Ok(r) => r, Err(_) => return }
     if retired(remote_id) || request.sender != remote_id || request.target != LIVE.id { return }
-    if recv.blocks {
-        if request.kind != raft.Kind.Snapshot || !receive_blocks(node, &request, &packet[end..packet.len()], &mut recv.result) { return }
+    if blocks {
+        if request.kind != raft.Kind.Snapshot || !receive_blocks(node, &request, &packet[end..packet.len()], result) { return }
     } else if request.kind == raft.Kind.Snapshot && external_image(request.data) { return }
     if let Ok(reply) = raft.receive(node, &request) {
         if reply.success && request.kind != raft.Kind.Vote &&
@@ -279,6 +331,6 @@ fn handle_inbox(node: &mut raft.Node, remote_id: usize, recv: &mut Inbox) {
             OBSERVED_INDEX = bytes.get_u64be(packet, 1)
             OBSERVED_AT = clock.monotonic_us()
         }
-        let _ = wire.encode_reply(&reply, &mut recv.result)
+        let _ = wire.encode_reply(&reply, result)
     }
 }

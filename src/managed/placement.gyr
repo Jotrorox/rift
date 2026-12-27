@@ -31,6 +31,27 @@ const NO_ENDPOINTS: Endpoints = Endpoints { home: [], addr: socket.SocketAddr { 
 static var ENDPOINTS: [Endpoints; MAX] = [NO_ENDPOINTS; MAX]
 static var STAGED_ENDPOINTS: [Endpoints; MAX] = [NO_ENDPOINTS; MAX]
 
+// Keep a single list of eligible hosts per group, on its first slot.
+// Reset and commit only live entries. Copying all 255 ranges for every
+// possible game would also fault in unused pages on a small deployment.
+fn reset_endpoints() {
+    for i in 0..MAX {
+        STAGED_ENDPOINTS[i].home.clear()
+        STAGED_ENDPOINTS[i].addr = NO_ENDPOINTS.addr
+        STAGED_ENDPOINTS[i].hosts.clear()
+    }
+}
+
+fn commit_endpoints(i: usize) {
+    let staged = &STAGED_ENDPOINTS[i]
+    if staged.home.len() == 0 { return }
+    let live = &mut ENDPOINTS[i]
+    live.home = staged.home
+    live.addr = staged.addr
+    live.hosts.clear()
+    for h in &staged.hosts { live.hosts.push(h) }
+}
+
 fn range_of(m: &mut lua.VM, t: HostValue, name: &[u8]) -> Result<(usize, usize), lua.Error> {
     let ports = lua.get_field(m, t, "port_range")?
     if missing(ports) || count_array(m, ports, 2, "port_range")? != 2 { return Err(invalid("expected a two-element port_range", name)) }
@@ -136,7 +157,7 @@ fn place_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostVal
                 NEXT[i].place.mobile = true
                 STAGED_ENDPOINTS[i].home = host.peer
                 STAGED_ENDPOINTS[i].addr = addr
-                for choice in hosts { STAGED_ENDPOINTS[i].hosts.push(choice) }
+                if i == g.first { for choice in hosts { STAGED_ENDPOINTS[i].hosts.push(choice) } }
                 let socket_name = socket.display_socket_addr(&addr)
                 fmt.push(&mut contract, "{} {} {}\n", &label, &host.peer, socket_name.bytes())
             }
@@ -166,7 +187,7 @@ pub fn candidate_launch(i: usize) -> bool { NEXT[i].name.len() != 0 }
 pub fn candidate_hosts(i: usize) -> usize { STAGED_ENDPOINTS[i].hosts.len() }
 pub fn candidate_host(i: usize, k: usize) -> &[u8] { &STAGED_ENDPOINTS[i].hosts[k].peer }
 pub fn hosts_game(i: usize, peer: &[u8]) -> bool {
-    for host in &ENDPOINTS[i].hosts { if config.equal(&host.peer, peer) { return true } }
+    for host in &ENDPOINTS[group_base(i)].hosts { if config.equal(&host.peer, peer) { return true } }
     false
 }
 pub fn service_contract(i: usize) -> &[u8] { &LIVE[i].place.contract }

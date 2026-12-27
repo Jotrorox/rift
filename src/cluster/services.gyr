@@ -11,6 +11,7 @@ use managed
 use mem
 use os.clock
 use players
+use raft
 
 const SERVICES: u8 = 5
 const EXPORT: u8 = 255
@@ -22,8 +23,10 @@ const SERVICE_REPLY: usize = SERVICE_ROW * GAMES + HOST_USAGE
 // A role is zero, EXPORT or a one-based index into the sorted peer table.
 // Different proxies deliberately have different maps. They are static on
 // reload but are not part of replicated admission or the group identity.
-struct ServicePlan { roles: [u8; GAMES], controllers: [u32; GAMES], wait_ms: u64 }
-const NO_SERVICES: ServicePlan = ServicePlan { roles: [0; GAMES], controllers: [0; GAMES], wait_ms: 120000 }
+// A local export uses 255. The other roles and controller bits refer to
+// one of 254 remote routes, independently of the member's Raft ID.
+struct ServicePlan { roles: [u8; GAMES], controllers: [raft.Members; GAMES], wait_ms: u64 }
+const NO_SERVICES: ServicePlan = ServicePlan { roles: [0; GAMES], controllers: [raft.EMPTY_MEMBERS; GAMES], wait_ms: 120000 }
 
 fn read_services(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     let v = lua.get_field(m, t, "services")?
@@ -100,13 +103,15 @@ fn service_role(i: usize) -> u8 {
 }
 
 fn start_services() {
+    var hosts: [bool; bus.PEERS] = [false; bus.PEERS]
     for i in 0..config.NBACKENDS {
         let role = LIVE.services.roles[i]
         if role == 0 { continue }
         if role == EXPORT || managed.local_launch(i) { EXPORTED.push(i) }
         if role != EXPORT { managed.delegate(i, role as usize - 1, LIVE.services.wait_ms) }
         for peer in 0..LIVE.members.len() {
-            if role == (peer + 1) as u8 || managed.hosts_game(i, &LIVE.members[peer].name) {
+            if managed.group_base(i) == i { hosts[peer] = managed.hosts_game(i, &LIVE.members[peer].name) }
+            if role == (peer + 1) as u8 || hosts[peer] {
                 REQUESTED[peer].targets.push(i)
             }
         }
@@ -124,9 +129,9 @@ fn services_lost(peer: usize) {
     for i in &REQUESTED[peer].targets { if managed.on_peer(i, peer) { managed.service_lost(i) } }
 }
 
-// A length-prefixed backend name, pending + joined, joined, queue depth,
-// one optional lifecycle operation, and the placement contract. A mismatch
-// can never redirect a client or trigger a launch on the wrong host.
+// Only local sessions contribute to these 16-bit counters. The owner
+// replies with 32-bit totals from all other proxies. Never feed an
+// aggregate back into another host's queue accounting.
 fn encode_services(peer: usize, out: &mut mem.Buffer<u8>) -> bool {
     REQUESTED[peer].sending = managed.demand_version(peer)
     var counts: [u8; 7] = [0; 7]

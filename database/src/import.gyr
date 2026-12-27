@@ -1,0 +1,96 @@
+// Database copy inserts into an empty destination in a single transaction.
+// A cluster mirror can already contain some or all of a checkpoint. Each
+// batch must be safe to repeat after losing the worker or the controller.
+// Validate a whole batch before issuing SQL. Parameter values always
+// borrow the immutable input, so copying a large directory stays bounded.
+use database_io.{Component, IMPORT_ROWS, key}
+use fmt
+use mysql
+use postgres
+use sqlite
+use str
+use stream.Stream
+
+struct Batch { first: i64, ends: [usize; ..IMPORT_ROWS] }
+
+fn batch(data: &[u8]) -> Option<Batch> {
+    if data.len() == 0 || data[data.len() - 1] == 10 { return None }
+    var b = Batch { first: 0, ends: [] }
+    var start: usize = 0
+    while start < data.len() {
+        if b.ends.len() == IMPORT_ROWS { return None }
+        let rest = &data[start..data.len()]
+        let end = start + str.find(rest, 10).unwrap_or(rest.len())
+        let row = match key(Component.History, &data[start..end]) { Some(k) => k, None => return None }
+        if start == 0 { b.first = row }
+        if row != b.first + b.ends.len() as i64 { return None }
+        b.ends.push(end)
+        start = end + 1
+    }
+    Some(b)
+}
+
+const INSERT: &[u8] = "INSERT INTO rift_state(slot,format,payload) VALUES(?,2,?)"
+const LOCAL_MIRROR: &[u8] = "INSERT OR REPLACE INTO rift_state(slot,format,payload) VALUES(?,2,?)"
+const MARIA_MIRROR: &[u8] = "INSERT INTO rift_state(slot,format,payload) VALUES(?,2,?) ON DUPLICATE KEY UPDATE payload=VALUES(payload)"
+
+fn insert_local(q: &mut sqlite.Statement, b: &Batch, data: &[u8]) -> Result<(), sqlite.Error> {
+    var start: usize = 0
+    for i in 0..b.ends.len() {
+        sqlite.bind(q, 1, sqlite.Value.Integer(b.first + i as i64))?
+        sqlite.bind(q, 2, sqlite.Value.Text(&data[start..b.ends[i]]))?
+        if sqlite.step(q)? { return Err(sqlite.Error.State) }
+        sqlite.reset(q)?
+        sqlite.clear_bindings(q)?
+        start = b.ends[i] + 1
+    }
+    Ok(())
+}
+
+fn import_local(db: &mut sqlite.Database, data: &[u8], query: &[u8] = INSERT) -> Result<(), sqlite.Error> {
+    let b = match batch(data) { Some(v) => v, None => return Err(sqlite.Error.InvalidInput) }
+    var q = sqlite.prepare(db, query)?
+    let result = insert_local(&mut q, &b, data)
+    sqlite.finalize(q)?
+    result
+}
+
+fn mirror_local(db: &mut sqlite.Database, data: &[u8]) -> Result<(), sqlite.Error> {
+    sqlite.begin(db, sqlite.Transaction.Immediate)?
+    let result = import_local(db, data, LOCAL_MIRROR)
+    if result.is_err() { sqlite.rollback(db)?; return result }
+    sqlite.commit(db)
+}
+
+async fn import_pg<T: Stream>(c: &mut postgres.Client, s: &mut T, buf: &mut [u8], schema: &[u8], b: &Batch, data: &[u8], mirror: bool) -> Result<(), postgres.Error> {
+    var text: [u8; >..] = []
+    fmt.push(&mut text, "INSERT INTO \"{}\".rift_state(slot,format,payload) VALUES", schema)
+    var args: [Option<&[u8]>; ..IMPORT_ROWS] = []
+    var start: usize = 0
+    for i in 0..b.ends.len() {
+        if i != 0 { text.push(b',') }
+        fmt.push(&mut text, "({},2,${})", b.first + i as i64, i + 1)
+        args.push(Some(&data[start..b.ends[i]]))
+        start = b.ends[i] + 1
+    }
+    if mirror { text.extend(" ON CONFLICT(slot) DO UPDATE SET payload=EXCLUDED.payload WHERE rift_state.payload<>EXCLUDED.payload") }
+    await postgres.query(c, s, buf, &text, &args)?
+    loop {
+        if let postgres.Event.Ready = await postgres.next(c, s, buf)? { return Ok(()) }
+    }
+}
+
+async fn import_maria<T: Stream>(c: &mut mysql.Client, s: &mut T, buf: &mut [u8], b: &Batch, data: &[u8], mirror: bool) -> Result<(), mysql.Error> {
+    let stmt = await mysql.prepare_cached(c, s, buf, if mirror { MARIA_MIRROR } else { INSERT })?
+    var args: [mysql.Param; ..IMPORT_ROWS * 2] = []
+    var start: usize = 0
+    for i in 0..b.ends.len() {
+        args.push(mysql.Param.Int(b.first + i as i64))
+        args.push(mysql.Param.Text(&data[start..b.ends[i]]))
+        start = b.ends[i] + 1
+    }
+    let n = await mysql.execute_many(c, s, buf, stmt, &args)?
+    // MariaDB counts a changed row twice, an unchanged one zero or once.
+    if !mirror && n != b.ends.len() as u64 { return Err(mysql.Error.Protocol) }
+    Ok(())
+}

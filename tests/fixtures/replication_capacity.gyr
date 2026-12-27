@@ -1,0 +1,267 @@
+// Linked only in the capacity harness. Exercise the private supervisor
+// with every voter present and every route continually ready to send.
+use bus
+use bytes
+use fmt
+use raft
+use raft.wire
+
+fn stress_mailboxes() {
+    var node = raft.new()
+    VOTERS = raft.prefix(SLOTS)
+    LIVE.id = SLOTS
+    ALLOCATED = SLOTS
+    raft.init_group(&mut node, LIVE.id, SLOTS, 27, VOTERS).unwrap()
+    raft.campaign(&mut node).unwrap()
+    TERM = raft.term(&node)
+    for id in 1..SLOTS {
+        LIVE.members.push(Peer { id: id, name: [], address: [] })
+        LINKS[id - 1].outbound = true
+        raft.respond(&mut node, raft.Reply {
+            kind: raft.Kind.Vote, sender: id, target: LIVE.id, term: TERM, success: true, index: 0,
+        }).unwrap()
+    }
+    LEADER = raft.leader(&node)
+    assert(LEADER == SLOTS)
+    for id in 1..SLOTS {
+        raft.respond(&mut node, raft.Reply {
+            kind: raft.Kind.Noop, sender: id, target: LIVE.id, term: TERM, success: true, index: 1,
+        }).unwrap()
+    }
+    assert(raft.committed(&node) == 1)
+    var entry: [u8; >..] = []
+    for _ in 0..CONTROL_FRAME + 1 { entry.push(42) }
+    assert(raft.propose(&mut node, &entry).unwrap() == 2)
+    var seen: [bool; bus.PEERS] = [false; bus.PEERS]
+    for _ in 0..(bus.PEERS + BULK_SEND - 1) / BULK_SEND {
+        queue_requests(&mut node)
+        var sent: usize = 0
+        for i in 0..bus.PEERS {
+            let slot = &mut OUT[i]
+            if slot.len == 0 { continue }
+            assert(slot.bulk != 0 && slot.len == PAYLOAD + entry.len())
+            let packet = wire.decode_request(&BULK_OUT[slot.bulk - 1][9..slot.len]).unwrap()
+            assert(packet.sender == SLOTS && packet.target == i + 1 && packet.kind == raft.Kind.Command)
+            assert(equal_bytes(packet.data, &entry))
+            seen[i] = true
+            sent += 1
+            slot.active = true
+            release_outbound(i)
+            assert(slot.bulk != 0 && BULK_SENDING[slot.bulk - 1])
+            slot.active = false
+            release_outbound(i)
+            assert(slot.len == 0 && slot.bulk == 0)
+            // Even repeated retries at the front of the list must not
+            // starve members whose IDs follow the last available buffer.
+            raft.retry_peer(&mut node, i + 1)
+        }
+        assert(sent == BULK_SEND)
+    }
+    for i in 0..bus.PEERS {
+        assert(seen[i])
+        LINKS[i] = DISCONNECTED
+        QUEUED[i] = false
+    }
+    for busy in BULK_SENDING { assert(!busy) }
+    SEND_CURSOR = 0
+    LIVE.members.clear()
+    LIVE.id = 0
+    ALLOCATED = 0
+    VOTERS = raft.EMPTY_MEMBERS
+    TERM = 0
+    LEADER = 0
+}
+
+fn stress_manifest() {
+    var descriptor: [u8; >..<] = []
+    begin_manifest(&mut descriptor, MAX_IMAGE)
+    // Distinct hashes with colliding table indices must all be pinned.
+    var hash: [u8; 32] = [0; 32]
+    for i in 0..IMAGE_BLOCKS {
+        bytes.set_u64be(&mut hash, 24, i as u64)
+        descriptor.extend(&hash)
+    }
+    assert(PAYLOAD + descriptor.len() == CONTROL_FRAME)
+    assert(image_size(&descriptor) == MAX_IMAGE)
+    var used: [u32; >..] = []
+    pin_manifest(&descriptor, bus.PEERS, &descriptor, &mut used)
+    assert(used.len() == IMAGE_BLOCKS)
+    assert(BLOCK_PINS[pin_position(&descriptor, &hash)] != 0)
+    bytes.set_u64be(&mut hash, 24, IMAGE_BLOCKS as u64)
+    assert(BLOCK_PINS[pin_position(&descriptor, &hash)] == 0)
+    for pos in used { BLOCK_PINS[pos as usize] = 0 }
+    bytes.set_u32be(&mut descriptor, 4, (MAX_IMAGE + 1) as u32)
+    assert(image_size(&descriptor) == 0)
+}
+
+fn stress_decode(data: &[u8]) -> bool {
+    var r = bytes.reader(data)
+    apply_batch(&mut r).is_ok() && r.is_done()
+}
+
+fn stress_batches() {
+    var node = raft.new()
+    raft.init_group(&mut node, SLOTS, SLOTS, 37, raft.member(SLOTS)).unwrap()
+    raft.campaign(&mut node).unwrap()
+    var offsets: [usize; ..BATCH_ITEMS + 2] = []
+    var data: [u8; >..] = []
+    var token: [u8; 16] = [0; 16]
+    offsets.push(0)
+    for i in 0..BATCH_ITEMS + 1 {
+        data.push(SHARED)
+        data.push(SLOTS as u8)
+        token[0] = i as u8
+        data.extend(&token)
+        data.push(RECORD_AUDIT)
+        // One refused request in the middle must preserve every other
+        // operation's ordering, response and sequence number.
+        data.push(if i == 3 { 254 } else { SLOTS as u8 })
+        put_number(&mut data, (if i < 3 { i + 1 } else { i }) as u64)
+        data.push(1)
+        bus.put_string(&mut data, "{\"actor\":\"batch\",\"action\":\"test\"}")
+        offsets.push(data.len())
+    }
+    let end = batch_end(&data, &offsets, 0, BATCH_ITEMS + 1)
+    assert(end == BATCH_ITEMS)
+    let index = propose_staged(&mut node, &data, &offsets, 0, end)
+    let entry = raft.entry(&node, index).unwrap()
+    assert(entry.data[0] == BATCHED)
+    var copy: [u8; >..<] = []
+    copy.extend(&entry.data[1..entry.data.len()])
+    assert(!stress_decode(&copy[0..copy.len() - 1]))
+    copy.push(0)
+    assert(!stress_decode(&copy))
+    let _ = copy.pop()
+    copy[0] = 1
+    assert(!stress_decode(&copy))
+    copy[0] = (BATCH_ITEMS + 1) as u8
+    assert(!stress_decode(&copy))
+    copy[0] = BATCH_ITEMS as u8
+    copy[3] = BATCHED
+    assert(!stress_decode(&copy))
+    copy[3] = SHARED
+    copy[4] = 0
+    assert(!stress_decode(&copy))
+    copy[4] = SLOTS as u8
+    assert(EVENT_COUNT == 0 && RECORD_COUNT == 0)
+    assert(stress_decode(&copy) && stress_decode(&copy))
+    assert(EVENT_COUNT == BATCH_ITEMS - 1 && RECORD_COUNT == BATCH_ITEMS)
+    assert(AUDITED[SLOTS] == (BATCH_ITEMS - 1) as u64)
+    for i in 0..BATCH_ITEMS {
+        token[0] = i as u8
+        assert(outcome(&token).status == if i == 3 { WRITE_DENIED } else { ACCEPTED_WRITE })
+    }
+    while copy.len() < BATCH_BYTES { copy.push(0) }
+    assert(!stress_decode(&copy))
+    // Two command lengths plus the tag and count take six bytes. A
+    // single extra byte must force a split before writing a u16 length.
+    let split = (BATCH_BYTES - 6) / 2
+    for k in 0..2 {
+        copy[k * split] = SHARED
+        copy[k * split + 1] = 1
+        copy[k * split + ENVELOPE - 1] = RECORD_AUDIT
+    }
+    let fits: [usize; 3] = [0, split, 2 * split]
+    let exceeds: [usize; 3] = [0, split, 2 * split + 1]
+    assert(batch_end(&copy, &fits, 0, 2) == 2)
+    assert(batch_end(&copy, &exceeds, 0, 2) == 1)
+    reset_audit_sequences()
+    clear_receipts()
+    EVENT_COUNT = 0
+    EVENT_HEAD = 0
+    SHARED_LOG_BYTES = 0
+}
+
+fn stress_uncertain() {
+    LIVE.id = SLOTS
+    ALLOCATED = SLOTS
+    VOTERS = raft.member(SLOTS)
+    var pending = PendingWrite { token: [0; 16], offered: false, previous: 0, deadline: 100 }
+    var data: [u8; 17] = [0; 17]
+    data[0] = PLAYER_LANGUAGE
+    // Lack of a leader is a definite failure to enqueue. It is safe to
+    // offer again once a leader appears.
+    assert(progress_write(&mut pending, &data, 1).is_none())
+    assert(!pending.offered && STAGE_COUNT == 0)
+    LEADER = LIVE.id
+    TERM = 1
+    COMMITTED_TERM = TERM
+    assert(progress_write(&mut pending, &data, 2).is_none())
+    assert(pending.offered && STAGE_COUNT == 1)
+
+    // Simulate a delayed voter installing a newer image after a leader
+    // change. The original write committed but its receipt expired.
+    STAGE_COUNT = 0
+    remember_outcome(&pending.token, APPLIED_WRITE)
+    var token: [u8; 16] = [0; 16]
+    for i in 1..RECEIPTS + 1 {
+        bytes.set_u64be(&mut token, 8, i as u64)
+        remember_outcome(&token, Outcome { status: ACCEPTED_WRITE, value: i as i64 })
+    }
+    // Deliberately colliding hashes exercise both ends of a full bucket.
+    assert(outcome(&pending.token).status == 0)
+    assert(outcome(&token).value == RECEIPTS as i64)
+    bytes.set_u64be(&mut token, 8, 1)
+    assert(outcome(&token).value == 1)
+    TERM = 2
+    COMMITTED_TERM = TERM
+    APPLIED = (RECEIPTS + 1) as u64
+    assert(progress_write(&mut pending, &data, 50).is_none() && STAGE_COUNT == 0)
+    assert(progress_write(&mut pending, &data, 100).unwrap().status == 0 && STAGE_COUNT == 0)
+    // A surviving receipt still gives the original per-request result.
+    pending.token = token
+    pending.previous = 0
+    assert(progress_write(&mut pending, &data, 100).unwrap().value == 1)
+    clear_receipts()
+    assert(outcome(&token).status == 0)
+    STAGE_TERM = 0
+    LIVE.id = 0
+    ALLOCATED = 0
+    VOTERS = raft.EMPTY_MEMBERS
+    TERM = 0
+    COMMITTED_TERM = 0
+    APPLIED = 0
+    LEADER = 0
+}
+
+fn stress_full_window() {
+    var node = raft.new()
+    raft.init(&mut node, 1, 3, 11).unwrap()
+    raft.campaign(&mut node).unwrap()
+    raft.respond(&mut node, raft.Reply {
+        kind: raft.Kind.Vote, sender: 2, target: 1, term: raft.term(&node), success: true, index: 0,
+    }).unwrap()
+    // Leave room for just one of the three commands in this turn.
+    while raft.last_index(&node) < 127 { let _ = raft.propose(&mut node, "other traffic").unwrap() }
+    for i in 0..3 {
+        var entry: [u8; ..CHANGE] = []
+        entry.push(ASSIGN)
+        command_string(&mut entry, "marker")
+        command_string(&mut entry, fmt.text(n = 8, "v{}", i).bytes())
+        REQUESTS.push(entry)
+    }
+    submit_requests(&mut node)
+    assert(raft.last_index(&node) == 128 && REQUESTS.len() == 2)
+    submit_requests(&mut node)
+    assert(raft.last_index(&node) == 128 && REQUESTS.len() == 2)
+    raft.respond(&mut node, raft.Reply {
+        kind: raft.Kind.Command, sender: 2, target: 1, term: raft.term(&node), success: true, index: 128,
+    }).unwrap()
+    submit_requests(&mut node)
+    assert(raft.last_index(&node) == 130 && REQUESTS.len() == 0)
+    for i in 0..3 {
+        let entry = raft.entry(&node, 128 + i as u64).unwrap()
+        var r = bytes.reader(entry.data)
+        assert(r.read_u8().unwrap() == ASSIGN && equal_bytes(bus.read_string(&mut r).unwrap(), "marker"))
+        assert(equal_bytes(bus.read_string(&mut r).unwrap(), fmt.text(n = 8, "v{}", i).bytes()))
+    }
+}
+
+pub fn verify_replication() {
+    stress_mailboxes()
+    stress_manifest()
+    stress_batches()
+    stress_uncertain()
+    stress_full_window()
+    fmt.eprintln("254 busy routes, maximum manifest, batch framing, receipts, uncertain outcomes and full window passed")
+}

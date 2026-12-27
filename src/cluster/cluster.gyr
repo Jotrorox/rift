@@ -23,10 +23,8 @@ fn quoted(out: &mut [u8; >..], value: &[u8]) {
 
 fn label(id: usize) -> &[u8] {
     if id == LIVE.id { return &LIVE.name }
-    for i in 0..LIVE.members.len() {
-        if LIVE.members[i].id == id { return &LIVE.members[i].name }
-    }
-    ""
+    if LIVE.id == 0 || id == 0 || id > LIVE.members.len() + 1 { return "" }
+    &LIVE.members[route_index(id)].name
 }
 
 pub fn snapshot(out: &mut [u8; >..]) {
@@ -34,12 +32,15 @@ pub fn snapshot(out: &mut [u8; >..]) {
     out.extend(if LIVE.name.len() > 0 { "true" } else { "false" })
     out.extend(",\"peer\":")
     quoted(out, &LIVE.name)
-    role_json(out, LIVE.id)
+    let leading = active_leader()
+    role_json(out, LIVE.id, leading)
     fmt.push(out, ",\"max_players\":{},\"admission_slots\":{},\"peer_timeout_ms\":{},\"partitioned\":{}", LIVE.max_players, SEATS, LIVE.timeout / 1000, partitioned())
     out.extend(",\"public_address\":")
     quoted(out, &LIVE.public_address)
     out.extend(",\"players\":")
     str.push_u32(out, (count() + players.count(config.NONE)) as u32)
+    out.extend(",\"remote_players\":")
+    str.push_u32(out, count() as u32)
     out.extend(",\"peers\":[")
     var comma = false
     for i in 0..LIVE.members.len() {
@@ -49,7 +50,7 @@ pub fn snapshot(out: &mut [u8; >..]) {
         let link = &LINKS[i]
         out.extend("{\"name\":")
         quoted(out, &LIVE.members[i].name)
-        role_json(out, LIVE.members[i].id)
+        role_json(out, LIVE.members[i].id, leading)
         fmt.push(out, ",\"accepts_transfers\":{},\"public_address\":", can_receive(i))
         quoted(out, &ENDPOINTS[i].address)
         out.extend(",\"connected\":")
@@ -75,10 +76,13 @@ pub fn snapshot(out: &mut [u8; >..]) {
     str.push_u64(out, TERM)
     out.extend(",\"applied\":")
     str.push_u64(out, APPLIED)
-    fmt.push(out, ",\"changing\":{},\"voter_mask\":{},\"outgoing_mask\":{}", changing_membership(), VOTERS, LEAVING)
+    fmt.push(out, ",\"changing\":{},\"voters\":", changing_membership())
+    voter_ids(out, VOTERS)
+    out.extend(",\"outgoing_voters\":")
+    voter_ids(out, LEAVING)
     fmt.push(out, ",\"ready\":{},\"permissions\":{}}},", control.READY && recent_quorum(), LIVE.permissions)
     fmt.push(out, "\"claims\":{{\"enabled\":{},\"ready\":{},\"active\":{}}},",
-        LIVE.claims, LIVE.claims && owner_ready(), if LIVE.claims { IMAGE.seats.len() } else { 0 })
+        LIVE.claims, LIVE.claims && owner_ready(), if LIVE.claims { seat_count() } else { 0 })
     fmt.push(out, "\"queues\":{{\"enabled\":{},\"ready\":{},", LIVE.queues, LIVE.queues && owner_ready())
     fmt.push(out, "\"reserved\":{},\"waiting\":{}}}", reserved_total(), waiting_total())
     service_json(out)
@@ -87,11 +91,17 @@ pub fn snapshot(out: &mut [u8; >..]) {
     out.push(b'}')
 }
 
-fn roster_json(out: &mut [u8; >..]) {
+pub const PLAYER_PAGE: u64 = 4096
+
+// Keep one response bounded even when all other proxies are full. The
+// dense remote index lets a page start without visiting earlier players.
+pub fn roster_page(offset: u64, limit: u64, out: &mut [u8; >..]) -> bool {
+    if offset > 4294967295 || limit == 0 || limit > PLAYER_PAGE { return false }
+    let start = (offset as usize).min(count())
     out.push(b'[')
-    for i in 0..count() {
-        if i > 0 { out.push(b',') }
-        let row = &REMOTE[i]
+    for i in start..(start + limit as usize).min(count()) {
+        if i > start { out.push(b',') }
+        let row = remote(i).unwrap()
         out.extend("{\"name\":")
         quoted(out, &row.name)
         out.extend(",\"uuid\":")
@@ -103,6 +113,7 @@ fn roster_json(out: &mut [u8; >..]) {
         out.push(b'}')
     }
     out.push(b']')
+    true
 }
 
 pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
@@ -112,11 +123,16 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
     }
     if equal_bytes(line, "cluster members") { roster_json_all(out); return true }
     if equal_bytes(line, "cluster configuration") { configuration_json(out); return true }
-    if equal_bytes(line, "cluster players") { roster_json(out); return true }
     if !str.starts_with(line, "cluster ") { return false }
     let rest = &line[8..line.len()]
     let (verb, args) = str.split_once(rest, b' ').unwrap_or((rest, ""))
     let (target, value) = str.split_once(args, b' ').unwrap_or((args, ""))
+    if equal_bytes(verb, "players") {
+        var fields = str.fields(args)
+        let start = str.parse_u64(fields.next().unwrap_or("0")).unwrap_or(4294967296)
+        let limit = if let Some(size) = fields.next() { str.parse_u64(size).unwrap_or(0) } else { PLAYER_PAGE }
+        return fields.next().is_none() && roster_page(start, limit, out)
+    }
     if equal_bytes(verb, "leave") && args.len() > 0 {
         if !leave_peer(args) { return false }
     } else if membership_action(verb) {

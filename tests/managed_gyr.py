@@ -143,9 +143,9 @@ return {{
 """
         self.path.write_text(self.source)
 
-    def check(self, valid=True):
+    def check(self, valid=True, *, timeout=10):
         result = subprocess.run([self.binary, "check", str(self.path)], cwd=self.root, env=self.env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
         assert (result.returncode == 0) == valid, result.stdout
 
     def request(self, line=None, success=True, endpoint="/api/servers"):
@@ -174,7 +174,7 @@ return {{
         return player
 
     @contextmanager
-    def running(self, *, crash=False):
+    def running(self, *, crash=False, startup_timeout=7):
         with self.log.open("ab") as log:
             proc = subprocess.Popen([self.binary, "--config", str(self.path)], cwd=self.root,
                                     env=self.env, stdout=log, stderr=subprocess.STDOUT)
@@ -192,7 +192,7 @@ return {{
                     return False
 
             try:
-                await_condition(started)
+                await_condition(started, timeout=startup_timeout)
                 yield proc
                 assert proc.poll() is None, self.log.read_text()
                 if crash:

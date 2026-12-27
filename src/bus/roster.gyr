@@ -11,7 +11,6 @@ use managed
 use permissions
 use players
 use str
-use wire
 
 struct Online {
     name: [u8; ..16], uuid: [u8; 16], backend: [u8; ..32], locale: [u8; ..32],
@@ -33,21 +32,16 @@ fn online_row(index: usize) -> Option<Online> {
 
 fn by_connection(id: u64) -> Option<Online> {
     if id == 0 { return None }
-    for i in 0..players.limit() + cluster.count() {
+    for i in 0..players.limit() {
         if let Some(row) = online_row(i) { if row.id == id { return Some(row) } }
     }
+    if let Some(i) = cluster.remote_connection(id) { return online_row(players.limit() + i) }
     None
 }
 
 fn target_row(target: &[u8]) -> Option<Online> {
     if let Some(i) = players.find(target) { return online_row(i) }
-    let uuid = wire.uuid(target)
-    for i in 0..cluster.count() {
-        let p = cluster.remote(i).unwrap()
-        if str.eq_ignore_case(target, &p.name) || (uuid.is_some() && wire.equal(&uuid.unwrap(), &p.uuid)) {
-            return online_row(players.limit() + i)
-        }
-    }
+    if let Some(i) = cluster.remote_index(target) { return online_row(players.limit() + i) }
     by_connection(str.parse_u64(target).unwrap_or(0))
 }
 
@@ -63,7 +57,7 @@ fn listing(p: &Online) -> Listing {
         let row = cluster.remote(p.index).unwrap()
         var view = PRIVATE
         view.public = cluster.remote_visible(&row, "", "")
-        view.rule.extend(cluster.remote_rule(&row))
+        view.rule = cluster.remote_rule(&row)
         return view
     }
     if !permissions.visible("", "", &p.name, &p.backend) {
@@ -161,8 +155,20 @@ fn next_offset(p: &RosterPage, out: &mut [u8; >..]) {
 fn roster(out: &mut [u8; >..], p: &mut RosterPage, filter: usize, prefix: &[u8], budget: usize) {
     out.push(b'[')
     var row: [u8; >..<] = []
-    for i in 0..players.limit() + cluster.count() {
-        let player = match online_row(i) { Some(v) => v, None => continue }
+    let local = players.limit()
+    let total = local + cluster.count()
+    var i: usize = 0
+    while i < total {
+        // Local slots can have holes. Remote indices are dense, so an
+        // unfiltered page can skip a large offset without decoding rows.
+        if i == local && filter == config.NONE && prefix.len() == 0 && p.seen < p.start {
+            i += (p.start - p.seen).min(total - i)
+            if i == total { break }
+            p.seen = p.start
+        }
+        let index = i
+        i += 1
+        let player = match online_row(index) { Some(v) => v, None => continue }
         if !str.starts_with(&player.name, prefix) || !in_server(&player.backend, filter) || skip_row(p) { continue }
         if p.more { break }
         row.clear()
@@ -189,9 +195,15 @@ fn player_list(subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
     var p = match page(req, "offset", "limit") { Some(v) => v, None => return false }
     if str.eq(subject, "rift.players.names") {
         var list: [[u8; ..16]; >..] = []
+        // Even a one-letter name takes four JSON bytes including its
+        // separator. Reject an oversized page before sorting the whole mesh.
+        let max_rows = LIVE.payload / 4
         for i in 0..players.limit() + cluster.count() {
             if let Some(player) = online_row(i) {
-                if in_server(&player.backend, filter) && str.starts_with(&player.name, prefix) { list.push(player.name) }
+                if in_server(&player.backend, filter) && str.starts_with(&player.name, prefix) {
+                    if p.limit > max_rows && list.len() >= p.start + max_rows { return false }
+                    list.push(player.name)
+                }
             }
         }
         vec.sort(&mut list, fn(a: [u8; ..16], b: [u8; ..16]) -> bool { str.less(&a, &b) })

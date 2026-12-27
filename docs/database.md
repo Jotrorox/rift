@@ -11,7 +11,13 @@ selects a database. Without this setting, the proxy can run on its own.
 
 ## SQLite
 
-Add the following field to the table returned by `rift.lua`.
+With the worker installed, `rift init` enables SQLite in the generated
+configuration. If the worker is absent during initialization, the new file
+contains a commented example. Installing or removing a worker later never
+changes the configuration. A configured database requires its worker at
+every startup.
+
+To select a different database path, set the following field in `rift.lua`.
 
 ```lua
 database = { backend = "sqlite", file = "state/rift.sqlite3" },
@@ -107,16 +113,22 @@ the database is local to one member and cluster replication remains
 responsible for shared cluster data.
 
 Rift stores versioned rows in `rift_state(slot, format, payload)`. Slots
-1 through 3 hold the managed, permission and Lua snapshots. Slots 4 through
-65538 hold checksummed player records. Each login, switch, departure or
-language edit updates only the affected account. A snapshot fits in 20 MiB.
+1 through 3 hold the managed, permission and Lua snapshots in format 1.
+Slots 4 through 4,194,307 hold checksummed player records in format 2,
+with 32-bit slot indices. Older player records are incompatible. Deploy
+the proxy and database worker together and start with a new database.
+Each login, switch, departure or
+language edit updates only the affected account. Startup and database copies
+read up to 4,096 player records per query and verify each page against the
+next expected slot. Each of the three other snapshots fits in 20 MiB.
 Size server packet limits for your largest encoded snapshot, including
 base64 overhead for Lua values. Treat the table and exports as sensitive.
 Use the operator interfaces to change records.
 
 ## Player directory
 
-The directory keeps the 65,535 most recently seen accounts. A standalone
+The directory keeps the 4,194,304 most recently seen accounts. Record
+storage grows in pages of 1,024 accounts as players join. A standalone
 proxy evicts the oldest offline record when full. It keeps records in
 memory until restart if no database is configured. A [persistent
 cluster](shared-data.md) uses one directory in Raft, including when peers

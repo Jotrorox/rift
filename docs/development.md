@@ -82,7 +82,7 @@ make fmt-check docs-check check test quic
 | `make wire` | Independent local peers, Lua and Wasm guests, forwarding, packet conversion, operator APIs, process supervision and recovery |
 | `make matrix` | All 1,722 cross-version sessions, including terrain sections, biome palettes, heightmaps and lighting |
 | `make quic` | Mutual TLS, Raft membership and recovery, shared settings, streams, jobs, permissions, remote decisions and [remote game startup](managed-peers.md) |
-| `make capacity` | Exercise 31 local voters, 930 directed peer routes, a full 64 MiB retained journal, follower backup and independent recovery. Run separately from timing-sensitive suites |
+| `make capacity` | Exercise all 255 voter IDs, full admission and player indexes, 762 concurrent QUIC connections on one proxy, a 31-process voting mesh, a 64 MiB journal, backup and recovery, and a 131,073-account SQL import. Run separately from timing-sensitive suites |
 | `make dashboard` | Use Node.js 24 and npm to exercise the proxy's embedded operator and status pages in jsdom |
 | `make sdk` | Build and run the [C](plugins-c.md), [Go](plugins-go.md) and [Rust](plugins-rust.md) examples with their guest toolchains. Select one with `make sdk-c`, `make sdk-go` or `make sdk-rust` |
 | `make docs-check` | Check relative links and headings against the set of files in a distribution |
@@ -94,8 +94,10 @@ make fmt-check docs-check check test quic
 
 To exercise the full 256 MiB aggregate retention limit, run
 `python3 tests/cluster_capacity.py --binary ./rift --journal-mib 256`.
-Use `--mesh-size 3` through `--mesh-size 31` to choose the number of local
-voters. The test removes the source state directories before restoring the
+Use `--mesh-size 3` through `--mesh-size 255` to choose the number of local
+voters. Each voter opens a route to every other voter. Check the
+[host resource requirements](clustering.md) before increasing the default.
+The test removes the source state directories before restoring the
 backup, then checks each payload and the consumer's replay position.
 
 For a shorter cycle after `make build`, pass one or more suite names.
@@ -135,6 +137,16 @@ bundle. See [database connection settings](database.md).
 
 ```sh
 .venv/bin/python tests/database_gyr.py --binary ./rift --postgres --mariadb
+```
+
+To test SQL mirrors after restoring a Raft backup, point the same variables
+at a second set of empty databases. The [directory test](../tests/cluster_directory.py)
+checks each record against a player that logged in through the game socket.
+It also verifies the language choices after a second startup and a SQL copy.
+The SQLite case runs as part of `make quic`.
+
+```sh
+.venv/bin/python tests/cluster_directory.py --binary ./rift --postgres --mariadb --players 4097
 ```
 
 See the [Java network API](network-java.md) and [permission adapters](permissions-backends.md)

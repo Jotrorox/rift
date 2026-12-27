@@ -17,7 +17,7 @@ import instance_logins
 from bus_gyr import binary_argument, HOST, network, service as bus_service
 from managed_groups import configs, group, operation, run, wait_count, wait_for_slots
 from managed_gyr import command, free_range
-from managed_peers import crash, login, membership, online, rejected, server, service, state, until
+from managed_peers import crash, high_slots, login, membership, online, rejected, server, service, state, until
 from proxy import offline
 
 
@@ -39,14 +39,6 @@ def moved(node, name, target, phase="completed"):
 def disconnected(node, name):
     until(lambda: node.command("cluster")["peers"],
           lambda peers: any(p["name"] == name and not p["connected"] for p in peers), timeout=20)
-
-
-def high_slots(source):
-    """Reserve 28 learner slots so alpha, bravo and charlie vote in slots 29–31."""
-    learners = [f"a{i:02}" for i in range(28)]
-    names = ",".join(f"'{name}'" for name in learners)
-    routes = ",".join(f"{name}='{HOST}:{10001 + i}'" for i, name in enumerate(learners))
-    return source.replace("peers={", f"learners={{{names}}},peers={{{routes},")
 
 
 def ready(nodes):
@@ -426,9 +418,9 @@ def failover_login(nodes, first, lobby):
     for node in nodes:
         node.start(cfg[node])
     ready(nodes)
-    assert [node.command("cluster")["slot"] for node in nodes] == [29, 30, 31]
+    assert [node.command("cluster")["slot"] for node in nodes] == [253, 254, 255]
     asyncio.run(migrate_login(nodes, cfg))
-    print("ok failover login across migration, owner outage and keeper reattachment in slots 29–31", flush=True)
+    print("ok failover login across migration, owner outage and keeper reattachment in slots 253–255", flush=True)
 
 
 async def migrate_login(nodes, cfg):
@@ -455,8 +447,17 @@ async def migrate_login(nodes, cfg):
     assert online(alpha, "running", "arena")["owner"] == "charlie"
     same = await instance_logins.identity(charlie, "arena", "arena", alternates=(alpha,), reattached=True)
     assert same == new
-    async with alpha.client("INSTANCE") as client:
-        assert isinstance(await bus_service(client, "rift.perms.revision"), int)
+    for node in (alpha, charlie):
+        node.env["INSTANCE"] = new["RIFT_BUS_TOKEN"]
+        async with node.client("INSTANCE") as client:
+            revision = await bus_service(client, "rift.perms.revision")
+            hello = {"server": "arena", "revision": revision, "client_version": "fleet/255"}
+            await bus_service(client, "rift.perms.hello", dict(hello, server="arena-2"), ok=False)
+            reply = await bus_service(client, "rift.perms.hello", hello)
+            assert reply["revision"] == revision and "fleet/255" in node.command("perms backends")
+            permission = {"node": "arena.build", "default": "op", "plugin": "sample"}
+            reply = await bus_service(client, "rift.perms.register", {"permissions": [permission]})
+            assert reply["registered"] == 1 and "arena.build" in node.command("perms registered")
     charlie.command("shutdown all")
     assert charlie.process.wait(timeout=8) == 0
 

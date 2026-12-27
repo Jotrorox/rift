@@ -4,6 +4,7 @@
 use config
 use exec.event
 use lua
+use mem
 use str
 
 static var PUBLISHED: u64 = 0
@@ -14,26 +15,67 @@ static var LUA_BOUND: bool = false
 static var LUA_CURSOR: usize = 0
 pub static var PLAYERS_REVISION: u64 = 0
 
-struct Choice { peer: usize, slot: usize }
+// One synchronous publication may match all 256 slots on 255 brokers.
+// A local peer marker and slot each fit in one byte. The largest one-based
+// index is 65280. Only queue groups use the hash chains, and only buckets
+// touched by this publication have to be cleared.
+struct Choice { peer: u8, slot: u8, next: u16, bucket: u16 }
 const LOCAL: usize = PEERS
 const CHOICES: usize = (PEERS + 1) * SUBSCRIPTIONS
+static var SELECTED: [Choice; ..CHOICES] = []
+static var GROUP_HEADS: [u16; 65536] = [0; 65536]
 
-fn candidate(c: Choice) -> &mut Interest {
-    if c.peer == LOCAL { return &mut SUBS[c.slot].interest }
-    &mut REMOTE[c.peer].interests[c.slot]
+fn select_member(rows: &mem.Rows<RemoteInterest>, peer: usize, slot: usize, group: &[u8], served: u64) {
+    var c = Choice { peer: peer as u8, slot: slot as u8, next: 0, bucket: 0 }
+    if group.len() != 0 {
+        let b = str.hash(group) as usize % 65535 + 1
+        c.bucket = b as u16
+        c.next = GROUP_HEADS[b]
+        var link = c.next
+        while link != 0 {
+            let i = link as usize - 1
+            let previous = SELECTED[i]
+            let host = previous.peer as usize
+            let index = previous.slot as usize
+            let (same, last) = if host == LOCAL {
+                let old = &SUBS[index].interest
+                (str.eq(group, &old.filter.queue), old.served)
+            } else {
+                let old = &mem.row(rows, host)[index]
+                (str.eq(group, &old.queue[0..old.queue_len as usize]), old.served)
+            }
+            if same {
+                // Local subscriptions are visited first. Rotate within
+                // that tier, using remote workers only if no local matches.
+                if (host != LOCAL || peer == LOCAL) && last > served {
+                    SELECTED[i].peer = c.peer
+                    SELECTED[i].slot = c.slot
+                }
+                return
+            }
+            link = previous.next
+        }
+        GROUP_HEADS[b] = (SELECTED.len() + 1) as u16
+    }
+    SELECTED.push(c)
 }
 
-fn select_member(choices: &mut [Choice; ..CHOICES], c: Choice) {
-    let item = candidate(c)
-    if item.filter.queue.len() > 0 {
-        for j in 0..choices.len() {
-            let previous = candidate(choices[j])
-            if !str.eq(&item.filter.queue, &previous.filter.queue) { continue }
-            if (choices[j].peer != LOCAL || c.peer == LOCAL) && previous.served > item.served { choices[j] = c }
-            return
-        }
+fn deliver_choice(rows: &mut mem.Rows<RemoteInterest>, c: Choice, id: usize) -> bool {
+    let peer = c.peer as usize
+    let slot = c.slot as usize
+    if peer == LOCAL {
+        SUBS[slot].interest.served = PUBLISHED
+        return enqueue(slot, id)
     }
-    choices.push(c)
+    let recipient = mem.row(rows, peer)[slot].id
+    if c.bucket != 0 {
+        var owned = mem.empty<RemoteInterest>()
+        mem.swap_row(rows, peer, &mut owned)
+        mem.values_mut(&mut owned)[slot].served = PUBLISHED
+        mem.swap_row(rows, peer, &mut owned)
+        let _ = mem.release(owned)
+    }
+    forward(peer, recipient, id)
 }
 
 fn publish_as(subject: &[u8], payload: &[u8], reply: &[u8], principal: &[u8]) -> Option<usize> {
@@ -49,34 +91,36 @@ fn publish_as(subject: &[u8], payload: &[u8], reply: &[u8], principal: &[u8]) ->
         return Some(if accepted { 1 } else { 0 })
     }
     if USED == 0 && CONNECTED == 0 { return Some(0) }
-    var choices: [Choice; ..CHOICES] = []
+    var rows = take_interests()
+    SELECTED.clear()
     for i in 0..USED {
         let s = &SUBS[i]
         if s.interest.id != 0 && !s.slow && covers(&s.interest.filter.subject, subject) {
-            select_member(&mut choices, Choice { peer: LOCAL, slot: i })
+            select_member(&rows, LOCAL, i, &s.interest.filter.queue, s.interest.served)
         }
     }
     if CONNECTED > 0 && federated(subject) {
-        for peer in 0..PEERS {
+        for peer in 0..mem.count(&rows) {
             if !REMOTE[peer].online { continue }
-            for i in 0..REMOTE[peer].interests.len() {
-                if covers(&REMOTE[peer].interests[i].filter.subject, subject) {
-                    select_member(&mut choices, Choice { peer: peer, slot: i })
+            let items = mem.row(&rows, peer)
+            for i in 0..items.len() {
+                let item = &items[i]
+                if covers(&item.subject[0..item.subject_len as usize], subject) {
+                    select_member(&rows, peer, i, &item.queue[0..item.queue_len as usize], item.served)
                 }
             }
         }
     }
-    if choices.len() == 0 { return Some(0) }
+    if SELECTED.len() == 0 { INTERESTS = Some(rows); return Some(0) }
     let id = store(subject, reply, principal, payload)
-    if id == 0 { DROPPED += 1; return None }
     var count: usize = 0
-    for i in 0..choices.len() {
-        let c = choices[i]
-        let interest = candidate(c)
-        interest.served = PUBLISHED
-        let sent = if c.peer == LOCAL { enqueue(c.slot, id) } else { forward(c.peer, interest.id, id) }
-        if sent { count += 1 }
+    for i in 0..SELECTED.len() {
+        let c = SELECTED[i]
+        if c.bucket != 0 { GROUP_HEADS[c.bucket as usize] = 0 }
+        if id != 0 && deliver_choice(&mut rows, c, id) { count += 1 }
     }
+    INTERESTS = Some(rows)
+    if id == 0 { DROPPED += 1; return None }
     release(id)
     DELIVERED += count as u64
     // A matched but saturated queue is overload, not a missing responder.

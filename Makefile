@@ -103,8 +103,11 @@ dashboard: build
 	npm ci --prefix tests/dashboard --ignore-scripts --no-audit --no-fund
 	"$(PYTHON)" tests/dashboard.py --binary "$(RIFT)"
 
-capacity: proxy
+capacity: build
+	"$(PYTHON)" tests/cluster_admission_capacity.py --gyr "$(GYR)" $(STD)
+	"$(PYTHON)" tests/cluster_routes.py --binary "$(RIFT)" --gyr "$(GYR)" $(STD)
 	"$(PYTHON)" tests/cluster_capacity.py --binary "$(RIFT)"
+	"$(PYTHON)" tests/database_gyr.py --binary "$(RIFT)" --directory-rows 131073
 
 # Guest toolchains are optional. The resulting components run on the same
 # proxy and sandbox as the hand-written fixtures in the standard suite.

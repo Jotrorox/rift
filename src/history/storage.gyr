@@ -1,6 +1,6 @@
 // Each record carries its storage index and checksum. The worker streams
-// them in slot order separated by newlines, so startup uses one SQL query
-// and verifies dense, unique, bounded entries before accepting players.
+// bounded pages in slot order. Startup verifies dense, unique, bounded
+// entries across all pages before accepting players.
 use bytes
 use database
 use encoding.base64
@@ -8,11 +8,10 @@ use math.crc32c
 use str
 use str.utf8
 
-fn store(i: usize, r: &Record) -> bool {
-    if !database.enabled() || !database.track_players() || database.CHECK_ONLY { return true }
+fn encode_row(i: usize, r: &Record, encoded: &mut [u8]) -> usize {
     var raw: [u8; 256] = [0; 256]
     var w = bytes.writer(&mut raw)
-    w.write_u16be(i as u16).unwrap()
+    w.write_u32be(i as u32).unwrap()
     w.write_bytes(&r.uuid).unwrap()
     w.write_u64be(r.first_seen).unwrap()
     w.write_u64be(r.last_seen).unwrap()
@@ -26,8 +25,19 @@ fn store(i: usize, r: &Record) -> bool {
     w.write_bytes(&r.language).unwrap()
     let check = crc32c.of(w.written())
     w.write_u32be(check).unwrap()
+    base64.encode(w.written(), encoded).unwrap()
+}
+
+fn store(i: usize, r: &Record) -> bool {
+    if !database.enabled() || !database.track_players() || database.CHECK_ONLY { return true }
+    // The next mirror batches will read the latest value of each pending
+    // record. Writing a later slot now could leave a gap if the node exits.
+    if REPLICATED && MIRROR < THROUGH && i >= MIRROR {
+        THROUGH = THROUGH.max(i + 1)
+        return true
+    }
     var encoded: [u8; 344] = [0; 344]
-    let n = base64.encode(w.written(), &mut encoded).unwrap()
+    let n = encode_row(i, r, &mut encoded)
     database.write(database.Component.History, &encoded[0..n])
 }
 
@@ -36,7 +46,7 @@ fn unpack(value: &[u8]) -> Result<Record, bytes.Error> {
     let n = base64.decode(value, &mut raw).unwrap_or(0)
     if n < 4 || bytes.get_u32be(&raw, n - 4) != crc32c.of(&raw[0..n - 4]) { return Err(bytes.Error.Tag) }
     var r = bytes.reader(&raw[0..n - 4])
-    if r.read_u16be()? as usize != COUNT { return Err(bytes.Error.Tag) }
+    if r.read_u32be()? as usize != COUNT { return Err(bytes.Error.Tag) }
     var record = EMPTY
     let uuid = r.read_bytes(16)?
     for i in 0..16 { record.uuid[i] = uuid[i] }
@@ -64,16 +74,21 @@ fn unpack(value: &[u8]) -> Result<Record, bytes.Error> {
 
 pub fn restore() -> bool {
     if REPLICATED || !database.enabled() || !database.track_players() { return true }
-    var image: [u8; >..] = []
-    if !database.read(database.Component.History, &mut image) { return false }
-    var at: usize = 0
-    while at < image.len() {
-        if COUNT == CAPACITY { return false }
-        let rest = &image[at..image.len()]
-        let n = str.find(rest, 10).unwrap_or(rest.len())
-        let record = match unpack(&rest[0..n]) { Ok(v) => v, Err(_) => return false }
-        insert(COUNT, record)
-        at += n + 1
+    while COUNT < CAPACITY {
+        let first = COUNT
+        var image: [u8; >..] = []
+        if !database.read(database.Component.History, &mut image, first) { return false }
+        var at: usize = 0
+        while at < image.len() {
+            let rest = &image[at..image.len()]
+            let n = str.find(rest, 10).unwrap_or(rest.len())
+            let record = match unpack(&rest[0..n]) { Ok(v) => v, Err(_) => return false }
+            if COUNT - first >= database.HISTORY_PAGE || !reserve(COUNT) { return false }
+            insert(COUNT, record)
+            at += n + 1
+        }
+        if COUNT - first != database.HISTORY_PAGE { break }
     }
+    restore_order()
     true
 }

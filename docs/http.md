@@ -129,7 +129,8 @@ seconds unless the field is a duration.
 | `/api/backups`, `/api/backups/SERVER` | `backups` | Backup eligibility, active job, last error and saved snapshots |
 | `/api/perms` | `perms` | Store readiness, replication mode, groups, users, tracks, nodes, destination rules and changes |
 | `/api/bus` | `bus` | Connections, subscriptions and delivery counters |
-| `/api/cluster` | `cluster` | Peer status and replicated state summary |
+| `/api/cluster` | `cluster` | Peer status, combined `players`, `remote_players` and replicated state summary |
+| `/api/cluster/players?offset=0&limit=100` | `cluster` | [Remote player array](clustering.md#inspect-and-operate). Both parameters are optional. Offset starts at zero and the limit ranges from 1 to 4,096, default 4,096 |
 | `/api/audit` | `audit` | Recent operator events |
 | `/api/config` | `config` | Current file as `source`, its SHA-256 `revision` and optional `cluster` deployment state |
 | `/api/definitions` | `config` | Active service groups, templates, server list and tab list with their [revision for edits](admin.md) |

@@ -419,6 +419,12 @@ allows membership changes through `addLearner`, `promote`, `demote`,
 `removeLearner`, `replaceFencedLearner`, `leave` and `transferLeadership`.
 Check the current ledger after a queued change.
 
+`votingState()` uses the cluster grant to read the Raft leader, term,
+applied index and voting membership. `voters()` contains permanent numeric
+IDs from 1 through 255. Match each one with `ClusterMember.id()`. During
+joint consensus, `outgoingVoters()` holds the previous voter set. Live
+`RiftEvents.Membership` events identify voters and learners by name.
+
 `components()`, `pluginStatus(name)`, `pluginLogs(name)` and
 `restartPlugin(name)` use `rift.control.plugins`. Individual status includes
 hooks, commands, capabilities and hot reload support in `details()`.

@@ -235,7 +235,12 @@ logins. The [operator guide](admin.md) describes the corresponding commands.
 | `create` | `group` names the service group for a new instance |
 | `start`, `stop`, `restart`, `remove` | `name` identifies the managed instance |
 | `plugins` | `action` defaults to `list`. Use `status`, `logs` or `restart` with `name` for one plugin |
-| `cluster` | `command` defaults to `status`. Other values are `members`, `add`, `promote`, `demote`, `remove`, `replace`, `leave` and `transfer-leader`. Supply `args` as up to five individual visible ASCII strings without spaces |
+| `cluster` | `command` defaults to `status`. Other values are `members`, `players`, `add`, `promote`, `demote`, `remove`, `replace`, `leave` and `transfer-leader`. Supply `args` as up to five individual visible ASCII strings without spaces |
+
+For example, `{"command":"players","args":["0","100"]}` returns the first
+100 [remote players](clustering.md#inspect-and-operate). These rows include
+`name`, `uuid`, `peer` and `server`. Use a smaller page if the reply
+exceeds your broker's payload limit.
 
 Status includes total `players`, total `backends`, `maintenance`, `draining`,
 `generation`, `backend_states` and `connections`. The two arrays use the same

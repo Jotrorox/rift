@@ -5,7 +5,7 @@ import io.github.jotrorox.rift.network.client.NetworkCodec;
 import java.util.List;
 import java.util.OptionalLong;
 
-/** One identity in the membership ledger. Retired entries remain visible after slot reuse. */
+/** A permanent membership identity. Retired entries remain visible after their addresses are reused. */
 public record ClusterMember(String name, String address, long id, int slot, String role, boolean initialVoter,
                             boolean voter, boolean witness, OptionalLong matched, OptionalLong lag) {
     static List<ClusterMember> list(Json.Obj ledger) {

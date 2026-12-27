@@ -29,7 +29,8 @@ FILES = (
     "scripts/bootstrap-gyr", "scripts/prepare-std", "scripts/gyr-tls-ip.patch",
     "scripts/java-maven.py", "scripts/build-musl", "scripts/link-musl.py",
     "scripts/musl-COPYRIGHT", "scripts/musl-ZIG-LICENSE",
-    "scripts/gyr-compiler.patch", "scripts/gyr-io-capacity.patch",
+    "scripts/gyr-compiler.patch", "scripts/gyr-io-capacity.patch", "scripts/gyr-raft-members.patch",
+    "scripts/gyr-quic-poll.patch",
     "scripts/check-docs.py", "scripts/package.py", "scripts/test.py", "scripts/verify-package.py",
     "scripts/nightly.py", "scripts/release.py",
     "site/README.md", "site/package.json", "site/package-lock.json",
@@ -73,7 +74,7 @@ PATTERNS = (
     "examples/plugins/c/*.c", "examples/plugins/go/**/*.go", "examples/plugins/rust/src/**/*.rs",
     "src/web/*.js", "src/web/*.html", "src/web/*.css", "src/web/*.svg",
     "data/translation/*.nbt", "data/translation/*.bin", "data/translation/*.md", "tests/*.py", "tests/*.gyr",
-    "tests/fixtures/permissions/*.json", "tests/fixtures/guests/*.c",
+    "tests/fixtures/permissions/*.json", "tests/fixtures/guests/*.c", "tests/fixtures/*.gyr",
     "tests/fixtures/paper/*.java", "tests/fixtures/paper/plugin.yml", "wit/deps/**/*.wit",
 )
 

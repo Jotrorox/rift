@@ -138,7 +138,7 @@ fill. In this example the first four slots have these permanent owners.
 
 Use distinct peer names and literal private or loopback IPs. Write IPv6
 addresses without brackets. Each endpoint must be unique. A group can span
-up to 31 hosts. If you set `scaling.max_instances`, allow at least one
+up to 255 hosts. If you set `scaling.max_instances`, allow at least one
 slot per host. The total limit of 256 backends includes unregistered slots.
 Keep the group name, effective slot layout, placement, balance and scaling
 or initial instance settings identical across peers. A different layout or policy

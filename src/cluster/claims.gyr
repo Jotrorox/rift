@@ -107,7 +107,7 @@ pub async fn claim(slot: usize) -> Claim {
     var denied = Claim.Unavailable
     if owner_ready() && DESIRED[slot].ack >= request && players.SLOTS[slot].active && players.SLOTS[slot].id == id {
         if let Some(i) = assigned(slot) {
-            if identical(&IMAGE.seats[i].identity, &identity) { return Claim.Accepted }
+            if identical(&seat_at(i).identity, &identity) { return Claim.Accepted }
         }
         if duplicate(&identity) { denied = Claim.Duplicate } else if LIVE.max_players != 0 && !bypass {
             denied = Claim.Full

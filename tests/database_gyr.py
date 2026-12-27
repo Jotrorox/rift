@@ -8,15 +8,19 @@ Set RIFT_TEST_POSTGRES_URL or RIFT_TEST_MARIADB_URL and optionally
 RIFT_TEST_DATABASE_CA. The server tests create and populate rift_state.
 """
 import argparse
+import base64
 from contextlib import closing, contextmanager
 import http.client
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import sqlite3
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
+import threading
 
 from managed_gyr import Proxy, await_condition, free_range
 from proxy import Backend, offline
@@ -35,18 +39,18 @@ def controller(binary, root, port, first, settings, env=None):
     return proxy
 
 
-def run(proxy, *args, success=False):
+def run(proxy, *args, success=False, timeout=15):
     result = subprocess.run([proxy.binary, *args, proxy.path], cwd=proxy.root,
-                            env=proxy.env, capture_output=True, timeout=15)
+                            env=proxy.env, capture_output=True, timeout=timeout)
     out = (result.stdout + result.stderr).decode(errors="replace")
     assert (result.returncode == 0) == success, (args, result.returncode, out)
     assert result.returncode in (0, 1, 2), (args, result.returncode, out)
     return out
 
 
-def copy(proxy, direction, path, *, replace=False, success=True):
+def copy(proxy, direction, path, *, replace=False, success=True, timeout=15):
     return run(proxy, "database", "copy", direction, path,
-               *(["--replace"] if replace else []), success=success)
+               *(["--replace"] if replace else []), success=success, timeout=timeout)
 
 
 @contextmanager
@@ -155,7 +159,7 @@ def check_directory(owner, root, backend):
                 assert owner.request("players")["players"][0]["language"] == "de-DE"
         image = root / "directory.db"
         copy(owner, "--to", image)
-        assert [x[0] for x in rows(image)] == [1, 2, 4, 5]
+        assert [(i, f) for i, f, _ in rows(image)] == [(1, 1), (2, 1), (4, 2), (5, 2)]
         start = config.index("database={")
         end = config.index("}, service_groups", start)
         cloned = config[:start] + f"database={{backend='sqlite',file={json.dumps(str(image))}" + config[end:]
@@ -177,7 +181,11 @@ def check_directory(owner, root, backend):
         owner.check(valid=False)
         owner.path.write_text(private)
         with closing(sqlite3.connect(image)) as db:
-            db.execute("UPDATE rift_state SET payload='AAE=' WHERE slot=5")
+            db.execute("UPDATE rift_state SET format=1 WHERE slot=5")
+            db.commit()
+        owner.check(valid=False)
+        with closing(sqlite3.connect(image)) as db:
+            db.execute("UPDATE rift_state SET format=2, payload='AAE=' WHERE slot=5")
             db.commit()
         owner.check(valid=False)
         owner.path.write_text(owner.source)
@@ -187,7 +195,76 @@ def check_directory(owner, root, backend):
     print(f"ok: {backend} player history, Lua lookup, search, language, copy and corruption handling")
 
 
-def exercise(binary, root, backend):
+def player_rows(count):
+    """Make independently checksummed rows with time order different from slot order."""
+    table = []
+    for seed in range(256):
+        x = seed
+        for _ in range(8):
+            x = (x >> 1) ^ (0x82F63B78 if x & 1 else 0)
+        table.append(x)
+    for i in range(count):
+        name = f"Rider{i:08d}"
+        # Two UUIDs share a folded name. The lower slot is the most recent.
+        identity = offline(name)
+        label = "dUP" if i == 1 else "Dup" if i == count - 2 else name
+        stamp = count + 1 if i == 1 else i + 1
+        data = (struct.pack(">I16sQQQ", i, identity.bytes, 1, 100, stamp) +
+                label.encode() + b"\0\0lobby\0fr_CA")
+        crc = 0xffffffff
+        for byte in data:
+            crc = (crc >> 8) ^ table[(crc ^ byte) & 255]
+        value = base64.b64encode(data + struct.pack(">I", crc ^ 0xffffffff)).decode()
+        yield i + 4, 2, value
+
+
+def paged_directory(proxy, root, backend, count, make):
+    source = root / "directory-source.sqlite3"
+    with closing(sqlite3.connect(source)) as sql:
+        sql.execute("CREATE TABLE rift_state(slot INTEGER PRIMARY KEY, format INTEGER NOT NULL, payload TEXT NOT NULL)")
+        sql.executemany("INSERT INTO rift_state VALUES(?,?,?)", player_rows(count))
+        sql.commit()
+    timeout = max(60, count // 1000)
+    startup = max(10, count // 5000)
+    copy(proxy, "--from", source, replace=True, timeout=timeout)
+    newest = f"Rider{count-1:08d}"
+    with proxy.running(startup_timeout=startup):
+        latest = proxy.request("directory")["players"]
+        assert [p["name"] for p in latest[:2]] == ["dUP", newest], latest
+        assert proxy.request("directory DUP")["player"]["uuid"] == str(offline("Rider00000001"))
+        assert proxy.request("directory rider00000000")["player"]["last_server"] == "lobby"
+        assert proxy.request("directory search ri 1")["players"][0]["name"] == newest
+        proxy.request("language " + newest + " pl_PL")
+    output = root / "directory-copy.sqlite3"
+    copy(proxy, "--to", output, timeout=timeout)
+    clone = make("clone", proxy.front, f"backend='sqlite',file={json.dumps(str(output))}")
+    with clone.running(startup_timeout=startup):
+        assert clone.request("directory " + newest)["player"]["language"] == "pl_PL"
+        assert clone.request("directory search du 2")["players"][0]["name"] == "dUP"
+    with closing(sqlite3.connect(output)) as sql:
+        assert sql.execute("SELECT COUNT(*) FROM rift_state WHERE slot>=4").fetchone() == (count,)
+        # Fail after a whole page of inserts, then prove the prior directory
+        # and the registration snapshot survived the transaction rollback.
+        original = sql.execute("SELECT payload FROM rift_state WHERE slot IN (1,?) ORDER BY slot",
+                               (count + 3,)).fetchall()
+        assert len(original) == 2
+        sql.execute("""CREATE TRIGGER reject_later_page BEFORE INSERT ON rift_state WHEN NEW.slot=4100
+                     BEGIN SELECT RAISE(FAIL,'directory rollback'); END""")
+        sql.commit()
+        copy(clone, "--from", source, replace=True, success=False, timeout=timeout)
+        assert sql.execute("SELECT COUNT(*) FROM rift_state WHERE slot>=4").fetchone() == (count,)
+        assert sql.execute("SELECT payload FROM rift_state WHERE slot IN (1,?) ORDER BY slot",
+                           (count + 3,)).fetchall() == original
+        sql.execute("DROP TRIGGER reject_later_page")
+        # Remove the last row of the first page. The missing key must be
+        # caught even though the next query still returns a well-formed row.
+        sql.execute("DELETE FROM rift_state WHERE slot=4099")
+        sql.commit()
+    clone.check(valid=False, timeout=startup)
+    print(f"ok: {backend} paged import, lookup, recency, edit, copy, rollback and gap rejection ({count} rows)")
+
+
+def exercise(binary, root, backend, count):
     base = free_range(8)
     db = root / "state" / "rift.sqlite3"
     env = {}
@@ -286,6 +363,7 @@ def exercise(binary, root, backend):
     assert rows(target) == image
     print(f"ok: {backend} durability, ownership, standby takeover and transactional copies")
     check_directory(owner, root, backend)
+    paged_directory(owner, root, backend, count, make)
 
 
 def check_errors(binary, root):
@@ -358,6 +436,53 @@ def check_errors(binary, root):
     print("ok: database validation, secret redaction, path safety and version rejection")
 
 
+def check_starter(binary, root):
+    with closing(Backend("lobby")) as backend:
+        proxy = Proxy(binary, root, free_range(2), "", "lobby", "")
+        proxy.path.unlink()
+        assert "rift.sqlite3" in run(proxy, "init", success=True)
+        # Keep the generated storage settings and change only the test ports
+        # and the operator socket needed to look up our player.
+        starter = proxy.path.read_text()
+        source = starter.replace("127.0.0.1:25565", f"127.0.0.1:{proxy.front}")
+        source = source.replace("127.0.0.1:25566", f"127.0.0.1:{backend.port}")
+        source = source.replace("return {", f"return {{\n    admin = {{listen='127.0.0.1:{proxy.admin}'}},")
+        proxy.path.write_text(source)
+        proxy.check()
+        db = root / "rift.sqlite3"
+        assert not db.exists()
+        with proxy.running():
+            with closing(proxy.player("Morgan")) as player:
+                assert player.where() == "lobby"
+                # Let a short-lived SQLite reader release its shared lock
+                # while the controller is trying to commit a player edit.
+                with closing(sqlite3.connect(db, check_same_thread=False)) as reader:
+                    reader.execute("BEGIN")
+                    assert reader.execute("SELECT COUNT(*) FROM rift_state WHERE slot>=4").fetchone() == (1,)
+                    release = threading.Timer(0.08, reader.rollback)
+                    release.start()
+                    try:
+                        proxy.request("language Morgan de_DE")
+                    finally:
+                        release.join()
+        assert db.is_file()
+        with proxy.running():
+            assert proxy.request("directory Morgan")["player"]["language"] == "de_DE"
+
+        # A standalone binary can still generate and run its own starter.
+        # Losing the worker cannot silently switch an existing deployment
+        # to a fresh in-memory directory.
+        alone = root / "alone"
+        alone.mkdir()
+        proxy.binary = Path(shutil.copy2(binary, alone / binary.name))
+        assert "rift-database" in run(proxy, "check", success=False)
+        proxy.path = alone / "rift.lua"
+        assert "memory" in run(proxy, "init", success=True)
+        assert proxy.path.read_text().replace("-- database =", "database =") == starter
+        proxy.check()
+    print("ok: starter persists player history across restarts and handles standalone installation")
+
+
 def check_optional_stores(binary, root):
     base = free_range(4)
     with closing(Backend("lobby")) as backend:
@@ -383,18 +508,23 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path("./rift"))
     parser.add_argument("--postgres", action="store_true")
     parser.add_argument("--mariadb", action="store_true")
+    parser.add_argument("--directory-rows", type=int, default=4097)
     args = parser.parse_args()
+    if not 4097 <= args.directory_rows <= 4194304:
+        parser.error("--directory-rows must be 4097 to 4194304")
     if not __debug__:
         parser.error("assertions must be enabled")
     binary = args.binary.resolve()
     with TemporaryDirectory(prefix="rift-db-errors-") as work:
         check_errors(binary, Path(work))
+    with TemporaryDirectory(prefix="rift-db-init-") as work:
+        check_starter(binary, Path(work))
     with TemporaryDirectory(prefix="rift-db-optional-") as work:
         check_optional_stores(binary, Path(work))
     for backend in ("sqlite", "postgres", "mariadb"):
         if backend == "sqlite" or getattr(args, backend):
             with TemporaryDirectory(prefix="rift-db-") as work:
-                exercise(binary, Path(work), backend)
+                exercise(binary, Path(work), backend, args.directory_rows)
 
 
 if __name__ == "__main__":

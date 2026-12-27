@@ -2,7 +2,9 @@ package io.github.jotrorox.rift;
 
 import io.github.jotrorox.rift.control.RiftControl;
 import io.github.jotrorox.rift.control.RiftEvents;
+import io.github.jotrorox.rift.control.RiftPlayers;
 import io.github.jotrorox.rift.messaging.MessagingClient;
+import io.github.jotrorox.rift.network.client.NetworkClient;
 import io.github.jotrorox.rift.permissions.Change;
 import io.github.jotrorox.rift.permissions.Filter;
 import io.github.jotrorox.rift.permissions.Node;
@@ -12,6 +14,7 @@ import io.github.jotrorox.rift.permissions.PermissionException;
 import io.github.jotrorox.rift.permissions.SubjectRef;
 import io.github.jotrorox.rift.permissions.client.PermissionsClient;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -118,6 +121,10 @@ public final class ControlProbe {
         check(peers.size() == 2 && peers.stream().allMatch(p -> p.connected() && p.voter()), "proxy peers");
         var ledger = control.members().join();
         check(ledger.size() == 3 && ledger.stream().allMatch(m -> m.initialVoter() && m.voter()), "voters");
+        var state = control.votingState().join();
+        check(state.enabled() && state.leader().isPresent() && !state.changing() && state.outgoingVoters().isEmpty()
+                && state.voters().size() == ledger.size() && ledger.stream().allMatch(m -> state.voters().contains(m.id())),
+                "voting state");
         var elected = new CompletableFuture<RiftEvents.Leader>();
         try (var subscription = RiftEvents.cluster(bus, event -> {
             if (event instanceof RiftEvents.Leader leader && leader.leader().filter(target::equals).isPresent()) {
@@ -127,6 +134,42 @@ public final class ControlProbe {
             check(control.transferLeadership(target).join(), "leadership request");
             var leader = elected.get(15, TimeUnit.SECONDS);
             check(leader.term().signum() > 0 && !leader.peer().equals(target), "leadership event");
+        }
+    }
+
+    private static void directory(MessagingClient bus, RiftControl control, int slots, long session) {
+        var peers = control.peers().join();
+        var ledger = control.members().join();
+        check(peers.size() == slots - 1 && ledger.size() == slots, "incomplete cluster directory");
+        var state = control.votingState().join();
+        check(state.voters().equals(List.of(slots - 1L, (long) slots)) && state.outgoingVoters().isEmpty(),
+                "high voter IDs");
+        var peer = peers.stream().filter(p -> p.slot() == slots).findFirst().orElseThrow();
+        var member = ledger.getLast();
+        check(peer.connected() && peer.voter() && member.voter() && peer.players() == 1 && peer.id() == slots
+                && member.id() == slots && member.slot() == slots && member.name().equals(peer.name()), "highest slot");
+        var network = NetworkClient.builder().messaging(bus).fromEnvironment().build();
+        var player = network.player(session).join().orElseThrow();
+        check(player.peer().orElseThrow().equals(peer.name()) && player.connectionId() == session
+                && network.players("lobby").join().equals(List.of(player)), "remote player");
+        check(control.status().join().player("Builder").orElseThrow().equals(player), "remote status");
+        var players = new RiftPlayers(bus);
+        check(players.get(session).join().orElseThrow().equals(player)
+                && players.message(session, "java.directory").join(), "remote message");
+    }
+
+    private static void report(MessagingClient bus, long session) throws Exception {
+        var network = NetworkClient.builder().messaging(bus).fromEnvironment().build();
+        var player = network.player(session).join().orElseThrow();
+        check(player.server().equals(network.localServer()), "report owner");
+        var update = new CompletableFuture<RiftEvents.Server>();
+        try (var subscription = RiftEvents.servers(bus, update::complete).join()) {
+            var properties = Map.of("peer", player.peer().orElseThrow());
+            check(network.reportState("FULL", properties, true).join().selfDraining(), "self drain");
+            check(update.get(5, TimeUnit.SECONDS).properties().equals(properties), "server event");
+            var row = network.servers("lobby").join().getFirst();
+            check(row.properties().equals(properties) && row.selfDraining() && row.players() == 1, "server status");
+            check(!network.reportState(null, Map.of(), false).join().draining(), "clear drain");
         }
     }
 
@@ -141,7 +184,9 @@ public final class ControlProbe {
                     if (args.length > 1) plugin(bus, control);
                 }
                 case "cluster" -> cluster(bus, control, args[1]);
-                default -> throw new IllegalArgumentException("Expected managed or cluster");
+                case "directory" -> directory(bus, control, Integer.parseInt(args[1]), Long.parseLong(args[2]));
+                case "report" -> report(bus, Long.parseLong(args[1]));
+                default -> throw new IllegalArgumentException("Expected managed, cluster, directory or report");
             }
         }
     }

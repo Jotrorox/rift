@@ -1,5 +1,6 @@
 use control
 use fmt
+use history
 
 fn reserved_total() -> usize {
     var count: usize = 0
@@ -37,6 +38,7 @@ pub fn metrics(out: &mut [u8; >..]) {
         let through = AUDITED[local_allocation()]
         fmt.push(out, "rift_cluster_audit_outbox_entries {}\n", AUDIT_TAIL.max(through) - through)
         fmt.push(out, "rift_cluster_audit_outbox_ready {}\n", if AUDIT_READY { 1 } else { 0 })
+        fmt.push(out, "rift_cluster_directory_pending_rows {}\n", history.pending_projection())
         var votes: usize = 0
         var learners: usize = 0
         for id in 1..ALLOCATED + 1 {
@@ -44,7 +46,7 @@ pub fn metrics(out: &mut [u8; >..]) {
             if voter(id) { votes += 1 } else { learners += 1 }
         }
         fmt.push(out, "rift_cluster_raft_voters {}\nrift_cluster_raft_learners {}\n", votes, learners)
-        fmt.push(out, "rift_cluster_membership_slots_free {}\nrift_cluster_allocations_left {}\n", free_slots(), ALLOCATION_LIMIT - LEDGER.len())
+        fmt.push(out, "rift_cluster_membership_slots_free {}\nrift_cluster_allocations_left {}\n", SLOTS - ALLOCATED, ALLOCATION_LIMIT - ALLOCATED)
     }
     fmt.push(out, "rift_cluster_connections_total {}\nrift_cluster_players_remote {}\n", connections, count())
     fmt.push(out, "rift_cluster_sent_total {}\nrift_cluster_received_total {}\n", sent, received)
@@ -63,6 +65,6 @@ pub fn metrics(out: &mut [u8; >..]) {
     }
     fmt.push(out, "rift_cluster_max_players {}\nrift_cluster_admission_slots {}\n", LIVE.max_players, SEATS)
     fmt.push(out, "rift_cluster_partitioned {}\nrift_cluster_expirations_total {}\n", if partitioned() { 1 } else { 0 }, EXPIRED)
-    fmt.push(out, "rift_cluster_claims_active {}\n", if LIVE.claims { IMAGE.seats.len() } else { 0 })
+    fmt.push(out, "rift_cluster_claims_active {}\n", if LIVE.claims { seat_count() } else { 0 })
     fmt.push(out, "rift_cluster_queue_waiting {}\nrift_cluster_queue_reserved {}\n", waiting_total(), reserved_total())
 }

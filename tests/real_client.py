@@ -21,7 +21,7 @@ Stdlib only; requires Python 3.11+ and the matching Java runtime
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json

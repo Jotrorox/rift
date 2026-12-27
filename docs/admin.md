@@ -154,7 +154,7 @@ An explicit list grants only its entries. Use `{ "read" }` for observation.
 | `perms` | `perms registered`, `perms backends`, `perms sync` | List registered nodes and clients or request a fresh snapshot on connected backends |
 | `perms` | `perms bulk [SUBJECTS] [FILTERS] ACTION [--dry-run]` | Preview or apply a [bulk permission edit](permissions.md#bulk-edits) to `users`, `groups` or `all` |
 | `bus` | `bus`, `bus subscriptions`, `bus streams`, `bus publish SUBJECT PAYLOAD` | Inspect the message bus and publish messages |
-| `cluster` | `cluster`, `cluster members`, `cluster players`, `cluster state`, `cluster COMMAND` | Inspect peers and [manage membership and shared state](clustering.md#inspect-and-operate) |
+| `cluster` | `cluster`, `cluster members`, `cluster players [OFFSET [LIMIT]]`, `cluster state`, `cluster COMMAND` | Inspect peers and [manage membership and shared state](clustering.md#inspect-and-operate) |
 | `cluster` | `cluster backup FILE` | Write a [portable cluster backup](clustering.md#portable-backups) to a new file on this proxy host |
 | `reload` | `reload` | Validate and load the configuration and Lua plugins from disk |
 | `config` | `config`, `history`, `config validate FILE`, `config save FILE CURRENT_REVISION`, `config rollback REVISION CURRENT_REVISION` | Read, validate or replace the Lua configuration |

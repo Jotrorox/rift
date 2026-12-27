@@ -23,7 +23,9 @@ rift.on('login',function(player) return player.name ~= 'Blocked' end)
     autostart=false,{command()}}}}},
   server_list={{motd=part..'ple',sample={{'One','Two'}},hosts={{['play.test']={{motd='Play'}}}}}},""")
     with run(binary, root, source) as p:
-        get = lambda: p.http("/api/definitions")
+        def get():
+            return p.http("/api/definitions")
+
         initial = get()
         assert initial["revision"] == digest(source) and initial["server_list"]["motd"] == "Example", initial
         assert initial["templates"]["base"] == {"directory": "assets"}

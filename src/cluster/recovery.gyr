@@ -75,7 +75,7 @@ fn write_survivor(dir_name: &[u8]) -> bool {
     var node = raft.new()
     var seed: [u8; 8] = [0; 8]
     sys.random(&mut seed)
-    let ready = disk.start_group(&mut target, &mut node, bytes.get_u64be(&seed, 0), 1).is_ok() &&
+    let ready = disk.start_group(&mut target, &mut node, bytes.get_u64be(&seed, 0), raft.member(1)).is_ok() &&
         raft.campaign(&mut node).is_ok() && raft.committed(&node) == 1 &&
         compact_snapshot(dir_name, &mut node, 1, &image) && disk.flush(&mut target, &mut node).is_ok()
     if disk.close(target).is_err() || !ready { return false }
@@ -86,23 +86,18 @@ fn write_survivor(dir_name: &[u8]) -> bool {
     let ok = disk.start(&mut check, &mut restored, 1, false).is_ok() && raft.committed(&restored) == 1
     if disk.close(check).is_err() || !ok { return false }
     let snap = match raft.snapshot(&restored) { Some(s) => s, None => return false }
-    snap.config.voters == 1 && snap.config.outgoing == 0 && equal_snapshot(dir_name, snap.data, &image)
+    raft.equal(snap.config.voters, raft.member(1)) && !raft.any(snap.config.outgoing) && equal_snapshot(dir_name, snap.data, &image)
 }
 
 fn publish_survivor(dest: &[u8], group: &[u8], portable: bool) -> bool {
     NEXT.group.clear()
     NEXT.group.extend(group)
     NEXT.members.clear()
-    NEXT.bound = 1
-    NEXT.birth.clear()
-    NEXT.birth.push(NEXT.name)
-    NEXT.seeded = false
-    NEXT.birth_witnesses = 0
     NEXT.founders = 1
     NEXT.id = 1
-    NEXT.voters = 1
-    NEXT.witnesses = 0
-    NEXT.omitted = 0
+    NEXT.voters = raft.member(1)
+    NEXT.witnesses = raft.EMPTY_MEMBERS
+    NEXT.omitted = raft.EMPTY_MEMBERS
     roster()
     LIVE = NEXT
     initial_membership()

@@ -38,6 +38,9 @@ and a separate data directory. Keep a copy of existing worlds and state.
   download game software and [mirror backups to S3](docs/backups.md#mirror-snapshots-to-s3).
 - The optional [database worker](docs/database.md) supports SQLite,
   PostgreSQL and MariaDB, with standby takeover and transactional copies.
+  When the worker is installed, `rift init` enables SQLite to preserve
+  player history and languages. The directory retains the 4,194,304 most
+  recent accounts. Address recording can be disabled independently.
 - [Lua services](docs/host-services.md) include persistent storage, outbound
   HTTP and leader jobs. [Remote decisions](docs/remote-decisions.md) cover
   login, initial routing, transfers and kicks.

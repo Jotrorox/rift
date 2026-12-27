@@ -8,6 +8,7 @@ use lua.HostValue
 use os.env
 use os.path
 use os.socket
+use players
 use str
 use str.utf8
 
@@ -410,7 +411,7 @@ fn add_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostValue
         g.spare = count(m, scaling, "spare_instances", 0, 0, g.slots)?
         g.capacity = number(lua.get_field(m, scaling, "capacity_per_instance")?, 1, 100000, "capacity_per_instance")?
         g.percent = count(m, scaling, "target_occupancy_percent", 80, 1, 100)?
-        g.queue_threshold = count(m, scaling, "queue_threshold", 1, 1, 65535)?
+        g.queue_threshold = count(m, scaling, "queue_threshold", 1, 1, config.CLUSTER_MEMBERS * players.MAX)?
         g.cooldown_ms = count(m, scaling, "cooldown_ms", 5000, 1, DAY)?
         g.initial = desired(g, 0)
     } else {
@@ -547,7 +548,7 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     for i in 0..MAX {
         if NEXT[i].name.len() > 0 || NEXT[i].group.slots != 0 || NEXT[i].place.owner.len() > 0 { NEXT[i] = NONE }
     }
-    STAGED_ENDPOINTS = [NO_ENDPOINTS; MAX]
+    reset_endpoints()
     read_exports(m, t)?
     let templates = lua.get_field(m, t, "templates")?
     read_inventory(m, t, templates)?

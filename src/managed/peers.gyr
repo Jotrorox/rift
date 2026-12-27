@@ -38,7 +38,7 @@ const LOCAL: Delegation = Delegation {
     active: false, control: false, granted: false, paused: false, others: NO_DEMAND, waiting: 0, op: IDLE_OP, usage: UNBOUNDED, dev: false,
 }
 static var REMOTE: [Delegation; MAX] = [LOCAL; MAX]
-static var CHANGES: [u64; MAX] = [0; MAX]
+static var CHANGES: [u64; bus.PEERS] = [0; bus.PEERS]
 static var WAIT_MS: u64 = 0
 static var NEXT_EXPORT: [bool; MAX] = [false; MAX]
 static var EXPORTED: [bool; MAX] = [false; MAX]

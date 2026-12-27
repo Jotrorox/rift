@@ -142,9 +142,9 @@ pub fn commit() {
         return
     }
     EXPORTED = NEXT_EXPORT
-    ENDPOINTS = STAGED_ENDPOINTS
     for i in 0..config.NBACKENDS {
         if NEXT[i].name.len() == 0 && NEXT[i].group.slots == 0 && NEXT[i].place.owner.len() == 0 { continue }
+        commit_endpoints(i)
         LIVE[i] = NEXT[i]
         if !owns(i) { continue }
         let g = LIVE[i].group

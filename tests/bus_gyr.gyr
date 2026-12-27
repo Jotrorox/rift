@@ -2,6 +2,7 @@
 // drives the TLS handshake, framed operations, grants and disk checkpoints.
 use bus
 use bytes
+use fmt
 use lua
 use mem
 use str
@@ -172,5 +173,51 @@ fn bus_federation_refresh_preserves_round_robin_and_rejects_duplicate_ids() {
     }
     bus.offline(0)
     bus.forget(0)
+    let _ = mem.release(wire)
+}
+
+#[test]
+fn bus_federation_uses_every_route_and_subscription_slot() {
+    assert(bus.PEERS == 254)
+    assert(broker_settings("return {messaging={subscription_capacity=128}}"))
+    bus.commit()
+    var packet: [u8; >..<] = []
+    for peer in 0..bus.PEERS {
+        packet.clear()
+        for slot in 0..256 {
+            var id: [u8; 8] = [0; 8]
+            bytes.set_u64be(&mut id, 0, (slot + 1) as u64)
+            packet.extend(&id)
+            bus.put_string(&mut packet, if slot == 255 { "game.>" } else { "game.all" })
+            let group = fmt.text(n = 24, "peer{}.slot{}", peer, slot)
+            bus.put_string(&mut packet, group.bytes())
+        }
+        assert(bus.install(peer, &packet).is_ok())
+        bus.online(peer, 0)
+    }
+    assert(bus.install(bus.PEERS, &packet).is_err())
+
+    // All 65,024 queue groups must fit in one selection. Only the first
+    // 128 deliveries fit on each output queue, sharing one stored payload.
+    assert(bus.publish("game.all", "full", "") == 128 * bus.PEERS)
+    for peer in 0..bus.PEERS {
+        bus.offline(peer)
+        bus.online(peer, 0)
+    }
+    // The highest subscription slot is independently addressable after
+    // clearing those queues, even on the final route.
+    assert(bus.publish("game.last", "last", "") == bus.PEERS)
+    var wire = mem.empty<u8>()
+    for peer in 0..bus.PEERS {
+        mem.clear(&mut wire)
+        assert(bus.outgoing(peer, &mut wire))
+        var recipient: [u8; ..8] = []
+        recipient.extend(&mem.values(&wire)[0..8])
+        assert(bytes.get_u64be(&recipient, 0) == 256)
+        assert(!bus.outgoing(peer, &mut wire))
+        assert(bus.install(peer, "").is_ok())
+    }
+    assert(bus.publish("game.all", "gone", "") == 0)
+    for peer in 0..bus.PEERS { bus.offline(peer) }
     let _ = mem.release(wire)
 }

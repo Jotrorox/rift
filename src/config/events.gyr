@@ -4,7 +4,10 @@
 use exec.event
 
 pub const PLAYER_SUBJECT: &[u8] = "rift.events.players"
-pub struct Notice { pub script: bool, pub audience: u64, pub subject: [u8; ..128], pub payload: [u8; ..4096] }
+// A complete membership change can include 255 distinct 64-byte names,
+// the quotes and comma for each name, and the JSON object around them.
+pub const NOTICE_LIMIT: usize = 20 * 1024
+pub struct Notice { pub script: bool, pub audience: u64, pub subject: [u8; ..128], pub payload: [u8; ..NOTICE_LIMIT] }
 const CAPACITY: usize = 128
 static var NOTICES: [Notice; CAPACITY] = [Notice { script: false, audience: 0, subject: [], payload: [] }; CAPACITY]
 static var HEAD: usize = 0
@@ -35,7 +38,7 @@ pub fn player_event(body: &[u8]) { local_event(PLAYER_SUBJECT, body) }
 
 pub fn local_event(subject: &[u8], body: &[u8]) {
     if !observing() { return }
-    if USED == CAPACITY || subject.len() > 128 || body.len() > 4096 { EVENT_DROPS += 1; return }
+    if USED == CAPACITY || subject.len() > 128 || body.len() > NOTICE_LIMIT { EVENT_DROPS += 1; return }
     let notice = &mut NOTICES[(HEAD + USED) % CAPACITY]
     notice.script = SCRIPT_OBSERVER
     notice.audience = AUDIENCE

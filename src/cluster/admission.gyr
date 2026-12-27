@@ -4,6 +4,7 @@
 use bus
 use bytes
 use config
+use mem
 use players
 
 const OWNERS: usize = bus.PEERS + 2
@@ -15,86 +16,127 @@ const HEADER: usize = 18
 const ITEM: usize = 49
 const BATCH_MAX: usize = HEADER + BATCH * ITEM
 
-// Backend IDs on this wire are one-based. Zero means no backend.
+// A seat number is stable across inserts, queue changes and owner resets.
+// One page holds 256 consecutive slots on one proxy. Only pages with a
+// live seat are mapped. One-based u32 links cover all 255 * 16384 slots.
+const PAGE: usize = 256
+const PAGES: usize = SEATS / PAGE
 struct Seat {
-    owner: u8, slot: u16, id: u64,
-    active: u16, pending: u16, ticket: u16, priority: i32, order: u64, identity: Identity,
+    id: u64, order: u64, identity: Identity, priority: i32,
+    name_next: u32, uuid_next: u32,
+    parent: u32, left: u32, right: u32, size: u32, height: u8,
+    owner: u8, slot: u16, active: u16, pending: u16, ticket: u16,
 }
-const VACANT: Seat = Seat { owner: 0, slot: 0, id: 0, active: 0, pending: 0, ticket: 0, priority: 0, order: 0, identity: UNCLAIMED }
-static var INDEX: [[u32; players.MAX]; OWNERS] = [[0; players.MAX]; OWNERS]
+const VACANT: Seat = Seat { owner: 0, slot: 0, id: 0, active: 0, pending: 0, ticket: 0, priority: 0, order: 0,
+    identity: UNCLAIMED, name_next: 0, uuid_next: 0, parent: 0, left: 0, right: 0, size: 0, height: 0 }
+static var SEAT_PAGES: Option<mem.Rows<Seat>> = None
+static var PAGE_USE: [u16; PAGES] = [0; PAGES]
+static var OWNER_USE: [u16; OWNERS] = [0; OWNERS]
+static var USED_SEATS: usize = 0
 static var OCCUPIED: [usize; TARGETS] = [0; TARGETS]
 static var WAITING: [usize; TARGETS] = [0; TARGETS]
 static var HEAD: [usize; TARGETS] = [0; TARGETS]
+static var ROOTS: [u32; TARGETS] = [0; TARGETS]
 static var EPOCHS: [u64; OWNERS] = [0; OWNERS]
 static var BATCHES: [u64; OWNERS] = [0; OWNERS]
 static var ORDER: u64 = 0
 
-fn ahead(a: &Seat, b: &Seat) -> bool {
-    if (a.pending != 0) != (b.pending != 0) { return a.pending != 0 }
-    a.priority > b.priority || (a.priority == b.priority && a.order < b.order)
+fn seat_count() -> usize { USED_SEATS }
+fn owner_has_seats(owner: usize) -> bool { owner < OWNERS && OWNER_USE[owner] != 0 }
+fn seat_number(owner: usize, slot: usize) -> usize { (owner - 1) * players.MAX + slot }
+
+// Executor-local operations copy a single fixed-size record. A mapped
+// view never survives a call that can grow or release the directory.
+fn take_pages() -> mem.Rows<Seat> {
+    let owned = SEAT_PAGES
+    SEAT_PAGES = None
+    match owned { Some(rows) => rows, None => mem.rows<Seat>() }
 }
 
-fn elect_head(group: usize) {
-    HEAD[group] = 0
-    if WAITING[group] == 0 { return }
-    for i in 0..IMAGE.seats.len() {
-        let s = &IMAGE.seats[i]
-        if s.ticket as usize != group { continue }
-        if HEAD[group] == 0 || ahead(s, &IMAGE.seats[HEAD[group] - 1]) { HEAD[group] = i + 1 }
+fn seat_at(i: usize) -> Seat {
+    if i >= SEATS || PAGE_USE[i / PAGE] == 0 { return VACANT }
+    let rows = take_pages()
+    let s = mem.row(&rows, i / PAGE)[i % PAGE]
+    SEAT_PAGES = Some(rows)
+    s
+}
+
+fn write_seat(i: usize, s: Seat) {
+    var rows = take_pages()
+    var page = mem.empty<Seat>()
+    mem.swap_row(&mut rows, i / PAGE, &mut page)
+    mem.values_mut(&mut page)[i % PAGE] = s
+    mem.swap_row(&mut rows, i / PAGE, &mut page)
+    let _ = mem.release(page)
+    SEAT_PAGES = Some(rows)
+}
+
+fn map_page(rows: &mut mem.Rows<Seat>, k: usize) -> bool {
+    while mem.count(rows) <= k {
+        if mem.add_row(rows).is_err() { return false }
     }
+    if mem.row(rows, k).len() > 0 { return true }
+    var page = match mem.buffer<Seat>(PAGE) { Ok(b) => b, Err(_) => return false }
+    for _ in 0..PAGE {
+        if mem.try_push(&mut page, VACANT).is_err() { let _ = mem.release(page); return false }
+    }
+    mem.swap_row(rows, k, &mut page)
+    let _ = mem.release(page)
+    true
 }
 
-fn remove_seat(i: usize, repair_head: bool) {
-    let old = IMAGE.seats[i]
-    erase_claim(i)
-    if i + 1 < IMAGE.seats.len() { erase_claim(IMAGE.seats.len() - 1) }
+fn free_page(k: usize) {
+    var rows = take_pages()
+    if k < mem.count(&rows) {
+        var old = mem.empty<Seat>()
+        mem.swap_row(&mut rows, k, &mut old)
+        let _ = mem.release(old)
+    }
+    SEAT_PAGES = Some(rows)
+}
+
+fn remove_seat(i: usize, old: &Seat) {
+    erase_claim(i, old)
+    if old.ticket != 0 { remove_ticket(i, old) }
     if old.active != 0 { OCCUPIED[old.active as usize] -= 1 }
     if old.pending != 0 { OCCUPIED[old.pending as usize] -= 1 }
-    let group = old.ticket as usize
-    if group != 0 { WAITING[group] -= 1 }
-    INDEX[old.owner as usize][old.slot as usize] = 0
-    let last = IMAGE.seats.pop().unwrap()
-    if i < IMAGE.seats.len() {
-        IMAGE.seats[i] = last
-        insert_claim(i)
-        INDEX[last.owner as usize][last.slot as usize] = (i + 1) as u32
-        if last.ticket != 0 && HEAD[last.ticket as usize] == IMAGE.seats.len() + 1 { HEAD[last.ticket as usize] = i + 1 }
-    }
-    if repair_head && group != 0 && HEAD[group] == i + 1 { elect_head(group) }
+    write_seat(i, VACANT)
+    PAGE_USE[i / PAGE] -= 1
+    OWNER_USE[old.owner as usize] -= 1
+    USED_SEATS -= 1
 }
 
-fn consider_ticket(i: usize) {
-    let s = &IMAGE.seats[i]
-    let group = s.ticket as usize
-    if group != 0 && (HEAD[group] == 0 || ahead(s, &IMAGE.seats[HEAD[group] - 1])) {
-        HEAD[group] = i + 1
+fn add_seat(s: Seat) -> bool {
+    let i = seat_number(s.owner as usize, s.slot as usize)
+    if PAGE_USE[i / PAGE] == 0 {
+        var rows = take_pages()
+        let mapped = map_page(&mut rows, i / PAGE)
+        SEAT_PAGES = Some(rows)
+        if !mapped { return false }
     }
-}
-
-fn add_seat(s: Seat) {
-    IMAGE.seats.push(s)
-    insert_claim(IMAGE.seats.len() - 1)
-    INDEX[s.owner as usize][s.slot as usize] = IMAGE.seats.len() as u32
+    var entry = s
+    if LIVE.claims { insert_claim(i, &mut entry) }
     if s.active != 0 { OCCUPIED[s.active as usize] += 1 }
     if s.pending != 0 { OCCUPIED[s.pending as usize] += 1 }
-    if s.ticket != 0 {
-        let group = s.ticket as usize
-        WAITING[group] += 1
-        consider_ticket(IMAGE.seats.len() - 1)
-    }
+    PAGE_USE[i / PAGE] += 1
+    OWNER_USE[s.owner as usize] += 1
+    USED_SEATS += 1
+    if s.ticket != 0 { insert_ticket(i, entry) } else { write_seat(i, entry) }
+    true
 }
 
 fn begin_owner(owner: usize, epoch: u64) {
-    let before = IMAGE.seats.len()
-    var i: usize = 0
-    while i < IMAGE.seats.len() {
-        if IMAGE.seats[i].owner as usize == owner { remove_seat(i, false) } else { i += 1 }
-    }
-    if IMAGE.seats.len() != before && LIVE.queues {
-        // A failed peer can own thousands of successive tickets. Rebuild
-        // all queue heads once instead of rescanning for each lost head.
-        HEAD = [0; TARGETS]
-        for j in 0..IMAGE.seats.len() { consider_ticket(j) }
+    if owner_has_seats(owner) {
+        let start = seat_number(owner, 0) / PAGE
+        for k in start..start + players.MAX / PAGE {
+            if PAGE_USE[k] == 0 { continue }
+            for j in 0..PAGE {
+                let i = k * PAGE + j
+                let s = seat_at(i)
+                if s.id != 0 { remove_seat(i, &s) }
+            }
+            free_page(k)
+        }
     }
     owner_changed(owner)
     EPOCHS[owner] = epoch
@@ -121,7 +163,7 @@ fn valid_batch(owner: usize, data: &[u8]) -> bool {
     true
 }
 
-fn apply_seat(owner: usize, data: &[u8]) {
+fn change_seat(owner: usize, data: &[u8], index: usize) -> bool {
     var s = VACANT
     s.owner = owner as u8
     s.slot = bytes.get_u16be(data, 0)
@@ -132,23 +174,22 @@ fn apply_seat(owner: usize, data: &[u8]) {
     let active = bytes.get_u16be(data, 10)
     let target = bytes.get_u16be(data, 12) as usize
     let ticket = bytes.get_u16be(data, 14) as usize
-    let index = INDEX[owner][s.slot as usize] as usize
+    let current = seat_at(index)
     var prev = VACANT
     var turn = true
     if target != 0 {
         let head = HEAD[LIVE.groups[target - 1] as usize]
-        turn = head == 0 || (head == index && IMAGE.seats[head - 1].id == s.id)
+        turn = head == 0 || (head == index + 1 && current.id == s.id)
     }
-    if index != 0 {
-        if IMAGE.seats[index - 1].id == s.id { prev = IMAGE.seats[index - 1] }
-        remove_seat(index - 1, true)
+    if current.id != 0 {
+        if current.id == s.id { prev = current }
+        remove_seat(index, &current)
     }
-    if IMAGE.seats.len() == SEATS { return }
     if LIVE.claims {
-        if s.identity.name[0] == 0 { return }
+        if s.identity.name[0] == 0 { return true }
         if !identical(&prev.identity, &s.identity) {
-            if duplicate(&s.identity) { return }
-            if LIVE.max_players != 0 && IMAGE.seats.len() >= LIVE.max_players && data[20] & 2 == 0 { return }
+            if duplicate(&s.identity) { return true }
+            if LIVE.max_players != 0 && seat_count() >= LIVE.max_players && data[20] & 2 == 0 { return true }
         }
     }
     // Joining can promote an already granted reservation, never invent one.
@@ -167,7 +208,16 @@ fn apply_seat(owner: usize, data: &[u8]) {
             s.pending = target as u16
         }
     }
-    if LIVE.claims || s.active != 0 || s.pending != 0 || s.ticket != 0 { add_seat(s) }
+    if LIVE.claims || s.active != 0 || s.pending != 0 || s.ticket != 0 { return add_seat(s) }
+    true
+}
+
+fn apply_seat(owner: usize, data: &[u8]) -> bool {
+    let index = seat_number(owner, bytes.get_u16be(data, 0) as usize)
+    let used = PAGE_USE[index / PAGE]
+    let ok = change_seat(owner, data, index)
+    if used != 0 && PAGE_USE[index / PAGE] == 0 { free_page(index / PAGE) }
+    ok
 }
 
 fn apply_admission(data: &[u8], _index: u64) -> Result<(), bytes.Error> {
@@ -184,7 +234,7 @@ fn apply_admission(data: &[u8], _index: u64) -> Result<(), bytes.Error> {
     } else if sequence == BATCHES[owner] + 1 {
         var at = HEADER
         while at < data.len() {
-            apply_seat(owner, &data[at..at + ITEM])
+            if !apply_seat(owner, &data[at..at + ITEM]) { return Err(bytes.Error.Length) }
             at += ITEM
         }
         BATCHES[owner] = sequence
@@ -192,8 +242,8 @@ fn apply_admission(data: &[u8], _index: u64) -> Result<(), bytes.Error> {
     Ok(())
 }
 
-// Save each ticket's original order. Swapping the last seat into a hole
-// changes array order and must not change who gets the next reservation.
+// Serialize only actual seats, in owner and slot order. Tree topology and
+// hash chains are transient. The original ticket order determines rank.
 fn admission_image(buf: &mut [u8; >..]) {
     for i in 1..OWNERS {
         put_number(buf, EPOCHS[i])
@@ -201,32 +251,42 @@ fn admission_image(buf: &mut [u8; >..]) {
     }
     put_number(buf, ORDER)
     var count: [u8; 4] = [0; 4]
-    bytes.set_u32be(&mut count, 0, IMAGE.seats.len() as u32)
+    bytes.set_u32be(&mut count, 0, seat_count() as u32)
     buf.extend(&count)
-    for i in 0..IMAGE.seats.len() {
-        let s = &IMAGE.seats[i]
-        var raw: [u8; 29] = [0; 29]
-        raw[0] = s.owner
-        bytes.set_u16be(&mut raw, 1, s.slot)
-        bytes.set_u64be(&mut raw, 3, s.id)
-        bytes.set_u16be(&mut raw, 11, s.active)
-        bytes.set_u16be(&mut raw, 13, s.pending)
-        bytes.set_u16be(&mut raw, 15, s.ticket)
-        bytes.set_i32be(&mut raw, 17, s.priority)
-        bytes.set_u64be(&mut raw, 21, s.order)
-        buf.extend(&raw)
-        if LIVE.claims {
-            buf.extend(&s.identity.name)
-            buf.extend(&s.identity.uuid)
+    let rows = take_pages()
+    for k in 0..mem.count(&rows) {
+        if PAGE_USE[k] == 0 { continue }
+        for s in mem.row(&rows, k) {
+            if s.id != 0 { encode_seat(buf, &s) }
         }
+    }
+    SEAT_PAGES = Some(rows)
+}
+
+fn encode_seat(buf: &mut [u8; >..], s: &Seat) {
+    var raw: [u8; 29] = [0; 29]
+    raw[0] = s.owner
+    bytes.set_u16be(&mut raw, 1, s.slot)
+    bytes.set_u64be(&mut raw, 3, s.id)
+    bytes.set_u16be(&mut raw, 11, s.active)
+    bytes.set_u16be(&mut raw, 13, s.pending)
+    bytes.set_u16be(&mut raw, 15, s.ticket)
+    bytes.set_i32be(&mut raw, 17, s.priority)
+    bytes.set_u64be(&mut raw, 21, s.order)
+    buf.extend(&raw)
+    if LIVE.claims {
+        buf.extend(&s.identity.name)
+        buf.extend(&s.identity.uuid)
     }
 }
 
 fn restore_admission(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
-    IMAGE.seats.clear()
-    NAMES = EMPTY_CLAIMS
-    UUIDS = EMPTY_CLAIMS
-    INDEX = [[0; players.MAX]; OWNERS]
+    reset_claims()
+    let _ = mem.release_rows(take_pages())
+    USED_SEATS = 0
+    PAGE_USE = [0; PAGES]
+    OWNER_USE = [0; OWNERS]
+    ROOTS = [0; TARGETS]
     OCCUPIED = [0; TARGETS]
     WAITING = [0; TARGETS]
     HEAD = [0; TARGETS]
@@ -258,10 +318,13 @@ fn restore_admission(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
         }
         let owner = s.owner as usize
         if !allocated(owner) || witness(owner) || EPOCHS[owner] == 0 || s.slot as usize >= players.MAX ||
-            s.id == 0 || INDEX[owner][s.slot as usize] != 0 || !valid_target(s.active) || !valid_target(s.pending) ||
+            s.id == 0 || seat_at(seat_number(owner, s.slot as usize)).id != 0 || !valid_target(s.active) || !valid_target(s.pending) ||
             !valid_target(s.ticket) || s.order > ORDER || (s.ticket == 0) != (s.order == 0) ||
             (!LIVE.claims && s.active == 0 && s.pending == 0 && s.ticket == 0) { return Err(bytes.Error.Tag) }
-        add_seat(s)
+        if s.ticket != 0 && (LIVE.groups[s.ticket as usize - 1] != s.ticket || WAITING[s.ticket as usize] >= LIVE.queue_limit) {
+            return Err(bytes.Error.Tag)
+        }
+        if !add_seat(s) { return Err(bytes.Error.Length) }
     }
     Ok(())
 }

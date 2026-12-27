@@ -18,6 +18,9 @@ const DEPLOY: u8 = 6
 const HISTORY: usize = 64
 const PROPOSAL_BYTES: usize = config.MAX_SOURCE + 17
 const PROBE_WINDOW: u64 = 4000000
+// Every probe owns a complete source in the bus queue until the route
+// sends it. Keep room for votes and other traffic even at MAX_SOURCE.
+const PARALLEL_PROBES: usize = 16
 const COMMIT_WINDOW: u64 = 8000000
 // Only the consensus task advances deployed. The configuration worker
 // supplies the validated startup and candidate sources.
@@ -42,7 +45,7 @@ static var ADOPTING: bool = false
 static var CONFLICT: bool = false
 static var CANDIDATE_TERM: u64 = 0
 static var CANDIDATE_BASE: u64 = 0
-static var CANDIDATE_APPROVALS: u32 = 0
+static var CANDIDATE_APPROVALS: raft.Members = raft.EMPTY_MEMBERS
 static var CANDIDATE_KEY: [u8; TICKET_SIZE] = [0; TICKET_SIZE]
 static var SUBMITTED: u64 = 0
 
@@ -206,7 +209,7 @@ fn apply_deployment(data: &[u8], index: u64) -> Result<(), bytes.Error> {
     Ok(())
 }
 
-fn stage_deployment(base: u64, source: &[u8], ticket: &[u8], approvals: u32) -> bool {
+fn stage_deployment(base: u64, source: &[u8], ticket: &[u8], approvals: raft.Members) -> bool {
     if !LIVE.configuration || REVISION != base || LEADER != LIVE.id || !recent_quorum() ||
         SUBMITTED != 0 || SOURCES.candidate.len() != 0 || source.len() == 0 ||
         source.len() > config.MAX_SOURCE || !utf8.valid(source) { return false }
@@ -234,7 +237,7 @@ fn submit_deployment(node: &mut raft.Node) {
         SUBMITTED = 0
     }
     if REVISION == 0 && SOURCES.initial.len() > 0 && LEADER == LIVE.id && SUBMITTED == 0 {
-        let _ = stage_deployment(0, &SOURCES.initial, "", 0)
+        let _ = stage_deployment(0, &SOURCES.initial, "", raft.EMPTY_MEMBERS)
     }
     if SOURCES.candidate.len() == 0 { return }
     if LIVE.id == raft.leader(node) && CANDIDATE_TERM == raft.term(node) &&
@@ -274,24 +277,23 @@ static var PROBE: [u8; TICKET_SIZE] = [0; TICKET_SIZE]
 static var PROBE_OWNER: usize = 0
 static var TICKET: [u8; TICKET_SIZE] = [0; TICKET_SIZE]
 static var RESPONSES: [u8; bus.PEERS] = [0; bus.PEERS]
-static var REQUIRED: u32 = 0
+static var REQUIRED: raft.Members = raft.EMPTY_MEMBERS
 static var DECLINED: bool = false
 
 // Two followers can both be serving through the leader while their own
 // link is still starting. Include the serving peers visible to each
 // validator, independently of the submitter's local connections.
-fn validators() -> u32 {
-    var mask: u32 = if is_witness() { 0 } else { raft.member(LIVE.id) }
+fn validators() -> raft.Members {
+    var mask = if is_witness() { raft.EMPTY_MEMBERS } else { raft.member(LIVE.id) }
     for i in 0..LIVE.members.len() {
         let id = LIVE.members[i].id
-        if allocated(id) && !witness(id) && LINKS[i].inbound && LINKS[i].outbound { mask |= raft.member(id) }
+        if allocated(id) && !witness(id) && LINKS[i].inbound && LINKS[i].outbound { mask = raft.add(mask, id) }
     }
     mask
 }
 
-fn covers_validators(approvals: u32) -> bool {
-    let active = validators()
-    active & approvals == active
+fn covers_validators(approvals: raft.Members) -> bool {
+    raft.subset(validators(), approvals)
 }
 
 fn decline(ticket: &[u8]) -> bool {
@@ -303,10 +305,10 @@ fn decline(ticket: &[u8]) -> bool {
 }
 
 fn send_vote(peer: usize, ticket: &[u8], accept: bool) -> bool {
-    var result: [u8; 6] = [0; 6]
-    result[0] = if accept { 1 } else { 0 }
-    result[1] = LIVE.id as u8
-    bytes.set_u32be(&mut result, 2, validators())
+    var result: [u8; ..2 + raft.MEMBERS_BYTES] = []
+    result.push(if accept { 1 } else { 0 })
+    result.push(LIVE.id as u8)
+    result.extend(&raft.encode_members(validators()))
     bus.send_action(peer, "config.vote", ticket, &result)
 }
 
@@ -316,7 +318,8 @@ pub fn validated_probe(ok: bool) {
 }
 
 fn receive_vote(sender: usize, ticket: &[u8], data: &[u8]) -> bool {
-    if data.len() != 6 { return false }
+    if data.len() != 2 + raft.MEMBERS_BYTES || data[0] > 1 { return false }
+    let votes = match raft.decode_members(&data[2..data.len()]) { Some(v) => v, None => return false }
     let origin = ticket[24] as usize
     let id = data[1] as usize
     if !allocated(id) || witness(id) || id == origin { return false }
@@ -329,7 +332,7 @@ fn receive_vote(sender: usize, ticket: &[u8], data: &[u8]) -> bool {
     let peer = route_index(id)
     if !equal_bytes(ticket, &TICKET) || RESPONSES[peer] != 1 { return false }
     RESPONSES[peer] = if data[0] == 1 { 2 } else { 3 }
-    REQUIRED |= bytes.get_u32be(data, 2)
+    REQUIRED = raft.combine(REQUIRED, votes)
     true
 }
 
@@ -353,8 +356,9 @@ fn deployment_action(peer: usize, verb: &[u8], key: &[u8], data: &[u8]) -> bool 
     if equal_bytes(verb, "config.vote") { return receive_vote(sender, ticket, data) }
     if equal_bytes(verb, "config.declined") { return sender == LEADER && origin == LIVE.id && decline(ticket) }
     if equal_bytes(verb, "config.commit") {
-        if key.len() != TICKET_SIZE + 4 || sender != origin || !active_leader() { return false }
-        return stage_deployment(base, data, ticket, bytes.get_u32be(key, TICKET_SIZE)) || decline(ticket)
+        if key.len() != TICKET_SIZE + raft.MEMBERS_BYTES || sender != origin || !active_leader() { return false }
+        let approvals = match raft.decode_members(&key[TICKET_SIZE..key.len()]) { Some(v) => v, None => return false }
+        return stage_deployment(base, data, ticket, approvals) || decline(ticket)
     }
     if equal_bytes(verb, "config.relay") {
         if key.len() != TICKET_SIZE + 1 || sender != origin || !active_leader() { return false }
@@ -395,37 +399,46 @@ pub async fn deploy() -> bool {
     bytes.set_u64be(&mut TICKET, 16, term)
     TICKET[24] = LIVE.id as u8
     RESPONSES = [0; bus.PEERS]
-    REQUIRED = 0
+    REQUIRED = raft.EMPTY_MEMBERS
     DECLINED = false
     var approvals = raft.member(LIVE.id)
-    let until = clock.monotonic_us() + PROBE_WINDOW
+    // Allow one additional heartbeat interval per extra validation wave.
+    let waves = raft.count(validators()) / PARALLEL_PROBES
+    let until = clock.monotonic_us() + PROBE_WINDOW + waves as u64 * 150000
     loop {
         if base != REVISION || term != TERM || !recent_quorum() || control.DRAINING {
             return reject_deployment("The configuration or leader changed during validation.", "")
         }
-        REQUIRED |= validators()
+        REQUIRED = raft.combine(REQUIRED, validators())
+        var outstanding: usize = 0
+        for i in 0..LIVE.members.len() { if RESPONSES[i] == 1 { outstanding += 1 } }
         for i in 0..LIVE.members.len() {
-            let bit = raft.member(LIVE.members[i].id)
-            if REQUIRED & bit == 0 { continue }
+            let id = LIVE.members[i].id
+            if !raft.has(REQUIRED, id) { continue }
             if RESPONSES[i] == 0 {
+                if outstanding >= PARALLEL_PROBES { continue }
+                if !request_probe(i) {
+                    if clock.monotonic_us() >= until { return reject_deployment("Cannot validate on peer ", &LIVE.members[i].name) }
+                    continue
+                }
                 RESPONSES[i] = 1
-                if !request_probe(i) { return reject_deployment("Cannot validate on peer ", &LIVE.members[i].name) }
+                outstanding += 1
             }
             if RESPONSES[i] == 3 { return reject_deployment("Configuration rejected or busy on peer ", &LIVE.members[i].name) }
-            if RESPONSES[i] == 2 { approvals |= bit }
+            if RESPONSES[i] == 2 { approvals = raft.add(approvals, id) }
             if RESPONSES[i] == 1 && clock.monotonic_us() >= until {
                 return reject_deployment("Configuration validation timed out on peer ", &LIVE.members[i].name)
             }
         }
-        if REQUIRED & approvals == REQUIRED { break }
+        if raft.subset(REQUIRED, approvals) { break }
         if clock.monotonic_us() >= until { return reject_deployment("Membership changed during configuration validation.", "") }
         await timer.after(10.ms())
     }
     if !config.unchanged() { return reject_deployment("The local configuration file changed during validation.", "") }
     let sent = if LEADER == LIVE.id { stage_deployment(base, &config.SOURCE, &TICKET, approvals) } else {
-        var key: [u8; TICKET_SIZE + 4] = [0; TICKET_SIZE + 4]
-        for i in 0..TICKET_SIZE { key[i] = TICKET[i] }
-        bytes.set_u32be(&mut key, TICKET_SIZE, approvals)
+        var key: [u8; ..TICKET_SIZE + raft.MEMBERS_BYTES] = []
+        key.extend(&TICKET)
+        key.extend(&raft.encode_members(approvals))
         bus.send_action(route_index(LEADER), "config.commit", &key, &config.SOURCE)
     }
     if !sent { return reject_deployment("Cannot queue the configuration change.", "") }

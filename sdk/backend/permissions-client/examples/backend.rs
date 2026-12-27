@@ -106,12 +106,53 @@ async fn managed() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+async fn directory(slots: usize, session: u64) -> Result<(), Box<dyn Error>> {
+    use serde_json::{Value, json};
+
+    async fn call(bus: &Bus, subject: &str, body: Value) -> Result<Value, Box<dyn Error>> {
+        let reply = bus
+            .request(subject, serde_json::to_vec(&body)?.into(), WAIT)
+            .await?;
+        let mut result: Value = serde_json::from_slice(&reply.payload)?;
+        assert_eq!(result["ok"], true, "{subject}: {result}");
+        Ok(result["data"].take())
+    }
+
+    let bus = Bus::from_environment().await?;
+    let status = call(&bus, "rift.control.cluster", json!({})).await?;
+    assert_eq!(status["state"]["voters"], json!([slots - 1, slots]));
+    assert_eq!(status["state"]["outgoing_voters"], json!([]));
+    let peers = status["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), slots - 1);
+    let peer = peers.iter().find(|row| row["slot"] == slots).unwrap();
+    assert_eq!(peer["id"], slots);
+    assert_eq!(peer["connected"], true);
+    assert_eq!(peer["voter"], true);
+    let ledger = call(&bus, "rift.control.cluster", json!({"command": "members"})).await?;
+    assert_eq!(ledger["members"].as_array().unwrap().len(), slots);
+    assert_eq!(ledger["members"][slots - 1]["name"], peer["name"]);
+    let target = json!({"connection_id": session});
+    let player = call(&bus, "rift.network.player", target.clone()).await?;
+    assert_eq!(player["peer"], peer["name"]);
+    assert_eq!(player["connection_id"].as_u64(), Some(session));
+    assert_eq!(call(&bus, "rift.players.get", target).await?, player);
+    let message = json!({"connection_id":session, "text":"rust.directory"});
+    assert_eq!(call(&bus, "rift.players.message", message).await?, true);
+    bus.close();
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    if std::env::args().nth(1).as_deref() == Some("--managed") {
+    let mut args = std::env::args().skip(1);
+    let first = args.next().expect("player uuid or probe mode");
+    if first == "--managed" {
         return managed().await;
     }
-    let player = Uuid::parse(&std::env::args().nth(1).expect("player uuid"))?;
+    if first == "--directory" {
+        return directory(args.next().unwrap().parse()?, args.next().unwrap().parse()?).await;
+    }
+    let player = Uuid::parse(&first)?;
     messaging().await?;
 
     let mut config = Config::from_environment()?;

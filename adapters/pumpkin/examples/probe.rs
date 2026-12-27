@@ -16,6 +16,23 @@ async fn wait(condition: impl Fn() -> bool) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--directory") {
+        let player = Uuid::parse_str(&std::env::args().nth(2).expect("player uuid")).unwrap();
+        let client = Client::start(Config::load(Path::new(".")).unwrap()).unwrap();
+        wait(|| client.is_available()).await;
+        assert!(client.pre_login(player).await);
+        client.joined(player);
+        let context = ContextSet::new();
+        assert_eq!(client.check(player, "build.place", &context), Some(true));
+        assert_eq!(client.check(player, "build.delete", &context), Some(false));
+        assert_eq!(
+            client.metadata(player, &context).unwrap().prefix.as_deref(),
+            Some("[Build] ")
+        );
+        client.leave(player);
+        client.close();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--managed") {
         use rift_permissions::wire::{PermissionDefault, RegisteredPermission};
         use std::{env, io, net::TcpListener};

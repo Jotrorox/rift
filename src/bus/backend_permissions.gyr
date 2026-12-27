@@ -203,13 +203,9 @@ fn push_subject(id: &[u8]) {
         if SUBS[i].interest.id != 0 && covers(&SUBS[i].interest.filter.subject, &subject) { interested = true; break }
     }
     if !interested && CONNECTED != 0 {
-        for peer in 0..PEERS {
-            if !REMOTE[peer].online { continue }
-            for i in 0..REMOTE[peer].interests.len() {
-                if covers(&REMOTE[peer].interests[i].filter.subject, &subject) { interested = true; break }
-            }
-            if interested { break }
-        }
+        let rows = take_interests()
+        interested = remote_interested(&rows, &subject)
+        INTERESTS = Some(rows)
     }
     if !interested { return }
     var body: [u8; >..] = []

@@ -18,13 +18,81 @@ use raft
 use raft.disk
 use raft.wire
 
-// An inline image is the largest Raft payload. Larger images use a
-// manifest plus one block per call, and log entries fit in one image.
+// Keep a control frame and a complete manifest per route. Large entries
+// and inline snapshots borrow one of a bounded set of buffers until the
+// transport finishes. Idle members never allocate a full-sized mailbox.
 const FRAME: usize = INLINE_IMAGE + PAYLOAD
-struct Outbox { blocks: bool, data: [u8; FRAME], len: usize, active: bool, sent: u64, result: [u8; wire.REPLY_SIZE], answered: bool }
-struct Inbox { blocks: bool, data: [u8; ..FRAME], waiting: u32, result: [u8; wire.REPLY_SIZE], ready: bool }
-static var OUT: [Outbox; bus.PEERS] = [Outbox { blocks: false, data: [0; FRAME], len: 0, active: false, sent: 0, result: [0; wire.REPLY_SIZE], answered: false }; bus.PEERS]
-static var IN: [Inbox; bus.PEERS] = [Inbox { blocks: false, data: [], waiting: 0, result: [0; wire.REPLY_SIZE], ready: false }; bus.PEERS]
+const CONTROL_FRAME: usize = PAYLOAD + 8 + 32 * (MAX_IMAGE / BLOCK)
+const BULK_SEND: usize = 32
+const BULK_RECV: usize = 4
+struct Outbox { blocks: bool, bulk: usize, len: usize, active: bool, sent: u64, result: [u8; wire.REPLY_SIZE], answered: bool, data: [u8; CONTROL_FRAME] }
+struct Inbox { blocks: bool, bulk: usize, waiting: u32, result: [u8; wire.REPLY_SIZE], ready: bool, data: [u8; ..CONTROL_FRAME] }
+static var OUT: [Outbox; bus.PEERS] = [Outbox { blocks: false, bulk: 0, len: 0, active: false, sent: 0, result: [0; wire.REPLY_SIZE], answered: false, data: [0; CONTROL_FRAME] }; bus.PEERS]
+static var IN: [Inbox; bus.PEERS] = [Inbox { blocks: false, bulk: 0, waiting: 0, result: [0; wire.REPLY_SIZE], ready: false, data: [] }; bus.PEERS]
+static var BULK_OUT: [[u8; FRAME]; BULK_SEND] = [[0; FRAME]; BULK_SEND]
+static var BULK_IN: [[u8; ..FRAME]; BULK_RECV] = [[]; BULK_RECV]
+static var BULK_SENDING: [bool; BULK_SEND] = [false; BULK_SEND]
+static var BULK_READING: [bool; BULK_RECV] = [false; BULK_RECV]
+static var SEND_CURSOR: usize = 0
+
+// A lease is one-based. Zero leaves the per-peer control frame selected.
+fn acquire_buffer(used: &mut [bool], limit: usize) -> usize {
+    for i in 0..limit {
+        if used[i] { continue }
+        used[i] = true
+        return i + 1
+    }
+    0
+}
+
+fn release_outbound(peer: usize) {
+    let slot = &mut OUT[peer]
+    if slot.active { return }
+    if slot.bulk != 0 { BULK_SENDING[slot.bulk - 1] = false; slot.bulk = 0 }
+    slot.len = 0
+    slot.blocks = false
+}
+
+fn encode_frame(frame: &raft.Request, quorum: bool, data: &mut [u8]) -> usize {
+    data[0] = if quorum { 1 } else { 0 }
+    bytes.set_u64be(data, 1, APPLIED)
+    match wire.encode_request(frame, &mut data[9..data.len()]) {
+        Ok(n) => n + 9,
+        Err(_) => fatal("consensus frame too large"),
+    }
+}
+
+// Scan each peer at most once. Leave the Raft bit pending if a route is
+// busy, offline, or waiting its turn for a large frame. Reserving the
+// last few slots for voters keeps catching-up learners out of their way.
+fn queue_requests(node: &mut raft.Node) {
+    let members = LIVE.members.len()
+    if members == 0 || raft.role(node) == raft.Role.Follower { return }
+    let quorum = LEADER == LIVE.id && recent_quorum()
+    let start = SEND_CURSOR
+    SEND_CURSOR = (start + 1) % members
+    for offset in 0..members {
+        let i = (start + offset) % members
+        let slot = &mut OUT[i]
+        let id = LIVE.members[i].id
+        if slot.active || slot.answered || slot.len != 0 || !allocated(id) || !outbound_ready(i) { continue }
+        if let Some(frame) = raft.poll_peer(node, id) {
+            let blocks = frame.kind == raft.Kind.Snapshot && external_image(frame.data)
+            if frame.data.len() > CONTROL_FRAME - PAYLOAD {
+                if blocks { fatal("invalid snapshot manifest") }
+                let limit = if voter(id) || raft.has(LEAVING, id) { BULK_SEND } else { BULK_SEND - 8 }
+                slot.bulk = acquire_buffer(&mut BULK_SENDING, limit)
+                if slot.bulk == 0 { raft.retry_peer(node, id); continue }
+                slot.len = encode_frame(&frame, quorum, &mut BULK_OUT[slot.bulk - 1])
+                SEND_CURSOR = (i + 1) % members
+            } else {
+                slot.len = encode_frame(&frame, quorum, &mut slot.data)
+            }
+            slot.blocks = blocks
+            notify_route(i)
+        }
+    }
+}
 
 async fn send_request(peer: usize, route: &mut peers.Route) -> bool {
     let slot = &mut OUT[peer]
@@ -33,16 +101,20 @@ async fn send_request(peer: usize, route: &mut peers.Route) -> bool {
     if slot.blocks {
         let ok = await send_blocks(peer, slot, route)
         slot.active = false
-        slot.len = 0
+        release_outbound(peer)
         if !current_route(peer) { slot.answered = false; return false }
         return ok
     }
     slot.sent = clock.monotonic_us()
     let kind = peers.Kind { code: CONSENSUS, class: peers.Class.Control }
     var buf: [u8; wire.REPLY_SIZE + 1] = [0; wire.REPLY_SIZE + 1]
-    let result = await peers.call(route, kind, &slot.data[0..slot.len], &mut buf, 2.s())
+    let result = if slot.bulk == 0 {
+        await peers.call(route, kind, &slot.data[0..slot.len], &mut buf, 2.s())
+    } else {
+        await peers.call(route, kind, &BULK_OUT[slot.bulk - 1][0..slot.len], &mut buf, 2.s())
+    }
     slot.active = false
-    slot.len = 0
+    release_outbound(peer)
     if !current_route(peer) || result.unwrap_or(0) != buf.len() { return false }
     for i in 0..wire.REPLY_SIZE { slot.result[i] = buf[i + 1] }
     slot.answered = true
@@ -51,10 +123,24 @@ async fn send_request(peer: usize, route: &mut peers.Route) -> bool {
 
 async fn receive_request(peer: usize, s: &mut quic.Stream, packet: &[u8], blocks: bool) -> bool {
     let slot = &mut IN[peer]
-    if LIVE.store.len() == 0 || packet.len() < 9 || packet.len() > FRAME || slot.waiting != 0 { return false }
+    if LIVE.store.len() == 0 || packet.len() < PAYLOAD || packet.len() > FRAME || slot.waiting != 0 { return false }
+    if packet.len() <= CONTROL_FRAME {
+        slot.data.clear()
+        slot.data.extend(packet)
+    } else {
+        // Only a leader sends bulk data. A few old-term requests can
+        // overlap a new leader; backpressure them until a slot is free.
+        loop {
+            if slot.waiting != 0 || retired(LIVE.members[peer].id) { return false }
+            slot.bulk = acquire_buffer(&mut BULK_READING, BULK_RECV)
+            if slot.bulk != 0 { break }
+            await timer.after(1.ms())
+        }
+        let input = &mut BULK_IN[slot.bulk - 1]
+        input.clear()
+        input.extend(packet)
+    }
     slot.blocks = blocks
-    slot.data.clear()
-    slot.data.extend(packet)
     slot.waiting = event.me()
     while !slot.ready { await event.pending() }
     let reply = slot.result
@@ -74,6 +160,11 @@ fn flush(store: &mut disk.Store, node: &mut raft.Node) {
 }
 
 fn apply_log(node: &raft.Node) {
+    var work = Compaction { index: 0, next: 0, image: [], descriptor: [] }
+    replay_log(node, &mut work)
+}
+
+fn replay_log(node: &raft.Node, work: &mut Compaction) {
     while let Some(step) = raft.next_committed(node, APPLIED) {
         match step {
             raft.Update.Noop(i) => {
@@ -83,7 +174,11 @@ fn apply_log(node: &raft.Node) {
             raft.Update.Config(e) => { committed_roles(e.config); APPLIED = e.index; COMMITTED_TERM = e.term }
             raft.Update.Snapshot(e) => {
                 COMMITTED_TERM = e.term
-                if !restore_snapshot(&LIVE.store, e.data) { fatal("invalid state snapshot") }
+                // This new committed image supersedes the older prefix
+                // even if we were still compacting it. Reuse its buffer.
+                clear_compaction(work)
+                if !restore_snapshot(&LIVE.store, e.data, &mut work.image) { fatal("invalid state snapshot") }
+                work.image.clear()
                 APPLIED = e.index
                 committed_roles(e.config)
                 COMPACTED = e.index
@@ -141,6 +236,22 @@ fn compact_step(store: &mut disk.Store, node: &mut raft.Node, work: &mut Compact
     collect_blocks(node)
 }
 
+// A stream or a burst of shared writes may have filled the outstanding
+// log window. Keep the unsubmitted suffix in arrival order for the next
+// turn. The transition discards it if this leadership term ends.
+fn submit_requests(node: &mut raft.Node) {
+    let count = REQUESTS.len()
+    var sent: usize = 0
+    while sent < count && raft.last_index(node) - raft.committed(node) < 128 {
+        if raft.propose(node, &REQUESTS[sent]).is_err() { break }
+        sent += 1
+    }
+    if sent == 0 { return }
+    if sent == count { REQUESTS.clear(); return }
+    for i in sent..count { REQUESTS[i - sent] = REQUESTS[i] }
+    for _ in 0..sent { let _ = REQUESTS.pop() }
+}
+
 fn transition(store: &mut disk.Store, node: &mut raft.Node, work: &mut Compaction) {
     for i in 0..LIVE.members.len() {
         let remote_id = LIVE.members[i].id
@@ -152,7 +263,6 @@ fn transition(store: &mut disk.Store, node: &mut raft.Node, work: &mut Compactio
                     if raft.respond(node, reply).is_err() { fatal("inconsistent consensus response") }
                     if reply.term == raft.term(node) && reply.success && reply.kind != raft.Kind.Vote {
                         HEARD[i] = sent.sent
-                        if reply.kind == raft.Kind.Snapshot && reply.index >= NEED_IMAGE[remote_id] { NEED_IMAGE[remote_id] = 0 }
                     }
                 }
             }
@@ -160,7 +270,13 @@ fn transition(store: &mut disk.Store, node: &mut raft.Node, work: &mut Compactio
         let recv = &mut IN[i]
         if recv.waiting == 0 || recv.ready { continue }
         recv.result[0] = 0
-        handle_inbox(node, remote_id, recv)
+        if recv.bulk == 0 {
+            handle_inbox(node, remote_id, recv.blocks, &recv.data, &mut recv.result)
+        } else {
+            handle_inbox(node, remote_id, recv.blocks, &BULK_IN[recv.bulk - 1], &mut recv.result)
+            BULK_READING[recv.bulk - 1] = false
+            recv.bulk = 0
+        }
         // No reply can leave this node until its state is on disk.
         flush(store, node)
         recv.ready = true
@@ -177,13 +293,7 @@ fn transition(store: &mut disk.Store, node: &mut raft.Node, work: &mut Compactio
         submit_streams(node)
         submit_shared(node)
         if coordinated() { submit_admission(node) }
-        if REQUESTS.len() != 0 {
-            for i in 0..REQUESTS.len() {
-                if raft.last_index(node) - raft.committed(node) >= 128 { break }
-                if raft.propose(node, &REQUESTS[i]).is_err() { break }
-            }
-            REQUESTS.clear()
-        }
+        submit_requests(node)
     } else if coordinated() {
         check_owner()
         expire_waits(clock.monotonic_us())
@@ -193,7 +303,7 @@ fn transition(store: &mut disk.Store, node: &mut raft.Node, work: &mut Compactio
     LEADER = raft.leader(node)
     TERM = raft.term(node)
     let previous_image = COMPACTED
-    apply_log(node)
+    replay_log(node, work)
     if COMPACTED != previous_image { collect_blocks(node) }
     relocation_tick()
     if coordinated() { acknowledge_admission() }
@@ -205,35 +315,7 @@ fn transition(store: &mut disk.Store, node: &mut raft.Node, work: &mut Compactio
     history.project()
     script.project_store()
     compact_step(store, node, work)
-    while let Some(queued) = raft.poll(node) {
-        if !allocated(queued.target) { continue }
-        var frame = queued
-        // A previous occupant may have acknowledged the replacement
-        // itself. Do not rely on that match for the new learner.
-        if LEADER == LIVE.id && NEED_IMAGE[queued.target] != 0 {
-            if COMPACTED < NEED_IMAGE[queued.target] { continue }
-            if let Some(snap) = raft.snapshot(node) {
-                frame.kind = raft.Kind.Snapshot
-                frame.index = snap.index
-                frame.log_term = snap.term
-                frame.commit = snap.index
-                frame.entry_term = 0
-                frame.voters = snap.config.voters
-                frame.outgoing = snap.config.outgoing
-                frame.data = snap.data
-            }
-        }
-        let peer = route_index(frame.target)
-        let slot = &mut OUT[peer]
-        if slot.active || slot.answered { continue }
-        slot.blocks = frame.kind == raft.Kind.Snapshot && external_image(frame.data)
-        slot.data[0] = if recent_quorum() && LEADER == LIVE.id { 1 } else { 0 }
-        bytes.set_u64be(&mut slot.data, 1, APPLIED)
-        slot.len = match wire.encode_request(&frame, &mut slot.data[9..FRAME]) {
-            Ok(n) => n + 9,
-            Err(_) => fatal("consensus frame too large"),
-        }
-    }
+    queue_requests(node)
 }
 
 async fn consensus(listener: &mut quic.Listener) {
@@ -292,16 +374,16 @@ static var OBSERVED_AT: u64 = 0
 // send time so a delayed response cannot extend leadership indefinitely.
 const LEASE_US: u64 = 500000
 
-fn has_majority(mask: u32) -> bool {
-    if mask == 0 { return false }
+fn has_majority(mask: raft.Members) -> bool {
+    let minimum = raft.count(mask) / 2 + 1
     var votes: usize = 0
-    var required: usize = 0
-    for id in 1..SLOTS + 1 {
-        if mask & raft.member(id) == 0 { continue }
-        required += 1
-        if allocated(id) && fresh(id) { votes += 1 }
+    for id in 1..ALLOCATED + 1 {
+        if raft.has(mask, id) && allocated(id) && fresh(id) {
+            votes += 1
+            if votes == minimum { return true }
+        }
     }
-    votes > required / 2
+    false
 }
 
 fn recent_quorum() -> bool {
@@ -311,5 +393,5 @@ fn recent_quorum() -> bool {
         return link.inbound && link.outbound && OBSERVED_LEADER == LEADER && OBSERVED_TERM == TERM && OBSERVED_INDEX <= APPLIED &&
             clock.monotonic_us() - OBSERVED_AT < LEASE_US
     }
-    has_majority(VOTERS) && (LEAVING == 0 || has_majority(LEAVING))
+    has_majority(VOTERS) && (!raft.any(LEAVING) || has_majority(LEAVING))
 }

@@ -8,7 +8,7 @@ import socket
 import sys
 import time
 
-from bus_gyr import (HOST, OK, binary_argument, failure, frame, network, publish, read_frame,
+from bus_gyr import (HOST, OK, binary_argument, failure, frame, high_slot_members, network, publish, read_frame,
                      request, send_one, service, string, subscribe, unpack_message)
 from managed_gyr import free_range
 from managed_peers import membership, online, until
@@ -21,7 +21,7 @@ def game(path):
     # Out-of-band test fixture. Never put the credentials in the game tree.
     dest = Path(path) / (identity["RIFT_SERVER_NAME"] + ".identity")
     temp = dest.with_suffix(".temporary")
-    with socket.create_server((HOST, int(identity["RIFT_SERVER_PORT"]))) as server:
+    with socket.create_server((HOST, int(identity["RIFT_SERVER_PORT"]))):
         temp.write_text(json.dumps({**identity, "pid": os.getpid()}))
         temp.replace(dest)
         for message in sys.stdin:
@@ -101,8 +101,8 @@ async def automatic(node):
         failure(await request(client, "rift.control.status", b"{}"), 1)
         failure(await request(client, "rift.perms.sync", b"{}"), 1)
         failure(await send_one(client, frame(6, string("_INBOX.server.arena.>"), string(""))), 1)
-        _inbox, hold = await subscribe(client, "_INBOX.server.arena-2.>")
-        changes, events = await subscribe(observer, "rift.events.servers")
+        _inbox, _hold = await subscribe(client, "_INBOX.server.arena-2.>")
+        changes, _events = await subscribe(observer, "rift.events.servers")
         await service(client, "rift.server.state", {"server": "arena", "state": "playing"}, ok=False)
         await service(client, "rift.server.state", {"state": "Stopped"}, ok=False)
         await service(client, "rift.server.state", {"properties": {"bad key": "x"}}, ok=False)
@@ -174,23 +174,29 @@ async def kept(node):
 
 async def failover(nodes):
     owner, alternate, mismatched = nodes
+    members = high_slot_members(nodes)
     (owner.root / "shared").mkdir()
     port = free_range(1)
     addresses = ",".join(f"'{HOST}:{n.bus}'" for n in nodes[1:])
     config = owner.source(
         callback=f"managed_servers={{lobby={{directory='shared',{launch(owner)}}}}},",
-        cluster=membership(owner, nodes, "exports={'lobby'}"),
+        cluster=membership(owner, members, "exports={'lobby'}"),
         extra=f"ca='ca.pem',failover={{{addresses}}},", backend=port)
     grants = "{preset='backend',publish={'game.login'},subscribe={'game.login'}}"
 
     def settings(node, acl):
-        return node.source(cluster=membership(node, nodes, "owners={lobby='owner'}"), backend=port,
+        return node.source(cluster=membership(node, members, "owners={lobby='owner'}"), backend=port,
                            extra=f"delegated={{lobby={acl}}},")
 
     follower = settings(alternate, grants)
     owner.check(config.replace(addresses, "'localhost:0'"), False)
     owner.check(config.replace(addresses, "'example:22,another:7443'"), False)
     owner.check(config.replace(addresses, addresses + "," + addresses), False)
+    # The game's independent address list is bounded by the launch
+    # environment. This limit must never cap the owner's broker route.
+    endpoints = [f"'{HOST}:{31000 + n}'" for n in range(31)]
+    owner.check(config.replace(addresses, ",".join(endpoints[:30])), True)
+    owner.check(config.replace(addresses, ",".join(endpoints)), False)
     alternate.check(follower.replace("owners={lobby='owner'}", "owners={}"), False)
     alternate.start(follower)
     mismatched.start(settings(mismatched, grants.replace("game.login", "game.>")))
@@ -198,6 +204,8 @@ async def failover(nodes):
     first = await identity(owner, "lobby", alternates=nodes[1:])
     for node in nodes[1:]:
         online(node, "running", "lobby")
+        route = until(lambda: node.command("cluster")["peers"][-1], lambda row: row["connected"])
+        assert route["name"] == owner.name and route["slot"] == len(members), route
         node.env["INSTANCE"] = first["RIFT_BUS_TOKEN"]
     # A configured peer with broader grants must not gain access to this login.
     await refused(mismatched, first)
@@ -233,7 +241,7 @@ async def failover(nodes):
         owner.stop()
         await asyncio.wait_for(client.wait_closed(), 6)
     await refused(alternate, second)
-    print("ok: broker failover, matching grants, report relay and revocation on remote sessions")
+    print("ok: final owner slot, broker failover, matching grants, report relay and remote revocation")
 
 
 if __name__ == "__main__":

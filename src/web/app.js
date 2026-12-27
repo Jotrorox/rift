@@ -27,6 +27,8 @@
   let token = "", grants = new Set(), current = "", serial = 0, generation = 0;
   let scoped = false;
   let dirty = false, inFlight = false, activeServer = "", timer;
+  const tableSize = 80;
+  let remoteOffset = 0;
   let playerQuery = "", metricQuery = "", backupServer = "", followLogs = false, readLogs = null;
   let transitioning = false, lastResult = "", followUntil = 0;
   const menu = $("#menu");
@@ -124,7 +126,7 @@
   function facts(pairs) {
     return el("dl", "", ...pairs.map(([label, value]) => el("div", "", el("dt", "", label), el("dd", "", value))));
   }
-  function table(titles, rows, empty, present = row => row) {
+  function table(titles, rows, empty, present = row => row, page = null) {
     if (!rows.length) return el("p", "empty", empty);
     const head = el("tr", "", ...titles.map(label => el("th", "", label)));
     const body = el("tbody");
@@ -135,8 +137,8 @@
       return cell;
     }));
     // Keep a large roster or permission store out of the DOM until viewed.
-    const size = 80;
-    if (rows.length <= size) {
+    const total = page?.total ?? rows.length;
+    if (total <= tableSize) {
       body.append(...rows.map(row));
       return sheet;
     }
@@ -146,15 +148,17 @@
     range.setAttribute("aria-live", "polite");
     function show(offset) {
       start = offset;
-      const end = Math.min(start + size, rows.length);
-      body.replaceChildren(...rows.slice(start, end).map(row));
+      const visible = page ? rows : rows.slice(start, start + tableSize);
+      const end = start + visible.length;
+      body.replaceChildren(...visible.map(row));
       previous.disabled = !start;
-      next.disabled = end === rows.length;
-      range.textContent = number(start + 1) + "–" + number(end) + " of " + number(rows.length);
+      next.disabled = end >= total;
+      range.textContent = number(start + 1) + "–" + number(end) + " of " + number(total);
     }
-    previous.onclick = () => show(start - size);
-    next.onclick = () => show(start + size);
-    show(0);
+    const move = page ? page.open : show;
+    previous.onclick = () => move(start - tableSize);
+    next.onclick = () => move(start + tableSize);
+    show(page?.offset || 0);
     return el("div", "stack", group(previous, range, next), sheet);
   }
   function code(value, cls = "") {
@@ -166,7 +170,7 @@
     token = ""; grants.clear(); current = ""; dirty = false; activeServer = ""; inFlight = false;
     scoped = false;
     editors.reset();
-    playerQuery = ""; metricQuery = ""; backupServer = ""; readLogs = null;
+    playerQuery = ""; metricQuery = ""; backupServer = ""; readLogs = null; remoteOffset = 0;
     followLogs = false; transitioning = false; lastResult = ""; followUntil = 0;
     if (modal.open) modal.close();
     for (const item of [view, $("nav"), failure, notice, $("#operator"), $("#title"), $("#updated")]) item.replaceChildren();
@@ -982,7 +986,10 @@
     const data = await request("cluster");
     if (!data.enabled) return [el("p", "empty", "Clustering is disabled on this proxy.")];
     const state = data.state;
-    const remote = await command("cluster players");
+    const total = data.remote_players;
+    const offset = Math.min(remoteOffset, Math.floor(Math.max(0, total - 1) / tableSize) * tableSize);
+    const remote = total ? await command(`cluster players ${offset} ${tableSize}`) : [];
+    remoteOffset = offset;
     const sections = [facts([["This peer", data.peer], ["Role", data.role], ["Players", number(data.players)],
       ["Leader", state.leader || "—"]])];
     if (state.enabled) {
@@ -1037,7 +1044,9 @@
         number(s.owner_players ?? s.players), number(s.owner_reservations ?? s.reservations), operation(s) || "—",
       ])));
     sections.push(block("Remote players", table(["Name", "Peer", "Server", "UUID"], remote, "No remote players.",
-      p => [p.name, p.peer, p.server, el("code", "", p.uuid)])), tool("Cluster command", "cluster", "state"));
+      p => [p.name, p.peer, p.server, el("code", "", p.uuid)], {
+        offset, total, open: start => { remoteOffset = start; return render(); },
+      })), tool("Cluster command", "cluster", "state"));
     return sections;
   }
   async function directory() {

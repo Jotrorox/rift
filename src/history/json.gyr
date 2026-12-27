@@ -10,7 +10,7 @@ fn quote(out: &mut [u8; >..], s: &[u8]) {
 }
 
 pub fn write_json(i: usize, out: &mut [u8; >..]) {
-    let r = &RECORDS[i]
+    let r = record_at(i)
     fmt.push(out, "{{\"uuid\":\"{}\",\"first_seen\":{},\"last_seen\":{},\"online\":{},\"name\":",
         &auth.dashed(&r.uuid), r.first_seen, r.last_seen, online(i))
     quote(out, &r.name)

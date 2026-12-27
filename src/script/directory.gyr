@@ -9,7 +9,7 @@ const DIRECTORY_SEARCH: u32 = 51
 const SET_LANGUAGE: u32 = 52
 
 fn directory_entry(m: &mut lua.VM, i: usize) -> Result<HostValue, lua.Error> {
-    let r = &history.RECORDS[i]
+    let r = history.record_at(i)
     let t = lua.new_table(m)?
     put(m, t, "name", &r.name)?
     put(m, t, "uuid", &auth.dashed(&r.uuid))?

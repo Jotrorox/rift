@@ -246,7 +246,7 @@ async fn route(req: &http.MessageHead, service: usize, body: &mut mem.Buffer<u8>
         if name.len() == 8 { return fail(reply, 404, "Missing server name.") }
         return await backup_route(&who, "backups", &name[8..name.len()], true, reply)
     }
-    if read { return get_json(&who, name, reply) }
+    if read { return get_json(&who, name, req.query, reply) }
     if req.method == http.Post && str.eq(name, "command") {
         var line: [u8; ..MAX_LINE] = []
         line.extend(mem.values(body))
@@ -269,10 +269,10 @@ async fn route(req: &http.MessageHead, service: usize, body: &mut mem.Buffer<u8>
 
 // Closing a socket while a transmitted body is still unread can turn a
 // useful HTTP error into a reset. Bound both the bytes and the wait.
-async fn discard<T: Stream>(s: &mut T, reader: &mut http.Reader) {
-    var buf: [u8; 4096] = [0; 4096]
+async fn discard<T: Stream>(s: &mut T, reader: &mut http.Reader, limit: usize = MAX_SOURCE) {
+    var buf: [u8; 16384] = [0; 16384]
     var count: usize = 0
-    while count <= MAX_SOURCE {
+    while count < limit {
         match await http.read_body(s, reader, &mut buf) {
             Ok(0) => return,
             Ok(n) => { count += n }
@@ -339,7 +339,14 @@ async fn exchange<T: Stream>(s: &mut T, service: usize, id: usize, encrypted: bo
         let _ = await with_timeout(200.ms(), discard(s, &mut reader))
         if forbidden { fail(&mut reply, 403, "Invalid host, origin or request headers.") } else { fail(&mut reply, 413, "Unexpected request body, unsupported chunking or size limit exceeded.") }
     } else if early != 0 {
-        let _ = await with_timeout(200.ms(), discard(s, &mut reader))
+        // A valid, authenticated request can race for the final transfer
+        // slot. Drain its declared body without allocating the upload so
+        // a client still sending the file can receive the 503 response.
+        if early == 503 {
+            let _ = await with_timeout(5.s(), discard(s, &mut reader, n))
+        } else {
+            let _ = await with_timeout(200.ms(), discard(s, &mut reader))
+        }
         if early == 401 { fail(&mut reply, 401, "A valid bearer token is required.") } else if !files { fail(&mut reply, early, "Permission denied.") } else { file_failure(&mut reply, early) }
     } else if n > 0 && !(await with_timeout(timeout, receive(s, &mut reader, n, &mut body))).unwrap_or(false) {
         fail(&mut reply, 400, "Incomplete request body.")

@@ -313,7 +313,7 @@ The `event` export receives local producer notifications. Filter on the
 and `rift.events.plugins` carries plugin lifecycle changes. These callbacks
 need no subscription. Broker publications, remote deliveries and replay
 cannot inject local events. Use `message` for subscribed data. The queue
-holds 128 notices of up to 4096 payload bytes each. A slow observer may
+holds 128 notices of up to 20 KiB of payload each. A slow observer may
 miss notices. The operator inventory reports `event_drops`. Rift discards
 pending events for retired observers.
 

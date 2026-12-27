@@ -636,8 +636,8 @@ public final class MessagingClient implements AutoCloseable {
         /**
          * Use the bus connection variables in the process environment. Set {@code RIFT_BUS_ADDRESS} ({@code
          * host:port}), {@code RIFT_BUS_SERVER_NAME}, {@code RIFT_BUS_CERT} (the certificate to trust)
-         * and {@code RIFT_BUS_TOKEN}. In a cluster, {@code RIFT_BUS_ADDRESSES} lists every peer
-         * ({@code host:port} entries separated by commas) and takes the place of {@code
+         * and {@code RIFT_BUS_TOKEN}. For failover, {@code RIFT_BUS_ADDRESSES} lists the brokers
+         * to try in order ({@code host:port} entries separated by commas) and replaces {@code
          * RIFT_BUS_ADDRESS}.
          *
          * @return this builder

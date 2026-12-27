@@ -1,0 +1,52 @@
+// Only the capacity harness links this fixture into the history module.
+// Exercise all pages and check eviction after restoring the serialized image.
+use bytes
+use fmt
+use os.clock
+use str
+
+fn make_account(n: usize) -> Record {
+    var r = EMPTY
+    bytes.set_u64be(&mut r.uuid, 8, n as u64 + 1)
+    r.name.extend(fmt.text(n = 16, "Account{}", n).bytes())
+    r.stamp = n as u64 + 1
+    r.first_seen = 1
+    r.last_seen = n as u64 + 1
+    r.last_ip.extend("2001:db8:0:1:0:2:0:3")
+    r.last_server.extend("survival")
+    r
+}
+
+pub fn verify_directory() {
+    assert(CAPACITY == 4194304 && COUNT == 0)
+    let start = clock.monotonic_us()
+    for i in 0..CAPACITY { assert(observe(make_account(i))) }
+    assert(COUNT == CAPACITY && by_name("account4194303") == Some(CAPACITY - 1))
+    assert(update_language(CAPACITY - 1, "de_DE"))
+    var renamed = make_account(0)
+    renamed.name.clear()
+    renamed.name.extend("Renewed")
+    assert(observe(renamed))
+    assert(by_name("Account0").is_none() && by_name("RENEWED") == Some(0))
+    assert(search("account", 1)[0] == CAPACITY - 1)
+    let filled = clock.monotonic_us()
+    assert(search("missing", 100).len() == 0)
+    fmt.eprintln("indexed {} accounts in {} ms, prefix miss {} ms", COUNT, (filled - start) / 1000, (clock.monotonic_us() - filled) / 1000)
+    var buf: [u8; >..] = []
+    assert(buf.try_reserve(CAPACITY * 96))
+    image(&mut buf)
+    var input = bytes.reader(&buf)
+    restore_image(&mut input).unwrap()
+    assert(input.is_done() && COUNT == CAPACITY)
+    let recent = search("", 3)
+    assert(recent.len() == 3 && recent[0] == 0 && recent[1] == CAPACITY - 1 && recent[2] == CAPACITY - 2)
+    let last = record_at(CAPACITY - 1)
+    assert(str.eq(&last.language, "de_DE") && by_uuid(&last.uuid) == Some(CAPACITY - 1))
+    assert(observe(make_account(CAPACITY)))
+    assert(COUNT == CAPACITY && by_name("Account1").is_none() && by_name("Account4194304") == Some(1))
+    let old = make_account(1)
+    assert(by_uuid(&old.uuid).is_none() && by_uuid(&renamed.uuid) == Some(0))
+    assert(search("", 1)[0] == 1)
+    fmt.eprintln("restored {} directory bytes and evicted the oldest account", buf.len())
+    clear_directory()
+}

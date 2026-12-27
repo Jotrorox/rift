@@ -140,8 +140,12 @@ fn local_event_queue_is_bounded_and_never_replays_to_replacements() {
         assert(!queued.script && queued.audience == 1)
     }
     assert(config.take_notice().is_none())
-    let oversized: [u8; 4097] = [65; 4097]
-    config.player_event(&oversized)
+    let oversized: [u8; config.NOTICE_LIMIT + 1] = [65; config.NOTICE_LIMIT + 1]
+    config.local_event("rift.events.cluster", &oversized[0..config.NOTICE_LIMIT])
+    let full = config.take_notice().unwrap()
+    assert(config.NOTICE_LIMIT >= config.CLUSTER_MEMBERS * 67 + 64)
+    assert(config_equal(&full.payload, &oversized[0..config.NOTICE_LIMIT]))
+    config.local_event("rift.events.cluster", &oversized)
     assert(config.EVENT_DROPS == drops + 2 && !config.notices())
     config.observe(0, false)
     config.observe(1, false)

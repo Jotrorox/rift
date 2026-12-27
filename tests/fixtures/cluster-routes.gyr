@@ -1,0 +1,262 @@
+// A complete set of lightweight, mutually authenticated Rift neighbors.
+// The test driver creates the temporary project and private identities.
+use bytes
+use fmt
+use hal.timer
+use os
+use os.file
+use os.socket
+use os.stdio
+use quic
+use quic.peers
+use str
+
+const ALPN: [u8] = "rift-cluster/5"
+const TOKEN: [u8] = comptime io.read_bytes("token")
+const MEMBERSHIP: [u8] = comptime io.read_bytes("membership")
+const PORTS: [u8] = comptime io.read_bytes("ports")
+const TARGET: [u8] = comptime io.read_bytes("target")
+const LIMIT: usize = 8 * 1024 * 1024
+static var LARGE: [u8; LIMIT + 1] = [0; LIMIT + 1]
+static var BOUND: usize = 0
+static var CONNECTED: usize = 0
+static var JOINED: usize = 0
+static var LEFT: usize = 0
+static var TESTED: usize = 0
+static var REPLACED: usize = 0
+static var PRESSURE: bool = false
+static var HOLDING: usize = 0
+static var WAITING: usize = 0
+static var FINISHED: usize = 0
+static var RECONNECT: bool = false
+static var OVERLAP: usize = 0
+static var INTRODUCE: bool = false
+
+fn keys() -> peers.Credentials { peers.Credentials { chain: "routes.pem", key: "routes.key", ca: "ca.pem" } }
+
+fn fail(slot: usize, code: &[u8]) {
+    let _ = stdio.write_out(fmt.text(n = 128, "slot {} failed {}\n", slot, code).bytes())
+    os.exit(2)
+}
+
+// Reply to the initial interest list, player directory and presence
+// probes. The proxy also sends ordinary quic.peers keepalives.
+async fn serve(c: &quic.Connection, id: &peers.Identity) {
+    let peer = match await peers.welcome(c, id) { Ok(p) => p, Err(_) => return }
+    if !str.eq(&peer.name, "p1000") { return }
+    CONNECTED += 1
+    var buf: [u8; 4096] = [0; 4096]
+    var listed = false
+    loop {
+        if quic.poll(c).is_err() { return }
+        var st = match quic.accept_stream(c) {
+            Ok(s) => s,
+            Err(quic.Error.Again) => { await timer.after(5.ms()); continue }
+            Err(_) => return,
+        }
+        let ok = match await peers.read(&mut st, &mut buf, 3.s()) {
+            Ok(Some(m)) => {
+                if m.kind == 2 {
+                    if !listed && str.contains(&buf[2..m.end], "RoutePlayer") {
+                        listed = true
+                        JOINED += 1
+                        if JOINED == PORTS.len() / 2 { let _ = stdio.write_out("joined\n") }
+                    } else if listed && m.end == 10 {
+                        // The empty directory still has its 64-bit epoch.
+                        listed = false
+                        LEFT += 1
+                        if LEFT == PORTS.len() / 2 { let _ = stdio.write_out("left\n") }
+                    }
+                }
+                let body = if m.kind == 7 { "\x00" } else { "\x01" }
+                m.reply && (await peers.respond(&mut st, peers.OK, body, 3.s())).is_ok()
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
+        quic.close_stream(st)
+        if !ok { return }
+    }
+}
+
+async fn listener(i: usize, id: &peers.Identity) {
+    let addr = socket.SocketAddr { ip: socket.IpAddr.V4([127, 0, 0, 1]), port: bytes.get_u16be(&PORTS, 2 * i) }
+    var l = match peers.listen(addr, &keys(), &ALPN) {
+        Ok(v) => v,
+        Err(_) => { fail(i + 2, "listen"); return }
+    }
+    BOUND += 1
+    loop {
+        let c = match await quic.incoming(&mut l) {
+            Ok(v) => v,
+            Err(_) => break,
+        }
+        await serve(&c, id)
+        quic.close(c)
+    }
+    quic.close_listener(l)
+    fail(i + 2, "accept")
+}
+
+async fn dial(id: &peers.Identity, replace: bool = false) -> Option<quic.Connection> {
+    let c = match peers.connect(&TARGET, &keys(), &ALPN) { Ok(v) => v, Err(_) => return None }
+    if replace {
+        if (await quic.ready(&c)).is_err() { quic.close(c); return None }
+        OVERLAP += 1
+        let order = OVERLAP
+        // Hold the application hello until every second mTLS connection
+        // is live. Each old route must still be serving at this barrier.
+        while !INTRODUCE {
+            if quic.poll(&c).is_err() { quic.close(c); return None }
+            await timer.after(10.ms())
+        }
+        await timer.after((order as u64).ms())
+    }
+    if let Ok(p) = await peers.introduce(&c, id, peers.Class.Control) {
+        if str.eq(&p.name, "p1000") { return Some(c) }
+    }
+    quic.close(c)
+    None
+}
+
+async fn probe(c: &quic.Connection) -> bool {
+    var answer: [u8; 265] = [0; 265]
+    let msg: [u8; 16] = [0; 16]
+    (await peers.request(c, 7, &msg, &mut answer, 3.s())).unwrap_or(0) == 2 && answer[1] == 0
+}
+
+// Fill sixteen nonvoter bulk reservations. Delay FIN until sixteen more
+// slots are concurrently submitting large requests on their own sockets.
+async fn hold(c: &quic.Connection, st: &mut quic.Stream) -> bool {
+    let header: [u8; 2] = [2, 1]
+    if quic.write(st, &header).unwrap_or(0) != 2 { return false }
+    var at: usize = 0
+    while at < 131072 {
+        match quic.write(st, &LARGE[at..131072]) {
+            Ok(n) => { at += n }
+            Err(quic.Error.Again) => {
+                if quic.poll(c).is_err() { return false }
+                await timer.after(1.ms())
+            }
+            Err(_) => return false,
+        }
+    }
+    HOLDING += 1
+    while WAITING < 16 {
+        if quic.poll(c).is_err() { return false }
+        await timer.after(2.ms())
+    }
+    await timer.after(100.ms())
+    if quic.finish(st).is_err() { return false }
+    var answer: [u8; 2] = [0; 2]
+    (await quic.read_message(st, &mut answer, 5.s())).unwrap_or(0) == 2 && answer[0] == 0 && answer[1] == 0
+}
+
+async fn fragmented(i: usize, c: &quic.Connection) -> bool {
+    let n = PORTS.len() / 2
+    if n >= 32 && i < 16 {
+        var st = match quic.open_stream(c) { Ok(s) => s, Err(_) => return false }
+        let ok = await hold(c, &mut st)
+        quic.close_stream(st)
+        return ok
+    }
+    if n >= 32 && i >= n - 16 {
+        while HOLDING < 16 { await timer.after(2.ms()) }
+        WAITING += 1
+    } else if i + 1 != n { return true }
+    var answer: [u8; 2] = [0; 2]
+    (await peers.request(c, 2, &LARGE[0..131072], &mut answer, 5.s())).unwrap_or(0) == 2 && answer[1] == 0
+}
+
+async fn exercise(i: usize, id: &peers.Identity) {
+    // Limit simultaneous handshake bursts, without serializing RPCs.
+    await timer.after(((i * 12) as u64).ms())
+    if PORTS.len() == 2 {
+        let c = match await dial(id) {
+            Some(c) => c,
+            None => { fail(i + 2, "boundary authentication"); return }
+        }
+        var answer: [u8; 2] = [0; 2]
+        let n = (await peers.request(&c, 2, &LARGE[0..LIMIT], &mut answer, 8.s())).unwrap_or(0)
+        if n != 2 || answer[1] != 0 || !await probe(&c) { fail(i + 2, "exact payload limit") }
+        if (await peers.request(&c, 2, &LARGE, &mut answer, 8.s())).is_ok() || await probe(&c) {
+            fail(i + 2, "oversized payload accepted")
+        }
+        quic.close(c)
+        let _ = stdio.write_out("limits\n")
+    }
+    let old = match await dial(id) {
+        Some(c) => c,
+        None => { fail(i + 2, "initial authentication"); return }
+    }
+    if !await probe(&old) { fail(i + 2, "initial presence") }
+    TESTED += 1
+    while !PRESSURE {
+        await timer.after(150.ms())
+        if !await probe(&old) { fail(i + 2, "initial session lost") }
+    }
+    // Invalid epoch zero produces a negative application acknowledgment
+    // without killing this authenticated route. This message exceeds both
+    // the initial read buffer and the retained capacity threshold.
+    if !await fragmented(i, &old) || !await probe(&old) { fail(i + 2, "fragmented roster") }
+    FINISHED += 1
+    while !RECONNECT {
+        await timer.after(300.ms())
+        if !await probe(&old) { fail(i + 2, "presence before reconnect") }
+    }
+    // Keep the first session live until the second peer hello completes.
+    // The superseded handler must never tear down its replacement.
+    await timer.after(((i * 5) as u64).ms())
+    let fresh = await dial(id, true)
+    quic.close(old)
+    if let Some(c) = fresh {
+        if !await probe(&c) { fail(i + 2, "replacement presence") }
+        REPLACED += 1
+        while await probe(&c) { await timer.after(300.ms()) }
+        quic.close(c)
+        fail(i + 2, "replacement lost")
+    }
+    fail(i + 2, "replacement authentication")
+}
+
+#[pool(dynamic, stack = peers)]
+async fn task(i: usize, server: bool) {
+    let name = fmt.text(n = 32, "p{}", 1001 + i)
+    let info = fmt.text(n = 48, "{{\"slot\":{},\"witness\":{}}}", i + 2, false)
+    let secrets: [peers.Secret; 1] = [peers.Secret { name: "membership", value: &MEMBERSHIP }]
+    let id = peers.Identity { alpn: &ALPN, name: name.bytes(), token: &TOKEN, secrets: &secrets, metadata: info.bytes() }
+    if server {
+        await listener(i, &id)
+    } else {
+        await exercise(i, &id)
+    }
+}
+
+async fn main() {
+    let count = PORTS.len() / 2
+    for i in 0..count {
+        if (spawn task(i, true)).is_err() { fail(i + 2, "spawn listener") }
+    }
+    while BOUND != count { await timer.after(10.ms()) }
+    let _ = stdio.write_out("ready\n")
+    // Each listener becomes a long-lived responder once contacted.
+    while CONNECTED == 0 { await timer.after(10.ms()) }
+    for i in 0..count {
+        if (spawn task(i, false)).is_err() { fail(i + 2, "spawn client") }
+    }
+    while TESTED != count { await timer.after(20.ms()) }
+    let _ = stdio.write_out("authenticated\n")
+    // Let the parent inspect the full live roster before replacing it.
+    while !file.exists("observed") { await timer.after(20.ms()) }
+    PRESSURE = true
+    while FINISHED != count { await timer.after(20.ms()) }
+    let _ = stdio.write_out("transferred\n")
+    RECONNECT = true
+    while OVERLAP != count { await timer.after(10.ms()) }
+    let _ = stdio.write_out("overlap\n")
+    while !file.exists("introduce") { await timer.after(10.ms()) }
+    INTRODUCE = true
+    while REPLACED != count { await timer.after(20.ms()) }
+    let _ = stdio.write_out("replaced\n")
+    loop { await timer.after(1.s()) }
+}

@@ -23,6 +23,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from types import SimpleNamespace
 
 from aioquic.asyncio.client import connect
 from aioquic.quic.configuration import QuicConfiguration
@@ -36,6 +37,7 @@ HOST = "127.0.0.1"
 ALPN = "rift-messaging/1"
 OK = b"\x02"
 BIG = bytes(range(256)) * 2048
+CLUSTER_MEMBERS = 255
 
 
 def addresses(n, kind=socket.SOCK_STREAM):
@@ -59,6 +61,23 @@ def addresses(n, kind=socket.SOCK_STREAM):
     finally:
         for s in sockets:
             s.close()
+
+
+def high_slot_members(nodes):
+    """Keep the live brokers at the end of a full, sorted peer table."""
+    excluded = {port for n in nodes for port in (n.bus, n.peer)}
+    count = CLUSTER_MEMBERS - len(nodes)
+    ports = set()
+    while len(ports) < count:
+        # Reserve in batches so the Python fixture itself works with a
+        # small open-file limit. All inactive routes stay on loopback.
+        ports.update(addresses(min(64, count - len(ports)), socket.SOCK_DGRAM))
+        ports.difference_update(excluded)
+    absent = [SimpleNamespace(name=f"absent{i:03}", peer=port)
+              for i, port in enumerate(sorted(ports))]
+    if absent:
+        assert absent[-1].name < min(n.name for n in nodes)
+    return [*absent, *nodes]
 
 
 def identities(root, nodes):
@@ -748,6 +767,73 @@ async def player_services(node):
                 assert page["connections"][0]["name"] == "First" and page["next_offset"] == 1
 
 
+async def last_routes(nodes):
+    """Exercise slots 254/255 with a real route in both directions."""
+    from cluster_gyr import eventually
+    from managed_peers import membership
+    from proxy import Backend, Player, offline
+
+    left, right = nodes
+    members = high_slot_members(nodes)
+    with closing(Backend("lobby")) as backend:
+        source = left.source(cluster=membership(left, members, ""), backend=backend.port)
+        left.start(source.replace("control=true, players=true", 'control=true, players=true, subscribe={"rift.perms.update.>"}'))
+        right.start(echo_config(right, "last:", cluster=membership(right, members, ""), backend=backend.port))
+        # Each broker stores the other at the very last remote index.
+        for node, peer in ((left, right), (right, left)):
+            report = await eventually(lambda: node.command("cluster"),
+                                      lambda s: s["peers"][-1]["connected"], timeout=25)
+            assert report["slot"] == (CLUSTER_MEMBERS if node is right else CLUSTER_MEMBERS - 1)
+            assert len(report["peers"]) == CLUSTER_MEMBERS - 1 and report["peers"][-1]["name"] == peer.name
+
+        async with left.client() as publisher, right.client() as workers, left.client("RIFT_TEST_SERVICE") as operator:
+            a, first = await subscribe(workers, "game.work.*", "shared")
+            b, second = await subscribe(workers, "game.work.>", "shared")
+            ready, signal = await subscribe(workers, "game.ready")
+            writers = [first, second, signal]
+            await eventually(lambda: left.command("bus publish game.ready ready"),
+                             lambda result: result["delivered"] == 1)
+            assert unpack_message(await read_frame(ready))[2] == b"ready"
+            for i in range(4):
+                if i == 1:
+                    # Replacing the interest snapshot must carry forward
+                    # the last worker served, even on the last route.
+                    extra, mark = await subscribe(workers, "game.changed")
+                    writers.append(mark)
+                    await eventually(lambda: left.command("bus publish game.changed mark"),
+                                     lambda result: result["delivered"] == 1)
+                    assert unpack_message(await read_frame(extra))[2] == b"mark"
+                await publish(publisher, "game.work.test", bytes([i]))
+                assert unpack_message(await read_frame(a if i % 2 == 0 else b))[2] == bytes([i])
+                # The request creates and removes a reply subscription.
+                body = unpack_message(await request(publisher, "game.echo", b"test"))[2]
+                assert body == b"last:plugin:test", body
+
+            # Confirm the reverse interest snapshot is installed before
+            # login triggers compilation of the remote player's grants.
+            identity = offline("LastSlot").hex
+            compiled = f"rift.perms.update.{identity}"
+            updates, hold = await subscribe(operator, compiled)
+            reverse, notice = await subscribe(publisher, "game.reverse")
+            await eventually(lambda: right.command("bus publish game.reverse live"),
+                             lambda result: result["delivered"] == 1)
+            assert unpack_message(await read_frame(reverse))[2] == b"live"
+            with closing(Player(right.game, "LastSlot", 774)) as player:
+                assert player.where() == "lobby"
+                subject, _, body = unpack_message(await read_frame(updates))
+                assert subject == compiled.encode() and json.loads(body)["uuid"] == identity
+                await eventually(lambda: left.command("cluster players"),
+                                 lambda rows: rows and rows[0]["peer"] == right.name)
+                row = await service(operator, "rift.network.player", {"player": "LastSlot"})
+                assert row["peer"] == right.name and row["server"] == "lobby", row
+                assert await service(operator, "rift.players.message",
+                                     {"connection_id": row["connection_id"], "text": "last member"})
+                assert b"last member" in player.message()
+            for writer in (*writers, hold, notice):
+                writer.write_eof()
+    print("ok: last peer route, queue groups, principal, replies, compiled permissions and remote player actions")
+
+
 def binary_argument():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("rift"))
@@ -764,6 +850,8 @@ def main():
         asyncio.run(asyncio.wait_for(player_services(nodes[0]), 40))
     with network(binary, ["solo", "second"]) as nodes:
         asyncio.run(asyncio.wait_for(retained(*nodes), 45))
+    with network(binary, ["gateway", "worker"]) as nodes:
+        asyncio.run(asyncio.wait_for(last_routes(nodes), 70))
     print("ok broker TLS, ACLs, groups, binary payloads, Lua and QUIC requests, control, reload and retained streams")
 
 

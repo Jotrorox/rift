@@ -55,6 +55,7 @@ QUIC = [
     ("managed_peers",),
     ("managed_files", "--quic"),
     ("cluster_configuration",),
+    ("cluster_directory",),
     ("cluster_replication",),
     ("cluster_membership",),
     ("cluster_operations",),

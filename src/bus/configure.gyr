@@ -21,7 +21,7 @@ const NO_FILTER: Filter = Filter { subject: [], queue: [], local: false }
 
 struct Settings {
     listen: [u8; ..255], advertise: [u8; ..255], server_name: [u8; ..255], certificate: [u8; ..MAX_PATH], key: [u8; ..MAX_PATH],
-    ca: [u8; ..MAX_PATH], alternates: [[u8; ..255]; ..30],
+    ca: [u8; ..MAX_PATH], alternates: [[u8; ..255]; ..ALTERNATES],
     principals: [Principal; ..IDENTITIES], subscriptions: [Filter; ..SCRIPTS],
     capacity: usize, payload: usize, clients: usize, per_user: usize, per_addr: usize,
     streams: usize, handshake_ms: usize, io_ms: usize,
