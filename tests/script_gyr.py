@@ -2,7 +2,7 @@
 """Exercise the Lua host and live reload through a compiled Rift binary."""
 
 import argparse
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
 import re
 import subprocess
@@ -126,6 +126,14 @@ def validation(binary):
         base = source()
         result = check(binary, path, base)
         assert "timer executed" not in result
+        # Check the missing-route diagnostic without the visits plugin's login hook.
+        check(binary, path, """
+            return {
+                listeners = {public = "127.0.0.1:0", other = "127.0.0.1:0"},
+                backends = {lobby = "127.0.0.1:25566"},
+                routes = {public = "lobby"},
+            }
+        """, "no route or routing hook for listener")
         for line, error in (
             ("rift.config.same = true", "unknown setting"),
             ("rift.config.routes.invalid = 'lobby'", "unknown listener"),
@@ -134,7 +142,6 @@ def validation(binary):
             ("rift.config.routes.public['*.'] = 'lobby'", "invalid route hostname"),
             ("rift.config.routes.public['test:bad'] = 'lobby'", "invalid route hostname"),
             ("rift.config.routes.public['[::x]'] = 'lobby'", "invalid route hostname"),
-            ("rift.config.listeners.other = '127.0.0.1:0'", "no route"),
             ("rift.config.listeners.public = '127.0.0.1:25566'", "route back"),
             ("rift.config.backends.lobby = '127.0.0.1:0'", "port zero"),
             ("rift.config.backends.lobby = '127.0.0.1:99999'", "HOST:PORT"),
@@ -206,6 +213,23 @@ def live(binary):
         lobby, games = Backend("lobby"), Backend("games")
         for backend in (lobby, games):
             cleanup.callback(backend.close)
+        # Either hook can supply the only route for a listener.
+        for hook in ("on_login", "on_initial_server"):
+            path.write_text("""
+                return {
+                    listeners = {public = "127.0.0.1:0"},
+                    backends = {lobby = "127.0.0.1:%d"},
+                    routes = {},
+                    authentication = {allow_offline_hooks = true},
+                    translation = {detect = false},
+                    %s = function(p)
+                        assert(p.default_server == nil)
+                        return {server = "lobby"}
+                    end,
+                }
+            """ % (lobby.port, hook))
+            with running(binary, path) as (port, _), closing(Player(port, "Dynamic", 774)) as player:
+                assert not player.kicked and player.where() == "lobby", (hook, player.kicked)
         original = source(lobby.port, games.port)
         path.write_text(original)
         port, wait = cleanup.enter_context(running(binary, path))
