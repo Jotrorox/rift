@@ -22,8 +22,10 @@
         <noscript>Enable JavaScript to sign in or use the Rift admin CLI.</noscript>
         <form id="login">
           <label for="token">Access token</label>
-          <input required id="token" type="password" maxlength="1024" autocomplete="off" spellcheck="false" aria-describedby="hint">
-          <p id="hint" class="muted">Use your web operator token. Reloading this page signs you out.</p>
+          <input type="text" name="username" value="Rift operator" autocomplete="username" readonly hidden>
+          <input required id="token" name="password" type="password" maxlength="1024" autocomplete="current-password" spellcheck="false" aria-describedby="hint">
+          <p id="hint" class="muted">Use your web operator token.</p>
+          <label class="keep"><input id="keep" type="checkbox"> Stay signed in on this browser</label>
           <button type="submit" class="primary">Sign in</button>
           <p id="login-error" class="warning" role="alert"></p>
         </form>

@@ -60,8 +60,12 @@ variable names. Keep the token values out of the source and command line.
   A reload updates grants and can switch to another variable already present
   in the proxy process. Changing a parent shell's environment affects future
   processes.
-- The dashboard keeps the token in page memory. Signing out or reloading
-  clears it. Configure `web.ui = false` to disable the dashboard. With
+- The dashboard saves the token in the browser tab, so reloading keeps you
+  signed in and closing the tab ends the session. Select **Stay signed in on
+  this browser** to keep the token after the browser closes. Only do this on
+  a device you trust, because anyone using that browser profile can then open
+  the dashboard. Signing out erases the token, and so does a rejected token.
+  Configure `web.ui = false` to disable the dashboard. With
   `web.api = false`, the web listener returns 404 for every `/api/` route.
   [Web extensions](#web-extensions) and their dashboard console
   still work. These settings leave the local admin listener unchanged.

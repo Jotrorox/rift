@@ -127,13 +127,13 @@ sha256 = "0fcd730d8d941df33746ff1ebc7e1d5d9b6102671cab4b1ffcea168cf1bad5fc"
 
 [[read]]
 path = "src/web/app.css"
-size = 20886
-sha256 = "a8dd4c7cf606e94ea40a3cfe8b86f831df84f65aaa166e76efc54e44cc9ad7b2"
+size = 21053
+sha256 = "8ccadc229243df2f3ae9c57d15017e8b64a6bac43114ff201ea3d56c8d54fee9"
 
 [[read]]
 path = "src/web/app.js"
-size = 88842
-sha256 = "6e6ac53b961630aaa0e308c51ca0a55ce622c383995af178b2ed61dfea70ba8c"
+size = 90610
+sha256 = "955853c1f77860e001aab14e321fb285673be65c13aabf846a9ac30e3a40e0bd"
 
 [[read]]
 path = "src/web/editors.js"
@@ -142,8 +142,8 @@ sha256 = "c3402fccaf64c08fe18b51471fc6ca41089d0b0e7ba465ac3ef523945635cdb3"
 
 [[read]]
 path = "src/web/index.html"
-size = 2630
-sha256 = "a28e7d5931a28192f1c6c0db53436700032f00296da1c88da2f350a6c3c09252"
+size = 2835
+sha256 = "76b8944f1ca0fee59089b251fdb9557b21d616153258e1fbe4abff1ed5c98ece"
 
 [[read]]
 path = "src/web/portal.svg"

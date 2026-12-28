@@ -1,7 +1,9 @@
 "use strict";
 
-// No token in a URL, cookie, storage, or HTML. Release source and logs on
-// sign-out too. Every value received from the proxy is rendered as text.
+// No token in a URL, cookie or HTML. It stays in this tab's storage, or in
+// the browser's when the operator asks for that, until sign-out or a 401.
+// Release source and logs on sign-out too. Every value received from the
+// proxy is rendered as text.
 (() => {
   const $ = sel => document.querySelector(sel);
   const gate = $("#gate"), workspace = $("#workspace"), view = $("#view");
@@ -165,6 +167,25 @@
   function code(value, cls = "") {
     return el("pre", cls, typeof value === "string" ? value : JSON.stringify(value, null, 2));
   }
+  // Browsers can block storage. Signing in then lasts until a reload.
+  const TOKEN_KEY = "rift.token";
+  const stores = ["sessionStorage", "localStorage"];
+  function savedToken() {
+    for (const name of stores) {
+      try {
+        const value = window[name].getItem(TOKEN_KEY);
+        if (value) return value;
+      } catch { /* Try the other one. */ }
+    }
+    return "";
+  }
+  function forgetToken() {
+    for (const name of stores) try { window[name].removeItem(TOKEN_KEY); } catch { /* Nothing was saved. */ }
+  }
+  function saveToken(value, keep) {
+    forgetToken();
+    try { window[stores[keep ? 1 : 0]].setItem(TOKEN_KEY, value); } catch { /* Keep it in memory. */ }
+  }
   function clearSession(reason = "") {
     generation++;
     serial++;
@@ -198,6 +219,7 @@
     const text = binary ? await response.blob() : await response.text();
     if (stamp !== generation) throw new DOMException("Signed out", "AbortError");
     if (response.status === 401) {
+      forgetToken();
       clearSession("Check the web token and sign in again.");
       throw new DOMException("Unauthorized", "AbortError");
     }
@@ -962,7 +984,7 @@
       });
       const reply = await response.text();
       if (stamp !== generation || !output.isConnected) return;
-      if (apiDisabled && response.status === 401) { clearSession("Check the web token and try again."); return; }
+      if (apiDisabled && response.status === 401) { forgetToken(); clearSession("Check the web token and try again."); return; }
       // Never execute a handler's HTML or parse its response as markup.
       output.replaceChildren(group(tag(String(response.status), response.ok ? "" : "attention"),
         el("span", "mono", response.headers.get("Content-Type") || "No content type")), code(reply || "No response body."));
@@ -1405,26 +1427,40 @@
     console: consoleView, plugins, extensions, perms: permissions,
     bus, cluster, config: configuration, audit, actions: operations};
   $("#host").textContent = location.host;
-  $("#login").onsubmit = async e => {
-    e.preventDefault();
+  async function signIn(value, keep) {
     const submit = $("#login button");
-    if (submit.disabled) return;
+    if (submit.disabled || !value) return;
     submit.disabled = true;
-    token = $("#token").value;
+    token = value;
     $("#token").value = "";
     $("#login-error").textContent = "";
     try {
       await refreshAccess();
       if (!token) return;
+      if (keep !== undefined) saveToken(value, keep);
       gate.hidden = true;
       workspace.hidden = false;
       $("#content").focus({preventScroll: true});
     } catch (e) {
-      if (e.name !== "AbortError") clearSession("Could not reach the operator API. Check the proxy and try again.");
+      // A restarting proxy says nothing about the token, so keep a saved one.
+      if (e.name !== "AbortError") clearSession(savedToken() ?
+        "Could not reach the operator API. Reload this page to try again with your saved token." :
+        "Could not reach the operator API. Check the proxy and try again.");
     } finally { submit.disabled = false; }
+  }
+  $("#login").onsubmit = e => {
+    e.preventDefault();
+    return signIn($("#token").value, $("#keep").checked);
   };
+  function resume() {
+    const value = savedToken();
+    if (!value) return;
+    gate.hidden = true; // Avoid showing the form while the token is checked.
+    return signIn(value);
+  }
   $("#leave").onclick = async () => {
     if (dirty && !await ask("Sign out?", "Unsaved changes will be discarded.", "Sign out", null, true)) return;
+    forgetToken();
     clearSession();
   };
   $("#refresh").onclick = async () => {
@@ -1436,6 +1472,13 @@
     if (dirty) { e.preventDefault(); e.returnValue = true; }
   });
   window.addEventListener("pagehide", () => clearSession());
+  window.addEventListener("pageshow", e => { if (e.persisted) resume(); });
+  // Signing out in one tab ends the other tabs that share the saved token.
+  window.addEventListener("storage", e => {
+    if (e.storageArea === window.localStorage && e.key === TOKEN_KEY && e.oldValue === token && !e.newValue) {
+      clearSession("You signed out in another tab.");
+    }
+  });
   let ticks = 0;
   setInterval(() => {
     ticks++;
@@ -1446,4 +1489,5 @@
     if (ticks % 5 && !transitioning && Date.now() >= followUntil) return;
     if (["overview", "servers", "players", "metrics", "backups", "plugins", "cluster"].includes(current)) render(true);
   }, 2000);
+  resume();
 })();

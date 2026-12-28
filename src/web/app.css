@@ -82,6 +82,8 @@ svg { flex-shrink: 0 }
 #host { overflow-wrap: anywhere }
 #login { margin-top: 2.2rem }
 #login input { margin-top: .48rem; height: 3rem }
+#login .keep { display: flex; align-items: center; gap: .55rem; margin-top: 1rem; font-weight: 400 }
+#login .keep input { width: 1.05rem; height: 1.05rem; margin: 0 }
 #login button { width: 100%; margin-top: 1.45rem; height: 3rem; font-size: 1rem }
 #hint { margin-top: .55rem; font-size: .88rem }
 #login-error { margin-top: 1rem; font-size: .9rem }

@@ -12,7 +12,7 @@ async function until(test, name) {
   }
 }
 
-async function visit(port, script, run) {
+async function visit(port, script, run, prepare = () => {}) {
   const origin = "http://127.0.0.1:" + port;
   const errors = [];
   const virtualConsole = new VirtualConsole();
@@ -45,6 +45,7 @@ async function visit(port, script, run) {
       }
       return fetch(target, opts);
     };
+    prepare(w);
     const scripts = [...w.document.querySelectorAll("script[src]")].map(node => node.src);
     const expected = script === "/app.js" ? ["/editors.js", "/access.js", script] : [script];
     assert.deepEqual(scripts, expected.map(path => origin + path));
@@ -284,9 +285,11 @@ async function layoutTest(executablePath) {
 }
 
 async function consoleTest(w, $) {
+  let active = "";
   const clean = () => {
+    // Without "Stay signed in", the token lives only as long as the tab.
     assert.equal(w.localStorage.length, 0);
-    assert.equal(w.sessionStorage.length, 0);
+    assert.deepEqual({...w.sessionStorage}, active ? {"rift.token": active} : {});
     assert.equal(w.document.cookie, "");
     for (const token of [config.operator, config.viewer]) {
       assert.ok(!w.document.documentElement.outerHTML.includes(token));
@@ -305,7 +308,7 @@ async function consoleTest(w, $) {
   };
   for (const [role, pages] of Object.entries(roles)) {
     assert.equal($("#gate").hidden, false);
-    $("#token").value = config[role];
+    $("#token").value = active = config[role];
     await $("#login").onsubmit({preventDefault() {}});
     assert.equal($("#login-error").textContent, "");
     assert.equal($("#gate").hidden, true);
@@ -389,6 +392,7 @@ async function consoleTest(w, $) {
     }
     console.log("PASS", role, pages.length, "sections opened and refreshed", pages.join(" "));
     await $("#leave").onclick();
+    active = "";
     assert.equal($("#workspace").hidden, true);
     assert.equal($("#gate").hidden, false);
     for (const sel of ["#view", "nav", "#operator", "#title", "#updated", "#failure"]) {
@@ -397,6 +401,62 @@ async function consoleTest(w, $) {
     clean();
   }
   console.log("PASS sign-out clears the workspace and role changes rebuild navigation");
+}
+
+async function savedSignIn() {
+  const key = "rift.token";
+  const open = (run, prepare) => visit(config.web, "/app.js", run, prepare);
+  await open(async (w, $) => {
+    assert.equal($("#keep").checked, false);
+    $("#keep").checked = true;
+    $("#token").value = config.viewer;
+    await $("#login").onsubmit({preventDefault() {}});
+    assert.equal($("#login-error").textContent, "");
+    assert.equal(w.localStorage.getItem(key), config.viewer);
+    assert.equal(w.sessionStorage.length, 0);
+    // Leaving the page or stopping the proxy keeps it. Another tab ends both.
+    w.dispatchEvent(new w.Event("pagehide"));
+    assert.equal($("#workspace").hidden, true);
+    assert.equal(w.localStorage.getItem(key), config.viewer);
+    w.dispatchEvent(Object.assign(new w.Event("pageshow"), {persisted: true}));
+    await until(() => !$("#workspace").hidden, "sign-in after going back");
+    w.localStorage.removeItem(key);
+    w.dispatchEvent(new w.StorageEvent("storage", {key, oldValue: config.viewer, newValue: null, storageArea: w.localStorage}));
+    assert.equal($("#workspace").hidden, true);
+    assert.match($("#login-error").textContent, /another tab/);
+  });
+  for (const store of ["sessionStorage", "localStorage"]) {
+    await open(async (w, $) => {
+      assert.equal($("#gate").hidden, true);
+      await until(() => !$("#workspace").hidden, "saved sign-in from " + store);
+      assert.equal(w.location.hash, "#players");
+      assert.equal(w[store].getItem(key), config.viewer);
+      await $("#leave").onclick();
+      assert.equal(w.localStorage.length + w.sessionStorage.length, 0);
+      assert.equal($("#gate").hidden, false);
+    }, w => { w[store].setItem(key, config.viewer); w.location.hash = "#players"; });
+  }
+  await open(async (w, $) => {
+    await until(() => $("#login-error").textContent, "rejected saved token");
+    assert.equal($("#gate").hidden, false);
+    assert.equal(w.localStorage.length, 0);
+  }, w => w.localStorage.setItem(key, "retired-token-".repeat(4)));
+  await open(async (w, $) => {
+    await until(() => $("#login-error").textContent, "unreachable proxy");
+    assert.match($("#login-error").textContent, /saved token/);
+    assert.equal($("#gate").hidden, false);
+    assert.equal(w.localStorage.getItem(key), config.viewer);
+  }, w => { w.localStorage.setItem(key, config.viewer); w.fetch = async () => { throw Error("offline"); }; });
+  await open(async (w, $) => {
+    $("#token").value = config.viewer;
+    await $("#login").onsubmit({preventDefault() {}});
+    assert.equal($("#workspace").hidden, false);
+  }, w => {
+    for (const name of ["sessionStorage", "localStorage"]) {
+      Object.defineProperty(w, name, {get() { throw new w.DOMException("Blocked", "SecurityError"); }});
+    }
+  });
+  console.log("PASS saved sign-in, rejected token, unreachable proxy, sign-out in another tab and blocked storage");
 }
 
 async function fileReloadTest(w, $) {
@@ -926,6 +986,7 @@ async function statusTest(w, $) {
   if (config.suite === "basic") {
     if (process.env.RIFT_TEST_CHROMIUM) await layoutTest(process.env.RIFT_TEST_CHROMIUM);
     await visit(config.web, "/app.js", consoleTest);
+    await savedSignIn();
     await visit(config.status, "/status.js", statusTest);
   } else if (config.suite === "fileReload") {
     await visit(config.web, "/app.js", fileReloadTest);
