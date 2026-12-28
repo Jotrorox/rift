@@ -689,7 +689,7 @@ def check_group_start_failure(binary, root):
             first = free_range(4)
             pinned = action == "server games-2"
             failed, ready = ("games-2", "games") if pinned else ("games", "games-2")
-            opts = f"""network={{hubs={{'games'}}}}, service_groups={{games={{
+            opts = f"""network={{hubs={{'games'}},commands={{lobby=true}}}}, service_groups={{games={{
                 instances=2,port_range={{{first + 2},{first + 3}}},restart_retries=0,
                 {command("fail-" + failed)}
             }}}}"""

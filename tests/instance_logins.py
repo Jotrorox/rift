@@ -47,8 +47,12 @@ async def identity(node, name, group="", before=None, reattached=False, alternat
         servers = node.command("servers")["servers"]
         entry = next((game for game in servers if game["name"] == name), {})
         if entry.get("state") == "running" and entry.get("reattached") == reattached:
-            value = json.loads((node.root / f"{name}.identity").read_text())
-            if before is None or value["pid"] != before["pid"]:
+            # The console can report readiness before the child writes its record.
+            try:
+                value = json.loads((node.root / f"{name}.identity").read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                value = None
+            if value and (before is None or value["pid"] != before["pid"]):
                 break
         await asyncio.sleep(.04)
     else:

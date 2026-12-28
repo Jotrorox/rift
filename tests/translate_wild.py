@@ -494,7 +494,7 @@ class WildBackend(Backend):
 
 def exercise(binary, visitor, target):
     server = WildBackend(target, visitor)
-    with network(binary, server) as port:
+    with network(binary, server, commands=True) as port:
         with Client(port, 2, visitor) as client:
             client.send(0, login_start(NAME, offline(NAME), visitor))
             pid, login = client.receive()

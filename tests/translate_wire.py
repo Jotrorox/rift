@@ -234,7 +234,7 @@ class VersionedBackend(Backend):
 
 @contextlib.contextmanager
 def network(binary, *servers, detect=False, enabled=True, clients=None, overrides=None,
-            fallback=False):
+            fallback=False, commands=False):
     entries = []
     for server in servers:
         declare = "" if detect else f", version = {server.version}"
@@ -245,7 +245,10 @@ def network(binary, *servers, detect=False, enabled=True, clients=None, override
         entries.append(f'{server.name} = {{ address = "127.0.0.1:{server.port}"{declare} }}')
     selectors = "" if clients is None else f", clients = {clients}"
     names = ", ".join(repr(server.name) for server in servers)
-    initial = f"network = {{ initial = {{ {names} }} }}," if fallback else ""
+    settings = [f"initial = {{ {names} }}"] if fallback else []
+    if commands:
+        settings.append("commands = { server = true }")
+    settings = f"network = {{ {', '.join(settings)} }}," if settings else ""
     config = f"""
     return {{
         server_list = false,
@@ -253,7 +256,7 @@ def network(binary, *servers, detect=False, enabled=True, clients=None, override
         backends = {{ {", ".join(entries)} }},
         routes = {{ public = "{servers[0].name}" }},
         translation = {{ enabled = {str(enabled).lower()}, detect = {str(detect).lower()}{selectors} }},
-        {initial}
+        {settings}
     }}
     """
     try:
