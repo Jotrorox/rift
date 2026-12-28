@@ -69,7 +69,9 @@ async fn serve(c: &quic.Connection, id: &peers.Identity) {
                         if LEFT == PORTS.len() / 2 { let _ = stdio.write_out("left\n") }
                     }
                 }
-                let body = if m.kind == 7 { "\x00" } else { "\x01" }
+                // Peers from the previous release answer the capability
+                // request (25) with zero, as they do for any unknown one.
+                let body = if m.kind == 7 || m.kind == 25 { "\x00" } else { "\x01" }
                 m.reply && (await peers.respond(&mut st, peers.OK, body, 3.s())).is_ok()
             }
             Ok(None) => true,
