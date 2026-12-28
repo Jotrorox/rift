@@ -1,6 +1,7 @@
 package io.github.jotrorox.rift.permissions.client;
 
 import io.github.jotrorox.rift.permissions.EventBus;
+import io.github.jotrorox.rift.permissions.GroupsUpdatedEvent;
 import io.github.jotrorox.rift.permissions.PermissionChangeEvent;
 import io.github.jotrorox.rift.permissions.SubjectUpdatedEvent;
 import io.github.jotrorox.rift.permissions.Subscription;
@@ -19,6 +20,7 @@ import java.util.logging.Logger;
 final class PermissionEvents implements EventBus, AutoCloseable {
     private final Map<Class<?>, List<Consumer<Object>>> listeners = Map.of(
             PermissionChangeEvent.class, new CopyOnWriteArrayList<>(),
+            GroupsUpdatedEvent.class, new CopyOnWriteArrayList<>(),
             SubjectUpdatedEvent.class, new CopyOnWriteArrayList<>());
     private final ExecutorService executor = Executors.newSingleThreadExecutor(
             Thread.ofVirtual().name("rift-permission-events").factory());

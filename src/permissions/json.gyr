@@ -13,7 +13,9 @@ fn boolean(out: &mut [u8; >..], b: bool) { out.extend(if b { "true" } else { "fa
 
 fn write_contexts(out: &mut [u8; >..], ctx: &Context) {
     out.push(b'{')
-    var it = str.fields(&ctx.text)
+    var text: [u8; >..] = []
+    load_bytes(ctx.data, &mut text)
+    var it = str.lines(&text)
     var first_key = true
     while let Some(p) = str.next(&mut it) {
         let (key, v) = str.split_once(p, b'=').unwrap()
@@ -45,19 +47,19 @@ fn write_entry(s: &State, e: &Entry, out: &mut [u8; >..]) {
         let n = &s.nodes[e.index]
         if n.kind == PERM {
             out.extend("{\"k\":\"perm\",\"key\":")
-            quote(out, &n.key)
+            quote(out, &blob_text(n.key))
             out.extend(",\"v\":")
             boolean(out, n.allow)
         } else if n.kind == META {
             out.extend("{\"key\":")
-            quote(out, &n.key)
+            quote(out, &blob_text(n.key))
             out.extend(",\"v\":")
-            quote(out, &n.text)
+            quote(out, &node_text(n))
         } else {
             out.extend("{\"p\":")
             str.push_i32(out, n.priority)
             out.extend(",\"t\":")
-            quote(out, &n.text)
+            quote(out, &node_text(n))
         }
     }
     out.extend(",\"ctx\":")
@@ -86,13 +88,27 @@ fn compiled_list(s: &State, kind: u8, out: &mut [u8; >..]) {
     out.push(b']')
 }
 
+// In memory, many thousands of rules can share one broad parent context.
+// JSON must repeat the pairs. Bound that expansion before writing any
+// part of an inspection report, without restricting local checks.
+fn report_fits(s: &State, key: &[u8] = "") -> bool {
+    var total: usize = 0
+    for i in 0..SCRATCH.entries.len() {
+        let entry = &SCRATCH.entries[i]
+        if entry.ctx.count == 0 || (key.len() > 0 && score(s, entry, key) == 0) { continue }
+        total += entry.ctx.data.size as usize
+        if total > POOL_LIMIT { return false }
+    }
+    true
+}
+
 // The portable compiled subject retains expiry times and all contexts.
 pub fn compiled_at(player: &[u8], at: u64, out: &mut [u8; >..]) -> bool {
     if !ready() { return false }
     let s = current()
     let owner = user(s, player)
     if owner == NO && uuid(player).is_none() { return false }
-    if !compile_subject(s, owner, at) { return false }
+    if !compile_subject(s, owner, at) || !report_fits(s) { return false }
     out.extend("{\"revision\":")
     str.push_u64(out, s.revision)
     out.extend(",\"uuid\":")
@@ -111,7 +127,7 @@ pub fn compiled_group(name: &[u8], out: &mut [u8; >..]) -> bool {
         out.extend("null")
         return true
     }
-    if !compile_subject(s, owner, now()) { return false }
+    if !compile_subject(s, owner, now()) || !report_fits(s) { return false }
     out.extend("{\"revision\":")
     str.push_u64(out, s.revision)
     compiled_rules(s, out)
@@ -142,7 +158,7 @@ fn node_source(n: &Node) -> [u8; ..71] {
     var value: [u8; ..71] = []
     if n.source == PLUGIN {
         value.extend("plugin:")
-        value.extend(&n.plugin)
+        value.extend(&blob_text(n.plugin))
     } else { value.extend(source_name(n.source)) }
     value
 }
@@ -158,12 +174,12 @@ fn write_node(n: &Node, out: &mut [u8; >..]) {
         out.extend(",\"priority\":")
         str.push_i32(out, n.priority)
         out.extend(",\"text\":")
-        quote(out, &n.text)
+        quote(out, &node_text(n))
     } else {
         out.extend(if n.kind == PARENT { ",\"group\":" } else { ",\"key\":" })
-        quote(out, &n.key)
+        quote(out, &blob_text(n.key))
         out.extend(",\"value\":")
-        if n.kind == META { quote(out, &n.text) } else { boolean(out, n.allow) }
+        if n.kind == META { quote(out, &node_text(n)) } else { boolean(out, n.allow) }
     }
     if n.ctx.count != 0 {
         out.extend(",\"contexts\":")
@@ -253,12 +269,12 @@ fn write_group_header(g: &Group, stripped: bool, out: &mut [u8; >..]) {
     out.extend(":{\"weight\":")
     str.push_i32(out, if stripped { 0 } else { g.weight })
     out.extend(",\"display_name\":")
-    if stripped { quote(out, "") } else { quote(out, &g.display) }
+    if stripped { quote(out, "") } else { quote(out, &blob_text(g.display)) }
     out.extend(",\"source\":")
     quote(out, source_name(if stripped { STORE } else { g.source }))
 }
 
-fn write_state(s: &State, runtime: bool, replica: bool, out: &mut [u8; >..]) {
+fn write_state(s: &State, runtime: bool, replica: bool, out: &mut [u8; >..], legacy: bool = false) {
     out.extend("{\"version\":1,\"revision\":")
     str.push_u64(out, s.revision)
     out.extend(",\"groups\":{")
@@ -326,7 +342,8 @@ fn write_state(s: &State, runtime: bool, replica: bool, out: &mut [u8; >..]) {
         out.extend(",\"report_contexts\":")
         write_names(&s.report_contexts, out)
         out.extend(",\"limits\":")
-        write_limits(&s.limits, out)
+        let limits = if legacy { legacy_limits(s.limits) } else { s.limits }
+        write_limits(&limits, out)
         out.extend(",\"sweep_interval_ms\":")
         str.push_u64(out, s.limits.sweep_ms as u64)
     }
@@ -356,11 +373,26 @@ pub fn group_directory(out: &mut [u8; >..]) -> bool {
         out.extend(",\"weight\":")
         str.push_i32(out, g.weight)
         out.extend(",\"display_name\":")
-        quote(out, &g.display)
+        quote(out, &blob_text(g.display))
         out.push(b'}')
     }
     out.push(b']')
     true
+}
+
+// A profile needs the best active entry per key. A temporary open-address
+// table shares the single-key tie breaker without rescanning the subject.
+const META_BUCKETS: usize = 2 * MAX_ENTRIES
+static var META_WINNERS: [u32; META_BUCKETS] = [0; META_BUCKETS]
+
+fn meta_bucket(s: &State, key: &[u8]) -> usize {
+    var slot = (str.hash(key) as usize) % META_BUCKETS
+    while META_WINNERS[slot] != 0 {
+        let entry = &SCRATCH.entries[META_WINNERS[slot] as usize - 1]
+        if equal(&blob_text(s.nodes[entry.index].key), key) { break }
+        slot = (slot + 1) % META_BUCKETS
+    }
+    slot
 }
 
 fn meta_view(s: &State, ctx: &Context, out: &mut [u8; >..]) {
@@ -372,25 +404,30 @@ fn meta_view(s: &State, ctx: &Context, out: &mut [u8; >..]) {
         quote(out, kind_name(kind))
         out.push(b':')
         let j = meta_index(s, kind, "", ctx)
-        if j == NO { out.extend("null") } else { quote(out, &s.nodes[j].text) }
+        if j == NO { out.extend("null") } else { quote(out, &node_text(&s.nodes[j])) }
     }
     out.extend(",\"meta\":{")
-    var comma = false
+    var slots: [usize; >..] = []
     for i in 0..SCRATCH.entries.len() {
         let e = &SCRATCH.entries[i]
-        if e.index == NO || !subset(&e.ctx, ctx) { continue }
+        if e.index == NO { continue }
         let n = &s.nodes[e.index]
-        if n.kind != META || meta_index(s, META, &n.key, ctx) != e.index { continue }
-        var seen = false
-        for j in 0..i {
-            if SCRATCH.entries[j].index == e.index && subset(&SCRATCH.entries[j].ctx, ctx) { seen = true; break }
-        }
-        if seen { continue }
+        if n.kind != META || !subset(&e.ctx, ctx) { continue }
+        let slot = meta_bucket(s, &blob_text(n.key))
+        let previous = META_WINNERS[slot] as usize
+        if previous == 0 { slots.push(slot) }
+        if previous == 0 || better_meta(s, i, previous - 1) { META_WINNERS[slot] = (i + 1) as u32 }
+    }
+    var comma = false
+    for slot in slots {
+        let e = &SCRATCH.entries[META_WINNERS[slot] as usize - 1]
+        let n = &s.nodes[e.index]
+        META_WINNERS[slot] = 0
         if comma { out.push(b',') }
         comma = true
-        quote(out, &n.key)
+        quote(out, &blob_text(n.key))
         out.push(b':')
-        quote(out, &n.text)
+        quote(out, &node_text(n))
     }
     out.extend("}}")
 }

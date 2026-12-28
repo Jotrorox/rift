@@ -1,0 +1,124 @@
+// A principal with one grant needs no allocation. Additional grants live in
+// a byte row with a fixed-width offset table, so raising both limits does
+// not reserve a GiB of inline strings per ACL. The first generation of
+// manual logins and stream rules remains live until a process restart.
+// Instance grants follow the two generations of the managed server table.
+use bytes
+use config
+use mem
+use str
+
+const GRANTS: usize = 1024
+const IDENTITIES: usize = 1024
+const MANUAL_ROWS: usize = 2 * IDENTITIES + STORES
+const INSTANCE_ROWS: usize = 2 * config.MAX_BACKENDS
+const REPLAY_ROW: usize = 2 * (MANUAL_ROWS + INSTANCE_ROWS)
+const RENAME_ROW: usize = REPLAY_ROW + 2
+static var INSTANCE_STAGE: usize = 0
+static var ACL: Option<mem.Rows<u8>> = None
+
+struct Grants { row: usize, count: usize, first: [u8; ..SUBJECT] }
+const NO_GRANTS: Grants = Grants { row: 0, count: 0, first: [] }
+
+fn manual_row(index: usize) -> usize {
+    if INITIALIZED { MANUAL_ROWS + index } else { index }
+}
+
+fn principal_rows(p: &mut Principal, row: usize) {
+    p.publish.row = row
+    p.subscribe.row = row + 1
+}
+
+fn take_acl() -> mem.Rows<u8> {
+    let owned = ACL
+    ACL = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
+
+fn grant_value(data: &[u8], i: usize) -> &[u8] {
+    let at = bytes.get_u32be(data, (i - 1) * 4) as usize
+    &data[at + 2..at + 2 + bytes.get_u16be(data, at) as usize]
+}
+
+fn grant_at(grants: &Grants, i: usize) -> [u8; ..SUBJECT] {
+    if i == 0 { return grants.first }
+    let rows = take_acl()
+    var value: [u8; ..SUBJECT] = []
+    value.extend(grant_value(mem.row(&rows, grants.row), i))
+    ACL = Some(rows)
+    value
+}
+
+fn authorized(grants: &Grants, subject: &[u8], exact: bool = false) -> bool {
+    if grants.count == 0 { return false }
+    if str.eq(&grants.first, subject) || (!exact && covers(&grants.first, subject)) { return true }
+    if grants.count == 1 { return false }
+    let rows = take_acl()
+    let data = mem.row(&rows, grants.row)
+    var found = false
+    for i in 1..grants.count {
+        let grant = grant_value(data, i)
+        if str.eq(grant, subject) || (!exact && covers(grant, subject)) { found = true; break }
+    }
+    ACL = Some(rows)
+    found
+}
+
+fn append_grant(buf: &mut mem.Buffer<u8>, i: usize, value: &[u8]) -> bool {
+    if i == 1 {
+        mem.clear(buf)
+        if mem.try_extend_zeroed(buf, (GRANTS - 1) * 4).is_err() { return false }
+    }
+    let at = mem.len(buf)
+    if mem.try_extend_zeroed(buf, 2 + value.len()).is_err() { return false }
+    let data = mem.values_mut(buf)
+    bytes.set_u32be(data, (i - 1) * 4, at as u32)
+    bytes.set_u16be(data, at, value.len() as u16)
+    for i in 0..value.len() { data[at + 2 + i] = value[i] }
+    true
+}
+
+fn add_grant(out: &mut Grants, value: &[u8], unique: bool = true) -> bool {
+    if !valid_subject(value, true) { return false }
+    if unique && authorized(out, value, true) { return true }
+    if out.count == GRANTS { return false }
+    if out.count == 0 {
+        out.first.extend(value)
+    } else {
+        var rows = take_acl()
+        while mem.count(&rows) <= out.row {
+            if mem.add_row(&mut rows).is_err() { ACL = Some(rows); return false }
+        }
+        var buf = mem.empty<u8>()
+        mem.swap_row(&mut rows, out.row, &mut buf)
+        let ok = append_grant(&mut buf, out.count, value)
+        mem.swap_row(&mut rows, out.row, &mut buf)
+        let _ = mem.release(buf)
+        ACL = Some(rows)
+        if !ok { return false }
+    }
+    out.count += 1
+    true
+}
+
+fn same_grants(a: &Grants, b: &Grants) -> bool {
+    if a.count != b.count { return false }
+    for i in 0..a.count { if !str.eq(&grant_at(a, i), &grant_at(b, i)) { return false } }
+    true
+}
+
+// Generated private inboxes change when a disposable backend slot is
+// reused. Move the replacement ACL into the slot's own generation.
+fn replace_grants(dst: &mut Grants, src: Grants) {
+    if src.count > 1 {
+        var rows = take_acl()
+        var buf = mem.empty<u8>()
+        mem.swap_row(&mut rows, src.row, &mut buf)
+        mem.swap_row(&mut rows, dst.row, &mut buf)
+        mem.swap_row(&mut rows, src.row, &mut buf)
+        let _ = mem.release(buf)
+        ACL = Some(rows)
+    }
+    dst.first = src.first
+    dst.count = src.count
+}

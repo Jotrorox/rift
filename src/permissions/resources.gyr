@@ -140,7 +140,7 @@ fn write_track(s: &mut State, p: &Resource, method: http.Method, req: json.Value
 
 fn edit_resource(method: http.Method, p: &Resource, req: json.Value, actor: &[u8], out: &mut [u8; >..]) -> u16 {
     let s = &mut STATES[1 - LIVE]
-    copy_state(s, current())
+    if !copy_state(s, current()) { return 507 }
     var fields: [u8; >..] = []
     let edit = if equal(&p.collection, "tracks") {
         write_track(s, p, method, req, &mut fields)

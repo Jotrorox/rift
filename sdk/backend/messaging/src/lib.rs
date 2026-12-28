@@ -138,7 +138,8 @@ impl Default for ConsumerConfig {
         Self {
             filter_subject: ">".into(),
             ack_wait: Duration::from_secs(30),
-            max_ack_pending: frame::MAX_FETCH,
+            // Existing durable consumers must reopen with the same window.
+            max_ack_pending: 64,
             start_sequence: 1,
         }
     }

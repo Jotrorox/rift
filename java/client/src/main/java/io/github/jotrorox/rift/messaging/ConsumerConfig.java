@@ -114,7 +114,7 @@ public record ConsumerConfig(String filterSubject, long startSequence, Duration 
         }
 
         /**
-         * @param maxAckPending 1 to 64
+         * @param maxAckPending 1 to 65,536
          * @return this builder
          */
         public Builder maxAckPending(int maxAckPending) {

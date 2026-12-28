@@ -41,6 +41,21 @@ pub fn file_template_root() -> [u8; ..1024] {
     resolved("local/templates").unwrap_or(empty)
 }
 
+// A local broker delegation must stay out of browsable roots, game
+// backups and anything that might be copied into a launch directory.
+pub fn keeper_storage_safe(root: &[u8]) -> bool {
+    if root.len() == 0 || contains(&file_template_root(), root) || contains(&BACKUP.directory, root) { return false }
+    for i in 0..config.NBACKENDS {
+        let d = &LIVE[i]
+        if contains(&d.directory, root) || contains(&d.recipe.map, root) { return false }
+        var layers = str.split(&d.recipe.layers, 0)
+        while let Some(s) = layers.next() { if contains(s, root) { return false } }
+        var plugins = str.split(&d.recipe.plugins, 0)
+        while let Some(s) = plugins.next() { if contains(s, root) { return false } }
+    }
+    true
+}
+
 fn private_storage(root: &[u8]) -> bool {
     if root.len() == 0 || contains(root, &STATE) || overlaps(root, &BACKUP.directory) { return true }
     if config.PATH.len() == 0 { return false }

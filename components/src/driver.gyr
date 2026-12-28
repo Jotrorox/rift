@@ -8,7 +8,7 @@ use wasm
 use wasm.rift
 use wasm.wasi
 
-static var POLICY: rift.Policy = rift.Policy { callbacks: 128, timeout_ns: 500000000, ..rift.DEFAULT }
+static var POLICY: rift.Policy = rift.Policy { callbacks: 4096, timeout_ns: 500000000, ..rift.DEFAULT }
 static var NAME: [u8; ..32] = []
 static var START: u64 = 0
 
@@ -40,7 +40,7 @@ fn payload(v: wasi.Value) -> Result<wasi.Value, wasm.Error> {
     match wasi.payload(v)? { Some(item) => Ok(item), None => Err(wasm.Error.Signature) }
 }
 
-fn registration(p: &rift.Plugin, app: &wasi.App) -> Result<(), wasm.Error> {
+fn registration(p: &rift.Plugin, app: &wasi.App, lists: &mut [u8; >..]) -> Result<(), wasm.Error> {
     let result = wasi.returned(&p.instance, app)?
     if rift.phase(p) != rift.Phase.Ready {
         ipc.start(&mut OUT, ipc.FAIL)
@@ -50,7 +50,13 @@ fn registration(p: &rift.Plugin, app: &wasi.App) -> Result<(), wasm.Error> {
     let commands = wasi.field(payload(result)?, "commands")?
     let n = wasi.count(commands)?
     if n > 64 || (n > 0 && !rift.enabled(p, "command")) { return Err(wasm.Error.Limit) }
-    ipc.start(&mut OUT, ipc.READY)
+    var streamed = false
+    for i in 0..n {
+        let kind = wasi.case(wasi.field(wasi.item(commands, i)?, "suggest")?)?
+        if str.eq(kind, "fixed") { streamed = true; break }
+    }
+    ipc.start(&mut OUT, if streamed { ipc.READY_LISTS } else { ipc.READY })
+    if streamed { ipc.number(&mut OUT, 0) }
     var mask: u32 = 0
     let explicit = wasi.count(wasi.field(payload(result)?, "hooks")?)? != 0
     if !explicit { mask |= ipc.DEFAULT_HOOKS }
@@ -69,8 +75,23 @@ fn registration(p: &rift.Plugin, app: &wasi.App) -> Result<(), wasm.Error> {
         let suggest = wasi.field(c, "suggest")?
         let kind = wasi.case(suggest)?
         ipc.bytes(&mut OUT, kind)
-        if str.eq(kind, "fixed") { write_strings(payload(suggest)?, 32)? }
+        if str.eq(kind, "fixed") {
+            let list = payload(suggest)?
+            let count = wasi.count(list)?
+            if count > ipc.SUGGESTIONS { return Err(wasm.Error.Limit) }
+            ipc.number(&mut OUT, count as u32)
+            for j in 0..count {
+                let word = wasi.text(wasi.item(list, j)?)?
+                if !ipc.valid_word(word) { return Err(wasm.Error.Signature) }
+                lists.push((word.len() >> 8) as u8)
+                lists.push(word.len() as u8)
+                lists.extend(word)
+            }
+        }
         write_strings(wasi.field(c, "aliases")?, 16)?
+    }
+    if streamed {
+        for i in 0..4 { OUT.data[3 + i] = (lists.len() >> (24 - 8 * i)) as u8 }
     }
     Ok(())
 }
@@ -149,7 +170,11 @@ fn begin(p: &mut rift.Plugin, w: &mut wasi.Writer, kind: usize, r: &mut ipc.Read
     option(w, wasi.at_field(w, ctx, "command")?, command)?
     if kind == ipc.COMMAND || kind == ipc.SUGGEST { wasi.set_text(w, wasi.at_field(w, ctx, "args")?, line)? }
     if kind == ipc.SUGGEST {
-        wasi.set_text(w, wasi.at_field(w, ctx, "word")?, ipc.read(&IN, r))?
+        let word = ipc.read(&IN, r)
+        if word.len() > 1024 { return Err(wasm.Error.Limit) }
+        PREFIX.clear()
+        PREFIX.extend(word)
+        wasi.set_text(w, wasi.at_field(w, ctx, "word")?, word)?
         wasi.set_unsigned(w, wasi.at_field(w, ctx, "position")?, ipc.read_number(&IN, r) as u64)?
     }
     if kind == ipc.TRANSFER || kind == ipc.SWITCH || kind == ipc.LEAVE || kind == ipc.KICK { option(w, wasi.at_field(w, ctx, "reason")?, line)? }
@@ -244,8 +269,12 @@ fn run(code: &wasi.Linked, name: &[u8], config: &[u8]) -> Result<(), wasm.Error>
     // Validate staged data before advertising a prepared worker. This also
     // runs for `rift check`, which never sends ACTIVATE.
     if rift.phase(&p) == rift.Phase.Ready { validate_files(&p.instance.ctx)? }
-    registration(&p, &app)?
-    if !send() || rift.phase(&p) != rift.Phase.Ready { return Ok(()) }
+    {
+        var lists: [u8; >..] = []
+        registration(&p, &app, &mut lists)?
+        if !send() || rift.phase(&p) != rift.Phase.Ready { return Ok(()) }
+        if lists.len() != 0 && stdio.write_out(&lists).is_err() { return Err(wasm.Error.Host) }
+    }
     while receive() {
         WEB_REPLY = 0
         var r = ipc.reader()
@@ -259,9 +288,10 @@ fn run(code: &wasi.Linked, name: &[u8], config: &[u8]) -> Result<(), wasm.Error>
             wasi.host_activate(UNRESTRICTED)
             save_files(&p.instance.ctx)?
         } else if op == ipc.RELOAD {
+            let n = ipc.read_number(&IN, &mut r) as usize
+            if !ipc.done(&IN, &r) || !read_settings(n) { return Err(wasm.Error.Signature) }
             let reload = rift.begin(&mut p, &mut w, "reload")?
-            wasi.set_text(&mut w, wasi.at_item(&w, reload, 0)?, ipc.read(&IN, &mut r))?
-            if !ipc.done(&IN, &r) { return Err(wasm.Error.Signature) }
+            wasi.set_text(&mut w, wasi.at_item(&w, reload, 0)?, &SETTINGS[0..n])?
             call(&mut p, &app, &mut w)?
             let response = wasi.returned(&p.instance, &app)?
             if str.eq(wasi.case(response)?, "err") {

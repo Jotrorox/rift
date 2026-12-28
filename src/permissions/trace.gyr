@@ -23,7 +23,7 @@ fn write_trace_entry(s: &State, i: usize, reason: &[u8], out: &mut [u8; >..]) {
     out.extend(",\"pattern\":")
     if e.index == NO {
         fmt.push(out, "\"group.{}\"", &s.groups[e.owner].name)
-    } else { quote(out, &s.nodes[e.index].key) }
+    } else { quote(out, &blob_text(s.nodes[e.index].key)) }
     fmt.push(out, ",\"rank\":{},\"value\":{},\"contexts\":", e.rank, e.index == NO || s.nodes[e.index].allow)
     write_contexts(out, &e.ctx)
     if e.exp > 0 { fmt.push(out, ",\"expires_at\":{}", e.exp) }
@@ -36,13 +36,13 @@ fn trace_json(req: json.Value, out: &mut [u8; >..]) -> u16 {
     let target = req.get("user").as_str().unwrap_or("")
     let key = req.get("node").as_str().unwrap_or("")
     if !valid_node(key) || (!valid_username(target) && uuid(target).is_none()) { return 400 }
-    var ctx = GLOBAL
+    var ctx = builder(ACTIVE_POOL)
     let explicit = json.has(req, "contexts")
     if explicit {
         if !read_contexts(req.get("contexts"), &mut ctx) { return 400 }
     } else { ctx = match active_context(target) { Some(ctx) => ctx, None => return 400 } }
     let owner = user(s, target)
-    if !compile_subject(s, owner, now()) { return 409 }
+    if !compile_subject(s, owner, now()) || !report_fits(s, key) { return 409 }
     let best = winner(s, key, &ctx)
     fmt.push(out, "{{\"revision\":{},\"node\":", s.revision)
     quote(out, key)

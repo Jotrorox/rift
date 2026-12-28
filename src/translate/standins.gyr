@@ -1,5 +1,5 @@
 // Some registry IDs have a one-way mapping. Authorize a return only
-// against the exact stack this backend supplied for this window and slot.
+// against the exact stack this backend supplied for an observed slot.
 // One page per affected stage holds variable-length records, oldest first.
 // Each is window, slot, visible length, original length, the first 16 bytes
 // of SHA-256 over the visible stack and the original backend stack.
@@ -8,6 +8,8 @@ use str
 use wire
 
 const STANDIN_HEADER: usize = 22
+// Outside the entire u16 range of packet slot numbers.
+const ALL_SLOTS: usize = 65536
 
 fn standin_size(page: &[u8], p: usize) -> usize {
     STANDIN_HEADER + ((page[p + 4] as usize) << 8) + page[p + 5] as usize
@@ -55,24 +57,36 @@ fn inventory_reset(source: i32, id: i32, down: bool) -> bool {
     id == 17 || id == 60 || id == 50 || id == 84
 }
 
-fn standin_clear(t: &mut State) {
+fn release_standins(t: &mut State) {
     if t.standins == 0 { return }
     release_page(t.standins)
     t.standins = 0
 }
 
-fn standin_forget(t: &mut State, window: i32, index: usize = 65535) {
+fn standin_clear(t: &mut State) {
+    release_standins(t)
+    t.player_views = [0; PLAYER_SLOTS]
+    t.lifted_slot = 0
+}
+
+fn forget_view(t: &mut State, window: i32, index: usize) {
+    if window != 0 { return }
+    if index == ALL_SLOTS { t.player_views = [0; PLAYER_SLOTS] } else if index < PLAYER_SLOTS { t.player_views[index] = 0 }
+}
+
+fn standin_forget(t: &mut State, window: i32, index: usize = ALL_SLOTS) {
+    forget_view(t, window, index)
     if t.standins == 0 { return }
     let page = &mut ARENA[t.standins - 1].bytes
     var p: usize = 0
     while p < page.len() {
         let affected = if window == -1 { page[p] != 0 } else { page[p] as i32 == window }
-        if affected && (index == 65535 || page[p + 1] as usize == index) {
+        if affected && (index == ALL_SLOTS || page[p + 1] as usize == index) {
             standin_drop(page, p)
-            if index != 65535 { break }
+            if index != ALL_SLOTS { break }
         } else { p += standin_size(page, p) }
     }
-    if page.len() == 0 { standin_clear(t) }
+    if page.len() == 0 { release_standins(t) }
 }
 
 fn note_standin(t: &mut State, index: usize) {
@@ -97,6 +111,7 @@ fn standin_save(t: &mut State, window: i32, index: usize, visible: &[u8], origin
 }
 
 fn standin_return(t: &mut State, r: &mut Reader, window: i32, index: usize, allow: bool) -> bool {
+    forget_view(t, window, index)
     if t.standins == 0 || r.bad { return false }
     let page = &mut ARENA[t.standins - 1].bytes
     var p: usize = 0
@@ -118,7 +133,7 @@ fn standin_return(t: &mut State, r: &mut Reader, window: i32, index: usize, allo
         }
     }
     standin_drop(page, p)
-    if page.len() == 0 { standin_clear(t) }
+    if page.len() == 0 { release_standins(t) }
     matched
 }
 
@@ -158,9 +173,7 @@ fn inventory_entries(t: &mut State, r: &mut Reader, content: bool) {
 
 fn inventory_creative(t: &mut State, r: &mut Reader) {
     let index = int16(r) as usize
-    if !standin_return(t, r, 0, index, index < 46) { inventory_item(r, true) }
-    // Open menus can mirror a player slot under a different index.
-    standin_forget(t, -1)
+    creative_stack(t, r, index)
 }
 
 // Through 1.16 the final stack is the pre-click slot. Later clients

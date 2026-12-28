@@ -13,16 +13,20 @@ static var BUS_DEADLINE: u64 = 0
 fn bus_call(id: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slot) -> Result<(), wasm.Error> {
     let subject = wasi.text(wasi.item(args, 0)?)?
     let payload = wasi.blob_bytes(wasi.item(args, 1)?)?
-    if subject.len() == 0 || subject.len() > 255 { return reject(w, reply, "invalid bus subject") }
+    // The proxy validates the broker's configured subject length and syntax.
+    if subject.len() == 0 { return reject(w, reply, "invalid bus subject") }
     let reserve = clock.monotonic_ns() + 100000000
     if BUS_DEADLINE < reserve + 1000000 { return reject(w, reply, "insufficient bus request time remaining") }
-    let budget = ((BUS_DEADLINE - reserve) / 1000000).min(400) as u32
+    let budget = ((BUS_DEADLINE - reserve) / 1000000).min(ipc.MAX_REQUEST_MS as u64) as u32
     ipc.start(&mut OUT, ipc.SERVICE)
     ipc.put(&mut OUT, ipc.BUS_CALL)
     match id {
         rift.BUS_REQUEST => {
             ipc.put(&mut OUT, 1)
             let requested = wasi.unsigned(wasi.item(args, 2)?)? as u32
+            if requested == 0 || requested > ipc.MAX_REQUEST_MS {
+                return reject(w, reply, "bus request timeout must be 1 through 60000 ms")
+            }
             ipc.number(&mut OUT, requested.min(budget))
         }
         rift.BUS_STREAM_PUBLISH => {

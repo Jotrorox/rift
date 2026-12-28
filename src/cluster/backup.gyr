@@ -4,6 +4,7 @@
 // before serializing on the same executor turn as the application state.
 use bus
 use bytes
+use collections.set as digests
 use control
 use crypto.sha256
 use fmt
@@ -19,6 +20,7 @@ use raft.disk
 const BACKUP_BARRIER: u8 = 13
 const ARCHIVE_MAGIC: [u8] = "RIFT-CLUSTER-2"
 const ARCHIVE_WITH_HISTORY: [u8] = "RIFT-CLUSTER-3"
+const ARCHIVE_WITH_PAYLOADS: [u8] = "RIFT-CLUSTER-4"
 // The standard library's streaming SHA-256 tracks bytes in a u32.
 const CHECKSUM_LIMIT: u64 = 4294967295
 static var BARRIER: [u8; 16] = [0; 16]
@@ -73,19 +75,52 @@ async fn read_barrier() -> bool {
     false
 }
 
-fn capture_archive(index: u64, audit: permissions.AuditCursor, out: &mut mem.Buffer<u8>) -> bool {
-    var image: [u8; >..] = []
-    if audit.end == 0 { image.extend(&ARCHIVE_MAGIC) } else {
-        image.extend(&ARCHIVE_WITH_HISTORY)
-        put_number(&mut image, audit.end)
-        put_number(&mut image, audit.revision)
+// A version 4 archive has one copy of each unique block. The root
+// checksum covers the header, application metadata, history and ordered
+// (size, digest) pairs. Each digest covers the following payload bytes.
+// No single SHA-256 stream has to absorb a multi-GiB file.
+fn archive_directory(refs: &[u8], unique: &mut mem.Buffer<u8>) -> bool {
+    var seen: [PayloadPins; >..] = []
+    for i in 0..refs.len() / REFERENCE {
+        let reference = &refs[i * REFERENCE..(i + 1) * REFERENCE]
+        if reference_size(reference) == 0 { return false }
+        let count = digests.len(&seen)
+        if !pin_digest(&mut seen, &reference[4..REFERENCE]) { return false }
+        if count != digests.len(&seen) && mem.try_extend(unique, reference).is_err() { return false }
     }
+    true
+}
+
+fn capture_archive(index: u64, audit: permissions.AuditCursor, out: &mut mem.Buffer<u8>, blocks: &mut mem.Buffer<u8>) -> bool {
+    var image: [u8; >..] = []
     bus.put_string(&mut image, &LIVE.group)
     put_number(&mut image, index)
     image.extend(&LIVE.portable)
+    var refs: [u8; >..] = []
+    begin_capture()
     write_payload(&mut image, true)
-    image.len() <= MAX_IMAGE && image.len() as u64 + audit.end <= CHECKSUM_LIMIT &&
-        mem.try_extend(out, &image).is_ok()
+    if !end_capture(&mut refs) || !archive_directory(&refs, blocks) { return false }
+    var header: [u8; >..] = []
+    if refs.len() != 0 {
+        header.extend(&ARCHIVE_WITH_PAYLOADS)
+        put_number(&mut header, audit.end)
+        put_number(&mut header, audit.revision)
+        put_number(&mut header, (header.len() + 8 + image.len()) as u64)
+    } else if audit.end == 0 { header.extend(&ARCHIVE_MAGIC) } else {
+        header.extend(&ARCHIVE_WITH_HISTORY)
+        put_number(&mut header, audit.end)
+        put_number(&mut header, audit.revision)
+    }
+    let size = image.len() + header.len()
+    size <= MAX_IMAGE && audit.end <= CHECKSUM_LIMIT && (size + mem.len(blocks)) as u64 + audit.end <= CHECKSUM_LIMIT &&
+        mem.try_extend(out, &header).is_ok() && mem.try_extend(out, &image).is_ok()
+}
+
+fn capture_exported_block(reference: &[u8], out: &mut mem.Buffer<u8>) -> bool {
+    var part: [u8; >..] = []
+    mem.clear(out)
+    load_payload(&LIVE.store, reference, &mut part) &&
+        mem.try_extend(out, reference).is_ok() && mem.try_extend(out, &part).is_ok()
 }
 
 fn capture_history(offset: u64, count: usize, out: &mut mem.Buffer<u8>) -> bool {
@@ -94,10 +129,10 @@ fn capture_history(offset: u64, count: usize, out: &mut mem.Buffer<u8>) -> bool 
     permissions.export_block(offset, count, &mut part) && mem.try_extend(out, &part).is_ok()
 }
 
-async fn write_archive(dest: &[u8], image: &[u8], history: u64) -> bool {
+async fn write_archive(dest: &[u8], image: &[u8], history: u64, refs: &[u8]) -> u64 {
     let f = match file.open_with(dest, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | disk.CREATE_FLAGS, 0x180) {
         Ok(f) => f,
-        Err(_) => return false,
+        Err(_) => return 0,
     }
     // The image is independent of the live log from here on. Return to
     // the executor between blocks so large exports do not starve leases.
@@ -123,16 +158,27 @@ async fn write_archive(dest: &[u8], image: &[u8], history: u64) -> bool {
         if (await file.write_async(&f, mem.values(&block), at as u64 + appended)).is_err() { break }
         appended += count as u64
     }
+    var bytes_written = at as u64 + appended
+    var i: usize = 0
+    while at == image.len() && appended == history && i < refs.len() && !control.CLOSING {
+        await timer.after(1.ms())
+        let reference = &refs[i..i + REFERENCE]
+        if !capture_exported_block(reference, &mut block) { break }
+        sha256.update(&mut hash, reference)
+        if (await file.write_async(&f, mem.values(&block), bytes_written)).is_err() { break }
+        bytes_written += mem.len(&block) as u64
+        i += REFERENCE
+    }
     let _ = mem.release(block)
     // The final digest is also a completion marker. Interrupted or partial
     // writes always fail import, and retries never overwrite an old export.
     let digest = sha256.finish(&mut hash)
-    let wrote = at == image.len() && appended == history &&
-        (await file.write_sync_async(&f, &digest, at as u64 + appended)).is_ok()
+    let wrote = at == image.len() && appended == history && i == refs.len() &&
+        (await file.write_sync_async(&f, &digest, bytes_written)).is_ok()
     let closed = file.close(f).is_ok()
-    if !wrote || !closed { let _ = file.remove(dest); return false }
+    if !wrote || !closed { let _ = file.remove(dest); return 0 }
     let folder = path.dirname(dest)
-    sync_directory(if folder.len() == 0 { "." } else { folder })
+    if sync_directory(if folder.len() == 0 { "." } else { folder }) { bytes_written + 32 } else { 0 }
 }
 
 pub async fn backup(dest: &[u8], out: &mut mem.Buffer<u8>) -> bool {
@@ -142,11 +188,15 @@ pub async fn backup(dest: &[u8], out: &mut mem.Buffer<u8>) -> bool {
     let index = APPLIED
     let audit = permissions.export_cursor()
     var image = mem.empty<u8>()
-    let ok = capture_archive(index, audit, &mut image) && await write_archive(dest, mem.values(&image), audit.end)
-    let size = mem.len(&image) as u64 + audit.end + 32
+    var refs = mem.empty<u8>()
+    var size: u64 = 0
+    if capture_archive(index, audit, &mut image, &mut refs) {
+        size = await write_archive(dest, mem.values(&image), audit.end, mem.values(&refs))
+    }
+    let _ = mem.release(refs)
     let _ = mem.release(image)
     EXPORTING = false
-    if !ok { return false }
+    if size == 0 { return false }
     var reply: [u8; >..] = []
     fmt.push(&mut reply, "{{\"ok\":true,\"applied\":{},\"bytes\":{},\"file\":", index, size)
     quoted(&mut reply, dest)
@@ -159,18 +209,45 @@ struct BackupHistory {
     hash: [u8; 32],
 }
 
+fn unpack_archive_blocks(f: &file.File, start: u64, end: u64, hash: &mut sha256.Soft) -> bool {
+    if start >= end { return false }
+    var offset = start
+    var reference: [u8; REFERENCE] = [0; REFERENCE]
+    var block = match mem.buffer<u8>(BLOCK) { Ok(b) => b, Err(_) => return false }
+    if mem.try_extend_zeroed(&mut block, BLOCK).is_err() { let _ = mem.release(block); return false }
+    var count: u64 = 0
+    while offset < end {
+        if end - offset < REFERENCE as u64 || file.read_exact_at(f, &mut reference, offset).is_err() { break }
+        let size = reference_size(&reference)
+        count += 1
+        if size == 0 || count > MAX_REFERENCES as u64 || count * REFERENCE as u64 + start > CHECKSUM_LIMIT ||
+            end - offset < (REFERENCE + size) as u64 { break }
+        let part = &mut mem.values_mut(&mut block)[0..size]
+        if file.read_exact_at(f, part, offset + REFERENCE as u64).is_err() ||
+            !equal_bytes(&sha256.digest_of(part), &reference[4..REFERENCE]) ||
+            !save_payload(&PREPARED, part, &reference[4..REFERENCE]) { break }
+        sha256.update(hash, &reference)
+        offset += (REFERENCE + size) as u64
+    }
+    let _ = mem.release(block)
+    offset == end
+}
+
 fn read_archive(f: &file.File, data: &mut [u8; >..], history: &mut BackupHistory) -> bool {
     let n = file.size(f).unwrap_or(0)
-    if n < 62 || n - 32 > CHECKSUM_LIMIT { return false }
-    var head: [u8; 30] = [0; 30]
+    if n < 62 { return false }
+    var head: [u8; 38] = [0; 38]
     if file.read_exact_at(f, &mut head, 0).is_err() { return false }
-    if equal_bytes(&head[0..14], &ARCHIVE_WITH_HISTORY) {
+    let paged = equal_bytes(&head[0..14], &ARCHIVE_WITH_PAYLOADS)
+    if paged || equal_bytes(&head[0..14], &ARCHIVE_WITH_HISTORY) {
         history.audit.end = bytes.get_u64be(&head, 14)
         history.audit.revision = bytes.get_u64be(&head, 22)
-        if history.audit.end == 0 || history.audit.end > n - 62 || history.audit.revision == 0 { return false }
+        if history.audit.end > n - 62 || history.audit.end > CHECKSUM_LIMIT ||
+            history.audit.end == 0 && !paged || history.audit.end != 0 && history.audit.revision == 0 { return false }
     }
-    let size = n - 32 - history.audit.end
-    if size > MAX_IMAGE as u64 || !data.try_reserve(size as usize) { return false }
+    let size = if paged { bytes.get_u64be(&head, 30) } else { n - 32 - history.audit.end }
+    if size < 30 || size > MAX_IMAGE as u64 || size + history.audit.end > n - 32 ||
+        size + history.audit.end > CHECKSUM_LIMIT || !data.try_reserve(size as usize) { return false }
     var chunk: [u8; 16384] = [0; 16384]
     while data.len() < size as usize {
         let used = chunk.len().min(size as usize - data.len())
@@ -181,8 +258,9 @@ fn read_archive(f: &file.File, data: &mut [u8; >..], history: &mut BackupHistory
     sha256.update(&mut hash, data)
     var audit = sha256.new()
     var at = size
-    while at < n - 32 {
-        let count = (n - 32 - at).min(chunk.len() as u64) as usize
+    let end = size + history.audit.end
+    while at < end {
+        let count = (end - at).min(chunk.len() as u64) as usize
         if file.read_exact_at(f, &mut chunk[0..count], at).is_err() { return false }
         sha256.update(&mut hash, &chunk[0..count])
         sha256.update(&mut audit, &chunk[0..count])
@@ -190,14 +268,18 @@ fn read_archive(f: &file.File, data: &mut [u8; >..], history: &mut BackupHistory
     }
     history.hash = sha256.finish(&mut audit)
     var check: [u8; 32] = [0; 32]
-    file.read_exact_at(f, &mut check, at).is_ok() && equal_bytes(&sha256.finish(&mut hash), &check) &&
+    if paged && !unpack_archive_blocks(f, end, n - 32, &mut hash) { return false }
+    file.read_exact_at(f, &mut check, n - 32).is_ok() && equal_bytes(&sha256.finish(&mut hash), &check) &&
         file.size(f).unwrap_or(0) == n
 }
 
 fn decode_archive(data: &[u8], group: &[u8]) -> Result<(), bytes.Error> {
     var r = bytes.reader(data)
     let magic = r.read_bytes(ARCHIVE_MAGIC.len())?
-    if equal_bytes(magic, &ARCHIVE_WITH_HISTORY) {
+    if equal_bytes(magic, &ARCHIVE_WITH_PAYLOADS) {
+        let _ = r.read_bytes(24)?
+        enable_features(PAYLOAD_FEATURE)?
+    } else if equal_bytes(magic, &ARCHIVE_WITH_HISTORY) {
         let _ = r.read_bytes(16)?
     } else if !equal_bytes(magic, &ARCHIVE_MAGIC) { return Err(bytes.Error.Tag) }
     let original = bus.read_string(&mut r)?
@@ -231,5 +313,7 @@ fn import_archive(source: &[u8], group: &[u8]) -> bool {
 pub fn restore_archive(source: &[u8], dest: &[u8], group: &[u8]) -> bool {
     if !disk.SUPPORTED || NEXT.store.len() == 0 { return bad("restore requires a supported Raft storage_path") }
     if !bus.valid_name(group) || !missing(dest) { return bad("use a valid group and a new destination directory") }
-    import_archive(source, group) && publish_survivor(dest, group, true)
+    if !prepare_recovery(dest, true) { return false }
+    if !import_archive(source, group) { discard_prepared(); return false }
+    publish_survivor(dest, group, true)
 }

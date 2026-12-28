@@ -25,6 +25,15 @@ import urllib.request
 import uuid
 import zlib
 
+@contextmanager
+def concurrent_action(action, *args, **kwargs):
+    """Drive the game client while the operator waits for its new world."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        outcome = pool.submit(action, *args, **kwargs)
+        yield outcome
+        outcome.result()
+
+
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "target" / "minecraft"
 SERVERS = json.loads((ROOT / "tests" / "servers.json").read_text())

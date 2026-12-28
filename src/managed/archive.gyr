@@ -17,19 +17,22 @@ use str.utf8
 
 const HEADER: usize = 116
 const FOOTER: usize = 68
+const FILE_ATTRIBUTES: usize = 10
 const TOO_LARGE: Errno = Errno { code: sys.E2BIG }
 const DAMAGED: Errno = Errno { code: sys.EIO }
 static var ARCHIVE_BUFFER: [u8; 65536] = [0; 65536]
 
-fn archive_identity(i: usize) -> [u8; 32] {
+fn archive_identity(i: usize) -> [u8; 32] { game_identity(backup_name(i)) }
+
+fn game_identity(game: &[u8]) -> [u8; 32] {
     var hash = sha256.new()
     sha256.update(&mut hash, "rift/world/v2\0")
-    sha256.update(&mut hash, backup_name(i))
+    sha256.update(&mut hash, game)
     sha256.finish(&mut hash)
 }
 
-fn header(i: usize, snapshot: &Snapshot) -> [u8; HEADER] {
-    let digest = archive_identity(i)
+fn header(game: &[u8], snapshot: &Snapshot) -> [u8; HEADER] {
+    let digest = game_identity(game)
     var data: [u8; HEADER] = [0; HEADER]
     let magic: &[u8] = "RIFTBK02"
     for j in 0..8 { data[j] = magic[j] }
@@ -38,6 +41,10 @@ fn header(i: usize, snapshot: &Snapshot) -> [u8; HEADER] {
     data[48] = if snapshot.live { 1 } else { 0 }
     data[49] = if snapshot.flushed { 1 } else { 0 }
     data[50] = snapshot.owner.len() as u8
+    // Record the pool in each manifest so a settings change never
+    // changes where an existing snapshot looks for its files.
+    data[51] = if snapshot.pooled { 1 } else { 0 }
+    if snapshot.attributes { data[51] |= 2 }
     for j, b in &snapshot.owner { data[52 + j] = b }
     data
 }
@@ -54,7 +61,7 @@ fn footer(summary: &Snapshot) -> [u8; 36] {
     data
 }
 
-fn metadata(i: usize, id: u64, archive: &file.File) -> Result<Snapshot, Errno> {
+fn metadata(game: &[u8], id: u64, archive: &file.File) -> Result<Snapshot, Errno> {
     let n = file.size(archive)?
     if n < (HEADER + FOOTER) as u64 { return Err(DAMAGED) }
     var start: [u8; HEADER] = [0; HEADER]
@@ -64,16 +71,17 @@ fn metadata(i: usize, id: u64, archive: &file.File) -> Result<Snapshot, Errno> {
     var summary = Snapshot {
         id: id, size: bytes.get_u64be(&end, 4), files: bytes.get_u32be(&end, 12), entries: bytes.get_u32be(&end, 16),
         skipped: bytes.get_u32be(&end, 20), changed: bytes.get_u64be(&end, 24), objects: bytes.get_u32be(&end, 32),
-        live: start[48] == 1, flushed: start[49] == 1, owner: [],
+        live: start[48] == 1, flushed: start[49] == 1, pooled: start[51] & 1 != 0, attributes: start[51] & 2 != 0, owner: [],
     }
     if start[50] > 64 || summary.flushed && !summary.live { return Err(DAMAGED) }
     summary.owner.extend(&start[52..52 + start[50] as usize])
-    if !utf8.valid(&summary.owner) || !str.eq(&start, &header(i, &summary)) { return Err(INVALID) }
+    if !utf8.valid(&summary.owner) || !str.eq(&start, &header(game, &summary)) { return Err(INVALID) }
     if !str.eq(&end, &footer(&summary)) || summary.files > summary.entries || summary.files == 0 ||
         summary.changed > summary.size || summary.objects > summary.files { return Err(DAMAGED) }
     if summary.size > BACKUP.bytes || summary.entries as usize > BACKUP.files { return Err(TOO_LARGE) }
     let body = n - (HEADER + FOOTER) as u64
-    let refs = summary.files as u64 * 32
+    let ref_size: u64 = if summary.attributes { (32 + FILE_ATTRIBUTES) as u64 } else { 32 }
+    let refs = summary.files as u64 * ref_size
     if body < refs + summary.entries as u64 * 13 || body > refs + summary.entries as u64 * 1035 { return Err(DAMAGED) }
     Ok(summary)
 }
@@ -128,7 +136,7 @@ fn entry_header(kind: u8, name: &[u8], size: u64) -> [u8; 12] {
     data
 }
 
-struct ArchiveEntry { kind: u8, name: [u8; ..1024], size: u64, digest: [u8; 32] }
+struct ArchiveEntry { kind: u8, name: [u8; ..1024], size: u64, digest: [u8; 32], mode: u32, mtime: u64 }
 
 fn read_entry(archive: &mut file.File, hash: &mut sha256.Soft, remaining: &mut Snapshot) -> Result<ArchiveEntry, Errno> {
     var prefix: [u8; 12] = [0; 12]
@@ -141,7 +149,7 @@ fn read_entry(archive: &mut file.File, hash: &mut sha256.Soft, remaining: &mut S
     var name: [u8; 1024] = [0; 1024]
     read_record_bytes(archive, hash, &mut name[0..n])?
     if !safe_relative(&name[0..n]) { return Err(INVALID) }
-    var item = ArchiveEntry { kind: kind, name: [], size: size, digest: [0; 32] }
+    var item = ArchiveEntry { kind: kind, name: [], size: size, digest: [0; 32], mode: 0, mtime: 0 }
     item.name.extend(&name[0..n])
     if kind == 1 {
         if size != 0 { return Err(DAMAGED) }
@@ -150,12 +158,21 @@ fn read_entry(archive: &mut file.File, hash: &mut sha256.Soft, remaining: &mut S
         remaining.files -= 1
         remaining.size -= size
         read_record_bytes(archive, hash, &mut item.digest)?
+        if remaining.attributes {
+            var data: [u8; FILE_ATTRIBUTES] = [0; FILE_ATTRIBUTES]
+            read_record_bytes(archive, hash, &mut data)?
+            item.mode = bytes.get_u16be(&data, 0) as u32
+            item.mtime = bytes.get_u64be(&data, 2)
+            if item.mode > 0x1ff || (item.mode & 0x49 != 0) != (kind == 3) { return Err(DAMAGED) }
+        }
     }
     Ok(item)
 }
 
-fn object_folder(i: usize) -> Result<[u8; ..1024], Errno> {
-    let folder = file_path(&bucket(i), "objects")?
+fn object_folder(i: usize, pooled: bool) -> Result<[u8; ..1024], Errno> {
+    let folder = if pooled && !BACKUP.s3_only {
+        file_path(&BACKUP.directory, ".rift-objects")?
+    } else { file_path(&bucket(i), "objects")? }
     if absent(&folder) {
         dir.create(&folder)?
         file.chmod(&folder, 0x1C0)?
@@ -164,9 +181,9 @@ fn object_folder(i: usize) -> Result<[u8; ..1024], Errno> {
     Ok(folder)
 }
 
-fn object_name(i: usize, digest: &[u8; 32]) -> Result<[u8; ..1024], Errno> {
+fn object_name(i: usize, digest: &[u8; 32], pooled: bool) -> Result<[u8; ..1024], Errno> {
     let label = hex_digest(digest)
-    let parent = file_path(&object_folder(i)?, &label[0..2])?
+    let parent = file_path(&object_folder(i, pooled)?, &label[0..2])?
     if absent(&parent) { dir.create(&parent)? }
     if file.lstat(&parent)?.kind != file.Kind.Dir { return Err(INVALID) }
     file_path(&parent, &label)
@@ -182,7 +199,7 @@ async fn valid_object(name: &[u8], digest: &[u8; 32], size: u64) -> Result<bool,
 
 async fn publish_object(i: usize, tmp: &[u8], digest: [u8; 32], size: u64, meta: &mut Snapshot,
     pending: &mut mem.Buffer<[u8; 32]>) -> Result<(), Errno> {
-    let target = object_name(i, &digest)?
+    let target = object_name(i, &digest, meta.pooled)?
     if (await valid_object(&target, &digest, size))? { return file.remove(tmp) }
     if !(await valid_object(tmp, &digest, size))? { return Err(DAMAGED) }
     // Keep repaired content even if the new snapshot later fails. Only
@@ -235,7 +252,7 @@ async fn store_entry(i: usize, walk: &dir.Walker, kind: dir.Kind, archive: &mut 
     let root = &LIVE[i].directory
     let name = &source[root.len() + 1..source.len()]
     if meta.entries as usize + meta.skipped as usize >= BACKUP.files { return Err(TOO_LARGE) }
-    if kind != dir.Kind.Dir && kind != dir.Kind.File {
+    if kind != dir.Kind.Dir && kind != dir.Kind.File || str.eq_ignore_case(path.basename(name), ".rift-broker-logins") {
         meta.skipped += 1
         if safe_relative(name) && SKIPPED[i].len() < 16 {
             var skipped: [u8; ..1024] = []
@@ -258,16 +275,20 @@ async fn store_entry(i: usize, walk: &dir.Walker, kind: dir.Kind, archive: &mut 
     meta.size += info.size
     put_record(archive, hash, &entry_header(if info.mode & 0x49 == 0 { 2 } else { 3 }, name, info.size))?
     put_record(archive, hash, name)?
-    put_record(archive, hash, &digest)
+    put_record(archive, hash, &digest)?
+    var data: [u8; FILE_ATTRIBUTES] = [0; FILE_ATTRIBUTES]
+    bytes.set_u16be(&mut data, 0, world_mode(info.mode) as u16)
+    bytes.set_u64be(&mut data, 2, info.mtime)
+    put_record(archive, hash, &data)
 }
 
 async fn encode_snapshot(i: usize, id: u64, archive: &mut file.File, live: bool,
     pending: &mut mem.Buffer<[u8; 32]>) -> Result<(), Errno> {
     var meta = Snapshot { id: id, size: 0, files: 0, entries: 0, changed: 0, objects: 0, skipped: 0,
-        live: live, flushed: live && BACKUP.save_commands, owner: LIVE[i].place.owner }
+        live: live, flushed: live && BACKUP.save_commands, pooled: BACKUP.deduplicate, attributes: true, owner: LIVE[i].place.owner }
     if meta.owner.len() == 0 { meta.owner.extend("local") }
     var hash = sha256.new()
-    put_record(archive, &mut hash, &header(i, &meta))?
+    put_record(archive, &mut hash, &header(backup_name(i), &meta))?
     var walk = dir.walk(&LIVE[i].directory)?
     var result: Result<(), Errno> = Ok(())
     loop {
@@ -288,8 +309,8 @@ async fn encode_snapshot(i: usize, id: u64, archive: &mut file.File, live: bool,
     await file.sync_async(archive)
 }
 
-async fn verify_snapshot(i: usize, id: u64, archive: &file.File) -> Result<(), Errno> {
-    let _ = metadata(i, id, archive)?
+async fn verify_snapshot(game: &[u8], id: u64, archive: &file.File) -> Result<(), Errno> {
+    let _ = metadata(game, id, archive)?
     let end = file.size(archive)? - 32
     let actual = (await digest_stream(archive, None, end))?
     var expected: [u8; 32] = [0; 32]
@@ -298,12 +319,27 @@ async fn verify_snapshot(i: usize, id: u64, archive: &file.File) -> Result<(), E
     Ok(())
 }
 
-fn begin_manifest(i: usize, id: u64, archive: &mut file.File, hash: &mut sha256.Soft) -> Result<Snapshot, Errno> {
-    let summary = metadata(i, id, archive)?
+// Only operate on a verified, unpublished staging file. A controller
+// can store the same snapshot in a different pool from its owner.
+async fn amend_snapshot(i: usize, archive: &mut file.File, meta: &Snapshot) -> Result<(), Errno> {
+    let end = file.size(archive)? - FOOTER as u64
+    let _ = file.seek(archive, file.Seek.Start(0))?
+    file.write(archive, &header(backup_name(i), meta))?
+    let _ = file.seek(archive, file.Seek.Start(end))?
+    file.write(archive, &footer(meta))?
+    let digest = (await digest_stream(archive, None, end + 36))?
+    let _ = file.seek(archive, file.Seek.Start(end + 36))?
+    file.write(archive, &digest)?
+    (await file.sync_async(archive))?
+    await verify_snapshot(backup_name(i), meta.id, archive)
+}
+
+fn begin_manifest(game: &[u8], id: u64, archive: &mut file.File, hash: &mut sha256.Soft) -> Result<Snapshot, Errno> {
+    let summary = metadata(game, id, archive)?
     let _ = file.seek(archive, file.Seek.Start(0))?
     var start: [u8; HEADER] = [0; HEADER]
     read_record_bytes(archive, hash, &mut start)?
-    if !str.eq(&start, &header(i, &summary)) { return Err(INVALID) }
+    if !str.eq(&start, &header(game, &summary)) { return Err(INVALID) }
     Ok(summary)
 }
 
@@ -317,21 +353,22 @@ fn end_manifest(archive: &mut file.File, hash: &mut sha256.Soft, meta: &Snapshot
     Ok(())
 }
 
-async fn restore_entry(i: usize, root: &[u8], item: &ArchiveEntry, cloud: bool) -> Result<(), Errno> {
+async fn restore_entry(i: usize, root: &[u8], item: &ArchiveEntry, cloud: bool, meta: &Snapshot) -> Result<(), Errno> {
     let dest = file_path(root, &item.name)?
     if item.kind == 1 { return dir.create(&dest) }
     var output = regular(&dest, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL)?
-    let copied = if cloud { await download_object(i, item, &mut output) } else { await copy_object(i, item, &mut output) }
+    var copied = if cloud { await download_object(i, item, &mut output, meta.pooled) } else { await copy_object(i, item, &mut output, meta.pooled) }
+    if copied.is_ok() && meta.attributes { copied = restore_file_metadata(&output, item.mode, item.mtime) }
     let synced = if copied.is_ok() { await file.sync_async(&output) } else { copied }
     let done = file.close(output)
     synced?
     done?
-    if item.kind == 3 { file.chmod(&dest, 0x1C0)? }
+    if !meta.attributes && item.kind == 3 { file.chmod(&dest, 0x1C0)? }
     Ok(())
 }
 
-async fn copy_object(i: usize, item: &ArchiveEntry, output: &mut file.File) -> Result<(), Errno> {
-    let input = regular(&object_name(i, &item.digest)?, sys.O_RDONLY)?
+async fn copy_object(i: usize, item: &ArchiveEntry, output: &mut file.File, pooled: bool) -> Result<(), Errno> {
+    let input = regular(&object_name(i, &item.digest, pooled)?, sys.O_RDONLY)?
     let result = if file.size(&input).unwrap_or(0xffffffffffffffff) == item.size {
         await digest_stream(&input, Some(output), item.size)
     } else { Err(DAMAGED) }
@@ -342,12 +379,12 @@ async fn copy_object(i: usize, item: &ArchiveEntry, output: &mut file.File) -> R
 
 async fn decode_snapshot(i: usize, id: u64, root: &[u8], archive: &mut file.File, cloud: bool) -> Result<(), Errno> {
     var hash = sha256.new()
-    let meta = begin_manifest(i, id, archive, &mut hash)?
+    let meta = begin_manifest(backup_name(i), id, archive, &mut hash)?
     if !space_for(root, meta.size) { return Err(DISK_FULL) }
     var remaining = meta
     for j in 0..meta.entries as usize {
         let item = read_entry(archive, &mut hash, &mut remaining)?
-        (await restore_entry(i, root, &item, cloud))?
+        (await restore_entry(i, root, &item, cloud, &meta))?
         if j % 24 == 23 { await timer.after(1.ms()) }
         if CLOSING || HALT_BACKUPS || JOB == Job.Moving && !moving(i) { return Err(STOPPED) }
     }

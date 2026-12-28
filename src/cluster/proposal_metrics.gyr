@@ -30,7 +30,7 @@ fn entry_kind(code: u8) -> usize {
     if code == ADMISSION { return 2 }
     if code == MEMBERSHIP { return 3 }
     if code == STREAM { return 4 }
-    if code == DEPLOY { return 5 }
+    if code == DEPLOY || code == QUEUE_LAYOUT { return 5 }
     if code == REGISTRY { return 6 }
     if code == SHARED { return 7 }
     if code == BATCHED { return 8 }

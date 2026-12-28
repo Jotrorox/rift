@@ -2,12 +2,45 @@
 
 ## Unreleased
 
+- [Service groups](docs/managed-servers.md) can grow inside their reserved
+  port ranges without renaming existing games. Distributed groups can
+  use spare ports on available hosts. Queued players keep their group seat
+  while switching members. Players can withdraw a dispatched ticket
+  during login. Queue limits and unused destinations can change live.
+- [Standalone game hosts](docs/nodes.md) can run managed servers for one
+  or more controllers. World moves preserve permissions and modification
+  times on supported hosts. Games can inherit selected host variables.
+- [Backups](docs/backups.md) can keep their only retained copy in S3.
+  Local and remote repositories support sharing identical blocks across
+  games.
+- [Cluster upgrades](docs/clustering.md#rolling-upgrades) negotiate features
+  before using new replicated formats. Peers compare live replica checksums
+  and can repair divergent copies. New peer and witness launch commands
+  verify the configured role. The release includes dedicated systemd units
+  and a [Compose example](docs/deployment.md#compose).
+- [Operator records](docs/admin.md#records-on-disk) can live in a separate
+  directory or in memory. Transfer responses report whether the destination
+  delivered a playable world. Ordinary backend names resolve when connecting.
+  The dashboard adds release previews, scoped template controls, console
+  commands and log cursors. Public status distinguishes unmeasured health.
+- [Database connections](docs/database.md) support PostgreSQL primary
+  selection and PostgreSQL and MariaDB Unix sockets.
+- [Plugins](docs/plugins.md) and Lua scripts can manage servers and check
+  the outcome of asynchronous operations. Per-plugin limits cover memory,
+  storage, subscriptions and timers. A plugin's own translations are
+  available in commands and menus.
+- Commands follow enabled services and configured aliases. Localized
+  completions include tooltips. Redrawing a menu preserves unchanged
+  actions and its window ID. Successful recovery retains styled kick text.
+- [Permissions](docs/permissions.md) support longer metadata, namespaced
+  context keys and values with spaces. Backend integrations can fetch
+  permissions before join. Paper adds contextual completions and rich replies.
 - Disposable game groups reclaim failed slots after exhausting their
   retries. Login and `/hub` try eligible members and configured fallbacks
   when a destination is unavailable. Explicit login refusals still apply.
 - Translation preserves the original item and its custom data when a
-  client returns a matching substitute from the same slot. Cross-version
-  sessions can track more than 512 entities.
+  client returns a matching substitute or copies it into another creative
+  slot. Cross-version sessions can track more than 512 entities.
 - The [permission audit](docs/permissions.md) retains older revisions and
   full batch operations. Offline names stay associated with their UUIDs
   after restart. LuckPerms imports handle more export formats and report
@@ -24,8 +57,8 @@
 - After a PostgreSQL or MariaDB outage, the controller resumes once it
   verifies database ownership and the outcome of any pending write.
   Upgrade the [database worker](docs/database.md) with the controller.
-- On Linux and macOS, `SIGHUP` reloads the configuration. Manual maintenance
-  and drain settings survive a reload. A configured permission can admit
+- Reload with `SIGHUP` on Linux or macOS and Ctrl+Break on Windows.
+  Manual maintenance and drain settings survive a reload. A configured permission can admit
   staff during maintenance. Use `rift check --strict` to validate host state
   and `rift dev` for a disposable local network.
 - The default menu reply is local. Rift probes undeclared backend versions
@@ -60,10 +93,10 @@
 - SQLite startup validates the player directory in pages. The startup
   watchdog accepts progress while checking a full directory. Upgrade
   `rift-component` and `rift-database` together with the proxy.
-- A proxy can be configured for 32,768 simultaneous connections, 128 game
-  listeners and 512 backend slots. The broker supports 1,024 clients,
+- A proxy can be configured for 65,535 simultaneous connections, 256 game
+  listeners and 1,024 backend slots. The broker supports 1,024 clients,
   128 streams per connection, 65,536 subscriptions and 1,024-byte subjects.
-  The permission store supports 1,024 groups.
+  Permission stores can hold 65,536 groups and 4,096 tracks.
   The integration catalog includes five optional Spigot builds.
 
 ## 1.0.0-gyr

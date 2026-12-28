@@ -11,6 +11,7 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import hashlib
 import io
+import json
 from pathlib import Path
 import socket
 import struct
@@ -65,6 +66,7 @@ class Backend:
         self.name, self.entity_id, self.threshold = name, entity_id, threshold
         self.login_ban, self.config_ban = login_ban, config_ban
         self.login_fail, self.login_stall = login_fail, login_stall
+        self.intent = 2
         self.on_login = None
         self.before_join = None
         self.listener = socket.socket()
@@ -108,7 +110,8 @@ class Backend:
             assert read_varint(data) == PROTOCOL
             read_string(data)
             assert len(data.read(2)) == 2
-            assert read_varint(data) == 2
+            record["intent"] = read_varint(data)
+            assert record["intent"] == self.intent
             packet_id, start = peer.receive()
             assert packet_id == 0
             record["name"] = read_string(io.BytesIO(start))
@@ -119,7 +122,8 @@ class Backend:
             if self.login_stall:
                 self.closed.wait(3)
             if self.login_ban:
-                self.reject(peer, 0, string('{"text":"' + self.login_ban + '"}'))
+                reason = self.login_ban if isinstance(self.login_ban, dict) else {"text": self.login_ban}
+                self.reject(peer, 0, string(json.dumps(reason, separators=(",", ":"), ensure_ascii=False)))
                 return
             peer.send(3, varint(self.threshold & 0xFFFFFFFF))
             peer.threshold = self.threshold if self.threshold >= 0 else None
@@ -202,10 +206,10 @@ class Backend:
 
 
 class NetworkClient(Client):
-    def __init__(self, port, name="Alice", chat=True, bootstrap=True, protocol=PROTOCOL):
+    def __init__(self, port, name="Alice", chat=True, bootstrap=True, protocol=PROTOCOL, intent=2):
         self.protocol = protocol
         self.packets = NETWORK_PROTOCOLS[protocol]
-        super().__init__(port, 2, protocol)
+        super().__init__(port, intent, protocol)
         self.name, self.chat = name, chat
         self.bootstrap = bootstrap
         self.phase = "login"
@@ -326,7 +330,7 @@ class NetworkClient(Client):
 
 
 @contextmanager
-def network(binary, backends, initial=("lobby",), hubs=("lobby",), access="", on_kick=None):
+def network(binary, backends, initial=("lobby",), hubs=("lobby",), access="", on_kick=None, commands=""):
     with tempfile.TemporaryDirectory(prefix="rift-network-") as tmp:
         directory = Path(tmp)
         port = unused_port()
@@ -340,6 +344,7 @@ def network(binary, backends, initial=("lobby",), hubs=("lobby",), access="", on
                           + "translation={detect=false},"
                           + "limits={connect_timeout_ms=1500},network={initial={" + names(initial) + "},hubs={" + names(hubs)
                           + "},access={" + access + "}"
+                          + (",commands={" + commands + "}" if commands else "")
                           + ("" if on_kick is None else ",on_kick=" + repr(on_kick)) + "}}")
         log = directory / "proxy.log"
         with process([str(binary), "--config", str(config)], directory, "proxy.log") as proxy:
@@ -494,7 +499,7 @@ def check(binary):
         # A manual return stages the whole hub list. Explicit /server
         # requests remain pinned, even when aimed at its first entry.
         with network(binary, targets, hubs=("failed", "offline", "survival", "backup"),
-                     access="survival={allow={}}") as port:
+                     access="survival={allow={}}", commands="lobby=true") as port:
             for command in ("hub", "lobby"):
                 with NetworkClient(port, command) as client:
                     client.joined("lobby")

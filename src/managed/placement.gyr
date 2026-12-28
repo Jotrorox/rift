@@ -95,12 +95,24 @@ fn read_hosts(m: &mut lua.VM, t: HostValue, name: &[u8], hosts: &mut [HostRange;
     Ok(total)
 }
 
-fn host_settings(m: &mut lua.VM, root: HostValue, group: &[u8]) -> Result<[u8; ..64], lua.Error> {
+// A standalone controller or agent keeps its service policy at the top
+// level. A controller already in a cluster has one common service plan.
+fn service_settings(m: &mut lua.VM, root: HostValue) -> Result<(HostValue, bool), lua.Error> {
     let cluster = lua.get_field(m, root, "cluster")?
-    if missing(cluster) || missing(lua.get_field(m, cluster, "services")?) {
-        return Err(invalid("group hosts require cluster.services", group))
+    if !missing(cluster) {
+        if let HostValue.Bool(false) = cluster {} else { return Ok((cluster, true)) }
     }
-    let peer = value(m, cluster, "peer", "")?
+    let node = lua.get_field(m, root, "node")?
+    if !missing(node) { return Ok((node, false)) }
+    Ok((lua.get_field(m, root, "nodes")?, false))
+}
+
+fn host_settings(m: &mut lua.VM, root: HostValue, group: &[u8]) -> Result<[u8; ..64], lua.Error> {
+    let (settings, clustered) = service_settings(m, root)?
+    if missing(settings) || missing(lua.get_field(m, settings, "services")?) {
+        return Err(invalid("group hosts require cluster.services, nodes.services or node.services", group))
+    }
+    let peer = value(m, settings, if clustered { "peer" } else { "name" }, "")?
     if peer.len() == 0 || peer.len() > 64 { return Err(invalid("expected a local peer name", group)) }
     var out: [u8; ..64] = []
     out.extend(&peer)
@@ -126,7 +138,6 @@ fn place_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostVal
     var here: [u8; ..64] = []
     if distributed {
         here = host_settings(m, root, name)?
-        if hosts.len() > g.slots { return Err(invalid("max_instances must allow at least one slot per host", name)) }
         for k in 0..hosts.len() { if config.equal(&here, &hosts[k].peer) { local = true } }
         if !local && missing(shared_services(m, root)?) {
             fields(m, t, "hosts nodes placement balance instances scaling version translation")?
@@ -136,6 +147,9 @@ fn place_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostVal
     if distributed {
         fmt.push(&mut contract, "rift/hosts/2 {} {} {} {} {} {} {} {} {} {} {} {}\n", name, g.slots, g.initial,
             g.scale, g.minimum, g.spare, g.capacity, g.percent, g.cooldown_ms, g.queue_threshold, g.fill, g.placement)
+        // Full-width groups keep the existing wire contract. Peers must
+        // agree on the ceiling before voting for any spare endpoint.
+        if g.limit < g.slots { fmt.push(&mut contract, "limit {}\n", g.limit) }
         selector_contract(g.first, hosts.len(), &mut contract)
     }
     var offset: usize = 0
@@ -146,13 +160,12 @@ fn place_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostVal
             if offset >= host.count || next == g.first + g.slots { continue }
             let i = next
             if config.present(i) { return Err(invalid("group overlaps an existing backend", name)) }
-            var label: [u8; ..56] = []
-            label.extend(name)
-            if i != g.first {
-                let suffix = fmt.text(n = 24, "-{}", i - g.first + 1)
-                label.extend(suffix.bytes())
-            }
-            if label.len() > 32 || config.backend(&label).is_some() { return Err(invalid("duplicate or overlong group member name", &label)) }
+            var label: [u8; ..32] = []
+            if i == g.first {
+                label.extend(name)
+                config.FIRST_NAMES[i] = registration_label(name, 1)
+            } else { label = registration_label(name, (i - g.first + 1) as u64) }
+            if config.backend_slot(&label).is_some() { return Err(invalid("duplicate group member name", &label)) }
             let addr = socket.SocketAddr { ip: host.ip, port: (host.first + offset) as u16 }
             for j in 0..config.NBACKENDS {
                 if !config.present(j) { continue }

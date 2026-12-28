@@ -22,7 +22,11 @@ pub const HTTP_NAMED: u8 = 0
 pub const HTTP_WEB: u8 = 1
 pub const WEB_LIMIT: usize = 256 * 1024
 pub const WEB_CONTEXT_LIMIT: usize = 1024 * 1024
-pub const SIGNATURE: &[u8] = "rift:component/6"
+// BOOT and RELOAD encode the JSON byte count as a u32. The raw bytes
+// immediately follow the entire frame, outside the two-byte frame limit.
+pub const CONFIG_LIMIT: usize = 64 * 1024
+pub const MAX_REQUEST_MS: u32 = 60000
+pub const SIGNATURE: &[u8] = "rift:component/7"
 
 pub const CONTINUE: u8 = 0
 pub const DENY: u8 = 1
@@ -187,7 +191,13 @@ pub fn done(f: &Frame, r: &Reader) -> bool { !r.bad && r.at == f.end }
 
 // Private key-value operations. The proxy derives the store identity
 // from the authenticated worker slot, never a guest-supplied path.
+// STORE_CALL carries op, namespace, key and a u32 payload length. After
+// the frame the sender writes exactly that many raw bytes. GET replies
+// carry the value length, LIST replies carry a count of (u16 key length,
+// u32 value length, key, value) tuples written directly to the pipe.
 pub const STORE_CALL: u8 = 35
+pub const STORE_VALUE_LIMIT: usize = 65536
+pub const STORE_ENTRY_LIMIT: usize = 1048576
 pub const STORE_GET: u8 = 1
 pub const STORE_SET: u8 = 2
 pub const STORE_DELETE: u8 = 3
@@ -200,3 +210,8 @@ pub const LOGGED: u8 = 14
 pub const CLOCK: u8 = 37
 pub const OUTBOUND_HTTP: u8 = 38
 pub const LEASE: u8 = 39
+
+// A menu larger than the normal u16 frame carries the target, patch ID
+// (empty for show), and a u32 length followed by that many raw JSON bytes.
+pub const MENU_DATA: u8 = 40
+pub const MENU_LIMIT: usize = 262144

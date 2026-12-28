@@ -32,7 +32,7 @@ fn input_values(s: &Screen, button: &Button, data: &[u8], out: &mut [u8; >..]) -
     if data.len() == 0 || data.len() == 1 && data[0] == 0 { return true }
     var r = wire.reader()
     let root = wire.u8_(data, &mut r)
-    if root != 10 || !button.dynamic {
+    if root != 10 || button.dynamic == 0 {
         skip_payload(data, &mut r, root, 0)
         return !r.bad && r.at == data.len()
     }
@@ -49,7 +49,7 @@ fn input_values(s: &Screen, button: &Button, data: &[u8], out: &mut [u8; >..]) -
             Some(at) => at,
             None => { skip_payload(data, &mut r, kind, 0); continue }
         }
-        let mask: u32 = 1 << (i as u32)
+        let mask: u32 = 1 << ((i - button.start) as u32)
         if seen & mask != 0 { return false }
         let expected = s.fields[i].kind
         var item: [u8; >..] = []
@@ -82,13 +82,13 @@ fn dialog_click(slot: usize, packet: &[u8], r: &mut wire.Reader) -> bool {
     if r.bad { return true }
     let id = &packet[a..b]
     if !str.starts_with(id, "rift:") { return false }
-    let active = OPEN[slot]
-    if active == 0 { return true }
-    let s = &SCREENS[active - 1]
-    if s.menu || !s.delivered { return true }
+    if !owns_screen(slot) { return true }
+    load_screen(slot)
+    let s = &ACTIVE
+    if s.info.menu || !s.info.delivered { return true }
     if !str.starts_with(id, "rift:dialog/") { return true }
     let slash = match str.find_from(id, b'/', 12) { Some(j) => j, None => return true }
-    if str.parse_u64(&id[12..slash]).unwrap_or(0) != s.serial { return true }
+    if str.parse_u64(&id[12..slash]).unwrap_or(0) != s.info.serial { return true }
     let i = str.parse_u32(&id[slash + 1..id.len()]).unwrap_or(ACTIONS as u32) as usize
     if i >= s.buttons.len() { return true }
     let (c, d) = wire.string(packet, r, BODY_LIMIT)
@@ -100,6 +100,6 @@ fn dialog_click(slot: usize, packet: &[u8], r: &mut wire.Reader) -> bool {
     out.extend(",\"values\":{")
     if !input_values(s, button, &packet[c..d], &mut out) { return true }
     out.extend("}}")
-    if screen_event(s, false, &out) && button.close { discard_screen(slot, "") }
+    if screen_event(s, false, &out) && button.close != 0 { discard_screen(slot, "") }
     true
 }

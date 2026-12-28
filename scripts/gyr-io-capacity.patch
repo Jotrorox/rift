@@ -5,7 +5,7 @@
  
  // The most operations in flight at once; one more is Err(EMFILE).
 -pub const OPS_MAX: usize = 12288
-+pub const OPS_MAX: usize = 81920
++pub const OPS_MAX: usize = 163840
  
  // The user data of wait_fd's arm (no slot, no waker).
  pub const WAIT_FD: u64 = 0x4000_0000_0000_0000
@@ -80,7 +80,7 @@
  const POLLRDNORM: i16 = 0x0100
  const POLLWRNORM: i16 = 0x0010
 -const WAIT_SLOT: usize = 12288   // wait_fd's poll (no slot of the table)
-+const WAIT_SLOT: usize = 81920   // wait_fd's poll (no slot of the table)
++const WAIT_SLOT: usize = 163840   // wait_fd's poll (no slot of the table)
  
  // A wait with no deadline still ends after a day, and the executor goes
  // round again.
@@ -134,3 +134,23 @@
      wake.wait(t)
  }
  
+--- a/os/epoll/epoll.gyr
++++ b/os/epoll/epoll.gyr
+@@ -31,7 +31,7 @@
+ const EINTR: i32 = 4
+ 
+ // The events one wait takes at most.
+-const BATCH: usize = 128
++const BATCH: usize = 2048
+ 
+ pub struct Epoll {
+     ep: i32,
+@@ -111,7 +111,7 @@
+ }
+ 
+ fn collect(ep: i32, ms: i32) -> bool {
+-    var evs: [EpollEvent; 128] = [epoll_event(0, 0); 128]
++    var evs: [EpollEvent; BATCH] = [epoll_event(0, 0); BATCH]
+     let none: u64 = 0
+     let mask = if host.HANDLED != 0 { host.addr_of(&none) } else { 0 }
+     let q = fd_from_raw(ep)

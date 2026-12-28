@@ -31,6 +31,14 @@ fn string_value(m: &lua.VM, v: HostValue) -> Option<Text> {
     Some(value)
 }
 
+fn metadata_value(m: &lua.VM, v: HostValue) -> Option<MetaValue> {
+    let t = match lua.value_bytes(m, v) { Ok(t) => t, Err(_) => return None }
+    if t.len() > MAX_META || !utf8.valid(t) { return None }
+    var value: MetaValue = []
+    value.extend(t)
+    Some(value)
+}
+
 fn integer(v: HostValue, default_value: i32) -> Option<i32> {
     match v {
         HostValue.Nil => Some(default_value),
@@ -75,16 +83,16 @@ fn array_size(m: &mut lua.VM, t: HostValue, limit: usize) -> Result<usize, lua.E
     Ok(if last == count { count } else { NO })
 }
 
-fn strings(m: &mut lua.VM, t: HostValue, dest: &mut [Name; ..32], players: bool) -> Result<bool, lua.Error> {
+fn strings<N: usize>(m: &mut lua.VM, t: HostValue, dest: &mut [Name; ..N], players: bool, contexts: bool = false) -> Result<bool, lua.Error> {
     if nil(t) { return Ok(true) }
-    let count = array_size(m, t, 32)?
+    let count = array_size(m, t, N)?
     if count == NO { return Ok(false) }
     for i in 0..count {
         let v = lua.table_get(m, t, HostValue.Integer(i as i64 + 1))?
         let label = match string_value(m, v) { Some(t) => t, None => return Ok(false) }
         if players {
             if !valid_username(&label) && uuid(&label).is_none() { return Ok(false) }
-        } else if !valid_name(&label) { return Ok(false) }
+        } else if contexts { if !context_key(&label) { return Ok(false) } } else if !valid_name(&label) { return Ok(false) }
         dest.push(normalized(&label))
     }
     Ok(true)
@@ -157,7 +165,7 @@ fn lua_contexts(m: &mut lua.VM, t: HostValue, ctx: &mut Context) -> Result<bool,
         if let Some(text) = string_value(m, value) {
             if !add_context(ctx, &name, &text) { return Ok(false) }
         } else {
-            let count = array_size(m, value, 32)?
+            let count = array_size(m, value, context_limit(ctx))?
             if count == 0 || count == NO { return Ok(false) }
             for i in 0..count {
                 let v = lua.table_get(m, value, HostValue.Integer(i as i64 + 1))?
@@ -172,13 +180,13 @@ fn lua_contexts(m: &mut lua.VM, t: HostValue, ctx: &mut Context) -> Result<bool,
 fn set_value(m: &lua.VM, v: HostValue, n: &mut Node) -> bool {
     if n.kind == PERM || n.kind == PARENT {
         n.allow = match v { HostValue.Bool(b) => b, _ => return false }
-    } else if let Some(text) = string_value(m, v) {
-        n.text = text
+    } else if let Some(text) = metadata_value(m, v) {
+        return set_text(n, &text)
     } else {
         if n.kind != META { return false }
         let number = match v { HostValue.Integer(i) => i, _ => return false }
         let text = fmt.text(n = 32, "{}", number)
-        n.text.extend(text.bytes())
+        return set_text(n, text.bytes())
     }
     true
 }
@@ -190,7 +198,7 @@ fn configured_node(s: &mut State, owner: usize, start: usize, kind: u8, key: &[u
         if owner < GROUPS { n.priority = s.groups[owner].weight }
     } else {
         if !key_valid(kind, key) { return Ok(false) }
-        n.key = lower_text(key)
+        if !set_key(&mut n, key) { return Ok(false) }
     }
     var value = v
     if table(m, v) {
@@ -209,6 +217,7 @@ fn configured_node(s: &mut State, owner: usize, start: usize, kind: u8, key: &[u
         } else { value = lua.get_field(m, v, "value")? }
     }
     if !set_value(m, value, &mut n) { return Ok(false) }
+    if !retain_node(s, &mut n) { return Ok(false) }
     let bucket = slot_bucket(s, &n, n.owner)
     if SLOTS[bucket] != 0 {
         let old = SLOTS[bucket] as usize - 1
@@ -221,7 +230,7 @@ fn configured_node(s: &mut State, owner: usize, start: usize, kind: u8, key: &[u
     } else {
         if s.nodes.len() == NODES { return Ok(false) }
         s.nodes.push(n)
-        SLOTS[bucket] = s.nodes.len() as u16
+        SLOTS[bucket] = s.nodes.len() as u32
     }
     Ok(true)
 }
@@ -283,12 +292,13 @@ fn subjects(s: &mut State, m: &mut lua.VM, t: HostValue, groups: bool) -> Result
             if !fields(m, value, "weight display_name permissions inherits prefix suffix meta nodes")? { return Ok(false) }
             owner = ensure_group(s, &label, CONFIG)
             if owner == NO { return Ok(false) }
-            if s.groups[owner].weight != 0 || s.groups[owner].display.len() != 0 { return Ok(false) }
+            if s.groups[owner].weight != 0 || s.groups[owner].display.size != 0 { return Ok(false) }
             s.groups[owner].source = CONFIG
             s.groups[owner].weight = match integer(lua.get_field(m, value, "weight")?, 0) { Some(w) => w, None => return Ok(false) }
             let display = lua.get_field(m, value, "display_name")?
             if !nil(display) {
-                s.groups[owner].display = match string_value(m, display) { Some(d) => d, None => return Ok(false) }
+                let label = match string_value(m, display) { Some(d) => d, None => return Ok(false) }
+                if !set_display(s, owner, &label) { return Ok(false) }
             }
         } else {
             if !fields(m, value, "primary_group permissions inherits prefix suffix meta nodes")? { return Ok(false) }
@@ -335,7 +345,7 @@ fn config_tracks(s: &mut State, m: &mut lua.VM, t: HostValue) -> Result<bool, lu
             entry.groups.push(normalized(&g))
         }
         if track(s, &label) != NO || s.tracks.len() == TRACKS { return Ok(false) }
-        s.tracks.push(entry)
+        append_track(s, entry)
     }
     Ok(true)
 }
@@ -361,10 +371,10 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     let active = &STATES[LIVE]
     let same_path = equal(&filename, &active.path)
     if active.groups.len() != 0 && filename.len() == 0 && same_path && !active.replicated {
-        copy_state(s, &STATES[LIVE])
+        if !copy_state(s, &STATES[LIVE]) { return Ok(bad("cannot allocate permission store")) }
         drop_source(s, CONFIG)
     } else {
-        fresh(s)
+        fresh(s, STORE_POOL + 1 - LIVE)
         s.path = filename
         if !restore(s) { return Ok(bad("permission store cannot be read or is invalid")) }
         if !active.replicated {
@@ -389,7 +399,7 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
             if !nil(report) || !fields(m, contexts, "external")? { return Ok(bad("expected a single external context allowlist")) }
             report = lua.get_field(m, contexts, "external")?
         }
-        if !strings(m, report, &mut s.report_contexts, false)? { return Ok(bad("invalid report_contexts allowlist")) }
+        if !strings(m, report, &mut s.report_contexts, false, true)? { return Ok(bad("invalid report_contexts allowlist")) }
         for i in 0..s.report_contexts.len() {
             let key = &s.report_contexts[i]
             if reserved(key) { return Ok(bad("report_contexts cannot override built-in contexts")) }

@@ -32,10 +32,11 @@ struct Inventory {
     storage: [u8; ..1024],
     cache: [u8; ..1024],
     sources: [GitSource; ..MAX],
+    names: [[u8; ..32]; ..MAX],
     packages: [Package; ..MAX],
 }
 
-const EMPTY_INVENTORY: Inventory = Inventory { storage: [], cache: [], sources: [], packages: [] }
+const EMPTY_INVENTORY: Inventory = Inventory { storage: [], cache: [], sources: [], names: [], packages: [] }
 static var ASSETS: Inventory = EMPTY_INVENTORY
 static var NEXT_ASSETS: Inventory = EMPTY_INVENTORY
 
@@ -195,6 +196,7 @@ fn read_package(m: &mut lua.VM, t: HostValue, name: [u8; ..32]) -> Result<(), lu
 fn read_inventory(m: &mut lua.VM, root: HostValue, templates: HostValue) -> Result<(), lua.Error> {
     let a = &mut NEXT_ASSETS
     a.sources.clear()
+    a.names.clear()
     a.packages.clear()
     a.storage = []
     a.cache = []
@@ -216,15 +218,19 @@ fn read_inventory(m: &mut lua.VM, root: HostValue, templates: HostValue) -> Resu
     if !missing(templates) {
         let keys = sorted_keys(m, templates, MAX, "templates")?
         for key in &keys {
+            let name = checked_name(m, key)?
+            a.names.push(name)
             let item = lua.table_get(m, templates, key)?
             let software = lua.get_field(m, item, "software")?
             if missing(software) { continue }
             if a.cache.len() == 0 { a.cache = storage_path("local/versioncache")? }
-            read_package(m, software, checked_name(m, key)?)?
+            read_package(m, software, name)?
         }
     }
     if CONFIGURED && !same_inventory() {
-        for i in 0..TASKS {
+        // Catalog suggestions use a copy of the origin and hold no asset
+        // references. An open editor must not block a configuration save.
+        for i in 0..VERSION_TASK {
             if FETCH[i].state != Fetch.Idle || FETCH[i].waiting != 0 { return Err(invalid("template installation is still in progress", "")) }
         }
         for i in 0..MAX {
@@ -242,6 +248,8 @@ fn storage_path(s: &[u8]) -> Result<[u8; ..1024], lua.Error> {
 
 fn same_inventory() -> bool {
     let a = &NEXT_ASSETS
+    if a.names.len() != ASSETS.names.len() { return false }
+    for i in 0..a.names.len() { if !config.equal(&a.names[i], &ASSETS.names[i]) { return false } }
     if a.packages.len() != ASSETS.packages.len() || a.sources.len() != ASSETS.sources.len() { return false }
     for i in 0..a.sources.len() {
         if !config.equal(&a.sources[i].key, &ASSETS.sources[i].key) || !config.equal(&a.sources[i].folder, &ASSETS.sources[i].folder) { return false }

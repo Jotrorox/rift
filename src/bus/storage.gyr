@@ -2,6 +2,8 @@
 // encoding. Only a leader supplies delivery deadlines for replicated data.
 // Each proxy keeps its permission change feed and cursors independently.
 use bytes
+use cluster
+use collections.vec
 use math.crc32c
 use mem
 use str
@@ -9,11 +11,25 @@ use str
 const MAGIC: [u8] = "RBS2"
 const REPLICATED_MAGIC: [u8] = "RBR2"
 const CHANGE_MAGIC: [u8] = "RPC1"
-const CONSUMER_SIZE: usize = 2 * (2 + NAME) + 2 + SUBJECT + 8 + 4 + 4 + 8 + 1 + PENDING * (8 + 4 + 8)
-// Occupancy charges at least as much as an encoded record (16 header bytes).
-const MAX_CHECKPOINT: usize = AGGREGATE + STORES * (128 + CONSUMERS * CONSUMER_SIZE) + 32
+const CONSUMER_SIZE: usize = 2 * (2 + NAME) + 2 + SUBJECT + 8 + 4 + 4 + 8 + 4
+const MAX_CHECKPOINT: usize = AGGREGATE + 32
 
-fn write_consumer(c: &Consumer, remote: bool, out: &mut [u8; >..]) {
+fn write_count(out: &mut [u8; >..], n: usize, wide: bool) {
+    if wide { word(out, n as u32) } else { out.push(n as u8) }
+}
+
+fn read_count(r: &mut bytes.Reader, wide: bool) -> Result<usize, bytes.Error> {
+    if wide { Ok(r.read_u32be()? as usize) } else { Ok(r.read_u8()? as usize) }
+}
+
+fn large_consumer(id: usize) -> bool {
+    let d = take_directory()
+    let large = mem.row(&d.pending, id).len() - mem.values(&d.slots)[id].head > 255
+    DIRECTORY = Some(d)
+    large
+}
+
+fn write_consumer(c: &Consumer, remote: bool, wide: bool, out: &mut [u8; >..]) {
     put_string(out, &c.owner)
     put_string(out, &c.name)
     put_string(out, &c.filter)
@@ -21,12 +37,15 @@ fn write_consumer(c: &Consumer, remote: bool, out: &mut [u8; >..]) {
     word(out, c.wait)
     word(out, c.limit)
     put_id(out, c.cursor)
-    out.push(c.pending.len() as u8)
-    for k in 0..c.pending.len() {
-        put_id(out, c.pending[k].sequence)
-        word(out, c.pending[k].count)
-        if remote { put_id(out, c.pending[k].due) }
+    let d = take_directory()
+    let pending = mem.row(&d.pending, c.slot)
+    write_count(out, pending.len() - c.head, wide)
+    for k in c.head..pending.len() {
+        put_id(out, pending[k].sequence)
+        word(out, pending[k].count)
+        if remote { put_id(out, pending[k].due) }
     }
+    DIRECTORY = Some(d)
 }
 
 fn encode_record(index: usize, sequence: u64, out: &mut [u8; >..]) {
@@ -36,34 +55,80 @@ fn encode_record(index: usize, sequence: u64, out: &mut [u8; >..]) {
     record_body(index, &item, out)
 }
 
-fn checkpoint(changes: bool, out: &mut [u8; >..]) {
+// Keep original snapshots byte-compatible during an upgrade. Only the
+// three counts grow in the new version, and only when a count exceeds u8.
+fn wide_counts(target: usize) -> bool {
+    if lane_count(&LIVE, target) > 255 { return true }
+    for i in 0..LIVE.retained.len() + 1 {
+        let index = if i == LIVE.retained.len() { CHANGES_SLOT } else { i }
+        if lane(index) != target { continue }
+        let s = &LOG[index]
+        if s.consumers > 255 || s.anchor != 0 { return true }
+        if s.pending > 255 {
+            for j in 0..s.consumers {
+                if large_consumer(consumer_at(s, j).slot) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn lane_order(target: usize) -> [usize; ..STORES] {
+    var order: [usize; ..STORES] = []
+    if target == CHANGE_LANE { order.push(CHANGES_SLOT); return order }
+    for i in 0..LIVE.retained.len() { if lane(i) == target { order.push(i) } }
+    // Lua can enumerate keys in different orders on different peers.
+    // The resulting image is also the input to cluster integrity checks.
+    vec.sort(&mut order, fn(a: usize, b: usize) -> bool { str.less(&LIVE.retained[a].name, &LIVE.retained[b].name) })
+    order
+}
+
+fn checkpoint(target: usize, out: &mut [u8; >..]) {
     let start = out.len()
-    let remote = LIVE.replicated && !changes
-    if changes {
-        out.extend(&CHANGE_MAGIC)
+    let remote = target == REPLICA_LANE
+    let wide = wide_counts(target)
+    if target == CHANGE_LANE {
+        out.extend(if wide { "RPC2" } else { &CHANGE_MAGIC })
         put_id(out, CHANGE_REVISION)
     } else if remote {
-        out.extend(&REPLICATED_MAGIC)
+        out.extend(if wide { "RBR3" } else { &REPLICATED_MAGIC })
         put_id(out, DELIVERY_TERM)
-    } else { out.extend(&MAGIC) }
-    let count: usize = if changes { 1 } else { LIVE.retained.len() }
-    out.push(count as u8)
-    for at in 0..count {
-        let i = if changes { CHANGES_SLOT } else { at }
+    } else { out.extend(if wide { "RBS3" } else { &MAGIC }) }
+    let order = lane_order(target)
+    write_count(out, order.len(), wide)
+    for i in order {
         let s = &LOG[i]
         let rule = retention_rule(&LIVE, i)
         put_string(out, &rule.name)
         put_id(out, s.first)
         put_id(out, s.next)
+        if wide && remote { word(out, s.anchor as u32) }
         for sequence in s.first..s.next { encode_record(i, sequence, out) }
-        out.push(s.consumers.len() as u8)
-        for j in 0..s.consumers.len() { write_consumer(&s.consumers[j], remote, out) }
+        write_count(out, s.consumers, wide)
+        for j in 0..s.consumers { write_consumer(&consumer_at(s, j), remote, wide, out) }
     }
     let crc = crc32c.of(&out[start..out.len()])
     word(out, crc)
 }
 
-fn read_consumer(index: usize, rule: &Retention, r: &mut bytes.Reader, remote: bool, replace: bool) -> Result<(), bytes.Error> {
+fn read_pending(index: usize, c: &Consumer, r: &mut bytes.Reader, remote: bool, n: usize, row: &mut mem.Buffer<Delivery>) -> Result<(), bytes.Error> {
+    let s = &LOG[index]
+    if mem.try_reserve(row, n).is_err() { return Err(bytes.Error.Length) }
+    var last: u64 = 0
+    for _ in 0..n {
+        let seq = r.read_u64be()?
+        let count = r.read_u32be()?
+        if seq <= last || seq < s.first || seq < c.start || seq >= c.cursor || seq >= s.next || count == 0 { return Err(bytes.Error.Tag) }
+        let item = record_at(index, seq)
+        if !covers(&c.filter, &item.subject) { return Err(bytes.Error.Tag) }
+        let due = if remote { r.read_u64be()? } else { 0 }
+        mem.try_push(row, Delivery { sequence: seq, due: due, count: count }).unwrap()
+        last = seq
+    }
+    Ok(())
+}
+
+fn read_consumer(index: usize, rule: &Retention, r: &mut bytes.Reader, remote: bool, wide: bool, replace: bool) -> Result<(), bytes.Error> {
     let s = &mut LOG[index]
     let owner = read_string(r)?
     let name = read_string(r)?
@@ -77,27 +142,22 @@ fn read_consumer(index: usize, rule: &Retention, r: &mut bytes.Reader, remote: b
     c.wait = r.read_u32be()?
     c.limit = r.read_u32be()?
     c.cursor = r.read_u64be()?
-    let n = r.read_u8()? as usize
+    let n = read_count(r, wide)?
     if !valid_consumer(&c, rule) || c.cursor < s.first || c.cursor < c.start ||
         c.cursor > s.next.max(c.start) || n > c.limit as usize { return Err(bytes.Error.Tag) }
-    var last: u64 = 0
-    for _ in 0..n {
-        let seq = r.read_u64be()?
-        let count = r.read_u32be()?
-        if seq <= last || seq < s.first || seq < c.start || seq >= c.cursor || seq >= s.next || count == 0 { return Err(bytes.Error.Tag) }
-        let item = record_at(index, seq)
-        if !covers(&c.filter, &item.subject) { return Err(bytes.Error.Tag) }
-        let due = if remote { r.read_u64be()? } else { 0 }
-        c.pending.push(Delivery { sequence: seq, due: due, count: count })
-        last = seq
+    var row = mem.empty<Delivery>()
+    if read_pending(index, &c, r, remote, n, &mut row).is_err() { let _ = mem.release(row); return Err(bytes.Error.Tag) }
+    if let Some(old) = consumer(s, owner, name) {
+        if !replace || old.limit != c.limit || old.start != c.start || old.wait != c.wait || !str.eq(&old.filter, filter) {
+            let _ = mem.release(row)
+            return Err(bytes.Error.Tag)
+        }
+        c.slot = old.slot
+    } else if s.consumers >= rule.consumers || !replica_room(index, CONSUMER_SIZE + n * 20, true) || !insert_consumer(s, &mut c) {
+        let _ = mem.release(row)
+        return Err(bytes.Error.Tag)
     }
-    if let Some(i) = consumer(s, owner, name) {
-        if !replace { return Err(bytes.Error.Tag) }
-        s.consumers[i] = c
-    } else {
-        if s.consumers.len() >= rule.consumers { return Err(bytes.Error.Tag) }
-        s.consumers.push(c)
-    }
+    save_pending(s, &c, row)
     Ok(())
 }
 
@@ -115,56 +175,77 @@ fn read_record(index: usize, rule: &Retention, r: &mut bytes.Reader, compact: bo
     Ok(())
 }
 
-fn decode(settings: &Settings, changes: bool, image: &[u8]) -> Result<(), bytes.Error> {
+fn decode(settings: &Settings, target: usize, image: &[u8]) -> Result<(), bytes.Error> {
     if image.len() < 9 || image.len() > MAX_CHECKPOINT { return Err(bytes.Error.Length) }
     let data = &image[0..image.len() - 4]
     if bytes.get_u32be(image, data.len()) != crc32c.of(data) { return Err(bytes.Error.Tag) }
     var r = bytes.reader(data)
-    let remote = settings.replicated && !changes
-    if changes {
-        if !str.eq(r.read_bytes(4)?, &CHANGE_MAGIC) { return Err(bytes.Error.Tag) }
+    let remote = target == REPLICA_LANE
+    let magic = r.read_bytes(4)?
+    let wide = if target == CHANGE_LANE {
+        if !str.eq(magic, &CHANGE_MAGIC) && !str.eq(magic, "RPC2") { return Err(bytes.Error.Tag) }
         CHANGE_REVISION = r.read_u64be()?
+        str.eq(magic, "RPC2")
     } else if remote {
-        if !str.eq(r.read_bytes(4)?, &REPLICATED_MAGIC) { return Err(bytes.Error.Tag) }
+        if !str.eq(magic, &REPLICATED_MAGIC) && !str.eq(magic, "RBR3") { return Err(bytes.Error.Tag) }
         DELIVERY_TERM = r.read_u64be()?
-    } else if !str.eq(r.read_bytes(4)?, &MAGIC) { return Err(bytes.Error.Tag) }
-    let count: usize = if changes { 1 } else { settings.retained.len() }
-    if r.read_u8()? as usize != count { return Err(bytes.Error.Tag) }
+        str.eq(magic, "RBR3")
+    } else {
+        if !str.eq(magic, &MAGIC) && !str.eq(magic, "RBS3") { return Err(bytes.Error.Tag) }
+        str.eq(magic, "RBS3")
+    }
+    let count = lane_count(settings, target)
+    if read_count(&mut r, wide)? != count { return Err(bytes.Error.Tag) }
     var seen: [bool; STORES + 1] = [false; STORES + 1]
     for _ in 0..count {
         let index = match lookup(settings, read_string(&mut r)?) { Some(j) => j, None => return Err(bytes.Error.Tag) }
-        if seen[index] || changes != (index == CHANGES_SLOT) { return Err(bytes.Error.Tag) }
+        if seen[index] || storage_lane(settings, index) != target { return Err(bytes.Error.Tag) }
         seen[index] = true
         let rule = retention_rule(settings, index)
         let s = &mut LOG[index]
         s.first = r.read_u64be()?
         s.next = s.first
         let end = r.read_u64be()?
+        if wide && remote {
+            s.anchor = r.read_u32be()? as usize
+            if s.anchor >= CHUNK { return Err(bytes.Error.Tag) }
+        }
         if s.first == 0 || s.first > end || end > MAX_SEQUENCE || end - s.first > rule.records as u64 { return Err(bytes.Error.Tag) }
         while s.next < end { read_record(index, rule, &mut r, true)? }
-        let n = r.read_u8()? as usize
+        let n = read_count(&mut r, wide)?
         if n > rule.consumers { return Err(bytes.Error.Tag) }
-        for _ in 0..n { read_consumer(index, rule, &mut r, remote, false)? }
+        for _ in 0..n { read_consumer(index, rule, &mut r, remote, wide, false)? }
     }
     if r.is_done() { Ok(()) } else { Err(bytes.Error.Tag) }
 }
 
-fn clear_journals(settings: &Settings, changes: bool) {
-    if changes {
+fn clear_journals(settings: &Settings, target: usize) {
+    if target == CHANGE_LANE {
         CHANGE_REVISION = 0
-        reset_journal(CHANGES_SLOT, &CHANGE_RULE)
+        reset_journal(CHANGES_SLOT)
         return
     }
-    for i in 0..settings.retained.len() { reset_journal(i, &settings.retained[i]) }
+    for i in 0..settings.retained.len() {
+        if settings.retained[i].lane == target { reset_journal(i) }
+    }
 }
 
 pub fn stream_image(buf: &mut [u8; >..]) {
     if !LIVE.replicated { return }
-    // Encode in place so a full journal does not require a second
-    // 256 MiB allocation or copy while the consensus owner is paused.
+    // Small images retain their inline layout. Large images carry only
+    // immutable chunk references after every active peer can read them.
     let at = buf.len()
     word(buf, 0)
-    checkpoint(false, buf)
+    if cluster.external_payloads() && live_size(REPLICA_LANE) > INLINE_LIMIT {
+        if !stream_catalog(buf) { return }
+    } else {
+        // Once the journal fits inline, discard cached references so
+        // earlier large records cannot pin obsolete payload files.
+        if cluster.external_payloads() {
+            for i in 0..LIVE.retained.len() { if replicated(i) { clear_blocks(LOG[i].bank) } }
+        }
+        checkpoint(REPLICA_LANE, buf)
+    }
     let size = buf.len() - at - 4
     bytes.set_u32be(buf, at, size as u32)
 }
@@ -173,41 +254,40 @@ pub fn stream_image(buf: &mut [u8; >..]) {
 // unknown subject or damaged record. Hold the previous rings until the
 // entire snapshot decodes. Only the replicated streams participate here,
 // never the local permissions feed. This path does not yield.
+static var RESTORING_STREAMS: bool = false
 static var PREVIOUS_LOG: [Journal; STORES] = [BLANK; STORES]
-
-fn swap_stream_rows(other: &mut mem.Rows<u8>) {
-    var current = take_data()
-    for i in 0..mem.count(other).min(mem.count(&current)) {
-        var buffer = mem.empty<u8>()
-        mem.swap_row(&mut current, i, &mut buffer)
-        mem.swap_row(other, i, &mut buffer)
-        mem.swap_row(&mut current, i, &mut buffer)
-        let _ = mem.release(buffer)
-    }
-    RINGS = Some(current)
-}
 
 pub fn restore_streams(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
     if !LIVE.replicated { return Ok(()) }
     let size = r.read_u32be()? as usize
     let image = r.read_bytes(size)?
     let term = DELIVERY_TERM
-    var previous = mem.rows<u8>()
     for i in 0..LIVE.retained.len() {
-        if mem.add_row(&mut previous).is_err() {
-            let _ = mem.release_rows(previous)
-            return Err(bytes.Error.Length)
-        }
+        if !replicated(i) { continue }
         PREVIOUS_LOG[i] = LOG[i]
+        LOG[i] = BLANK
+        LOG[i].bank = if PREVIOUS_LOG[i].bank == i { i + STORES + 1 } else { i }
+        LOG[i].first = 1
+        LOG[i].next = 1
     }
-    swap_stream_rows(&mut previous)
-    clear_journals(&LIVE, false)
-    let result = decode(&LIVE, false, image)
-    if result.is_err() {
-        swap_stream_rows(&mut previous)
-        for i in 0..LIVE.retained.len() { LOG[i] = PREVIOUS_LOG[i] }
-        DELIVERY_TERM = term
+    RESTORING_STREAMS = true
+    let result = if image.len() >= 4 && str.eq(&image[0..4], "RBR4") {
+        read_catalog(image)
+    } else { decode(&LIVE, REPLICA_LANE, image) }
+    RESTORING_STREAMS = false
+    if result.is_err() { DELIVERY_TERM = term }
+    for i in 0..LIVE.retained.len() {
+        if !replicated(i) { continue }
+        if result.is_err() {
+            clear_ring(LOG[i].bank)
+            clear_blocks(LOG[i].bank)
+            clear_consumers(&mut LOG[i])
+            LOG[i] = PREVIOUS_LOG[i]
+        } else {
+            clear_ring(PREVIOUS_LOG[i].bank)
+            clear_blocks(PREVIOUS_LOG[i].bank)
+            clear_consumers(&mut PREVIOUS_LOG[i])
+        }
     }
-    let _ = mem.release_rows(previous)
     result
 }

@@ -72,8 +72,9 @@ public final class InteropProbe {
             subscription.close();
         }
         var record = bus.streamPublish("jobs", "game.jobs.batch", body).join();
-        var consumer = bus.consumer("jobs", "worker", ConsumerConfig.of("game.jobs.>")).join();
-        var delivery = consumer.fetch(64).join().getFirst();
+        var config = ConsumerConfig.builder("game.jobs.>").maxAckPending(65_536).build();
+        var consumer = bus.consumer("jobs", "worker", config).join();
+        var delivery = consumer.fetch(256).join().getFirst();
         check(record.sequence() == delivery.sequence() && Arrays.equals(delivery.message().payload(), body), "fetch");
         consumer.ack(delivery).join();
         check(consumer.fetch(1).join().isEmpty(), "ack");
@@ -193,6 +194,22 @@ public final class InteropProbe {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args[0].equals("--prelogin")) {
+            UUID id = UUID.fromString(args[1]);
+            try (var bus = MessagingClient.builder().fromEnvironment().build();
+                    var client = PermissionsClient.builder().messaging(bus).server("lobby").build()) {
+                await(client::isAvailable, "pre-login connection");
+                System.out.println("LISTENING");
+                check(System.in.read() >= 0, "missing pre-login handshake");
+                check(client.compiled(id).isEmpty(), "unsolicited grant was visible");
+                client.load(id).get(5, TimeUnit.SECONDS);
+                client.playerJoined(id).get(5, TimeUnit.SECONDS);
+                check(client.check(id, "build.place") == Tristate.TRUE, "pushed grant");
+                client.playerLeft(id);
+                check(client.compiled(id).isEmpty(), "grant retained after leave");
+            }
+            return;
+        }
         UUID id = UUID.fromString(args[0]);
         Path cache = Path.of("java-cache.json");
         Files.deleteIfExists(cache);
@@ -236,14 +253,18 @@ public final class InteropProbe {
             reports(bus, network);
             edits(bus, permissions, id);
             backup.playerJoined(id).join();
-            ContextSet active = ContextSet.parse("region=Spawn tag=red tag=event server=lobby private=value");
+            var report = ContextSet.parse("region=Spawn tag=red tag=event server=lobby private=value").toBuilder()
+                    .add("rift:zone", "North Shore").add("tag", "x".repeat(256));
+            for (int i = 0; i < 251; i++) report.add("tag", Integer.toString(i));
+            ContextSet active = report.build();
             var visibility = new CompletableFuture<RiftEvents.Player>();
             try (var subscription = RiftEvents.subscribe(bus, RiftEvents.PLAYERS, e -> {
                 if (e instanceof RiftEvents.Player player && player.kind() == RiftEvents.Kind.VISIBILITY) {
                     visibility.complete(player);
                 }
             }).join()) {
-                check(permissions.reportContexts(id, active, java.util.Set.of("region", "tag")).join(), "contexts");
+                check(permissions.reportContexts(id, active, java.util.Set.of("region", "tag", "rift:zone")).join(),
+                        "256 reported context pairs");
                 var change = visibility.get(5, TimeUnit.SECONDS);
                 check(change.connectionId() == self.connectionId() && change.uuid().equals(id)
                         && change.previousVisibleTo().isEmpty() && change.visibleTo().orElseThrow().equals("staff.see"),
@@ -253,6 +274,9 @@ public final class InteropProbe {
             check(!hidden.listed() && hidden.visibleTo().orElseThrow().equals("staff.see"), "hidden player");
             check(permissions.command(id, "check Builder zone.enter").join().text().endsWith(" = true"),
                     "proxy did not apply the reported contexts");
+            var rich = permissions.command(id, List.of("check", "Builder", "zone.named")).join();
+            check(rich.accepted() && rich.text().endsWith(" = true") && rich.component().contains("green"),
+                    "rich command with a spaced context value");
             long before = permissions.revision();
             System.out.println("READY");
             await(() -> permissions.revision() > before && permissions.compiled(id).isPresent()

@@ -63,7 +63,7 @@ def privileged_transfer(alice, bob, node):
     bob.command("server games")
     bob.until("message", b"cannot join")
     bob.probe("lobby")
-    alice.command("server games bOb")
+    alice.command("server games " + identity("Bob").hex)
     alice.until("message", b"Sending Bob to games")
     bob.joined("games")
     bob.probe("games")
@@ -74,6 +74,8 @@ def privileged_transfer(alice, bob, node):
     assert alice.receive() == (15, varint(54) + bytes([14, 1, 0]))
     alice.command("server lobby Bob")
     alice.until("message", b"Player Bob is not online.")
+    alice.command("server lobby " + str(identity("Bob")))
+    alice.until("message", b"is not online.")
     bob.probe("games")
     bob.command("server lobby")
     bob.joined("lobby")
@@ -133,10 +135,13 @@ def exercise(nodes, lobby, games):
     with ExitStack() as stack:
         clients = []
         for node, name in zip(nodes, ("Alice", "Bob", "Carol")):
-            client = stack.enter_context(PluginClient(node.game, name=name, chat=False))
+            intent = 3 if name == "Alice" else 2
+            client = stack.enter_context(PluginClient(node.game, name=name, chat=False, intent=intent))
             client.joined("lobby")
             client.read_timeout = 5
-            registered(connection(lobby, name))
+            record = connection(lobby, name)
+            assert record["intent"] == 2  # Internal cluster arrivals start fresh backend logins.
+            registered(record)
             clients.append(client)
         for node in nodes:
             eventually(lambda: len(node.command("cluster players")) == 2, "remote player list")

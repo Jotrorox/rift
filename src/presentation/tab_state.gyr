@@ -1,6 +1,6 @@
-// One entry per observed or injected UUID, bounded across the proxy. Use a
-// per-viewer list to clean up on handoff and a hash index for packet updates.
-// All links are one-based so an empty network commits no pages to the arena.
+// Each viewer owns a sparse hash table. The first entry in its list is
+// indexed by 1. Zero is the empty link in both lists and hash buckets.
+use mem
 use players
 use str
 use wire
@@ -37,75 +37,99 @@ fn tab_ids(protocol: i32) -> TabIds {
     TabIds { info: info, remove: if protocol >= 761 { info - 1 } else { -1 }, header: header }
 }
 
-const CAPACITY: usize = 524288
-const BUCKETS: usize = 131072
 const PER_VIEWER: usize = 65536
 struct Record {
     uuid: [u8; 16],
-    viewer: u16,
-    remote: bool,
+    remote: u8,
     next: u32,
     collision: u32,
+    bucket: u32,
     seen: u32,
     connection: u64,
     display: u64,
 }
 const EMPTY_RECORD: Record = Record {
-    uuid: [0; 16], viewer: 0, remote: false, next: 0, collision: 0, seen: 0, connection: 0, display: 0,
+    uuid: [0; 16], remote: 0, next: 0, collision: 0, bucket: 0, seen: 0, connection: 0, display: 0,
 }
-static var RECORDS: [Record; CAPACITY] = [EMPTY_RECORD; CAPACITY]
-static var INDEX: [u32; BUCKETS] = [0; BUCKETS]
-static var HIGH_WATER: u32 = 0
-static var FREE: u32 = 0
+static var RECORDS: Option<mem.Rows<Record>> = None
 static var CYCLE: u32 = 0
 
-struct View { head: u32, count: usize, header: u64, owns: bool, custom: usize }
-const EMPTY_VIEW: View = View { head: 0, count: 0, header: 0, owns: false, custom: 0 }
+struct View { head: u32, free: u32, count: usize, header: u64, owns: bool, custom: u8, split: usize }
+const EMPTY_VIEW: View = View { head: 0, free: 0, count: 0, header: 0, owns: false, custom: 0, split: 0 }
 static var VIEWS: [View; players.MAX] = [EMPTY_VIEW; players.MAX]
 
-fn bucket(slot: usize, uuid: &[u8]) -> usize {
-    ((str.hash(uuid) as usize) ^ (slot *% 2654435761)) & (BUCKETS - 1)
+fn take_records() -> mem.Rows<Record> {
+    let owned = RECORDS
+    RECORDS = None
+    match owned { Some(rows) => rows, None => mem.rows<Record>() }
 }
 
-fn find_record(slot: usize, uuid: &[u8], create: bool) -> u32 {
-    let b = bucket(slot, uuid)
-    var id = INDEX[b]
+fn swap_records(slot: usize, page: &mut mem.Buffer<Record>) -> bool {
+    var rows = take_records()
+    let ok = exchange(&mut rows, slot, page)
+    RECORDS = Some(rows)
+    ok
+}
+
+// Every cell hosts an independent hash bucket, including free cells.
+// Rebuild the bucket links only when the power-of-two table doubles.
+fn grow_table(slot: usize, page: &mut mem.Buffer<Record>) -> bool {
+    let n = mem.len(page)
+    let extra = if n == 0 { 8 } else { n }
+    if n >= PER_VIEWER || mem.try_reserve(page, extra).is_err() { return false }
+    for i in 0..extra {
+        mem.try_push(page, Record { next: if i + 1 == extra { 0 } else { (n + i + 2) as u32 }, ..EMPTY_RECORD }).unwrap()
+    }
+    let table = mem.values_mut(page)
+    for i in 0..n { table[i].bucket = 0 }
+    var id = VIEWS[slot].head
     while id != 0 {
-        let current = &RECORDS[id as usize - 1]
-        if current.viewer as usize == slot && equal(&current.uuid, uuid) { return id }
-        id = current.collision
+        let i = id as usize - 1
+        let key = table[i].uuid
+        let b = str.hash(&key) as usize & (table.len() - 1)
+        table[i].collision = table[b].bucket
+        table[b].bucket = id
+        id = table[i].next
     }
-    if !create || VIEWS[slot].count >= PER_VIEWER { return 0 }
-    if FREE != 0 {
-        id = FREE
-        FREE = RECORDS[id as usize - 1].next
-    } else {
-        if HIGH_WATER == CAPACITY as u32 { return 0 }
-        HIGH_WATER += 1
-        id = HIGH_WATER
+    VIEWS[slot].free = n as u32 + 1
+    true
+}
+
+fn find_record(slot: usize, page: &mut mem.Buffer<Record>, uuid: &[u8], create: bool) -> u32 {
+    let hash = str.hash(uuid) as usize
+    let records = mem.values(page)
+    if records.len() > 0 {
+        var id = records[hash & (records.len() - 1)].bucket
+        while id != 0 {
+            let item = records[id as usize - 1]
+            if equal(&item.uuid, uuid) { return id }
+            id = item.collision
+        }
     }
-    let e = &mut RECORDS[id as usize - 1]
-    for i in 0..16 { e.uuid[i] = uuid[i] }
-    e.viewer = slot as u16
-    e.remote = false
-    e.connection = 0
-    e.display = 0
-    e.seen = 0
-    e.next = VIEWS[slot].head
-    e.collision = INDEX[b]
-    INDEX[b] = id
+    if !create || VIEWS[slot].free == 0 && !grow_table(slot, page) { return 0 }
+    let table = mem.values_mut(page)
+    let b = hash & (table.len() - 1)
+    let id = VIEWS[slot].free
+    let i = id as usize - 1
+    VIEWS[slot].free = table[i].next
+    var e = Record { bucket: table[i].bucket, collision: table[b].bucket, next: VIEWS[slot].head, ..EMPTY_RECORD }
+    for j in 0..16 { e.uuid[j] = uuid[j] }
+    table[i] = e
+    table[b].bucket = id
     VIEWS[slot].head = id
     VIEWS[slot].count += 1
     id
 }
 
-fn forget(slot: usize, id: u32, prev: u32) {
-    let e = &mut RECORDS[id as usize - 1]
-    let b = bucket(slot, &e.uuid)
-    if INDEX[b] == id { INDEX[b] = e.collision } else {
-        var before = INDEX[b]
+fn forget(slot: usize, page: &mut mem.Buffer<Record>, id: u32, prev: u32) {
+    let table = mem.values_mut(page)
+    let i = id as usize - 1
+    let e = table[i]
+    let b = str.hash(&e.uuid) as usize & (table.len() - 1)
+    if table[b].bucket == id { table[b].bucket = e.collision } else {
+        var before = table[b].bucket
         while before != 0 {
-            let r = &mut RECORDS[before as usize - 1]
+            let r = &mut table[before as usize - 1]
             if r.collision == id {
                 r.collision = e.collision
                 break
@@ -113,14 +137,23 @@ fn forget(slot: usize, id: u32, prev: u32) {
             before = r.collision
         }
     }
-    if prev == 0 { VIEWS[slot].head = e.next } else { RECORDS[prev as usize - 1].next = e.next }
+    if prev == 0 { VIEWS[slot].head = e.next } else { table[prev as usize - 1].next = e.next }
     VIEWS[slot].count -= 1
-    e.next = FREE
-    FREE = id
+    table[i].next = VIEWS[slot].free
+    VIEWS[slot].free = id
 }
 
 fn drop_records(slot: usize) {
-    while VIEWS[slot].head != 0 { forget(slot, VIEWS[slot].head, 0) }
+    var rows = take_records()
+    if slot < mem.count(&rows) {
+        var page = mem.empty<Record>()
+        mem.swap_row(&mut rows, slot, &mut page)
+        let _ = mem.release(page)
+    }
+    RECORDS = Some(rows)
+    VIEWS[slot].head = 0
+    VIEWS[slot].free = 0
+    VIEWS[slot].count = 0
     VIEWS[slot].header = 0
     VIEWS[slot].owns = false
 }
@@ -192,28 +225,32 @@ fn observe(slot: usize, protocol: i32, packet: &[u8], r: &mut wire.Reader, remov
         if r.bad { return }
     }
     if wire.left(packet, r) != 0 { return }
+    var page = mem.empty<Record>()
+    if !swap_records(slot, &mut page) { let _ = mem.release(page); return }
     for pos in entries {
-        let id = find_record(slot, &packet[pos..pos + 16], added)
+        let id = find_record(slot, &mut page, &packet[pos..pos + 16], added)
         if id == 0 { continue }
-        let e = &mut RECORDS[id as usize - 1]
+        let e = &mut mem.values_mut(&mut page)[id as usize - 1]
         if gone {
             // Mark removals and unlink them together in one pass below.
             e.seen = 0xffffffff
         } else {
             e.display = 0
-            if added { e.remote = false }
+            if added { e.remote = 0 }
         }
     }
     if gone {
         var id = VIEWS[slot].head
         var prev: u32 = 0
         while id != 0 {
-            let e = &RECORDS[id as usize - 1]
+            let e = &mem.values(&page)[id as usize - 1]
             let next = e.next
-            if e.seen == 0xffffffff { forget(slot, id, prev) } else { prev = id }
+            if e.seen == 0xffffffff { forget(slot, &mut page, id, prev) } else { prev = id }
             id = next
         }
     }
+    let _ = swap_records(slot, &mut page)
+    let _ = mem.release(page)
     let cfg = &CONFIGS[CURRENT]
     if cfg.tabs.network || cfg.tabs.group || cfg.tabs.all { players.wake(slot) }
 }

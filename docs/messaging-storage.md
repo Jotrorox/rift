@@ -10,13 +10,17 @@ subscribers. A live `PUBLISH` does not enter a user stream.
 
 | Data | Where to configure it | What survives a restart |
 | --- | --- | --- |
-| Local user streams in memory | Omit `messaging.storage_path` | Nothing |
-| Local user streams on disk | Set `messaging.storage_path` to a file | Records, consumer settings, cursors and pending deliveries on that proxy |
-| [Replicated user streams](messaging.md#replicated-streams) | Set `messaging.replicated_streams = true` and use `cluster.storage_path` | The same data through the Raft log and snapshots, shared across peers |
+| Standalone memory stream | Omit both storage paths or set the stream's `storage_path = false` | Nothing |
+| Local file | Set `messaging.storage_path` or a standalone stream's own `storage_path` | Records, consumer settings, cursors and pending deliveries on that proxy |
+| Shared memory on a Raft group | Omit file and replication settings, or set the stream's `replicated = false` | Records and cursors survive follower restarts and reset on election |
+| [Replicated user streams](messaging.md#replicated-streams) | Set a stream's `replicated = true` or use `messaging.replicated_streams = true` as the default | Records, consumers and acknowledgements survive leader changes and restarts |
 | Permission changes | Set `messaging.changes_path` to a different file or use its default | Each peer has an independent history and independent cursors |
 
-All local user streams share the same journal. The permission feed uses a
-separate writer. Configure writable parent directories and regular files on
+All streams that inherit the broker's `storage_path` share that local
+journal. A standalone stream can specify its own path for an independent
+file. On a Raft group, a per-stream path selects replication and data lives
+in the cluster store. The permission feed always uses a separate writer.
+Configure writable parent directories and regular files on
 private storage. Each writer takes an exclusive sibling `.lock`. Never point
 two proxies at one file. Stop the writer before copying or restoring a local
 journal. Keep the stream names and compatible subject patterns and limits in
@@ -31,13 +35,13 @@ range is half-open. An empty stream has `first == next`.
 
 1. Open a consumer with its name, subject filter, starting sequence,
    acknowledgement wait in milliseconds and maximum number of pending
-   acknowledgements. Start 0 means the oldest retained record. A start below
+   acknowledgements (1–65,536). Start 0 means the oldest retained record. A start below
    `first` advances to `first`, while a future start waits for that sequence.
 2. Keep the same principal, stream and consumer name to resume. Reopening
    must supply exactly the original options, including the original start.
    Sharing the same identity and name shares one cursor across workers.
    Delete and reopen to change the options or replay from a new start.
-3. Fetch 1–64 records. Each pull returns immediately. It sends due pending
+3. Fetch 1–256 records. Each pull returns immediately. It sends due pending
    deliveries first, then scans new records in sequence order. Unmatched
    records advance the cursor. The broker stops at the requested count,
    pending limit or combined response size of 1,114,112 bytes. An empty
@@ -69,7 +73,7 @@ and grant it to the principal in `subscribe`. The [backend
 preset](bus-logins.md#backend-preset) includes the grant. Clients cannot
 write the stream, rename it or adjust its retention. It has room for 100,000
 records, 64 MiB of charged storage, 128 consumers and a 1 MiB payload per
-record. It uses none of the 32 user stream slots or their 256 MiB budget.
+record. It uses none of the 1,024 user stream slots or their retention budgets.
 
 With a listener configured, the default filename appends `.changes` to the
 permission database path. If there is a `permissions` table without a file,
@@ -122,20 +126,39 @@ count and that many consumer states.
 | --- | --- |
 | Record | `u64 time_ms, u32 payload_bytes, str subject, str reply, payload` |
 | Consumer | `str owner, str name, str filter, u64 start, u32 wait_ms, u32 limit, u64 cursor, u8 pending_count`, followed by pending entries |
-| Pending entry | `u64 sequence, u32 delivery_count`, followed by `u64 due_us` only for `RBR2` |
+| Pending entry | `u64 sequence, u32 delivery_count`, followed by `u64 due_us` only for replicated checkpoints |
+
+When a count exceeds 255, `RBS3`, `RPC2` and `RBR3` use `u32` for the
+stream, consumer and pending counts. `RBR3` also stores the byte offset
+within a record group after each stream's `next`. A nonzero offset selects
+this layout even for smaller counts.
+
+Large local checkpoints begin with `0xffffffff` and use individually
+checksummed frames for the start (`RBS4` or `RPC3`), each stream header,
+each record and each consumer, followed by a mandatory end frame. Large
+replicated checkpoints use an `RBR4` catalog of verified blocks up to 1 MiB
+each. Complete groups of immutable records can be reused across snapshots.
+Memory-only streams never enter the catalog.
 
 Each incremental frame starts with `u8 opcode, str stream`.
 
 | Opcode | Remaining body |
 | --- | --- |
-| 10 | `u64 first, u64 sequence`, the `u64 revision` for `RPC1` only, then one record |
+| 10 | `u64 first, u64 sequence`, the `u64 revision` for the permission feed only, then one record |
 | 12, 13, 15 | One complete consumer state after open, fetch or acknowledgement |
 | 16 | `str owner, str consumer` to remove |
+| 17 | `str owner, str consumer, u64 sequence` for a large-window ACK |
+| 18 | `str owner, str consumer, u64 cursor` followed by `u64 sequence, u32 delivery_count` pairs for a large-window fetch |
 
-Rift syncs a change before acknowledging it. On opening a file and when
+By default Rift syncs each change before acknowledging it. Set
+`sync_on_write = false` on a local stream to defer flushing. The operating
+system can then lose acknowledged writes after a crash. A flush for another
+stream using the same journal can also flush earlier deferred writes.
+
+On opening a file and when
 the prior size reaches twice the estimated live size plus 2 MiB, it writes
 a fresh checkpoint, replaces the file atomically and syncs its directory.
 Allow extra space for this replacement. A short final append can be left by
 a crash and is ignored on recovery. A broken checkpoint or a complete frame
 with invalid contents or checksum fails recovery. A write failure disables
-the affected journal until restart. The other journal remains independent.
+the affected journal until restart. Other journals remain independent.

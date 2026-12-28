@@ -18,7 +18,8 @@ from typing import NamedTuple
 MACHINES = {"linux-x86_64": 62, "linux-aarch64": 183}
 GLOB_DAT = {"linux-x86_64": 6, "linux-aarch64": 1025}
 REQUIRED = {"getaddrinfo", "freeaddrinfo", "pthread_create", "pthread_join"}
-IMPORTS = REQUIRED | {"statvfs"}  # The proxy also checks free space for managed worlds.
+# Managed worlds check free space and restore verified files' metadata.
+IMPORTS = REQUIRED | {"statvfs", "fchmod", "futimens"}
 LOAD, DYNAMIC, INTERP, TLS, GNU_STACK = 1, 2, 3, 7, 0x6474E551
 
 

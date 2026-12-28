@@ -54,15 +54,16 @@ async fn messaging() -> Result<(), Box<dyn Error>> {
     let consumer = ConsumerConfig {
         filter_subject: "game.jobs.sdk".into(),
         start_sequence: record.sequence,
+        max_ack_pending: 65_536,
         ..ConsumerConfig::default()
     };
     bus.consumer("jobs", "sdk", consumer).await?;
-    let jobs = bus.fetch("jobs", "sdk", 4).await?;
+    let jobs = bus.fetch("jobs", "sdk", 256).await?;
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].record.sequence, record.sequence);
     assert_eq!(jobs[0].record.message.payload, payload);
     bus.ack("jobs", "sdk", record.sequence).await?;
-    assert!(bus.fetch("jobs", "sdk", 4).await?.is_empty());
+    assert!(bus.fetch("jobs", "sdk", 256).await?.is_empty());
     bus.delete_consumer("jobs", "sdk").await?;
     bus.close();
     Ok(())
@@ -148,6 +149,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let first = args.next().expect("player uuid or probe mode");
     if first == "--managed" {
         return managed().await;
+    }
+    if first == "--prelogin" {
+        let id = Uuid::parse(&args.next().unwrap())?;
+        let client = Client::start(Config::from_environment()?)?;
+        assert!(client.wait_online(WAIT).await);
+        println!("LISTENING");
+        let ready = tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()));
+        assert!(ready.await?? > 0);
+        assert!(client.subject(id).is_none());
+        assert!(client.pre_login(id).await);
+        assert!(client.join(id).await);
+        assert_eq!(
+            client.check(id, "build.place", &ContextSet::new()),
+            Tristate::True
+        );
+        client.leave(id);
+        assert!(client.subject(id).is_none());
+        client.shutdown()?;
+        return Ok(());
     }
     if first == "--directory" {
         return directory(args.next().unwrap().parse()?, args.next().unwrap().parse()?).await;
@@ -244,7 +264,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     active.insert("region", "Spawn")?;
     active.insert("tag", "red")?;
     active.insert("tag", "event")?;
+    active.insert("rift:zone", "North Shore")?;
+    active.insert("tag", &"x".repeat(256))?;
+    for i in 0..251 {
+        active.insert("tag", &i.to_string())?;
+    }
+    assert_eq!(active.len(), 256);
     assert!(client.report_context(player, active).await?);
+    let args = ["check", "Builder", "zone.named"]
+        .map(String::from)
+        .to_vec();
+    let rich = client.command_args(Some(player), args).await?;
+    assert!(rich.accepted && rich.text.ends_with(" = true"));
+    assert_eq!(rich.component.unwrap()["color"], "green");
     assert!(
         client
             .command(Some(player), "check Builder zone.enter")

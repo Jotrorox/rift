@@ -14,6 +14,7 @@ struct Cipher { on: bool, key: aes128.Soft, iv: [u8; 16] }
 
 pub affine struct Link {
     pub sock: tcp.TcpStream,
+    client: bool,
     rx: mem.Buffer<u8>,          // filled to its capacity; start..end is unread
     start: usize,
     end: usize,
@@ -33,10 +34,13 @@ fn clear() -> Cipher {
     Cipher { on: false, key: aes128.new(&none), iv: none }
 }
 
-pub fn of(sock: tcp.TcpStream) -> Link {
+pub static var CLIENT_READ: u64 = 0
+pub static var CLIENT_WRITTEN: u64 = 0
+
+pub fn of(sock: tcp.TcpStream, client: bool = false) -> Link {
     let _ = tcp.set_nodelay(&sock, true)
     Link {
-        sock: sock, rx: mem.empty<u8>(), start: 0, end: 0,
+        sock: sock, client: client, rx: mem.empty<u8>(), start: 0, end: 0,
         tx: mem.empty<u8>(), threshold: -1, enc: clear(), dec: clear(),
     }
 }
@@ -117,6 +121,7 @@ pub async fn fill(l: &mut Link) -> Result<(), Fault> {
         Err(_) => return Err(Fault.Closed),
     }
     if n == 0 { return Err(Fault.End) }
+    if l.client { CLIENT_READ += n as u64 }
     if l.dec.on {
         aes128.cfb8_decrypt(&l.dec.key, &mut l.dec.iv, &mut mem.values_mut(&mut l.rx)[l.end..l.end + n])
     }
@@ -202,6 +207,7 @@ pub fn queue(l: &mut Link, packet: &[u8]) -> Result<(), Fault> {
 pub async fn flush(l: &mut Link) -> Result<(), Fault> {
     if mem.len(&l.tx) == 0 { return Ok(()) }
     let sent = await l.sock.write(mem.values(&l.tx))
+    if sent.is_ok() && l.client { CLIENT_WRITTEN += mem.len(&l.tx) as u64 }
     mem.clear(&mut l.tx)
     if sent.is_ok() { Ok(()) } else { Err(Fault.Closed) }
 }

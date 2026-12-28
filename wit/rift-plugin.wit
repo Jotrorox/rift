@@ -141,8 +141,9 @@ interface types {
         leave-queue,
     }
 
-    /// At most 32 single-word suggestions, each 1 to 64 UTF-8 bytes.
-    /// Tooltips are limited to 1024 encoded bytes each, 2048 per response.
+    /// Return up to 1024 suggestions of 1 to 256 UTF-8 bytes each.
+    /// Rift sends the first 100 distinct prefix matches. Each tooltip can
+    /// contain up to 256 bytes of literal text or 32 KiB of component JSON.
     record suggestion {
         text: string,
         tooltip: option<text>,
@@ -431,8 +432,8 @@ interface permissions {
 interface bus {
     /// Returns how many subscribers received the message.
     publish: func(subject: string, payload: list<u8>, reply: option<string>) -> result<u32, string>;
-    /// Wait for the first binary reply in the primary instance. A positive
-    /// timeout is capped at 400 ms and the remaining callback budget.
+    /// Wait for the first binary reply. Set a timeout of 1 through 60000 ms,
+    /// subject to the remaining callback or job budget.
     request: func(subject: string, payload: list<u8>, timeout-ms: u32) -> result<list<u8>, string>;
     /// Messages arrive through the `message` export with this handle.
     /// `queue-group` load-balances between subscribers of the same group.

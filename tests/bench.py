@@ -537,8 +537,8 @@ class Resources:
             }
 
 
-def metrics(port):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+def metrics(port, *, timeout=5):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request("GET", "/metrics")
         response = connection.getresponse()

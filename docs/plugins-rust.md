@@ -134,7 +134,9 @@ state. The [welcome guest](../examples/plugins/rust/src/lib.rs) uses
 from `init`. Try changing `blocked_name` in the sample configuration and
 reloading `rift.lua`. The login rule changes and the menu count stays
 intact. Rebuild and deploy the Wasm file after adding the handler.
-Components with background workers cannot enable hot reload.
+A hot reload updates the primary. Each running background instance keeps
+the settings it received at `work_init`. New instances read the updated
+settings after the reload commits.
 
 Register only the hooks you need with `hook` or `hooks`. An empty list
 enables ordinary hooks. Chat, kick, HTTP and generic events require explicit
@@ -163,11 +165,11 @@ field in `context_json`. Return `None` for unrecognized paths so another
 plugin can handle `/ext`.
 
 For dynamic completion, use `SuggestKind::Dynamic`, register `Hook::Suggest`
-and return up to 32 entries from `suggest`. Each suggestion is a single
-word of 1 to 64 UTF-8 bytes. Add an optional tooltip with
+and return up to 1,024 entries from `suggest`. Use 1 to 256 UTF-8 bytes
+per entry, without control characters. Add an optional tooltip with
 `Suggestion::new("menu").tooltip("Open your mailbox")`.
-Keep each tooltip within 1,024 encoded bytes and all tooltips together
-within 2,048 encoded bytes per response.
+Use up to 256 bytes of literal text or 32 KiB of JSON per tooltip.
+Rift sends the first 100 distinct prefix matches.
 
 See [component lifecycle and services](plugins.md#component-lifecycle-and-services)
 for grants and limits. Host calls return a `Result` when the WIT operation
@@ -197,22 +199,26 @@ The fourth argument of `set_meta` accepts a JSON context object as
 `Option<&str>`. Omitting it selects global metadata.
 
 Grant `bus.request` to call `bus::request("game.echo", payload, 100)` on
-the primary instance. Choose a separate responder and a positive timeout
+the primary or a worker. Choose a separate responder and a positive timeout
 in milliseconds. `bus::stream_publish(subject, payload)` requires
 `bus.stream-publish` and returns the sequence number when exactly one
 [stream](messaging.md) matches. Both calls share the remaining hook budget.
-Rift caps each wait at 400 ms and reserves 100 ms to return and finish
+Rift accepts 1 through 60000 ms and reserves at least 100 ms to finish
 guest work. A call may time out earlier or fail immediately when little
 time remains.
 
 Use `servers::control("servers", "{}")` with `servers.control` for a JSON
 inventory. `"groups"` and `"templates"` accept the same empty object.
+`servers::control("nodes", "{}")` uses the same plugin grant. A console
+or HTTP operator also needs the `servers` permission to list nodes.
 Call `servers::create` with a group, `servers::start`, `servers::stop` and
 `servers::remove` with an instance name, and `servers::download` with
 a template. Each returns the operator receipt and requires the matching
 grant, such as `servers.start`. Calling `servers::control` for an action
-requires the action's grants as well. Limit the JSON object to 2,048
-bytes and make the call from an active primary callback.
+requires the action's grants as well. Limit the JSON object to 8 KiB
+and make the call from an active primary callback. See the
+[operation list](plugins.md#server-controls) for status, nodes, drain
+and the other control grants.
 
 ## Defer a player decision
 

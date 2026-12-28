@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 
+from command_choices import check_choices
 from proxy import Backend, Player
 from script_gyr import check, running
 from script_gyr_components import FIXTURE, extension, operator, ready_operator, source
@@ -44,6 +45,119 @@ def console(admin, args):
     return operator(admin, "/api/command", "plugins run " + args)["message"]
 
 
+def localized_catalogs(binary):
+    from presentation_gyr import Lobby, Viewer, component, plain, read_varint
+    import io
+
+    with ExitStack() as cleanup:
+        root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        path = root / "rift.lua"
+        lobby = Lobby("lobby", -1)
+        cleanup.callback(lobby.close)
+        installed = []
+        catalogs = []
+        for name in ("redteam", "blueteam"):
+            folder = root / "plugins" / name
+            folder.mkdir(parents=True)
+            catalog = folder / "messages.toml"
+            catalogs.append(catalog)
+            catalog.write_text(f'''[messages]
+hello = "From {name}"
+tagged = {{ text = "<team>Hi</team> <player>", styles = ["team"], args = ["player"] }}
+[languages.de]
+hello = "Von {name}"
+''')
+            (folder / "init.lua").write_text('''
+                local name = ...
+                local n = 0
+                local t = rift.text
+                rift.command(name, {console=true,run=function(p)
+                    n=n+1
+                    local item=t.message("hello")
+                    if p.args=="qualified" then item=t.message(name..":hello") end
+                    if p.args=="rich" then
+                        item=t.message("tagged", {team={style="<green>"},player={text="Steve",color="gold"}})
+                    end
+                    if p.args=="mini" then item=t.mini("Hi <who>",{who="Steve"}) end
+                    if p.args=="shared" then item=t.message("welcome",{who="Steve"}) end
+                    if p.args=="script" then item=t.message("visits:hello") end
+                    if p.args=="player" then return {message=item} end
+                    if p.args=="menu" then
+                        local list={}
+                        for i=1,36 do list[i]={slot=i-1,item="paper",name=item,id="go",
+                            payload={message="hello",data=string.rep("secret",580)}} end
+                        assert(rift.players.menu(p.uuid,{id="cards",title=item,rows=4,slots=list}))
+                        return true
+                    end
+                    return n.." "..t.plain(item,"de-DE")
+                end})
+                rift.on("menu",function(p)
+                    if p.kind=="click" then
+                        assert(p.payload.message=="hello" and #p.payload.data==3480)
+                        assert(rift.players.message(p.uuid,t.message("hello")))
+                    end
+                end)
+            ''')
+            installed.append(f'{name}={{path="plugins/{name}/init.lua", trusted=true}}')
+        original = config(lobby.port, ",".join(installed))
+        for key, value in (("redteam:missing", "Typo"), ("blueteam:tagged", "<undeclared>")):
+            check(binary, path, original.replace("components =", f'''
+                text={{messages={{["{key}"]="{value}"}}}},
+                components ='''), "invalid or duplicate text template")
+        script = root / "plugins" / "visits"
+        script.mkdir()
+        (script / "init.lua").write_text("return true")
+        (script / "messages.toml").write_text('[messages]\nhello="Scripted"\n')
+        original = 'rift.plugin("visits")\n' + original
+        check(binary, path, original)
+        port, wait = cleanup.enter_context(running(binary, path))
+        admin = ready_operator(wait)
+        for name in ("redteam", "blueteam"):
+            assert console(admin, name) == f"1 Von {name}"
+            assert console(admin, name + " qualified") == f"2 Von {name}"
+            assert console(admin, name + " rich") == "3 Hi Steve"
+            assert console(admin, name + " mini") == "4 Hi Steve"
+        path.write_text(original.replace("components =", '''
+            text={messages={hello="Shared",welcome="Hi <who>!"},
+                  languages={de={["redteam:hello"]="Overridden"}}},
+            components ='''))
+        wait("reloaded configuration, revision 2")
+        assert console(admin, "redteam") == "5 Overridden"
+        assert console(admin, "blueteam") == "5 Von blueteam"
+        assert console(admin, "redteam shared") == "6 Hi Steve!"
+        catalogs[1].write_text(catalogs[1].read_text().replace("Von blueteam", "Reloaded"))
+        path.write_text(path.read_text() + "\n-- refresh catalog\n")
+        wait("reloaded configuration, revision 3")
+        assert console(admin, "blueteam") == "6 Reloaded"  # the guest stayed alive
+        catalogs[1].write_text("[languages.de]\nmissing='No default'\n")
+        path.write_text(path.read_text() + "\n-- reject bad catalog\n")
+        wait("invalid component messages.toml")
+        assert console(admin, "blueteam") == "7 Reloaded"
+        assert console(admin, "redteam script") == "7 Scripted"
+
+        with Viewer(port, 771, "Tester") as client:
+            client.command("redteam player")
+            assert plain(client.message()) == "Overridden"
+            client.command("redteam menu")
+            opened = io.BytesIO(client.expect(client.open_id))
+            window = read_varint(opened)
+            assert read_varint(opened) == 3 and plain(component(opened, 771)) == "Overridden"
+            for _ in range(36):
+                packet = io.BytesIO(client.expect(client.slot_id))
+                assert read_varint(packet) == window
+                version = read_varint(packet)
+                raw = packet.read()
+                assert b"Overridden" in raw and b"secret" not in raw
+            client.expect(89)
+            client.click(window, version)
+            for _ in range(36):
+                client.expect(client.slot_id)
+            client.expect(89)
+            assert plain(client.message()) == "Overridden"
+        assert not lobby.errors, lobby.errors
+    print("ok: plugin translations, typed arguments, atomic catalog reloads and large menu payloads")
+
+
 def limits(binary):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -54,8 +168,7 @@ def limits(binary):
             ('"on-failure"', '"other"', "restart must be"),
             ("restart_ms=200", "restart_ms=5000", "must not exceed"),
             ("restart_ms=200", "restart_ms=0", "invalid component limit"),
-            ("restart_ms=200", "timeout_ms=30001", "30 seconds"),
-            ("restart_ms=200", "hot_reload=true, background=true", "hot_reload requires"),
+            ("restart_ms=200", "timeout_ms=300001", "300 seconds"),
             ("restart_ms=200", "background={workers=17}", "workers must be"),
             ("restart_ms=200", "background={workers=0}", "workers must be"),
             ("restart_ms=200", "background={capacity=1025}", "capacity must be"),
@@ -383,7 +496,7 @@ def luajit(binary):
             config_json='{"message":"one","url":"%s"}'}''' % (url, url)
         original = config(backend.port, entries)
         check(binary, cfg, original.replace('trusted=true', 'trusted=false'), 'trusted=true')
-        check(binary, cfg, original.replace('trusted=true', 'trusted=true, memory_limit_mb=1'), 'memory_limit_mb')
+        check(binary, cfg, original.replace('trusted=true', 'trusted=true, memory_limit_mb=-1'), 'memory_limit_mb')
         check(binary, cfg, original.replace('plugins/demo/init.lua', 'plugins/demo/lua/marker.lua'),
               'expected a .wasm file')
         alias = plugin / "lua" / "alias.lua"
@@ -1337,6 +1450,8 @@ if __name__ == "__main__":
     if binary.with_name("rift-luajit" + binary.suffix).is_file() or os.getenv("RIFT_LUAJIT") or shutil.which("luajit"):
         identity_gate(binary)
         luajit(binary)
+        check_choices(binary, plugin=True)
+        localized_catalogs(binary)
         native(binary)
         background(binary)
         worker_recovery(binary)

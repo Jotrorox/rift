@@ -101,7 +101,8 @@ single string setting and `DecodeConfig` for structured JSON.
 
 ## Reload settings in place
 
-Set `hot_reload = true` on a component without background workers.
+Set `hot_reload = true` to update the primary. Background workers keep the
+settings received in `OnWorkInit` until they restart.
 Register a `func(configJSON string) error` with `rift.OnReload`. When only
 `config_json` changes, Rift calls this handler on the running instance
 with the full new JSON. Share a settings function between `OnInit` and
@@ -147,11 +148,11 @@ Only web extension calls include an `operator` field in `ContextJSON`.
 Return `nil` for unrecognized paths so another plugin can handle `/ext`.
 
 For dynamic completion, set `CommandSpec.Suggest` to `rift.SuggestDynamic()`
-and return up to 32 entries from `OnSuggest`. Each suggestion is a single
-word of 1 to 64 UTF-8 bytes. Add an optional tooltip with
+and return up to 1,024 entries from `OnSuggest`. Use 1 to 256 UTF-8 bytes
+per entry, without control characters. Add an optional tooltip with
 `rift.Suggestion{Text: "menu", Tooltip: rift.Plain("Open your mailbox")}`.
-Keep each tooltip within 1,024 encoded bytes and all tooltips together
-within 2,048 encoded bytes per response.
+Use up to 256 bytes of literal text or 32 KiB of JSON per tooltip.
+Rift sends the first 100 distinct prefix matches.
 
 For documentation on a specific type or function run
 `go doc github.com/Jotrorox/rift/sdk/go/rift.Context` or
@@ -205,22 +206,26 @@ entry. An empty context string selects global metadata. An expiry of zero
 is permanent. Other expiries are absolute Unix seconds.
 
 `Request("game.echo", payload, 100)` requires `bus.request` and waits on
-the primary for the first reply. Choose a separate responder and a positive
+the primary or a worker for the first reply. Choose a separate responder and a positive
 timeout in milliseconds. `StreamPublish(subject, payload)` requires
 `bus.stream-publish` and returns the sequence number when exactly one
 [stream](messaging.md) matches. Both calls share the remaining hook budget.
-Rift caps each wait at 400 ms and reserves 100 ms to return and finish
+Rift accepts 1 through 60000 ms and reserves at least 100 ms to finish
 guest work. A call may time out earlier or fail immediately when little
 time remains.
 
 Use `Control("servers", "{}")` with `servers.control` for a JSON inventory.
+`Control("nodes", "{}")` uses the same plugin grant. A console or HTTP
+operator also needs the `servers` permission to list nodes.
 `"groups"` and `"templates"` also take an empty object. Direct operations
 `ServerCreate`, `ServerStart`, `ServerStop`, `ServerRemove` and
 `TemplateDownload` take a group, instance name or template and return
 the operator receipt. They require the corresponding `servers.create`,
 `servers.start`, `servers.stop`, `servers.remove` or `servers.download`
 grant. Using `Control` for an action requires its grants as well. Send a
-JSON object of at most 2,048 bytes from an active primary callback.
+JSON object of at most 8 KiB from an active primary callback. See the
+[operation list](plugins.md#server-controls) for status, nodes, drain
+and the other control grants.
 
 ## Respond to policy requests
 

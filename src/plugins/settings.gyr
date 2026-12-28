@@ -20,7 +20,7 @@ enum Restart { Never, OnFailure, Always }
 
 struct Spec {
     name: [u8; ..32], file: [u8; ..4096], root: [u8; ..4096],
-    settings: [u8; ..16384], allow: [u8; ..4096], version: [u8; ..64], env: [u8; ..1024], routes: [u8; ..4096],
+    settings: [u8; ..ipc.CONFIG_LIMIT], allow: [u8; ..4096], version: [u8; ..64], env: [u8; ..1024], routes: [u8; ..4096],
     fingerprint: [u8; 32], http: bool, background: bool, hot_reload: bool,
     workers: usize, capacity: usize, entry: [u8; ..256], cluster_aware: bool, cluster_warning: bool,
     trusted: bool, luajit: bool, ffi: bool, native: bool, jit: bool, network: bool,
@@ -46,7 +46,9 @@ static var DESIRED: [Spec; LIMIT] = [NONE; LIMIT]
 static var PLAN: [usize; ..LIMIT] = []
 static var KEPT: [bool; MAX] = [false; MAX]
 static var RECONFIGURE: [bool; MAX] = [false; MAX]
-static var NODES: [json.Node; 2048] = [json.NODE; 2048]
+// A flat array of one-digit numbers uses one node per two bytes.
+const CONFIG_NODES: usize = ipc.CONFIG_LIMIT / 2 + 1
+static var NODES: [json.Node; CONFIG_NODES] = [json.NODE; CONFIG_NODES]
 
 fn problem(what: &[u8]) -> bool {
     if config.LAST_ERROR.len() == 0 {
@@ -102,28 +104,31 @@ fn granted(spec: &Spec, permission: &[u8]) -> bool {
     false
 }
 
-// "allow" names exact imports in interface.function notation. An empty
-// list denies all host functions. The worker verifies names against the WIT.
+// "allow" names exact imports and individual servers.control grants. An
+// empty list denies all host functions. The worker verifies import names.
 fn imports(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
     var at = lua.HostValue.Nil
     var count: usize = 0
     while let Some((key, _)) = lua.table_next(m, v, at)? {
         at = key
         count += 1
-        if count > 62 { return Ok(problem("too many component imports")) }
+        if count > 68 { return Ok(problem("too many component imports")) }
     }
     spec.allow.clear()
+    var delegated = false
     for i in 0..count {
         let item = lua.table_get(m, v, lua.HostValue.Integer(i as i64 + 1))?
         let name = lua.value_bytes(m, item)?
-        if name.len() == 0 || name.len() > 64 { return Ok(problem("invalid component import")) }
+        if name.len() == 0 || name.len() > 64 || spec.allow.len() + name.len() + 1 > 4096 { return Ok(problem("invalid component import")) }
         for c in name {
             if !str.is_alnum(c) && c != b'-' && c != b'.' { return Ok(problem("invalid component import")) }
         }
         if granted(spec, name) { return Ok(problem("unknown, unsupported or duplicate component import")) }
+        if control_grant(name) { delegated = true }
         spec.allow.extend(name)
         spec.allow.push(b' ')
     }
+    if delegated && !granted(spec, "servers.control") { return Ok(problem("server control grants require servers.control")) }
     Ok(true)
 }
 
@@ -309,9 +314,9 @@ fn finish_spec(spec: &mut Spec) -> bool {
     if spec.file.len() == 0 { return problem("component path is required") }
     if spec.initial > spec.maximum { return problem("restart_ms must not exceed restart_max_ms") }
     if spec.luajit != spec.trusted { return problem("only plugins/<name>/init.lua with trusted=true may run under LuaJIT") }
-    if !spec.luajit && (spec.ffi || spec.native || !spec.jit || spec.memory_mb != 256) { return problem("LuaJIT options require a trusted Lua plugin") }
+    if !spec.luajit && spec.memory_mb > 4096 { return problem("Wasm memory_limit_mb must be 0 through 4096") }
+    if !spec.luajit && (spec.ffi || spec.native || !spec.jit) { return problem("LuaJIT options require a trusted Lua plugin") }
     if !spec.luajit && spec.entry.len() != 0 { return problem("a separate worker entry requires a Lua plugin") }
-    if spec.hot_reload && spec.background { return problem("hot_reload requires a plugin without background workers") }
     if spec.luajit && (spec.direct_data || spec.mounts.len() != 0) { return problem("WASI filesystem grants require a Wasm component") }
     spec.data = spec.direct_data || granted(spec, "meta.data-dir")
     spec.config_dir = granted(spec, "meta.config-dir")
@@ -357,8 +362,8 @@ fn parse(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.
             },
             "config_json" => {
                 let value = lua.value_bytes(m, setting)?
-                if value.len() > 16384 || !utf8.valid(value) || json.parse(value, &mut NODES).is_err() {
-                    return Ok(problem("component config_json must contain valid JSON up to 16 KiB"))
+                if value.len() > ipc.CONFIG_LIMIT || !utf8.valid(value) || json.parse(value, &mut NODES).is_err() {
+                    return Ok(problem("component config_json must contain valid JSON up to 64 KiB"))
                 }
                 spec.settings.extend(value)
             }
@@ -387,17 +392,17 @@ fn parse(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.
             }
             "restart_ms" | "restart_max_ms" | "restart_reset_ms" | "timeout_ms" | "memory_limit_mb" => {
                 let n = match setting { lua.HostValue.Integer(n) => n, _ => return Ok(problem("component limit must be an integer")) }
-                if n < 1 || n > 600000 { return Ok(problem("invalid component limit")) }
+                if (n < 1 || n > 600000) && !config.equal(key, "memory_limit_mb") { return Ok(problem("invalid component limit")) }
                 match key {
                     "restart_ms" => { spec.initial = n as u32 }
                     "restart_max_ms" => { spec.maximum = n as u32 }
                     "restart_reset_ms" => { spec.reset = n as u32 }
                     "timeout_ms" => {
-                        if n > 30000 { return Ok(problem("component timeout cannot exceed 30 seconds")) }
+                        if n > 300000 { return Ok(problem("component timeout cannot exceed 300 seconds")) }
                         spec.timeout = n as u32
                     }
                     _ => {
-                        if n < 4 || n > 4096 { return Ok(problem("LuaJIT memory_limit_mb must be 4 through 4096")) }
+                        if n < 0 || n > 65536 { return Ok(problem("memory_limit_mb must be 0 through 65536 for LuaJIT or 0 through 4096 for Wasm")) }
                         spec.memory_mb = n as u32
                     }
                 }
@@ -516,10 +521,7 @@ fn verify_command(name: &[u8], c: &Command) -> bool {
     let old = &COMMANDS[k]
     if VERIFIED[k] || c.owner != old.owner || !config.equal(name, &old.name) ||
         !config.equal(&c.canonical, &old.canonical) || !config.equal(&c.info.permission, &old.info.permission) ||
-        c.info.console != old.info.console || c.info.suggest != old.info.suggest || c.info.values.len() != old.info.values.len() { return false }
-    for j in 0..c.info.values.len() {
-        if !config.equal(&c.info.values[j], &old.info.values[j]) { return false }
-    }
+        c.info.console != old.info.console || c.info.suggest != old.info.suggest || c.info.fixed != old.info.fixed { return false }
     VERIFIED[k] = true
     true
 }
@@ -533,9 +535,11 @@ fn register(name: &[u8], c: &Command) -> bool {
     true
 }
 
-fn read_commands(i: usize, f: &ipc.Frame, r: &mut ipc.Reader) -> bool {
+fn read_commands(i: usize, f: &ipc.Frame, r: &mut ipc.Reader, lists: &[u8], streamed: bool) -> bool {
     if PUBLISHED[i] { VERIFIED = [false; config.MAX_COMMANDS] }
     let n = ipc.byte(f, r) as usize
+    if n > config.MAX_COMMANDS { return false }
+    var at: usize = 0
     for _k in 0..n {
         let name = ipc.read(f, r)
         let node = ipc.read(f, r)
@@ -550,17 +554,34 @@ fn read_commands(i: usize, f: &ipc.Frame, r: &mut ipc.Reader) -> bool {
         c.info.console = console == 1
         if config.equal(kind, "fixed") {
             c.info.suggest = config.Suggest.Values
-            let count = ipc.byte(f, r) as usize
-            if count > 32 { return false }
+            let count = if streamed { ipc.read_number(f, r) as usize } else { ipc.byte(f, r) as usize }
+            if count > ipc.SUGGESTIONS { return false }
+            var words: [[u8; ..ipc.WORD_BYTES]; >..<] = []
             for _x in 0..count {
-                let value = ipc.read(f, r)
-                if value.len() == 0 || value.len() > 64 || !utf8.valid(value) { return false }
-                var word: [u8; ..64] = []
-                for b in value {
-                    if b <= 32 || b == 127 { return false }
-                    word.push(b)
+                var word: [u8; ..ipc.WORD_BYTES] = []
+                if streamed {
+                    if at + 2 > lists.len() { return false }
+                    let size = lists[at] as usize * 256 + lists[at + 1] as usize
+                    at += 2
+                    if size > ipc.WORD_BYTES || size > lists.len() - at { return false }
+                    word.extend(&lists[at..at + size])
+                    at += size
+                } else {
+                    let value = ipc.read(f, r)
+                    if value.len() > ipc.WORD_BYTES { return false }
+                    word.extend(value)
                 }
-                c.info.values.push(word)
+                if !ipc.valid_word(&word) { return false }
+                words.push(word)
+            }
+            var fixed: [u8; >..] = []
+            config.encode_list(&mut words, &mut fixed)
+            if PUBLISHED[i] {
+                let idx = match command(name) { Some(j) => j, None => return false }
+                c.info.fixed = COMMANDS[idx].info.fixed
+                if !config.same_list(c.info.fixed, &fixed) { return false }
+            } else {
+                c.info.fixed = match config.save_list(&fixed) { Some(row) => row, None => return false }
             }
         } else if config.equal(kind, "players") { c.info.suggest = config.Suggest.Players } else if config.equal(kind, "servers") { c.info.suggest = config.Suggest.Servers } else if config.equal(kind, "dynamic") && requested(i, ipc.SUGGEST) { c.info.suggest = config.Suggest.Dynamic } else if !config.equal(kind, "none") { return false }
         if !register(name, &c) { return false }
@@ -571,7 +592,7 @@ fn read_commands(i: usize, f: &ipc.Frame, r: &mut ipc.Reader) -> bool {
     if PUBLISHED[i] {
         for k in 0..USED { if COMMANDS[k].owner == i && !VERIFIED[k] { return false } }
     }
-    ipc.done(f, r)
+    at == lists.len() && ipc.done(f, r)
 }
 
 pub fn compatible(names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {

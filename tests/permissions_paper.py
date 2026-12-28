@@ -17,8 +17,9 @@ import time
 from zipfile import ZipFile
 
 from bus_gyr import HOST, network
-from minecraft import process, status_ready, unused_port, wait_ready
-from network_wire import NetworkClient, identity
+from minecraft import process, read_varint, status_ready, string, unused_port, varint, wait_ready
+from network_gyr import settings_id
+from network_wire import NetworkClient, identity, read_string
 from permissions_backends import backend_commands
 from presentation_gyr import component, plain
 
@@ -77,6 +78,7 @@ def configure(node, port):
     """
     rules = """
       forwarding = {mode="velocity"},
+      network = {commands={rp=false}},
       permissions = {
         groups = {
           default = { permissions = { ["chat.read"] = true } },
@@ -115,11 +117,21 @@ def check_player(node):
                 time.sleep(0.35)
 
         expect(True)
+        for line, choice in [("/rp c", "check"), ("/rp check Bu", "Builder"),
+                             ("/rp check Builder rift.chat.c", "rift.chat.color")]:
+            player.send(settings_id(PROTOCOL) + 1, varint(63) + string(line))
+            _, payload = player.until("packet", 15)
+            data = io.BytesIO(payload)
+            assert read_varint(data) == 63
+            assert read_varint(data) == line.rfind(" ") + 1
+            assert read_varint(data) == len(line.split(" ")[-1])
+            assert read_varint(data) == 1 and read_string(data) == choice, (line, payload)
         player.command("rp check Builder build.place")
         raw = player.until("message")
         assert b"click_event" not in raw and b"open_url" not in raw, raw
         answer = component(io.BytesIO(raw), PROTOCOL)
         assert "Builder build.place = true" in plain(answer), answer
+        assert b"green" in raw, answer
         assert backend_commands(node) == [200]
         node.command(f"perms user {ID} permission set build.place false")
         expect(False)
@@ -153,6 +165,7 @@ def run(args):
             raise
         contents = log.read_text()
         assert "Disabling RiftPerms" in contents, contents[-1000:]
+        assert 0 <= contents.find("before join build=true") < contents.find("at join build=true"), contents[-2000:]
         assert "HorriblePlayerLoginEventHack" not in contents, "plugin disables Paper reconfiguration"
     print("ok: Paper login, Velocity UUID forwarding, Bukkit permission checks, contexts, edits and /rp")
 

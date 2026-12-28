@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import time
 
+from minecraft import concurrent_action
 from prometheus import parse_metrics
 
 ADMIN, WEB, OBSERVER, ROTATED = (secrets.token_hex(32) for _ in range(4))
@@ -60,12 +61,12 @@ class Proxy:
         self.log = root / "run.log"
         self.ports = {}
 
-    def start(self):
+    def start(self, *, creationflags=0):
         self.path.write_text(self.source)
         with self.log.open("wb") as stream:
             self.child = subprocess.Popen(
                 [self.binary, "--config", self.path], cwd=self.root, env=os.environ | VARIABLES,
-                stderr=stream, stdout=stream,
+                stderr=stream, stdout=stream, creationflags=creationflags,
             )
         deadline = time.monotonic() + 10
         while True:
@@ -93,11 +94,11 @@ class Proxy:
             return result.stderr
         return result.stdout if raw else json.loads(result.stdout)
 
-    def http(self, route, token=WEB, *, service="web", method="GET", body=None, headers=None, expected=200):
+    def http(self, route, token=WEB, *, service="web", method="GET", body=None, headers=None, expected=200, timeout=5):
         if service == "web" and self.tls:
-            conn = http.client.HTTPSConnection("127.0.0.1", self.ports[service], timeout=5, context=self.tls)
+            conn = http.client.HTTPSConnection("127.0.0.1", self.ports[service], timeout=timeout, context=self.tls)
         else:
-            conn = http.client.HTTPConnection("127.0.0.1", self.ports[service], timeout=5)
+            conn = http.client.HTTPConnection("127.0.0.1", self.ports[service], timeout=timeout)
         with contextlib.closing(conn):
             fields = {} if token is None else {"Authorization": "Bearer " + token}
             if isinstance(body, str):
@@ -252,7 +253,10 @@ def services(p):
     assert public["ready"] and public["players_online"] == 0 and public["backends_available"] == 2
     assert p.http("/ready", None, service="status") == {"ready": True}
     assert not {"players", "listeners", "backends", "admission", "players_reserved", "connection_limit"} & public.keys()
-    assert "Online" in p.http("/badge.svg", None, service="status")
+    assert public["health_checks_enabled"] is False
+    assert "Health unknown" in p.http("/badge.svg", None, service="status")
+    state = p.cli("status")
+    assert state["health_checks_enabled"] is False and all(row["healthy"] is None for row in state["backends"])
     assert "rift_players_active 0" in p.http("/metrics", None, service="status")
     assert "rift_players_active 0" in p.http("/api/metrics")
     assert "rift_players_active 0" in p.command("metrics")
@@ -358,6 +362,12 @@ def records(binary, root):
     initial = configuration()
     store = root / "rift.lua.records"
     with run(binary, root, initial) as p:
+        # An ephemeral port is a real listener once bound. Both literal and
+        # named targets must be checked against the live address on reload.
+        for host in ("127.0.0.1", "localhost"):
+            loop = f"{host}:{p.ports['listening']}"
+            p.save(initial.replace("127.0.0.1:25566", loop), digest(initial), expected=400)
+        assert p.path.read_text() == initial
         # Two editors start at the same revision. Only one can win.
         def save(index):
             candidate = initial + f"-- competing edit {index}\n"
@@ -700,7 +710,9 @@ def retire_backends(binary, root):
     root.mkdir()
     lobby, games = Backend("lobby"), Backend("games")
     try:
-        initial = configuration(lobby.port, games.port)
+        # Keep a proxy-side list once the live inventory is reduced to one.
+        initial = configuration(lobby.port, games.port).replace(
+            "return {", "return { network={commands={server=true}},", 1)
         spare = initial.replace('backends = {', 'backends = { spare = "127.0.0.1:1",')
         dangling = initial.replace(f'lobby = "127.0.0.1:{lobby.port}", ', "")
         retired = dangling.replace('public = "lobby"', 'public = "games"')
@@ -724,7 +736,7 @@ def retire_backends(binary, root):
                 alice.echo(b"still connected")
                 alice.command("server")
                 listing = alice.message()
-                assert b"games" in listing and b"lobby" not in listing, listing
+                assert b"Current server: lobby. Available servers: games" in listing, listing
                 with contextlib.closing(Player(port, "Bob", 769)) as bob:
                     assert bob.where() == "games"
                     # A different backend may be added while Alice still
@@ -733,13 +745,15 @@ def retire_backends(binary, root):
                     assert p.save(added, digest(retired))["applied"]
                     assert next(row for row in p.http("/api/players")["players"]
                                 if row["name"] == "Alice")["server"] == "lobby"
-                    assert p.command("transfer Alice games")["ok"]
-                    alice.moved()
+                    with concurrent_action(p.command, "transfer Alice games") as response:
+                        alice.moved()
+                    assert response.result()["ok"]
                     assert alice.where() == bob.where() == "games"
                     assert p.cli("config", "rollback", digest(initial), digest(added))["applied"]
                     assert p.metrics(backend="lobby")["rift_backend_draining"] == 0
-                    assert p.command("transfer Alice lobby")["ok"]
-                    alice.moved()
+                    with concurrent_action(p.command, "transfer Alice lobby") as response:
+                        alice.moved()
+                    assert response.result()["ok"]
                     assert alice.where() == "lobby"
                     assert bob.where() == "games"
                 # Churn more distinct destinations than fit in the table
@@ -766,7 +780,9 @@ def retire_queue(binary, root):
     with contextlib.ExitStack() as stack:
         lobby = stack.enter_context(contextlib.closing(Backend("lobby")))
         games = stack.enter_context(contextlib.closing(Backend("games")))
-        base = configuration(lobby.port, games.port)
+        # A player on the retired destination still needs the proxy's /hub.
+        base = configuration(lobby.port, games.port).replace(
+            "return {", "return { network={commands={hub=true}},", 1)
         initial = base.replace('routes =', 'queue = { capacity = { games = 1 } }, routes =')
         retired = base.replace(f', games = "127.0.0.1:{games.port}"', "")
         p = stack.enter_context(run(binary, root, initial))
@@ -879,8 +895,9 @@ def players(binary, root):
                 assert b"Welcome" in player.message()
                 assert p.command("broadcast Global")["ok"]
                 assert b"Global" in player.message()
-                assert p.cli("transfer", "#" + str(row["connection_id"]), "games")["ok"]
-                player.moved()
+                with concurrent_action(p.cli, "transfer", "#" + str(row["connection_id"]), "games") as response:
+                    player.moved()
+                assert response.result()["ok"]
                 assert player.where() == "games"
                 assert p.http("/api/status")["players"][0]["server"] == "games"
                 assert p.metrics(backend="lobby")["rift_backend_players"] == 0

@@ -191,11 +191,23 @@ fn reset_leases() { GRANTS = [UNHELD; MAX_LEASES] }
 
 fn lease_image(buf: &mut [u8; >..]) {
     put_number(buf, FENCE)
-    var count: u8 = 0
-    for g in &GRANTS { if g.revision != 0 { count += 1 } }
-    buf.push(count)
-    for g in &GRANTS {
-        if g.revision == 0 { continue }
+    // Restoring an image packs outstanding grants into the first slots.
+    // A later acquire can therefore occupy a different free slot on two
+    // healthy replicas. Serialize by committed revision on both.
+    var order: [usize; ..MAX_LEASES] = []
+    for i in 0..MAX_LEASES {
+        if GRANTS[i].revision == 0 { continue }
+        var k = order.len()
+        order.push(i)
+        while k != 0 && GRANTS[order[k - 1]].revision > GRANTS[i].revision {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+        order[k] = i
+    }
+    buf.push(order.len() as u8)
+    for i in &order {
+        let g = &GRANTS[i]
         buf.push(g.owner as u8)
         bus.put_string(buf, &g.name)
         buf.extend(&encode_lease(g, g.revision))

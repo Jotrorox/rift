@@ -85,7 +85,7 @@ make fmt-check docs-check check test quic
 | `make wire` | Independent local peers, Lua and Wasm guests, forwarding, packet conversion, operator APIs, process supervision and recovery |
 | `make matrix` | All 1,722 cross-version sessions, including terrain sections, biome palettes, heightmaps and lighting |
 | `make quic` | Mutual TLS, Raft membership and recovery, shared settings, streams, jobs, permissions, remote decisions and [remote game startup](managed-peers.md) |
-| `make capacity` | Exercise 4,096 deferred plugin logins, all 255 voter IDs, full admission and player indexes, 762 concurrent QUIC connections on one proxy, a 31-process voting mesh, a 64 MiB journal, backup and recovery, and a 131,073-account SQL import. Run separately from timing-sensitive suites |
+| `make capacity` | Exercise 4,096 deferred plugin logins, 8,192 subscriptions and 32,768 timers across 32 plugins, 1,048,576 records per store, all 255 voter IDs, full admission and player indexes, 762 concurrent QUIC connections on one proxy, a 31-process voting mesh, a 64 MiB journal, backup and recovery, and a 131,073-account SQL import. Run separately from timing-sensitive suites |
 | `make dashboard` | Use Node.js 24 and npm to exercise the proxy's embedded operator and status pages in jsdom |
 | `make sdk` | Build and run the [C](plugins-c.md), [Go](plugins-go.md) and [Rust](plugins-rust.md) examples with their guest toolchains. Select one with `make sdk-c`, `make sdk-go` or `make sdk-rust` |
 | `make docs-check` | Check relative links and headings against the set of files in a distribution |
@@ -101,7 +101,14 @@ test opens each operator and viewer section in a temporary browser
 profile at 320, 390, 820 and 1440 pixels wide. Linux x86-64 CI runs
 these checks against the embedded dashboard.
 
-To exercise the full 256 MiB aggregate retention limit, run
+On a Linux host with several GiB of free memory, run
+`ulimit -Sn 98304` and then
+`python3 tests/connection_capacity.py --binary ./rift`. This opens 65,535
+loopback connections, checks the overflow response, reuses slots from
+each session pool and verifies that the active count returns to zero.
+Use `--connections 1024` for a smaller run.
+
+To exercise 256 MiB of replicated retention and backup recovery, run
 `python3 tests/cluster_capacity.py --binary ./rift --journal-mib 256`.
 Use `--mesh-size 3` through `--mesh-size 255` to choose the number of local
 voters. Each voter opens a route to every other voter. Check the

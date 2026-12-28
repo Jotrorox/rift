@@ -142,6 +142,46 @@ fn stress_manifest() {
     assert(image_size(&descriptor) == 0)
 }
 
+// Directory pages and individual records share a u32 transfer space.
+// Make the final page cross the old 16-bit sentinel, then check both
+// its final application block and the first metadata block.
+fn stress_paged_manifest() {
+    var descriptor: [u8; >..<] = []
+    descriptor.extend(&PAGED)
+    var head: [u8; 8] = [0; 8]
+    let count = PAGE_ENTRIES * 4 + 2
+    bytes.set_u32be(&mut head, 0, 37)
+    bytes.set_u32be(&mut head, 4, count as u32)
+    descriptor.extend(&head)
+    var hash: [u8; 32] = [0; 32]
+    let pages = page_count(count)
+    assert(pages == 5 && count > 65535)
+    for i in 0..pages {
+        bytes.set_u32be(&mut hash, 0, i as u32)
+        descriptor.extend(&hash)
+    }
+    assert(image_size(&descriptor) == 37)
+    assert(reference_size(&transfer_reference(&descriptor, 37, 3).unwrap()) == PAGE_BYTES)
+    PAGE_KEY = transfer_reference(&descriptor, 37, 4).unwrap()
+    assert(reference_size(&PAGE_KEY) == 2 * REFERENCE)
+    PAGE_DATA.extend(&block_reference(BLOCK, &hash))
+    PAGE_DATA.extend(&block_reference(37, &hash))
+    let last = pages + count - 1
+    assert(reference_size(&transfer_reference(&descriptor, 37, last - 1).unwrap()) == BLOCK)
+    assert(reference_size(&transfer_reference(&descriptor, 37, last).unwrap()) == 37)
+    assert(transfer_reference(&descriptor, 37, last + 1).is_none())
+    bytes.set_u32be(&mut PAGE_DATA, REFERENCE, 38)
+    assert(transfer_reference(&descriptor, 37, last).is_none())
+    PAGE_DATA.clear()
+    PAGE_KEY = [0; REFERENCE]
+    bytes.set_u32be(&mut descriptor, 8, MAX_REFERENCES as u32)
+    assert(image_size(&descriptor) == 0)
+    for _ in pages..page_count(MAX_REFERENCES) { descriptor.extend(&hash) }
+    assert(PAYLOAD + descriptor.len() <= CONTROL_FRAME && image_size(&descriptor) == 37)
+    bytes.set_u32be(&mut descriptor, 8, (MAX_REFERENCES + 1) as u32)
+    assert(image_size(&descriptor) == 0)
+}
+
 fn stress_decode(data: &[u8]) -> bool {
     var r = bytes.reader(data)
     apply_batch(&mut r).is_ok() && r.is_done()
@@ -309,6 +349,7 @@ pub fn verify_replication() {
     stress_empty_interests()
     stress_mailboxes()
     stress_manifest()
+    stress_paged_manifest()
     stress_batches()
     stress_uncertain()
     stress_full_window()

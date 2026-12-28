@@ -73,7 +73,8 @@ fn within_scope(who: &Actor, op: &[u8], args: &[u8]) -> bool {
     if !scoped(who) { return true }
     let (first, rest) = words(args)
     match op {
-        "status" | "players" | "metrics" | "metrics.json" | "servers" | "groups" | "audit" | "files" => true,
+        "status" | "players" | "metrics" | "metrics.json" | "servers" | "groups" | "templates" | "audit" | "files" => true,
+        "download" => managed.uses_template(first, &visible_backends(who)),
         "message" | "kick" | "transfer" => {
             let row = match bus.target_row(first) { Some(p) => p, None => return false }
             allows_server(who, &row.backend) &&

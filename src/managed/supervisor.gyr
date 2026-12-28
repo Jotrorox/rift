@@ -55,20 +55,20 @@ fn request_start(i: usize) {
 
 fn base_environment(i: usize, cmd: &mut process.Command) {
     let d = &LIVE[i]
-    // Never inherit the proxy's ambient credentials. A fixed allowlist
-    // provides the host paths most launchers need.
+    // Both the game and its optional detached keeper start with the
+    // selected host variables only. Explicit values are applied later.
     process.env_clear(cmd)
-    if d.policy.inherit { config.inherit_host(cmd, false) }
+    if d.policy.inherit { config.inherit_host(cmd, false); return }
+    var vars = str.split(&d.argv[d.env_start..d.argv.len()], 0)
+    while let Some(key) = vars.next() {
+        if key.len() == 0 || str.find(key, b'=').is_some() { break }
+        if !server_var(key, KEEPER_BUS.len() != 0 || bus.instance_enabled(i)) { config.inherit_variable(cmd, key) }
+    }
 }
 
 fn environment(i: usize, cmd: &mut process.Command) -> Result<(), Errno> {
     base_environment(i, cmd)
     let d = &LIVE[i]
-    let port = fmt.text(n = 8, "{}", config.BACKENDS[i].addr.port)
-    process.env(cmd, "RIFT_SERVER_NAME", &d.name)
-    process.env(cmd, "RIFT_SERVER_PORT", port.bytes())
-    let group = group_name(i)
-    process.env(cmd, "RIFT_SERVER_GROUP", &group)
     var it = str.split(&d.argv[d.env_start..d.argv.len()], 0)
     var expansion: [u8; >..<] = []
     while let Some(entry) = it.next() {
@@ -79,6 +79,13 @@ fn environment(i: usize, cmd: &mut process.Command) -> Result<(), Errno> {
             process.env(cmd, key, &expansion)
         }
     }
+    // Install authoritative names last, including on hosts with
+    // case-insensitive environment keys.
+    let port = fmt.text(n = 8, "{}", config.BACKENDS[i].addr.port)
+    process.env(cmd, "RIFT_SERVER_NAME", &d.name)
+    process.env(cmd, "RIFT_SERVER_PORT", port.bytes())
+    let group = group_name(i)
+    process.env(cmd, "RIFT_SERVER_GROUP", &group)
     pass_identity(i, cmd)
 }
 
@@ -245,6 +252,9 @@ async fn once(i: usize) -> bool {
     }
     let prepared = await provision(i)
     if CLOSING || SERVERS[i].stopping { return true }
+    // Provisioning can outlive a permit. Keep the requested start but
+    // never spawn a replacement with an expired allocation.
+    if !can_serve(i) { SERVERS[i].start = true; return true }
     if now_ms() >= SERVERS[i].deadline {
         record(i, "provisioning exceeded start_timeout_ms")
         return false
@@ -332,7 +342,8 @@ async fn work(i: usize, serial: u64) {
             s.attempts += 1
             s.retry_at = 0
         }
-        if !owns(i) || moving(i) || OWNER == i || !s.active || s.disabled || !s.start || paused(i) {
+        if !owns(i) || moving(i) || OWNER == i || !s.active || s.disabled || !s.start || paused(i) ||
+            !can_serve(i) && !(LIVE[i].policy.keep_ms != 0 && owner_present(i).unwrap_or(false)) {
             await timer.after(40.ms())
             continue
         }

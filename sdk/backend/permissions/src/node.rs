@@ -13,7 +13,7 @@ use std::{fmt, str::FromStr};
 /// Longest permission pattern in bytes.
 pub const MAX_NODE_LEN: usize = 256;
 /// Longest meta key in bytes.
-pub const MAX_META_KEY_LEN: usize = 64;
+pub const MAX_META_KEY_LEN: usize = 256;
 /// Longest prefix, suffix or display name in bytes.
 pub const MAX_TEXT_LEN: usize = 256;
 /// Longest meta value in bytes.
@@ -51,17 +51,17 @@ pub fn normalize_node(node: &str) -> Result<String, Error> {
     }
 }
 
-/// Lowercase and validate a meta key: 1 to 64 bytes of `[a-z0-9_.:-]`.
+/// Lowercase ASCII letters in a 1–256 byte key without ASCII spaces or controls.
 pub fn normalize_meta_key(key: &str) -> Result<String, Error> {
     let lower = key.to_ascii_lowercase();
     if lower.is_empty()
         || lower.len() > MAX_META_KEY_LEN
-        || !lower.bytes().all(|b| node_byte(b) || b == b'.')
+        || lower.bytes().any(|b| b <= b' ' || b == 127)
     {
         return Err(invalid(
             "meta key",
             key,
-            "use 1 to 64 bytes of [a-z0-9_.:-]",
+            "use 1 to 256 bytes without ASCII spaces or control characters",
         ));
     }
     Ok(lower)
@@ -661,6 +661,17 @@ mod tests {
         }
         assert_eq!(NodeKind::from_code(7), None);
         assert_eq!(NodeKind::DisplayName.code(), 6);
+    }
+
+    #[test]
+    fn metadata_has_separate_key_and_value_byte_limits() {
+        let key = "É".repeat(128);
+        let value = "é".repeat(512);
+        assert_eq!(Node::meta(&key, &value).unwrap().payload.key(), key);
+        assert!(Node::meta(&format!("{key}x"), &value).is_err());
+        assert!(Node::meta(&key, &format!("{value}x")).is_err());
+        assert!(Node::meta("two words", &value).is_err());
+        assert!(ContextSet::of(&"x".repeat(65), "ok").is_err());
     }
 
     #[test]

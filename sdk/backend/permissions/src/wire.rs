@@ -404,11 +404,30 @@ pub struct CommandRequest {
     pub line: String,
 }
 
+/// Already-tokenized backend arguments, excluding the command name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandArgsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<Uuid>,
+    pub args: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandReply {
     pub accepted: bool,
     pub revision: u64,
     pub text: String,
+}
+
+/// Reply to an argument-list request. Older proxies may return only plain text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandArgsReply {
+    pub accepted: bool,
+    pub revision: u64,
+    pub text: String,
+    /// Adventure JSON for argument-list requests. Plain command lines return text only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<serde_json::Value>,
 }
 
 /// A forced resync refetches all tracked subjects even if the revision is unchanged.

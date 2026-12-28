@@ -114,13 +114,21 @@ fn backend_apply(p: &Principal, req: json.Value, out: &mut [u8; >..]) -> u16 {
     permissions.apply(req, &actor, &server, &identity, false, LIVE.payload, out)
 }
 
+// A pushed subject can cross peers. Only reuse it on a broker with the
+// same view of the store, including expiry-only changes and forced syncs.
+fn permission_watch(out: &mut [u8; >..]) {
+    fmt.push(out, "{{\"revision\":{},\"expires\":{},\"started\":{},\"resync\":{},\"peer\":",
+        permissions.revision(), permissions.next_expiry(), control.STARTED, permissions.resync())
+    quote(out, cluster.local_name())
+    out.push(b'}')
+}
+
 fn permission_operation(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
     match subject {
         "rift.perms.revision" => {
             if !cluster.access_ready() { return false }
             if req.get("watch").as_bool().unwrap_or(false) {
-                fmt.push(out, "{{\"revision\":{},\"expires\":{},\"started\":{},\"resync\":{}}}",
-                    permissions.revision(), permissions.next_expiry(), control.STARTED, permissions.resync())
+                permission_watch(out)
             } else { str.push_u64(out, permissions.revision()) }
         }
         "rift.perms.hello" => return permissions.hello(&p.name, req, out),
@@ -212,8 +220,14 @@ fn push_subject(id: &[u8]) {
         INTERESTS = Some(rows)
     }
     if !interested { return }
-    var body: [u8; >..] = []
-    if permissions.compiled(id, &mut body) { let _ = publish(&subject, &body, "") }
+    var body: [u8; >..<] = []
+    if permissions.compiled(id, &mut body) {
+        let _ = body.pop()
+        body.extend(",\"watch\":")
+        permission_watch(&mut body)
+        body.push(b'}')
+        let _ = publish(&subject, &body, "")
+    }
 }
 
 // Prime a listening backend before forwarding either a first login or a

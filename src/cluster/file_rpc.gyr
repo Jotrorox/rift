@@ -21,11 +21,11 @@ const FILE_HEAD: usize = 78
 const FILE_RESULT: usize = 19
 
 struct FileRequest {
-    serial: u64, sent: bool, complete: bool, code: u8, peer: [u8; ..64], received: usize,
+    serial: u64, generation: u64, sent: bool, complete: bool, code: u8, peer: [u8; ..64], received: usize,
 }
 
-const NO_FILE_RPC: FileRequest = FileRequest { serial: 0, sent: false, complete: false, code: 0, peer: [], received: 0 }
-static var FILE_RPCS: [FileRequest; bus.PEERS] = [NO_FILE_RPC; bus.PEERS]
+const NO_FILE_RPC: FileRequest = FileRequest { serial: 0, generation: 0, sent: false, complete: false, code: 0, peer: [], received: 0 }
+static var FILE_RPCS: [FileRequest; config.SERVICE_ROUTES] = [NO_FILE_RPC; config.SERVICE_ROUTES]
 static var FILE_SERIAL: u64 = 0
 
 // One row per active call. The sender takes the request before suspension
@@ -69,12 +69,13 @@ fn collect_file_reply(peer: usize, answer: &mut mem.Buffer<u8>) -> bool {
 }
 
 fn file_peer(peer: usize) -> bool {
-    control.READY && serving_peer(peer) && !control.DRAINING
+    control.READY && service_connected(peer) && !control.DRAINING
 }
 
 fn queued_files(peer: usize, serial: u64) -> bool {
     serial != 0 && FILE_RPCS[peer].serial == serial && file_peer(peer) &&
-        equal_bytes(&FILE_RPCS[peer].peer, &LIVE.members[peer].name)
+        (peer < bus.PEERS || FILE_RPCS[peer].generation == NODE_GENERATION[peer - bus.PEERS]) &&
+        equal_bytes(&FILE_RPCS[peer].peer, host_name(peer))
 }
 
 affine struct FileWait { peer: usize, serial: u64 }
@@ -90,16 +91,19 @@ fn close(pending: FileWait) {
 async fn file_call(peer: usize, kind: u8, packet: &mem.Buffer<u8>, answer: &mut mem.Buffer<u8>) -> bool {
     if !file_peer(peer) || mem.len(packet) > FILE_REQUEST_MAX { return false }
     let deadline = clock.monotonic_us() + 10000000
-    let name = LIVE.members[peer].name
+    let name = service_name(peer)
+    let generation = if peer < bus.PEERS { 0 } else { NODE_GENERATION[peer - bus.PEERS] }
     while FILE_RPCS[peer].serial != 0 {
         if clock.monotonic_us() >= deadline || !file_peer(peer) { return false }
         await timer.after(2.ms())
     }
-    if !file_peer(peer) || !equal_bytes(&name, &LIVE.members[peer].name) || !store_file_request(peer, packet) { return false }
+    if !file_peer(peer) || peer >= bus.PEERS && generation != NODE_GENERATION[peer - bus.PEERS] ||
+        !equal_bytes(&name, host_name(peer)) || !store_file_request(peer, packet) { return false }
     FILE_SERIAL += 1
     let serial = FILE_SERIAL
     let req = &mut FILE_RPCS[peer]
     req.serial = serial
+    req.generation = generation
     req.peer = name
     req.code = kind
     req.sent = false
@@ -114,12 +118,12 @@ async fn file_call(peer: usize, kind: u8, packet: &mem.Buffer<u8>, answer: &mut 
     valid
 }
 
-async fn send_files(peer: usize, route: &mut peers.Route) -> bool {
+async fn send_files(peer: usize, c: &quic.Connection) -> bool {
     let req = &mut FILE_RPCS[peer]
     let serial = req.serial
     if serial == 0 || req.sent || !queued_files(peer, serial) { return true }
     req.sent = true
-    let kind = peers.Kind { code: req.code, class: peers.Class.Control }
+    let kind = req.code
     let limit = match req.code {
         WORLD_RPC => FILE_RESULT,
         CONSOLE_RPC => FILE_RESULT + managed.TAIL,
@@ -131,7 +135,7 @@ async fn send_files(peer: usize, route: &mut peers.Route) -> bool {
     var answer = mem.empty<u8>()
     var ok = true
     if mem.try_extend_zeroed(&mut answer, limit + 1).is_ok() {
-        match await peers.call(route, kind, mem.values(&packet), mem.values_mut(&mut answer), RPC_TIMEOUT) {
+        match await peers.request(c, kind, mem.values(&packet), mem.values_mut(&mut answer), RPC_TIMEOUT) {
             Ok(n) => if n > 1 && queued_files(peer, serial) {
                 swap_file_payload(peer, &mut answer)
                 FILE_RPCS[peer].received = n
@@ -150,7 +154,7 @@ async fn send_files(peer: usize, route: &mut peers.Route) -> bool {
 // dispatching console, file, backup or controller-copy operations.
 fn owner_stamp(i: usize, peer: usize) -> [u8; 16] {
     var stamp: [u8; 16] = [0; 16]
-    bytes.set_u64be(&mut stamp, 0, REMOTE_EPOCH[peer])
+    bytes.set_u64be(&mut stamp, 0, if peer < bus.PEERS { REMOTE_EPOCH[peer] } else { NODE_EPOCH[peer - bus.PEERS] })
     bytes.set_u64be(&mut stamp, 8, managed.instance_id(i))
     stamp
 }

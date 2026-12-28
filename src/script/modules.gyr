@@ -244,8 +244,9 @@ fn load(m: &mut lua.VM, rt: &mut Runtime, source: &[u8], out: &mut [u8; >..], as
     var limits = lua.DEFAULT_LIMITS
     limits.steps = 2000000
     limits.string_bytes = 8388608
-    limits.objects = 65536
-    limits.entries = 262144
+    // A policy may declare 65,536 groups plus their nested node tables.
+    limits.objects = 262144
+    limits.entries = 1048576
     limits.nodes = 262144
     limits.bindings = 65536
     lua.init(m, &limits)?
@@ -297,6 +298,8 @@ fn load(m: &mut lua.VM, rt: &mut Runtime, source: &[u8], out: &mut [u8; >..], as
     let registrations = registration_hash(rt)
     if as_peer.len() != 0 { return cluster.verify_variant(m, rt.root, as_peer, registrations) }
     if !read_config(m, rt, registrations)? { return Ok(false) }
+    // The local broker is available to callbacks even without a listener.
+    lua.set_field(m, rt.api, "enabled", HostValue.Bool(true))?
     lua.release_values(m, mark)?
     rt.loading = false
     lua.set_step_limit(m, 150000)

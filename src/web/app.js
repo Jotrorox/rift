@@ -190,7 +190,8 @@
     if (revision) headers["If-Match"] = '"' + revision + '"';
     const response = await fetch("/api/" + route, {
       method, headers, body: data, mode: "same-origin", credentials: "omit",
-      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(route.startsWith("files/") ? 125000 : 20000),
+      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(route.startsWith("files/") ? 125000 :
+        route === "command" && data?.startsWith("transfer ") ? 40000 : 20000),
     });
     const type = response.headers.get("Content-Type") || "";
     const binary = response.ok && type.startsWith("application/octet-stream");
@@ -207,7 +208,17 @@
     if (!response.ok) throw Object.assign(Error(result.error || "Request failed (" + response.status + ")."), {status: response.status});
     return result;
   }
-  const command = line => request("command", "POST", line);
+  async function command(line) {
+    if (!line.startsWith("transfer ")) return request("command", "POST", line);
+    const stamp = generation;
+    notice.textContent = "Waiting for the player to enter the destination world…";
+    clearTimeout(timer);
+    try { return await request("command", "POST", line); }
+    catch (e) {
+      if (e.status || e.name === "AbortError" || stamp !== generation) throw e;
+      throw Error("The transfer outcome is unknown. Check the player’s current server before retrying.");
+    } finally { if (stamp === generation) notice.textContent = ""; }
+  }
   async function refreshAccess() {
     const access = await request("access");
     grants = new Set(access.permissions);
@@ -225,7 +236,7 @@
     // The supervisor can accept a command before its process changes state.
     // Keep checking through that gap, then return to the idle interval.
     if (["servers", "backups", "cluster"].includes(current)) followUntil = Date.now() + 10000;
-    notify(reply.message || "Request accepted.");
+    notify(reply.message || (reply.queued ? "Request queued. Check the updated state for completion." : "Request accepted."));
     if (line === "reload") await refreshAccess();
     else await render();
   }
@@ -307,17 +318,29 @@
   }
 
   function backendList(status) {
+    const groups = new Set();
+    const drain = (name, paused, suffix = "") => button((paused ? "Resume" : "Drain") + suffix, () => act(
+      "drain " + name + (paused ? " off" : " on"),
+      paused ? null : ["Drain " + name + "?", "New players will go elsewhere. Connected players can stay.", "Drain"]));
+    function controls(b) {
+      if (!has("drain")) return null;
+      if (!b.group) return group(drain(b.name, b.operator_draining));
+      const first = !groups.has(b.group);
+      groups.add(b.group);
+      return group(!b.pool_draining && b.destination !== b.group && drain(b.destination, b.operator_draining),
+        first && drain(b.group, b.pool_draining, " group"));
+    }
     return table(["Backend", "Address", "State", "Players", ""], status.backends.map(b => [
-      el("div", "", b.name, b.service_state && el("small", "", b.service_state),
+      el("div", "", b.destination || b.name, b.group && el("small", "", "Group · " + b.group),
+        b.service_state && el("small", "", b.service_state),
         ...Object.entries(b.properties || {}).map(([k, v]) => el("small", "", k + " · " + v))),
       el("code", "", b.address),
-      el("div", "", b.draining ? tag("Draining", "attention") : b.group_draining ? tag("Group draining", "attention") :
-        !b.healthy ? tag("Unhealthy", "attention") : b.available ? tag("Available") : tag("Unavailable", "attention"),
+      el("div", "", b.pool_draining || b.group_draining ? tag("Group draining", "attention") : b.draining ? tag("Draining", "attention") :
+        b.healthy === false ? tag("Unhealthy", "attention") : !(b.member_available ?? b.available) ? tag("Unavailable", "attention") :
+        !status.health_checks_enabled ? tag("Checks disabled", "idle") : b.healthy == null ? tag("Unknown", "idle") : tag("Available"),
         b.self_draining && el("small", "", "Requested by game")),
       el("span", "", number(b.players) + (b.capacity ? " / " + number(b.capacity) : ""),
-        b.queued > 0 && el("small", "", number(b.queued) + " queued")), has("drain") && group(button(b.operator_draining ? "Resume" : "Drain", () => act(
-        "drain " + b.name + (b.operator_draining ? " off" : " on"),
-        b.operator_draining ? null : ["Drain " + b.name + "?", "New players will go elsewhere. Connected players can stay.", "Drain"]))),
+        b.queued > 0 && el("small", "", number(b.queued) + " queued")), controls(b),
     ]), "No backends configured.");
   }
   async function overview() {
@@ -332,10 +355,11 @@
       cluster_sync: "Waiting for cluster sync",
       cluster_player_limit: "Network player limit reached",
     })[status.admission] || "Logins paused";
-    const detail = number(status.backends_available) + " of " + number(status.backends_total) + " backends available";
+    const detail = number(status.backends_available) + " of " + number(status.backends_total) +
+      (status.health_checks_enabled ? " backends available" : " backends eligible for routing. Health checks are disabled.");
     const summary = el("div", "summary", el("div", "", el("h2", "", state), el("p", "", detail)), image);
     const listeners = table(["Listener", "Address", "Default route"], status.listeners.map(l => [
-      l.name, el("code", "", l.address), l.default_backend || "By hostname",
+      l.name, el("code", "", l.address), scoped ? "Restricted" : l.default_backend || "By hostname",
     ]), "No listener bindings.");
     const metrics = [
       ["Players online", number(status.players_online) + " / " + number(status.max_players)],
@@ -348,6 +372,11 @@
     ];
     if (status.routes.length) sections.push(block("Hostname routes", table(["Listener", "Host", "Destination"],
       status.routes.map(r => [r.listener, el("code", "", r.host), r.backend]))));
+    const chains = Object.entries(status.fallbacks || {}).map(([source, targets]) => [source, targets.join(" → ")]);
+    if (status.initial?.length) chains.unshift(["Initial login", status.initial.join(" → ")]);
+    if (status.hubs?.length) chains.push(["Recovery hubs", status.hubs.join(" → ")]);
+    if (status.fallback) chains.push(["After configured fallbacks", "Try remaining backends"]);
+    if (chains.length) sections.push(block("Fallback routes", table(["From", "Destinations in order"], chains)));
     sections.push(block("Traffic", facts([["Active connections", number(status.active) + " / " + number(status.connection_limit)], ["Server switches", number(status.switches)],
       ["To backends", bytes(status.bytes_up)], ["To players", bytes(status.bytes_down)]])));
     return sections;
@@ -370,11 +399,19 @@
       if (!results.isConnected) return;
       const select = el("select");
       select.setAttribute("aria-label", "Destination");
+      const groups = new Set();
       for (const b of backends) {
-        if (b.name !== player.server && b.available) select.add(new Option(b.name, b.name));
+        if (b.group && b.available && !groups.has(b.group)) {
+          select.add(new Option(b.group + " (balance across group)", b.group));
+          groups.add(b.group);
+        }
+        const member = b.destination || b.name;
+        if (member !== b.group && b.name !== player.server && (b.member_available ?? b.available)) {
+          select.add(new Option(member, member));
+        }
       }
       if (!select.length) throw Error("No other servers are available.");
-      const destination = await ask("Transfer " + player.name, "Choose a destination.", "Transfer", select);
+      const destination = await ask("Transfer " + player.name, "Choose a destination. Confirmation can take up to 35 seconds.", "Transfer", select);
       if (destination) await act("transfer #" + player.connection_id + " " + destination);
     }
     async function send(op, player) {
@@ -563,9 +600,26 @@
     text.title = value;
     return text;
   }
+  function removalWarning(server) {
+    if (server.storage === "disposable") return ["Permanently delete " + server.name + "?",
+      "Removing this disposable game permanently deletes its world and instance files. This cannot be undone. Stop the game instead to keep its files.",
+      "Delete world"];
+    if (server.storage === "persistent") return ["Remove " + server.name + "?",
+      "This retires the instance from its service group. Its persistent world files stay on disk.", "Remove"];
+    if (server.storage === "ephemeral") return ["Remove " + server.name + "?",
+      "This retires the instance. Its temporary world is permanently deleted when the process exits.", "Remove"];
+    return ["Remove " + server.name + "?", "Check storage on the host first. Removing a disposable game permanently deletes its world and instance files. This cannot be undone.", "Remove"];
+  }
+  async function installAsset(item, sync) {
+    const path = (sync ? "template-sources/" : "templates/") + encodeURIComponent(item.name) + (sync ? "/sync" : "/download");
+    const reply = await request(path, "POST", sync ? undefined : JSON.stringify({refresh: item.cached}));
+    followUntil = Date.now() + 10000;
+    notify(reply.message);
+    await render();
+  }
   async function servers() {
-    const [data, assets, fleet] = await Promise.all([request("servers"),
-      scoped ? {sources: [], software: []} : request("templates"), has("servers") && !scoped && request("nodes")]);
+    const [data, assets, fleet] = await Promise.all([request("servers"), request("templates"),
+      has("servers") && !scoped && request("nodes")]);
     const manage = has("servers");
     transitioning = data.servers.some(s => moving(s) || ["starting", "stopping"].includes(s.state) ||
       (s.backup_job && s.backup_job !== "idle")) || data.groups.some(g => g.retiring > 0 ||
@@ -577,7 +631,8 @@
         g.instances < g.max_instances && g.enabled);
       const unavailable = g.hosts && !g.hosts.some(h => h.reachable);
       return [
-        el("div", "", g.name, g.scaling && el("small", "", "Autoscaling"),
+        el("div", "", g.name, g.template && el("small", "", "Template · " + g.template),
+          g.scaling && el("small", "", "Autoscaling"),
           g.placement && el("small", "", "Placement · " + g.placement)),
         unavailable ? tag("Unreachable", "attention") : g.mode === "dev" ? tag("Development", "attention") :
           g.enabled ? tag("Active") : tag("Paused", "idle"),
@@ -609,12 +664,15 @@
         manage && !moving(server) && !server.players && !server.reservations && !job && (server.owner || server.remote) &&
           button("Move", () => moveGame(name, "", server.owner)),
         canStart && button("Start", () => act("start " + name)),
-        canStop && button("Restart", () => act("restart " + name, ["Restart " + name + "?", "Rift will restart this managed process.", "Restart"])),
-        canStop && button("Stop", () => stopServer(name), "danger"),
+        canStop && button("Restart", () => act("restart " + name, ["Restart " + name + "?", server.storage === "ephemeral"
+          ? "Restarting permanently deletes this temporary world and starts a fresh copy." : "Rift will restart this managed process.", "Restart"])),
+        canStop && button("Stop", () => stopServer(name, server.storage), "danger"),
         control && server.group && (stopped || server.state === "blocked") && !server.reservations && !server.players &&
-          button("Remove", () => act("remove " + name, ["Remove " + name + "?", "This retires the instance from its service group.", "Remove"]), "danger"),
+          button("Remove", () => act("remove " + name, removalWarning(server)), "danger"),
       );
       return [el("div", "", name, server.group && el("small", "", server.group),
+          server.destination && server.destination !== name && el("small", "", "Direct destination · " + server.destination),
+          server.storage && el("small", "", ({disposable: "Disposable game", ephemeral: "Temporary world", persistent: "Persistent world"})[server.storage]),
           server.owner && el("small", "", "Host · " + server.owner), server.address && el("small", "", server.address)),
         el("div", "", tag(server.state, running ? "" : stopped ? "idle" : "attention"),
           job && el("small", "", server.backup_job + " in progress"),
@@ -635,20 +693,24 @@
     if (assets.sources.length) sections.push(block("Git templates",
       table(["Source", "State", "Commit", ""], assets.sources, "", s => [
         s.name, assetStatus(s), fingerprint(s.commit),
-        manage && s.job === "idle" && button("Sync", () => act("sync " + s.name)),
+        manage && s.job === "idle" && button("Sync", () => installAsset(s, true)),
       ])));
-    if (assets.software.length) sections.push(block("Server downloads",
-      table(["Template", "State", "Version", "Size", "SHA-256", ""], assets.software, "", s => [
-        el("div", "", s.name, el("small", "", s.type)), assetStatus(s),
-        el("div", "", s.resolved_version || s.version, s.build && el("small", "", "Build " + s.build)),
-        s.cached ? bytes(s.size) : "—", fingerprint(s.sha256),
-        manage && s.job === "idle" && button(s.cached ? "Refresh" : "Download",
-          () => act("download " + s.name + (s.cached ? " refresh" : ""))),
+    if (assets.templates.length) sections.push(block("Templates",
+      table(["Template", "Service groups", "Software", "Cache", "SHA-256", ""], assets.templates, "", ({name, groups, software: s}) => [
+        name, groups.join(", ") || "—",
+        s ? el("div", "", s.type === "url" ? "Pinned URL" : s.type + " " + s.version,
+          s.resolved_version && el("small", "", s.resolved_version + (s.build ? " · Build " + s.build : ""))) : "Local files",
+        s ? el("div", "", assetStatus(s), s.cached && el("small", "", bytes(s.size))) : "—", fingerprint(s?.sha256),
+        group(manage && s?.job === "idle" && button(s.cached ? "Refresh" : "Download", () => installAsset(s, false)),
+          has("config") && button("Edit", () => editors.showDefinition("templates", name))),
       ])));
     return sections;
   }
-  function stopServer(name) {
-    return act("stop " + name, ["Stop " + name + "?", "Automatic starts will pause until explicitly restarted.", "Stop"]);
+  function stopServer(name, storage) {
+    return act("stop " + name, ["Stop " + name + "?", storage === "ephemeral" ?
+      "Stopping permanently deletes this temporary world. The next run starts a fresh copy." :
+      "Automatic starts will pause until explicitly restarted." + (storage ? " World files stay on disk." :
+        " If this host uses ephemeral storage, stopping permanently deletes the temporary world."), "Stop"]);
   }
   async function backups() {
     const data = await request("backups");
@@ -679,6 +741,8 @@
     if (server.skipped?.length) sections.push(el("p", "warning", "Skipped during the last backup · " + server.skipped.join(", ")));
     if (server.last_error) sections.push(el("p", "warning", server.last_error));
     const cloud = server.s3;
+    const s3Only = server.repository === "s3";
+    if (s3Only && !cloud?.refreshed) sections.push(el("p", "muted", "The S3 catalog is awaiting a successful refresh."));
     const placement = !scoped && data.placement;
     const canRestore = server.eligible && !process?.players && !process?.reservations;
     const toHost = (snapshot, remote, here = false) => button("Restore on host", async () => {
@@ -701,13 +765,14 @@
       el("code", "", snapshot.id), el("div", "", number(snapshot.files),
         snapshot.skipped > 0 && el("small", "warning", number(snapshot.skipped) + " skipped")),
       el("div", "", bytes(snapshot.bytes), el("small", "", bytes(snapshot.changed_bytes) + " changed · " + number(snapshot.new_objects) + " new objects")),
-      group(server.eligible && cloud && button("Upload", () => act("backup " + name + " upload " + snapshot.id,
+      group(server.eligible && cloud && !s3Only && button("Upload", () => act("backup " + name + " upload " + snapshot.id,
         ["Upload to S3?", "Rift keeps up to " + data.keep + " remote snapshots for " + name + ".", "Upload"])),
-        canRestore && restore(snapshot, false), placement && toHost(snapshot, false), !job && forget(snapshot.id)),
+        canRestore && restore(snapshot, s3Only), placement && toHost(snapshot, s3Only), !job && forget(snapshot.id)),
     ]);
     const state = process && tag(process.state, process.state === "running" ? "" : "idle");
-    sections.push(block(cloud ? "Local snapshots" : "Snapshots", table(["Created", "ID", "Files", "Size", ""], rows,
-      "No completed backups for this server."), group(state, !job && server.snapshots.length > 1 && forget("all"))));
+    const refresh = () => server.eligible && button("Refresh list", () => act("backup " + name + " refresh"));
+    sections.push(block(s3Only ? "S3 snapshots" : cloud ? "Local snapshots" : "Snapshots", table(["Created", "ID", "Files", "Size", ""], rows,
+      "No completed backups for this server."), group(state, s3Only && refresh(), !job && server.snapshots.length > 1 && forget("all"))));
     if (placement) {
       const here = el("div", "stack");
       sections.push(block("Controller copies", here, button("List copies", async () => {
@@ -716,7 +781,7 @@
           item => [date(item.created), item.id, bytes(item.bytes), toHost(item, false, true)]));
       })));
     }
-    if (cloud) {
+    if (cloud && !s3Only) {
       const storage = el("div", "stack");
       if (!cloud.refreshed) storage.append(el("p", "muted", cloud.snapshots.length ?
         "The last refresh failed. These snapshots may have changed." : "Refresh the list to check remote snapshots."));
@@ -725,8 +790,7 @@
           date(snapshot.created), el("code", "", snapshot.id), bytes(snapshot.archive_bytes),
           cloud.refreshed && group(canRestore && restore(snapshot, true), placement && toHost(snapshot, true)),
         ]));
-      sections.push(block("S3 snapshots", storage, server.eligible &&
-        button("Refresh list", () => act("backup " + name + " refresh"))));
+      sections.push(block("S3 snapshots", storage, refresh()));
     }
     return sections;
   }
@@ -748,18 +812,40 @@
   }
   async function consoleView() {
     const output = code("", "logs");
-    let reading = false;
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder("utf-8", {ignoreBOM: true});
+    let reading = false, cursor = null, history = "";
+    const clearLog = () => {
+      cursor = null;
+      history = "";
+      output.textContent = "";
+    };
     const log = async () => {
       if (reading) return;
       const name = activeServer;
       if (!name || /\s/.test(name)) throw Error("Choose a managed server.");
       reading = true;
       try {
-        const response = await command("logs " + name);
-        if (name !== activeServer) return;
-        const atEnd = output.scrollHeight - output.clientHeight - output.scrollTop < 24;
-        output.textContent = response.message || "No output yet.";
-        if (atEnd) output.scrollTop = output.scrollHeight;
+        // Catch up in bounded batches so a busy server cannot hold the view open.
+        for (let page = 0; page < 2; page++) {
+          const suffix = cursor === null ? "" : "?cursor=" + cursor;
+          const response = await request("servers/" + encodeURIComponent(name) + "/logs" + suffix);
+          if (name !== activeServer) return;
+          const atEnd = output.scrollHeight - output.clientHeight - output.scrollTop < 24;
+          if (response.truncated) history = "";
+          if (response.text) {
+            const bytes = encoder.encode(history + response.text);
+            let start = Math.max(0, bytes.length - 128 * 1024);
+            while ((bytes[start] & 0xc0) === 0x80) start++;
+            history = decoder.decode(bytes.subarray(start));
+          }
+          if (response.text || response.truncated || cursor === null) {
+            output.textContent = history || "No output yet.";
+            if (atEnd) output.scrollTop = output.scrollHeight;
+          }
+          cursor = response.cursor;
+          if (!response.has_more) break;
+        }
       } finally { reading = false; }
     };
     const tools = el("div", "tools");
@@ -775,12 +861,12 @@
       tools.append(select);
     } else {
       const input = field("Managed server", {placeholder: "Managed server name", value: activeServer});
-      input.oninput = () => { activeServer = input.value.trim(); };
+      input.oninput = () => { activeServer = input.value.trim(); clearLog(); };
       tools.append(input);
     }
     if (has("logs")) {
       const follow = field("Follow logs", {type: "checkbox", checked: followLogs, required: false});
-      follow.onchange = () => { followLogs = follow.checked; };
+      follow.onchange = () => { followLogs = follow.checked; if (followLogs && readLogs) readLogs(); };
       tools.append(button("Read logs", log), el("label", "follow", follow, "Follow logs"));
       if (activeServer) {
         try { await log(); } catch (e) { output.textContent = e.message; }
@@ -794,6 +880,7 @@
     if (has("logs")) sections.push(output);
     if (has("console")) sections.push(commandForm("Console command", "Send one command to the server", async line => {
       if (!activeServer || /\s/.test(activeServer)) throw Error("Choose a managed server.");
+      if (encoder.encode(line).length > 4096) throw Error("Console commands are limited to 4096 UTF-8 bytes.");
       const reply = await command("console " + activeServer + " " + line);
       notify(reply.message);
       if (readLogs) setTimeout(readLogs, 400);
@@ -1076,8 +1163,34 @@
     }
     if (state.enabled && has("cluster")) {
       const writable = state.ready && !state.changing && !data.witness;
+      const roster = await command("cluster members");
+      const hasSlot = roster.members.length < roster.slots;
+      const sameName = (state.features & 4) !== 0;
+      const voters = state.voters.length;
       const change = (verb, p, title, detail) => button(title, () => act("cluster " + verb + " " + p.name,
         [title + " " + p.name + "?", detail, title]), verb === "remove" ? "danger" : "");
+      const demote = p => button("Demote", async () => {
+        const line = "cluster demote " + p.name;
+        if (voters > 3) return act(line, ["Demote " + p.name + "?", "This leaves " + (voters - 1) +
+          " voters. Check that the new majority will remain available.", "Demote"]);
+        const answer = await ask("Demote " + p.name + " with --force?", "This leaves fewer than three voters. " +
+          "Losing one more voter will stop quorum decisions. Promote a learner first, or type the peer name to accept the risk.",
+          "Force demotion", field("Peer name", {maxLength: 64}), true);
+        if (answer === null) return;
+        if (answer !== p.name) throw Error("The peer name did not match. The voter is unchanged.");
+        await act(line + " --force");
+      }, voters <= 3 ? "danger" : "");
+      const replace = p => button("Replace", async () => {
+        const name = await ask("Replace " + p.name + "?", "Fence the old machine first so it can never reconnect. " +
+          "The replacement keeps " + p.address + " and gets a new identity." +
+          (sameName ? " Keep the name or enter a new one." : " Enter a different name until all peers support name reuse."),
+          "Continue", field("Replacement name", {value: sameName ? p.name : "", maxLength: 64}));
+        if (name === null) return;
+        if (!/^[\w.-]{1,64}$/.test(name) || name === p.name && !sameName) throw Error("Enter a valid replacement name.");
+        await act("cluster replace " + p.name + " " + name + " --fenced", ["Confirm fencing",
+          "Permanently retire ID " + p.id + " and allocate a new learner named " + name +
+          ". Confirm only if the previous machine is fenced.", "Fenced, replace"]);
+      }, "danger");
       const add = button("Add learner", async () => {
         const input = field("Name and address", {placeholder: "bravo 10.0.0.12:7444", maxLength: 345});
         const peer = await ask("Add a learner", "Enter a new peer name and address. Append --witness to reserve a witness slot.",
@@ -1092,21 +1205,21 @@
         return group(
           caughtUp && p.voter && !p.witness && change("transfer-leader", p, "Elect", "Ask this serving voter to take leadership."),
           caughtUp && !p.voter && change("promote", p, "Promote", "Grant this learner a vote. Check the new majority before proceeding."),
-          p.voter && change("demote", p, "Demote", "Change this voter to a learner. This changes the majority required to commit."),
+          p.voter && demote(p),
+          !p.voter && !p.inbound && !p.outbound && !p.connected && hasSlot && replace(p),
           !p.voter && p.connected && !p.players && change("remove", p, "Remove", "Retire this learner. Its identity and slot cannot be reused."),
         );
       };
-      const roster = await command("cluster members");
       const summary = facts([["Quorum", state.ready ? "Ready" : "Waiting"], ["Term", number(state.term)],
         ["Applied", number(state.applied)], ["Slots used", roster.members.length + " / " + roster.slots]]);
       const members = table(["Member", "Role", "State", "Lag", ""], roster.members, "No members.", p => {
-        const self = p.name === data.peer;
-        const link = self ? data : data.peers.find(peer => peer.name === p.name);
+        const self = p.id === data.id;
+        const link = self ? data : data.peers.find(peer => peer.id === p.id);
         const retired = p.role === "removed";
         return [
-          el("div", "", p.name, el("small", "", p.address)),
+          el("div", "", p.name, el("small", "", "ID " + p.id + " · " + p.address), p.release && el("small", "", p.release)),
           el("div", "", p.witness && !p.voter && !retired ? "witness learner" : p.role,
-            p.name === state.leader && el("small", "", "Leader")),
+            !retired && p.name === state.leader && el("small", "", "Leader")),
           retired ? tag("Retired", "idle") : self ? tag("This peer") :
             link?.connected ? tag("Connected") : tag("Disconnected", "attention"),
           p.lag === undefined ? "—" : number(p.lag),
@@ -1114,7 +1227,16 @@
         ];
       });
       sections.push(block("Consensus", summary, state.changing && tag("Changing voters", "attention")),
-        block("Membership", members, writable && roster.members.length < roster.slots && add));
+        block("Membership", members, writable && hasSlot && add));
+    }
+    if (state.enabled && (state.features & 8)) {
+      transitioning = state.checking;
+      const stateLabel = state.diverged_at ? tag("Diverged at " + number(state.diverged_at), "attention") :
+        state.checking ? tag("Checking", "idle") : state.verified_index ? tag("Verified") : tag("Awaiting first check", "idle");
+      const verify = has("cluster") && state.leader === data.peer && state.ready && !state.changing && !state.checking &&
+        !state.diverged_at && button("Verify replicas", () => act("cluster verify"));
+      sections.push(block("Replica verification", facts([["This peer", stateLabel],
+        ["Last verified index", state.verified_index ? number(state.verified_index) : "—"], ["Repairs", number(state.repairs)]]), verify));
     }
     if (data.configuration?.enabled) sections.push(deployment(data.configuration));
     sections.push(block("Peer traffic", table(["Peer", "Status", "Players", "Received", "Sent", "Lost"], data.peers, "No peers configured.",
@@ -1191,10 +1313,14 @@
         "The proxy will also stop local games configured to keep running across proxy restarts.", "Shut down all"]), "danger"))));
     return panels;
   }
+  function historyNotice(history) {
+    return history.durable === false ? [el("p", "warning",
+      "Revision history is in memory. Restarting Rift will clear it. Set records_directory to keep revisions on disk.")] : [];
+  }
   async function configuration() {
     if (!has("config")) {
       const history = await request("history");
-      return [block("Revision history", table(["Revision", "Archived", "Size"], history.revisions,
+      return [...historyNotice(history), block("Revision history", table(["Revision", "Archived", "Size"], history.revisions,
         "No previous deployments.", item => [el("code", "", item.revision), date(item.time), bytes(item.bytes)]))];
     }
     const [active, history] = await Promise.all([request("config"), request("history")]);
@@ -1258,6 +1384,7 @@
     });
     return [
       ...(shared ? [deployment(active.cluster, active.revision)] : []),
+      ...historyNotice(history),
       ...(changedFile ? [el("p", "warning", "The file on disk differs from the running configuration shown here. Saving or restoring will replace it.")] : []),
       ...(missingFile ? [el("p", "warning", "Rift cannot read the file on disk. Restore file access and refresh before saving.")] : []),
       el("section", "stack", el("div", "revision", el("h2", "", "Lua source"), version), editor,

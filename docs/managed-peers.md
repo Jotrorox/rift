@@ -1,5 +1,9 @@
 # Run managed games across hosts
 
+For a game-only host, use [`rift node`](nodes.md). It connects to a
+controller without a player listener or cluster membership. This guide
+covers hosts that also participate in the proxy cluster.
+
 A Rift proxy can wake a named [managed server](managed-servers.md) on another
 Rift host or [scale a group across hosts](#scale-a-group-across-hosts).
 The game host owns the child process, working directory and console.
@@ -170,8 +174,9 @@ fill. The first four slots in this example start with these assignments.
 
 Use distinct peer names and literal private or loopback IPs. Write IPv6
 addresses without brackets. Each endpoint must be unique. A group can span
-up to 255 hosts. If you set `scaling.max_instances`, allow at least one
-slot per host. The total limit of 512 backends includes unregistered slots.
+up to 255 hosts. The total limit of 1,024 backends includes unregistered
+slots. Reserve at least one endpoint per host. The group-wide
+`scaling.max_instances` can be smaller than the number of hosts.
 Keep the group name, effective slot layout, placement, balance and scaling
 or initial instance settings identical across peers. A different layout or policy
 produces `not_exported` for that group. Use [the same queue configuration
@@ -236,8 +241,38 @@ spares and retire idle games. A pending player may have to wait for the
 owner's cooldown as well as startup. Size `wait_timeout_ms` accordingly.
 Hosts can briefly disagree on how many spare instances are needed after
 a disconnect. They reconcile as status reports arrive. Each slot has a
-single owner throughout. Other hosts can accept new players during an
-outage. Scaling replaces lost disposable capacity on healthy hosts. Persistent groups avoid automatic scale-down while an owner is unreachable. An existing persistent world stays on its original host until you explicitly move or restore it.
+single owner throughout. Persistent groups avoid automatic scale-down
+while an owner is unreachable. An existing persistent world stays on its
+original host until you explicitly move or restore it.
+
+#### Spare ports and host outages
+
+Set aside extra ports on each host to cover outages. With the four ports
+above and `min_instances = 2, max_instances = 2`, Bravo can run `arena`
+and `arena-3` while Charlie is offline. When Charlie returns, the two
+games on Bravo keep their players and names. With `max_instances = 1`,
+either host can run the group's one game. The selector and each host's
+remaining memory, disk and instance budget still apply.
+
+When a multi-host group has more reserved ports than allowed instances,
+each allowed place needs a short-lived permit. The owners renew permits
+through authenticated service heartbeats. A majority of non-witness peers
+must have matching group settings and be reachable. Durable clusters use
+the non-witness Raft voters and also need a current Raft quorum. For two
+game hosts, include a third voting peer such as the ingress proxy to keep
+allocating after losing one host. Single-host groups and groups that can
+use all their reserved ports have no extra voting requirement.
+
+Allow several seconds for discovery or an expired permit to be reassigned.
+A host that loses its majority stops advertising those games for new
+logins and starts no more copies. Connected players keep playing. A
+returning host waits for a permit before launching a saved registration.
+If the group is already full, Rift retires obsolete, empty disposable
+registrations after the recovery grace period. Persistent registrations
+wait on their original host and retain their files. On each host,
+`rift admin servers` reports `waiting_for_capacity` for those registrations.
+Check `rift admin groups` for the group ceiling, each host's reserved slots
+and `can_create` before requesting a specific host.
 
 For manual membership replace `scaling` with `instances = 0` or the desired
 initial count. On the first startup, game hosts discover the other owners
@@ -425,8 +460,11 @@ rift admin logs arena-2
 rift admin console arena-2 say The next match starts in five minutes
 ```
 
-`logs` reads the last 16 KiB of the game log. `console` queues one UTF-8
-line of up to 511 bytes on a running game. Grant the operator `logs`,
+`logs` reads the last 64 KiB of the game log. For an incremental read,
+pass the returned [byte cursor](admin.md#follow-a-managed-server-log) as
+the next argument. The owner reads the same file for local and remote
+requests. `console` queues one UTF-8 line of up to 4,096 bytes on a
+running game. Grant the operator `logs`,
 `console` or both and restrict the operator to the relevant groups.
 The `servers` permission alone grants neither operation.
 
@@ -513,6 +551,16 @@ authenticated link. The receiver verifies content hashes, builds a staging
 directory and binds the restored files to the new endpoint. Both peers
 keep launch authority fenced until the placement commits through Raft.
 The destination then starts the game if it was previously running.
+
+On a link where both peers advertise world metadata (feature bit 256),
+the receiver preserves regular files' modification times at the destination
+filesystem's precision. Unix hosts also preserve the ordinary read, write
+and execute bits and the modification times of subdirectories. Rift skips
+set-user-ID, set-group-ID and sticky bits. The destination keeps its own
+private world root, ownership record and rebound server settings. When
+moving through an older peer, the original transfer format keeps only the
+executable flag. The launch environment always comes from the destination
+host's [launch settings](managed-servers.md#launch-settings).
 
 Use `rift admin move arena-3 --cancel` on the initiating controller before
 the committing phase to cancel. A cancelled or failed transfer restores

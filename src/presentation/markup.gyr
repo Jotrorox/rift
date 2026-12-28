@@ -1,5 +1,6 @@
 // Parse a styled string into runs before writing it. This lets gradients count
 // Unicode characters, skipping markup, and keeps JSON and legacy output in sync.
+use encoding.json
 use encoding.num
 use str
 use str.utf8
@@ -25,14 +26,14 @@ const UNSET: Decor = Decor { rgb: AUTO, yes: 0, no: 0 }
 struct Part { start: usize, to: usize }
 const BLANK: Part = Part { start: 0, to: 0 }
 
-struct Style { deco: Decor, fade: usize, click: Part, hover: Part, font: Part, insert: Part }
-const PLAIN: Style = Style { deco: UNSET, fade: 0, click: BLANK, hover: BLANK, font: BLANK, insert: BLANK }
+struct Style { deco: Decor, fade: usize, click: Part, hover: Part, font: Part, insert: Part, shadow: Option<i32> }
+const PLAIN: Style = Style { deco: UNSET, fade: 0, click: BLANK, hover: BLANK, font: BLANK, insert: BLANK, shadow: None }
 
 struct Layer { tag: Part, style: Style }
 struct Fade { stops: [u32; ..8], phase: f64, reversed: bool, size: usize, at: usize }
 const NO_FADE: Fade = Fade { stops: [], phase: 0.0, reversed: false, size: 0, at: 0 }
-struct Run { style: Style, words: Part }
-struct Drawing { words: [u8; >..], runs: [Run; >..], fades: [Fade; >..] }
+struct Run { style: Style, words: Part, component: bool }
+struct Drawing { attrs: [u8; >..], words: [u8; >..], runs: [Run; >..], fades: [Fade; >..] }
 
 fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
 
@@ -179,7 +180,7 @@ fn fade_spec(name: &[u8], args: &[u8]) -> Option<Fade> {
 
 fn finish_run(d: &mut Drawing, style: Style, begin: usize) {
     if begin == d.words.len() { return }
-    d.runs.push(Run { style: style, words: Part { start: begin, to: d.words.len() } })
+    d.runs.push(Run { style: style, component: false, words: Part { start: begin, to: d.words.len() } })
     if style.fade != 0 { d.fades[style.fade - 1].size += utf8.count(&d.words[begin..d.words.len()]).unwrap_or(0) }
 }
 
@@ -323,7 +324,7 @@ fn tag_match(open: &[u8], close: &[u8]) -> bool {
     decoration != 0 && (flag(name) == decoration || name.len() > 1 && name[0] == b'!' && flag(&name[1..name.len()]) == decoration)
 }
 
-fn mini(d: &mut Drawing, cfg: &Settings, text: &[u8]) -> bool {
+fn mini(d: &mut Drawing, cfg: &Settings, text: &[u8], values: &[u8]) -> bool {
     var levels: [Layer; ..32] = []
     var style = PLAIN
     var start: usize = 0
@@ -357,6 +358,27 @@ fn mini(d: &mut Drawing, cfg: &Settings, text: &[u8]) -> bool {
             if !found { return false }
             continue
         }
+        if let Some((rich, part)) = argument(values, tag) {
+            let raw = &values[part.start..part.to]
+            if !rich {
+                add_run(d, style, raw)
+            } else {
+                let v = match json.parse(raw, &mut NODES) { Ok(v) => v, Err(_) => return false }
+                if v.has("style") {
+                    if v.len() != 1 || levels.len() == 32 { return false }
+                    levels.push(Layer { style: style, tag: Part { start: at + 1, to: end } })
+                    let spec = match v.get("style").text(&mut ESCAPES) { Some(t) => t, None => return false }
+                    if !apply_format(d, &mut style, cfg, spec) { return false }
+                } else if v.has("plain") {
+                    if v.len() != 1 { return false }
+                    let body = match v.get("plain").text(&mut ESCAPES) { Some(t) => t, None => return false }
+                    add_run(d, style, body)
+                } else {
+                    if !valid_json(v) || !component_run(d, style, raw) { return false }
+                }
+            }
+            continue
+        }
         if equal(tag, "reset") {
             levels.clear()
             style = PLAIN
@@ -366,16 +388,16 @@ fn mini(d: &mut Drawing, cfg: &Settings, text: &[u8]) -> bool {
             add_run(d, style, "\n")
             continue
         }
-        if levels.len() == 32 { return false }
-        levels.push(Layer { style: style, tag: Part { start: at + 1, to: end } })
         let n = str.find(tag, b':').unwrap_or(tag.len())
         let name = &tag[0..n]
-        let args = Part { start: (at + n + 2).min(end), to: end }
-        let v = &text[args.start..args.to]
-        var deco = UNSET
-        if paint(&mut deco, tag) {
-            overlay(&mut style, deco)
-        } else if equal(name, "gradient") || equal(name, "transition") || equal(name, "rainbow") {
+        let v = &tag[(n + 1).min(tag.len())..tag.len()]
+        if insert_tag(name) {
+            if !insert_component(d, style, name, v) { return false }
+            continue
+        }
+        if levels.len() == 32 { return false }
+        levels.push(Layer { style: style, tag: Part { start: at + 1, to: end } })
+        if equal(name, "gradient") || equal(name, "transition") || equal(name, "rainbow") {
             let f = match fade_spec(name, v) { Some(f) => f, None => return false }
             if equal(name, "transition") {
                 style.fade = 0
@@ -384,17 +406,7 @@ fn mini(d: &mut Drawing, cfg: &Settings, text: &[u8]) -> bool {
                 d.fades.push(f)
                 style.fade = d.fades.len()
             }
-        } else if equal(name, "click") && permitted_click(v) {
-            style.click = args
-        } else if equal(name, "hover") && str.starts_with(v, "show_text:") {
-            style.hover = Part { start: args.start + 10, to: end }
-        } else if equal(name, "insert") && v.len() > 0 {
-            style.insert = args
-        } else if equal(name, "font") && v.len() > 0 {
-            style.font = args
-        } else if let Some(theme) = find_style(cfg, tag) {
-            overlay(&mut style, theme)
-        } else { return false }
+        } else if !format_tag(d, &mut style, cfg, tag) { return false }
     }
     add_run(d, style, &text[start..text.len()])
     true
@@ -438,6 +450,12 @@ fn json_style(out: &mut [u8; >..], s: &Style, source: &[u8], protocol: i32) {
         quote(out, DECOR[i])
         out.extend(if s.deco.yes & bit != 0 { ":true" } else { ":false" })
     }
+    if protocol >= 769 {
+        if let Some(shadow) = s.shadow {
+            out.extend(",\"shadow_color\":")
+            str.push_i32(out, shadow)
+        }
+    }
     if s.click.to != 0 {
         let click = &source[s.click.start..s.click.to]
         let split = str.find(click, b':').unwrap_or(0)
@@ -478,7 +496,7 @@ fn json_style(out: &mut [u8; >..], s: &Style, source: &[u8], protocol: i32) {
     }
 }
 
-fn draw(out: &mut [u8; >..], d: &mut Drawing, source: &[u8], protocol: i32, as_legacy: bool) -> bool {
+fn draw(out: &mut [u8; >..], d: &mut Drawing, protocol: i32, as_legacy: bool) -> bool {
     var prev = UNSET
     let base = out.len()
     if !as_legacy {
@@ -491,6 +509,30 @@ fn draw(out: &mut [u8; >..], d: &mut Drawing, source: &[u8], protocol: i32, as_l
     for run in d.runs {
         var style = run.style
         var i = run.words.start
+        if run.component {
+            if style.fade > 0 {
+                let f = &mut d.fades[style.fade - 1]
+                style.deco.rgb = mix(f, if f.size <= 1 { 0.0 } else { f.at as f64 / (f.size - 1) as f64 })
+                f.at += 1
+            }
+            let v = match json.parse(&d.words[i..run.words.to], &mut NODES) { Ok(v) => v, Err(_) => return false }
+            if as_legacy {
+                if !flatten_json(out, v, style.deco, &mut prev, true, 0) { return false }
+            } else {
+                if i > 0 { out.push(b',') }
+                let wrapped = style.deco.rgb != AUTO || style.deco.yes | style.deco.no != 0 ||
+                    style.click.to != 0 || style.hover.to != 0 || style.font.to != 0 || style.insert.to != 0 || style.shadow.is_some()
+                if wrapped {
+                    out.extend("{\"text\":\"\"")
+                    json_style(out, &style, &d.attrs, protocol)
+                    out.extend(",\"extra\":[")
+                }
+                if !vanilla(out, v, protocol, 0) { return false }
+                if wrapped { out.extend("]}") }
+            }
+            if out.len() - base > LIMIT_TEXT { return false }
+            continue
+        }
         while i < run.words.to {
             let start = i
             if style.fade > 0 {
@@ -509,7 +551,7 @@ fn draw(out: &mut [u8; >..], d: &mut Drawing, source: &[u8], protocol: i32, as_l
                 if start > 0 { out.push(b',') }
                 out.extend("{\"text\":")
                 quote(out, s)
-                json_style(out, &style, source, protocol)
+                json_style(out, &style, &d.attrs, protocol)
                 out.push(b'}')
             }
             if out.len() - base > LIMIT_TEXT { return false }
@@ -519,13 +561,13 @@ fn draw(out: &mut [u8; >..], d: &mut Drawing, source: &[u8], protocol: i32, as_l
     true
 }
 
-fn styled(out: &mut [u8; >..], cfg: &Settings, text: &[u8], protocol: i32, is_mini: bool, as_legacy: bool) -> bool {
+fn styled(out: &mut [u8; >..], cfg: &Settings, text: &[u8], protocol: i32, is_mini: bool, as_legacy: bool, args: &[u8] = "") -> bool {
     if text.len() > 32767 || !utf8.valid(text) { return false }
-    var d = Drawing { words: [], runs: [], fades: [] }
+    var d = Drawing { attrs: [], words: [], runs: [], fades: [] }
     if is_mini {
-        if !mini(&mut d, cfg, text) { return false }
+        if !mini(&mut d, cfg, text, args) { return false }
     } else {
         legacy(&mut d, text)
     }
-    draw(out, &mut d, text, protocol, as_legacy)
+    draw(out, &mut d, protocol, as_legacy)
 }

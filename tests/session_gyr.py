@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check proxy moderation, privileged movement and connection diagnostics on real sockets."""
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import io
 import json
 import os
@@ -14,10 +14,12 @@ import threading
 import time
 from unittest.mock import patch
 
+from command_choices import check_choices
 from minecraft import PROTOCOLS, login_start, read_varint, status, string, unused_port, varint
 from network_gyr import WorldBackend, bungee_ids, settings_id, world
 from network_wire import Backend, NetworkClient, chat_session, identity, read_string
 from operations import config, running, wait
+from presentation_gyr import component, plain
 
 
 @contextmanager
@@ -125,7 +127,8 @@ def moderation_matrix(binary):
                 assert first is not last
                 assert not any(packet in record["packets"] for record in (first, last) for packet in blocked)
                 if ack:
-                    assert ack in first["packets"], (protocol, first["packets"])
+                    # The first world drains its closing connection on another thread.
+                    wait(lambda: ack in first["packets"], f"missing chat acknowledgement for protocol {protocol}")
                 assert message("ok") in last["packets"]
                 if protocol in (759, 760):
                     suffix = b"\1" + identity(client.name).bytes if protocol == 760 else b""
@@ -166,7 +169,8 @@ def moderation(binary, command, enabled):
             client.joined("lobby")
         client.probe("lobby")
         assert len(lobby.connections) == 1 + enabled
-        assert bad not in first["packets"] and (5, b"\3") in first["packets"]
+        wait(lambda: (5, b"\3") in first["packets"], "missing chat acknowledgement")
+        assert bad not in first["packets"]
         assert client.transitions == int(enabled)
         assert not lobby.connections[-1]["sessions"]
         client.send(9, chat_session(7))
@@ -253,6 +257,196 @@ def suggestions(client, text):
     return matches
 
 
+def command_ownership(binary):
+    """Disabled roots and their completions reach the original backend intact."""
+    roots = ("server", "hub", "lobby", "queue", "perms", "rp", "ordinary")
+    indices = range(1, len(roots) + 1)
+    tree = (varint(len(roots) + 1) + bytes([0, len(roots), *indices])
+            + b"".join(b"\5\0" + string(root) for root in roots) + b"\0")
+
+    def check(client, record, claimed, *, privileged=False):
+        record["peer"].send(client.packets["commands"], tree)
+        packet, reply = client.receive()
+        assert packet == client.packets["commands"]
+        if not claimed:
+            assert reply == tree
+        data = io.BytesIO(reply)
+        assert read_varint(data) >= len(roots) + 1 and data.read(1) == b"\0"
+        children = [read_varint(data) for _ in range(read_varint(data))]
+        hidden = 0 if privileged else len(claimed.intersection({"perms", "rp"}))
+        assert len(children) == len(roots) - hidden
+        assert [i for i in children if i in indices] == [
+            i for i, root in enumerate(roots, 1) if root not in claimed]
+        start = len(record["packets"])
+        expected = []
+        for i, root in enumerate(roots, 1):
+            name = root.upper()
+            request = varint(i) + string("/" + name + " a")
+            client.command(name)
+            client.send(14, request)
+            if root not in claimed:
+                expected.extend(((client.packets["command"], string(name)), (14, request)))
+        client.probe("lobby")
+        received = [entry for entry in record["packets"][start:]
+                    if entry[0] in (14, client.packets["command"])]
+        assert received == expected, (claimed, received, expected)
+
+    with closing(Backend("lobby", 11)) as lobby:
+        ports = {"lobby": lobby.port}
+        with running(binary, config(ports), watch=True) as rift, NetworkClient(rift.port) as client:
+            client.joined("lobby")
+            record = lobby.connections[0]
+            check(client, record, set())
+            rift.change(config(ports, "network={hubs={'lobby'}}"))
+            check(client, record, {"server", "hub", "perms", "rp"})
+            rift.change(config(ports, "network={commands={lobby='invalid'}}"), valid=False)
+            check(client, record, {"server", "hub", "perms", "rp"})
+            override = "network={hubs={'lobby'},commands={server=false,hub=false,lobby=true,queue=true,perms=false}}"
+            rift.change(config(ports, override))
+            check(client, record, {"lobby", "queue"})
+            rift.change(config(ports))
+            check(client, record, set())
+
+        grants = 'permissions={users={Alice={permissions={["rift.perms.check"]=true}}}}'
+        extra = "network={hubs={'lobby'}}," + grants
+        with running(binary, config(ports, extra), watch=True) as rift, NetworkClient(rift.port) as client:
+            client.joined("lobby")
+            record = lobby.connections[-1]
+            check(client, record, {"server", "hub", "perms", "rp"}, privileged=True)
+            for root in ("perms", "rp"):
+                assert suggestions(client, "/" + root + " ch") == {"check"}
+            rift.change(config(ports, grants))
+            check(client, record, {"perms"}, privileged=True)
+            rift.change(config(ports, "network={hubs={'lobby'},commands={rp=false}}," + grants))
+            check(client, record, {"server", "hub", "perms"}, privileged=True)
+
+        commands = """
+          local rift = require("rift")
+          for _, name in ipairs({"rp","perms","queue","lobby"}) do
+              rift.command(name, {run=function() return "Managed by extension" end, suggest={"roles"}})
+          end
+        """
+        extra = "network={hubs={'lobby'},commands={queue=true,lobby=true}}," + grants
+        with running(binary, commands + config(ports, extra)) as rift, NetworkClient(rift.port) as client:
+            client.joined("lobby")
+            for root in ("perms", "rp", "queue", "lobby"):
+                assert suggestions(client, "/" + root + " r") == {"roles"}
+                client.command(root)
+                message = plain(component(io.BytesIO(client.until("message")), client.protocol))
+                assert message == "Managed by extension"
+
+
+def incoming_transfer(binary):
+    with worlds(binary, "network={hubs={'lobby'}}") as (rift, lobby, games, _):
+        lobby.intent = 3
+        with NetworkClient(rift.port, intent=3) as client:
+            client.joined("lobby")
+            assert lobby.connections[0]["intent"] == 3
+            client.command("server games")
+            client.joined("games")
+            assert games.connections[0]["intent"] == 2
+            lobby.intent = 2
+            client.send(0x15, string("rift:fail"))
+            client.joined("lobby")
+            assert lobby.connections[-1]["intent"] == 2
+
+
+def kick_notice(binary):
+    def field(name, value):
+        return (b"\x08" + struct.pack(">H", len(name)) + name.encode()
+                + struct.pack(">H", len(value)) + value.encode())
+
+    text = "Round over " + "x" * 1300
+    reason = (b"\x0a" + field("text", text) + field("color", "gold")
+              + b"\x09\x00\x05extra\x0a\x00\x00\x00\x01" + field("text", "Again?")
+              + b"\x01\x00\x04bold\x01\0\0")
+    for template in ("", ',text={languages={en={["connection.kicked"]="Left <server> - <reason>"}}}'):
+        with worlds(binary, "network={hubs={'lobby'}}" + template, first="games") as (rift, _, games, _):
+            with NetworkClient(rift.port) as client:
+                client.joined("games")
+                games.connections[0]["peer"].send(0x20, reason)
+                packet = client.until("message")
+                value = component(io.BytesIO(packet), client.protocol)
+                prefix = "Left games - " if template else "You were kicked from games: "
+                assert plain(value) == prefix + text + "Again?", value
+                assert b"gold" in packet and b"bold" in packet
+                client.probe("lobby")
+                assert len(client.messages) == 1
+
+
+def switch_notices(binary):
+    settings = """
+        queue={capacity={games=1}},
+        text={languages={en={
+            ["switch.failed"]="Transfer refused - <reason>",
+            ["queue.transfer_failed"]="Queue refused - <reason>",
+            ["queue.joined"]="Waiting for <server>"
+        }}}
+    """
+    with worlds(binary, settings) as (rift, _, games, _), NetworkClient(rift.port) as client:
+        client.joined("lobby")
+        games.login_ban = {"text": "World full", "color": "red", "extra": [{"text": " Retry", "bold": True}]}
+        for command, prefix in (("server", "Transfer refused"), ("queue", "Queue refused")):
+            client.command(command + " games")
+            if command == "queue":
+                ticket = component(io.BytesIO(client.until("message")), client.protocol)
+                assert plain(ticket) == "Waiting for games"
+            packet = client.until("message")
+            value = component(io.BytesIO(packet), client.protocol)
+            assert plain(value) == prefix + " - World full Retry", value
+            assert b"red" in packet and b"bold" in packet
+            client.probe("lobby")
+
+
+def command_notices(binary):
+    settings = """
+        network={hubs={'lobby'}},queue={capacity={games=1}},
+        permissions={users={Admin={permissions={['rift.command.server.others']=true}}}},
+        text={languages={en={
+            ["server.list"]="Here <current>. Choices <servers>",
+            ["command.no_permission"]="No permission",
+            ["server.already_on"]="Staying on <current>",
+            ["server.unavailable"]="Unavailable",
+            ["server.transfer_sent"]="Moving <player> to <server>",
+            ["server.player_not_found"]="Missing <player>",
+            ["queue.server_full"]="No room",
+            ["queue.joined"]="Waiting <server> number <position>",
+            ["queue.left"]="Cancelled",
+            ["queue.absent"]="Absent",
+            ["queue.not_configured"]="No queue here",
+            ["hub.already"]="Home already"
+        }}}
+    """
+    with worlds(binary, settings) as (rift, _, _, _), ExitStack() as stack:
+        def join(name):
+            player = stack.enter_context(NetworkClient(rift.port, name))
+            player.joined("lobby")
+            return player
+
+        def expect(player, command, expected):
+            player.command(command)
+            value = plain(component(io.BytesIO(player.until("message")), player.protocol))
+            assert expected in value, (command, value)
+            return value
+
+        alice, admin = join("Alice"), join("Admin")
+        expect(alice, "hub", "Home already")
+        expect(alice, "server unknown", "Unavailable")
+        expect(alice, "server games Admin", "No permission")
+        expect(admin, "server games Unknown", "Missing Unknown")
+        expect(admin, "server games Alice", "Moving Alice to games")
+        alice.joined("games")
+        choices = expect(alice, "server", "Here games. Choices ")
+        assert "lobby" in choices and "games" in choices.split("Choices ")[1]
+        expect(alice, "server games", "Staying on games")
+        expect(alice, "queue lobby", "No queue here")
+        expect(admin, "server games", "No room")
+        expect(admin, "queue GaMeS", "Waiting games number 1")
+        expect(admin, "queue", "Waiting games number 1")
+        expect(admin, "queue leave", "Cancelled")
+        expect(admin, "queue leave", "Absent")
+
+
 def transfer(binary):
     extra = """
         network = {server_permission = 'servers.list', hubs = {'lobby'}, access = {games = {allow = {}}}},
@@ -285,18 +479,22 @@ def transfer(binary):
         viewer.until("message", b"permission")
         assert suggestions(admin, "/server ") == {"lobby", "games"}
         assert suggestions(admin, "/server games ") == {"Admin", "Alice", "List"}
-        admin.command("server games Hidden")
-        admin.until("message", b"not online")
+        for target in ("Hidden", str(identity("Hidden")), identity("Hidden").hex):
+            admin.command("server games " + target)
+            admin.until("message", b"not online")
         admin.command("server games aLiCe")
         admin.until("message", b"Sending Alice to games")
         alice.joined("games")
         alice.command("hub")
         alice.joined("lobby")
-        admin.command("server games Admin")
+        admin.command("server games " + str(identity("List")))
+        admin.until("message", b"Sending List to games")
+        viewer.joined("games")
+        admin.command("server games " + identity("Admin").hex)
         admin.until("message", b"Sending Admin to games")
         admin.joined("games")
         admin.probe("games")
-        rift.sample("switches_total", 3)
+        rift.sample("switches_total", 4)
 
 
 def events(rift, event):
@@ -406,7 +604,10 @@ def validation(binary):
         path = Path(directory) / "rift.lua"
         for option, field in (("authentication={signed_chat='false'}", "signed_chat"),
                               ("network={server_permission='admin.*'}", "server_permission"),
-                              ("network={server_permission=false}", "server_permission")):
+                              ("network={server_permission=false}", "server_permission"),
+                              ("network={commands={perms='true'}}", "perms"),
+                              ("network={commands={lobbby=true}}", "network.commands"),
+                              ("network={commands=false}", "network.commands")):
             path.write_text(config({"lobby": unused_port()}, option))
             result = subprocess.run([binary, "check", path], cwd=directory, capture_output=True, timeout=5)
             assert result.returncode == 1 and field.encode() in result.stderr, result
@@ -434,7 +635,7 @@ def acceptance_routes(binary):
         source = online.configuration(0, 0, primary.port, lobby.port)
         with patch.dict(os.environ, RIFT_TEST_SESSION_URL=url), running(binary, source) as rift:
             assert online.encryption_challenge(rift.port, 774)["should_authenticate"]
-            (kind, body), client = online_login(rift.port, "Acceptance", 774)
+            (kind, body), client = online_login(rift.port, "Acceptance", 774, intent=3)
             with client:
                 assert kind == 3 and seen == [("Acceptance", client.server_hash)]
                 client.threshold = read_varint(io.BytesIO(body))
@@ -444,6 +645,7 @@ def acceptance_routes(binary):
                 client.send(3)
                 player.configure()
                 assert player.where() == "lobby"
+                assert lobby.login_intents == [2]
                 rift.sample("connections_active", 1)
                 baseline = online.metrics(rift.metrics)
                 online.assert_continuity(rift.metrics, baseline, "lobby")
@@ -473,6 +675,12 @@ if __name__ == "__main__":
     moderation_matrix(exe)
     moderation_preflight(exe)
     moderation_recovery(exe)
+    command_ownership(exe)
+    check_choices(exe)
+    incoming_transfer(exe)
+    kick_notice(exe)
+    switch_notices(exe)
+    command_notices(exe)
     transfer(exe)
     diagnostics(exe)
     acceptance_routes(exe)

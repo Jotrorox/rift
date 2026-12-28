@@ -176,8 +176,8 @@ local function invoke(op, data, payload)
     assert(r.byte() == 6, "invalid response from Rift")
     return r
 end
-local function reply(op, data)
-    local r = invoke(op, data)
+local function reply(op, data, payload)
+    local r = invoke(op, data, payload)
     local ok, n, s = r.byte(), r.number(), r.text()
     if ok ~= 1 then error(s, 3) end
     return n, s, r
@@ -190,7 +190,7 @@ local function optional(s) if #s > 0 then return s end return nil end
 local function decoded(s) if #s > 0 then return json.decode(s) end return nil end
 local function text(value)
     if type(value) == "table" then
-        if type(value.mini) == "string" then return "mini:" .. value.mini end
+        if type(value.mini) == "string" and not value.args then return "mini:" .. value.mini end
         if type(value.legacy) == "string" then return "legacy:" .. value.legacy end
         if type(value.message) == "string" and not value.args then return "message:" .. value.message end
         return "json:" .. json.encode(value)
@@ -223,12 +223,17 @@ local function read_job(r)
     return read_bytes(n)
 end
 
+local function read_settings(n)
+    assert(n >= 1 and n <= 65536, "invalid settings length")
+    return json.decode(read_bytes(n))
+end
+
 local function boot()
     local r = receive()
-    assert(r.byte() == 1 and r.text() == "rift:component/6", "component protocol mismatch")
+    assert(r.byte() == 1 and r.text() == "rift:component/7", "component protocol mismatch")
     assert(r.text() == "", "unexpected contract")
     local cfg = {
-        release = r.text(), name = r.text(), settings = json.decode(r.text()), root = r.text(),
+        release = r.text(), name = r.text(), size = r.number(), root = r.text(),
         allow = r.text(), routes = r.text(), timeout = r.number(), worker = r.byte() == 1,
         ffi = r.byte() == 1, native = r.byte() == 1, jit = r.byte() == 1,
         memory = r.number() * 1024, version = r.text(), entry = r.text(), env = {},
@@ -239,6 +244,7 @@ local function boot()
         cfg.env[key] = r.text()
     end
     r.done()
+    cfg.settings = read_settings(cfg.size)
     return cfg
 end
 
@@ -295,6 +301,7 @@ local function runtime(cfg)
     -- Trusted code has ordinary Lua I/O. These checks bound the Lua heap
     -- between callbacks and during interpreted loops, separate from the
     -- process-level wall clock deadline enforced by the Gyr supervisor.
+    if cfg.memory == 0 then return function() end end
     local memory = collectgarbage
     local function check_memory()
         if memory("count") > cfg.memory then
@@ -374,6 +381,7 @@ end
 
 local function host(cfg, allowed)
     local api = {
+        enabled = true,
         json = json, cluster = {}, meta = {}, players = {}, permissions = {}, servers = {}, store = {},
         text = {}, bus = {}, timers = {}, menus = {}, background = {}, http = {},
     }
@@ -431,8 +439,16 @@ local function host(cfg, allowed)
         if type(data) == "string" then return data end
         return json.encode(data)
     end
+    local function screen(op, id, key, body)
+        local target = bytes(identity(id))
+        if (op == 8 or op == 21) and #body > 60000 then
+            if #body > 262144 or (op == 21 and (not key or key == "")) then return false end
+            return reply(40, target .. bytes(key) .. u32(#body), body) ~= 0
+        end
+        return bool(op, target .. (key and bytes(key) or "") .. bytes(body))
+    end
     for name, op in pairs({menu = 8, dialog = 9}) do
-        bind("players", name, function(id, data) return bool(op, bytes(identity(id)) .. bytes(document(data))) end)
+        bind("players", name, function(id, data) return screen(op, id, nil, document(data)) end)
     end
     bind("players", "clear_dialog", function(id) return bool(11, bytes(identity(id))) end)
     bind("players", "tab_list", function(id, header, footer)
@@ -448,7 +464,7 @@ local function host(cfg, allowed)
     end)
     for name, op in pairs({boss_bar = 20, update_menu = 21}) do
         bind("players", name, function(id, key, data)
-            return bool(op, bytes(identity(id)) .. bytes(key) .. bytes(data and document(data) or ""))
+            return screen(op, id, key, data and document(data) or "")
         end)
     end
     for name, op in pairs({render = 22, plain = 23, to_legacy = 24, to_mini = 34}) do
@@ -459,16 +475,27 @@ local function host(cfg, allowed)
         end)
     end
     function api.text.message(key, args) return {message = key, args = args} end
-    function api.text.mini(s) return {mini = s} end
+    function api.text.mini(s, args) return {mini = s, args = args} end
     function api.text.legacy(s) return {legacy = s} end
     function api.text.escape(s) return (s:gsub("([\\<])", "\\%1")) end
     local function store(op, ns, key, data)
-        return reply(35, char(op) .. bytes(ns) .. bytes(key) .. bytes(data))
+        data = data or ""
+        assert(#data <= 65536, "store value exceeds 64 KiB")
+        return reply(35, char(op) .. bytes(ns) .. bytes(key) .. u32(#data), data)
+    end
+    local function store_bytes(n)
+        assert(n <= 65536, "invalid private store field")
+        if n == 0 then return "" end
+        local value = input:read(n)
+        assert(value and #value == n, "truncated private store reply")
+        return value
     end
     bind("store", "get", function(ns, key)
-        local n, value = store(1, ns, key)
-        if n ~= 0 then return value end
-        return nil
+        local n, _, r = store(1, ns, key)
+        if n == 0 then return nil end
+        local size = r.number()
+        r.done()
+        return store_bytes(size)
     end)
     bind("store", "set", function(ns, key, value) store(2, ns, key, assert(value)); return true end)
     bind("store", "delete", function(ns, key) return store(3, ns, key) ~= 0 end)
@@ -480,9 +507,14 @@ local function host(cfg, allowed)
     end)
     bind("store", "list", function(ns, prefix)
         local n, _, r = store(5, ns, prefix)
-        local entries = json.array()
-        for i = 1, n do entries[i] = {key = r.text(), value = r.text()} end
         r.done()
+        local entries = json.array()
+        for i = 1, n do
+            local row = reader(store_bytes(6))
+            local k = row.byte() * 256 + row.byte()
+            local v = row.number()
+            entries[i] = {key = store_bytes(k), value = store_bytes(v)}
+        end
         return entries
     end)
     bind("permissions", "has", function(id, key) return bool(5, bytes(identity(id)) .. bytes(key)) end)
@@ -511,11 +543,11 @@ local function host(cfg, allowed)
         local n, _, r = reply(29, char(4) .. bytes(identity(id)))
         local result = json.array()
         for i = 1, n do
-            if i == 961 then
+            if i > 1 and (i - 1) % 960 == 0 then
                 r.done()
                 local remaining
                 remaining, _, r = reply(29, char(12))
-                assert(remaining == n - 960, "invalid membership page")
+                assert(remaining == n - i + 1, "invalid membership page")
             end
             result[i] = r.text()
         end
@@ -564,7 +596,12 @@ local function host(cfg, allowed)
         bind("servers", method, function(target, settings)
             local _, body = reply(30, bytes("servers." .. method) .. bytes(target)
                 .. bytes(method == "control" and document(settings or {}) or ""))
-            return decoded(body) or true
+            -- The management API returns plain operator receipts for
+            -- lifecycle requests, and JSON for inventories and flags.
+            if body:sub(1, 1) == "{" or body:sub(1, 1) == "[" or body == "true" or body == "false" then
+                return json.decode(body)
+            end
+            return body
         end)
     end
     bind("bus", "publish", function(subject, payload, response)
@@ -573,7 +610,10 @@ local function host(cfg, allowed)
     end)
     for method, kind in pairs({request = 1, stream_publish = 2}) do
         bind("bus", method, function(subject, payload, timeout)
-            local r = invoke(31, char(kind) .. u32(timeout or 400) .. bytes(subject) .. bytes(payload))
+            if timeout == nil then timeout = 5000 end
+            assert(type(timeout) == "number" and timeout == floor(timeout) and timeout >= 1 and timeout <= 60000,
+                "bus request timeout must be 1 through 60000 ms")
+            local r = invoke(31, char(kind) .. u32(timeout) .. bytes(subject) .. bytes(payload))
             local ok, seq, result = r.byte(), r.wide(), r.text()
             if ok ~= 1 then error(result, 2) end
             if kind == 1 then return result end
@@ -625,14 +665,69 @@ local function decision(value, event)
     error("unrecognized hook decision")
 end
 
-local function selections(values)
-    assert(#values <= 32, "too many suggestions")
-    local data = {char(7, #values)}
-    for _, entry in ipairs(values) do
-        if type(entry) ~= "table" then entry = {value = entry} end
-        data[#data + 1] = bytes(assert(entry.value or entry.text or entry[1])) .. bytes(text(entry.tooltip or entry.tip))
+-- LuaJIT has byte strings. Validate even the entries that will be
+-- discarded by prefix filtering before the host receives the response.
+local function utf8_valid(s)
+    local i = s:find("[\128-\255]")
+    while i do
+        local b = byte(s, i)
+        if b < 194 or b > 244 then return false end
+        local last = i + (b < 224 and 1 or b < 240 and 2 or 3)
+        if last > #s then return false end
+        for j = i + 1, last do
+            local c = byte(s, j)
+            if c < 128 or c > 191 then return false end
+        end
+        local c = byte(s, i + 1)
+        if (b == 224 and c < 160) or (b == 237 and c >= 160)
+            or (b == 240 and c < 144) or (b == 244 and c >= 144) then return false end
+        i = s:find("[\128-\255]", last + 1)
     end
-    return table.concat(data)
+    return true
+end
+local function suggestion_word(value)
+    assert(type(value) == "string" and #value >= 1 and #value <= 256
+        and not value:find("[%z\1-\31\127]") and not value:find("\194[\128-\159]") and utf8_valid(value),
+        "suggestions require 1 to 256 UTF-8 bytes without control characters")
+    return value
+end
+local function suggestion_count(values)
+    assert(type(values) == "table" and #values <= 1024, "expected at most 1024 suggestions")
+    local count = 0
+    for k in pairs(values) do
+        assert(type(k) == "number" and k >= 1 and k <= #values and floor(k) == k, "invalid suggestion index")
+        count = count + 1
+    end
+    assert(count == #values, "sparse suggestion list")
+    return count
+end
+local function selections(values, prefix)
+    suggestion_count(values)
+    prefix = prefix:lower()
+    local data, seen = {}, {}
+    for _, entry in ipairs(values) do
+        local word, tip = entry, nil
+        if type(entry) == "table" then
+            for key in pairs(entry) do
+                assert(key == "text" or key == "tooltip", "unknown suggestion field")
+            end
+            word, tip = entry.text, entry.tooltip
+        end
+        suggestion_word(word)
+        if tip == nil then tip = ""
+        elseif type(tip) == "table" then
+            tip = text(tip)
+            assert(utf8_valid(tip), "invalid UTF-8 in suggestion tooltip")
+        else tip = "plain:" .. suggestion_word(tip) end
+        assert(#tip <= 32773, "suggestion tooltip is too long")
+        if #data < 100 and not seen[word] and sub(word, 1, #prefix):lower() == prefix then
+            seen[word] = true
+            data[#data + 1] = bytes(word) .. bytes(tip)
+        end
+    end
+    local response = char(#data) .. table.concat(data)
+    if #response > 65529 then return char(10) .. u32(#response), response end
+    return char(7) .. response
 end
 local function words(values, limit)
     assert(type(values) == "table" and #values <= limit, "too many registered values")
@@ -752,6 +847,7 @@ local function main()
     local api, bind = host(cfg, grants(cfg))
     local init = true
     local callbacks, commands, definitions, subscriptions, timers, jobs = {}, {}, {}, {}, {}, {}
+    local lists = {}
     local claimed, next_id, count = {}, 0, 0
     local function on(name, fn)
         assert(init, "register hooks from init")
@@ -772,7 +868,11 @@ local function main()
         if type(suggest) == "function" then
             suggest, claimed.suggest = "dynamic", true
         elseif type(suggest) == "table" then
-            fixed, suggest = words(suggest, 32), "fixed"
+            fixed = u32(suggestion_count(suggest))
+            local values = {}
+            for i, word in ipairs(suggest) do values[i] = bytes(suggestion_word(word)) end
+            lists[#lists + 1] = table.concat(values)
+            suggest = "fixed"
         end
         commands[#commands + 1] = bytes(name) .. bytes(def.permission) .. char(def.console and 1 or 0)
             .. bytes(suggest) .. fixed .. words(def.aliases or {}, 16)
@@ -795,7 +895,7 @@ local function main()
     local function schedule(ms, callback, repeating)
         assert(not cfg.worker, "workers have no timers")
         assert(ms == floor(ms) and ms >= 1 and ms <= 2147483647, "invalid timer interval")
-        assert(count < 128, "too many timers")
+        assert(count < 1024, "a plugin may hold at most 1024 timers")
         next_id, count = next_id + 1, count + 1
         timers[next_id] = {due = now() + ms, fn = callback, interval = repeating and ms}
         claimed.timer = true
@@ -915,7 +1015,10 @@ local function main()
         local mask = 0
         for i = 0, 17 do if claimed[hooks[i]] then mask = mask + 2 ^ i end end
         assert(#commands <= 64, "too many commands")
-        send(char(2) .. u32(mask) .. delay() .. char(#commands) .. table.concat(commands))
+        local data = table.concat(lists)
+        local head = #lists > 0 and char(15) .. u32(#data) or char(2)
+        send(head .. u32(mask) .. delay() .. char(#commands) .. table.concat(commands), data)
+        lists = nil
     end
 
     local function call(r)
@@ -942,7 +1045,8 @@ local function main()
         end
         if kind == 15 then
             local command = assert(definitions[ctx.command], "unregistered suggestion")
-            return selections(command.suggest(ctx) or {})
+            local prefix = ctx.word
+            return selections(command.suggest(ctx) or {}, prefix)
         end
         if kind == 10 then
             local subscription = subscriptions[ctx.handle]
@@ -979,7 +1083,9 @@ local function main()
                 if op == 3 then return call(r) end
                 if op == 9 then tick()
                 elseif op == 13 then
-                    local settings = json.decode(r.text())
+                    local n = r.number()
+                    r.done()
+                    local settings = read_settings(n)
                     local result = dispatch("reload", settings)
                     if result == false or type(result) == "string" then error(result or "reload refused") end
                     cfg.settings = settings

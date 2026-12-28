@@ -35,6 +35,11 @@ ticket stays in place. Once a transfer starts, a failed destination
 login releases the reservation and removes the dispatched ticket.
 The player can try again from their current world.
 
+During a destination login, `/queue leave` still cancels the queued move
+while the original world is active. A new ticket gets its own position.
+If another transfer is already in progress, dispatch waits for its result.
+A refusal of that other transfer preserves the ticket.
+
 ## Priority and bypass
 
 Rift orders tickets by descending priority and then by arrival. It reads
@@ -63,25 +68,33 @@ relying on membership for public traffic.
 
 | Setting | Default | Range |
 | --- | --- | --- |
-| `capacity[name]` | Unlimited for regular backends | 1–32,768 locally or 1–8,355,840 with shared queues, per backend or group instance |
+| `capacity[name]` | Unlimited for regular backends | 1–65,535 locally or 1–16,711,425 with shared queues, per backend or group instance |
 | `timeout_ms` | 300,000 | 100–86,400,000 |
-| `max_waiting` | 1,024 | 1–32,768 locally or 1–8,355,840 with shared queues, per destination |
+| `max_waiting` | 1,024 | 1–65,535 locally or 1–16,711,425 with shared queues, per destination |
 
 You can also set `capacity` on a backend table alongside its address.
 The queue mapping takes precedence. Service group members share one
 line. A per-instance capacity of 20 allows 40 places with two available
-members. The supervisor uses queued demand to make
+members. Moving between members keeps the player's group seat, even
+when the pool is full. A numbered move can proceed while players
+outside the group wait for a seat. A separate limit such as `["arena-2"] = 10`
+still applies to that member. Use `/queue arena-2` to wait for that
+particular instance or `/queue arena` from outside the group to take
+the next available member. A numbered ticket expires if that instance
+retires. The supervisor uses queued demand to make
 [scaling decisions](managed-servers.md). A transfer holds the old place
 and a pending reservation at the destination until the new login succeeds.
 
 ## Multiple proxies
 
 Enable `cluster.queues` and configure storage on every member for a
-coordinated queue. Keep backend names, slot order and capacities consistent
-across members. These are part of the [stored queue layout](clustering.md#queue-reservations).
-To take a server out of rotation, drain it and leave its slot in place. The shared maximum counts 32,768 session slots on each of 255
-members. A smaller network or a lower login limit reduces the number of
-players who can actually join. The leader records reservations and order through Raft.
+coordinated queue. After initial setup, you can add, remove and reorder
+backends or change capacity and `max_waiting` on an existing group.
+See [changing shared queues](clustering.md#queue-reservations) for how
+peers agree on a change. The shared maximum counts 65,535 session slots
+on each of 255 members. A smaller network or a lower login limit reduces
+the number of players who can actually join. The leader records
+reservations and order through Raft.
 During a loss of quorum, new coordinated reservations wait or fail.
 If a proxy disappears, the leader releases its reservations and waiting
 tickets after `cluster.peer_timeout_ms`. A restart can release them sooner.

@@ -11,18 +11,21 @@ use lua.HostValue
 use os.env
 use os.file
 use permissions
-use policy
-use managed
 use quic
 use raft
 use raft.disk
 use str
 
+// A unit pinned to a witness must never start serving players after an
+// operator installs the wrong configuration. Check before committing it.
+pub enum LaunchRole { Automatic, Peer, Witness }
+pub static var REQUIRED_ROLE: LaunchRole = LaunchRole.Automatic
+
 struct Peer { name: [u8; ..64], address: [u8; ..255], id: usize }
 struct Settings {
     services: ServicePlan, configuration: bool,
     anchor: NetworkLimits,
-    max_players: usize, timeout: u64, grace: u64, partition_message: [u8; ..1024],
+    max_players: usize, timeout: u64, grace: u64, full_grace: bool, partition_message: [u8; ..1024],
     public_address: [u8; ..263],
     portable: [u8; 32],
     founders: usize, voters: raft.Members, witnesses: raft.Members, omitted: raft.Members,
@@ -31,17 +34,17 @@ struct Settings {
     token: [u8; ..1024], identity: [u8; 32], members: [Peer; ..bus.PEERS],
     store: [u8; ..2048], bootstrap: bool, id: usize, group_id: u64,
     permissions: bool, queues: bool, claims: bool, baseline: [u8; 32],
-    groups: [u16; config.MAX_BACKENDS], limits: [usize; config.MAX_BACKENDS], queue_limit: usize,
+    modern_identity: [u8; 32],
 }
 const DEFAULT: Settings = Settings {
     services: NO_SERVICES, configuration: false,
     anchor: DEFAULT_LIMITS,
-    max_players: 0, timeout: 10000000, grace: 60000000, partition_message: [], public_address: [],
+    max_players: 0, timeout: 10000000, grace: 60000000, full_grace: false, partition_message: [], public_address: [],
     portable: [0; 32],
     founders: 0, voters: raft.EMPTY_MEMBERS, witnesses: raft.EMPTY_MEMBERS, omitted: raft.EMPTY_MEMBERS,
     name: [], group: [], listen: [], certificate: [], key: [], ca: [], token: [], identity: [0; 32], members: [],
     store: [], bootstrap: false, id: 0, group_id: 0, permissions: false, queues: false, claims: false, baseline: [0; 32],
-    groups: [0; config.MAX_BACKENDS], limits: [0; config.MAX_BACKENDS], queue_limit: 0,
+    modern_identity: [0; 32],
 }
 static var LIVE: Settings = DEFAULT
 static var ORIGINAL: Settings = DEFAULT
@@ -54,7 +57,12 @@ fn bad(what: &[u8]) -> bool {
 }
 
 fn member(name: &[u8]) -> Option<usize> {
-    for i in 0..LIVE.members.len() {
+    // Replacement leaves a tombstone with the old slot number. Look
+    // up the newest occupant, never an older disk with the same name.
+    if equal_bytes(name, &LIVE.name) { return None }
+    var i = LIVE.members.len()
+    while i != 0 {
+        i -= 1
         if equal_bytes(name, &LIVE.members[i].name) { return Some(i) }
     }
     None
@@ -125,21 +133,9 @@ fn roster() {
     put_number(&mut buf, NEXT.anchor.grace)
     buf.push(if NEXT.claims { 1 } else { 0 })
     buf.push(if NEXT.queues { 1 } else { 0 })
-    if NEXT.queues {
-        NEXT.queue_limit = policy.candidate_queue_limit()
-        put_number(&mut buf, NEXT.queue_limit as u64)
-        for i in 0..config.NBACKENDS {
-            let group = managed.candidate_group_base(i)
-            NEXT.groups[i] = (group + 1) as u16
-            var cap = policy.candidate_capacity(i)
-            if cap == 0 { cap = policy.candidate_capacity(group) }
-            if cap == 0 { cap = managed.candidate_capacity(i) }
-            NEXT.limits[i] = cap
-            bus.put_string(&mut buf, &config.BACKENDS[i].name)
-            put_number(&mut buf, NEXT.groups[i] as u64)
-            put_number(&mut buf, cap as u64)
-        }
-    }
+    let queue_at = buf.len()
+    if NEXT.queues { buf.extend(&NEXT_ANCHOR) }
+    let queue_end = buf.len()
     // A joining disk must never reopen under a different local name in
     // the same numeric slot, even before its first snapshot has arrived.
     var disk_id: [u8; >..] = []
@@ -157,6 +153,15 @@ fn roster() {
     buf.push(if config.ONLINE { 1 } else { 0 })
     bus.put_string(&mut buf, &config.SECRET)
     NEXT.identity = sha256.digest_of(&buf)
+    // An upgraded learner uses the same proof even if its first Lua
+    // file already reflects later, committed queue edits.
+    if NEXT.queues {
+        var proof = sha256.new()
+        sha256.update(&mut proof, &buf[0..queue_at])
+        sha256.update(&mut proof, "queue-layout-v1")
+        sha256.update(&mut proof, &buf[queue_end..buf.len()])
+        NEXT.modern_identity = sha256.finish(&mut proof)
+    }
 }
 
 fn admission_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
@@ -182,6 +187,9 @@ fn admission_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         HostValue.Integer(n) => {
             if n < 0 || n > 86400000 { return Ok(bad("partition_grace_ms must be between 0 and 86400000")) }
             NEXT.grace = n as u64 * 1000
+            // Omitting the option keeps the historical disconnect and
+            // failover intervals. Only an explicit value can extend them.
+            NEXT.full_grace = NEXT.grace > NEXT.timeout / 4
         }
         _ => return Ok(bad("partition_grace_ms must be an integer")),
     }
@@ -246,17 +254,6 @@ fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         HostValue.Bool(b) => { NEXT.queues = b }
         _ => return Ok(bad("queues must be a boolean")),
     }
-    if NEXT.queues {
-        // A live reload retains numeric slots. Reject any file that
-        // would assign a different order the next time it starts.
-        if !config.COLD_LAYOUT { return Ok(bad("replicated queues require a stable backend order")) }
-        // A retired slot may keep its old name and zero capacity until
-        // the last user leaves. That would hash like the original layout
-        // here, but disappear when the same file is parsed on restart.
-        for i in 0..config.NBACKENDS {
-            if !config.present(i) { return Ok(bad("replicated queues require a stable backend layout")) }
-        }
-    }
     match lua.get_field(m, t, "claims")? {
         HostValue.Nil => {}
         HostValue.Bool(b) => { NEXT.claims = b }
@@ -279,16 +276,16 @@ fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     if NEXT.permissions && !permissions.replicated_config(&mut NEXT.baseline) {
         return Ok(bad("incompatible replicated permission configuration"))
     }
-    if !founders(m, t)? || !read_services(m, t)? || !read_limits_anchor() { return Ok(false) }
+    if !founders(m, t)? || !read_limits_anchor() || !read_queue_anchor() { return Ok(false) }
     roster()
     Ok(true)
 }
 
 fn same(a: &Settings, b: &Settings) -> bool {
     if a.group_id != b.group_id { return false }
-    if !equal_bytes(&a.services.roles, &b.services.roles) || a.services.wait_ms != b.services.wait_ms { return false }
+    if a.services.wait_ms != b.services.wait_ms { return false }
     for i in 0..GAMES {
-        if !raft.equal(a.services.controllers[i], b.services.controllers[i]) { return false }
+        if a.services.roles[i] != b.services.roles[i] || !raft.equal(a.services.controllers[i], b.services.controllers[i]) { return false }
     }
     if !equal_bytes(&a.public_address, &b.public_address) || !equal_bytes(&a.partition_message, &b.partition_message) { return false }
     if !equal_bytes(&a.name, &b.name) || !equal_bytes(&a.listen, &b.listen) || !equal_bytes(&a.certificate, &b.certificate) ||
@@ -310,15 +307,25 @@ pub fn configure(m: &mut lua.VM, t: HostValue, registrations: [u8; 32]) -> Resul
         HostValue.Bool(false) => {}
         v => if !read(m, v)? { return Ok(false) },
     }
+    if !read_nodes(m, t)? { return Ok(false) }
+    if REQUIRED_ROLE == LaunchRole.Witness && !check_witness() {
+        return Ok(bad("rift witness requires this peer to be a configured witness"))
+    }
+    if REQUIRED_ROLE == LaunchRole.Peer && (NEXT.listen.len() == 0 || check_witness()) {
+        return Ok(bad("rift peer requires a serving cluster peer"))
+    }
     for i in 0..config.NBACKENDS {
         if bus.candidate_delegated(i) && (NEXT.services.roles[i] == 0 || NEXT.services.roles[i] == EXPORT) {
             return Ok(bad("messaging.delegated requires a matching service owner"))
+        }
+        if bus.candidate_delegated(i) && NEXT.services.roles[i] as usize > bus.PEERS {
+            return Ok(bad("messaging.delegated requires a cluster peer as owner"))
         }
     }
     if bus.candidate_streams() && NEXT.store.len() == 0 { return Ok(bad("replicated_streams requires cluster.storage_path")) }
     if !startup_mode() { return Ok(false) }
     if NEXT.configuration && !evaluate_shared(m, t, registrations)? { return Ok(false) }
-    if INITIALIZED && !same(&ORIGINAL, &NEXT) {
+    if INITIALIZED && (!same(&ORIGINAL, &NEXT) || !same_nodes()) {
         // A rolling restart can replace transport and host settings.
         // Never authorize a peer to reopen a different Raft disk or to
         // change its identity, voting founders or state-machine schema.
@@ -341,9 +348,12 @@ pub fn configure(m: &mut lua.VM, t: HostValue, registrations: [u8; 32]) -> Resul
 
 pub fn commit() {
     REQUESTED_LIMITS = network_limits(&NEXT)
+    if INITIALIZED { commit_queues(); publish_node_routes() }
     if !INITIALIZED {
         ORIGINAL = NEXT
+        NODES = NEXT_NODES
         LIVE = NEXT
+        commit_queues()
         // Historical commands before the first explicit limits entry
         // must replay against the policy that created this disk.
         use_limits(LIVE.anchor)

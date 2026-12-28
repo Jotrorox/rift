@@ -11,8 +11,13 @@ use presentation
 
 const LOCAL_SLOTS: usize = 64
 const MAILBOX: usize = 1024
-const SLOTS: usize = MAILBOX + 1 + MAX_DEFERRED + presentation.MAX_SCREENS
-const CAPACITY: usize = LOCAL_SLOTS + SLOTS * MAX
+const SLOTS: usize = MAILBOX + 1 + MAX_DEFERRED
+// A session can own one open menu across all plugins. Share the reserved
+// close slots instead of multiplying the entire player limit by MAX.
+const CLOSE_BASE: usize = LOCAL_SLOTS + SLOTS * MAX
+const CAPACITY: usize = CLOSE_BASE + presentation.MAX_SCREENS
+static var CLOSE_USED: usize = 0
+static var CLOSE_SPARE: usize = 0
 enum Status { Free, Pending, Active, Deferring, Deferred, Resolved, Done }
 struct Request {
     state: Status, serial: u64, since: u64, caller: u32, owner: usize, deadline: u32,
@@ -114,7 +119,16 @@ fn acquire(i: usize, who: u32, closing: bool = false) -> Option<usize> {
     let delayed = m.count >= MAILBOX || (who == 0 && m.delayed != 0)
     if delayed && (!closing || m.delayed >= presentation.MAX_SCREENS) { return None }
     var k = first(i) + m.used
-    if m.spare != 0 {
+    if delayed && i != MAX {
+        if CLOSE_SPARE > 0 {
+            k = CLOSE_SPARE - 1
+            CLOSE_SPARE = REQUESTS[k].following
+        } else {
+            if CLOSE_USED == presentation.MAX_SCREENS { return None }
+            k = CLOSE_BASE + CLOSE_USED
+            CLOSE_USED += 1
+        }
+    } else if m.spare != 0 {
         k = m.spare - 1
         m.spare = REQUESTS[k].following
     } else {
@@ -174,6 +188,11 @@ fn release(k: usize) {
     if q.kind == ipc.HTTP as u8 { release_web(k) }
     discard_packet(k)
     q.state = Status.Free
+    if k >= CLOSE_BASE {
+        q.following = CLOSE_SPARE
+        CLOSE_SPARE = k + 1
+        return
+    }
     let m = &mut BOXES[q.owner]
     q.following = m.spare
     m.spare = k + 1

@@ -1,241 +1,187 @@
-// Storage is a proxy service. Candidate workers mutate a private copy
-// until activation. An active worker reads the latest committed version
-// on every call, so a competing increment can be retried without loss.
-use mem
+// SQLite and the server databases commit through the same instance owner.
+// Raft applies individual changes in log order, including increments.
+use bytes
 use cluster
 use component_io as ipc
-use plugin_frames.tx
-use config
-use crypto.sha256
+use kv
+use mem
 use os.clock
 use os.file
-use os.sys
+use plugin_frames.tx
+use script
 use str
-use str.utf8
 
-const STORE_VERSION: u8 = 1
-const RECORDS: usize = 128
-struct CandidateStore { image: ipc.Frame, base: [u8; 32], dirty: bool, active: bool }
-const NO_STORE: CandidateStore = CandidateStore { image: ipc.EMPTY, base: [0; 32], dirty: false, active: false }
-// Only primaries retain uncommitted state between calls. Background
-// operations reload before use. They build the entire replicated entry
-// before yielding, so every worker can reuse one extra scratch image.
-static var STORES: [CandidateStore; MAX + 1] = [NO_STORE; MAX + 1]
-// Only synchronous functions use these scratch frames. Never borrow them
-// across an await or another worker's activation.
-static var SCRATCH: ipc.Frame = ipc.EMPTY
-static var KEYS: [ipc.Reader; RECORDS] = [ipc.Reader { at: 2, bad: false }; RECORDS]
+const MAX_EXACT: i64 = 9007199254740991
 
-fn store_path(i: usize) -> [u8; ..4096] {
-    var name: [u8; ..4096] = []
-    name.extend(&config.BASE_DIR)
-    name.extend(".rift-")
-    name.extend(&LIVE[i % MAX].name)
-    name.extend(".store")
-    name
-}
-
-fn valid_space(value: &[u8]) -> bool { value.len() > 0 && value.len() <= 64 && utf8.valid(value) }
-
-fn read_private(i: usize, f: &mut ipc.Frame) -> bool {
-    f.bad = false
-    f.end = 0
-    if cluster.persistent() {
-        let data = cluster.private_store(&LIVE[i % MAX].name)
-        if data.len() > f.data.len() { return false }
-        for k, b in data { f.data[k] = b }
-        f.end = data.len()
-        return true
-    }
-    let path = store_path(i)
-    let st = match file.lstat(&path) { Ok(st) => st, Err(e) => return e.code == sys.ENOENT }
-    if st.kind != file.Kind.File || st.size < 4 || st.size > 65537 { return false }
-    let stream = match file.open(&path) { Ok(s) => s, Err(_) => return false }
-    f.end = st.size as usize
-    let ok = file.read_exact_at(&stream, &mut f.data[0..f.end], 0).is_ok()
-    file.close(stream).is_ok() && ok
-}
-
-fn inspect_store(f: &ipc.Frame) -> bool {
-    if f.end < 4 || ipc.size(f) + 2 != f.end { return false }
-    var r = ipc.reader()
-    if ipc.byte(f, &mut r) != STORE_VERSION { return false }
-    let count = ipc.byte(f, &mut r) as usize
-    if count > RECORDS { return false }
-    for k in 0..count {
-        KEYS[k] = r
-        let space = ipc.read(f, &mut r)
-        let key = ipc.read(f, &mut r)
-        let value = ipc.read(f, &mut r)
-        if !valid_space(space) || key.len() == 0 || key.len() > 128 || !utf8.valid(key) || value.len() > 4096 { return false }
-        for j in 0..k {
-            var other = KEYS[j]
-            if str.eq(ipc.read(f, &mut other), space) && str.eq(ipc.read(f, &mut other), key) { return false }
+pub fn edit_private(s: &mut kv.Image, owner: &[u8], op: u8, space: &[u8], key: &[u8], arg: &[u8], limits: kv.Quota) -> cluster.Outcome {
+    let (i, found) = kv.lookup(s, space, key)
+    var ack = cluster.APPLIED_WRITE
+    var number: [u8; >..] = []
+    if op == ipc.STORE_DELETE {
+        if !found { return ack }
+        ack.value = 1
+    } else if op == ipc.STORE_INCREMENT {
+        let delta = match str.parse_i64(arg) { Some(v) => v, None => return cluster.REFUSED_WRITE }
+        let current = if found {
+            match str.parse_i64(kv.value(s, i)) {
+                Some(v) => v, None => return cluster.Outcome { status: cluster.WRITE_NON_INTEGER, value: 0 },
+            }
+        } else { 0 }
+        if current < -MAX_EXACT || current > MAX_EXACT || delta < -MAX_EXACT || delta > MAX_EXACT ||
+            current + delta < -MAX_EXACT || current + delta > MAX_EXACT {
+            return cluster.Outcome { status: cluster.WRITE_OVERFLOW, value: 0 }
         }
+        ack.value = current + delta
+        str.push_i64(&mut number, ack.value)
+    } else if op != ipc.STORE_SET { return cluster.REFUSED_WRITE }
+    let edit = if op == ipc.STORE_INCREMENT {
+        kv.edit(s, owner, space, key, &number, false, limits)
+    } else { kv.edit(s, owner, space, key, arg, op == ipc.STORE_DELETE, limits) }
+    match edit {
+        Ok(done) => if done { ack } else { cluster.REFUSED_WRITE },
+        Err(_) => cluster.UNCONFIRMED,
     }
-    ipc.done(f, &r)
 }
 
-// Recovery validates all keyed images, even for plugins absent on this
-// peer. The scratch frame and temporary key index are synchronous only.
-pub fn valid_private_image(name: &[u8], data: &[u8]) -> bool {
-    if !valid_name(name) || data.len() < 4 || data.len() > SCRATCH.data.len() { return false }
-    SCRATCH.bad = false
-    SCRATCH.end = data.len()
-    for k, b in data { SCRATCH.data[k] = b }
-    inspect_store(&SCRATCH)
-}
-
-fn load_private(i: usize) -> bool {
-    let s = &mut STORES[i.min(MAX)]
-    if !read_private(i, &mut s.image) { return false }
-    s.base = sha256.digest_of(&s.image.data[0..s.image.end])
-    s.dirty = false
-    if s.image.end != 0 { return cluster.persistent() || inspect_store(&s.image) }
-    ipc.start(&mut s.image, STORE_VERSION)
-    ipc.put(&mut s.image, 0)
-    ipc.finish(&mut s.image)
-}
-
-fn reset_store(i: usize) -> bool {
-    STORES[i.min(MAX)].active = false
-    load_private(i)
-}
-
-async fn save_private(i: usize) -> u8 {
-    let s = &STORES[i.min(MAX)]
-    let data = &s.image.data[0..s.image.end]
-    if cluster.persistent() {
-        let name = &LIVE[i % MAX].name
-        let header = [cluster.STORE_PRIVATE, 0, name.len() as u8]
-        var entry = mem.empty<u8>()
-        let prepared = mem.try_extend(&mut entry, &header).is_ok() && mem.try_extend(&mut entry, name).is_ok() &&
-            mem.try_extend(&mut entry, &s.base).is_ok() && mem.try_extend(&mut entry, data).is_ok()
-        let status = if prepared { (await cluster.write_data(mem.values(&entry))).status } else { cluster.WRITE_DENIED }
-        let _ = mem.release(entry)
-        return status
+fn mutation_reply(i: usize, op: u8, ack: cluster.Outcome) -> bool {
+    match ack.status {
+        cluster.ACCEPTED_WRITE => {
+            var number: [u8; >..] = []
+            if op == ipc.STORE_INCREMENT { str.push_i64(&mut number, ack.value) }
+            reply(i, true, if op == ipc.STORE_DELETE { ack.value as usize } else { 0 }, &number)
+        }
+        cluster.WRITE_NON_INTEGER => reply(i, false, 0, "not an integer"),
+        cluster.WRITE_OVERFLOW => reply(i, false, 0, "store integer out of range"),
+        cluster.WRITE_DENIED => reply(i, false, 0, "private store quota exceeded or unavailable"),
+        _ => reply(i, false, 0, "cannot confirm private store commit"),
     }
-    if !read_private(i, &mut SCRATCH) { return cluster.WRITE_DENIED }
-    if !str.eq(&sha256.digest_of(&SCRATCH.data[0..SCRATCH.end]), &s.base) { return cluster.WRITE_CONFLICT }
-    if file.write_atomic_mode(&store_path(i), data, 0x180).is_err() { return cluster.WRITE_DENIED }
-    cluster.ACCEPTED_WRITE
 }
 
-async fn commit_store(i: usize) -> u8 {
-    if STORES[i.min(MAX)].active { return cluster.ACCEPTED_WRITE }
-    if STORES[i.min(MAX)].dirty {
-        let status = await save_private(i)
-        if status != cluster.ACCEPTED_WRITE { return status }
+// Read the complete result before yielding. The pipe sends a row count in
+// the reply, followed by (u16 key length, u32 value length, key, value)
+// records. A single 64 KiB value and a complete list both fit this protocol.
+fn read_private(i: usize, s: &kv.Image, op: u8, space: &[u8], key: &[u8], payload: &mut mem.Buffer<u8>) -> bool {
+    let (at, found) = kv.lookup(s, space, key)
+    if op == ipc.STORE_GET {
+        if !found { return result(i, false) }
+        let value = kv.value(s, at)
+        if mem.try_extend(payload, value).is_err() { return reply(i, false, 0, "cannot allocate private store reply") }
+        let _ = result(i, true)
+        ipc.number(tx(i), value.len() as u32)
+        return !tx(i).bad
     }
-    STORES[i.min(MAX)].active = true
-    cluster.ACCEPTED_WRITE
-}
-
-async fn activate_store(i: usize) -> bool { await commit_store(i) == cluster.ACCEPTED_WRITE }
-
-fn list_keys(i: usize, space: &[u8], prefix: &[u8]) -> bool {
-    let f = &STORES[i.min(MAX)].image
-    var r = ipc.reader()
-    let _ = ipc.byte(f, &mut r)
-    let count = ipc.byte(f, &mut r) as usize
     var n: usize = 0
-    for _ in 0..count {
-        let name = ipc.read(f, &mut r)
-        let at = r
-        let key = ipc.read(f, &mut r)
-        let _ = ipc.read(f, &mut r)
-        if !str.eq(name, space) || !str.starts_with(key, prefix) { continue }
-        var k = n
-        while k > 0 {
-            var prev = KEYS[k - 1]
-            if str.cmp(ipc.read(f, &mut prev), key) != str.Ordering.Greater { break }
-            KEYS[k] = KEYS[k - 1]
-            k -= 1
+    // The Wasm canonical ABI holds the result tag and list descriptor
+    // in 12 bytes, followed by two 8-byte descriptors per row. Reject
+    // before sending a partial response the runner cannot lower.
+    let wasm = !LIVE[i % MAX].luajit
+    var lowered: usize = 12
+    for j in at..kv.count(s) {
+        let name = kv.key_at(s, j)
+        if !str.eq(kv.namespace(s, j), space) || !str.starts_with(name, key) { break }
+        let value = kv.value(s, j)
+        lowered += 16 + name.len() + value.len()
+        if wasm && lowered > 64 * 1024 * 1024 {
+            mem.clear(payload)
+            return reply(i, false, 0, "store listing exceeds 64 MiB Wasm I/O limit, use a narrower prefix")
         }
-        KEYS[k] = at
+        var header: [u8; 6] = [0; 6]
+        bytes.set_u16be(&mut header, 0, name.len() as u16)
+        bytes.set_u32be(&mut header, 2, value.len() as u32)
+        if mem.try_extend(payload, &header).is_err() || mem.try_extend(payload, name).is_err() ||
+            mem.try_extend(payload, value).is_err() {
+            mem.clear(payload)
+            return reply(i, false, 0, "cannot allocate private store reply")
+        }
         n += 1
     }
-    let _ = reply(i, true, n, "")
-    for k in 0..n {
-        var at = KEYS[k]
-        ipc.bytes(tx(i), ipc.read(f, &mut at))
-        ipc.bytes(tx(i), ipc.read(f, &mut at))
-    }
-    !tx(i).bad || reply(i, false, 0, "store listing exceeds one reply")
+    reply(i, true, n, "")
 }
 
-// Construct the new image and its response together. Only a successful
-// compare-and-swap publishes either one to an active worker.
-fn private_operation(i: usize, op: u8, space: &[u8], key: &[u8], arg: &[u8]) -> bool {
-    if op == ipc.STORE_LIST { return list_keys(i, space, key) }
-    let s = &mut STORES[i.min(MAX)]
-    let f = &s.image
-    var r = ipc.reader()
-    let _ = ipc.byte(f, &mut r)
-    let count = ipc.byte(f, &mut r) as usize
-    ipc.start(&mut SCRATCH, STORE_VERSION)
-    ipc.put(&mut SCRATCH, 0)
-    var found = false
-    var counter: i64 = 0
-    for _ in 0..count {
-        let stored_space = ipc.read(f, &mut r)
-        let stored_key = ipc.read(f, &mut r)
-        let value = ipc.read(f, &mut r)
-        if str.eq(stored_space, space) && str.eq(stored_key, key) {
-            found = true
-            if op == ipc.STORE_GET { return reply(i, true, 1, value) }
-            if op == ipc.STORE_INCREMENT {
-                counter = match str.parse_i64(value) { Some(v) => v, None => return reply(i, false, 0, "not an integer") }
-            }
-        } else {
-            ipc.bytes(&mut SCRATCH, stored_space)
-            ipc.bytes(&mut SCRATCH, stored_key)
-            ipc.bytes(&mut SCRATCH, value)
-        }
+fn local_edit(i: usize, s: &mut kv.Image, active: bool, op: u8, space: &[u8], key: &[u8], arg: &[u8]) -> cluster.Outcome {
+    let name = &LIVE[i % MAX].name
+    let (at, found) = kv.lookup(s, space, key)
+    var old: [u8; >..] = []
+    if active && found { old.extend(kv.value(s, at)) }
+    let ack = edit_private(s, name, op, space, key, arg, script.plugin_quota(name))
+    if ack.status != cluster.ACCEPTED_WRITE || op == ipc.STORE_DELETE && !found { return ack }
+    if !active {
+        STORES[i].dirty = true
+    } else if !persist_private(name, s) {
+        let restored = kv.change(s, name, space, key, &old, !found, kv.MAXIMUM)
+        assert(restored)
+        kv.seal(s)
+        return cluster.UNCONFIRMED
     }
-    if op == ipc.STORE_GET || op == ipc.STORE_DELETE && !found { return result(i, false) }
-    if !found && count == RECORDS { return reply(i, false, 0, "store full") }
-    var sum: [u8; >..] = []
-    if op == ipc.STORE_INCREMENT {
-        let delta = match str.parse_i64(arg) { Some(v) => v, None => return reply(i, false, 0, "invalid increment") }
-        let next = counter +% delta
-        if (delta > 0 && next < counter) || (delta < 0 && next > counter) { return reply(i, false, 0, "integer overflow") }
-        str.push_i64(&mut sum, next)
-    }
-    if op == ipc.STORE_DELETE {
-        SCRATCH.data[3] = (count - 1) as u8
+    ack
+}
+
+fn private_operation(i: usize, active: bool, op: u8, space: &[u8], key: &[u8], payload: &mut mem.Buffer<u8>) -> bool {
+    let name = &LIVE[i % MAX].name
+    var slot = if active { kv.find(name) } else { candidate(i) }
+    var s = if slot == 0 { kv.empty() } else { kv.take(slot) }
+    if slot == 0 && !kv.initialize(&mut s) { kv.release(s); return false }
+    let ok = if op == ipc.STORE_LIST || op == ipc.STORE_GET {
+        read_private(i, &s, op, space, key, payload)
     } else {
-        SCRATCH.data[3] = if found { count as u8 } else { (count + 1) as u8 }
-        ipc.bytes(&mut SCRATCH, space)
-        ipc.bytes(&mut SCRATCH, key)
-        if op == ipc.STORE_INCREMENT { ipc.bytes(&mut SCRATCH, &sum) } else { ipc.bytes(&mut SCRATCH, arg) }
+        let ack = local_edit(i, &mut s, active, op, space, key, mem.values(payload))
+        mem.clear(payload)
+        if slot == 0 && ack.status == cluster.ACCEPTED_WRITE && kv.count(&s) != 0 { slot = kv.register(name) }
+        mutation_reply(i, op, ack)
     }
-    if !ipc.finish(&mut SCRATCH) { return reply(i, false, 0, "store full") }
-    s.image = SCRATCH
-    s.dirty = true
-    reply(i, true, if op == ipc.STORE_DELETE { 1 } else { 0 }, &sum)
+    if slot != 0 { kv.replace(slot, s) } else { kv.release(s) }
+    ok
 }
 
-async fn store_call(i: usize, r: &mut ipc.Reader, f: &ipc.Frame) -> bool {
-    let op = ipc.byte(f, r)
-    let space = ipc.read(f, r)
-    let key = ipc.read(f, r)
-    let arg = ipc.read(f, r)
-    if !ipc.done(f, r) || op < ipc.STORE_GET || op > ipc.STORE_LIST { return false }
-    if !valid_space(space) || key.len() == 0 && op != ipc.STORE_LIST || key.len() > 128 || !utf8.valid(key) {
-        return reply(i, false, 0, "invalid namespace or key")
-    }
-    if arg.len() > 4096 { return reply(i, false, 0, "store value exceeds 4096 bytes") }
-    if i >= MAX { STORES[i.min(MAX)].active = true }
+// During rolling upgrades retain the old compare-and-swap operation until
+// every voter, learner and witness can apply individual record mutations.
+async fn legacy_edit(owner: &[u8], op: u8, space: &[u8], key: &[u8], arg: &[u8]) -> cluster.Outcome {
     let until = clock.monotonic_us() + 5000000
     loop {
-        if STORES[i.min(MAX)].active && !load_private(i) { return reply(i, false, 0, "cannot read private store") }
-        if !private_operation(i, op, space, key, arg) { return false }
-        if !STORES[i.min(MAX)].active || !STORES[i.min(MAX)].dirty { return true }
-        let status = await save_private(i)
-        if status == cluster.ACCEPTED_WRITE { return true }
-        if status != cluster.WRITE_CONFLICT || clock.monotonic_us() >= until {
-            return reply(i, false, 0, "cannot commit private store")
+        let base = cluster.private_hash(owner)
+        let slot = kv.find(owner)
+        var s = kv.empty()
+        let ok = if slot == 0 { kv.initialize(&mut s) } else {
+            let committed = kv.take(slot)
+            let copied = kv.copy(&committed, &mut s)
+            kv.replace(slot, committed)
+            copied
         }
+        if !ok { kv.release(s); return cluster.REFUSED_WRITE }
+        var ack = edit_private(&mut s, owner, op, space, key, arg, script.plugin_quota(owner))
+        if ack.status == cluster.ACCEPTED_WRITE && (op != ipc.STORE_DELETE || ack.value != 0) {
+            ack.status = await cluster.publish_private(owner, &base, &mut s, false)
+        }
+        kv.release(s)
+        if ack.status != cluster.WRITE_CONFLICT || clock.monotonic_us() >= until { return ack }
     }
+}
+
+async fn store_call(i: usize, f: &ipc.Frame, capture: &mut file.File, payload: &mut mem.Buffer<u8>) -> bool {
+    var r = ipc.Reader { at: 4, bad: false }
+    let op = ipc.byte(f, &mut r)
+    let space = ipc.read(f, &mut r)
+    let key = ipc.read(f, &mut r)
+    let n = ipc.read_number(f, &mut r) as usize
+    if !ipc.done(f, &r) || op < ipc.STORE_GET || op > ipc.STORE_LIST ||
+        (op != ipc.STORE_SET && op != ipc.STORE_INCREMENT && n != 0) ||
+        !await read_payload(capture, payload, n, kv.VALUE) { return false }
+    if i >= MAX && (!available(i % MAX) || JOB_STATE[i] != JobState.Running) {
+        mem.clear(payload)
+        return reply(i, false, 0, "operation requires an active worker")
+    }
+    let owner = &LIVE[i % MAX].name
+    if !kv.valid(owner, space, key, op == ipc.STORE_LIST) {
+        mem.clear(payload)
+        return reply(i, false, 0, "invalid namespace or key")
+    }
+    let active = i >= MAX || STORES[i].active
+    if active && cluster.persistent() && op != ipc.STORE_GET && op != ipc.STORE_LIST {
+        let ack = if cluster.external_payloads() {
+            await cluster.edit_private(owner, op, space, key, mem.values(payload), script.plugin_quota(owner))
+        } else { await legacy_edit(owner, op, space, key, mem.values(payload)) }
+        mem.clear(payload)
+        return mutation_reply(i, op, ack)
+    }
+    private_operation(i, active, op, space, key, payload)
 }

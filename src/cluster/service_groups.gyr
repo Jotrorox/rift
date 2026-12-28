@@ -11,10 +11,39 @@ use raft
 fn service_witness(id: usize) -> bool { raft.has(NEXT.witnesses, id) }
 
 fn service_peer(name: &[u8]) -> Option<usize> {
-    for j in 0..NEXT.members.len() {
+    if name.len() == 0 { return None }
+    if equal_bytes(name, &NEXT.name) || equal_bytes(name, &NEXT_NODES.name) { return None }
+    for j, host in NEXT_NODES.hosts {
+        if equal_bytes(name, &host.name) { return Some(bus.PEERS + j) }
+    }
+    for j, controller in NEXT_NODES.controllers {
+        if equal_bytes(name, &controller.name) { return Some(j) }
+    }
+    var j = NEXT.members.len()
+    while j != 0 {
+        j -= 1
         if equal_bytes(name, &NEXT.members[j].name) && !service_witness(NEXT.members[j].id) { return Some(j) }
     }
     None
+}
+
+// Host-local service policy is keyed by name. Move subscriptions and
+// controller grants to the new route, never its leases or demand data.
+fn replace_service_route(old: usize, new: usize) {
+    services_lost(old)
+    REQUESTED[new].targets = REQUESTED[old].targets
+    REQUESTED[old].targets.clear()
+    managed.note_owner(new, &LIVE.members[new].name)
+    for i in 0..config.NBACKENDS {
+        if LIVE.services.roles[i] == (old + 1) as u16 {
+            LIVE.services.roles[i] = (new + 1) as u16
+            managed.delegate(i, new, LIVE.services.wait_ms)
+        }
+        let prior = LIVE.services.controllers[i]
+        if raft.has(prior, old + 1) {
+            LIVE.services.controllers[i] = raft.add(raft.remove(prior, old + 1), new + 1)
+        }
+    }
 }
 
 fn read_controllers(m: &mut lua.VM, t: HostValue, base: usize) -> Result<bool, lua.Error> {
@@ -35,6 +64,7 @@ fn read_controllers(m: &mut lua.VM, t: HostValue, base: usize) -> Result<bool, l
             Some(p) => p,
             None => return Ok(bad("group controller must be a configured remote peer")),
         }
+        if peer >= bus.PEERS { return Ok(bad("a game host cannot be a controller")) }
         let current = NEXT.services.controllers[base]
         if raft.has(current, peer + 1) { return Ok(bad("duplicate group controller")) }
         NEXT.services.controllers[base] = raft.add(current, peer + 1)
@@ -49,18 +79,29 @@ fn read_group_exports(m: &mut lua.VM, services: HostValue) -> Result<bool, lua.E
         let owner = managed.candidate_owner(i)
         if owner.len() == 0 { continue }
         if managed.candidate_launch(i) { local[managed.candidate_group_base(i)] = true }
-        for k in 0..managed.candidate_hosts(i) {
+        var agents: usize = 0
+        let n = managed.candidate_hosts(i)
+        for k in 0..n {
             let who = managed.candidate_host(i, k)
-            if !equal_bytes(who, &NEXT.name) && service_peer(who).is_none() {
-                return Ok(bad("every game host must name a configured cluster peer"))
+            if equal_bytes(who, &NEXT.name) || equal_bytes(who, &NEXT_NODES.name) {
+                if NEXT_NODES.agent { agents += 1 }
+                continue
             }
+            let peer = match service_peer(who) {
+                Some(p) => p,
+                None => return Ok(bad("every game host must name a configured cluster peer or node")),
+            }
+            if peer >= bus.PEERS { agents += 1 }
+        }
+        if agents != 0 && (agents != n || !managed.candidate_group_slot(i)) {
+            return Ok(bad("put a group on agents or on cluster peers, and use services.owners for a named node game"))
         }
         if !managed.candidate_export(i) {
             let peer = match service_peer(owner) {
                 Some(p) => p,
                 None => return Ok(bad("every service group host must name a configured cluster peer")),
             }
-            NEXT.services.roles[i] = (peer + 1) as u8
+            NEXT.services.roles[i] = (peer + 1) as u16
         }
     }
     let groups = lua.get_field(m, services, "groups")?
@@ -83,5 +124,5 @@ fn read_group_exports(m: &mut lua.VM, services: HostValue) -> Result<bool, lua.E
 }
 
 fn controlled_by(i: usize, peer: usize) -> bool {
-    peer < LIVE.members.len() && raft.has(LIVE.services.controllers[managed.group_base(i)], peer + 1)
+    peer < LIVE.members.len() + NODES.controllers.len() && raft.has(LIVE.services.controllers[managed.group_base(i)], peer + 1)
 }

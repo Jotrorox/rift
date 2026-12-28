@@ -30,6 +30,9 @@ def source(allow=None, large=False):
     }
     if large:
         groups["member"]["permissions"].update({f"large.node.{i}": True for i in range(1000)})
+        # A single large node can span two component frames.
+        groups["member"]["permissions"]["large.context"] = {
+            "value": True, "contexts": {f"rift:key{i}": "x" * 256 for i in range(256)}}
     return "return " + lua({
         "authentication": {"allow_offline_hooks": True},
         "listeners": {"main": "127.0.0.1:0"},
@@ -136,19 +139,18 @@ def exercise(binary, guest, root):
         assert len(image) > 65535
         total = sum(i * b for i, b in enumerate(image, 1)) & 0xFFFFFFFF
         assert run(admin, "directory") == f"bytes {len(image)} sum {total}"
-    # 1023 maximal names plus default and their length prefixes exceed
-    # the 65535-byte IPC frame even though all are valid memberships.
+    # 2047 maximal names plus default require three membership pages.
     settings = source(READS + WRITES).removeprefix("return ")
     path.write_text("local config = " + settings + """
 local groups, parents = {}, {}
-for i = 1, 1023 do
+for i = 1, 2047 do
     local name = string.rep('x', 60) .. string.format('%%04d', i)
     groups[name], parents[i] = {}, name
 end
 config.permissions = {groups=groups, users={["%s"]={inherits=parents}}}
 return config
 """ % UUID)
-    expected = f"groups 1024 bytes {1023 * 64 + len('default')}"
+    expected = f"groups 2048 bytes {2047 * 64 + len('default')}"
     with proxy(binary, path) as admin:
         assert run(admin, "membership-size") == expected
     if binary.with_name("rift-luajit" + binary.suffix).is_file() or os.getenv("RIFT_LUAJIT"):

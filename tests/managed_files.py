@@ -230,6 +230,72 @@ def remote(nodes, first, lobby):
     print("ok concurrent remote files, slot 255 authorization, save, restore, forget and offline controller copies")
 
 
+def s3_recovery(nodes, first, lobby):
+    """The owner and controller retain only S3 copies in independent prefixes."""
+    from managed_fleet import disconnected, launch, moved, ready
+    from managed_groups import configs, wait_for_slots
+    from managed_peers import online, state, until
+    from s3_gyr import ACCESS, BUCKET, Bucket, PREFIX, REGION, SECRET, TOKEN
+    import threading
+
+    controller, owner, destination = nodes
+    sources = configs(nodes, first, lobby, shared=True)
+    with Bucket() as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            for node in nodes:
+                node.env.update(RIFT_BACKUP_ACCESS_KEY=ACCESS, RIFT_BACKUP_SECRET_KEY=SECRET, TEST_SESSION=TOKEN)
+                pooled = "true" if node is owner else "false"
+                backup = f"""backups={{directory='backups-{node.name}',interval_ms=0,repository='s3',
+                    deduplicate={pooled},s3={{bucket='{BUCKET}',region='{REGION}',prefix='{PREFIX}{node.name}/',
+                    session_token_env='TEST_SESSION',endpoint='http://127.0.0.1:{server.server_port}'}}}},"""
+                node.start(sources[node].replace("return {", "return {" + backup, 1))
+            ready(nodes)
+            wait_for_slots(controller, "inactive")
+            launch(controller, "bravo", "arena")
+            content = os.urandom(524288 + 341)
+            world = owner.root / "bravo/arena/level.dat"
+            owner.command("stop arena")
+            state(owner, "stopped", "arena")
+            world.write_bytes(content)
+            if os.name == "posix":
+                world.chmod(0o750)
+            stamp = 1680012345123456000
+            os.utime(world, ns=(stamp, stamp))
+            expected_mtime = world.stat().st_mtime_ns
+            controller.command("backup arena")
+            status = until(lambda: controller.command("backups arena --from-here")["servers"][0],
+                           lambda row: row["job"] == "idle" and (row["snapshots"] or row["last_error"]), timeout=30)
+            assert not status["last_error"] and status["snapshots"], status
+            assert status["repository"] == "s3" and not status["deduplicate"]
+            digest = sha256(content).hexdigest()
+            for peer, prefix in ((owner, "bravo/objects/"), (controller, "alpha/objects/arena/")):
+                assert server.objects[PREFIX + prefix + digest[:2] + "/" + digest] == content
+                directory = peer.root / f"backups-{peer.name}"
+                assert not list(directory.rglob("*.rfb")) and not list(directory.rglob(digest))
+            owner.stop()
+            disconnected(controller, "bravo")
+            online(controller, "unreachable", "arena")
+            for key in list(server.objects):
+                if key.startswith(PREFIX + "bravo/"):
+                    del server.objects[key]
+            controller.command("restore arena latest --from-here --node charlie")
+            moved(controller, "arena", "charlie")
+            assert online(controller, "sleeping", "arena")["owner"] == "charlie"
+            restored = destination.root / "charlie/arena/level.dat"
+            assert restored.read_bytes() == content
+            if os.name == "posix":
+                assert restored.stat().st_mode & 0o777 == 0o750
+                assert restored.stat().st_mtime_ns == expected_mtime
+        finally:
+            server.shutdown()
+            worker.join()
+            if server.errors:
+                raise server.errors[0]
+    print("ok S3-only independent controller copy, multi-part peer reads and recovery without the owner")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=Path("./rift"))
@@ -241,6 +307,7 @@ def main():
     if args.quic:
         from managed_groups import run
         run(binary, remote, names=("zulu", "bravo", "charlie"))
+        run(binary, s3_recovery)
 
 
 if __name__ == "__main__":

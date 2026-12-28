@@ -91,35 +91,51 @@ fn option_value(values: &mut [Text; ..MAX_EXPANSION], key: &[u8], v: json.Value)
 
 // LuckPerms means any value per key. Form the product across keys so
 // Rift's all-pairs subset test preserves that meaning exactly.
-fn expand_contexts(v: json.Value) -> bool {
+struct Alternative { key: Name, value: Text, stride: usize, width: usize }
+
+fn expand_contexts(v: json.Value, all_values: bool) -> bool {
     SCRATCH.contexts.clear()
-    SCRATCH.contexts.push(GLOBAL)
-    if !json.exists(v) { return true }
+    if !json.exists(v) { SCRATCH.contexts.push(GLOBAL); return !all_values }
     if !json.is_object(v) { return false }
+    var options: [Alternative; >..] = []
+    var combinations: usize = 1
     var it = json.iter(v)
     while let Some(item) = json.next(&mut it) {
         let key = match json_text(json.key(item)) { Some(k) => k, None => return false }
+        if !context_key(&key) { return false }
         var values: [Text; ..MAX_EXPANSION] = []
         if json.is_array(item) {
             if json.len(item) == 0 { return false }
-            var options = json.iter(item)
-            while let Some(opt) = json.next(&mut options) {
+            var parts = json.iter(item)
+            while let Some(opt) = json.next(&mut parts) {
                 if !option_value(&mut values, &key, opt) { return false }
             }
         } else if !option_value(&mut values, &key, item) { return false }
         if values.len() == 0 { continue }
-        if values.len() * SCRATCH.contexts.len() > MAX_EXPANSION { return false }
-        var next: [Context; ..MAX_EXPANSION] = []
-        for i in 0..SCRATCH.contexts.len() {
-            for j in 0..values.len() {
-                let value = &values[j]
-                var c = SCRATCH.contexts[i]
-                let service = str.eq_ignore_case(&key, "server") && !json.has(v, "group") && str.eq_ignore_case(&service_group(value), value)
-                if service { if !add_context(&mut c, "group", value) { return false } } else if !add_context(&mut c, &key, value) { return false }
-                next.push(c)
-            }
+        let width = if all_values { 1 } else { values.len() }
+        if width * combinations > MAX_EXPANSION || options.len() + values.len() > MAX_EXPANSION + MAX_PAIRS { return false }
+        combinations *= width
+        for j in 0..values.len() {
+            let value = &values[j]
+            let service = !all_values && str.eq_ignore_case(&key, "server") && !json.has(v, "group") && str.eq_ignore_case(&service_group(value), value)
+            let label = if service { normalized("group") } else { normalized(&key) }
+            options.push(Alternative { key: label, value: values[j], stride: combinations, width: width })
         }
-        SCRATCH.contexts = next
+    }
+    // Materialize each combination once. Alternatives for the last key
+    // change fastest, matching the original expansion order.
+    if options.len() > 0 { reset_payload(IMPORT_POOL) }
+    for i in 0..combinations {
+        var c = GLOBAL
+        var at: usize = 0
+        while at < options.len() {
+            let width = options[at].width
+            let choice = &options[at + (i / (combinations / options[at].stride)) % width]
+            if !add_context(&mut c, &choice.key, &choice.value) { return false }
+            at += width
+        }
+        if !retain_blob(IMPORT_POOL, &mut c.data) { return false }
+        SCRATCH.contexts.push(c)
     }
     true
 }
@@ -168,12 +184,12 @@ fn dot_at(text: &[u8]) -> usize {
     text.len()
 }
 
-fn unescape(raw: &[u8]) -> Option<Text> {
-    var value: Text = []
+fn unescape(raw: &[u8]) -> Option<MetaValue> {
+    var value: MetaValue = []
     var i: usize = 0
     while i < raw.len() {
         if raw[i] == b'\\' && i + 1 < raw.len() && (raw[i + 1] == b'.' || raw[i + 1] == b'\\') { i += 1 }
-        if value.len() == MAX_TEXT { return None }
+        if value.len() == MAX_META { return None }
         value.push(raw[i])
         i += 1
     }
@@ -182,12 +198,13 @@ fn unescape(raw: &[u8]) -> Option<Text> {
 
 fn append_import(s: &mut State, n: Node, report: &mut Imported) -> bool {
     for i in 0..SCRATCH.contexts.len() {
-        let imported = Node { ctx: SCRATCH.contexts[i], ..n }
+        var imported = Node { ctx: SCRATCH.contexts[i], ..n }
+        if !retain_node(s, &mut imported) { return false }
         let bucket = slot_bucket(s, &imported, imported.owner)
         if SLOTS[bucket] == 0 {
             if s.nodes.len() == NODES { return false }
             s.nodes.push(imported)
-            SLOTS[bucket] = s.nodes.len() as u16
+            SLOTS[bucket] = s.nodes.len() as u32
         } else {
             let at = SLOTS[bucket] as usize - 1
             if s.nodes[at].source == CONFIG { return false }
@@ -199,12 +216,12 @@ fn append_import(s: &mut State, n: Node, report: &mut Imported) -> bool {
 }
 
 fn import_node(s: &mut State, owner: usize, subject: &[u8], v: json.Value, at: u64, report: &mut Imported) -> bool {
-    if !json_fields(v, "type key value expiry context", true) { return false }
+    if !json_fields(v, "type key value expiry context riftContextMode", true) { return false }
     let node_type = json.get(v, "type")
     if json.exists(node_type) && !json.is_null(node_type) && !json.is_string(node_type) { return false }
-    var raw: [u8; 1100] = [0; 1100]
+    var raw: [u8; 2600] = [0; 2600]
     let key = match json.text(json.get(v, "key"), &mut raw) { Some(k) => k, None => return false }
-    if key.len() > 1100 || key.len() == 0 { return false }
+    if key.len() > 2600 || key.len() == 0 { return false }
     var n = node(owner, PERM, IMPORT)
     if json.has(v, "value") {
         n.allow = match json.as_bool(json.get(v, "value")) { Some(b) => b, None => return false }
@@ -214,7 +231,9 @@ fn import_node(s: &mut State, owner: usize, subject: &[u8], v: json.Value, at: u
     if has_expiry {
         n.exp = match json.as_u64(expiry) { Some(e) => e, None => return false }
     }
-    if !expand_contexts(json.get(v, "context")) { return false }
+    let mode = v.get("riftContextMode")
+    if mode.exists() && !json.eq(mode, "all") { return false }
+    if !expand_contexts(json.get(v, "context"), mode.exists()) { return false }
     // Validate the export structure even when the subject cannot be bound.
     if owner == NO { return true }
     if has_expiry && n.exp <= at {
@@ -233,7 +252,7 @@ fn import_node(s: &mut State, owner: usize, subject: &[u8], v: json.Value, at: u
         if str.eq_ignore_case(kind, "group") {
             if !valid_name(rest) { return false }
             n.kind = PARENT
-            n.key = lower_text(rest)
+            if !set_key(&mut n, rest) { return false }
             return append_import(s, n, report)
         }
         if str.eq_ignore_case(kind, "weight") || str.eq_ignore_case(kind, "displayname") {
@@ -247,9 +266,7 @@ fn import_node(s: &mut State, owner: usize, subject: &[u8], v: json.Value, at: u
             if str.eq_ignore_case(kind, "weight") {
                 s.groups[owner].weight = match str.parse_i32(rest) { Some(w) => w, None => return false }
             } else {
-                if rest.len() > MAX_TEXT { return false }
-                s.groups[owner].display = []
-                s.groups[owner].display.extend(rest)
+                if !set_display(s, owner, rest) { return false }
             }
             s.groups[owner].source = IMPORT
             report.nodes += 1
@@ -260,22 +277,23 @@ fn import_node(s: &mut State, owner: usize, subject: &[u8], v: json.Value, at: u
             let dot = dot_at(rest)
             if dot == rest.len() { return false }
             let id = &rest[0..dot]
-            n.text = match unescape(&rest[dot + 1..rest.len()]) { Some(t) => t, None => return false }
+            let value = match unescape(&rest[dot + 1..rest.len()]) { Some(t) => t, None => return false }
             if str.eq_ignore_case(kind, "meta") {
                 n.kind = META
                 let field = match unescape(id) { Some(t) => t, None => return false }
                 if !key_valid(META, &field) { return false }
-                n.key = lower_text(&field)
+                if !set_key(&mut n, &field) { return false }
             } else {
                 n.kind = if str.eq_ignore_case(kind, "prefix") { PREFIX } else { SUFFIX }
                 n.priority = match str.parse_i32(id) { Some(p) => p, None => return false }
             }
+            if !set_text(&mut n, &value) { return false }
             return append_import(s, n, report)
         }
     }
     if !expand_keys(key) { return false }
     for i in 0..SCRATCH.patterns.len() {
-        n.key = lower_text(&SCRATCH.patterns[i])
+        if !set_key(&mut n, &SCRATCH.patterns[i]) { return false }
         if !append_import(s, n, report) { return false }
     }
     true
@@ -424,34 +442,43 @@ fn lp_escape(out: &mut [u8; >..], s: &[u8]) {
 }
 
 fn lp_key(out: &mut [u8; >..], n: &Node) {
-    if n.kind == PERM { out.extend(&n.key); return }
-    if n.kind == PARENT { out.extend("group."); out.extend(&n.key); return }
+    if n.kind == PERM { out.extend(&blob_text(n.key)); return }
+    if n.kind == PARENT { out.extend("group."); out.extend(&blob_text(n.key)); return }
     out.extend(kind_name(n.kind))
     out.push(b'.')
-    if n.kind == META { lp_escape(out, &n.key) } else { str.push_i32(out, n.priority) }
+    if n.kind == META { lp_escape(out, &blob_text(n.key)) } else { str.push_i32(out, n.priority) }
     out.push(b'.')
-    lp_escape(out, &n.text)
+    lp_escape(out, &node_text(n))
 }
 
-fn lp_contexts(out: &mut [u8; >..], ctx: &Context) -> bool {
+const LP_WARNING: &[u8] = "Rift requires every value of a context key. Native LuckPerms accepts any value and can broaden access."
+struct Export { strict: bool, multi: usize }
+
+fn lp_contexts(out: &mut [u8; >..], ctx: &Context, options: &mut Export) -> bool {
     if ctx.count == 0 { return true }
-    var it = str.fields(&ctx.text)
+    var text: [u8; >..] = []
+    load_bytes(ctx.data, &mut text)
+    var it = str.lines(&text)
     var mapped = GLOBAL
-    let has_server = str.starts_with(&ctx.text, "server=") || str.contains(&ctx.text, " server=")
+    var multi = false
+    let has_server = str.starts_with(&text, "server=") || str.contains(&text, "\nserver=")
     while let Some(p) = str.next(&mut it) {
         let (key, value) = str.split_once(p, b'=').unwrap()
-        // LuckPerms would read this as an OR, potentially turning a
-        // restricted grant into a more permissive one. Refuse conversion.
-        if str.starts_with(str.rest(&it), &p[0..key.len() + 1]) { return false }
-        let rename = equal(key, "group") && !has_server
+        if str.starts_with(str.rest(&it), &p[0..key.len() + 1]) { multi = true }
+        let rename = equal(key, "group") && !has_server && !equal(value, "global") && str.eq_ignore_case(&service_group(value), value)
         if rename { if !add_context(&mut mapped, "server", value) { return false } } else if !add_context(&mut mapped, key, value) { return false }
     }
     out.extend(",\"context\":")
-    write_contexts(out, &mapped)
+    if multi { write_contexts(out, ctx) } else { write_contexts(out, &mapped) }
+    if multi {
+        if options.strict { return false }
+        options.multi += 1
+        out.extend(",\"riftContextMode\":\"all\"")
+    }
     true
 }
 
-fn lp_nodes(s: &State, owner: usize, out: &mut [u8; >..]) -> bool {
+fn lp_nodes(s: &State, owner: usize, out: &mut [u8; >..], options: &mut Export) -> bool {
     out.extend("\"nodes\":[")
     var comma = false
     if owner < GROUPS {
@@ -460,12 +487,12 @@ fn lp_nodes(s: &State, owner: usize, out: &mut [u8; >..]) -> bool {
             fmt.push(out, "{{\"type\":\"weight\",\"key\":\"weight.{}\",\"value\":true}}", g.weight)
             comma = true
         }
-        if g.display.len() != 0 {
+        if g.display.size != 0 {
             if comma { out.push(b',') }
             out.extend("{\"type\":\"display_name\",\"key\":")
             var key: [u8; ..268] = []
             key.extend("displayname.")
-            key.extend(&g.display)
+            key.extend(&blob_text(g.display))
             quote(out, &key)
             out.extend(",\"value\":true}")
             comma = true
@@ -489,20 +516,20 @@ fn lp_nodes(s: &State, owner: usize, out: &mut [u8; >..]) -> bool {
             out.extend(",\"expiry\":")
             str.push_u64(out, n.exp)
         }
-        if !lp_contexts(out, &n.ctx) { return false }
+        if !lp_contexts(out, &n.ctx, options) { return false }
         out.push(b'}')
     }
     out.extend("]}")
     true
 }
 
-fn lp_document(s: &State, out: &mut [u8; >..]) -> Option<usize> {
+fn lp_document(s: &State, out: &mut [u8; >..], options: &mut Export) -> Option<usize> {
     out.extend("{\"groups\":{")
     for i in 0..s.groups.len() {
         if i != 0 { out.push(b',') }
         quote(out, &s.groups[i].name)
         out.extend(":{")
-        if !lp_nodes(s, i, out) { return None }
+        if !lp_nodes(s, i, out, options) { return None }
     }
     out.extend("},\"users\":{")
     var skipped: usize = 0
@@ -529,7 +556,7 @@ fn lp_document(s: &State, out: &mut [u8; >..]) -> Option<usize> {
             quote(out, &u.primary)
             out.push(b',')
         }
-        if !lp_nodes(s, GROUPS + i, out) { return None }
+        if !lp_nodes(s, GROUPS + i, out, options) { return None }
     }
     out.extend("},\"tracks\":{")
     for i in 0..s.tracks.len() {
@@ -539,7 +566,9 @@ fn lp_document(s: &State, out: &mut [u8; >..]) -> Option<usize> {
         track_json(&s.tracks[i], out)
         out.push(b'}')
     }
-    out.extend("}}\n")
+    out.push(b'}')
+    if options.multi > 0 { out.extend(",\"riftWarning\":"); quote(out, LP_WARNING) }
+    out.extend("}\n")
     Some(skipped)
 }
 
@@ -555,14 +584,16 @@ fn exclusive_file(path: &[u8], data: &[u8]) -> bool {
 }
 
 fn export_file(a: &Args, out: &mut [u8; >..]) -> bool {
-    if a.spans.len() != 2 { return fail(out, reason(Issue.Syntax)) }
+    let strict = a.spans.len() == 3 && is(a, 2, "--strict")
+    if a.spans.len() != 2 && !strict { return fail(out, reason(Issue.Syntax)) }
     let name = arg(a, 1)
     let path = match exchange_path(name) {
         Some(p) => p,
         None => return fail(out, "Use a new .json or .json.gz filename beside the configuration."),
     }
     var data: [u8; >..] = []
-    let missing = match lp_document(current(), &mut data) {
+    var options = Export { strict: strict, multi: 0 }
+    let missing = match lp_document(current(), &mut data, &mut options) {
         Some(n) => n,
         None => return fail(out, "LuckPerms cannot represent a context requiring several values of one key."),
     }
@@ -575,12 +606,14 @@ fn export_file(a: &Args, out: &mut [u8; >..]) -> bool {
     if !ok { return fail(out, "Cannot write permission export. Existing files are never overwritten.") }
     fmt.push(out, "Exported permissions to {}.", name)
     if missing != 0 { fmt.push(out, " Skipped {} users without UUIDs.", missing) }
+    if options.multi > 0 { fmt.push(out, " Warning for {} nodes. {}", options.multi, LP_WARNING) }
     true
 }
 
-fn download(gzip: bool, out: &mut [u8; >..]) -> u16 {
+fn download(gzip: bool, strict: bool, out: &mut [u8; >..]) -> u16 {
     var data: [u8; >..] = []
-    if lp_document(current(), &mut data).is_none() {
+    var options = Export { strict: strict, multi: 0 }
+    if lp_document(current(), &mut data, &mut options).is_none() {
         out.extend("LuckPerms cannot represent a context requiring several values of one key.")
         return 409
     }
@@ -592,7 +625,7 @@ fn download(gzip: bool, out: &mut [u8; >..]) -> u16 {
 fn upload(raw: &[u8], replace: bool, actor: &[u8], out: &mut [u8; >..]) -> u16 {
     if raw.len() > IMPORT_UPLOAD_LIMIT { return 413 }
     let s = &mut STATES[1 - LIVE]
-    copy_state(s, current())
+    if !copy_state(s, current()) { return 507 }
     var report = import_report()
     let status = import_bytes(s, raw, replace, &mut report)
     if status != 200 { IMPORT_FAILURES +%= 1; out.extend(report.error); return status }

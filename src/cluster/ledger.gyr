@@ -1,6 +1,6 @@
 // The one-based Raft ID is also the permanent connection ID prefix.
-// A retired address may be used again. The old name and ID remain fenced
-// by a permanent tombstone in the routing table.
+// A retired address and name may be reused by an explicit replacement.
+// The old ID remains fenced by a permanent tombstone in the routing table.
 use bus
 use bytes
 use raft
@@ -17,12 +17,20 @@ fn write_peer(out: &mut [u8; ..CHANGE], name: &[u8], address: &[u8], observer: b
 // A joining member may have supplied routes for additions it has not
 // applied yet. Check those hints against the committed allocation. An
 // omitted address is allowed only for a tombstone (checked after replay).
-fn read_allocation(r: &mut bytes.Reader, id: usize) -> Result<(), bytes.Error> {
+fn read_allocation(r: &mut bytes.Reader, id: usize, mask: raft.Members, replacing: usize, snapshot: bool) -> Result<(), bytes.Error> {
     let kind = r.read_u8()?
     let name = bus.read_string(r)?
     let address = bus.read_string(r)?
     if kind > 1 || !bus.valid_name(name) || address.len() == 0 || address.len() > 255 ||
         str.find(address, 0).is_some() || id <= LIVE.founders || id > SLOTS { return Err(bytes.Error.Tag) }
+    // Validate the actual prefix, independent of any later routes in a
+    // joining member's hints. A replacement must preserve the role and
+    // the committed endpoint. Founder routes are host-local seed hints.
+    var previous: usize = 0
+    for prior in 1..id { if equal_bytes(name, label(prior)) { previous = prior } }
+    if previous != 0 && (!feature(REPLACE_FEATURE) || !raft.has(mask, previous) ||
+        (!snapshot && previous != replacing) || witness(previous) != (kind == 1) ||
+        (previous > LIVE.founders && !equal_bytes(address_for(previous), address))) { return Err(bytes.Error.Tag) }
     if id == LIVE.id {
         if !equal_bytes(&LIVE.name, name) || witness(id) != (kind == 1) ||
             (IMAGE.advertised.len() != 0 && !equal_bytes(&IMAGE.advertised, address)) { return Err(bytes.Error.Tag) }
@@ -37,12 +45,13 @@ fn read_allocation(r: &mut bytes.Reader, id: usize) -> Result<(), bytes.Error> {
             (p.address.len() != 0 && !equal_bytes(&p.address, address)) { return Err(bytes.Error.Tag) }
         if p.address.len() == 0 { p.address.extend(address) }
     } else {
-        if i != LIVE.members.len() || slot_id(name) != 0 { return Err(bytes.Error.Tag) }
+        if i != LIVE.members.len() { return Err(bytes.Error.Tag) }
         var p = Peer { id: id, name: [], address: [] }
         p.name.extend(name)
         p.address.extend(address)
         LIVE.members.push(p)
         if kind == 1 { WITNESSES = raft.add(WITNESSES, id) }
+        if previous != 0 && previous != LIVE.id { replace_service_route(route_index(previous), i) }
     }
     Ok(())
 }
@@ -59,10 +68,11 @@ fn apply_membership(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
         if !allocated(id) || voter(id) || raft.has(LEAVING, id) { return Err(bytes.Error.Tag) }
         peer_event("peer_removed", id, 0)
         RETIRED = raft.add(RETIRED, id)
+        retire_private_upload(id)
         if coordinated() { begin_owner(id, 0) }
     } else if operation != ALLOCATE || id != next { return Err(bytes.Error.Tag) }
     if operation != REMOVE {
-        read_allocation(r, next)?
+        read_allocation(r, next, RETIRED, if operation == REPLACE { id } else { 0 }, false)?
         if operation == REPLACE && witness(id) != witness(next) { return Err(bytes.Error.Tag) }
         ALLOCATED = next
         peer_event("peer_added", next, next as u64)
@@ -92,7 +102,7 @@ fn restore_membership(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
     // never reappear, even if a later proxy advertises the same address.
     if high < ALLOCATED || high > SLOTS || !raft.subset(mask, raft.prefix(high)) ||
         !raft.subset(RETIRED, mask) { return Err(bytes.Error.Tag) }
-    for id in LIVE.founders + 1..high + 1 { read_allocation(r, id)? }
+    for id in LIVE.founders + 1..high + 1 { read_allocation(r, id, mask, 0, true)? }
     ALLOCATED = high
     RETIRED = mask
     if !valid_omissions() { return Err(bytes.Error.Tag) }

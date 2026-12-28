@@ -1,10 +1,12 @@
 // Completion requests originate on the client. A command may be visible
 // in the tree before the player has permission to use its arguments.
 use cluster
+use component_io as ipc
 use config
 use control
 use link
 use managed
+use mem
 use permissions
 use players
 use policy
@@ -14,7 +16,7 @@ use str
 use str.utf8
 use wire
 
-const MAX_COMPLETIONS: i32 = 100
+static NO_CHOICES: config.Suggestions = config.NO_SUGGESTIONS
 
 fn units(text: &[u8]) -> i32 {
     var length: i32 = 0
@@ -38,7 +40,7 @@ fn completion(out: &mut [u8; >..], name: &[u8]) {
 
 // A service group's rules apply to all its instances. Sessions and tab
 // completion use this same decision, including for the initial attachment.
-pub fn allowed(slot: usize, to: usize, forced: bool = false) -> bool {
+pub fn allowed(slot: usize, to: usize, forced: bool = false, member: bool = false) -> bool {
     if slot >= players.limit() || !control.available(to) { return false }
     let viewer = &players.SLOTS[slot]
     if !viewer.active { return false }
@@ -47,7 +49,10 @@ pub fn allowed(slot: usize, to: usize, forced: bool = false) -> bool {
     if forced { return true }
     var current: [u8; ..32] = []
     if viewer.backend < config.NBACKENDS { current = config.instance_label(viewer.backend) }
-    permissions.allowed(&viewer.name, config.instance(to), &current)
+    if !member && to == base && managed.group_slot(base) {
+        return permissions.allowed(&viewer.name, &config.BACKENDS[base].name, &current)
+    }
+    permissions.allowed(&viewer.name, &managed.addressable(to), &current)
 }
 
 // /server <destination> <player> has an independent permission, even
@@ -61,47 +66,63 @@ pub fn server_command(slot: usize, others: bool) -> bool {
     policy.CURRENT.server_permission.len() == 0 || permissions.has(&p.name, &policy.CURRENT.server_permission, current)
 }
 
+// Keep the first page in case-insensitive name order without allocating
+// a copy of the complete cluster player directory.
+fn insert_name(names: &mut [[u8; ..32]; ..ipc.MATCHES], word: &[u8]) {
+    let n = names.len()
+    if n == ipc.MATCHES && !config.word_before(word, &names[n - 1]) { return }
+    var low: usize = 0
+    var high = n
+    while low < high {
+        let mid = (low + high) / 2
+        if config.word_before(&names[mid], word) { low = mid + 1 } else { high = mid }
+    }
+    if low < n && str.eq(&names[low], word) { return }
+    if n < ipc.MATCHES { names.push([]) }
+    var i = names.len() - 1
+    while i > low { names[i] = names[i - 1]; i -= 1 }
+    names[low].clear()
+    names[low].extend(word)
+}
+
 fn places(out: &mut [u8; >..], slot: usize, prefix: &[u8], queue: bool, all: bool) -> i32 {
-    var count: i32 = 0
-    if queue && matches("leave", prefix) { completion(out, "leave"); count += 1 }
+    var names: [[u8; ..32]; ..ipc.MATCHES] = []
+    if queue && matches("leave", prefix) { insert_name(&mut names, "leave") }
     for i in 0..config.NBACKENDS {
         if !config.present(i) { continue }
-        let name = config.instance(i)
+        let name = managed.addressable(i)
         let group = managed.group_name(i)
-        if group.len() > 0 && managed.group_base(i) == i && !config.equal(name, &group) &&
+        if group.len() > 0 && managed.group_base(i) == i &&
             matches(&group, prefix) && !(queue && str.eq_ignore_case(&group, "leave")) &&
             (all || allowed(slot, i) && managed.routable(i)) {
-            completion(out, &group)
-            count += 1
+            insert_name(&mut names, &group)
         }
-        if !matches(name, prefix) || (queue && str.eq_ignore_case(name, "leave")) { continue }
-        if !all && (i == players.SLOTS[slot].backend && !managed.group_alias(i, name) ||
-            !allowed(slot, i) || !managed.routable(i, managed.requested_id(i, name))) { continue }
-        completion(out, name)
-        count += 1
+        if group.len() > 0 && (!managed.slot_active(i) || config.equal(&name, &group)) { continue }
+        if !matches(&name, prefix) || (queue && str.eq_ignore_case(&name, "leave")) { continue }
+        if !all && (i == players.SLOTS[slot].backend || !allowed(slot, i, false, group.len() > 0) ||
+            !managed.routable(i, managed.requested_id(i, &name))) { continue }
+        insert_name(&mut names, &name)
     }
-    count
+    for name in &names { completion(out, &name) }
+    names.len() as i32
 }
 
 fn people(out: &mut [u8; >..], viewer: &players.Player, current: &[u8], prefix: &[u8]) -> i32 {
-    var count: i32 = 0
+    var names: [[u8; ..32]; ..ipc.MATCHES] = []
     for i in 0..players.limit() {
         let p = &players.SLOTS[i]
         if !p.joined || p.backend >= config.NBACKENDS || !matches(&p.name, prefix) { continue }
         if !permissions.visible(&viewer.name, current, &p.name, config.instance(p.backend)) { continue }
-        completion(out, &p.name)
-        count += 1
-        if count == MAX_COMPLETIONS { return count }
+        insert_name(&mut names, &p.name)
     }
     for i in 0..cluster.count() {
         if let Some(p) = cluster.remote(i) {
             if !matches(&p.name, prefix) || !cluster.remote_visible(&p, &viewer.name, current) { continue }
-            completion(out, &p.name)
-            count += 1
-            if count == MAX_COMPLETIONS { return count }
+            insert_name(&mut names, &p.name)
         }
     }
-    count
+    for name in &names { completion(out, &name) }
+    names.len() as i32
 }
 
 struct Query { cmd: usize, word: usize, kind: config.Suggest, queue: bool, server: bool, perms: bool }
@@ -113,9 +134,9 @@ fn query(protocol: i32, input: &[u8]) -> Option<Query> {
     let root = &input[start..at]
     let queue = str.eq_ignore_case(root, "queue")
     let (args, word, position) = config.argument(input)
-    if config.reserved(root) {
+    if policy.builtin(root) {
         let server = str.eq_ignore_case(root, "server")
-        let perms = str.eq_ignore_case(root, "perms")
+        let perms = str.eq_ignore_case(root, "perms") || str.eq_ignore_case(root, "rp")
         var kind = config.Suggest.None
         if position == 1 && (queue || server) { kind = config.Suggest.Servers }
         if position == 2 && server { kind = config.Suggest.Players }
@@ -135,15 +156,7 @@ fn permitted(slot: usize, cmd: usize) -> bool {
     node.len() == 0 || permissions.has(&viewer.name, node, config.instance(viewer.backend))
 }
 
-fn words(out: &mut [u8; >..], values: &[[u8; ..64]], prefix: &[u8]) -> i32 {
-    var count: i32 = 0
-    for i in 0..values.len() {
-        if matches(&values[i], prefix) { completion(out, &values[i]); count += 1 }
-    }
-    count
-}
-
-fn choices(out: &mut [u8; >..], slot: usize, q: Query, input: &[u8], dynamic: &config.Suggestions) -> i32 {
+fn choices(out: &mut [u8; >..], slot: usize, q: Query, input: &[u8], dynamic: &config.Suggestions, tips: &[u8]) -> i32 {
     if !permitted(slot, q.cmd) { return 0 }
     let prefix = &input[q.word..input.len()]
     let all = q.server && server_command(slot, true)
@@ -162,17 +175,19 @@ fn choices(out: &mut [u8; >..], slot: usize, q: Query, input: &[u8], dynamic: &c
     match q.kind {
         config.Suggest.Players => people(out, viewer, config.instance(viewer.backend), prefix),
         config.Suggest.Servers => places(out, slot, prefix, q.queue, all),
-        config.Suggest.Values => words(out, &config.COMMAND_INFO[q.cmd].values, prefix),
+        config.Suggest.Values => config.fixed_matches(out, config.COMMAND_INFO[q.cmd].fixed, prefix),
         config.Suggest.Dynamic => {
             var count: i32 = 0
             var start: usize = 0
             for i in 0..dynamic.values.len() {
-                let end = if dynamic.tips.len() == 0 { 0 } else { dynamic.ends[i] as usize }
+                let end = if tips.len() == 0 { 0 } else { dynamic.ends[i] as usize }
                 if matches(&dynamic.values[i], prefix) {
                     if start == end { completion(out, &dynamic.values[i]) } else {
                         wire.put_string(out, &dynamic.values[i])
                         out.push(1)
-                        presentation.put_text(out, &dynamic.tips[start..end], viewer.protocol, viewer.protocol >= 765, players.language(viewer))
+                        var tip: [u8; >..] = []
+                        tip.extend(&tips[start..end])
+                        presentation.put_text(out, &tip, viewer.protocol, viewer.protocol >= 765, players.language(viewer))
                     }
                     count += 1
                 }
@@ -186,11 +201,11 @@ fn choices(out: &mut [u8; >..], slot: usize, q: Query, input: &[u8], dynamic: &c
 
 // Brigadier specifies start and length in UTF-16 code units, even though
 // the packet's string is UTF-8. Return false to relay backend completions.
-fn response(protocol: i32, slot: usize, request: &Suggestion, q: Query, dynamic: &config.Suggestions, out: &mut [u8; >..]) {
+fn response(protocol: i32, slot: usize, request: &Suggestion, q: Query, dynamic: &config.Suggestions, out: &mut [u8; >..], tips: &[u8] = "") {
     let input = &request.text
     let prefix = &input[q.word..input.len()]
     var matches: [u8; >..] = []
-    let count = choices(&mut matches, slot, q, input, dynamic)
+    let count = choices(&mut matches, slot, q, input, dynamic, tips)
     wire.put_varint(out, completion_id(protocol))
     wire.put_varint(out, request.id)
     wire.put_varint(out, units(&input[0..q.word]))
@@ -201,14 +216,21 @@ fn response(protocol: i32, slot: usize, request: &Suggestion, q: Query, dynamic:
 
 pub fn suggest(protocol: i32, slot: usize, request: &Suggestion, out: &mut [u8; >..]) -> bool {
     let q = match query(protocol, &request.text) { Some(q) => q, None => return false }
-    response(protocol, slot, request, q, &config.NO_SUGGESTIONS, out)
+    response(protocol, slot, request, q, &NO_CHOICES, out)
     true
 }
 
-fn send_response(protocol: i32, slot: usize, request: &Suggestion, q: Query, dynamic: &config.Suggestions, c: &mut link.Link) -> Result<bool, link.Fault> {
+fn send_response(protocol: i32, slot: usize, request: &Suggestion, q: Query, dynamic: &config.Suggestions, c: &mut link.Link, tips: &[u8] = "") -> Result<bool, link.Fault> {
     var out: [u8; >..] = []
-    response(protocol, slot, request, q, dynamic, &mut out)
-    link.queue(c, &out)?
+    response(protocol, slot, request, q, dynamic, &mut out, tips)
+    // Send rich batches whenever they fit after compression. If the
+    // protocol frame limit is exceeded, preserve all the matching words.
+    if link.queue(c, &out).is_err() {
+        if tips.len() == 0 { return Err(link.Fault.Invalid) }
+        var plain: [u8; >..] = []
+        response(protocol, slot, request, q, dynamic, &mut plain)
+        link.queue(c, &plain)?
+    }
     Ok(true)
 }
 
@@ -219,10 +241,14 @@ pub async fn complete(protocol: i32, slot: usize, request: &Suggestion, c: &mut 
     let q = match query(protocol, &request.text) { Some(q) => q, None => return Ok(false) }
     if q.kind == config.Suggest.Dynamic && permitted(slot, q.cmd) {
         let revision = config.REVISION
-        var result = config.NO_SUGGESTIONS
-        if await script.suggest(slot, &request.text, &mut result) && revision == config.REVISION {
-            return send_response(protocol, slot, request, q, &result, c)
+        if let Some(batch) = await script.suggest(slot, &request.text) {
+            if revision == config.REVISION {
+                let result = send_response(protocol, slot, request, q, script.choices(&batch), c, mem.values(&batch.tips))
+                script.release_choices(batch)
+                return result
+            }
+            script.release_choices(batch)
         }
     }
-    send_response(protocol, slot, request, q, &config.NO_SUGGESTIONS, c)
+    send_response(protocol, slot, request, q, &NO_CHOICES, c)
 }

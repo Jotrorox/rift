@@ -9,6 +9,7 @@ use hal.timer
 use managed
 use os.clock
 use policy
+use stats
 
 static var FAILURES: [usize; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
 static var SUCCESSES: [usize; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
@@ -26,18 +27,23 @@ fn record(i: usize, ok: bool) {
     }
     if healthy != control.HEALTHY[i] {
         control.HEALTHY[i] = healthy
-        logger.info(fmt.text(n = 1024, "backend {} is {}", &config.BACKENDS[i].name, if healthy { "healthy" } else { "unhealthy" }).bytes())
+        logger.info(fmt.text(n = 1024, "backend {} is {}", config.instance(i), if healthy { "healthy" } else { "unhealthy" }).bytes())
+    }
+}
+
+async fn probe_address(i: usize) -> bool {
+    let dest = match await config.resolve_backend(i) { Some(d) => d, None => return false }
+    match await config.dial(&dest) {
+        Ok(s) => { s.close(); true }
+        Err(_) => false,
     }
 }
 
 async fn probe(i: usize, revision: u64) {
     let ms = policy.CURRENT.probe_ms as u64
-    let dest = config.BACKENDS[i]
-    let ok = match await with_timeout(ms.ms(), config.dial(&dest)) {
-        Ok(Ok(s)) => { s.close(); true }
-        Ok(Err(_)) => false,
-        Err(_) => false,
-    }
+    let ok = (await with_timeout(ms.ms(), probe_address(i))).unwrap_or(false)
+    stats.HEALTH_CHECKS += 1
+    if !ok { stats.FAILED_CHECKS += 1 }
     if revision == config.REVISION { record(i, ok) }
 }
 

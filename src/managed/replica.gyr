@@ -11,6 +11,7 @@ use mem
 use os.clock
 use os.file
 use os.sys
+use s3
 
 pub struct BackupContent { pub digest: [u8; 32], pub size: u64 }
 pub const COPY_CATALOG: u8 = 1
@@ -35,11 +36,17 @@ pub fn export_backup(i: usize, action: u8, id: u64, digest: &[u8; 32], offset: u
     }
     if OWNER == i && JOB == Job.Backup && REQUESTED == id { return 425 }
     var found = false
-    for entry in CATALOG[i] { if entry.id == id { found = true; break } }
+    var pooled = false
+    for entry in CATALOG[i] { if entry.id == id { found = true; pooled = entry.pooled; break } }
     if !found { return 404 }
-    let path_ = if action == COPY_MANIFEST { archive_path(i, id) } else if action == COPY_OBJECT {
-        match object_name(i, digest) { Ok(name) => name, Err(_) => return 404 }
-    } else { return 400 }
+    if action != COPY_MANIFEST && action != COPY_OBJECT { return 400 }
+    if BACKUP.s3_only || pooled && action == COPY_OBJECT {
+        let status = prepare_export(i, id, pooled, action, digest)
+        if status != 200 { return status }
+    }
+    let path_ = if BACKUP.s3_only { EXPORT_REQUEST.path } else if action == COPY_MANIFEST { archive_path(i, id) } else {
+        match object_name(i, digest, pooled) { Ok(name) => name, Err(_) => return 404 }
+    }
     let f = match regular(&path_, sys.O_RDONLY) { Ok(f) => f, Err(_) => return 404 }
     let total = file.size(&f).unwrap_or(0xffffffffffffffff)
     var ok = total <= 1099511627776 && offset <= total
@@ -51,6 +58,7 @@ pub fn export_backup(i: usize, action: u8, id: u64, digest: &[u8; 32], offset: u
         mem.values_mut(reply)[10] = if cloud_enabled() { 1 } else { 0 }
     }
     let _ = file.close(f)
+    if BACKUP.s3_only && (!ok || total - offset <= FILE_PART as u64) { release_export_file() }
     if ok { 200 } else { 500 }
 }
 
@@ -86,9 +94,10 @@ pub fn copy_begin(i: usize, id: u64) -> bool {
     true
 }
 
-pub fn copy_done(i: usize, complete: bool) {
+pub async fn copy_done(i: usize, complete: bool) {
     if JOB != Job.Copy || OWNER != i { return }
     if !complete && BACKUP_ERRORS[i].len() == 0 { backup_error(i, "controller copy incomplete, owner backup retained") }
+    if BACKUP.s3_only && (await clear_spool()).is_err() { backup_error(i, "cannot clear S3 staging directory") }
     OWNER = config.NONE
     JOB = Job.Idle
     WORKERS -= 1
@@ -102,11 +111,11 @@ pub fn copy_forget(i: usize, which: &[u8]) {
 
 pub fn copy_stage(i: usize, name: &mut [u8; ..1024]) -> Result<file.File, Errno> { make_archive(i, name) }
 
-pub fn manifest_limit() -> u64 { BACKUP.files as u64 * 1067 + (HEADER + FOOTER) as u64 }
+pub fn manifest_limit() -> u64 { BACKUP.files as u64 * (1067 + FILE_ATTRIBUTES) as u64 + (HEADER + FOOTER) as u64 }
 
 pub async fn copy_index(i: usize, id: u64, archive: &mut file.File, content: &mut mem.Buffer<BackupContent>) -> Result<(), Errno> {
     var hash = sha256.new()
-    let meta = begin_manifest(i, id, archive, &mut hash)?
+    let meta = begin_manifest(backup_name(i), id, archive, &mut hash)?
     var remaining = meta
     for j in 0..meta.entries as usize {
         let item = read_entry(archive, &mut hash, &mut remaining)?
@@ -114,11 +123,25 @@ pub async fn copy_index(i: usize, id: u64, archive: &mut file.File, content: &mu
         if j % 128 == 127 { await timer.after(1.ms()) }
         if CLOSING { return Err(STOPPED) }
     }
-    end_manifest(archive, &mut hash, &meta, &remaining)
+    end_manifest(archive, &mut hash, &meta, &remaining)?
+    if meta.pooled != BACKUP.deduplicate {
+        var local = meta
+        local.pooled = BACKUP.deduplicate
+        return await amend_snapshot(i, archive, &local)
+    }
+    Ok(())
 }
 
 pub async fn copy_present(i: usize, content: &BackupContent) -> Result<bool, Errno> {
-    let path_ = object_name(i, &content.digest)?
+    if BACKUP.s3_only {
+        let key = cloud_object(i, &content.digest, BACKUP.deduplicate)
+        match await s3.present(&S3, &key, content.size) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(e) => return Err(cloud_error(i, "S3 object check failed", e)),
+        }
+    }
+    let path_ = object_name(i, &content.digest, BACKUP.deduplicate)?
     if (await valid_object(&path_, &content.digest, content.size))? { return Ok(true) }
     if !space_for(&bucket(i), content.size) { return Err(DISK_FULL) }
     Ok(false)
@@ -126,16 +149,17 @@ pub async fn copy_present(i: usize, content: &BackupContent) -> Result<bool, Err
 
 pub async fn copy_store(i: usize, content: &BackupContent, name: &[u8]) -> Result<(), Errno> {
     if !(await valid_object(name, &content.digest, content.size))? { return Err(DAMAGED) }
-    file.rename(name, &object_name(i, &content.digest)?)
+    file.rename(name, &object_name(i, &content.digest, BACKUP.deduplicate)?)
 }
 
 pub async fn copy_publish(i: usize, id: u64, source: &[u8], owner_cloud: bool) -> Result<(), Errno> {
     if CLOSING || !delegated(i) || moving(i) || !can_control(i) || !absent(&archive_path(i, id)) { return Err(CONFLICT) }
     let manifest = regular(source, sys.O_RDONLY)?
-    let result = await verify_snapshot(i, id, &manifest)
+    let result = await verify_snapshot(backup_name(i), id, &manifest)
     let _ = file.close(manifest)
     result?
     file.rename(source, &archive_path(i, id))?
+    if BACKUP.s3_only { return await mirror(i, id, false) }
     scan_snapshots(i)?
     if LOCAL_IDS.len() > BACKUP.keep {
         if LOCAL_DAMAGED { return Err(DAMAGED) }

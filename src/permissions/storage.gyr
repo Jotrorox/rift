@@ -47,6 +47,15 @@ fn json_text(v: json.Value) -> Option<Text> {
     Some(value)
 }
 
+fn json_meta(v: json.Value) -> Option<MetaValue> {
+    var buf: [u8; MAX_META] = [0; MAX_META]
+    let t = match json.text(v, &mut buf) { Some(t) => t, None => return None }
+    if t.len() > MAX_META { return None }
+    var value: MetaValue = []
+    value.extend(t)
+    Some(value)
+}
+
 fn json_source(v: json.Value, replica: bool) -> Option<u8> {
     let source = json.get(v, "source")
     if replica && json.eq(source, "config") { return Some(CONFIG) }
@@ -88,16 +97,20 @@ fn parse_node(v: json.Value, owner: usize, replica: bool, typed: bool) -> Option
     let kind_text = match json_text(json.get(v, "kind")) { Some(t) => t, None => return None }
     let kind = match kind_of(&kind_text) { Some(k) => k, None => return None }
     var n = node(owner, kind, source)
-    if source == PLUGIN { n.plugin.extend(&origin[7..origin.len()]) }
+    if source == PLUGIN {
+        n.plugin = match save_bytes(PLUGIN_POOL, &origin[7..origin.len()]) { Some(b) => b, None => return None }
+    }
     if kind == PREFIX || kind == SUFFIX {
         n.priority = match json.as_i32(json.get(v, "priority")) { Some(p) => p, None => return None }
-        n.text = match json_text(json.get(v, "text")) { Some(t) => t, None => return None }
+        let value = match json_text(json.get(v, "text")) { Some(t) => t, None => return None }
+        if !set_text(&mut n, &value) { return None }
     } else {
         let key = match json_text(json.get(v, if kind == PARENT { "group" } else { "key" })) { Some(k) => k, None => return None }
         if !key_valid(kind, &key) { return None }
-        n.key = lower_text(&key)
+        if !set_key(&mut n, &key) { return None }
         if kind == META {
-            n.text = match json_text(json.get(v, "value")) { Some(t) => t, None => return None }
+            let value = match json_meta(json.get(v, "value")) { Some(t) => t, None => return None }
+            if !set_text(&mut n, &value) { return None }
         } else {
             n.allow = match json.as_bool(json.get(v, "value")) { Some(b) => b, None => return None }
         }
@@ -127,7 +140,8 @@ fn read_subjects(s: &mut State, list: json.Value, groups: bool) -> bool {
             if owner == NO { return false }
             s.groups[owner].source = source
             s.groups[owner].weight = match json.as_i32(json.get(v, "weight")) { Some(w) => w, None => return false }
-            s.groups[owner].display = match json_text(json.get(v, "display_name")) { Some(t) => t, None => return false }
+            let display = match json_text(json.get(v, "display_name")) { Some(t) => t, None => return false }
+            if !set_display(s, owner, &display) { return false }
         } else {
             if user(s, &name) != NO { return false }
             owner = ensure_user(s, &name)
@@ -149,11 +163,12 @@ fn read_subjects(s: &mut State, list: json.Value, groups: bool) -> bool {
         if !json.is_array(nodes) { return false }
         var ni = json.iter(nodes)
         while let Some(item) = json.next(&mut ni) {
-            let n = match read_node(item, owner, s.replicated) { Some(n) => n, None => return false }
+            var n = match read_node(item, owner, s.replicated) { Some(n) => n, None => return false }
             let bucket = slot_bucket(s, &n, owner)
             if SLOTS[bucket] != 0 || s.nodes.len() == NODES { return false }
+            if !retain_node(s, &mut n) { return false }
             s.nodes.push(n)
-            SLOTS[bucket] = s.nodes.len() as u16
+            SLOTS[bucket] = s.nodes.len() as u32
         }
     }
     !groups || seen_default
@@ -174,7 +189,7 @@ fn read_track(s: &mut State, name: &[u8], groups: json.Value, source: u8) -> boo
         s.tracks[pos] = t
     } else {
         if s.tracks.len() == TRACKS { return false }
-        s.tracks.push(t)
+        append_track(s, t)
     }
     true
 }

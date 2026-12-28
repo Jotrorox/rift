@@ -35,6 +35,7 @@ import io.github.jotrorox.rift.permissions.CompiledGroup;
 import io.github.jotrorox.rift.permissions.PermissionException;
 import io.github.jotrorox.rift.messaging.Json;
 import io.github.jotrorox.rift.permissions.client.Protocol.CommandRequest;
+import io.github.jotrorox.rift.permissions.client.Protocol.CommandArgsRequest;
 import io.github.jotrorox.rift.permissions.client.Protocol.ContextReport;
 import io.github.jotrorox.rift.permissions.client.Protocol.Err;
 import io.github.jotrorox.rift.permissions.client.Protocol.GroupsGetRequest;
@@ -1012,14 +1013,34 @@ public final class Codec {
         return new CommandRequest(actor == null ? null : readUuid(actor), f.string("line"));
     }
 
+    public static Json toJson(CommandArgsRequest request) {
+        Map<String, Json> fields = new LinkedHashMap<>();
+        if (request.actor() != null) fields.put("actor", uuid(request.actor()));
+        fields.put("args", strings(request.args()));
+        return new Obj(fields);
+    }
+
+    public static CommandArgsRequest readCommandArgsRequest(Json json) {
+        Fields f = new Fields(json, "command arguments");
+        Json actor = f.optional("actor");
+        return new CommandArgsRequest(actor == null ? null : readUuid(actor),
+                list(f.required("args"), value -> string(value, "argument")));
+    }
+
     public static Json toJson(CommandReply reply) {
-        return new Obj(Map.of("revision", Num.of(reply.revision()), "accepted", new Bool(reply.accepted()),
-                "text", new Str(reply.text())));
+        Map<String, Json> fields = new LinkedHashMap<>();
+        fields.put("revision", Num.of(reply.revision()));
+        fields.put("accepted", new Bool(reply.accepted()));
+        fields.put("text", new Str(reply.text()));
+        if (reply.component() != null) fields.put("component", Json.parse(reply.component()));
+        return new Obj(fields);
     }
 
     public static CommandReply readCommandReply(Json json) {
         Fields f = new Fields(json, "command reply");
-        return new CommandReply(f.bool("accepted"), f.u64("revision"), f.string("text"));
+        Json component = f.optional("component");
+        return new CommandReply(f.bool("accepted"), f.u64("revision"), f.string("text"),
+                component == null ? null : component.toString());
     }
 
     public static Json toJson(ResyncRequest request) {

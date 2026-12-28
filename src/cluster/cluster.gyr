@@ -37,6 +37,11 @@ pub fn snapshot(out: &mut [u8; >..]) {
     role_json(out, LIVE.id, leading)
     fmt.push(out, ",\"max_players\":{},\"admission_slots\":{},\"peer_timeout_ms\":{},\"partitioned\":{}", LIVE.max_players, SEATS, LIVE.timeout / 1000, partitioned())
     fmt.push(out, ",\"partition_grace_ms\":{},\"limits_index\":{},\"limits_pending\":{}", LIVE.grace / 1000, LIMITS_INDEX, limits_pending())
+    let limits = network_limits(&LIVE)
+    fmt.push(out, ",\"effective_partition_grace_ms\":{},\"owner_expiry_ms\":{}", effective_grace(limits) / 1000, owner_hold(limits) / 1000)
+    if LIVE.queues {
+        fmt.push(out, ",\"queue_index\":{},\"queue_pending\":{},\"max_waiting\":{}", QUEUE_INDEX, layout_pending(), QUEUE_LIMIT)
+    }
     out.extend(",\"public_address\":")
     quoted(out, &LIVE.public_address)
     out.extend(",\"players\":")
@@ -78,6 +83,8 @@ pub fn snapshot(out: &mut [u8; >..]) {
     str.push_u64(out, TERM)
     out.extend(",\"applied\":")
     str.push_u64(out, APPLIED)
+    fmt.push(out, ",\"features\":{}", ENABLED)
+    integrity_json(out)
     fmt.push(out, ",\"changing\":{},\"voters\":", changing_membership())
     voter_ids(out, VOTERS)
     out.extend(",\"outgoing_voters\":")
@@ -124,6 +131,7 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
         return true
     }
     if equal_bytes(line, "cluster members") { roster_json_all(out); return true }
+    if DIVERGED != 0 { return false }
     if equal_bytes(line, "cluster configuration") { configuration_json(out); return true }
     if !str.starts_with(line, "cluster ") { return false }
     let rest = &line[8..line.len()]
@@ -135,10 +143,12 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
         let limit = if let Some(size) = fields.next() { str.parse_u64(size).unwrap_or(0) } else { PLAYER_PAGE }
         return fields.next().is_none() && roster_page(start, limit, out)
     }
-    if equal_bytes(verb, "leave") && args.len() > 0 {
+    if equal_bytes(verb, "verify") && args.len() == 0 {
+        if !request_check() { return false }
+    } else if equal_bytes(verb, "leave") && args.len() > 0 && !equal_bytes(args, "--force") {
         if !leave_peer(args) { return false }
     } else if membership_action(verb) {
-        if !change_membership(rest, LIVE.id) { return false }
+        if !change_membership(rest, LIVE.id, out) { return false }
     } else if equal_bytes(verb, "message") || equal_bytes(verb, "transfer") || equal_bytes(verb, "kick") {
         if !action(verb, target, value) { return false }
     } else if equal_bytes(verb, "state") && args.len() == 0 {

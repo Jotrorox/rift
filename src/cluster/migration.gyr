@@ -139,6 +139,9 @@ fn move_game(line: &[u8], out: &mut [u8; >..]) -> bool {
     }
     let source = match host_id(&job.source) { Some(p) => p, None => return fleet_error(out, "Unknown source host.") }
     let target = match host_id(&job.target) { Some(p) => p, None => return fleet_error(out, "Unknown destination host.") }
+    if source >= bus.PEERS && source < HERE || target >= bus.PEERS && target < HERE {
+        return fleet_error(out, "World moves require cluster members as both game hosts.")
+    }
     if source != HERE && !serving_peer(source) && job.options & (NO_COPY | FROM_BACKUP) != 0 {
         job.options |= LOST_OWNER
     } else if !movable_slot(i, source) {

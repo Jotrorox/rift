@@ -89,7 +89,6 @@ def check_config(nodes, first, cfg):
                      ("hosts={", "command={'forbidden'},hosts={"),
                      ("hosts={", "placement='unknown',hosts={"),
                      ("hosts={", "reservation_mb=256,hosts={"),
-                     ("instances=0", "scaling={max_instances=1,capacity_per_instance=5}"),
                      (f"port_range={{{first + 2},{first + 3}}}", f"port_range={{{first},{first + 1}}}"),
                      ("services={wait_timeout_ms=4000}", "services={groups={arena={}}}"),
                      ("services={wait_timeout_ms=4000}", "services={owners={arena='bravo'}}"),
@@ -97,11 +96,12 @@ def check_config(nodes, first, cfg):
                      ("services={wait_timeout_ms=4000}", "")):
         assert old in consumer
         alpha.check(consumer.replace(old, new), False)
+    alpha.check(consumer.replace("instances=0", "scaling={max_instances=1,capacity_per_instance=5}"), True)
     for invalid in ("0.0.0.0", "192.0.2.1", "localhost", "::", "2001:db8::1", "10.0.0.1:42"):
         alpha.check(consumer.replace(f"address='{HOST}'", f"address='{invalid}'"), False)
-    for invalid in ("memory_mb=-1", "max_instances=0", "memory_mb=0", "max_instances=513", "unknown=1024"):
+    for invalid in ("memory_mb=-1", "max_instances=0", "memory_mb=0", "max_instances=1025", "unknown=1024"):
         bravo.check(host.replace(EXPORT, EXPORT + f",capacity={{{invalid}}}"), False)
-    for threshold, valid in ((65536, True), (255 * 32768, True), (255 * 32768 + 1, False)):
+    for threshold, valid in ((65536, True), (255 * 65535, True), (255 * 65535 + 1, False)):
         scaling = f"scaling={{capacity_per_instance=5,queue_threshold={threshold}}}"
         alpha.check(consumer.replace("instances=0", scaling), valid)
     bravo.check(host.replace("template='game'", "template='game',reservation_mb=0"), False)
@@ -147,7 +147,7 @@ def drain_generations(nodes, first, lobby):
     # must work even when no other slot can accept a new registration.
     cfg = f"""
 local backends={{lobby='{HOST}:{lobby}'}}
-for i=1,509 do backends['other'..i]=backends.lobby end
+for i=1,1021 do backends['other'..i]=backends.lobby end
 return {{
   listeners={{play='{HOST}:{node.game}'}}, admin={{listen='{HOST}:{node.admin}'}},
   backends=backends, routes={{play={{lobby='lobby',['*']='arena'}}}},
@@ -180,6 +180,8 @@ return {{
     node.command("create arena")
     assert not server(node, "arena-6")["operator_draining"]
 
+    # The high-water mark recovered from the retired second member is 4.
+    # The first slot must resume above that mark, in its odd-number sequence.
     # The alias survives retirement. A drain of the first slot's *next*
     # occupant must leave its sibling eligible for a group login.
     node.command("drain arena on")
@@ -187,16 +189,16 @@ return {{
     node.command("create arena", ok=False)
     node.command("drain arena off")
     node.command("create arena")
-    node.command("drain arena-3 on")
+    node.command("drain arena-5 on")
     node.command("reload")
     rows = backend_rows(node)
-    assert rows["arena-3"]["operator_draining"] and not rows["arena-3"]["available"], rows
+    assert rows["arena-5"]["operator_draining"] and not rows["arena-5"]["available"], rows
     assert rows["arena-6"]["available"] and not rows["arena-6"]["group_draining"], rows
     with closing(login(node, "Sibling", "arena")) as player:
         assert player.where() == "arena-6"
-    node.command("remove arena-3")
+    node.command("remove arena-5")
     node.command("create arena")
-    assert not server(node, "arena-5")["operator_draining"]
+    assert not server(node, "arena-7")["operator_draining"]
 
     # The off override belongs to the old occupant too. Once it leaves,
     # the configured slot must stay unavailable until the next deployment.
@@ -213,7 +215,7 @@ return {{
     node.command("reload")
     node.command("create arena")
     assert not server(node, "arena-8")["operator_draining"]
-    print("ok local and replicated drains retire with the game in slot 512", flush=True)
+    print("ok local and replicated drains retire with the game in slot 1024", flush=True)
 
 
 def drain_observers(nodes, first, lobby):
@@ -466,6 +468,163 @@ def automatic(nodes, first, lobby):
     print("ok parallel zero-to-four allocation, per-game capacity, host outage, lease expiry and scale-in", flush=True)
 
 
+def elastic_configs(nodes, first, lobby, limit, storage):
+    policy = (f"scaling={{min_instances={limit},max_instances={limit},"
+              "capacity_per_instance=5,cooldown_ms=100}")
+    files = configs(nodes, first, lobby, policy=policy)
+    return {n: source.replace("template='game',", f"template='game',storage='{storage}',")
+            for n, source in files.items()}
+
+
+def local_games(node):
+    return {s["slot"]: s for s in node.command("servers")["servers"] if not s.get("remote")}
+
+
+def spare_ports(nodes, first, lobby):
+    alpha, bravo, charlie = nodes
+    cfg = elastic_configs(nodes, first, lobby, 2, "disposable")
+    # Charlie has never come online. Both places can be served by Bravo.
+    alpha.start(cfg[alpha])
+    bravo.start(cfg[bravo])
+    online(alpha, "running", "arena")
+    online(alpha, "running", "arena-3")
+    view = group(alpha)
+    assert view["instances"] == view["max_instances"] == 2, view
+    assert [h["slots"] for h in view["hosts"]] == [2, 2]
+    alpha.command("create arena bravo", ok=False)
+    alpha.config.write_text(cfg[alpha].replace("min_instances=2,max_instances=2", "min_instances=1,max_instances=1"))
+    alpha.command("reload", ok=False)
+    assert group(alpha)["max_instances"] == 2
+    with closing(login(bravo, "Retained", "arena")) as live:
+        game = live.where()
+        pid = server(bravo, game)["pid"]
+        # A minority cannot allocate or advertise a game. The existing
+        # player keeps playing, and a restored majority reuses the process.
+        alpha.stop()
+        online(bravo, "blocked", game)
+        assert live.where() == game
+        bravo.command("create arena bravo", ok=False)
+        alpha.start(cfg[alpha])
+        online(alpha, "running", game)
+        charlie.start(cfg[charlie])
+        online(charlie, "running", "arena-3")
+        wait_count(charlie, 2)
+        alpha.command("create arena charlie", ok=False)
+        assert not local_games(charlie)
+        assert live.where() == game and server(bravo, game)["pid"] == pid
+    bravo.stop()
+    online(alpha, "running", "arena-2")
+    online(alpha, "running", "arena-4")
+    with closing(login(alpha, "Replaced", "arena")) as live:
+        game = live.where()
+        pid = server(charlie, game)["pid"]
+        bravo.start(cfg[bravo])
+        # Saved registrations must never launch on top of the replacement.
+        until(lambda: local_games(bravo), lambda rows: not rows, timeout=15)
+        assert live.where() == game and server(charlie, game)["pid"] == pid
+        assert group(alpha)["instances"] == 2
+        until(lambda: list((bravo.root / "bravo").glob("*/starts")), lambda paths: not paths)
+    print("ok spare ports, majority loss and recovery, retained players and stale disposable registrations", flush=True)
+
+
+def single_place(nodes, first, lobby):
+    alpha, bravo, charlie = nodes
+    cfg = elastic_configs(nodes, first, lobby, 1, "persistent")
+    alpha.start(cfg[alpha])
+    charlie.start(cfg[charlie])
+    online(alpha, "running", "arena-2")
+    world = alpha.root / "charlie/arena-2"
+    (world / "player-data").write_text("preserve")
+    bravo.start(cfg[bravo])
+    online(bravo, "running", "arena-2")
+    charlie.stop()
+    online(alpha, "running", "arena")
+    bravo.stop()
+    # Both owners have persisted a registration. Concurrent restart must
+    # keep one game in reserve without deleting or starting its world.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda n: n.start(cfg[n]), (bravo, charlie)))
+    # The ingress can still hold the previous owner's last heartbeat
+    # while the two restarted controllers are reconnecting. Wait for the
+    # new local process to agree with the route, checking exclusivity on
+    # every observation, including the election interval.
+    def converged(pair):
+        games, routes = pair
+        live = [name for name, rows in games.items() for row in rows.values() if row["pid"] > 0]
+        assert len(live) <= 1, pair
+        owners = [s["owner"] for s in routes.values() if s["status"] == "running"]
+        return (all(len(rows) == 1 for rows in games.values()) and len(live) == 1 and
+                owners == live and next(iter(games[live[0]].values()))["state"] == "running")
+
+    until(lambda: ({node.name: local_games(node) for node in (bravo, charlie)}, slots(alpha)), converged)
+    for node in (bravo, charlie):
+        wait_count(node, 1)
+    assert (world / "player-data").read_text() == "preserve"
+    assert sum(len(p.read_text().splitlines()) for p in alpha.root.glob("*/*/starts")) == 3
+    alpha.command("create arena", ok=False)
+    print("ok a single place on two hosts, simultaneous recovery and preservation of both persistent worlds", flush=True)
+
+
+def legacy_spare(nodes, first, lobby):
+    alpha, bravo, charlie = nodes
+    cfg = elastic_configs(nodes, first, lobby, 3, "persistent")
+
+    def row(owner, slot, port, serial):
+        return dict(owner=owner.name, slot=slot, group="arena", port=port, placement=0, instance_id=serial,
+                    name=f"arena-{serial}" if serial else slot, active=bool(serial), disabled=False,
+                    paused=False, removing=False)
+
+    # In a three-port layout Bravo's first replacement was arena-4.
+    # The newly visible fourth endpoint belongs to Charlie, who starts
+    # with no access to Bravo's old, non-replicated controller state.
+    for node, rows in ((bravo, [row(bravo, "arena", first, 4), row(bravo, "arena-3", first + 1, 0)]),
+                       (charlie, [row(charlie, "arena-2", first + 2, 2)])):
+        state = dict(version=2, slots=rows, slot_count=len(rows), schedule=0, revision=3)
+        (node.root / f"{node.name}.json").write_text(json.dumps(state))
+        node.check(cfg[node], True)
+    alpha.start(cfg[alpha])
+    charlie.start(cfg[charlie])
+    spare = online(alpha, "running", "arena-4")
+    assert spare["instance_id"] > 4 and spare["owner"] == "charlie", spare
+    bravo.start(cfg[bravo])
+    restored = online(alpha, "running", "arena")
+    assert restored["instance_name"] == "arena-4" and restored["owner"] == "bravo", restored
+    for node in nodes:
+        wait_count(node, 3)
+        rows = slots(node)
+        assert rows["arena-4"]["instance_id"] == spare["instance_id"]
+        assert rows["arena"]["instance_id"] == 4
+        assert len({s["instance_id"] for s in rows.values() if s["active"]}) == 3
+    assert local_games(bravo)["arena"]["address"] == f"{HOST}:{first}"
+    assert local_games(charlie)["arena-4"]["address"] == f"{HOST}:{first + 3}"
+    print("ok a legacy replacement and a newly visible port on another owner keep distinct identities", flush=True)
+
+
+def grow_on_hosts(nodes, first, lobby):
+    alpha, bravo, charlie = nodes
+    files = elastic_configs(nodes, first, lobby, 1, "disposable")
+    cfg = {n: text.replace("hosts={", "placement='pack',hosts={") for n, text in files.items()}
+    for node in nodes:
+        node.start(cfg[node])
+    online(alpha, "running", "arena")
+    with closing(login(bravo, "Resize", "arena")) as live:
+        pid = server(bravo, "arena")["pid"]
+        for node in nodes:
+            node.config.write_text(cfg[node].replace("min_instances=1,max_instances=1", "min_instances=2,max_instances=2"))
+            node.command("reload")
+        # With pack, the second port on Bravo wins over the empty host.
+        for node in nodes:
+            online(node, "running", "arena-3")
+            wait_count(node, 2)
+        assert not local_games(charlie)
+        assert live.where() == "arena" and server(bravo, "arena")["pid"] == pid
+        for node in nodes:
+            node.config.write_text(cfg[node])
+            node.command("reload", ok=False)
+            assert group(node)["max_instances"] == 2
+    print("ok live distributed growth preserves placement and refuses shrink below active registrations", flush=True)
+
+
 def cooldown(nodes, first, lobby):
     alpha, bravo, charlie = nodes
     policy = "scaling={min_instances=0,capacity_per_instance=1,cooldown_ms=3500}"
@@ -598,6 +757,93 @@ def pressure(nodes, first, lobby):
     print("ok concurrent placement, safe reuse and an automatic minimum away from a full host", flush=True)
 
 
+def local_member_moves(nodes, first, lobby):
+    alpha, bravo, charlie = nodes
+    cfg = configs(nodes, first, lobby, policy="instances=2")
+    for node in nodes:
+        node.start(cfg[node])
+    for node in nodes:
+        wait_count(node, 2)
+    with closing(login(alpha, "One", "arena")) as one, closing(login(bravo, "Two", "arena-2")) as two:
+        assert one.where() == "arena" and two.where() == "arena-2"
+        # A remote owner receives the pending move on a service heartbeat.
+        one.command("server arena-2")
+        one.moved()
+        demand(charlie, 2, name="arena-2")
+        one.command("server arena-1")
+        one.moved()
+        demand(bravo, 1, name="arena")
+        # A player on that owner's own ingress needs the same treatment.
+        two.command("queue arena-1")
+        assert b"position 1" in two.message()
+        two.moved()
+        assert one.where() == two.where() == "arena"
+        demand(bravo, 2, name="arena")
+    print("ok distributed hosts retain existing group seats with local queues", flush=True)
+
+
+def shared_member_moves(nodes, first, lobby):
+    alpha, bravo, charlie = nodes
+    cfg = configs(nodes, first, lobby, policy="instances=2", shared=True)
+    for node in nodes:
+        node.start(cfg[node])
+    for node in nodes:
+        until(lambda: node.command("cluster"), lambda c: c["queues"]["ready"] and not c["queue_pending"], 15)
+        wait_count(node, 2)
+    with closing(login(alpha, "One", "arena")) as one, closing(login(charlie, "Two", "arena-2")) as two:
+        assert one.where() == "arena" and two.where() == "arena-2"
+        one.command("server arena-2")
+        one.moved()
+        assert one.where() == two.where() == "arena-2"
+        demand(charlie, 2, name="arena-2")
+        # Two of the group's four configured ports are registered. Having
+        # two players on one member must not admit a third through another.
+        rejected(bravo, "Extra", "arena")
+        # A player outside the group needs a seat. A numbered transfer
+        # inside the group can proceed while that first player waits.
+        with closing(login(alpha, "Waiting", "lobby")) as waiting:
+            waiting.command("queue arena")
+            assert b"position 1" in waiting.message()
+            until(lambda: alpha.command("cluster"), lambda c: c["queues"]["waiting"] == 1)
+            one.command("queue arena-1")
+            assert b"position 2" in one.message()
+            one.moved()
+            assert one.where() == "arena"
+            until(lambda: alpha.command("cluster"), lambda c: c["queues"]["waiting"] == 1)
+            waiting.command("queue")
+            assert b"position 1" in waiting.message()
+            assert waiting.where() == "lobby"
+        until(lambda: alpha.command("cluster"), lambda c: c["queues"]["waiting"] == 0)
+        demand(bravo, 1, name="arena")
+        demand(charlie, 1, name="arena-2")
+        # A host that reloads a stricter member limit early must still
+        # serve under the old policy until the other voters agree.
+        index = alpha.command("cluster")["queue_index"]
+        for node in (charlie, bravo, alpha):
+            node.config.write_text(cfg[node].replace("arena=1", "arena=1,['arena-2']=1"))
+            node.command("reload")
+            if node is charlie:
+                assert node.command("cluster")["queue_pending"]
+                one.command("server arena-2")
+                one.moved()
+                assert one.where() == "arena-2"
+                one.command("server arena-1")
+                one.moved()
+                assert one.where() == "arena"
+        for node in nodes:
+            until(lambda: node.command("cluster"), lambda c: c["queue_index"] > index and not c["queue_pending"])
+        one.command("server arena-2")
+        assert b"full" in one.message()
+        one.command("queue arena-2")
+        assert b"position 1" in one.message()
+        until(lambda: alpha.command("cluster"), lambda c: c["queues"]["waiting"] == 1)
+        two.close()
+        one.moved()
+        assert one.where() == "arena-2"
+    until(lambda: alpha.command("cluster"), lambda c: c["queues"]["reserved"] == c["queues"]["waiting"] == 0)
+    print("ok shared group seat follows a player between hosts and numbered queues", flush=True)
+
+
 def spare_and_queues(nodes, first, lobby):
     alpha, bravo, charlie = nodes
     policy = "scaling={min_instances=1,spare_instances=1,capacity_per_instance=1,cooldown_ms=400}"
@@ -656,10 +902,16 @@ def main():
     run(binary, drain_observers)
     run(binary, manual)
     run(binary, automatic)
+    run(binary, spare_ports)
+    run(binary, single_place)
+    run(binary, legacy_spare)
+    run(binary, grow_on_hosts)
     run(binary, cooldown)
     run(binary, budgets)
     run(binary, pressure)
     run(binary, spare_and_queues)
+    run(binary, local_member_moves)
+    run(binary, shared_member_moves)
 
 
 if __name__ == "__main__":

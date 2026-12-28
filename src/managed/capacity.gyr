@@ -71,7 +71,7 @@ fn initial_registration(i: usize, d: &Spec) -> bool {
     let g = d.group
     // Place distributed groups after discovery. A configured initial
     // count must satisfy the same host constraints as a manual creation.
-    g.slots == 0 || d.place.owner.len() == 0 && i < g.first + g.initial
+    g.slots == 0 || d.place.owner.len() == 0 && !SAVED[g.first].known && i < g.first + g.initial
 }
 
 fn charged(i: usize) -> bool {
@@ -96,6 +96,33 @@ fn candidate_charge(i: usize, d: &Spec) -> bool {
     if r.known { r.active || r.removing } else { initial_registration(i, d) }
 }
 
+// A stopped registration still owns its port and its world. A retiring
+// process releases its seat only once the supervisor has finished cleanup.
+fn local_registrations(g: Group) -> usize {
+    var n: usize = 0
+    for i in g.first..g.first + g.slots {
+        if charged(i) { n += 1 }
+    }
+    n
+}
+
+fn excess_group() -> usize {
+    for i in 0..config.NBACKENDS {
+        let g = NEXT[i].group
+        if g.first != i || g.slots == 0 || g.slots == g.limit { continue }
+        let across = NEXT[i].place.owner.len() > 0
+        // A saved owner may be returning to a full group. Its workers
+        // wait for permits. Live reductions must fit current commitments.
+        if across && candidate_hosts(i) > 1 && (STARTUP != 1 || g.limit >= LIVE[i].group.limit) { continue }
+        var n: usize = 0
+        for j in i..i + g.slots {
+            if candidate_charge(j, &NEXT[j]) || across && remote_commitment(j) { n += 1 }
+        }
+        if n > g.limit { return i }
+    }
+    config.NONE
+}
+
 fn changing_capacity() -> bool {
     HOST.instance_limit != NEXT_HOST.instance_limit || HOST.memory_limit_mb != NEXT_HOST.memory_limit_mb
 }
@@ -112,9 +139,13 @@ fn excess_registration() -> usize {
     config.NONE
 }
 
-pub fn capacity_still_fits() -> bool { !changing_capacity() || excess_registration() == config.NONE }
+pub fn capacity_still_fits() -> bool {
+    excess_group() == config.NONE && (!changing_capacity() || excess_registration() == config.NONE)
+}
 
 fn check_capacity() -> Result<(), lua.Error> {
+    let group = excess_group()
+    if group != config.NONE { return Err(invalid("registered members exceed scaling.max_instances", &NEXT[group].name)) }
     if CONFIGURED {
         if !changing_capacity() { return Ok(()) }
         if !config.require_restart(config.RESTART_MANAGED) { return Err(invalid("changing host capacity requires a restart", "")) }

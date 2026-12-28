@@ -8,7 +8,6 @@ use lua
 use lua.HostValue
 use os.clock
 use permissions
-use str
 
 static var CHANGE_RULE: Retention = DEFAULT_RETENTION
 static var CHANGE_REVISION: u64 = 0
@@ -17,10 +16,8 @@ fn changes_settings(m: &mut lua.VM, root: HostValue, table: HostValue) -> Result
     if !INITIALIZED {
         CHANGE_RULE.name.clear()
         CHANGE_RULE.name.extend(CHANGES)
-        var subject: [u8; ..SUBJECT] = []
-        subject.extend(CHANGES)
-        CHANGE_RULE.subjects.clear()
-        CHANGE_RULE.subjects.push(subject)
+        CHANGE_RULE.subjects = NO_GRANTS
+        let _ = add_grant(&mut CHANGE_RULE.subjects, CHANGES)
     }
     if NEXT.listen.len() > 0 {
         match lua.get_field(m, table, "changes_path")? {
@@ -37,11 +34,16 @@ fn changes_settings(m: &mut lua.VM, root: HostValue, table: HostValue) -> Result
             }
             _ => if !path(m, table, "changes_path", &mut NEXT.changes)? { return Ok(bad("invalid changes_path")) },
         }
-        if NEXT.changes.len() > 0 && str.eq(&NEXT.storage, &NEXT.changes) {
+        if journal_overlap(&NEXT.storage, &NEXT.changes) {
             return Ok(bad("messaging storage_path and changes_path must use separate files"))
         }
     }
-    if !INITIALIZED && !restore(&NEXT, true) { return Ok(bad("unreadable or corrupt permission changes journal")) }
+    for i in 0..NEXT.retained.len() {
+        if journal_overlap(&NEXT.retained[i].file, &NEXT.changes) {
+            return Ok(bad("stream storage_path conflicts with changes_path"))
+        }
+    }
+    if !INITIALIZED && !restore(&NEXT, CHANGE_LANE) { return Ok(bad("unreadable or corrupt permission changes journal")) }
     Ok(true)
 }
 

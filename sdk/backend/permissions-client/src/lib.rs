@@ -23,6 +23,7 @@ mod client;
 mod config;
 mod listeners;
 mod offline;
+mod prelogin;
 
 use std::{fmt, future::Future, io, pin::Pin, sync::Arc};
 

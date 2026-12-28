@@ -38,9 +38,9 @@ final class Frames {
     static final int MAX_FRAME = MAX_PAYLOAD + 64 * 1024;
     static final int MAX_STRING = 4096;
     static final int MAX_SUBJECT = 255;
-    static final int MAX_FETCH = 64;
+    static final int MAX_FETCH = 256;
     static final long MAX_ACK_WAIT_MILLIS = 3_600_000;
-    static final int MAX_ACK_PENDING = 64;
+    static final int MAX_ACK_PENDING = 65_536;
     /** The server's error text for a REQUEST that got no reply in time. */
     static final String REQUEST_TIMED_OUT = "request timed out";
 

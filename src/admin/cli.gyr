@@ -14,7 +14,7 @@ use os.stdio
 use plugins
 use str
 
-const HELP: &[u8] = "usage: rift admin [--address HOST:PORT] [--token-env NAME] COMMAND\n\n  status | players | servers | groups | nodes | metrics [json] | audit\n  maintenance on|off | drain SERVER on|off | reload | shutdown [all]\n  directory [PLAYER | search PREFIX [LIMIT]] | language PLAYER LOCALE|default\n  transfer PLAYER SERVER | message PLAYER TEXT | kick PLAYER REASON | broadcast TEXT\n\n  start SERVER | stop SERVER | restart SERVER | console SERVER COMMAND | logs SERVER\n  create GROUP [PEER] | remove SERVER | group start|stop GROUP [PEER]\n  group mode GROUP dev|active | node cordon|drain|uncordon PEER\n  node plan [--spread 0..100] | warm [TEMPLATE]\n  move SERVER PEER [--keep-source|--no-copy] | move SERVER --cancel\n  templates | sync SOURCE | download TEMPLATE [refresh]\n  backup SERVER [upload [latest|ID] | refresh] | backups [SERVER [--from-here]]\n  backups forget SERVER ID|all\n  restore SERVER [s3] [latest|ID] [--node PEER]\n  restore SERVER [latest|ID] --from-here --node PEER\n\n  plugins | plugins status|logs|restart NAME | plugins run COMMAND [args]\n  plugins http GET ID /PATH | plugins http POST ID /PATH [FILE]\n  perms [COMMAND] | perms registered | perms backends | perms sync\n  perms bulk [users|groups] FILTERS ACTION [--dry-run]\n  bus [COMMAND] | cluster [COMMAND] | cluster players [OFFSET [LIMIT]]\n  cluster backup FILE | cluster leave [PEER]\n  config | history | config validate FILE | config save FILE CURRENT_REVISION\n  config rollback REVISION CURRENT_REVISION | config adopt REVISION\n\nThe default address is 127.0.0.1:9091 and the default token variable is RIFT_ADMIN_TOKEN.\n"
+const HELP: &[u8] = "usage: rift admin [--address HOST:PORT] [--token-env NAME] COMMAND\n\n  status | players | servers | groups | nodes | metrics [json] | audit\n  maintenance on|off | drain SERVER on|off | reload | shutdown [all]\n  directory [PLAYER | search PREFIX [LIMIT]] | language PLAYER LOCALE|default\n  transfer PLAYER SERVER | message PLAYER TEXT | kick PLAYER REASON | broadcast TEXT\n\n  start SERVER | stop SERVER | restart SERVER | console SERVER COMMAND | logs SERVER [CURSOR]\n  create GROUP [PEER] | remove SERVER | group start|stop GROUP [PEER]\n  group mode GROUP dev|active | node cordon|drain|uncordon PEER\n  node plan [--spread 0..100] | warm [TEMPLATE]\n  move SERVER PEER [--keep-source|--no-copy] | move SERVER --cancel\n  templates | sync SOURCE | download TEMPLATE [refresh]\n  backup SERVER [upload [latest|ID] | refresh] | backups [SERVER [--from-here]]\n  backups forget SERVER ID|all\n  restore SERVER [s3] [latest|ID] [--node PEER]\n  restore SERVER [latest|ID] --from-here --node PEER\n\n  plugins | plugins status|logs|restart NAME | plugins run COMMAND [args]\n  plugins http GET ID /PATH | plugins http POST ID /PATH [FILE]\n  perms [COMMAND] | perms registered | perms backends | perms sync\n  perms bulk [users|groups] FILTERS ACTION [--dry-run]\n  bus [COMMAND] | cluster [COMMAND] | cluster players [OFFSET [LIMIT]]\n  cluster backup FILE | cluster verify | cluster leave [PEER] | cluster leave --force\n  cluster demote NAME [--force] | cluster replace OLD NEW --fenced\n  config | history | config validate FILE | config save FILE CURRENT_REVISION\n  config rollback REVISION CURRENT_REVISION | config adopt REVISION\n\nThe default address is 127.0.0.1:9091 and the default token variable is RIFT_ADMIN_TOKEN.\n"
 
 fn usage_cli() -> i32 { stdio.err(HELP); 2 }
 
@@ -109,7 +109,8 @@ pub async fn cli() -> i32 {
     if !arg_at(index, &mut command_name) { return usage_cli() }
     var action: [u8; ..MAX_LINE] = []
     if count - index > 1 && !arg_at(index + 1, &mut action) { return usage_cli() }
-    if str.eq(&command_name, "cluster") && str.eq(&action, "backup") {
+    let exporting = str.eq(&command_name, "cluster") && str.eq(&action, "backup")
+    if exporting {
         var dest: [u8; ..MAX_LINE] = []
         if count - index != 3 || !arg_at(index + 2, &mut dest) || dest.len() == 0 { return usage_cli() }
         body.extend("cluster backup ")
@@ -174,7 +175,8 @@ pub async fn cli() -> i32 {
         }
         if !valid_line(&body) { return usage_cli() }
     }
-    match await with_timeout(20.s(), send_command(addr, verb, &route, &headers, &body)) {
+    let timeout = if exporting { 3600.s() } else { 40.s() }
+    match await with_timeout(timeout, send_command(addr, verb, &route, &headers, &body)) {
         Ok(code) => code,
         Err(_) => { stdio.err("rift: admin request timed out, check the operation's status before retrying\n"); 1 }
     }

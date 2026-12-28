@@ -30,7 +30,7 @@ fn cluster_request(req: json.Value, out: &mut [u8; >..]) -> bool {
     let command = req.get("command")
     let op = if command.exists() { command.as_str().unwrap_or("") } else { "status" }
     match op {
-        "status" | "members" | "players" | "add" | "promote" | "demote" | "remove" | "replace" | "leave" | "transfer-leader" => {}
+        "status" | "members" | "players" | "add" | "promote" | "demote" | "remove" | "replace" | "leave" | "verify" | "transfer-leader" => {}
         _ => return false,
     }
     var line: [u8; ..1024] = []
@@ -51,7 +51,7 @@ fn cluster_request(req: json.Value, out: &mut [u8; >..]) -> bool {
     cluster.command(&line, out)
 }
 
-fn control_result(p: &Principal, subject: &[u8], req: json.Value, ok: bool) {
+fn control_result(p: &Principal, subject: &[u8], req: json.Value, ok: bool, actor: &[u8] = "") {
     if !str.starts_with(subject, "rift.control.") { return }
     let op = &subject[13..subject.len()]
     match op {
@@ -72,8 +72,13 @@ fn control_result(p: &Principal, subject: &[u8], req: json.Value, ok: bool) {
         "download" => "template",
         _ => "name",
     }
-    audit(p, subject, ok, req.get(field).as_str().unwrap_or(""))
-    control_event(op, ok)
+    let target = req.get(field).as_str().unwrap_or("")
+    if actor.len() > 0 {
+        record_control(actor, op, target, ok)
+    } else {
+        audit(p, subject, ok, target)
+        control_event(op, ok)
+    }
 }
 
 fn control_event(op: &[u8], ok: bool) {

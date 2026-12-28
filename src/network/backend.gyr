@@ -66,7 +66,7 @@ pub fn down(protocol: i32, slot: usize, packet: &[u8], bungee: bool, out: &mut [
         return Action.Forward
     }
     if bungee && id == codes.to_client { return bridge(protocol, slot, packet, &mut r, out) }
-    if id == codes.tree && command_tree(protocol, packet, out) { return Action.Replace }
+    if id == codes.tree && command_tree(protocol, packet, out, slot) { return Action.Replace }
     let mapping = ids.find(protocol).unwrap_or(ids.NONE)
     if id == mapping.disconnect { return Action.Disconnect }
     if id == mapping.start_configuration && r.at == packet.len() { return Action.Reconfigure }

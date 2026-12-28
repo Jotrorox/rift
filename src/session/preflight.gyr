@@ -30,11 +30,13 @@ fn moving(slot: usize) -> bool {
     true
 }
 
-async fn cancelled(slot: usize) {
-    loop {
-        if let Progress.Cancel = STAGE[slot] { return }
-        await event.pending()
-    }
+fn interrupted(slot: usize, ticket: u64) -> bool {
+    if let Progress.Cancel = STAGE[slot] { return true }
+    ticket != 0 && !queue.dispatched(slot, ticket)
+}
+
+async fn cancelled(slot: usize, ticket: u64) {
+    while !interrupted(slot, ticket) { await event.pending() }
 }
 
 // Use a snapshot for the new login. Settings, brand and the play state
@@ -42,15 +44,16 @@ async fn cancelled(slot: usize) {
 fn snapshot(p: &Player) -> Player {
     Player {
         trace: p.trace,
-        protocol: p.protocol, ids: p.ids, phase: Phase.Login, listener: p.listener,
+        protocol: p.protocol, ids: p.ids, phase: Phase.Login, transfer_arrival: false, listener: p.listener,
         host: p.host, port: p.port, peer: p.peer, peer_port: p.peer_port, name: p.name,
         uuid: p.uuid, world_id: p.world_id, key: p.key, key_start: p.key_start, key_end: p.key_end,
-        settings: p.settings, brand: p.brand, slot: p.slot, negotiated: false, admitted: false, identified: true, forced: false, cause: players.Cause.Command, attempt: None, signed_chat: p.signed_chat, playing: false, announced: p.announced, switch_reason: [], failure: [],
+        settings: p.settings, brand: p.brand, slot: p.slot, negotiated: false, admitted: false, identified: true, forced: false, cause: players.Cause.Command, attempt: None, receipt: None, signed_chat: p.signed_chat, playing: false, announced: p.announced,
+        switch_reason: mem.empty<u8>(), notice: Notice.Failed, failure: [],
     }
 }
 
 async fn prepare(p: &mut Player, t: &mut translate.Route,
-    body: &mut mem.Buffer<u8>, destination: Destination) -> Result<(Link, Reservation), Failure> {
+    body: &mut mem.Buffer<u8>, destination: Destination, ticket: u64) -> Result<(Link, Reservation), Failure> {
     let slot = p.slot
     // Keep an ordered snapshot across awaits. A direct command names
     // exactly one destination even when it happens to be the first hub.
@@ -65,16 +68,20 @@ async fn prepare(p: &mut Player, t: &mut translate.Route,
         }
         Destination.Hubs => { choices = policy.CURRENT.hubs }
     }
-    if choices.len() > 0 { p.trace.backend = choices[0] }
+    logger.backend(&mut p.trace, if choices.len() > 0 { policy.target_slot(choices[0]) } else { config.NONE })
     // During a mass transfer keep the old worlds usable as the candidate
     // budget fills. A cancelled client must not hold or wait for a permit.
     while IN_FLIGHT >= policy.STAGING {
-        if let Progress.Cancel = STAGE[slot] { return Err(Failure.Gone) }
+        if interrupted(slot, ticket) {
+            STAGE[slot] = Progress.Ready
+            event.wake_set(event.me())
+            return Err(Failure.Gone)
+        }
         await timer.after(10.ms())
     }
     IN_FLIGHT += 1
     let result: Result<(Link, Reservation), Failure> = select {
-        _ = cancelled(slot) => Err(Failure.Gone),
+        _ = cancelled(slot, ticket) => Err(Failure.Gone),
         attempt = change(p, t, body, &choices, false, generation) => attempt,
     }
     IN_FLIGHT -= 1
@@ -100,18 +107,22 @@ async fn current(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.R
 // Once both sides have stopped writing, either commit the staged connection
 // or release it and report what happened to the original world.
 async fn finish_transfer(p: &mut Player, c: &mut Link, fresh: &mut translate.Route, body: &mut mem.Buffer<u8>,
-    staged: &mem.Buffer<u8>, candidate: &Player, flow: Flow,
+    staged: &mem.Buffer<u8>, candidate: &Player, flow: Flow, ticket: u64,
     result: Result<(Link, Reservation), Failure>) -> Result<Link, Failure> {
     // The staged connection no longer owns this attempt. Finish it here
     // on rollback or in the live relay after the new world is usable.
     p.attempt = candidate.attempt
+    // The old relay can process /queue leave during the final flush
+    // even after a candidate has acquired its seat and socket.
+    let withdrawn = ticket != 0 && !queue.dispatched(p.slot, ticket)
     var denied = false
     match result {
         Ok((next, lease)) => {
             let usable = match flow { Flow.Continue => true, Flow.Lost => true, _ => false }
-            if usable && in_play(p) && access(candidate, lease.to) {
+            if !withdrawn && usable && in_play(p) && access(candidate, lease.to) {
                 mem.clear(body)
                 if wire.append(body, mem.values(staged)) {
+                    p.trace = candidate.trace
                     await joined(p, lease, fresh, false)
                     return Ok(next)
                 }
@@ -122,15 +133,18 @@ async fn finish_transfer(p: &mut Player, c: &mut Link, fresh: &mut translate.Rou
         }
         Err(failure) => {
             p.failure = candidate.failure
+            p.notice = candidate.notice
             if let Failure.Denied = failure { denied = true }
         }
     }
     await report_transfer(p, false)
-    if let Flow.Continue = flow { logger.switch_failed(&candidate.trace, &p.failure, denied) }
-    queue.failure(p.slot)
+    answer_operator(p, false)
+    queue.failure(p.slot, ticket)
     match flow {
         Flow.Continue => {
-            if tell(p, c, "", &p.failure).is_err() || (await link.flush(c)).is_err() { return Err(Failure.Gone) }
+            if withdrawn { return Err(Failure.Retry) }
+            logger.switch_failed(&candidate.trace, &p.failure, denied)
+            if tell_failure(p, c, candidate.cause, mem.values(staged)).is_err() || (await link.flush(c)).is_err() { return Err(Failure.Gone) }
             Err(Failure.Retry)
         }
         Flow.Reconfigure => Err(Failure.Reconfigure),
@@ -144,15 +158,17 @@ async fn replacement(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut transla
     fresh: &mut translate.Route, body: &mut mem.Buffer<u8>, flow: Flow) -> Result<Link, Failure> {
     if let Flow.Reconfigure = flow { return Err(Failure.Reconfigure) }
     var end = flow
-    if let Flow.Move(destination, forced, cause) = flow {
+    if let Flow.Move(destination, forced, cause, ticket) = flow {
         var staged = mem.empty<u8>()
         var candidate = snapshot(p)
         candidate.forced = forced
         candidate.cause = cause
         STAGE[p.slot] = Progress.Pending
-        let (old, prepared) = await join(current(p, c, b, t, body), prepare(&mut candidate, fresh, &mut staged, destination))
+        let (old, prepared) = await join(current(p, c, b, t, body), prepare(&mut candidate, fresh, &mut staged, destination, ticket))
         STAGE[p.slot] = Progress.Idle
-        let result = await finish_transfer(p, c, fresh, body, &staged, &candidate, old, prepared)
+        let result = await finish_transfer(p, c, fresh, body, &staged, &candidate, old, ticket, prepared)
+        let Player { switch_reason, .. } = candidate
+        let _ = mem.release(switch_reason)
         let _ = mem.release(staged)
         match result {
             Ok(next) => return Ok(next),

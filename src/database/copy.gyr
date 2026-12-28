@@ -96,6 +96,19 @@ fn copy_components(src: &Session, dst: &Session, replace: bool, expected: u32,
         if rows != HISTORY_PAGE { break }
         first += rows
     }
+    // Keep both generations of every large extension store. A failed
+    // write may have left unreferenced blocks, just as for audit pages.
+    var extension: i64 = 1
+    while copied < expected && extension <= 2147483647 {
+        let cursor = fmt.text(n = 24, "{}", extension)
+        if !op(src, Op.Get, out, Component.NextExtension, cursor.bytes()) { return false }
+        let next = match str.parse_i64(out) { Some(v) => v, None => return false }
+        if next == 0 { break }
+        if next < extension || next > 2147483647 || !op(src, Op.Get, data, Component.Extension, out) ||
+            key(Component.Extension, data) != Some(-next) || !op(dst, Op.Put, out, Component.Extension, data) { return false }
+        copied += 1
+        extension = next + 1
+    }
     // Archive pages start at zero and follow the directory in slot order.
     // Include any uncommitted suffix left by an interrupted snapshot write.
     var page: usize = 0

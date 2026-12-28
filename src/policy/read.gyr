@@ -97,7 +97,7 @@ fn flag(m: &mut lua.VM, t: HostValue, key: &[u8], otherwise: bool) -> Result<boo
 }
 
 fn backend(m: &lua.VM, value: HostValue) -> Option<usize> {
-    match lua.value_bytes(m, value) { Ok(s) => config.backend(s), Err(_) => None }
+    match lua.value_bytes(m, value) { Ok(s) => config.target(s), Err(_) => None }
 }
 
 fn backends(m: &mut lua.VM, list: HostValue, out: &mut [usize; ..config.MAX_BACKENDS]) -> Result<bool, lua.Error> {
@@ -184,9 +184,9 @@ fn limits(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         NEXT.per_address = number(m, l, "max_connections_per_address", 256, 1, CONNECTIONS)?
         NEXT.max_players = number(m, l, "max_players", DEFAULT_CONNECTIONS, 1, CONNECTIONS)?
         NEXT.handshake_ms = number(m, l, "handshake_timeout_ms", 5000, 100, 120000)?
-        NEXT.connect_ms = number(m, l, "connect_timeout_ms", 5000, 10, 120000)?
+        NEXT.connect_ms = number(m, l, "connect_timeout_ms", 5000, 10, 3600000)?
         NEXT.idle_ms = number(m, l, "idle_timeout_ms", 0, 0, 3600000)?
-        NEXT.buffer_size = number(m, l, "buffer_size", 32768, 1024, 1048576)?
+        NEXT.buffer_size = number(m, l, "buffer_size", 32768, 1024, 8388608)?
     }
     let r = lua.get_field(m, t, "rate_limit")?
     NEXT.automatic_rate = nil(r)
@@ -214,7 +214,9 @@ fn limits(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     let d = lua.get_field(m, t, "draining")?
     var names: [usize; ..config.MAX_BACKENDS] = []
     if !backends(m, d, &mut names)? { return Ok(false) }
-    for i in 0..names.len() { NEXT.draining[names[i]] = true }
+    for target in &names {
+        if target_generation(target) != 0 { NEXT.first_draining[target_slot(target)] = true } else { NEXT.draining[target] = true }
+    }
     Ok(VALID)
 }
 
@@ -281,15 +283,17 @@ fn network(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
         while let Some((k, v)) = lua.table_next(m, f, key)? {
             key = k
             let i = match backend(m, k) { Some(i) => i, None => return Ok(bad("unknown source of fallbacks")) }
-            if !backends(m, v, &mut NEXT.fallbacks[i])? { return Ok(false) }
-            for j in 0..NEXT.fallbacks[i].len() {
-                if NEXT.fallbacks[i][j] == i { return Ok(bad("a server cannot be its own fallback")) }
+            var targets: [usize; ..config.MAX_BACKENDS] = []
+            if !backends(m, v, &mut targets)? { return Ok(false) }
+            for destination in &targets {
+                if destination == i { return Ok(bad("a server cannot be its own fallback")) }
             }
+            if target_generation(i) != 0 { NEXT.first_fallbacks[target_slot(i)] = targets } else { NEXT.fallbacks[i] = targets }
         }
     }
     let net = lua.get_field(m, root, "network")?
     if nil(net) { return Ok(VALID) }
-    if !fields(m, net, "network", "initial hubs hub access on_kick bungeecord server_permission")? { return Ok(false) }
+    if !fields(m, net, "network", "initial hubs hub access on_kick bungeecord server_permission commands")? { return Ok(false) }
     NEXT.bungeecord = flag(m, net, "bungeecord", false)?
     let initial = lua.get_field(m, net, "initial")?
     let hubs = lua.get_field(m, net, "hubs")?
@@ -339,7 +343,7 @@ fn queues(m: &mut lua.VM, root: HostValue, seats: usize) -> Result<bool, lua.Err
             if n < 1 || n > seats as i64 {
                 return Ok(bad(fmt.text(n = 96, "queue capacities must be integers from 1 to {}", seats).bytes()))
             }
-            NEXT.capacity[b] = n as usize
+            if target_generation(b) != 0 { NEXT.first_capacity[target_slot(b)] = n as usize } else { NEXT.capacity[b] = n as usize }
         }
     }
     Ok(VALID)
@@ -431,7 +435,7 @@ pub fn configure(m: &mut lua.VM, t: HostValue, groups: &[usize] = &[]) -> Result
     let group = lua.get_field(m, t, "cluster")?
     let coordinated = table(m, group) && flag(m, group, "queues", false)?
     let seats = if coordinated { players.MAX * config.CLUSTER_MEMBERS } else { players.MAX }
-    if !network(m, t)? || !backend_options(m, t, groups, seats)? || !queues(m, t, seats)? { return Ok(false) }
+    if !network(m, t)? || !backend_options(m, t, groups, seats)? || !queues(m, t, seats)? || !commands(m, t, groups)? { return Ok(false) }
     // Downstream validators inspect the candidate forwarding settings. The
     // script owner restores its snapshot on any later validation failure.
     config.ONLINE = NEXT.online

@@ -13,7 +13,7 @@ use players
 use str
 use wire
 
-const MAX_ENTRIES: usize = 129
+const MAX_ENTRIES: usize = 257
 const MAX_ICON: usize = 16384
 // One representation per text format boundary. Adjacent equal encodings
 // share their storage, including every profile for an ordinary plain MOTD.
@@ -96,7 +96,7 @@ fn image(url: &mut [u8; >..], value: &[u8], allow_file: bool) -> bool {
 
 fn status_text(m: &mut lua.VM, v: HostValue, cfg: &Settings, key: &[u8], fallback: &[u8], out: &mut [u8; >..]) -> Result<bool, lua.Error> {
     if !absent(v) { return text_value(m, v, out) }
-    if lookup(cfg, key, "").is_some() {
+    if has_template(cfg, key) {
         out.extend("message:")
         out.extend(key)
     } else { out.extend(fallback) }

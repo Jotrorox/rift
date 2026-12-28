@@ -1,0 +1,323 @@
+// A game host has a service route, never a peer ID. On a controller the
+// upper half of the service route table is reserved for these agents.
+// An agent has no cluster routes. Its authenticated controllers occupy the
+// first range and its sibling hosts have read-only, indirect status.
+use bus
+use config
+use crypto.hkdf
+use crypto.sha256
+use lua
+use lua.HostValue
+use managed
+use os.file
+use os.socket
+use quic
+use str
+use tls
+
+struct Agent { name: [u8; ..64], verifier: [u8; 32] }
+const NO_AGENT: Agent = Agent { name: [], verifier: [0; 32] }
+struct Controller { name: [u8; ..64], address: [u8; ..255] }
+struct Nodes {
+    name: [u8; ..64], listen: [u8; ..255], certificate: [u8; ..2048], key: [u8; ..2048],
+    hosts: [Agent; ..bus.PEERS], agent: bool, controllers: [Controller; ..bus.PEERS],
+    ca: [u8; ..2048], server_name: [u8; ..253], token: [u8; 32],
+}
+const NO_NODES: Nodes = Nodes {
+    name: [], listen: [], certificate: [], key: [], hosts: [], agent: false, controllers: [],
+    ca: [], server_name: [], token: [0; 32],
+}
+static var NODES: Nodes = NO_NODES
+static var NEXT_NODES: Nodes = NO_NODES
+static var NODE_GENERATION: [u64; bus.PEERS] = [0; bus.PEERS]
+static var AGENT_GENERATION: u64 = 0
+// Only node init asks for the effective environment binding of one host.
+// The normal controller retains verifiers and no setup state.
+static var SETUP_HOST: [u8; ..64] = []
+static var SETUP_VARIABLE: [u8; ..255] = []
+
+pub fn valid_node_name(name: &[u8]) -> bool {
+    bus.valid_name(name) && str.is_alnum(name[0]) && !str.eq_ignore_case(name, "local")
+}
+
+pub fn node_variable(name: &[u8]) -> [u8; ..255] {
+    if equal_bytes(name, &SETUP_HOST) && SETUP_VARIABLE.len() != 0 { return SETUP_VARIABLE }
+    return default_node_variable(name)
+}
+
+pub fn setup_host(name: &[u8]) { SETUP_HOST.extend(name) }
+
+pub fn default_node_variable(name: &[u8]) -> [u8; ..255] {
+    var variable: [u8; ..255] = []
+    variable.extend("RIFT_NODE_")
+    for c in name { variable.push(if str.is_alnum(c) { str.upper(c) } else { b'_' }) }
+    variable.extend("_TOKEN")
+    variable
+}
+
+fn read_node_token(m: &mut lua.VM, t: HostValue, name: &[u8], out: &mut [u8; 32]) -> Result<bool, lua.Error> {
+    var key: [u8; ..255] = []
+    if !bus.setting(m, t, "token_env", &mut key, true)? { return Ok(bad("invalid node token_env")) }
+    if key.len() == 0 {
+        if NEXT_NODES.agent { key.extend("RIFT_NODE_TOKEN") } else { key = default_node_variable(name) }
+    }
+    if !str.is_alpha(key[0]) && key[0] != b'_' { return Ok(bad("invalid node token_env")) }
+    for c in key { if !str.is_alnum(c) && c != b'_' { return Ok(bad("invalid node token_env")) } }
+    if !NEXT_NODES.agent && equal_bytes(name, &SETUP_HOST) {
+        SETUP_VARIABLE = key
+    }
+    var token: [u8; 1025] = [0; 1025]
+    let n = config.credential(&key, &mut token).unwrap_or(0)
+    if n < 32 || n > 1024 { return Ok(bad("each node token must contain 32 to 1024 printable non-space ASCII bytes")) }
+    for c in &token[0..n] { if c < 33 || c > 126 { return Ok(bad("invalid character in node token")) } }
+    out = sha256.digest_of(&token[0..n])
+    Ok(true)
+}
+
+fn add_node(name: &[u8], verifier: [u8; 32]) -> bool {
+    if !valid_node_name(name) || equal_bytes(name, &NEXT_NODES.name) ||
+        NEXT_NODES.hosts.len() == bus.PEERS || service_peer(name).is_some() {
+        return bad("game hosts need unique names distinct from controllers and cluster peers")
+    }
+    for peer in NEXT.members {
+        if equal_bytes(name, &peer.name) { return bad("a cluster member cannot also be a game host agent") }
+    }
+    if !NEXT_NODES.agent {
+        for host in NEXT_NODES.hosts {
+            if hkdf.ct_eq(&host.verifier, &verifier) { return bad("each game host needs its own node token") }
+        }
+        if NEXT.token.len() > 0 && hkdf.ct_eq(&sha256.digest_of(&NEXT.token), &verifier) {
+            return bad("a node must not use the cluster token")
+        }
+    }
+    var host = Agent { name: [], verifier: verifier }
+    host.name.extend(name)
+    var i = NEXT_NODES.hosts.len()
+    NEXT_NODES.hosts.push(host)
+    while i != 0 && str.less(name, &NEXT_NODES.hosts[i - 1].name) {
+        NEXT_NODES.hosts[i] = NEXT_NODES.hosts[i - 1]
+        i -= 1
+    }
+    NEXT_NODES.hosts[i] = host
+    true
+}
+
+fn read_controller(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let allowed: [&[u8]; 6] = ["name", "listen", "certificate", "private_key", "hosts", "services"]
+    if !bus.fields(m, t, &allowed, "nodes")? { return Ok(false) }
+    if check_witness() { return Ok(bad("a witness cannot control game hosts")) }
+    if !bus.setting(m, t, "name", &mut NEXT_NODES.name, NEXT.name.len() > 0)? { return Ok(bad("expected nodes.name")) }
+    if NEXT_NODES.name.len() == 0 { NEXT_NODES.name = NEXT.name }
+    if !valid_node_name(&NEXT_NODES.name) { return Ok(bad("invalid nodes.name")) }
+    if NEXT.name.len() != 0 {
+        if !equal_bytes(&NEXT_NODES.name, &NEXT.name) { return Ok(bad("nodes.name must match cluster.peer")) }
+        if let HostValue.Nil = lua.get_field(m, t, "services")? {} else { return Ok(bad("put a clustered controller's services in cluster.services")) }
+    }
+    if !bus.setting(m, t, "listen", &mut NEXT_NODES.listen, false)? { return Ok(bad("invalid nodes.listen")) }
+    let addr = match check_node_listener() { Some(a) => a, None => return Ok(bad("nodes.listen must be HOST:PORT")) }
+    if addr.port == 0 { return Ok(bad("nodes.listen requires a nonzero port")) }
+    if let Some(other) = check_listener() {
+        if config.overlaps(addr, other) { return Ok(bad("nodes.listen overlaps cluster.listen")) }
+    }
+    if let Some(other) = bus.check_listener() {
+        if config.overlaps(addr, other) { return Ok(bad("nodes.listen overlaps messaging.listen")) }
+    }
+    if !bus.path(m, t, "certificate", &mut NEXT_NODES.certificate)? ||
+        !bus.path(m, t, "private_key", &mut NEXT_NODES.key)? ||
+        quic.check_identity(&NEXT_NODES.certificate, &NEXT_NODES.key, &NEXT_NODES.certificate).is_err() {
+        return Ok(bad("cannot load nodes.certificate and matching nodes.private_key"))
+    }
+    let hosts = lua.get_field(m, t, "hosts")?
+    var at = HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, hosts, at)? {
+        at = key
+        let name = lua.value_bytes(m, key)?
+        if !valid_node_name(name) { return Ok(bad("invalid game host name")) }
+        var verifier: [u8; 32] = [0; 32]
+        if !bus.fields(m, value, &["token_env"], "nodes.hosts")? ||
+            !read_node_token(m, value, name, &mut verifier)? || !add_node(name, verifier) { return Ok(false) }
+    }
+    Ok(stage_node_routes())
+}
+
+// Keep slots stable for active connections, grants and pending file calls.
+// An earlier-sorting addition must never redirect another game's traffic.
+// Vacant slots can be reused after their old session has been retired.
+fn stage_node_routes() -> bool {
+    let ordered = NEXT_NODES.hosts
+    if !INITIALIZED || NODES.agent || NODES.name.len() == 0 { return true }
+    NEXT_NODES.hosts.clear()
+    var retained: [bool; bus.PEERS] = [false; bus.PEERS]
+    for k, old in NODES.hosts {
+        var host = NO_AGENT
+        for j, candidate in ordered {
+            if equal_bytes(&old.name, &candidate.name) {
+                host = candidate
+                retained[j] = true
+                break
+            }
+        }
+        if host.name.len() == 0 && REQUESTED[bus.PEERS + k].regular > 0 {
+            return bad("cannot remove a game host with assigned games")
+        }
+        NEXT_NODES.hosts.push(host)
+    }
+    var next: usize = 0
+    for j, host in ordered {
+        if retained[j] { continue }
+        while next < NEXT_NODES.hosts.len() && NEXT_NODES.hosts[next].name.len() != 0 { next += 1 }
+        if next == NEXT_NODES.hosts.len() { NEXT_NODES.hosts.push(host) } else { NEXT_NODES.hosts[next] = host }
+    }
+    true
+}
+
+fn publish_node_routes() {
+    if !same_nodes() { return }
+    if NODES.agent {
+        if !hkdf.ct_eq(&NODES.token, &NEXT_NODES.token) {
+            AGENT_GENERATION += 1
+            NODES.token = NEXT_NODES.token
+            for peer in 0..NODES.controllers.len() { REMOTE_EPOCH[peer] = 0 }
+        }
+        return
+    }
+    for k, old in NODES.hosts {
+        let host = &NEXT_NODES.hosts[k]
+        if equal_bytes(&old.name, &host.name) && hkdf.ct_eq(&old.verifier, &host.verifier) { continue }
+        let peer = bus.PEERS + k
+        NODE_GENERATION[k] += 1
+        NODE_EPOCH[k] = 0
+        services_lost(peer)
+        MACHINES[peer] = EMPTY_MACHINE
+    }
+    NODES.hosts = NEXT_NODES.hosts
+}
+
+pub fn valid_node_ca(path: &[u8]) -> bool {
+    if !file.is_file(path) { return false }
+    var data: [u8; 65536] = [0; 65536]
+    let end = tls.load_pem(path, &mut data).unwrap_or(0)
+    var at: usize = 0
+    while at < end {
+        let der = match tls.der_read(&data[0..end], at) { Some(d) => d, None => return false }
+        let cert = match tls.x509_parse(&data[at..der.end]) { Some(c) => c, None => return false }
+        if !cert.ca || !cert.issue { return false }
+        at = der.end
+    }
+    end > 0
+}
+
+fn read_agent(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    NEXT_NODES.agent = true
+    let allowed: [&[u8]; 6] = ["name", "controllers", "token_env", "ca", "server_name", "services"]
+    if !bus.fields(m, t, &allowed, "node")? { return Ok(false) }
+    if !bus.setting(m, t, "name", &mut NEXT_NODES.name, false)? ||
+        !valid_node_name(&NEXT_NODES.name) { return Ok(bad("invalid node.name")) }
+    if !read_node_token(m, t, &NEXT_NODES.name, &mut NEXT_NODES.token)? { return Ok(false) }
+    if !bus.path(m, t, "ca", &mut NEXT_NODES.ca)? || !valid_node_ca(&NEXT_NODES.ca) {
+        return Ok(bad("node.ca must name a PEM file of trusted controller CAs"))
+    }
+    if !bus.setting(m, t, "server_name", &mut NEXT_NODES.server_name, true)? ||
+        NEXT_NODES.server_name.len() != 0 && !node_server_name(&NEXT_NODES.server_name) {
+        return Ok(bad("invalid node.server_name"))
+    }
+    let list = lua.get_field(m, t, "controllers")?
+    var at = HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, list, at)? {
+        at = key
+        let name = lua.value_bytes(m, key)?
+        let address = lua.value_bytes(m, value)?
+        if !valid_node_name(name) || equal_bytes(name, &NEXT_NODES.name) || NEXT_NODES.controllers.len() == bus.PEERS ||
+            node_endpoint(address).is_none() {
+            return Ok(bad("node.controllers must map distinct controller names to HOST:PORT addresses"))
+        }
+        for item in NEXT_NODES.controllers {
+            if equal_bytes(&item.address, address) { return Ok(bad("duplicate node controller address")) }
+        }
+        var item = Controller { name: [], address: [] }
+        item.name.extend(name)
+        item.address.extend(address)
+        var i = NEXT_NODES.controllers.len()
+        NEXT_NODES.controllers.push(item)
+        while i != 0 && str.less(name, &NEXT_NODES.controllers[i - 1].name) {
+            NEXT_NODES.controllers[i] = NEXT_NODES.controllers[i - 1]
+            i -= 1
+        }
+        NEXT_NODES.controllers[i] = item
+    }
+    if NEXT_NODES.controllers.len() == 0 { return Ok(bad("node.controllers requires at least one controller")) }
+    // Only the trusted local file supplies games and launch instructions.
+    // Sibling addresses are part of the group contract, never dial targets.
+    for i in 0..config.NBACKENDS {
+        if !config.present(i) { continue }
+        if !managed.candidate_launch(i) || !managed.candidate_export(i) && !managed.candidate_group_slot(i) {
+            return Ok(bad("a node may only run explicitly exported managed games"))
+        }
+        let owner = managed.candidate_owner(i)
+        if managed.candidate_group_slot(i) && owner.len() == 0 { return Ok(bad("node service groups require hosts")) }
+        if owner.len() == 0 || equal_bytes(owner, &NEXT_NODES.name) { continue }
+        if let Some(peer) = service_peer(owner) {
+            if peer < bus.PEERS { return Ok(bad("a controller cannot be a sibling game host")) }
+        } else if !add_node(owner, [0; 32]) { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn read_nodes(m: &mut lua.VM, root: HostValue) -> Result<bool, lua.Error> {
+    NEXT_NODES = NO_NODES
+    let agent = lua.get_field(m, root, "node")?
+    if let HostValue.Nil = agent {} else { return Ok(read_agent(m, agent)? && read_services(m, agent)?) }
+    let controller = lua.get_field(m, root, "nodes")?
+    if let HostValue.Nil = controller {} else {
+        if !read_controller(m, controller)? { return Ok(false) }
+        if NEXT.name.len() == 0 { return read_services(m, controller) }
+    }
+    if NEXT.name.len() != 0 { return read_services(m, lua.get_field(m, root, "cluster")?) }
+    Ok(true)
+}
+
+fn same_nodes() -> bool {
+    let a = &NODES
+    let b = &NEXT_NODES
+    if a.agent != b.agent || !equal_bytes(&a.name, &b.name) || !equal_bytes(&a.listen, &b.listen) ||
+        !equal_bytes(&a.certificate, &b.certificate) || !equal_bytes(&a.key, &b.key) ||
+        !equal_bytes(&a.ca, &b.ca) || !equal_bytes(&a.server_name, &b.server_name) ||
+        a.controllers.len() != b.controllers.len() { return false }
+    if !a.agent { return true }
+    if a.hosts.len() != b.hosts.len() { return false }
+    for i, host in a.hosts {
+        if !equal_bytes(&host.name, &b.hosts[i].name) || !hkdf.ct_eq(&host.verifier, &b.hosts[i].verifier) { return false }
+    }
+    for i, c in a.controllers {
+        if !equal_bytes(&c.name, &b.controllers[i].name) || !equal_bytes(&c.address, &b.controllers[i].address) { return false }
+    }
+    true
+}
+
+pub fn check_node_listener() -> Option<socket.SocketAddr> { config.address(&NEXT_NODES.listen) }
+pub fn node_listener() -> Option<socket.SocketAddr> { config.address(&NODES.listen) }
+pub fn node_server_name(name: &[u8]) -> bool {
+    name.len() <= 253 && config.valid_host(name) && name[0] != b'*' && name[0] != b'['
+}
+
+pub fn node_endpoint(address: &[u8]) -> Option<(&[u8], u16)> {
+    if address.len() > 255 { return None }
+    let (host, port) = match transfer_address(address) { Some(pair) => pair, None => return None }
+    if node_server_name(host) { Some((host, port)) } else { None }
+}
+
+pub fn node_settings() -> (&[u8], &[u8], &[u8], &[u8]) {
+    (&NEXT_NODES.name, &NEXT_NODES.listen, &NEXT_NODES.certificate, &NEXT_NODES.key)
+}
+
+fn service_name(peer: usize) -> [u8; ..64] {
+    var name: [u8; ..64] = []
+    name.extend(host_name(peer))
+    name
+}
+
+fn service_connected(peer: usize) -> bool {
+    if NODES.agent { return peer < NODES.controllers.len() && REMOTE_EPOCH[peer] != 0 }
+    if peer < bus.PEERS { return serving_peer(peer) }
+    peer < HERE && NODE_EPOCH[peer - bus.PEERS] != 0 && (LIVE.id == 0 || allocated(LIVE.id) && !is_witness())
+}

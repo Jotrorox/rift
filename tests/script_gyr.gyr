@@ -71,7 +71,9 @@ fn command_completion_preserves_the_unfinished_argument() {
     completed_argument("go   eas", "eas", "eas", 1)
     completed_argument("/go north   ", "north   ", "", 2)
     completed_argument("/go  north  🚀  sou", "north  🚀  sou", "sou", 3)
-    assert(config.reserved("LoBbY"))
+    assert(config.reserved("SeRvEr") && config.reserved("HuB"))
+    assert(!config.reserved("LoBbY") && !config.reserved("QuEuE"))
+    assert(!config.reserved("PeRmS") && !config.reserved("Rp"))
     assert(!config.reserved("hub2"))
 }
 

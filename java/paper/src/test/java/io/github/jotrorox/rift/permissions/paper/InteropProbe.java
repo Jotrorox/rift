@@ -9,6 +9,7 @@ import io.github.jotrorox.rift.network.RiftNetwork;
 import io.github.jotrorox.rift.permissions.ContextSet;
 import io.github.jotrorox.rift.permissions.RiftPermissions;
 import io.github.jotrorox.rift.permissions.client.PermissionsClient;
+import java.net.InetAddress;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.UUID;
@@ -19,10 +20,15 @@ import net.milkbowl.vault.chat.Chat;
 import net.milkbowl.vault.permission.Permission;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerLoginEvent;
+import org.bukkit.event.server.ServerLoadEvent;
 import org.bukkit.permissions.PermissibleBase;
 import org.mockbukkit.mockbukkit.MockBukkit;
 import org.mockbukkit.mockbukkit.ServerMock;
 import org.mockbukkit.mockbukkit.entity.PlayerMock;
+import org.spigotmc.event.player.PlayerSpawnLocationEvent;
 
 /** Real Rift backend with MockBukkit, Vault's services and a PlaceholderAPI expansion. */
 public final class InteropProbe {
@@ -56,6 +62,7 @@ public final class InteropProbe {
         }
     }
 
+    @SuppressWarnings({"deprecation", "removal"})
     private static void lifecycle(UUID id) throws Exception {
         var server = MockBukkit.mock();
         try {
@@ -71,7 +78,23 @@ public final class InteropProbe {
             var calculator = client.contexts().register((Player p, ContextSet.Builder values) ->
                     values.add("region", "spawn").add("tag", "red").add("tag", "event")
                             .add("private", "no").add("server", "wrong"));
+            client.load(id).get(10, TimeUnit.SECONDS);
+            var manager = server.getPluginManager();
+            manager.callEvent(new ServerLoadEvent(ServerLoadEvent.LoadType.STARTUP));
+            check(PlayerLoginEvent.getHandlerList().getRegisteredListeners().length == 0
+                    && PlayerSpawnLocationEvent.getHandlerList().getRegisteredListeners().length == 0,
+                    "no legacy hooks on a modern server");
+            manager.registerEvent(PlayerLoginEvent.class, new Listener() {}, EventPriority.NORMAL,
+                    (listener, event) -> check(player.hasPermission("build.place"), "legacy login check"), plugin);
+            manager.registerEvent(PlayerSpawnLocationEvent.class, new Listener() {}, EventPriority.NORMAL,
+                    (listener, event) -> check(player.hasPermission("build.place"), "spawn check"), plugin);
+            manager.callEvent(new ServerLoadEvent(ServerLoadEvent.LoadType.STARTUP));
+            manager.callEvent(new PlayerLoginEvent(player, "localhost", InetAddress.getLoopbackAddress()));
+            check(player.perm != original && player.hasPermission("build.place"), "legacy login injection");
+            var injected = player.perm;
+            manager.callEvent(new PlayerSpawnLocationEvent(player, player.getLocation()));
             server.addPlayer(player);
+            check(player.perm == injected, "no double injection at spawn or join");
             await(() -> client.compiled(id).isPresent(), "player snapshot");
             check(player.perm != original && player.hasPermission("build.place"), "injected grant");
             check(!player.hasPermission("build.delete"), "injected denial");
@@ -151,12 +174,33 @@ public final class InteropProbe {
             check("true".equals(expansion.onRequest(player, "in_group_BUILDER")), "group placeholder");
             check("false".equals(expansion.onRequest(player, "has_permission_build.delete")), "check placeholder");
             check(expansion.onRequest(player, "unknown") == null, "unknown placeholder");
+            var groupsReady = new CompletableFuture<Boolean>();
+            var listener = client.onGroups(() -> groupsReady.complete(client.groups().stream()
+                    .anyMatch(group -> group.name().equals("builder") && group.weight() == 7)));
+            check(lookups.apply("spawn", "group", "builder", "meta", "setprefix", "850", "[VIP]"),
+                    "higher-priority group prefix");
+            check(groupsReady.get(10, TimeUnit.SECONDS), "group directory callback");
+            listener.close();
             String prefix = "A \"quoted\" value \\...";
+            chat.setPlayerPrefix("spawn", player, "[Previous]");
             chat.setPlayerPrefix("spawn", player, prefix);
             await(() -> prefix.equals(chat.getPlayerPrefix("spawn", player)), "Vault prefix write");
+            check(client.compiled(id).orElseThrow().prefix().stream()
+                    .anyMatch(entry -> entry.priority() == 860 && entry.text().equals(prefix)),
+                    "Vault beats inherited priority without increasing it on each write");
             check("[Build] ".equals(chat.getPlayerPrefix("nether", player)), "cross-world prefix");
             chat.setPlayerPrefix("spawn", player, "");
-            await(() -> "[Build] ".equals(chat.getPlayerPrefix("spawn", player)), "clear Vault priority");
+            await(() -> "[VIP]".equals(chat.getPlayerPrefix("spawn", player)), "clear Vault priority");
+            chat.setGroupPrefix("spawn", "builder", "[Group]");
+            check("[Group]".equals(chat.getGroupPrefix("spawn", "builder")), "Vault beats direct group prefix");
+            chat.setGroupPrefix("spawn", "builder", null);
+            check("[VIP]".equals(chat.getGroupPrefix("spawn", "builder")), "preserve non-Vault group prefix");
+            check(lookups.apply("spawn", "group", "builder", "meta", "removeprefix", "850"),
+                    "remove higher-priority group prefix");
+            chat.setGroupSuffix("spawn", "builder", "!");
+            check("!".equals(chat.getGroupSuffix("spawn", "builder")), "group suffix");
+            chat.setGroupSuffix("spawn", "builder", null);
+            check("".equals(chat.getGroupSuffix("spawn", "builder")), "clear group suffix");
             check(permissions.playerAdd("spawn", player, "games.chat"), "Vault permission write");
             await(() -> permissions.playerHas("spawn", player, "games.chat"), "Vault permission sync");
             check(permissions.playerRemove("spawn", player, "games.chat"), "Vault permission removal");

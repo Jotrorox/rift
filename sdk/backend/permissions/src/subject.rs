@@ -353,13 +353,13 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            groups: 1024,
-            group_nodes: 256,
-            user_nodes: 512,
-            parents: 16,
-            contexts: 32,
-            tracks: 64,
-            compiled_entries: 4096,
+            groups: 65_536,
+            group_nodes: 65_536,
+            user_nodes: 65_536,
+            parents: 65_536,
+            contexts: 256,
+            tracks: 4096,
+            compiled_entries: crate::compiled::MAX_ENTRIES,
             batch: 16,
         }
     }

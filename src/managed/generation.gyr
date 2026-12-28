@@ -14,16 +14,18 @@ use policy
 use str
 
 static var SERIALS: [u64; MAX] = [0; MAX]
+static var RECOVERED_THROUGH: [u64; MAX] = [0; MAX]
+// A legacy, non-Raft controller cannot read an offline owner's high-water
+// mark. Start its new layout in a separate range, still exact in Lua/JSON.
+const EXPANDED_BASE: u64 = 0x1000000000000
 
 pub fn instance_id(i: usize) -> u64 { if i < MAX { SERIALS[i] } else { 0 } }
 pub fn instance_name(i: usize) -> &[u8] { config.instance(i) }
 
-fn projected_name(i: usize, g: Group, id: u64) -> Option<[u8; ..32]> {
-    if id == 0 { return Some(config.BACKENDS[i].name) }
-    if g.slots == 0 || (id - 1) % (g.slots as u64) != (i - g.first) as u64 { return None }
-    if id <= g.slots as u64 { return Some(config.BACKENDS[i].name) }
+fn registration_label(group: &[u8], id: u64) -> [u8; ..32] {
     let suffix = fmt.text(n = 24, "-{}", id)
-    var label = config.BACKENDS[g.first].name
+    var label: [u8; ..32] = []
+    label.extend(group)
     if label.len() + suffix.bytes().len() > 32 {
         // Keep even a maximum-length group usable when the next decimal
         // suffix grows. The discriminator distinguishes truncated stems.
@@ -31,17 +33,45 @@ fn projected_name(i: usize, g: Group, id: u64) -> Option<[u8; ..32]> {
         var tag: [u8; 8] = [0; 8]
         let _ = hex.encode(&digest[0..4], &mut tag)
         label.clear()
-        label.extend(&config.BACKENDS[g.first].name[0..23 - suffix.bytes().len()])
+        label.extend(&group[0..23 - suffix.bytes().len()])
         label.push(b'-')
         label.extend(&tag)
     }
     label.extend(suffix.bytes())
+    label
+}
+
+fn projected_name(i: usize, g: Group, id: u64) -> Option<[u8; ..32]> {
+    if id == 0 { return Some(config.BACKENDS[i].name) }
+    if g.slots == 0 { return None }
+    let position = i - g.first + 1
+    if id == position as u64 { return Some(config.BACKENDS[i].name) }
+    // Older v2 snapshots used max_instances as the stride. A replacement
+    // must still belong to a sequence possible for this exact endpoint.
+    if id < 2 * position as u64 { return None }
+    let advance = id - position as u64
+    if advance % (g.slots as u64) != 0 {
+        var matches = false
+        for width in position..g.slots {
+            if advance % (width as u64) == 0 { matches = true; break }
+        }
+        if !matches { return None }
+    }
+    let label = registration_label(&config.BACKENDS[g.first].name, id)
     for j in 0..config.NBACKENDS {
         if !config.present(j) { continue }
-        if str.eq_ignore_case(&label, &config.BACKENDS[j].name) ||
+        let sibling = j >= g.first && j < g.first + g.slots && id == (j - g.first + 1) as u64
+        if !sibling && str.eq_ignore_case(&label, &config.BACKENDS[j].name) || str.eq_ignore_case(&label, &config.FIRST_NAMES[j]) ||
             j != i && str.eq_ignore_case(&label, &config.INSTANCE_NAMES[j]) { return None }
     }
     Some(label)
+}
+
+// Keep the original process name and data directory of the first member.
+// Only player-facing destinations need a spelling distinct from the pool.
+pub fn addressable(i: usize) -> [u8; ..32] {
+    if instance_id(i) == 1 && config.FIRST_NAMES[i].len() > 0 { return config.FIRST_NAMES[i] }
+    config.instance_label(i)
 }
 
 pub fn observe_instance(i: usize, id: u64) -> bool {
@@ -53,7 +83,7 @@ pub fn observe_instance(i: usize, id: u64) -> bool {
 
 pub fn resolve_instance(name: &[u8]) -> Option<usize> {
     let i = match config.backend(name) { Some(v) => v, None => return None }
-    if config.equal(name, instance_name(i)) { Some(i) } else { None }
+    if config.equal(name, instance_name(i)) || config.equal(name, &addressable(i)) { Some(i) } else { None }
 }
 
 // Only the group's own routing alias survives retirement. Public player
@@ -61,12 +91,12 @@ pub fn resolve_instance(name: &[u8]) -> Option<usize> {
 pub fn destination(name: &[u8], fold: bool = false) -> Option<usize> {
     if name.len() == 0 { return None }
     if let Some(i) = config.backend(name) {
-        return if group_base(i) == i || config.equal(name, instance_name(i)) { Some(i) } else { None }
+        return if group_alias(i, name) || config.equal(name, &addressable(i)) { Some(i) } else { None }
     }
     if fold {
         for i in 0..config.NBACKENDS {
             if !config.present(i) { continue }
-            if str.eq_ignore_case(name, instance_name(i)) ||
+            if str.eq_ignore_case(name, &addressable(i)) ||
                 group_base(i) == i && str.eq_ignore_case(name, &config.BACKENDS[i].name) { return Some(i) }
         }
     }
@@ -77,7 +107,7 @@ pub fn route_name(i: usize, requested: &[u8]) -> [u8; ..32] {
     if group_base(i) == i && str.eq_ignore_case(requested, &config.BACKENDS[i].name) {
         return config.BACKENDS[i].name
     }
-    config.instance_label(i)
+    addressable(i)
 }
 
 // A group's first slot can share its original name with the route. An
@@ -112,20 +142,50 @@ fn registration_drain(i: usize, active: bool) {
     }
 }
 
-fn next_serial(i: usize) -> Option<u64> {
+fn next_serial(i: usize, minimum: u64 = 0) -> Option<u64> {
     let g = LIVE[i].group
     let step = g.slots as u64
-    var id = SERIALS[i]
+    // Resume in this endpoint's sequence even if the previous controller
+    // used a narrower stride. Never recycle a number from the old layout.
+    let floor = SERIALS[i].max(RECOVERED_THROUGH[g.first]).max(minimum)
+    let ordinal = (i - g.first + 1) as u64
+    var id = ordinal
+    if floor >= ordinal {
+        let last = floor - (floor - ordinal) % step
+        if last > 0xffffffffffffffff - step { return None }
+        id = last + step
+    }
     // A future number may already be a configured slot, a current
     // occupant or a manual server principal. Bound retries by that set.
     for _ in 0..2 * config.NBACKENDS + bus.reserved_logins() + 1 {
-        if id > 0xffffffffffffffff - step { return None }
-        id = if id == 0 { (i - g.first + 1) as u64 } else { id + step }
         if let Some(name) = projected_name(i, g, id) {
-            if bus.can_name_instance(i, &name) { return Some(id) }
+            if config.backend(&name).unwrap_or(i) == i && bus.can_name_instance(i, &name) { return Some(id) }
         }
+        if id > 0xffffffffffffffff - step { return None }
+        id += step
     }
     None
+}
+
+// A legacy replacement can own the spelling of a newly reserved slot,
+// e.g. arena-2 on the first port. Move only the vacant slot's prospective
+// paths and grants out of the way. It has never issued a serial or owned
+// a world. Its first actual allocation still uses the normal sequence.
+fn displace_vacancy(j: usize) -> bool {
+    if SERIALS[j] != 0 || SERVERS[j].active || SERVERS[j].removing || OWNER == j || COPYING[j] || SERVERS[j].pid != 0 { return false }
+    let id = match next_serial(j, 2 * EXPANDED_BASE) { Some(n) => n, None => return false }
+    let d = &mut LIVE[j]
+    let label = match projected_name(j, d.group, id) { Some(v) => v, None => return false }
+    if local_launch(j) {
+        let folder = match directory_for(j, d, &label) { Some(v) => v, None => return false }
+        if !separate_identity(j, &folder) || overlaps(&folder, &d.directory) ||
+            d.policy.keep_ms != 0 && (path.basename(&folder).len() > 240 || !separate_identity(j, &sidecar(&folder, ""))) { return false }
+        d.name = label
+        d.directory = folder
+    }
+    bus.rename_instance(j, &label)
+    config.INSTANCE_NAMES[j] = label
+    true
 }
 
 fn directory_for(i: usize, d: &Spec, label: &[u8]) -> Option<[u8; ..1024]> {
@@ -171,7 +231,12 @@ fn available_controller(i: usize) -> bool {
 // identity, and a failed save leaves the previous name and authority intact.
 fn bind_instance(i: usize, id: u64, registering: bool) -> bool {
     let d = &mut LIVE[i]
+    if id == 0 && SERIALS[i] == 0 { return true }
     let name = match projected_name(i, d.group, id) { Some(v) => v, None => return false }
+    if id != 0 && id <= d.group.slots as u64 {
+        let j = d.group.first + id as usize - 1
+        if i != j && config.equal(instance_name(j), &name) && !displace_vacancy(j) { return false }
+    }
     let old_name = d.name
     let old_dir = d.directory
     let old_serial = SERIALS[i]

@@ -9,6 +9,7 @@ use encoding.json
 use exec.event
 use lua
 use lua.HostValue
+use mem
 use players
 use str
 
@@ -17,8 +18,15 @@ const MAX_EVENTS: usize = 128
 // click events fill the input queue. Keep one FIFO to preserve ordering.
 const EVENT_SLOTS: usize = MAX_EVENTS + MAX_SCREENS
 const MAX_EVENT_BYTES: usize = 24576
-struct Notice { plugin: usize, menu: bool, data: [u8; ..MAX_EVENT_BYTES] }
-static var EVENTS: [Notice; EVENT_SLOTS] = [Notice { plugin: 0, menu: false, data: [] }; EVENT_SLOTS]
+struct Notice { plugin: usize, menu: bool }
+static var EVENTS: [Notice; EVENT_SLOTS] = [Notice { plugin: 0, menu: false }; EVENT_SLOTS]
+static var NOTICES: Option<mem.Rows<u8>> = None
+
+fn take_notices() -> mem.Rows<u8> {
+    let owned = NOTICES
+    NOTICES = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
 static var HEAD: usize = 0
 static var COUNT: usize = 0
 static var OWNER: u32 = 0
@@ -54,11 +62,12 @@ fn event_prefix(out: &mut [u8; >..], slot: usize) {
 
 fn enqueue(plugin: usize, menu: bool, data: &[u8], closing: bool = false) -> bool {
     if COUNT == EVENT_SLOTS || (!closing && COUNT >= MAX_EVENTS) || data.len() > MAX_EVENT_BYTES { return false }
-    let item = &mut EVENTS[(HEAD + COUNT) % EVENT_SLOTS]
-    item.plugin = plugin
-    item.menu = menu
-    item.data.clear()
-    item.data.extend(data)
+    let at = (HEAD + COUNT) % EVENT_SLOTS
+    var rows = take_notices()
+    let ok = store_bytes(&mut rows, at, data)
+    NOTICES = Some(rows)
+    if !ok { return false }
+    EVENTS[at] = Notice { plugin: plugin, menu: menu }
     COUNT += 1
     event.wake_set(OWNER)
     true
@@ -100,14 +109,22 @@ pub fn retire_owner(owner: usize) {
             if !end_screen(slot, "") { discard_screen(slot, "") }
         }
     }
+    var rows = take_notices()
     var kept: usize = 0
     for i in 0..COUNT {
         let prior = (HEAD + i) % EVENT_SLOTS
-        if EVENTS[prior].plugin == owner { continue }
+        if EVENTS[prior].plugin == owner { erase_row(&mut rows, prior); continue }
         let to = (HEAD + kept) % EVENT_SLOTS
-        if prior != to { EVENTS[to] = EVENTS[prior] }
+        if prior != to {
+            EVENTS[to] = EVENTS[prior]
+            var moved = mem.empty<u8>()
+            mem.swap_row(&mut rows, prior, &mut moved)
+            mem.swap_row(&mut rows, to, &mut moved)
+            let _ = mem.release(moved)
+        }
         kept += 1
     }
+    NOTICES = Some(rows)
     COUNT = kept
 }
 
@@ -115,10 +132,15 @@ pub fn event_owner() -> usize { if COUNT > 0 { EVENTS[HEAD].plugin } else { 0 } 
 
 pub fn receive(m: &mut lua.VM) -> Result<(HostValue, bool), lua.Error> {
     if COUNT == 0 { return Ok((HostValue.Nil, false)) }
-    let item = &EVENTS[HEAD]
+    let item = EVENTS[HEAD]
+    var rows = take_notices()
+    var data: [u8; >..] = []
+    data.extend(mem.row(&rows, HEAD))
+    erase_row(&mut rows, HEAD)
+    NOTICES = Some(rows)
     HEAD = (HEAD + 1) % EVENT_SLOTS
     COUNT -= 1
-    let value = match json.parse(&item.data, &mut NODES) {
+    let value = match json.parse(&data, &mut NODES) {
         Ok(v) => as_lua(m, v, 0)?,
         Err(_) => HostValue.Nil,
     }
@@ -184,15 +206,15 @@ pub fn host(m: &mut lua.VM, req: lua.Request, out: &mut [u8; >..]) -> Result<lua
     let third = if req.count > 2 { lua.arg_value(m, 2)? } else { HostValue.Nil }
     let ok = if req.count > 3 { false } else if p.peer == bus.LOCAL {
         let own = screen_owner(p.index) == 0
-        lua_draw(m, p.index, req.id, req.count, second, third, own)?
+        lua_draw(m, p.index, req.id, req.count, second, third, own, local_origin(0))?
     } else { remote_lua(m, &p, req.id, req.count, second, third)? }
     lua.resume_values(m, &[HostValue.Bool(ok)], out)
 }
 
-fn lua_draw(m: &mut lua.VM, slot: usize, op: u32, count: usize, second: HostValue, third: HostValue, own: bool) -> Result<bool, lua.Error> {
+fn lua_draw(m: &mut lua.VM, slot: usize, op: u32, count: usize, second: HostValue, third: HostValue, own: bool, origin: Origin) -> Result<bool, lua.Error> {
     match op {
         210 => custom_tab(slot, m, second, third),
-        211 | 212 => Ok(count == 2 && begin_screen(slot, m, second, op == 211)?),
+        211 | 212 => Ok(count == 2 && begin_screen(slot, m, second, op == 211, origin)?),
         213 | 214 => {
             let id: &[u8] = if absent(second) { "" } else { lua.value_bytes(m, second)? }
             // A close without a menu ID is intentionally global. Named

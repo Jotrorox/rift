@@ -58,6 +58,8 @@ class FixtureCorpusTest {
             Map.entry("apply_request", j -> Codec.toJson(Codec.readApplyRequest(j))),
             Map.entry("register_request", j -> Codec.toRegisterJson(Codec.readRegisterRequest(j))),
             Map.entry("command_request", j -> Codec.toJson(Codec.readCommandRequest(j))),
+            Map.entry("command_args_request", j -> Codec.toJson(Codec.readCommandArgsRequest(j))),
+            Map.entry("command_args_reply", j -> Codec.toJson(Codec.readCommandReply(j))),
             Map.entry("command_reply", j -> Codec.toJson(Codec.readCommandReply(j))),
             Map.entry("context_report", j -> Codec.toJson(Codec.readContextReport(j))),
             Map.entry("resync_request", j -> Codec.toJson(Codec.readResyncRequest(j))),

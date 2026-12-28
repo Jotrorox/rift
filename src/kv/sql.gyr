@@ -1,0 +1,125 @@
+// SQL rows are bounded independently of a store's quota. Small snapshots
+// still use one row. For larger snapshots populate the inactive generation
+// first. Only the final header write publishes a new generation. A crash
+// or failed transaction leaves the entire previous checkpoint readable.
+use database
+use database_io
+use encoding.base64
+use fmt
+use mem
+use str
+
+const PAGE: usize = 1024 * 1024
+const PAGES: usize = (MAX_IMAGE + PAGE - 1) / PAGE
+const MANIFEST: [u8] = "RKS2\n"
+static var BANK: [usize; OWNERS + 1] = [2; OWNERS + 1]
+
+fn page(owner: usize, bank: usize, part: usize) -> usize {
+    OWNERS + 1 + (2 * owner + bank) * PAGES + part
+}
+
+fn read_sql_row(row: usize, out: &mut [u8; >..]) -> bool {
+    if row == 0 { return database.read(database.Component.Lua, out) }
+    database.read(database.Component.Extension, out, row) &&
+        (out.len() == 0 || database_io.key(database.Component.Extension, out) == Some(-(row as i64)))
+}
+
+pub fn next_sql_owner(first: usize) -> Option<usize> {
+    var result: [u8; >..] = []
+    if !database.read(database.Component.NextExtension, &mut result, first) { return None }
+    if result.len() == 0 { return Some(0) } // No table yet during rift check.
+    let i = match str.parse_u32(&result) { Some(v) => v as usize, None => return None }
+    if i != 0 && i < first { return None }
+    Some(if i > OWNERS { 0 } else { i })
+}
+
+fn append_encoded(out: &mut [u8; >..], data: &[u8]) {
+    var part: [u8; 4096] = [0; 4096]
+    var at: usize = 0
+    while at < data.len() {
+        let end = (at + 3072).min(data.len())
+        let n = base64.encode(&data[at..end], &mut part).unwrap()
+        out.extend(&part[0..n])
+        at = end
+    }
+}
+
+fn append_decoded(out: &mut mem.Buffer<u8>, encoded: &[u8], limit: usize) -> bool {
+    let n = match base64.decoded_len(encoded, base64.STANDARD) { Ok(size) => size, Err(_) => return false }
+    let at = mem.len(out)
+    n > 0 && n <= limit && mem.try_extend_zeroed(out, n).is_ok() &&
+        base64.decode(encoded, &mut mem.values_mut(out)[at..at + n]).unwrap_or(0) == n
+}
+
+fn load_page(row: usize, expected: usize, out: &mut mem.Buffer<u8>) -> bool {
+    var payload: [u8; >..] = []
+    if !read_sql_row(row, &mut payload) { return false }
+    let (_, encoded) = match str.split_once(&payload, 10) { Some(v) => v, None => return false }
+    let start = mem.len(out)
+    append_decoded(out, encoded, expected) && mem.len(out) == start + expected
+}
+
+fn contents(row: usize, payload: &[u8], owner: &mut [u8; ..32]) -> Option<&[u8]> {
+    if row == 0 || payload.len() == 0 { return Some(payload) }
+    let (_, body) = match str.split_once(payload, 10) { Some(v) => v, None => return None }
+    let (name, data) = match str.split_once(body, 10) { Some(v) => v, None => return None }
+    if name.len() == 0 || name.len() > 32 { return None }
+    owner.extend(name)
+    Some(data)
+}
+
+pub fn load_sql(row: usize, owner: &mut [u8; ..32], out: &mut mem.Buffer<u8>) -> bool {
+    var header: [u8; >..] = []
+    if !read_sql_row(row, &mut header) { return false }
+    mem.clear(out)
+    owner.clear()
+    BANK[row] = 0
+    if header.len() == 0 { return true }
+    let body = match contents(row, &header, owner) { Some(v) => v, None => return false }
+    if !str.starts_with(body, &MANIFEST) {
+        // Older Lua snapshots fit up to 8 MiB in a single row.
+        return append_decoded(out, body, if row == 0 { 8388616 } else { PAGE })
+    }
+    let (bank, len) = match str.split_once(&body[MANIFEST.len()..body.len()], 10) { Some(v) => v, None => return false }
+    let size = str.parse_u32(len).unwrap_or(0) as usize
+    if bank.len() != 1 || bank[0] < b'0' || bank[0] > b'1' || size <= PAGE || size > MAX_IMAGE { return false }
+    BANK[row] = (bank[0] - b'0') as usize
+    for i in 0..(size + PAGE - 1) / PAGE {
+        if !load_page(page(row, BANK[row], i), PAGE.min(size - i * PAGE), out) { return false }
+    }
+    true
+}
+
+fn save_page(row: usize, data: &[u8]) -> bool {
+    var out: [u8; >..] = []
+    fmt.push(&mut out, "{}\n", row)
+    append_encoded(&mut out, data)
+    database.write(database.Component.Extension, &out)
+}
+
+pub fn save_sql(row: usize, owner: &[u8], raw: &[u8]) -> bool {
+    if row > OWNERS || (row == 0) != (owner.len() == 0) || raw.len() < 8 || raw.len() > MAX_IMAGE { return false }
+    var header: [u8; >..] = []
+    if row != 0 { fmt.push(&mut header, "{}\n{}\n", row, owner) }
+    var bank: usize = 0
+    if raw.len() <= PAGE {
+        append_encoded(&mut header, raw)
+    } else {
+        // A Raft projection starts from the committed snapshot rather
+        // than loading the local mirror. Inspect only its active bank.
+        if BANK[row] == 2 {
+            var old: [u8; >..] = []
+            if !read_sql_row(row, &mut old) { return false }
+            BANK[row] = if str.starts_with(&old, "RKS2\n1\n") { 1 } else { 0 }
+        }
+        bank = 1 - BANK[row]
+        for i in 0..(raw.len() + PAGE - 1) / PAGE {
+            if !save_page(page(row, bank, i), &raw[i * PAGE..((i + 1) * PAGE).min(raw.len())]) { return false }
+        }
+        fmt.push(&mut header, "RKS2\n{}\n{}", bank, raw.len())
+    }
+    let item = if row == 0 { database.Component.Lua } else { database.Component.Extension }
+    if !database.write(item, &header) { return false }
+    BANK[row] = bank
+    true
+}

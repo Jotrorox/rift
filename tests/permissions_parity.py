@@ -394,7 +394,13 @@ def web_edits(node):
     assert plain["users"] and plain["groups"] and api(node, "export?gzip=true") == plain
     # Multi-valued AND contexts cannot be expressed as a LuckPerms OR.
     api(node, "apply", {"change": node_change("multi.region", contexts={"region": ["hill", "park"]})})
-    api(node, "export", status=409)
+    api(node, "export?strict=true", status=409)
+    api(node, "export?strict=bad", status=400)
+    extended = api(node, "export?gzip=true")
+    assert "broaden access" in extended["riftWarning"]
+    matches = [n for user in extended["users"].values() for n in user["nodes"] if n["key"] == "multi.region"]
+    assert len(matches) == 1 and matches[0]["riftContextMode"] == "all"
+    assert matches[0]["context"] == {"region": ["hill", "park"]}
 
 
 async def reload_contexts(node, source):
@@ -505,8 +511,8 @@ rift.command("covered", {permission="static.read",run=function() end})
       {name="server.lobby", token_env="RIFT_BACKEND", control=true,
        publish={"rift.perms.>","rift.perms.hello","rift.perms.command"}},''')
     source = source.replace('admin = { listen =', 'web = { token_env="RIFT_ADMIN_TOKEN", listen =')
-    node.check(source.replace("groups=2", "groups=1024"), True)
-    node.check(source.replace("groups=2", "groups=1025"), False)
+    node.check(source.replace("groups=2", "groups=65536"), True)
+    node.check(source.replace("groups=2", "groups=65537"), False)
     node.check(source.replace("batch=1", "batch=0"), False)
     node.check(source.replace("sweep_interval_ms=1000", "sweep_interval_ms=999"), False)
     node.check(source.replace("contexts={external", "report_contexts={}, contexts={external"), False)

@@ -240,10 +240,9 @@ fn translation_armored_standin_requires_issued_slot() {
     assert(str.contains(&visible, "Armadillo Scute"))
     var creative: [u8; >..] = [47, 0, 37]
     creative.extend(&visible[5..visible.len()])
-    var other: [u8; >..] = []
-    translate.rewrite(&mut t, &creative, false, translate.PLAY, &mut other).unwrap()
-    assert(other[4] != 156 || other[5] != 6)
+    armored_expect(&mut t, false, &creative, &[50, 0, 37, 2, 156, 6, 1, 0, 8, 2])
     creative[2] = 36
+    armored_expect(&mut t, true, original, &visible)
     armored_expect(&mut t, false, &creative, &[50, 0, 36, 2, 156, 6, 1, 0, 8, 2])
     var replay: [u8; >..] = []
     translate.rewrite(&mut t, &creative, false, translate.PLAY, &mut replay).unwrap()

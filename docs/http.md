@@ -71,8 +71,8 @@ managed processes and consoles, files, backups, Lua and Wasm workers,
 structured configuration editors, permissions, messaging,
 cluster state, configuration history, audit events and shutdown. The available
 sections depend on the account's grants. **Metrics** filters samples by name
-or label. Enable **Follow logs** in the console to read new output every two
-seconds while that page is visible.
+or label. The [Console](#managed-server-console) view can send game commands,
+follow the current log or offer both actions, depending on the account.
 
 ## Serve HTTPS
 
@@ -130,7 +130,9 @@ seconds unless the field is a duration.
 | `/api/metrics` | `read` | Prometheus text |
 | `/api/metrics.json` | `read` | Timestamped JSON samples with metric names, labels and values |
 | `/api/servers`, `/api/groups` | `read` or `servers` | Managed processes and service groups |
-| `/api/templates` | `read` or `servers` | [Template sources, cached software and installer jobs](templates.md#sync-or-download-ahead-of-time) |
+| `/api/servers/NAME/logs?cursor=OFFSET` | `logs` | [Up to 64 KiB of output](#managed-server-console) and the next byte offset. Omit the query to read the tail |
+| `/api/templates` | `read` or `servers` | [Templates and their service groups, cached software and installer jobs](templates.md#sync-or-download-ahead-of-time). Only unscoped operators see Git sources |
+| `/api/software/TYPE/versions` | `servers` or `config` | [Stable releases](templates.md#choose-a-server-jar) for a provider. Pass `?template=NAME` to use an authorized template's configured mirror |
 | `/api/files` | `files` | Authorized server names and whether the template directory is visible |
 | `/api/files/templates[/PATH]`, `/api/files/servers/SERVER[/PATH]` | `files` | [List or download template and game files](#template-and-server-files) |
 | `/api/backups`, `/api/backups/SERVER` | `backups` | Backup eligibility, active job, last error and saved snapshots |
@@ -141,7 +143,7 @@ seconds unless the field is a duration.
 | `/api/audit` | `audit` | Recent operator events |
 | `/api/config` | `config` | Running standalone `source` and SHA-256 `revision`, or the local file and `cluster` state for distributed configuration |
 | `/api/definitions` | `config` | Active service groups, templates, server list and tab list with their [revision for edits](admin.md) |
-| `/api/history` | `config` or web `deploy` | Archived revisions with timestamps and byte sizes |
+| `/api/history` | `config` or web `deploy` | Archived revisions with timestamps and byte sizes. `durable` indicates whether history survives a restart. |
 | `/api/history/REVISION` | `config` | Verified archived source and revision |
 
 In `/api/status`, `admission` is `open` when `ready` is true. Otherwise it
@@ -152,6 +154,18 @@ and `no_backend`. Compare `players_reserved` to the local `max_players`
 and `active` to `connection_limit`. Each backend includes its own
 `draining` flag, the parent group's `group_draining` flag, and `capacity`.
 A zero capacity means no per-destination limit.
+
+For a service group, use `group` to let the proxy choose a member or
+`destination` to target the exact instance, including `arena-1` for the
+first member of `arena`. Check `member_available` for that instance and
+`pool_draining` for the whole group. When `health_checks_enabled` is false,
+`healthy` is `null`. Availability still describes routing eligibility.
+
+An unscoped status response includes the ordered `initial` and `hubs`
+lists and a `fallbacks` object mapping destinations to ordered chains.
+Members inherit their group chain unless they have an override. The
+`fallback` flag allows trying remaining backends after the configured
+destinations. Scoped responses omit these routing settings.
 
 `cluster_sync` means the proxy is waiting for quorum, a configuration
 deployment or a valid lease for shared claims or queues.
@@ -168,6 +182,34 @@ in the JSON response.
 ```json
 {"metric":"rift_backend_players","labels":{"backend":"lobby"},"value":12}
 ```
+
+### Managed server console
+
+Open **Console** to read output or send a command. An account with
+`read` or `servers` can select an authorized game from a list. Otherwise,
+type its name. The **Read logs** and **Follow logs** controls require
+`logs`. Following reads new output every two seconds while the page is
+visible and keeps up to 128 KiB on screen. The **Console command** field
+requires `console`. Both grants respect [group scope](admin.md#limit-a-web-operator-to-service-groups).
+
+Use the [authenticated curl helper](#http-api) to call the same service
+on the owner or an authorized controller.
+
+```sh
+rift_web http://127.0.0.1:8080/api/servers/arena-2/logs
+rift_web 'http://127.0.0.1:8080/api/servers/arena-2/logs?cursor=0'
+rift_web --json '{"command":"list"}' http://127.0.0.1:8080/api/servers/arena-2/console
+```
+
+The log response contains `text`, `cursor`, `truncated` and `has_more`.
+Start at zero for the beginning of the file. Pass each returned cursor
+to the next request to continue. Read another page when `has_more` is
+true. Replace the previous output when `truncated` is true. The
+[CLI](admin.md#follow-a-managed-server-log) accepts the same byte offsets.
+
+`POST /api/servers/NAME/console` queues one nonblank line without
+control characters, up to 4,096 UTF-8 bytes after JSON decoding.
+Check the log for the result.
 
 ### Online players
 
@@ -191,10 +233,15 @@ Replace `PLAYER` with a name, UUID or decimal connection ID. Use a string
 of 1 to 2,048 UTF-8 bytes for literal text, or a JSON component object or
 array of up to 32 KiB. A transfer requires access to both servers. The
 session owner checks the current server and login again before queueing
-the action. The response is `{"online":true}` on acceptance. A missing
-player returns 404, a denied scope returns 403, a refused action returns
-409 and an unavailable confirmation returns 503. Check the directory
-before retrying a transfer.
+the action. Message and kick requests return `{"online":true}` on acceptance.
+A missing player returns 404 and a denied scope returns 403.
+
+Transfers wait up to 35 seconds for the player to enter the destination
+world. A confirmed transfer returns `{"online":true,"transferred":true}`.
+HTTP 409 means the action was refused or the transfer failed. HTTP 503
+means the proxy could not confirm the outcome. Check the player's current
+server before retrying. The same confirmation applies to a transfer
+through `/api/command`.
 
 ### Commands
 
@@ -206,8 +253,11 @@ and cluster operations return their own structured results.
 For a [managed server backup or restore](admin.md#back-up-a-managed-server),
 poll `/api/backups/SERVER` after the request is accepted. Its `servers`
 array carries `job`, `last_error` and the latest complete snapshot list.
-Snapshot IDs are strings. When [S3 mirroring](backups.md#mirror-snapshots-to-s3)
-is enabled, each eligible server has a separate `s3.snapshots` catalog.
+Snapshot IDs are strings. Each server reports `repository` (`local`, `mirror`
+or `s3`) and `deduplicate`. With [S3 mirroring](backups.md#mirror-snapshots-to-s3),
+`snapshots` lists local copies and `s3.snapshots` lists remote copies.
+With [S3-only storage](backups.md#keep-snapshots-only-in-s3), `snapshots`
+contains the verified remote metadata and `s3.snapshots` includes archive sizes.
 Check `s3.refreshed` to distinguish an empty catalog from one that has
 yet to be loaded. Use `backup SERVER refresh` to request a listing.
 
@@ -442,7 +492,7 @@ The status listener is separate from the authenticated dashboard. Anyone
 who can reach it can open `/`, fetch `/status`, check `/ready` and embed
 `/badge.svg`. The default status document contains only `ready`,
 `players_online`, `max_players`, `backends_available`, `backends_total`,
-`maintenance`, `draining` and `uptime_seconds`.
+`maintenance`, `draining`, `health_checks_enabled` and `uptime_seconds`.
 
 ```lua
 status = {
@@ -466,7 +516,7 @@ status = {
 metrics = "127.0.0.1:9092",
 ```
 
-`exposure = "public"` adds a `players` total, `health_checks_enabled`, backend
+`exposure = "public"` adds a `players` total, backend
 rows, `page` settings and a `services.status.metrics` flag. Configuring
 `status.backends` or a `status.ui` table also enables this public view.
 Each backend includes its name, display label, configured protocol’s release
@@ -484,7 +534,10 @@ The network totals, backend player counts and badge exclude players hidden
 by [visibility rules](permissions.md). Players on a hidden backend still
 count toward the network total if visible. Operator metrics and authenticated
 status include hidden players. Availability reflects routing eligibility.
-Enable health checks to include active probes.
+When checks are disabled the proxy can still accept players, but backend
+health is unknown. The API returns `healthy: null` and the page and badge
+indicate that health is unmonitored. Enable health checks to include active
+probes.
 
 All page settings reload live. The HTML and badge escape the configured
 brand and notice. Use a title of 1–80 characters, an optional notice of

@@ -25,13 +25,17 @@ def source(node, nodes, backend, bootstrap):
     node.env.setdefault("RIFT_PERMISSION_BOT", secrets.token_hex(24))
     principal = """
       {name="server.lobby", token_env="RIFT_PERMISSION_BACKEND",
-       publish={"rift.perms.command", "rift.perms.apply"}},
+       publish={"rift.perms.command", "rift.perms.apply", "rift.perms.context"}},
       {name="automation", token_env="RIFT_PERMISSION_BOT", control=true,
        publish={"rift.perms.command", "rift.perms.apply"}},
     """
-    senior = 'senior = {permissions={["rift.perms.user.permission.set"]=true, ["rift.perms.escalate"]=true}}, '
+    senior = """senior = {permissions={
+        ["rift.perms.user.permission.set"]=true, ["rift.perms.escalate"]=true,
+        ["rift.perms.user.meta.set"]={value=true,contexts={["rift:zone"]="west pier"}}
+    }}, """
     rules = RULES.replace("builder = {", senior + "builder = {").replace(
         '"default", "builder"', '"default", "builder", "senior"')
+    rules = rules.replace("access = {", 'report_contexts = {"rift:zone"}, limits = { groups = 2048 }, access = {')
     return config(node, nodes, backend, bootstrap, rules).replace("principals = {", "principals = {" + principal)
 
 
@@ -52,7 +56,10 @@ async def edits(nodes, leader):
     for node in nodes:
         assert node.command(f"perms compiled {ID}")["primary_group"] == "senior"
 
-    first = api(one, "apply", {"change": node_change("built.http"), "if_revision": 3})
+    scoped = {"op": "set_node", "subject": {"user": ID}, "node": {
+        "kind": "meta", "key": "full", "value": "a" * 1024, "contexts": {"rift:zone": ["north shore", "south"]}}}
+    batch = {"op": "batch", "changes": [node_change("built.http"), scoped]}
+    first = api(one, "apply", {"change": batch, "if_revision": 3})
     assert first["revision"] == 4 and first["changed"] and not first["queued"], first
     await at_revision(nodes, 4)
     api(two, "apply", {"change": node_change("stale.http"), "if_revision": 3}, status=409)
@@ -92,11 +99,20 @@ async def edits(nodes, leader):
         await eventually(lambda: one.command("cluster players"),
                          lambda rows: any(row["name"] == "Builder" for row in rows))
         async with one.client("RIFT_PERMISSION_BACKEND") as server:
-            answer = await service(server, "rift.perms.apply",
-                                   {"actor_uuid": ID, "change": node_change("built.backend")})
+            meta = {"op": "set_node", "subject": {"user": ID},
+                    "node": {"kind": "meta", "key": "remote", "value": "confirmed"}}
+            request = {"actor_uuid": ID, "change": {"op": "batch", "changes": [node_change("built.backend"), meta]}}
+            await service(server, "rift.perms.apply", request, ok=False)
+            # Only the last value in a proof larger than 64 KiB grants
+            # the metadata verb. The report goes to the socket owner.
+            values = [f"sector {i:03d} " + "x" * 245 for i in range(255)] + ["west pier"]
+            report = {"uuid": ID, "contexts": {"rift:zone": values}}
+            assert await service(server, "rift.perms.context", report)
+            answer = await service(server, "rift.perms.apply", request)
             assert answer["revision"] == 8 and not answer["queued"], answer
         await at_revision(nodes, 8)
         assert leader.command(f"perms check {ID} built.backend").endswith(" = true")
+        assert leader.command(f"perms meta {ID}")["meta"]["remote"] == "confirmed"
     finally:
         player.close()
     await eventually(lambda: one.command("cluster players"), lambda rows: not rows)
@@ -110,7 +126,7 @@ async def large_image(nodes, leader, backend):
     # and multiple 1 MiB Raft log entries even with image compression.
     rng = random.Random(1902)
     grants = {rng.randbytes(16).hex(): "build." + rng.randbytes(64).hex() for _ in range(17000)}
-    imported = {"groups": {f"g{n}": {} for n in range(1021)},
+    imported = {"groups": {f"g{n}": {} for n in range(2045)},
                 "users": {uid: {"nodes": [{"key": key}]} for uid, key in grants.items()}}
     document = json.dumps(imported, separators=(",", ":")).encode()
     assert len(gzip.compress(document, compresslevel=1)) > 1024 * 1024
@@ -121,7 +137,7 @@ async def large_image(nodes, leader, backend):
     result = api(writer, "import", document, timeout=30)
     assert result["revision"] == revision and not result["queued"], result
     assert result["users"] == len(grants) + 1 and result["nodes"] == len(grants), result
-    assert result["groups"] == 1024, result
+    assert result["groups"] == 2048, result
     await at_revision(nodes, revision)
     event, = api(writer, f"audit?since={revision - 1}")["events"]
     assert len(event["ops"]) == result["ops"] and not event.get("ops_truncated")
@@ -139,6 +155,9 @@ async def large_image(nodes, leader, backend):
         for uid in (next(iter(grants)), next(reversed(grants))):
             assert node.command(f"perms check {uid} {grants[uid]}").endswith(" = true")
         assert node.command(f"perms check {ID} built.bot").endswith(" = true")
+        profile = api(node, f"users/{ID}/compiled?rift%3Azone=north+shore&rift%3Azone=south")
+        assert profile["meta"]["meta"]["full"] == "a" * 1024
+        assert "full" not in api(node, f"users/{ID}/compiled?rift%3Azone=south")["meta"]["meta"]
     # Reconciliation must also fit multiple chunks and leave the large
     # runtime layer intact, even if encoding takes longer than one lease.
     # Reading the complete audit can itself take a lease on a busy host.
@@ -242,11 +261,13 @@ async def run(nodes, backend):
         node.start(source(node, nodes, backend, True))
     for node in nodes:
         await ready(node)
+        # This policy explicitly permits more groups than a legacy peer.
+        await eventually(lambda: node.command("cluster")["state"]["features"], lambda mask: mask & 128)
     leader = await elect(nodes)
     await edits(nodes, leader)
     print("Passed identical concurrent promotions, conditional HTTP and authenticated bus writes.")
     await large_image(nodes, leader, backend)
-    print("Passed 1024 groups, 17000 imported users and segmented permission snapshot recovery.")
+    print("Passed 2048 groups, 17000 imported users and segmented permission snapshot recovery.")
 
 
 def shared_rules(nodes):
@@ -291,6 +312,27 @@ return {
         assert node.command(f"perms compiled {ID}")["primary_group"] == "green"
     print("Passed equal Lua maps, mismatched grant rejection and ordered tracks.")
 
+    # Pin a former default explicitly. Even though a legacy peer would
+    # encode both policies identically, the new policy is a real change.
+    for node in nodes:
+        await eventually(lambda: node.command("cluster")["state"]["features"], lambda mask: mask & 128)
+    pinned = original.replace("permissions = {groups = groups", "permissions = {limits = {contexts = 32}, groups = groups")
+    assert edit(writer, pinned)["applied"]
+    await applied(nodes, pinned, 97)
+    await at_revision(nodes, 3)
+    pairs = " ".join(f"tag={i}" for i in range(33))
+    grant = f"perms user {ID} permission set test.scope true {pairs}"
+    writer.command(grant, ok=False)
+    await at_revision(nodes, 3)
+    assert edit(writer, original)["applied"]
+    await applied(nodes, original, 97)
+    await at_revision(nodes, 4)
+    writer.command(grant)
+    await at_revision(nodes, 5)
+    for node in nodes:
+        assert node.command(f"perms check {ID} test.scope {pairs}").endswith(" = true")
+    print("Passed explicit legacy limits and restoring expanded defaults.")
+
 
 async def deployment(nodes):
     initial = shared_rules(nodes)
@@ -319,6 +361,9 @@ async def deployment(nodes):
         await eventually(lambda: survivor.command("cluster"),
                          lambda c: c["state"]["ready"] and not next(
                              p for p in c["peers"] if p["name"] == node.name)["connected"])
+    # The peer route can disappear before the two survivors have
+    # renewed quorum with each other at the committed policy revision.
+    await at_revision([leader, editor], 3)
     assert edit(editor, initial)["applied"]
     await applied([leader, editor], initial, 97)
     await at_revision([leader, editor], 4)

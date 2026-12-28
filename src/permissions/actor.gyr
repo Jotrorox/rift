@@ -14,18 +14,29 @@ pub fn actor_context(slot: usize, out: &mut [u8; >..]) -> bool {
     let p = &players.SLOTS[slot]
     if !p.joined || p.backend >= config.NBACKENDS { return false }
     let ctx = match player_context(&p.name, config.instance(p.backend)) { Some(c) => c, None => return false }
-    out.extend(&ctx.text)
+    write_proof(&ctx, out)
     true
+}
+
+// Keep the original proof encoding when values contain no spaces.
+// Newline is unambiguous in an extended proof because controls are invalid.
+fn write_proof(ctx: &Context, out: &mut [u8; >..]) {
+    var text: [u8; >..] = []
+    load_bytes(ctx.data, &mut text)
+    if str.find(&text, 32).is_some() { out.extend(&text); return }
+    for c in text { out.push(if c == 10 { 32 } else { c }) }
 }
 
 pub fn begin_actor(id: &[u8], server: &[u8], context: &[u8]) -> bool {
     if ACTOR_PROOF.id.len() != 0 || server.len() == 0 || server.len() > 32 || context.len() > MAX_CONTEXT { return false }
     let player = match uuid(id) { Some(v) => v, None => return false }
     let base = match server_context(server) { Some(v) => v, None => return false }
-    var ctx = GLOBAL
-    var fields = str.fields(context)
+    var ctx = builder(ACTOR_POOL)
+    var fields = if str.find(context, 10).is_some() { str.lines(context) } else { str.fields(context) }
     while let Some(pair) = fields.next() { if !add_pair(&mut ctx, pair) { return false } }
-    if !subset(&base, &ctx) || !equal(&ctx.text, context) { return false }
+    var text: [u8; >..] = []
+    write_proof(&ctx, &mut text)
+    if !subset(&base, &ctx) || !equal(&text, context) { return false }
     ACTOR_PROOF.id = player
     ACTOR_PROOF.server.extend(server)
     ACTOR_PROOF.ctx = ctx

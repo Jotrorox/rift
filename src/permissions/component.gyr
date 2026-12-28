@@ -1,6 +1,6 @@
-// The component's grants select a typed edit. Only the proxy supplies its
-// audit identity. Quote every guest argument before using the same parser,
-// configured-node protections, persistence and replication as the console.
+// Only the proxy supplies the component audit identity. Apply a typed
+// node directly so a full metadata value or context set need not fit in
+// a chat command. Publication and configured-node protections are shared.
 use encoding.json
 use fmt
 use str
@@ -13,12 +13,52 @@ fn append_argument(line: &mut [u8; ..1024], value: &[u8]) -> bool {
     script_argument(line, value)
 }
 
+fn component_details(line: &mut [u8; ..1024], action: ComponentEdit, n: &Node) -> bool {
+    if action == ComponentEdit.Grant && !append_argument(line, "true") { return false }
+    if action == ComponentEdit.Deny && !append_argument(line, "false") { return false }
+    if action == ComponentEdit.SetMeta && !append_argument(line, &node_text(n)) { return false }
+    if n.exp != 0 && (!append_argument(line, "--expiry") ||
+        !append_argument(line, fmt.text(n = 32, "{}", n.exp).bytes())) { return false }
+    var text: [u8; >..] = []
+    load_bytes(n.ctx.data, &mut text)
+    var pairs = str.lines(&text)
+    while let Some(pair) = pairs.next() { if !append_argument(line, pair) { return false } }
+    true
+}
+
 pub fn from_component(name: &[u8], action: ComponentEdit, target: &[u8], key: &[u8], value: &[u8],
     contexts: &[u8], expiry: u64, out: &mut [u8; >..]) -> Option<Mutation> {
     if !valid_name(name) || name.len() + 10 > MAX_NAME { return None }
     let id = match uuid(target) {
         Some(id) => id,
         None => { out.extend("Expected a player UUID."); return None }
+    }
+    if !ready() {
+        out.extend("Replicated permissions are unavailable until this proxy has a current quorum.")
+        return None
+    }
+    let removing = action == ComponentEdit.Unset || action == ComponentEdit.RemoveMeta || action == ComponentEdit.RemoveGroup
+    let kind = match action {
+        ComponentEdit.SetMeta | ComponentEdit.RemoveMeta => META,
+        ComponentEdit.AddGroup | ComponentEdit.RemoveGroup => PARENT,
+        _ => PERM,
+    }
+    if !key_valid(kind, key) { out.extend(reason(Issue.Syntax)); return None }
+    if expiry != 0 && (removing || expiry <= now()) {
+        out.extend("Invalid expiry for this permission edit.")
+        return None
+    }
+    var n = node(NO, kind, STORE)
+    if !set_key(&mut n, key) { out.extend(reason(Issue.Limit)); return None }
+    n.exp = expiry
+    n.allow = action != ComponentEdit.Deny
+    if action == ComponentEdit.SetMeta && !set_text(&mut n, value) { out.extend(reason(Issue.Syntax)); return None }
+    if contexts.len() != 0 || kind == META {
+        let valid = match json.parse(contexts, &mut TAPE) {
+            Ok(v) => read_contexts(v, &mut n.ctx),
+            Err(_) => false,
+        }
+        if !valid { out.extend("Invalid permission contexts."); return None }
     }
     var line: [u8; ..1024] = []
     line.extend("user ")
@@ -31,42 +71,24 @@ pub fn from_component(name: &[u8], action: ComponentEdit, target: &[u8], key: &[
         ComponentEdit.SetMeta => " meta set",
         ComponentEdit.RemoveMeta => " meta unset",
     })
-    if !append_argument(&mut line, key) { out.extend(reason(Issue.Syntax)); return None }
-    if action == ComponentEdit.Grant && !append_argument(&mut line, "true") { out.extend(reason(Issue.Syntax)); return None }
-    if action == ComponentEdit.Deny && !append_argument(&mut line, "false") { out.extend(reason(Issue.Syntax)); return None }
-    if action == ComponentEdit.SetMeta && !append_argument(&mut line, value) { out.extend(reason(Issue.Syntax)); return None }
-    if expiry != 0 {
-        if (action != ComponentEdit.SetMeta && action != ComponentEdit.AddGroup &&
-            action != ComponentEdit.Grant && action != ComponentEdit.Deny) ||
-            !append_argument(&mut line, "--expiry") || !append_argument(&mut line, fmt.text(n = 32, "{}", expiry).bytes()) {
-            out.extend("Invalid expiry for this permission edit.")
-            return None
-        }
-    }
-    if contexts.len() != 0 || action == ComponentEdit.SetMeta || action == ComponentEdit.RemoveMeta {
-        var ctx = GLOBAL
-        let valid = match json.parse(contexts, &mut TAPE) {
-            Ok(v) => read_contexts(v, &mut ctx),
-            Err(_) => false,
-        }
-        if !valid { out.extend("Invalid permission contexts."); return None }
-        var pairs = str.fields(&ctx.text)
-        while let Some(pair) = pairs.next() {
-            if !append_argument(&mut line, pair) { out.extend(reason(Issue.Syntax)); return None }
-        }
-    }
-    let a = match parse(&line) {
-        Some(a) => a,
-        None => { out.extend(reason(Issue.Syntax)); return None }
-    }
-    if !permitted("", "", &a, out) { return None }
+    line.push(32)
+    if !script_argument(&mut line, key) { out.extend(reason(Issue.Syntax)); return None }
+    var detail = line
+    if component_details(&mut detail, action, &n) { line = detail } else { line.extend(" [see audit event]") }
+    let s = &mut STATES[1 - LIVE]
+    if !copy_state(s, current()) { out.extend(reason(Issue.Limit)); return None }
+    if !valid_target(s, &id) { out.extend("Unknown player."); return None }
+    if action == ComponentEdit.AddGroup && group(s, &blob_text(n.key)) == NO { out.extend(reason(Issue.Group)); return None }
+    n.owner = if removing { user(s, &id) } else { ensure_user(s, &id) }
+    if !removing && n.owner == NO { out.extend(reason(Issue.Limit)); return None }
+    let result = if removing { unset_slot(s, &n) } else { save_node(s, n) }
     var audit: Name = []
     audit.extend("component:")
     audit.extend(name)
-    mutate("", "", &audit, &line, &a, out)
+    finish_mutation(s, &audit, &line, result, out)
 }
 
-pub fn component_memberships(player: &[u8], server: &[u8], out: &mut [[u8; ..64]; ..1024]) {
+pub fn component_memberships(player: &[u8], server: &[u8], out: &mut [[u8; ..64]; >..]) {
     if !ready() || uuid(player).is_none() { return }
     let active = match player_context(player, server) { Some(ctx) => ctx, None => return }
     let s = current()
@@ -82,11 +104,11 @@ pub fn component_memberships(player: &[u8], server: &[u8], out: &mut [[u8; ..64]
     }
 }
 
-// A single group can exceed a component frame. Stop only at complete node
-// or group boundaries and never carry a linked-list index across a commit.
+// A single node can span several frames. Re-encode just that node on
+// resume and never carry an index or byte offset across a commit.
 static var SNAPSHOT_ID: u64 = 0
-pub struct GroupCursor { snapshot: u64, group: usize, node: usize }
-pub const GROUP_START: GroupCursor = GroupCursor { snapshot: 0, group: 0, node: 0 }
+pub struct GroupCursor { snapshot: u64, group: usize, node: usize, offset: usize }
+pub const GROUP_START: GroupCursor = GroupCursor { snapshot: 0, group: 0, node: 0, offset: 0 }
 pub enum GroupPart { Done, More, Restart }
 
 pub fn component_group_directory(cursor: &mut GroupCursor, resume: bool, out: &mut [u8; >..]) -> GroupPart {
@@ -95,12 +117,14 @@ pub fn component_group_directory(cursor: &mut GroupCursor, resume: bool, out: &m
         cursor.snapshot = SNAPSHOT_ID
         cursor.group = 0
         cursor.node = 0
+        cursor.offset = 0
         out.push(b'{')
     } else if !ready() || cursor.snapshot != SNAPSHOT_ID {
         return GroupPart.Restart
     }
     let s = current()
-    // Reserve room for one more escaped descriptor or node before 64 KiB.
+    var bytes: [u8; >..<] = []
+    // Leave room for a group header and closing delimiters.
     while cursor.group < s.groups.len() {
         if out.len() >= 56 * 1024 { return GroupPart.More }
         if cursor.node == 0 {
@@ -111,7 +135,12 @@ pub fn component_group_directory(cursor: &mut GroupCursor, resume: bool, out: &m
         }
         while cursor.node != 0 {
             if out.len() >= 56 * 1024 { return GroupPart.More }
-            write_node(&s.nodes[cursor.node - 1], out)
+            bytes.clear()
+            write_node(&s.nodes[cursor.node - 1], &mut bytes)
+            let end = bytes.len().min(cursor.offset + 56 * 1024 - out.len())
+            out.extend(&bytes[cursor.offset..end])
+            if end != bytes.len() { cursor.offset = end; return GroupPart.More }
+            cursor.offset = 0
             cursor.node = NEXT[cursor.node - 1] as usize
             if cursor.node != 0 { out.push(b',') }
         }
@@ -127,7 +156,7 @@ pub fn component_group_directory(cursor: &mut GroupCursor, resume: bool, out: &m
 pub fn component_query(target: &[u8], key: &[u8], server: &[u8], contexts: &[u8],
     profile: bool, out: &mut [u8; >..]) -> Option<usize> {
     if !ready() { return None }
-    var ctx = GLOBAL
+    var ctx = builder(ACTIVE_POOL)
     if contexts.len() == 0 {
         ctx = match player_context(target, server) { Some(c) => c, None => return None }
     } else {

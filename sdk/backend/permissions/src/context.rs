@@ -37,19 +37,20 @@ pub const MAX_VALUE_LEN: usize = 256;
 
 /// A sorted, duplicate-free set of `key=value` pairs.
 ///
-/// Keys are `[a-z0-9_.-]`, 1 to 64 bytes. Values are 1 to 256 bytes without
-/// control characters, spaces or `=`. ASCII letters in both are lowercased on
+/// Keys are `[a-z0-9_.:-]`, 1 to 64 bytes. Values are 1 to 256 bytes without
+/// control characters, `;` or `=`. ASCII letters in both are lowercased on
 /// insertion; other characters are kept as given.
 ///
-/// The canonical string form is `k=v k2=v2`, sorted by key then value (the
-/// `perm_node.contexts` column); the empty set is the empty string. In JSON a
+/// The canonical string form is `k=v k2=v2`, sorted by key then value.
+/// Pairs containing spaces, quotes or backslashes use the proxy's double-quoted
+/// command syntax. The empty set is the empty string. In JSON a
 /// set is an object whose values are a string, or an array of strings when a
 /// key has more than one value: `{"server": "survival", "region": ["a", "b"]}`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ContextSet(Vec<(String, String)>);
 
 fn key_byte(b: u8) -> bool {
-    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b':' | b'-')
 }
 
 fn normalize_key(key: &str) -> Result<String, Error> {
@@ -58,7 +59,7 @@ fn normalize_key(key: &str) -> Result<String, Error> {
         return Err(invalid(
             "context key",
             &key,
-            "use 1 to 64 bytes of [a-z0-9_.-]",
+            "use 1 to 64 bytes of [a-z0-9_.:-]",
         ));
     }
     Ok(key)
@@ -69,12 +70,12 @@ fn normalize_value(value: &str) -> Result<String, Error> {
         || value.len() > MAX_VALUE_LEN
         || value
             .chars()
-            .any(|c| c.is_control() || c == ' ' || c == '=')
+            .any(|c| c.is_control() || c == ';' || c == '=')
     {
         return Err(invalid(
             "context value",
             value,
-            "use 1 to 256 bytes without control characters, space or '='",
+            "use 1 to 256 bytes without control characters, ';' or '='",
         ));
     }
     Ok(value.to_ascii_lowercase())
@@ -105,14 +106,42 @@ impl ContextSet {
     /// Parse the canonical `k=v k2=v2` form; the empty string is the empty set.
     pub fn parse(canonical: &str) -> Result<Self, Error> {
         let mut set = Self::new();
-        if canonical.is_empty() {
-            return Ok(set);
-        }
-        for pair in canonical.split(' ') {
-            let Some((key, value)) = pair.split_once('=') else {
-                return Err(invalid("context set", canonical, "expected k=v k2=v2"));
+        let malformed = || invalid("context set", canonical, "expected k=v k2=v2");
+        let mut rest = canonical;
+        while !rest.is_empty() {
+            let decoded;
+            let end = if let Some(quoted) = rest.strip_prefix('"') {
+                let mut chars = quoted.char_indices().peekable();
+                let mut pair = String::new();
+                // The command parser only escapes quote and backslash. In particular
+                // a backslash before "n" in a world name is never a newline.
+                let end = loop {
+                    let (at, c) = chars.next().ok_or_else(malformed)?;
+                    if c == '"' {
+                        break at + 2;
+                    }
+                    if c == '\\' && matches!(chars.peek(), Some((_, '\\' | '"'))) {
+                        pair.push(chars.next().unwrap().1);
+                    } else {
+                        pair.push(c);
+                    }
+                };
+                decoded = Some(pair);
+                end
+            } else {
+                decoded = None;
+                rest.find(' ').unwrap_or(rest.len())
             };
+            let pair = decoded.as_deref().unwrap_or(&rest[..end]);
+            let (key, value) = pair.split_once('=').ok_or_else(malformed)?;
             set.insert(key, value)?;
+            if end == rest.len() {
+                break;
+            }
+            rest = rest[end..]
+                .strip_prefix(' ')
+                .filter(|s| !s.is_empty())
+                .ok_or_else(malformed)?;
         }
         Ok(set)
     }
@@ -230,7 +259,13 @@ impl fmt::Display for ContextSet {
             if index > 0 {
                 f.write_str(" ")?;
             }
-            write!(f, "{key}={value}")?;
+            if value.contains([' ', '"', '\\']) {
+                let quoted =
+                    serde_json::to_string(&format!("{key}={value}")).map_err(|_| fmt::Error)?;
+                f.write_str(&quoted)?;
+            } else {
+                write!(f, "{key}={value}")?;
+            }
         }
         Ok(())
     }
@@ -318,9 +353,43 @@ mod tests {
     }
 
     #[test]
+    fn namespaced_and_quoted_contexts_round_trip() {
+        let set = ContextSet::from_pairs([
+            ("Rift:zone", "North Shore"),
+            ("tag", "a\\b\"c"),
+            ("team", "RED"),
+        ])
+        .unwrap();
+        assert_eq!(
+            set.to_string(),
+            r#""rift:zone=north shore" "tag=a\\b\"c" team=red"#
+        );
+        assert_eq!(ContextSet::parse(&set.to_string()).unwrap(), set);
+        assert!(ContextSet::of("region", &" ".repeat(256)).is_ok());
+        assert_eq!(
+            ContextSet::parse(r#""tag=a\north""#).unwrap(),
+            ContextSet::of("tag", r"a\north").unwrap()
+        );
+        assert_eq!(
+            serde_json::from_value::<ContextSet>(serde_json::to_value(&set).unwrap()).unwrap(),
+            set
+        );
+    }
+
+    #[test]
     fn rejects_malformed_pairs() {
         for bad in [
-            "server", "server=", "=x", "a b=c", "k=v=w", "k=v ", "k=\u{7}",
+            "server",
+            "server=",
+            "=x",
+            "a b=c",
+            "k=v=w",
+            "k=v ",
+            "k=\u{7}",
+            "k=x;y",
+            "\"a=x y",
+            "\"a=x\"b=y",
+            "\"a=x\" ",
         ] {
             assert!(ContextSet::parse(bad).is_err(), "{bad}");
         }

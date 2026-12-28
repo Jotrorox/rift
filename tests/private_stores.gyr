@@ -1,0 +1,88 @@
+use database_io as db
+use kv
+use mem
+use str
+
+#[test]
+fn extension_sql_slots_are_bounded_and_distinct_from_the_audit() {
+    assert(db.key(db.Component.Extension, "1\nplugin\nRLS1") == Some(-1))
+    assert(db.key(db.Component.Extension, "2147483647") == Some(-2147483647))
+    assert(db.key(db.Component.Extension, "0").is_none())
+    assert(db.key(db.Component.Extension, "2147483648").is_none())
+    assert(db.key(db.Component.Extension, "-1").is_none())
+    var j = db.Job { op: db.Op.Get, slot: db.Component.NextExtension, size: 3 }
+    assert(db.decode(&db.request(j), true).unwrap().slot == db.Component.NextExtension)
+    j.op = db.Op.Put
+    assert(db.decode(&db.request(j), false).is_none())
+    j.slot = db.Component.Extension
+    assert(db.decode(&db.request(j), false).is_some() && db.decode(&db.request(j), true).is_none())
+}
+
+#[test]
+fn quota_charges_private_prefix_and_preserves_a_shrunken_store() {
+    var image = kv.empty()
+    assert(kv.initialize(&mut image))
+    let small = kv.Quota { entries: 1, bytes: 21 }
+    assert(!kv.change(&mut image, "id", "n", "k", "12", false, small))
+    assert(kv.change(&mut image, "id", "n", "k", "1", false, small))
+    assert(!kv.change(&mut image, "id", "n", "other", "", false, small))
+    assert(kv.change(&mut image, "id", "n", "a", "123", false, kv.DEFAULT))
+    assert(kv.change(&mut image, "id", "n", "a", "4", false, small))
+    assert(!kv.change(&mut image, "id", "n", "k", "56", false, small))
+    assert(str.eq(kv.key_at(&image, 0), "a") && str.eq(kv.value(&image, 1), "1"))
+    var old = mem.empty<u8>()
+    assert(kv.compact(&image, &mut old))
+    var restored = kv.empty()
+    assert(kv.decode(&mut restored, "id", mem.values(&old)))
+    assert(kv.change(&mut restored, "id", "n", "a", "", true, small))
+    assert(kv.count(&restored) == 1 && str.eq(kv.value(&restored, 0), "1"))
+    kv.seal(&mut restored)
+    assert(kv.decode(&mut image, "id", kv.data(&restored)))
+    assert(str.eq(kv.key_at(&image, 0), "k"))
+    kv.release(image)
+    kv.release(restored)
+    let _ = mem.release(old)
+}
+
+#[test]
+fn default_and_extended_owner_entry_limits_are_independent() {
+    var image = kv.empty()
+    assert(kv.initialize(&mut image))
+    var key: [u8; 3] = [b'a'; 3]
+    for i in 0..4096 {
+        key[0] = b'a' + (i / 256) as u8
+        key[1] = b'a' + (i / 16 % 16) as u8
+        key[2] = b'a' + (i % 16) as u8
+        assert(kv.change(&mut image, "id", "n", &key, "", false, kv.DEFAULT))
+    }
+    assert(kv.count(&image) == 4096)
+    assert(!kv.change(&mut image, "id", "n", "z", "", false, kv.DEFAULT))
+    assert(kv.change(&mut image, "id", "n", "z", "", false, kv.MAXIMUM))
+    let (at, found) = kv.lookup(&image, "n", "z")
+    assert(found && at == 4096)
+    kv.release(image)
+}
+
+#[test]
+fn full_values_cross_the_old_lua_image_limit_and_verify_on_restore() {
+    var image = kv.empty()
+    assert(kv.initialize(&mut image))
+    var key: [u8; 2] = [b'a'; 2]
+    let value: [u8; kv.VALUE] = [0xff; kv.VALUE]
+    for i in 0..129 {
+        key[0] = b'a' + (i / 16) as u8
+        key[1] = b'a' + (i % 16) as u8
+        let admitted = kv.change(&mut image, "", "game", &key, &value, false, kv.DEFAULT)
+        assert(admitted == (i < 15))
+        if !admitted { assert(kv.change(&mut image, "", "game", &key, &value, false, kv.MAXIMUM)) }
+    }
+    kv.seal(&mut image)
+    assert(kv.data(&image).len() > 8388608)
+    var restored = kv.empty()
+    assert(kv.decode(&mut restored, "", kv.data(&image)))
+    assert(kv.count(&restored) == 129 && str.eq(kv.value(&restored, 128), &value))
+    assert(kv.change(&mut image, "", "game", &key, "abc", false, kv.MAXIMUM))
+    assert(!kv.decode(&mut restored, "", kv.data(&image)))
+    kv.release(restored)
+    kv.release(image)
+}

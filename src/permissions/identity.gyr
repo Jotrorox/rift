@@ -7,19 +7,24 @@ use players
 use str
 
 fn bucket(key: &[u8]) -> usize {
-    var lower: [u8; ..32] = []
+    var lower: Name = []
     for c in key { lower.push(str.lower(c)) }
     (str.hash(&lower) as usize) & (BUCKETS - 1)
 }
 
-fn link_user(index: &mut Index, key: &[u8], i: usize) {
+fn copy_index<N: usize>(dst: &mut Index<N>, src: &Index<N>, rows: usize) {
+    dst.heads = src.heads
+    for i in 0..rows { dst.next[i] = src.next[i] }
+}
+
+fn link_row<N: usize>(index: &mut Index<N>, key: &[u8], i: usize) {
     if key.len() == 0 { return }
     let b = bucket(key)
     index.next[i] = index.heads[b]
-    index.heads[b] = (i + 1) as u16
+    index.heads[b] = (i + 1) as u32
 }
 
-fn unlink_user(index: &mut Index, key: &[u8], i: usize) {
+fn unlink_row(index: &mut Index<USERS>, key: &[u8], i: usize) {
     if key.len() == 0 { return }
     let b = bucket(key)
     var cursor = index.heads[b] as usize
@@ -69,10 +74,10 @@ fn query_user(s: &State, player: &[u8]) -> usize {
 
 fn rename(s: &mut State, owner: usize, name: &[u8]) {
     let i = owner - GROUPS
-    unlink_user(&mut s.names, &s.users[i].name, i)
+    unlink_row(&mut s.names, &s.users[i].name, i)
     s.users[i].name = []
     s.users[i].name.extend(name)
-    link_user(&mut s.names, name, i)
+    link_row(&mut s.names, name, i)
 }
 
 // A UUID and an unbound name can both have been granted permissions before
@@ -88,12 +93,14 @@ fn merge_alias(s: &mut State, alias: usize, owner: usize) -> bool {
         old.primary = []
         old.source = STORE
     }
+    // Check all overlapping slots before remapping a large set of grants.
+    build_slots(s)
     for i in 0..s.nodes.len() {
-        if s.nodes[i].owner != alias { continue }
-        var n = s.nodes[i]
-        n.owner = owner
-        if node_index(s, &n) != NO { return false }
-        s.nodes[i] = n
+        let n = &s.nodes[i]
+        if n.owner == alias && SLOTS[slot_bucket(s, n, owner)] != 0 { return false }
+    }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].owner == alias { s.nodes[i].owner = owner }
     }
     true
 }
@@ -103,13 +110,13 @@ fn merge_alias(s: &mut State, alias: usize, owner: usize) -> bool {
 fn remove_alias(s: &mut State, alias: usize, owner: usize) -> usize {
     let i = alias - GROUPS
     let last = s.users.len() - 1
-    unlink_user(&mut s.names, &s.users[i].name, i)
+    unlink_row(&mut s.names, &s.users[i].name, i)
     if i != last {
-        unlink_user(&mut s.names, &s.users[last].name, last)
-        unlink_user(&mut s.ids, &s.users[last].uuid, last)
+        unlink_row(&mut s.names, &s.users[last].name, last)
+        unlink_row(&mut s.ids, &s.users[last].uuid, last)
         s.users[i] = s.users[last]
-        link_user(&mut s.names, &s.users[i].name, i)
-        link_user(&mut s.ids, &s.users[i].uuid, i)
+        link_row(&mut s.names, &s.users[i].name, i)
+        link_row(&mut s.ids, &s.users[i].uuid, i)
         for j in 0..s.nodes.len() {
             if s.nodes[j].owner == last + GROUPS { s.nodes[j].owner = alias }
         }
@@ -151,9 +158,9 @@ fn bind_identity(s: &mut State, name: &[u8], id: [u8; ..32], by_id: usize, by_na
     }
     let i = owner - GROUPS
     if !equal(&s.users[i].uuid, &id) {
-        unlink_user(&mut s.ids, &s.users[i].uuid, i)
+        unlink_row(&mut s.ids, &s.users[i].uuid, i)
         s.users[i].uuid = id
-        link_user(&mut s.ids, &id, i)
+        link_row(&mut s.ids, &id, i)
     }
     rename(s, owner, name)
     true
@@ -202,7 +209,7 @@ pub fn remember(name: &[u8], id: &[u8]) -> bool {
     let grants = merge || durable_user(live, owner) || durable_user(live, by_name)
     if grants || live.path.len() != 0 || database.permissions() {
         let candidate = &mut STATES[1 - LIVE]
-        copy_state(candidate, live)
+        if !copy_state(candidate, live) { return false }
         if !bind_identity(candidate, name, normal, owner, by_name) { return false }
         if !grants { return publish_identities(candidate) }
         let line = fmt.text(n = 64, "bind {} {}", name, &normal)

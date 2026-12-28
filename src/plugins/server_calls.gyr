@@ -1,77 +1,111 @@
-// Server management is opt-in. The proxy checks the exact import even
-// when the component runner already checked its link grants. Control
-// accepts a small typed set of operations and shares the operator path
-// for local supervision, installer requests and distributed group RPCs.
+// Server management is opt-in. The proxy checks each capability even
+// when the component runner already checked its link grants.
+use admin
 use bus
 use component_io as ipc
 use config
 use control
 use encoding.json
+use fmt
 use managed
 use str
 use str.utf8
 
-// Each command word is a constant selected below. The only two variable
-// tokens are checked as individual ASCII identifiers before use.
-fn server_execute(i: usize, verb: &[u8], name: &[u8], peer: &[u8], refresh: bool) -> bool {
-    var line: [u8; ..128] = []
-    line.extend(verb)
-    if name.len() != 0 {
-        if name.len() > 32 || !str.is_alnum(name[0]) || !bus.valid_name(name) {
-            return reply(i, false, 0, "invalid managed server, group or template name")
-        }
-        line.push(b' ')
-        line.extend(name)
+// These grant individual servers.control operations. They do not add
+// imports to the WIT world or grant any of the default guest functions.
+fn control_grant(name: &[u8]) -> bool {
+    match name {
+        "servers.maintenance" | "servers.drain" | "servers.reload" | "servers.cluster" |
+            "servers.plugin-logs" | "servers.plugin-restart" => true,
+        _ => false,
     }
-    if peer.len() != 0 {
-        if !bus.valid_name(peer) { return reply(i, false, 0, "invalid group peer") }
-        line.push(b' ')
-        line.extend(peer)
-    }
-    if refresh { line.extend(" refresh") }
-    var out: [u8; >..] = []
-    let ok = managed.command(&line, &mut out)
-    if out.len() > ipc.LIMIT - 8 || !utf8.valid(&out) { return reply(i, false, 0, "server reply exceeds the component limit") }
-    reply(i, ok, 0, &out)
 }
 
-fn server_control(i: usize, op: &[u8], data: &[u8]) -> bool {
-    var nodes: [json.Node; 8] = [json.NODE; 8]
-    let v = match json.parse(data, &mut nodes) {
-        Ok(v) => v,
-        Err(_) => return reply(i, false, 0, "expected a small JSON object"),
+fn linked_imports(spec: &Spec) -> [u8; ..4096] {
+    if config.equal(&spec.allow, "*") { return spec.allow }
+    var out: [u8; ..4096] = []
+    var grants = str.fields(&spec.allow)
+    while let Some(grant) = grants.next() {
+        if control_grant(grant) { continue }
+        out.extend(grant)
+        out.push(b' ')
     }
-    if !v.is_object() { return reply(i, false, 0, "expected a JSON object") }
-    // Keep the grant for each mutation independent of the control import.
-    // A component granted only servers.control can read inventories.
-    let verb = match op {
-        "servers" => "servers",
-        "groups" => "groups",
-        "templates" => "templates",
-        "create" => "create",
-        "remove" => "remove",
-        "start" => "start",
-        "stop" => "stop",
-        "restart" => "restart",
-        "group-start" => "group start",
-        "group-stop" => "group stop",
-        "download" => "download",
-        "sync" => "sync",
-        _ => return reply(i, false, 0, "unsupported server control operation"),
-    }
-    let allowed = match op {
+    out
+}
+
+fn control_allowed(i: usize, op: &[u8], command: &[u8]) -> bool {
+    match op {
+        "servers" | "groups" | "templates" | "status" | "nodes" => true,
         "create" => explicitly_granted(i, "servers.create"),
         "remove" => explicitly_granted(i, "servers.remove"),
         "start" | "group-start" => explicitly_granted(i, "servers.start"),
         "stop" | "group-stop" => explicitly_granted(i, "servers.stop"),
         "restart" => explicitly_granted(i, "servers.start") && explicitly_granted(i, "servers.stop"),
         "sync" | "download" => explicitly_granted(i, "servers.download"),
-        _ => {
-            if v.len() != 0 { return reply(i, false, 0, "inventory operations expect an empty object") }
-            return server_execute(i, verb, "", "", false)
-        }
+        "transfer" => explicitly_granted(i, "players.transfer"),
+        "drain" => explicitly_granted(i, "servers.drain"),
+        "maintenance" => explicitly_granted(i, "servers.maintenance"),
+        "reload" => explicitly_granted(i, "servers.reload"),
+        "plugins" => match command {
+            "list" | "status" => true,
+            "logs" => explicitly_granted(i, "servers.plugin-logs"),
+            "restart" => explicitly_granted(i, "servers.plugin-restart"),
+            _ => false,
+        },
+        "cluster" => match command {
+            "status" | "members" => true,
+            "players" => explicitly_granted(i, "players.list"),
+            _ => explicitly_granted(i, "servers.cluster"),
+        },
+        _ => false,
     }
-    if !allowed { return reply(i, false, 0, "server operation not granted") }
+}
+
+fn server_response(i: usize, ok: bool, out: &[u8]) -> bool {
+    if out.len() > ipc.LIMIT - 8 || !utf8.valid(out) { return reply(i, false, 0, "server reply exceeds the component limit") }
+    reply(i, ok, 0, out)
+}
+
+fn server_execute(i: usize, op: &[u8], name: &[u8], peer: &[u8], refresh: bool) -> bool {
+    let actor = fmt.text(n = 48, "plugin:{}", &LIVE[i].name)
+    var out: [u8; >..] = []
+    let ok = bus.managed_action(actor.bytes(), op, name, peer, refresh, &mut out)
+    server_response(i, ok, &out)
+}
+
+fn server_control(i: usize, op: &[u8], data: &[u8], operator: &[u8]) -> bool {
+    var nodes: [json.Node; 32] = [json.NODE; 32]
+    let v = match json.parse(data, &mut nodes) {
+        Ok(v) => v,
+        Err(_) => return reply(i, false, 0, "expected a small JSON object"),
+    }
+    if !v.is_object() { return reply(i, false, 0, "expected a JSON object") }
+    let command = match op {
+        "cluster" => v.get("command").as_str().unwrap_or("status"),
+        "plugins" => v.get("action").as_str().unwrap_or("list"),
+        _ => "",
+    }
+    if !control_allowed(i, op, command) { return reply(i, false, 0, "unsupported or ungranted server operation") }
+    if operator.len() > 0 && !admin.permits_control(operator, op, command) {
+        return reply(i, false, 0, "server operation denied for this operator")
+    }
+    match op {
+        "servers" | "groups" | "templates" => {
+            if v.len() != 0 { return reply(i, false, 0, "inventory operations expect an empty object") }
+            var out: [u8; >..] = []
+            let ok = managed.command(op, &mut out)
+            return server_response(i, ok, &out)
+        }
+        "status" | "nodes" | "plugins" | "cluster" | "maintenance" | "drain" | "transfer" | "reload" => {
+            let actor = fmt.text(n = 48, "plugin:{}", &LIVE[i].name)
+            var out: [u8; >..] = []
+            if !bus.component_control(actor.bytes(), op, v, explicitly_granted(i, "players.list"), ipc.LIMIT - 8, &mut out) {
+                return reply(i, false, 0, "invalid or unavailable server operation")
+            }
+            return server_response(i, true, &out)
+        }
+        _ => {}
+    }
     let field = match op {
         "create" | "group-start" | "group-stop" => "group",
         "download" => "template",
@@ -85,19 +119,19 @@ fn server_control(i: usize, op: &[u8], data: &[u8]) -> bool {
     if config.equal(field, "group") && v.has("peer") {
         let peer = json.text(v.get("peer"), &mut peer_buf).unwrap_or("")
         if v.len() != 2 || peer.len() == 0 { return reply(i, false, 0, "expected group and peer names") }
-        return server_execute(i, verb, name, peer, false)
+        return server_execute(i, op, name, peer, false)
     }
     if config.equal(field, "template") && v.has("refresh") {
         if v.len() == 2 {
-            if let Some(flag) = v.get("refresh").as_bool() { return server_execute(i, verb, name, "", flag) }
+            if let Some(flag) = v.get("refresh").as_bool() { return server_execute(i, op, name, "", flag) }
         }
         return reply(i, false, 0, "expected template and a boolean refresh")
     }
     if v.len() != 1 { return reply(i, false, 0, "unexpected server operation field") }
-    server_execute(i, verb, name, "", false)
+    server_execute(i, op, name, "", false)
 }
 
-fn server_call(i: usize, r: &mut ipc.Reader) -> bool {
+fn server_call(i: usize, r: &mut ipc.Reader, operator: &[u8]) -> bool {
     if i >= MAX { return false }
     let method = ipc.read(&RX[i], r)
     let target = ipc.read(&RX[i], r)
@@ -107,16 +141,19 @@ fn server_call(i: usize, r: &mut ipc.Reader) -> bool {
         return reply(i, false, 0, "server operations require an active component")
     }
     if !explicitly_granted(i, method) { return reply(i, false, 0, "server import not granted") }
-    if target.len() == 0 || target.len() > 32 || data.len() > 2048 { return reply(i, false, 0, "invalid server request size") }
+    if target.len() == 0 || target.len() > 32 || data.len() > 8192 { return reply(i, false, 0, "invalid server request size") }
     let verb = match method {
         "servers.create" => "create",
         "servers.remove" => "remove",
         "servers.start" => "start",
         "servers.stop" => "stop",
         "servers.download" => "download",
-        "servers.control" => return server_control(i, target, data),
+        "servers.control" => return server_control(i, target, data, operator),
         _ => return false,
     }
     if data.len() != 0 { return false }
+    if operator.len() > 0 && !admin.permits_control(operator, verb) {
+        return reply(i, false, 0, "server operation denied for this operator")
+    }
     server_execute(i, verb, target, "", false)
 }

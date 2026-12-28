@@ -76,6 +76,20 @@ Paper plugins use `rift-api` as a compile-only dependency and get the
 running services from RiftPerms. The [Java guide](network-java.md) covers
 automatic player tracking, typed mutations and network events.
 
+Enable `groupDirectory(true)` on a standalone client and grant
+`rift.perms.groups.get` to populate `groups()`. Subscribe with
+`client.onGroups(() -> refresh(client.groups()))` to read a newly
+installed directory on the event thread. Keep the returned subscription
+and close it when finished. The corresponding `GroupsUpdatedEvent`
+includes the revision. For formatted command replies, pass a list of
+arguments to `command` and read the optional Adventure JSON in
+`CommandReply.component()`. The `text()` fallback is always available.
+
+Java's `load` and Rust's `pre_login` can prepare a player before the join
+callback. Both clients validate and reuse [pushed login snapshots](permissions-backends.md#refresh-and-outages).
+Call `playerJoined` or `join` to continue tracking, then `playerLeft` or
+`leave` on disconnect.
+
 ## Rust messaging
 
 Point Cargo at the SDK directories in your checkout. The paths in this
@@ -116,8 +130,9 @@ broker inbox. For a manually addressed reply, subscribe to
 `publish_with_reply`. The responder must be allowed to publish to that inbox.
 
 For retained work, configure a [stream](messaging.md#retained-streams),
-then use `stream_publish`, `consumer`, `fetch` and `ack`. Each fetch and
-the pending acknowledgement window accept 1 through 64 records. Reuse
+then use `stream_publish`, `consumer`, `fetch` and `ack`. Each fetch accepts
+1 through 256 records, and the pending acknowledgement window accepts
+1 through 65,536. Reuse
 the consumer name and settings across reconnects. Call `delete_consumer`
 only when its durable position can be discarded. The
 [live example](../sdk/backend/permissions-client/examples/backend.rs)
@@ -153,6 +168,12 @@ undefined permission on a valid subject. The `RiftPermissions` trait answers
 `on_change` observes committed operations. `on_snapshot` observes local
 snapshot replacements. Keep callbacks short and hand blocking operations
 to your own worker.
+
+Use `client.command(Some(player), "check Builder build.place")` for a
+plain command line. To forward server arguments, call
+`client.command_args(Some(player), args)` with a `Vec<String>` excluding
+the command name. Both replies expose `accepted`, `revision` and `text`.
+The argument-list reply also carries an optional Adventure JSON `component`.
 
 For a typed write, construct a `Change` and supply the acting player's UUID.
 A missing actor requires a control principal with the exact write grant.

@@ -172,7 +172,7 @@ fn d_inputs(m: &mut lua.VM, list: HostValue, p: &players.Player, s: &mut Screen,
     if absent(list) { return Ok(true) }
     let count = match array_len(m, list, INPUTS)? { Some(n) => n, None => return Ok(false) }
     let first = s.fields.len()
-    if first + count > INPUTS { return Ok(false) }
+    if first + count > MAX_FIELDS { return Ok(false) }
     out.extend(",\"inputs\":[")
     for i in 0..count {
         if i > 0 { out.push(b',') }

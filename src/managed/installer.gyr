@@ -12,7 +12,8 @@ use os.file
 use os.sys
 use wire
 
-const TASKS: usize = 2 * MAX
+const VERSION_TASK: usize = 2 * MAX
+const TASKS: usize = VERSION_TASK + CATALOG_SLOTS
 enum Fetch { Idle, Check, Refresh, Running }
 struct Task {
     state: Fetch,
@@ -46,6 +47,14 @@ fn source_index(name: &[u8]) -> usize {
     config.NONE
 }
 
+pub fn downloadable(name: &[u8]) -> Option<bool> {
+    if package_index(name) != config.NONE { return Some(true) }
+    for k in 0..ASSETS.names.len() {
+        if config.equal(&ASSETS.names[k], name) { return Some(false) }
+    }
+    None
+}
+
 // Multiple template names can deliberately select the same artifact.
 fn package_task(k: usize) -> usize {
     for i in 0..k { if config.equal(&ASSETS.packages[i].folder, &ASSETS.packages[k].folder) { return MAX + i } }
@@ -64,26 +73,72 @@ fn show_task(out: &mut [u8; >..], id: usize) {
     out.extend("\"}")
 }
 
-// Keep repository URLs, mirror query strings and local paths out of read-only
-// operator responses. Report only completed cache records and bounded errors.
 pub fn templates(out: &mut [u8; >..]) {
+    templates_for(out, &config.ALL_BACKENDS, false)
+}
+
+fn references_template(i: usize, name: &[u8]) -> bool {
+    let d = &LIVE[i]
+    d.group.slots != 0 && d.group.first == i && name.len() > 0 && config.equal(&d.recipe.name, name)
+}
+
+// Use the group definition even when it has scaled down to zero. A
+// different template pointing at the same jar does not grant access.
+pub fn uses_template(name: &[u8], visible: &[bool; MAX]) -> bool {
+    for i in 0..config.NBACKENDS {
+        if visible[i] && references_template(i, name) { return true }
+    }
+    false
+}
+
+fn software_json(out: &mut [u8; >..], k: usize) {
+    let p = &ASSETS.packages[k]
+    let id = package_task(k)
+    let info = &ARTIFACTS[id - MAX]
+    fmt.push(out, "{{\"name\":\"{}\",\"type\":\"{}\",\"version\":\"{}\",\"cached\":{},", &p.name, &p.kind, &p.version, info.digest.len() != 0)
+    fmt.push(out, "\"resolved_version\":\"{}\",\"build\":\"{}\",\"size\":{},", &info.version, &info.build, info.size)
+    fmt.push(out, "\"sha256\":\"{}\",\"downloaded_at\":{},", &info.digest, info.time)
+    show_task(out, id)
+}
+
+// Keep repository URLs, mirror query strings and local paths out of read-only
+// operator responses. Git sources are global even if only one group uses one.
+pub fn templates_for(out: &mut [u8; >..], visible: &[bool; MAX], limited: bool) {
     out.extend("{\"sources\":[")
     for k in 0..ASSETS.sources.len() {
+        if limited { break }
         if k != 0 { out.push(b',') }
         let rev = &REVISIONS[k]
         fmt.push(out, "{{\"name\":\"{}\",\"synced\":{},\"commit\":\"{}\",", &ASSETS.sources[k].name, rev.len() != 0, rev)
         show_task(out, k)
     }
     out.extend("],\"software\":[")
+    var comma = false
     for k in 0..ASSETS.packages.len() {
-        if k != 0 { out.push(b',') }
-        let p = &ASSETS.packages[k]
-        let id = package_task(k)
-        let info = &ARTIFACTS[id - MAX]
-        fmt.push(out, "{{\"name\":\"{}\",\"type\":\"{}\",\"version\":\"{}\",\"cached\":{},", &p.name, &p.kind, &p.version, info.digest.len() != 0)
-        fmt.push(out, "\"resolved_version\":\"{}\",\"build\":\"{}\",\"size\":{},", &info.version, &info.build, info.size)
-        fmt.push(out, "\"sha256\":\"{}\",\"downloaded_at\":{},", &info.digest, info.time)
-        show_task(out, id)
+        if limited && !uses_template(&ASSETS.packages[k].name, visible) { continue }
+        if comma { out.push(b',') }
+        comma = true
+        software_json(out, k)
+    }
+    out.extend("],\"templates\":[")
+    comma = false
+    for j in 0..ASSETS.names.len() {
+        let name = &ASSETS.names[j]
+        if limited && !uses_template(name, visible) { continue }
+        if comma { out.push(b',') }
+        comma = true
+        fmt.push(out, "{{\"name\":\"{}\",\"groups\":[", name)
+        var first = true
+        for i in 0..config.NBACKENDS {
+            if !visible[i] || !references_template(i, name) { continue }
+            if !first { out.push(b',') }
+            first = false
+            fmt.push(out, "\"{}\"", &config.BACKENDS[i].name)
+        }
+        out.extend("],\"software\":")
+        let k = package_index(name)
+        if k == config.NONE { out.extend("null") } else { software_json(out, k) }
+        out.push(b'}')
     }
     out.extend("]}")
 }
@@ -189,8 +244,13 @@ async fn perform_install(id: usize) {
     let task = &mut FETCH[id]
     let refresh = task.state == Fetch.Refresh
     CURRENT_FETCH = id
-    FETCH_DEADLINE = now_ms() + 600000
+    FETCH_DEADLINE = now_ms() + (if id >= VERSION_TASK { 12000 } else { 600000 })
     task.state = Fetch.Running
+    if id >= VERSION_TASK {
+        await fetch_versions(id - VERSION_TASK)
+        task.state = Fetch.Idle
+        return
+    }
     let result: Result<(), Errno> = if install_stopped() { Err(STOPPED) } else if id < MAX {
         await git_sync(id, refresh)
     } else {

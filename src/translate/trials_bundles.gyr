@@ -97,8 +97,7 @@ fn trials_bundle_server(t: &mut State, r: &mut Reader, key: i32, target: i32, cu
             wire.put_varint(r.out, target)
             let slot = int16(r)
             let empty = r.at < r.end && r.bytes[r.at] == 0
-            if !standin_return(t, r, 0, slot as usize, slot < 46) { trials_stack(r, 0) }
-            standin_forget(t, -1)
+            creative_stack(t, r, slot as usize)
             if r.source == 767 && done(r) { trials_clear(t, r, slot, empty) }
         }
         58 => {

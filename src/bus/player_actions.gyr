@@ -153,34 +153,85 @@ pub fn player_text(row: &Online, text: &[u8], kick: bool, guard: bool = false, r
     let kind = if kick { KICK } else { CHAT }
     data.push(if guard { kind | 128 } else { kind })
     put_string(&mut data, if guard { &row.backend } else { "" })
-    put_string(&mut data, text)
+    if presentation.authored(text) {
+        let player = match cluster.remote(row.index) { Some(p) => p, None => return false }
+        var rich: [u8; >..] = []
+        if !presentation.export_text(text, &cluster.details(&player).language, &mut rich) { return false }
+        put_string(&mut data, &rich)
+    } else { put_string(&mut data, text) }
     present(row, &data, receipt)
 }
 
-pub fn receive_broadcast(server: &[u8], text: &[u8]) -> bool {
+pub fn receive_broadcast(target: &[u8], text: &[u8]) -> bool {
     if text.len() == 0 || text.len() > 32773 { return false }
+    let split = str.find(target, 0).unwrap_or(target.len())
+    let server = &target[0..split]
     let filter = if server.len() == 0 { ALL_PLAYERS } else {
         match player_scope(server) { Some(i) => i, None => return false }
     }
-    let _ = broadcast_local(text, filter)
+    if split < target.len() {
+        let lang = &target[split + 1..target.len()]
+        if lang.len() > 32 { return false }
+        let _ = broadcast_local(text, filter, true, lang)
+    } else { let _ = broadcast_local(text, filter) }
     true
 }
 
-fn broadcast_local(text: &[u8], filter: PlayerScope) -> usize {
+fn broadcast_local(text: &[u8], filter: PlayerScope, localized: bool = false, lang: &[u8] = "") -> usize {
     var sent: usize = 0
     for i in 0..players.limit() {
         let p = &players.SLOTS[i]
-        if p.joined && in_scope(p.backend, filter) && players.component(i, text, false) { sent += 1 }
+        if p.joined && in_scope(p.backend, filter) && (!localized || str.eq(players.language(p), lang)) &&
+            players.component(i, text, false) { sent += 1 }
     }
     sent
 }
 
-// One mailbox entry per peer, irrespective of how many players it owns.
-// Count only matching players on routes which accepted this publication.
+// The recipient's proxy can be missing a plugin or its theme. Send one
+// vanilla component per language in use, never one message per player.
+// Only peers with several languages need a language selector after the
+// ordinary server name. A server name can never contain a NUL.
+struct Audience { peer: usize, language: [u8; ..32], players: usize, next: usize }
+
+fn translated_broadcast(text: &[u8], filter: PlayerScope) -> usize {
+    var counts: [usize; PEERS] = [0; PEERS]
+    var head: [usize; 1024] = [0; 1024]
+    var audiences: [Audience; >..] = []
+    for i in 0..cluster.count() {
+        let p = match cluster.remote(i) { Some(row) => row, None => continue }
+        if !in_server(&p.backend, filter) { continue }
+        let lang = cluster.details(&p).language
+        let bucket = (str.hash(&lang) as usize ^ p.peer) & 1023
+        var at = head[bucket]
+        while at > 0 {
+            let group = &audiences[at - 1]
+            if group.peer == p.peer && str.eq(&group.language, &lang) { break }
+            at = group.next
+        }
+        if at == 0 {
+            counts[p.peer] += 1
+            audiences.push(Audience { peer: p.peer, language: lang, players: 1, next: head[bucket] })
+            head[bucket] = audiences.len()
+        } else { audiences[at - 1].players += 1 }
+    }
+    var sent: usize = 0
+    for group in audiences {
+        var body: [u8; >..] = []
+        if !presentation.export_text(text, &group.language, &mut body) { continue }
+        var target: [u8; >..] = []
+        target.extend(scope_name(filter))
+        if counts[group.peer] > 1 { target.push(0); target.extend(&group.language) }
+        if send_action(group.peer, "player.broadcast", &target, &body) { sent += group.players }
+    }
+    sent
+}
+
+// Count only matching players on routes that accepted the publication.
 pub fn broadcast_text(text: &[u8], filter: PlayerScope = ALL_PLAYERS) -> usize {
     if text.len() == 0 || text.len() > 32773 { return 0 }
     var sent = broadcast_local(text, filter)
     if cluster.count() == 0 { return sent }
+    if presentation.authored(text) { return sent + translated_broadcast(text, filter) }
     var peers: [usize; PEERS] = [0; PEERS]
     let _ = count_by_peer(filter, &mut peers)
     for peer in 0..PEERS {

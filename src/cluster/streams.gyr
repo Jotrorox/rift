@@ -1,6 +1,7 @@
 // The leader batches bounded requests between Raft ticks. A follower
 // forwards once and never guesses the result from a possibly stale cursor.
-// A client reply is emitted only after the operation is committed on disk.
+// Durable replies follow the disk commit. Memory requests run directly
+// on the leader while its quorum lease is current and never enter Raft.
 use bus
 use bytes
 use hal.timer
@@ -21,24 +22,36 @@ static var STREAM_LAST: u64 = 0
 static var STREAM_LOG_BYTES: usize = 0
 static var STREAM_COMPACT_AT: usize = 2 * BLOCK
 
-pub fn stream_leader() -> usize {
-    if bus.replicated_streams() && recent_quorum() { LEADER } else { 0 }
+pub fn advanced_streams() -> bool { feature(STREAM_FEATURE) }
+
+pub fn stream_leader(advanced: bool = false) -> usize {
+    if !recent_quorum() || (advanced && !advanced_streams()) { return 0 }
+    let temporary = bus.shared_streams() && advanced_streams()
+    if temporary { bus.stream_term(TERM) }
+    if temporary || bus.replicated_streams() { LEADER } else { 0 }
 }
 
 // A leader's reply may reach a follower just before that follower installs
 // the corresponding checkpoint. Give it one lease interval to catch up.
-pub async fn await_stream_leader() -> usize {
+pub async fn await_stream_leader(advanced: bool = false) -> usize {
     let until = clock.monotonic_us() + LEASE_US
-    var leader = stream_leader()
+    var leader = stream_leader(advanced)
     while leader == 0 && clock.monotonic_us() < until {
         await timer.after(10.ms())
-        leader = stream_leader()
+        leader = stream_leader(advanced)
     }
     leader
 }
 
 fn stage_stream(origin: usize, key: &[u8], data: &[u8]) -> bool {
-    if !bus.replicated_streams() || !recent_quorum() || LEADER != LIVE.id || key.len() != 16 { return false }
+    if !recent_quorum() || LEADER != LIVE.id || key.len() != 16 { return false }
+    if bus.transient_request(data) {
+        if !advanced_streams() { return false }
+        var reply: [u8; >..] = []
+        if bus.execute_transient(data, TERM, clock.realtime_ns() / 1000, &mut reply).is_err() { return false }
+        return stream_reply(origin, key, &reply)
+    }
+    if !bus.replicated_streams() { return false }
     if STREAM_TERM != TERM {
         STREAM_LAST = 0
         STREAM_COUNT = 0
@@ -46,7 +59,7 @@ fn stage_stream(origin: usize, key: &[u8], data: &[u8]) -> bool {
     }
     let start = STREAM_OFFSETS[STREAM_COUNT]
     let end = start + STREAM_HEADER + data.len()
-    if STREAM_COUNT == STREAM_BATCH || end > STAGED_BYTES || !bus.valid_stream_request(data) { return false }
+    if STREAM_COUNT == STREAM_BATCH || end > STAGED_BYTES || !bus.valid_stream_request(data, !advanced_streams()) { return false }
     var w = bytes.writer(&mut STREAM_DATA[start..end])
     bytes.write_u8(&mut w, STREAM).unwrap()
     bytes.write_u64be(&mut w, 0).unwrap()

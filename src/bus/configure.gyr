@@ -8,7 +8,10 @@ use str
 use crypto.sha256
 use crypto.hkdf
 
-const SCRIPTS: usize = 32
+const SCRIPTS: usize = 1024
+pub const COMPONENT_SUBSCRIPTIONS: usize = 256
+pub const DYNAMIC_SCRIPTS: usize = COMPONENT_SUBSCRIPTIONS * config.MAX_ACTIVE_COMPONENTS
+const SCRIPT_SLOTS: usize = SCRIPTS + DYNAMIC_SCRIPTS
 const CAPACITY: usize = 1024
 const PAYLOAD: usize = 1048576
 const CONNECTIONS: usize = 1024
@@ -24,12 +27,12 @@ struct Settings {
     principals: [Principal; ..IDENTITIES], subscriptions: [Filter; ..SCRIPTS],
     capacity: usize, subjects: usize, subscriptions_max: usize, payload: usize, clients: usize, per_user: usize, per_addr: usize,
     streams: usize, handshake_ms: usize, io_ms: usize,
-    storage: [u8; ..MAX_PATH], changes: [u8; ..MAX_PATH], retained: [Retention; ..STORES], replicated: bool,
+    storage: [u8; ..MAX_PATH], changes: [u8; ..MAX_PATH], retained: [Retention; ..STORES], replicated: bool, transient: bool,
 }
 const DEFAULT: Settings = Settings {
     listen: [], advertise: [], server_name: [], certificate: [], key: [], ca: [], alternates: [], principals: [], subscriptions: [],
     capacity: 0, subjects: 0, subscriptions_max: 0, payload: 0, clients: 0, per_user: 0, per_addr: 0, streams: 0,
-    handshake_ms: 0, io_ms: 0, storage: [], changes: [], retained: [], replicated: false,
+    handshake_ms: 0, io_ms: 0, storage: [], changes: [], retained: [], replicated: false, transient: false,
 }
 static var LIVE: Settings = DEFAULT
 static var NEXT: Settings = DEFAULT
@@ -103,7 +106,7 @@ fn flag(m: &mut lua.VM, t: HostValue, key: &[u8], out: &mut bool) -> Result<bool
     }
 }
 
-fn grants(m: &mut lua.VM, t: HostValue, key: &[u8], out: &mut [[u8; ..SUBJECT]; ..GRANTS]) -> Result<bool, lua.Error> {
+fn grants(m: &mut lua.VM, t: HostValue, key: &[u8], out: &mut Grants) -> Result<bool, lua.Error> {
     let list = lua.get_field(m, t, key)?
     if nil(list) { return Ok(true) }
     var at = HostValue.Nil
@@ -123,6 +126,7 @@ fn principals(m: &mut lua.VM, list: HostValue) -> Result<bool, lua.Error> {
         if !fields(m, item, &known, "messaging.principals")? { return Ok(false) }
         if NEXT.principals.len() == IDENTITIES { return Ok(bad("too many principals")) }
         var p = ANONYMOUS
+        principal_rows(&mut p, manual_row(2 * NEXT.principals.len()))
         var variable: [u8; ..255] = []
         if !setting(m, item, "name", &mut p.name, false)? || !valid_name(&p.name) ||
             !setting(m, item, "token_env", &mut variable, false)? {
@@ -157,19 +161,13 @@ fn filters(m: &mut lua.VM, list: HostValue) -> Result<bool, lua.Error> {
         if NEXT.subscriptions.len() == SCRIPTS || !setting(m, item, "subject", &mut f.subject, false)? ||
             !setting(m, item, "queue", &mut f.queue, true)? || !setting(m, item, "scope", &mut scope, true)? ||
             !valid_subject(&f.subject, true) || !valid_queue(&f.queue) {
-            return Ok(bad("invalid subscription, or more than 32 subscriptions"))
+            return Ok(bad("invalid subscription, or more than 1024 subscriptions"))
         }
         f.local = str.eq(&scope, "local")
         if scope.len() > 0 && !f.local && !str.eq(&scope, "cluster") { return Ok(bad("scope must be local or cluster")) }
         NEXT.subscriptions.push(f)
     }
     Ok(true)
-}
-
-fn same_grants(a: &[[u8; ..SUBJECT]], b: &[[u8; ..SUBJECT]]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() { if !str.eq(&a[i], &b[i]) { return false } }
-    true
 }
 
 fn same_settings(a: &Settings, b: &Settings) -> bool {
@@ -195,12 +193,12 @@ fn same_settings(a: &Settings, b: &Settings) -> bool {
     true
 }
 
-fn read_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
-    let known: [&[u8]; 24] = [
+fn read_settings(m: &mut lua.VM, t: HostValue, clustered: bool) -> Result<bool, lua.Error> {
+    let known: [&[u8]; 25] = [
         "ca", "failover", "delegated",
         "listen", "advertise", "advertise_server_name", "certificate", "private_key", "principals", "subscriptions", "subscription_capacity",
         "max_subject_bytes", "max_subscriptions", "max_payload_bytes", "max_connections", "max_connections_per_principal", "max_connections_per_address",
-        "max_streams_per_connection", "handshake_timeout_ms", "io_timeout_ms", "storage_path", "changes_path", "streams", "replicated_streams",
+        "max_streams_per_connection", "handshake_timeout_ms", "io_timeout_ms", "storage_path", "changes_path", "streams", "replicated_streams", "sync_on_write",
     ]
     if !fields(m, t, &known, "messaging")? || !filters(m, lua.get_field(m, t, "subscriptions")?)? { return Ok(false) }
     if !number(m, t, "subscription_capacity", &mut NEXT.capacity, CAPACITY)? ||
@@ -221,12 +219,12 @@ fn read_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     if nil(lua.get_field(m, t, "listen")?) {
         if !nil(lua.get_field(m, t, "ca")?) || !nil(lua.get_field(m, t, "failover")?) || !nil(lua.get_field(m, t, "delegated")?) ||
             !nil(lua.get_field(m, t, "advertise")?) || !nil(lua.get_field(m, t, "advertise_server_name")?) ||
-            (!NEXT.replicated && !nil(lua.get_field(m, t, "streams")?)) || !nil(lua.get_field(m, t, "storage_path")?) ||
+            (!clustered && !NEXT.replicated && !nil(lua.get_field(m, t, "streams")?)) || !nil(lua.get_field(m, t, "storage_path")?) ||
             !nil(lua.get_field(m, t, "principals")?) || !nil(lua.get_field(m, t, "certificate")?) || !nil(lua.get_field(m, t, "private_key")?) {
             return Ok(bad("listen is required for a network broker"))
         }
         // A peer can replicate the journal without accepting outside clients.
-        if NEXT.replicated { return retention(m, t) }
+        if NEXT.replicated || clustered { return retention(m, t, clustered) }
         return Ok(true)
     }
     if !setting(m, t, "listen", &mut NEXT.listen, false)? || config.address(&NEXT.listen).is_none() {
@@ -248,7 +246,7 @@ fn read_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         !setting(m, t, "advertise_server_name", &mut NEXT.server_name, true)? { return Ok(bad("invalid advertised address or TLS name")) }
     if NEXT.advertise.len() != 0 && !valid_address(&NEXT.advertise) { return Ok(bad("advertise must be HOST:PORT")) }
     for c in &NEXT.server_name { if c <= 32 || c == 127 { return Ok(bad("invalid advertised TLS name")) } }
-    retention(m, t)
+    retention(m, t, clustered)
 }
 
 pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
@@ -264,11 +262,13 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     NEXT.streams = STREAMS
     NEXT.handshake_ms = 5000
     NEXT.io_ms = 30000
+    let group = lua.get_field(m, t, "cluster")?
+    let clustered = str.eq(lua.value_type(m, group)?, "table") && !nil(lua.get_field(m, group, "storage_path")?)
     let table = lua.get_field(m, t, "messaging")?
     match table {
         HostValue.Nil => {}
         HostValue.Bool(false) => {}
-        _ => if !read_settings(m, table)? { return Ok(false) },
+        _ => if !read_settings(m, table, clustered)? { return Ok(false) },
     }
     if NEXT.subscriptions.len() > NEXT.subscriptions_max { return Ok(bad("max_subscriptions is below the script subscription count")) }
     for filter in &NEXT.subscriptions {

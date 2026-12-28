@@ -1,0 +1,62 @@
+// A 65,536-delivery window can occupy close to a MiB. Persist the few
+// changes made by a fetch or ACK instead of writing the whole window
+// again for every ACK. A checkpoint still contains the complete state.
+use bytes
+use mem
+
+const ACK_DELTA: u8 = 17
+const FETCH_DELTA: u8 = 18
+
+fn write_fetch_delta(response: &[u8], out: &mut [u8; >..]) -> bool {
+    var at: usize = 0
+    while at < response.len() {
+        if response.len() - at < 25 || response[at + 4] != 14 { return false }
+        let size = bytes.get_u32be(response, at) as usize
+        if size < 25 || size > response.len() - at - 4 { return false }
+        put_id(out, bytes.get_u64be(response, at + 5))
+        word(out, bytes.get_u32be(response, at + 21))
+        at += 4 + size
+    }
+    true
+}
+
+fn restore_fetch(index: usize, c: &mut Consumer, row: &mut mem.Buffer<Delivery>, r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let cursor = r.read_u64be()?
+    let s = &LOG[index]
+    if cursor < c.cursor || cursor > s.next.max(c.start) || r.remaining() > FETCH * 12 { return Err(bytes.Error.Tag) }
+    var prev: u64 = 0
+    while !r.is_done() {
+        let seq = r.read_u64be()?
+        let count = r.read_u32be()?
+        if seq <= prev || seq < s.first || seq < c.start || seq >= cursor || seq >= s.next { return Err(bytes.Error.Tag) }
+        if seq < c.cursor {
+            let at = delivery_position(row, c.head, seq)
+            if at == mem.len(row) { return Err(bytes.Error.Tag) }
+            let item = &mut mem.values_mut(row)[at]
+            if item.sequence != seq { return Err(bytes.Error.Tag) }
+            if item.count < 0xffffffff { item.count += 1 }
+            if item.count != count { return Err(bytes.Error.Tag) }
+        } else {
+            if count != 1 || mem.len(row) - c.head >= c.limit as usize ||
+                !covers(&c.filter, &record_at(index, seq).subject) { return Err(bytes.Error.Tag) }
+            if mem.try_push(row, Delivery { sequence: seq, due: 0, count: 1 }).is_err() { return Err(bytes.Error.Length) }
+        }
+        prev = seq
+    }
+    c.cursor = cursor
+    Ok(())
+}
+
+fn read_window_delta(index: usize, code: u8, r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let owner = read_string(r)?
+    let name = read_string(r)?
+    let s = &mut LOG[index]
+    var c = match consumer(s, owner, name) { Some(v) => v, None => return Err(bytes.Error.Tag) }
+    let seq = if code == ACK_DELTA { r.read_u64be()? } else { 0 }
+    var row = take_pending(s, c.slot)
+    let ok = if code == ACK_DELTA {
+        acknowledge(&mut c, &mut row, seq)
+    } else { restore_fetch(index, &mut c, &mut row, r).is_ok() }
+    save_pending(s, &c, row)
+    if ok { Ok(()) } else { Err(bytes.Error.Tag) }
+}

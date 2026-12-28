@@ -85,7 +85,7 @@ public sealed interface Change {
                         throw Names.invalid("priority", key, "expected a 32-bit integer");
                     }
                 }
-                case META -> Names.key("meta key", key);
+                case META -> Names.metaKey(key);
                 case WEIGHT, DISPLAY_NAME -> {
                     if (!key.equals(kind.wireName())) {
                         throw Names.invalid("node key", key, "must equal the kind name");

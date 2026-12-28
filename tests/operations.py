@@ -17,6 +17,7 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 
@@ -168,7 +169,7 @@ def check_cli(binary):
                      (listen, dest, "--translation", "off", "--translation", "auto"),
                      (listen, dest, "--max-connections", "1", "--max-connections", "2"),
                      (listen, dest, "--metrics", "127.0.0.1:0", "--metrics", "127.0.0.1:0"),
-                     (listen, dest, "--max-connections", "32769"),
+                     (listen, dest, "--max-connections", "65536"),
                      (listen, dest, "*..test=" + dest),
                      (listen, dest, "test.=" + dest, "TEST=" + dest)):
             assert "rift: error" in cli(*args, ok=False)
@@ -176,7 +177,17 @@ def check_cli(binary):
         assert "distinct ignoring case" in cli("check", ok=False)
         path.write_text(config({"lobby": 25566}).replace("127.0.0.1:0", listen))
         assert "overlaps" in cli("check", ok=False)
-        for option in ("limits={max_players=0}", "limits={max_connections=32769}",
+        path.write_text(config({"lobby": 25566}, "limits={max_connections=65535,max_connections_per_address=65535,"
+                               "buffer_size=1048577,connect_timeout_ms=120001}"))
+        assert "configuration valid" in cli("check")
+        def hostname_routes(n):
+            rules = ",".join(f"['s{i}.test']='lobby'" for i in range(n))
+            return config({"lobby": 25566}).replace('public = "lobby"', 'public = {' + rules + '}')
+        path.write_text(hostname_routes(4096))
+        assert "configuration valid" in cli("check")
+        path.write_text(hostname_routes(4097))
+        assert "too many route hostnames" in cli("check", ok=False)
+        for option in ("limits={max_players=0}", "limits={max_connections=65536}",
                        "proxy_protocol={trusted_proxies={'192.0.2.1/24'}}",
                        "proxy_protocol={trusted_proxies={'localhost'}}",
                        "health={unhealthy_threshold=0}", "queue={capacity={unknown=1}}",
@@ -185,6 +196,52 @@ def check_cli(binary):
             path.write_text(config({"lobby": 25566}, option))
             cli("check", ok=False)
     print("ok: init, file permissions, validation, help and diagnostics")
+
+
+def check_dns_routes(binary):
+    with servers("lobby") as (_, ports), TemporaryDirectory(prefix="rift-dns-") as directory:
+        path = Path(directory) / "rift.lua"
+        target = f"localhost:{ports['lobby']}"
+        source = config(ports | {"offline": 25568}).replace(
+            f"127.0.0.1:{ports['lobby']}", target).replace("127.0.0.1:25568", "unused.rift.invalid:25568")
+        path.write_text(source)
+        subprocess.run([binary, "check"], cwd=directory, check=True, capture_output=True, timeout=10)
+        with running(binary, source) as proxy:
+            assert proxy.values()["rift_connections_total"] == 0
+            assert proxy.player("Local").where() == "lobby"
+            assert proxy.player("Second").where() == "lobby"
+            values = proxy.values()
+            assert values["rift_client_bytes_read_total"] > 0 and values["rift_client_bytes_written_total"] > 0
+            if sys.platform.startswith("linux") and Path("/proc/self/status").is_file():
+                assert values["rift_process_resident_memory_available"] == 1
+                assert values["rift_process_resident_memory_bytes"] > 0
+
+        log = Path(directory) / "direct.log"
+        with log.open("wb") as stream, subprocess.Popen(
+                [binary, "127.0.0.1:0", "play.example.test=" + target, "--translation", "off"],
+                cwd=directory, stdout=stream, stderr=stream) as direct:
+            try:
+                def listening():
+                    text = log.read_text()
+                    assert direct.poll() is None, text
+                    return re.search(r"listening on 127\.0\.0\.1:(\d+)", text)
+                port = int(wait(listening, "direct host-only route did not start")[1])
+                with ExitStack() as stack:
+                    for host, matches in [("play.example.test", True), ("other.example.test", False)]:
+                        p = Player(port, "Direct" if matches else "Other", 774, host)
+                        stack.callback(p.close)
+                        if matches:
+                            assert not p.kicked and p.where() == "lobby"
+                        else:
+                            assert p.kicked, "an unconfigured hostname reached the first backend"
+            finally:
+                direct.terminate()
+                try:
+                    direct.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    direct.kill()
+                    raise
+    print("ok: DNS on connect, unresolved unused host, host-only direct route and connection counters")
 
 
 def check_examples(binary):
@@ -481,42 +538,47 @@ def check_world_deadlines(binary):
 
 def check_topology(binary):
     with servers("lobby", "last") as (_, ports):
-        def topology(count, listeners=128):
+        def topology(count, listeners=256):
             bindings = ",".join(f"p{i}='127.0.0.1:0'" for i in range(listeners))
             routes = ",".join(f"p{i}='lobby'" for i in range(listeners))
             slots = {"lobby": ports["lobby"]}
-            slots.update({f"spare{i}": ports["lobby"] for i in range(min(count, 511) - 1)})
-            if count >= 512:
+            slots.update({f"spare{i}": ports["lobby"] for i in range(min(count, 1023) - 1)})
+            if count >= 1024:
                 slots["last"] = ports["last"]
-            if count > 512:
+            if count > 1024:
                 slots["overflow"] = ports["last"]
             backends = ",".join(f"{key}='127.0.0.1:{port}'" for key, port in slots.items())
             return (f"return {{server_list=false, translation={{detect=false}},listeners={{{bindings}}},routes={{{routes}}},"
                     f"backends={{{backends}}},metrics='127.0.0.1:0'}}")
 
-        with running(binary, topology(511), watch=True) as r:
-            wait(lambda: r.text().count("listening on 127.0.0.1:") == 128,
-                 "did not bind all 128 listeners")
+        with running(binary, topology(1023), watch=True) as r:
+            wait(lambda: r.text().count("listening on 127.0.0.1:") == 256,
+                 "did not bind all 256 listeners")
             bound = re.findall(r"listening on 127\.0\.0\.1:(\d+)", r.text())
-            assert len(set(bound)) == 128, bound
+            assert len(set(bound)) == 256, bound
             for port in bound:
                 assert status(int(port))["description"] == "lobby"
             r.port = int(bound[-1])
             player = r.player("HighSlot")
             assert player.where() == "lobby"
             # Reload preserves existing indices, forcing the appended destination
-            # into slot 512 independently of Lua table iteration order.
-            r.change(topology(512))
+            # into slot 1024 independently of Lua table iteration order.
+            r.change(topology(1024))
+            # The live deployment record must encode all listeners plus
+            # metrics. This crosses the original one-byte binding count.
+            checked = subprocess.run([binary, "check", "--strict", r.path], cwd=r.path.parent,
+                                     timeout=20, capture_output=True)
+            assert checked.returncode == 0, (checked.stdout, checked.stderr)
             player.command("server last")
             player.moved()
             assert player.where() == "last"
-            r.change(topology(513), valid=False)
-            r.change(topology(512, 129), valid=False)
+            r.change(topology(1025), valid=False)
+            r.change(topology(1024, 257), valid=False)
             assert player.where() == "last"
             player.command("server lobby")
             player.moved()
             assert player.where() == "lobby"
-    print("ok: 128 bound listeners, 512 backend slots, high-slot transfers and rejected overflow")
+    print("ok: 256 bound listeners, 1024 backend slots, high-slot transfers and rejected overflow")
 
 
 def check_limits(binary):
@@ -692,7 +754,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("rift"))
     exe = parser.parse_args().binary.resolve(strict=True)
-    for check in (check_cli, check_examples, check_watch, check_listing, check_health, check_queue, check_timing,
+    for check in (check_cli, check_dns_routes, check_examples, check_watch, check_listing, check_health, check_queue, check_timing,
                   check_world_deadlines, check_limits, check_topology,
                   check_forwarding, check_packets, check_buffers, check_drain):
         check(exe)

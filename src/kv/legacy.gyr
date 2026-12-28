@@ -1,0 +1,46 @@
+// Version 1 was one u16 component frame in insertion order. Retain the
+// compact representation when possible so existing files and deployments
+// can be read throughout a rolling upgrade. Larger stores use RLS1.
+use bytes
+use mem
+
+fn legacy(s: &mut Image, owner: &[u8], raw: &[u8]) -> bool {
+    if raw.len() < 4 || raw.len() > 65537 || bytes.get_u16be(raw, 0) as usize + 2 != raw.len() ||
+        raw[2] != 1 || raw[3] > 128 || !initialize(s) { return false }
+    var at: usize = 4
+    for _ in 0..raw[3] as usize {
+        if at + 2 > raw.len() { return false }
+        let ns = at + 2
+        let k = ns + bytes.get_u16be(raw, at) as usize + 2
+        if k > raw.len() || k - ns > 66 { return false }
+        let v = k + bytes.get_u16be(raw, k - 2) as usize + 2
+        if v > raw.len() { return false }
+        at = v + bytes.get_u16be(raw, v - 2) as usize
+        if at > raw.len() || at - v > 4096 { return false }
+        let name = &raw[ns..k - 2]
+        let key = &raw[k..v - 2]
+        let (_, found) = lookup(s, name, key)
+        if found || !change(s, owner, name, key, &raw[v..at], false, MAXIMUM) { return false }
+    }
+    seal(s)
+    at == raw.len()
+}
+
+fn field(out: &mut mem.Buffer<u8>, raw: &[u8]) -> bool {
+    let len = [(raw.len() >> 8) as u8, raw.len() as u8]
+    mem.try_extend(out, &len).is_ok() && mem.try_extend(out, raw).is_ok()
+}
+
+pub fn compact(s: &Image, out: &mut mem.Buffer<u8>) -> bool {
+    let n = count(s)
+    let len = data(s).len() - 6 - n * 2
+    if n > 128 || len > 65535 { return false }
+    mem.clear(out)
+    let header = [(len >> 8) as u8, len as u8, 1, n as u8]
+    if mem.try_extend(out, &header).is_err() { return false }
+    for i in 0..n {
+        if namespace(s, i).len() > 64 || value(s, i).len() > 4096 ||
+            !field(out, namespace(s, i)) || !field(out, key_at(s, i)) || !field(out, value(s, i)) { return false }
+    }
+    true
+}

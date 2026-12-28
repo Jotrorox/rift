@@ -1,5 +1,6 @@
 // Configuration that changes admission and backend selection. Parsing never
 // yields. Only a fully validated configuration becomes visible to sessions.
+use cluster
 use config
 use control
 use link
@@ -10,7 +11,7 @@ use translate
 // Each idle connection can park both sockets. A staged destination
 // needs one additional operation. Leave another 1024 for the gateways,
 // operators, cluster peers, login workers and health probes.
-pub const CONNECTIONS: usize = 32768
+pub const CONNECTIONS: usize = 65535
 const DEFAULT_CONNECTIONS: usize = 16384
 pub const STAGING: usize = 1024
 
@@ -25,6 +26,7 @@ pub struct Rate {
 }
 const NO_RATE: Rate = Rate { enabled: false, per_ip: 20, per_ip_burst: 40, global: 200, global_burst: 400, max_ips: 65536 }
 pub struct Options {
+    pub commands: Commands,
     pub forwarding: Mode,
     pub online: bool,
     pub offline_hooks: bool,
@@ -55,13 +57,16 @@ pub struct Options {
     pub maintenance: bool,
     pub maintenance_permission: [u8; ..256],
     pub draining: [bool; config.MAX_BACKENDS],
+    pub first_draining: [bool; config.MAX_BACKENDS],
     pub bungeecord: bool,
     pub recover_kicks: bool,
     pub fallback: bool,
     pub initial: [usize; ..config.MAX_BACKENDS],
     pub hubs: [usize; ..config.MAX_BACKENDS],
     pub fallbacks: [[usize; ..config.MAX_BACKENDS]; config.MAX_BACKENDS],
+    pub first_fallbacks: [[usize; ..config.MAX_BACKENDS]; config.MAX_BACKENDS],
     pub capacity: [usize; config.MAX_BACKENDS],
+    pub first_capacity: [usize; config.MAX_BACKENDS],
     pub queue_ms: usize,
     pub queue_limit: usize,
     pub detect: bool,
@@ -71,14 +76,15 @@ pub struct Options {
 }
 
 const DEFAULT: Options = Options {
+    commands: NO_COMMANDS,
     forwarding: Mode.Off, online: false, offline_hooks: false, automatic_rate: true, signed_chat: true, server_permission: [], secret: [], auth_ms: 10000,
     max_connections: DEFAULT_CONNECTIONS, per_address: 256, max_players: DEFAULT_CONNECTIONS, handshake_ms: 5000,
     connect_ms: 5000, idle_ms: 0, shutdown_ms: 30000, buffer_size: 32768,
     rate: NO_RATE, logins: NO_RATE, health_ms: 0, probe_ms: 1000, fail_threshold: 2, success_threshold: 1,
     cache_ms: 0, cache_entries: 256, cache_bytes: 65536, proxy: [false; config.MAX_LISTENERS],
-    trusted: [], maintenance: false, maintenance_permission: [], draining: [false; config.MAX_BACKENDS],
+    trusted: [], maintenance: false, maintenance_permission: [], draining: [false; config.MAX_BACKENDS], first_draining: [false; config.MAX_BACKENDS],
     bungeecord: false, recover_kicks: true, fallback: false, initial: [], hubs: [],
-    fallbacks: [[]; config.MAX_BACKENDS],
+    fallbacks: [[]; config.MAX_BACKENDS], first_fallbacks: [[]; config.MAX_BACKENDS], first_capacity: [0; config.MAX_BACKENDS],
     capacity: [0; config.MAX_BACKENDS], queue_ms: 300000, queue_limit: 1024,
     detect: true, translation: true, versions: [0; config.MAX_BACKENDS], clients: [translate.ALL_CLIENTS; config.MAX_BACKENDS],
 }
@@ -91,7 +97,7 @@ pub fn commit() {
     config.FALLBACK = CURRENT.fallback
     config.ONLINE = CURRENT.online
     config.SECRET = CURRENT.secret
-    control.configure(CURRENT.maintenance, &CURRENT.draining)
+    control.configure(CURRENT.maintenance, &CURRENT.draining, &CURRENT.first_draining)
 }
 
 pub fn candidate_player_hooks() -> bool { NEXT.online || NEXT.offline_hooks }
@@ -102,13 +108,19 @@ pub fn hook_limits() {
     if CURRENT.automatic_rate { CURRENT.rate.enabled = config.ON_ROUTE || config.ON_HANDSHAKE || config.ON_STATUS }
 }
 
-pub fn maximum() -> usize { CURRENT.max_players }
+pub fn maximum() -> usize { cluster.player_limit(CURRENT.max_players) }
 pub fn clients(backend: usize) -> u64 {
     if CURRENT.translation && backend < config.NBACKENDS { CURRENT.clients[backend] } else { 0 }
 }
 pub fn bungee() -> bool { CURRENT.bungeecord }
 pub fn capacity(backend: usize) -> usize {
     if backend < config.NBACKENDS { CURRENT.capacity[backend] } else { 0 }
+}
+
+// The pool's aggregate policy and its first endpoint share a physical
+// index. Keep explicit per-member limits separate from the pool default.
+pub fn member_capacity(i: usize) -> usize {
+    if i < config.NBACKENDS && config.FIRST_NAMES[i].len() > 0 { CURRENT.first_capacity[i] } else { capacity(i) }
 }
 
 pub fn velocity() -> bool {
@@ -123,10 +135,13 @@ pub fn trusted(ip: socket.IpAddr) -> bool {
 }
 
 fn add(out: &mut [usize; ..config.MAX_BACKENDS], target: usize) {
-    if !config.present(target) { return }
+    if !config.present(target_slot(target)) || out.len() == config.MAX_BACKENDS { return }
     for i in 0..out.len() { if out[i] == target { return } }
     out.push(target)
 }
+
+pub fn target_slot(target: usize) -> usize { config.target_slot(target) }
+pub fn target_generation(target: usize) -> u64 { config.target_generation(target) }
 
 pub enum Selection { Initial, Route, Hook, Recovery }
 
@@ -136,7 +151,7 @@ pub fn first_choice(routed: bool) -> Selection {
 
 // An explicit list or a login hook owns the whole choice. Ordinary routes
 // and recovery can append their fallback destinations without duplicates.
-pub fn order(at: usize, choice: Selection) -> [usize; ..config.MAX_BACKENDS] {
+pub fn order(at: usize, choice: Selection, generation: u64 = 0) -> [usize; ..config.MAX_BACKENDS] {
     var out: [usize; ..config.MAX_BACKENDS] = []
     match choice {
         Selection.Initial => {
@@ -144,10 +159,13 @@ pub fn order(at: usize, choice: Selection) -> [usize; ..config.MAX_BACKENDS] {
             return out
         }
         Selection.Hook => { add(&mut out, at); return out }
-        Selection.Route => { add(&mut out, at) }
+        Selection.Route => { add(&mut out, if generation == 1 { at + config.MAX_BACKENDS } else { at }) }
         Selection.Recovery => { for i in 0..CURRENT.hubs.len() { add(&mut out, CURRENT.hubs[i]) } }
     }
     if at < config.NBACKENDS {
+        if generation == 1 {
+            for target in &CURRENT.first_fallbacks[at] { add(&mut out, target) }
+        }
         for i in 0..CURRENT.fallbacks[at].len() { add(&mut out, CURRENT.fallbacks[at][i]) }
     }
     if CURRENT.fallback { for i in 0..config.NBACKENDS { add(&mut out, i) } }
@@ -157,6 +175,10 @@ pub fn order(at: usize, choice: Selection) -> [usize; ..config.MAX_BACKENDS] {
 // A cluster must agree on capacity before it commits a new configuration.
 pub fn candidate_capacity(i: usize) -> usize {
     if i < config.MAX_BACKENDS { NEXT.capacity[i] } else { 0 }
+}
+
+pub fn candidate_member_capacity(i: usize) -> usize {
+    if i < config.MAX_BACKENDS && config.FIRST_NAMES[i].len() > 0 { NEXT.first_capacity[i] } else { candidate_capacity(i) }
 }
 
 pub fn candidate_queue_limit() -> usize { NEXT.queue_limit }

@@ -30,6 +30,7 @@ vault:
   enabled: true
   # Writes require control=true and the literal rift.perms.command grant.
   writes: false
+  # Minimum priority. The proxy also considers higher-priority inherited entries.
   decoration_priority: 100
 placeholders: true
 

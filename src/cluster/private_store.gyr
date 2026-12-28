@@ -1,74 +1,158 @@
-// The canonical image belongs to a plugin name, independent of which
-// runtime or physical worker slot happens to run it here. A worker changing
-// an older image loses the compare-and-swap and recomputes from this copy.
+// A worker initializes against a private copy. Publishing it compares the
+// exact base image so competing initializers can retry. Once activated a
+// worker submits individual operations, ordered by the replicated log.
 use bus
 use bytes
+use component_io as ipc
 use crypto.sha256
+use kv
+use mem
 use plugins
+use str
 
-const PRIVATE_STORES: usize = 128
-const PRIVATE_BYTES: usize = 65537
-struct PrivateStore { name: [u8; ..128], data: [u8; ..PRIVATE_BYTES] }
-static var PRIVATE: [PrivateStore; PRIVATE_STORES] = [PrivateStore { name: [], data: [] }; PRIVATE_STORES]
-static var PRIVATE_STORE_COUNT: usize = 0
+const PRIVATE_EDIT: u8 = 1
+const PRIVATE_PIECE: u8 = 2
+const PRIVATE_CONFLICT: Outcome = Outcome { status: WRITE_CONFLICT, value: 0 }
+// Retain the original ordering of old frames until their next mutation.
+// Pre-upgrade log entries compare the digest of those exact bytes.
+static var COMPACT_PRIVATE: [[u8; ..65537]; kv.OWNERS + 1] = [[]; kv.OWNERS + 1]
 
-fn private_index(name: &[u8]) -> usize {
-    for i in 0..PRIVATE_STORE_COUNT {
-        if equal_bytes(name, &PRIVATE[i].name) { return i }
-    }
-    PRIVATE_STORE_COUNT
+pub fn private_hash(name: &[u8]) -> [u8; 32] {
+    let slot = kv.find(name)
+    if slot == 0 { return sha256.digest_of("") }
+    if COMPACT_PRIVATE[slot].len() != 0 { return sha256.digest_of(&COMPACT_PRIVATE[slot]) }
+    var s = kv.take(slot)
+    kv.seal(&mut s)
+    let digest = sha256.digest_of(kv.data(&s))
+    kv.replace(slot, s)
+    digest
 }
 
-pub fn private_store(name: &[u8]) -> &[u8] {
-    let i = private_index(name)
-    if i == PRIVATE_STORE_COUNT { return "" }
-    &PRIVATE[i].data
-}
-
-fn private_set(i: usize, name: &[u8], data: &[u8]) {
-    if i == PRIVATE_STORE_COUNT {
-        PRIVATE_STORE_COUNT += 1
-        PRIVATE[i].name.clear()
-        PRIVATE[i].name.extend(name)
-    }
-    PRIVATE[i].data.clear()
-    PRIVATE[i].data.extend(data)
-}
-
-fn apply_private_store(r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
-    let name = bus.read_string(r)?
-    let expected = r.read_bytes(32)?
-    let data = r.rest()
-    if !plugins.valid_private_image(name, data) { return Err(bytes.Error.Tag) }
-    if !equal_bytes(expected, &sha256.digest_of(private_store(name))) {
-        return Ok(Outcome { status: WRITE_CONFLICT, value: 0 })
-    }
-    let i = private_index(name)
-    if i == PRIVATE_STORES { return Ok(REFUSED_WRITE) }
-    private_set(i, name, data)
+fn private_set(name: &[u8], raw: &[u8]) -> Result<Outcome, bytes.Error> {
+    if !plugins.valid_name(name) { return Err(bytes.Error.Tag) }
+    var s = kv.empty()
+    if !kv.decode(&mut s, name, raw) { kv.release(s); return Err(bytes.Error.Tag) }
+    let slot = kv.register(name)
+    if slot == 0 { kv.release(s); return Ok(REFUSED_WRITE) }
+    COMPACT_PRIVATE[slot].clear()
+    if !str.starts_with(raw, "RLS1") { COMPACT_PRIVATE[slot].extend(raw) }
+    kv.replace(slot, s)
     Ok(APPLIED_WRITE)
 }
 
-fn private_image(buf: &mut [u8; >..]) {
-    buf.push(PRIVATE_STORE_COUNT as u8)
-    for i in 0..PRIVATE_STORE_COUNT {
-        bus.put_string(buf, &PRIVATE[i].name)
-        put_number(buf, PRIVATE[i].data.len() as u64)
-        buf.extend(&PRIVATE[i].data)
-    }
+fn private_command(buf: &mut mem.Buffer<u8>, name: &[u8], op: u8, space: &[u8], key: &[u8], arg: &[u8], limits: kv.Quota) -> bool {
+    var entry: [u8; >..] = []
+    entry.extend(&[STORE_PRIVATE, 0, 0, PRIVATE_EDIT, op])
+    bus.put_string(&mut entry, name)
+    bus.put_string(&mut entry, space)
+    bus.put_string(&mut entry, key)
+    var bounds: [u8; 8] = [0; 8]
+    bytes.set_u32be(&mut bounds, 0, limits.entries as u32)
+    bytes.set_u32be(&mut bounds, 4, limits.bytes as u32)
+    entry.extend(&bounds)
+    entry.extend(arg)
+    mem.try_extend(buf, &entry).is_ok()
 }
 
-fn restore_private(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
-    let count = r.read_u8()? as usize
-    if count > PRIVATE_STORES { return Err(bytes.Error.Length) }
-    PRIVATE_STORE_COUNT = 0
-    for i in 0..count {
-        let name = bus.read_string(r)?
-        let len = r.read_u64be()?
-        if len > PRIVATE_BYTES as u64 { return Err(bytes.Error.Length) }
-        let data = r.read_bytes(len as usize)?
-        if private_index(name) != i || !plugins.valid_private_image(name, data) { return Err(bytes.Error.Tag) }
-        private_set(i, name, data)
+pub async fn edit_private(name: &[u8], op: u8, space: &[u8], key: &[u8], arg: &[u8], limits: kv.Quota) -> Outcome {
+    if !external_payloads() { return REFUSED_WRITE }
+    var command = mem.empty<u8>()
+    let ack = if private_command(&mut command, name, op, space, key, arg, limits) {
+        await write_data(mem.values(&command))
+    } else { REFUSED_WRITE }
+    let _ = mem.release(command)
+    ack
+}
+
+fn apply_private_edit(r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
+    let op = r.read_u8()?
+    let name = bus.read_string(r)?
+    let space = bus.read_string(r)?
+    let key = bus.read_string(r)?
+    let limits = kv.Quota { entries: r.read_u32be()? as usize, bytes: r.read_u32be()? as usize }
+    if !plugins.valid_name(name) || !kv.valid(name, space, key) || op < ipc.STORE_SET || op > ipc.STORE_INCREMENT ||
+        r.remaining() > kv.VALUE || op == ipc.STORE_DELETE && r.remaining() != 0 ||
+        limits.entries == 0 || limits.entries > kv.ENTRIES || limits.bytes == 0 || limits.bytes > kv.BYTES {
+        return Err(bytes.Error.Tag)
     }
+    var slot = kv.find(name)
+    if slot == 0 && op == ipc.STORE_DELETE { return Ok(APPLIED_WRITE) }
+    if slot == 0 && kv.owners() == kv.OWNERS { return Ok(REFUSED_WRITE) }
+    var s = if slot == 0 { kv.empty() } else { kv.take(slot) }
+    if slot == 0 && !kv.initialize(&mut s) { kv.release(s); return Err(bytes.Error.Length) }
+    let result = plugins.edit_private(&mut s, name, op, space, key, r.rest(), limits)
+    if result.status == UNCONFIRMED.status { kv.release(s); return Err(bytes.Error.Length) }
+    if result.status == ACCEPTED_WRITE {
+        if slot == 0 { slot = kv.register(name) }
+        COMPACT_PRIVATE[slot].clear()
+        var compact = mem.empty<u8>()
+        if kv.count(&s) <= 128 {
+            if mem.try_reserve(&mut compact, 65537).is_err() {
+                let _ = mem.release(compact)
+                kv.release(s)
+                return Err(bytes.Error.Length)
+            }
+            if kv.compact(&s, &mut compact) { COMPACT_PRIVATE[slot].extend(mem.values(&compact)) }
+        }
+        let _ = mem.release(compact)
+    }
+    if slot == 0 { kv.release(s) } else { kv.replace(slot, s) }
+    Ok(result)
+}
+
+fn apply_private_store(origin: usize, r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
+    let name = bus.read_string(r)?
+    if name.len() == 0 {
+        if !external_payloads() { return Err(bytes.Error.Tag) }
+        return match r.read_u8()? {
+            PRIVATE_EDIT => apply_private_edit(r),
+            PRIVATE_PIECE => apply_private_piece(origin, r),
+            _ => Err(bytes.Error.Tag),
+        }
+    }
+    let expected = r.read_bytes(32)?
+    if !equal_bytes(expected, &private_hash(name)) { return Ok(PRIVATE_CONFLICT) }
+    private_set(name, r.rest())
+}
+
+fn private_image(buf: &mut [u8; >..], portable: bool) {
+    // Portable backups include only published data. A live checkpoint
+    // must also resume a candidate split across several log entries.
+    let pending = if portable { 0 } else { pending_uploads() }
+    if pending != 0 { buf.push(255) }
+    buf.push(kv.owners() as u8)
+    for i in 1..kv.owners() + 1 {
+        bus.put_string(buf, kv.owner_at(i))
+        if COMPACT_PRIVATE[i].len() != 0 {
+            put_number(buf, COMPACT_PRIVATE[i].len() as u64)
+            buf.extend(&COMPACT_PRIVATE[i])
+        } else {
+            var s = kv.take(i)
+            kv.snapshot_image(buf, &mut s, true)
+            kv.replace(i, s)
+        }
+    }
+    if pending != 0 { write_private_uploads(buf, pending) }
+}
+
+fn restore_private(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
+    var count = r.read_u8()? as usize
+    let pending = count == 255
+    if pending {
+        if portable || !external_payloads() { return Err(bytes.Error.Tag) }
+        count = r.read_u8()? as usize
+    }
+    if count > kv.OWNERS { return Err(bytes.Error.Length) }
+    kv.forget_owners()
+    clear_uploads()
+    for _ in 0..count {
+        let name = bus.read_string(r)?
+        var raw = mem.empty<u8>()
+        let ok = kv.find(name) == 0 && kv.restore(r, &mut raw, true).is_ok() &&
+            private_set(name, mem.values(&raw)).unwrap_or(REFUSED_WRITE).status == ACCEPTED_WRITE
+        let _ = mem.release(raw)
+        if !ok { return Err(bytes.Error.Tag) }
+    }
+    if pending { restore_private_uploads(r)? }
     Ok(())
 }

@@ -7,13 +7,13 @@ use config
 use crypto.sha256
 use encoding.hex
 use fmt
+use kv
 use managed
 use mem
 use os.dir
 use os.file
 use os.path
 use permissions
-use plugins
 use raft
 use script
 use str
@@ -88,10 +88,14 @@ fn seed_private() -> bool {
         let plugin = &file_name[6..item.len - 6]
         var full: [u8; >..] = []
         path.join(&mut full, &config.BASE_DIR, file_name)
-        var data: [u8; >..] = []
-        if item.kind != dir.Kind.File || PRIVATE_STORE_COUNT == PRIVATE_STORES ||
-            !read_local(&full, PRIVATE_BYTES, &mut data) || !plugins.valid_private_image(plugin, &data) { break false }
-        private_set(PRIVATE_STORE_COUNT, plugin, &data)
+        // The instance database takes precedence over a retained file
+        // from before that owner's first successful SQL activation.
+        if kv.find(plugin) != 0 { continue }
+        var raw = mem.empty<u8>()
+        let loaded = item.kind == dir.Kind.File && kv.read_file(&full, &mut raw) &&
+            private_set(plugin, mem.values(&raw)).unwrap_or(REFUSED_WRITE).status == ACCEPTED_WRITE
+        let _ = mem.release(raw)
+        if !loaded { break false }
     }
     let _ = dir.close(folder)
     ok
@@ -119,12 +123,12 @@ fn seed_tree_names(root: &[u8]) -> bool {
     ok
 }
 
-fn retain_tree(i: usize, image: &[u8]) -> bool {
+fn retain_tree(i: usize, image: &[u8], refs: usize) -> bool {
     if image.len() > TREE_BYTES - TREE_USED { return false }
     var data: [u8; >..] = []
     data.extend(image)
-    if managed.check_template(&data).is_err() { return false }
-    publish_folder(i, &SEED_TREES[i], &data, 1, true)
+    if managed.check_template(&data, refs).is_err() { return false }
+    publish_folder(i, &SEED_TREES[i], &data, refs, 1, true)
     true
 }
 
@@ -137,7 +141,10 @@ async fn seed_templates() -> bool {
         full.push(b'/')
         full.extend(&SEED_TREES[i])
         var image = mem.empty<u8>()
-        let ok = (await managed.capture_template(&full, &mut image)).is_ok() && retain_tree(i, mem.values(&image))
+        let ok = match await managed.capture_template(&full, &mut image) {
+            Ok(refs) => retain_tree(i, mem.values(&image), refs),
+            Err(_) => false,
+        }
         let _ = mem.release(image)
         if !ok { return false }
     }
@@ -157,6 +164,9 @@ fn seed_application() -> bool {
     permissions.commit()
     bus.commit()
     if !script.seed_store() { return false }
+    // Offline init creates a fresh singleton capable of reading large
+    // extension and template snapshots before negotiating with other peers.
+    if enable_features(PAYLOAD_FEATURE).is_err() { return false }
     if !permission_seed() { return bad("cannot import standalone permissions, check cluster.permissions and the source store") }
     if !seed_registry() { return bad("cannot import managed registrations") }
     if !seed_private() { return bad("cannot import private component stores") }
@@ -170,7 +180,8 @@ fn seed_application() -> bool {
 
 pub async fn seed_instance() -> bool {
     if !seed_application() { return false }
-    if !await seed_templates() { return bad("cannot import the local template tree") }
+    if !prepare_recovery(&NEXT.store, true) { return false }
+    if !await seed_templates() { discard_prepared(); return bad("cannot import the local template tree") }
     let dest = NEXT.store
     let group = NEXT.group
     if !publish_survivor(&dest, &group, true) { return false }

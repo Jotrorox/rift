@@ -106,8 +106,14 @@ async def initial_roles(nodes, backend):
     ):
         a.check(invalid, False)
     assert not list((a.root / "state-alpha").iterdir())
+    for n, wrong_role in ((a, "witness"), (w, "peer")):
+        n.config.write_text(source(n, True))
+        attempt = subprocess.run([n.binary, wrong_role, "--config", n.config], cwd=n.root,
+                                 env=n.env, capture_output=True, timeout=10)
+        assert attempt.returncode == 1 and f"rift {wrong_role} requires".encode() in attempt.stderr, attempt
+        assert not any((n.root / f"state-{n.name}").iterdir())
     for n in nodes:
-        n.start(source(n, True))
+        n.start(source(n, True), "witness" if n is w else "peer")
     leader = await converge(nodes, roles)
     follower = b if leader is a else a
     closed_ports(w)
@@ -135,6 +141,7 @@ async def initial_roles(nodes, backend):
         await eventually(lambda: n.command("cluster"), lambda s: not s["state"]["ready"])
     leader.command("cluster set marker isolated", ok=False)
     leader.command(f"cluster demote {follower.name}", ok=False)
+    leader.command(f"cluster demote {follower.name} --force", ok=False)
     observer.command("cluster promote observer", ok=False)
     denied = Player(leader.game, "Partitioned", 767)
     try:
@@ -338,10 +345,12 @@ async def dynamic(nodes, backend):
     edit(seed, f"transfer-leader {a.name}")
     await converge([seed, a, w], roles, leader=a)
     await wait_value([seed, a, w], "handoff")
-    edit(a, f"demote {seed.name}")
+    assert "--force" in str(a.command(f"cluster demote {seed.name}", ok=False))
+    edit(a, f"demote {seed.name} --force")
     roles[seed.name] = "learner"
     await converge([seed, a, w], roles, leader=a)
     a.command(f"cluster demote {a.name}", ok=False)
+    a.command(f"cluster demote {a.name} --force", ok=False)
     edit(a, f"remove {seed.name}")
     del roles[seed.name]
     await eventually(lambda: members(a), lambda rows: rows[seed.name]["role"] == "removed")
@@ -478,6 +487,75 @@ end})
     print("ok: retired identities, address reuse and quorum with offline learners")
 
 
+async def replace_in_place(nodes, backend):
+    seed, old, late = nodes
+    founders = [seed, old]
+    roles = {seed.name: "voter", old.name: "learner"}
+
+    def source(n, *, initial=True, replacement=False):
+        joining = [late] if n is late else []
+        text = config(n, founders, backend, additions=joining, learners=[old], bootstrap=initial,
+                      storage="state-replacement" if replacement and n is old else None)
+        if not replacement:
+            return text
+        hint = f'{{name="{old.name}", replaces=2}}'
+        if n is late:
+            return text.replace('join = {', f'join = {{{hint},')
+        return text.replace('join = {}', f'join = {{{hint}}}')
+
+    seed.start(source(seed))
+    old.start(source(old))
+    await converge(founders, roles)
+    await eventually(lambda: seed.command("cluster"), lambda s: s["state"]["features"] & 4)
+    marker(seed, "original")
+    await wait_value(founders, "original")
+    replace = f"replace {old.name} {old.name} --fenced"
+    seed.command(f"cluster {replace}", ok=False)
+    old.stop()
+    await eventually(lambda: seed.command("cluster"), lambda s:
+                     not s["peers"][0]["inbound"] and not s["peers"][0]["outbound"])
+    edit(seed, replace)
+    rows = (await eventually(lambda: seed.command("cluster members"),
+                             lambda s: s["allocations"] == 3))["members"]
+    assert [(p["name"], p["id"], p["role"]) for p in rows[1:]] == [
+        (old.name, 2, "removed"), (old.name, 3, "learner")]
+    assert rows[1]["address"] == rows[2]["address"]
+    # Neither the original disk nor a new join with a made-up predecessor
+    # can use the live route despite presenting the same name and key.
+    old.start(source(old, initial=False))
+    await asyncio.sleep(.8)
+    assert not old.command("cluster")["state"]["ready"]
+    assert not seed.command("cluster")["peers"][0]["connected"]
+    closed_ports(old)
+    old.stop()
+    fresh = source(old, replacement=True)
+    old.check(fresh.replace("replaces=2", "replaces=1"), False)
+    old.check(fresh.replace("replaces=2", "replaces=3"), False)
+    old.start(fresh)
+    await converge(founders, roles)
+    assert old.command("cluster")["id"] == 3
+    await wait_value(founders, "original")
+    old.command("reload")
+    edit(seed, f"add {late.name} {HOST}:{late.peer}")
+    await eventually(lambda: members(seed), lambda r: late.name in r)
+    late.start(source(late, replacement=True))
+    roles[late.name] = "learner"
+    await converge(nodes, roles)
+    assert late.command("cluster")["id"] == 4
+    edit(seed, f"promote {old.name}")
+    roles[old.name] = "voter"
+    await converge(nodes, roles)
+    assert seed.command("cluster")["state"]["voters"] == [1, 3]
+    for node in nodes:
+        node.stop()
+    for node in nodes:
+        node.start(source(node, initial=False, replacement=node is not seed))
+    leader = await converge(nodes, roles)
+    marker(leader, "replacement")
+    await wait_value(nodes, "replacement")
+    print("ok: same-name replacement retains the original tombstone across joins and restart")
+
+
 async def replace_and_leave(nodes, backend):
     seed, old, new = nodes
     new.peer = old.peer
@@ -500,7 +578,7 @@ async def replace_and_leave(nodes, backend):
     await eventually(lambda: seed.command("cluster"), lambda s:
                      not s["peers"][0]["inbound"] and not s["peers"][0]["outbound"])
     seed.command(f"cluster {replace}", ok=False)
-    seed.command(f"cluster replace {old.name} {old.name} --fenced", ok=False)
+    seed.command(f"cluster replace {old.name} {old.name}", ok=False)
     edit(seed, f"{replace} --fenced")
     rows = await eventually(lambda: members(seed), lambda r: new.name in r)
     assert rows[old.name]["role"] == "removed" and rows[new.name]["role"] == "learner"
@@ -529,7 +607,8 @@ async def replace_and_leave(nodes, backend):
         player.close()
     await eventually(lambda: new.command("cluster"), lambda s:
                      not s["claims"]["active"] and not s["peers"][0]["players"])
-    edit(seed, "leave")
+    assert "--force" in str(seed.command("cluster leave", ok=False))
+    edit(seed, "leave --force")
     await eventually(lambda: members(new), lambda r: r[seed.name]["role"] == "removed")
     seed.stop()
     await converge([new], {new.name: "voter"})
@@ -550,6 +629,7 @@ def main():
         cases = ((initial_roles, ["alpha", "bravo", "charlie", "observer"]),
                  (dynamic, ["sierra", "alpha", "willy", "delta"]),
                  (deployment_recovery, ["deployer"]),
+                 (replace_in_place, ["alpha", "bravo", "charlie"]),
                  (replace_and_leave, ["founder", "old", "new"]))
         for case, names in cases:
             with network(binary, names) as nodes:

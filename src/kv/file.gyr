@@ -1,0 +1,20 @@
+use mem
+use os.file
+use os.sys
+
+// Opening a missing file is harmless during validation. An existing
+// zero-length file or any special file must never look like a new store.
+pub fn read_file(name: &[u8], raw: &mut mem.Buffer<u8>) -> bool {
+    mem.clear(raw)
+    let size = match file.lstat(name) {
+        Ok(meta) => {
+            if meta.kind != file.Kind.File || meta.size < 4 || meta.size > MAX_IMAGE as u64 { return false }
+            meta.size as usize
+        }
+        Err(e) => return e.code == sys.ENOENT,
+    }
+    let f = match file.open_with(name, sys.O_RDONLY | sys.O_NONBLOCK, 0) { Ok(f) => f, Err(_) => return false }
+    let ok = file.size(&f).unwrap_or(0) == size as u64 && mem.try_extend_zeroed(raw, size).is_ok() &&
+        file.read_exact_at(&f, mem.values_mut(raw), 0).is_ok()
+    file.close(f).is_ok() && ok
+}

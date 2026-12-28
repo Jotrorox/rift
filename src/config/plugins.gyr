@@ -23,7 +23,7 @@ pub struct ComponentStatus {
     pub engine: [u8; ..8], pub version: [u8; ..64], pub state: [u8; ..16],
     pub policy: [u8; ..16], pub restarts: u64, pub retry_ms: u64,
     pub last_error: [u8; ..300], pub hooks: [u8; ..384], pub commands: [u8; ..2112],
-    pub grants: [u8; ..4096], pub ffi: bool, pub native_modules: bool,
+    pub grants: [u8; ..4096], pub memory_mb: u32, pub ffi: bool, pub native_modules: bool,
     pub data: bool, pub config: bool, pub network: bool, pub hot_reload: bool,
     pub host_filesystem: bool, pub unrestricted_network: bool,
 }
@@ -31,7 +31,7 @@ pub const EMPTY_COMPONENT: ComponentStatus = ComponentStatus { name: [], running
     workers: 0, workers_running: 0, job_capacity: 0, cluster_warning: false,
     jobs: 0, jobs_pending: 0, job_errors: 0,
     engine: [], version: [], state: [], policy: [], restarts: 0, retry_ms: 0,
-    last_error: [], hooks: [], commands: [], grants: [], ffi: false, native_modules: false,
+    last_error: [], hooks: [], commands: [], grants: [], memory_mb: 0, ffi: false, native_modules: false,
     data: false, config: false, network: false, hot_reload: false,
     host_filesystem: false, unrestricted_network: false,
 }
@@ -167,6 +167,8 @@ fn describe(c: &ComponentStatus, out: &mut [u8; >..], detail: bool) {
         plugin_words(out, &c.grants)
         out.extend(",\"ffi\":")
         out.extend(if c.ffi { "true" } else { "false" })
+        out.extend(",\"memory_limit_mb\":")
+        str.push_u64(out, c.memory_mb as u64)
         out.extend(",\"native_modules\":")
         out.extend(if c.native_modules { "true" } else { "false" })
         out.extend(",\"data\":")

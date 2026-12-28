@@ -134,6 +134,16 @@ The same allowlist can be written as `permissions.contexts.external`.
 A custom context array means **all** listed values.
 `server`, `group`, `world`, `dimension` and `gamemode` each take a single value.
 
+Context keys accept ASCII letters, digits, periods, underscores, hyphens
+and colons. A key uses 1–64 bytes. A value uses 1–256 UTF-8 bytes and
+may include spaces. Controls, semicolons and equals signs are invalid.
+Rift lowercases ASCII letters in keys and values. Quote a complete pair
+with spaces in a command, as in `perms check Alex dock.enter "game:zone=North Shore"`.
+Lua accepts `contexts = { ["game:zone"] = "North Shore" }`.
+Before upgrading an older Gyr store, replace any semicolons or Unicode
+control characters in context values. The previous validator accepted
+some of these characters.
+
 An access rule is keyed by the destination and checks the **current** server's
 contexts. Initial login has no current backend. Put an entry grant on the
 user globally or on the source server. A matching `deny` name or UUID always
@@ -324,13 +334,22 @@ Deleting a group removes its definition. Existing memberships, track entries
 and access references remain inactive until a group of that name exists
 again. Use `doctor` to find those references before reusing a group name.
 
+### LuckPerms exchange
+
 Rift can exchange LuckPerms 5 JSON, optionally gzip-compressed. Place files
 beside the configuration and use plain filenames.
+
+> **Use strict export before loading a file into native LuckPerms.**
+> Rift requires every value of a custom context key. LuckPerms accepts any
+> one of those values. Loading an extended export into a reader that ignores
+> Rift's marker can broaden access. Strict export rejects such nodes
+> before writing a file.
 
 ```sh
 ./rift admin perms import luckperms.json.gz
 ./rift admin perms import revised.json --replace
-./rift admin perms export snapshot.json.gz
+./rift admin perms export for-luckperms.json.gz --strict
+./rift admin perms export rift-roundtrip.json.gz
 ```
 
 Import expands alternative contexts and shorthand such as `kit.{a,b}`.
@@ -349,8 +368,14 @@ the current revision. `--replace` removes prior imports in the same edit.
 Malformed documents, active regex denials, conflicts with Lua-owned rules
 and store limits reject the entire edit. Rift also refuses a replacement
 that skips unsupported entries and supplies no usable nodes or tracks.
-Exports require a new file, report skipped users without UUIDs and reject
-custom multi-value requirements that LuckPerms cannot represent faithfully.
+File exports require a new filename and report skipped users without UUIDs.
+By default, Rift writes every required context value into the JSON array.
+A node requiring both zones carries `"context":{"game:zone":["dock","pier"]}`
+and `"riftContextMode":"all"`. The document carries a `riftWarning` and the
+command reports how many nodes need the extension. Re-importing the file in
+Rift restores each requirement as one node. Unmarked LuckPerms arrays still
+expand to alternatives. The HTTP equivalent of `--strict` is
+`GET /api/perms/export?strict=true`. A conflicting node returns HTTP 409.
 
 ## Replicate permissions with Raft
 
@@ -391,6 +416,14 @@ until the grants catch up. If an older checkpoint contains conflicting
 grants, `failed` and `reload_error` identify the problem. Remove the
 conflicting grants or deploy a compatible policy. Rift retries activation
 after the permission revision changes.
+
+During a rolling upgrade, peers retain the previous wire limits for
+compatible policies until every allocated voter and learner supports
+larger permission images. An offline allocation delays activation.
+Wait for feature bit `128` in the cluster state before increasing limits,
+using longer metadata or adding namespaced contexts on a replicated store.
+A configuration that already exceeds an older binary's limits requires
+upgraded founders.
 
 A proposal carries the permission data, access rules, limits and audit tail.
 The encoded image and its uncompressed JSON must each fit below 16 MiB.
@@ -459,14 +492,26 @@ file saves, imports and failures. These series contain no player labels.
 Use `rift_permissions_ready` to distinguish a synchronized replica from one
 whose last committed revision is only available for inspection.
 
-The store supports 1,024 groups, 61,440 user slots, 32,768 nodes, 64 tracks
-with up to 64 groups each and 256 access rules. Replication reserves one user
-slot per possible local connection to bind logins after every install.
-Each selector list holds 32 entries.
-A context set holds 32 pairs in 384 bytes. Keys and text fit 256 bytes.
-Commands fit 1,024 bytes and 64 arguments. Compilation allows 2,048 paths
-and 4,096 entries per subject. Oversized subjects fail closed. Store files
-are limited to 16 MiB. LuckPerms imports allow 32 MiB for HTTP uploads
+The store supports 65,536 groups including `default`, 131,072 user slots,
+131,072 direct nodes across the store, 4,096 tracks with up to 64 groups
+each, and 256 access rules. Replication reserves one user slot per possible
+local connection to bind logins after each install. Each access selector
+list holds 32 entries. The external context allowlist holds 64 keys.
+
+A direct node can require 256 distinct context pairs. A compiled rule
+retains the combined requirements of all edges along its path. Live checks
+and explicit traces accept up to 517 pairs, enough for two reports and the
+five reserved keys. Permission and metadata keys, prefixes, suffixes and
+display names use up to 256 UTF-8 bytes.
+Metadata values use up to 1,024 bytes. Commands fit 1,024 bytes and 64
+arguments. Use a typed HTTP change or Lua configuration for a larger node.
+Compilation allows 65,536 paths and 65,536 entries per subject, including
+effective group memberships such as `default`. Oversized subjects fail
+closed. A store and a compiled subject each have a 256 MiB budget for
+pooled key, context and text bytes. Inspections that repeat a shared
+inherited context across many rules reject reports over 256 MiB of
+context data. A local permission check can still use the shared data.
+Store files are limited to 16 MiB. LuckPerms imports allow 32 MiB for HTTP uploads
 and 256 MiB for local files and decompressed JSON. The JSON parser allows
 1,572,864 nodes. A single imported node can expand to at most 256 combinations.
 
@@ -479,11 +524,11 @@ records rejects the reload and leaves the current configuration active.
 
 | Key | Maximum | Default |
 | --- | ---: | ---: |
-| `groups`, including `default` | 1024 | 1024 |
-| `group_nodes`, `user_nodes`, `parents` per subject | 32768 | 32768 |
-| `tracks` | 64 | 64 |
-| `contexts` per node | 32 | 32 |
-| `compiled_entries` per compiled subject | 4096 | 4096 |
+| `groups`, including `default` | 65536 | 65536 |
+| `group_nodes`, `user_nodes`, `parents` per subject | 65536 | 65536 |
+| `tracks` | 4096 | 4096 |
+| `contexts` per node | 256 | 256 |
+| `compiled_entries` per compiled subject | 65536 | 65536 |
 | `batch` subjects per backend request | 256 | 16 |
 
 ## HTTP resources
@@ -517,7 +562,10 @@ with a default of 100.
 | `apply`, `bulk` | POST a [typed change](#typed-changes) or a bulk filter and patch |
 | `sync` | POST `{}` to request a cache refresh |
 | `import` | POST LuckPerms JSON or gzip up to 32 MiB (256 MiB decompressed). Add `?replace=true` to replace previous imports |
-| `export` | GET LuckPerms JSON, optionally with `?gzip=true` |
+| `export` | GET [LuckPerms JSON](#luckperms-exchange). Use `?strict=true` for native LuckPerms. Add `&gzip=true` for gzip |
+
+Treat the returned slot ID as opaque. Long context sets use a stable
+`sha256:` ID so the URL fits even when the node spans many kilobytes.
 
 Audit results are in revision order. With no `since`, the API returns the
 latest matching page. To read all changes from the start, request
@@ -611,13 +659,13 @@ A wildcard read grant alone cannot invoke those operations.
 
 | Subject suffix | Request |
 | --- | --- |
-| `revision` | `{}` for the number, or `{"watch":true}` for revision, next expiration, process start and resync counter |
+| `revision` | `{}` for the number, or `{"watch":true}` for `revision`, next expiration (`expires`), process start (`started`), `resync` counter and `peer` name |
 | `hello` | `server`, `client_version` and last seen `revision`. Returns protocol version, limits, allowed external contexts and time |
 | `register` | `permissions` array of `node`, `default`, optional `description` and `plugin`. Set `append: true` to update only the named entries |
 | `subject.get`, `subject.batch` | `uuid` for a single compiled subject or `uuids` up to the advertised batch limit. The batch subject wraps the array with its revision |
 | `group.get`, `groups.get` | `name` for one compiled group. Use `{}` for the directory, or `typed: true` for direct group records. Pass up to 64 `names` to include `permissions: true` |
 | `apply` | Same body as the HTTP typed request, plus the optional player `actor` UUID |
-| `command` | `line` and optional player `actor` UUID, or `args` and optional `actor_uuid` |
+| `command` | `line` or `args`, with the optional player UUID in `actor` or `actor_uuid` |
 | `context` | A [live context report](permissions-backends.md#report-custom-contexts) |
 | `sync` | `{}` from a principal with `control` |
 
@@ -642,7 +690,10 @@ and `ops` with `before` and `after` values. A large change can set
 `GET /api/perms/audit` or refetch the current store views when detail is
 incomplete. `rift.perms.update.UUID` carries the refreshed
 compiled subject for a changed undashed UUID and primes listening clients
-before the proxy forwards a backend login. `rift.perms.update.resync`
+before the proxy forwards a backend login. The subject includes a nested
+`watch` object. Reuse a pre-login snapshot only on the same connection
+when the UUID, revision and complete watch match. Otherwise fetch a
+fresh subject. `rift.perms.update.resync`
 announces a forced refresh with the current revision and resync counter.
 
 ## Edit permissions from Lua

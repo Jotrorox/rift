@@ -18,7 +18,7 @@ from bus_gyr import (HOST, addresses, binary_argument, network, publish, read_fr
                      service, subscribe, unpack_message)
 from cluster_gyr import eventually, ready, source
 from component_profile import Session, joined
-from minecraft import read_varint, string, varint
+from minecraft import concurrent_action, read_varint, string, varint
 from presentation_gyr import Lobby, Viewer, component, nbt, plain, read_string
 from proxy import Backend, Player, SECRET, offline
 
@@ -38,13 +38,25 @@ rift.command("probe", {console=true, run=function(ctx)
         assert(players.visible(watcher.connection_id,p.name))
         return "verified"
     end
+    if ctx.args=="broadcast" then
+        assert(players.broadcast({message="welcome",args={who={text="Steve",color="gold"}}},"lobby")==2)
+        return "published"
+    end
     assert(p.name=="Hidden" and p.server=="lobby" and p.locale=="de_de" and p.protocol==771)
     assert(assert(players.get(p.uuid),p.uuid).name=="Hidden")
     assert(assert(players.get(p.connection_id),tostring(p.connection_id)).uuid==p.uuid)
     assert(players.names("hi")[1]=="Hidden" and players.count("lobby")==1)
     assert(players.list()[1].name=="Hidden" and players.visible(p.name,p.name))
     assert(p.peer=="bravo" and p.visible_to=="staff.see" and #p.properties==0)
-    if ctx.args=="menu" then
+    if ctx.args=="catalog" then
+        local title={message="welcome",args={who={text="Steve",color="gold"}}}
+        assert(players.message(p.name,title))
+        assert(players.tab_list(p.uuid,title,"Footer"))
+        local list={}
+        for i=1,27 do list[i]={slot=i-1,item="paper",name=title,id="launch",close=true,
+            payload={marker="payload",data=string.rep("secret",500)}} end
+        assert(players.menu(p.uuid,{id="selector",title=title,rows=3,slots=list,state={secret="private"}}))
+    elseif ctx.args=="menu" then
         assert(players.menu(p.uuid, {
             id="selector", type="hopper", title="Pick", state={secret="private"},
             layout={"  *  "}, keys={["*"]={
@@ -131,7 +143,7 @@ def menu(viewer, title=True):
         window = read_varint(data)
         assert 101 <= window <= 127 and read_varint(data) == 16
         assert plain(component(data, viewer.protocol)) == "Pick"
-    for slot in range(5):
+    for slot in (range(5) if title else [2]):
         body = io.BytesIO(viewer.expect(viewer.slot_id))
         current = read_varint(body)
         state = read_varint(body)
@@ -140,7 +152,8 @@ def menu(viewer, title=True):
         assert b"private" not in item and b"payload" not in item
         if slot == 2:
             assert (b"Run" if title else b"Next") in item
-    assert viewer.expect(89) == b"\0"
+    if title:
+        assert viewer.expect(89) == b"\0"
     return current, state
 
 
@@ -178,6 +191,29 @@ def actions(node, viewer, command):
     assert plain(viewer.message()) == "closed button"
     run("dialog")
     dialog(viewer)
+
+
+def translated_menu(node, viewer):
+    # Only the issuing peer has the plugin or its translations. This menu
+    # also exceeds both the compact worker and the short peer frame.
+    assert node.command("plugins run componentprobe catalog") == "queued"
+    message = viewer.message()
+    assert plain(message) == "Hallo Steve" and "gold" in str(message)
+    viewer.header("Hallo Steve", "Footer")
+    data = io.BytesIO(viewer.expect(viewer.open_id))
+    window = read_varint(data)
+    assert read_varint(data) == 2 and plain(component(data, viewer.protocol)) == "Hallo Steve"
+    for _ in range(27):
+        body = io.BytesIO(viewer.expect(viewer.slot_id))
+        assert read_varint(body) == window
+        version = read_varint(body)
+        raw = body.read()
+        assert b"Hallo" in raw and b"gold" in raw and b"secret" not in raw
+    assert viewer.expect(89) == b"\0"
+    viewer.click(window, version)
+    assert viewer.expect(17) == varint(window)
+    assert plain(viewer.message()) == "selected launch"
+    assert plain(viewer.message()) == "closed button"
 
 
 def close_foreign_menu(alpha, bravo, viewer, opener, closer=None):
@@ -225,6 +261,11 @@ def settings(node, nodes, lobby, games, with_plugin):
         if with_plugin:
             plugin = node.root / "plugins" / "remote"
             plugin.mkdir(parents=True)
+            (plugin / "messages.toml").write_text('''[messages]
+welcome = {text="Hello <who>", args=["who"]}
+[languages.de]
+welcome = "Hallo <who>"
+''')
             (plugin / "init.lua").write_text(ACTION.replace('"probe"', '"componentprobe"').replace("Header", "Plugin"))
             extra += '  components={remote={path="plugins/remote/init.lua",trusted=true}},\n'
         cfg = ACTION + LUA + cfg
@@ -301,15 +342,21 @@ async def test(binary):
             close_foreign_menu(alpha, bravo, viewer, "probe")
             if plugin:
                 actions(alpha, viewer, "componentprobe")
+                translated_menu(alpha, viewer)
                 close_foreign_menu(alpha, bravo, viewer, "probe", "componentprobe")
                 close_foreign_menu(alpha, bravo, viewer, "componentprobe", "probe")
-            with Viewer(bravo.game, 771, "Watcher"):
+            with Viewer(bravo.game, 771, "Watcher", language="en_us") as watcher:
                 await eventually(lambda: alpha.command("players"), lambda p: len(p["players"]) == 2)
                 assert bravo.command("perms check Watcher staff.see").endswith(" = true")
                 assert alpha.command("perms check Watcher staff.see").endswith(" = true")
                 assert alpha.command("plugins run probe visibility") == "verified"
                 if plugin:
                     assert alpha.command("plugins run componentprobe visibility") == "verified"
+                    await eventually(lambda: request(alpha, "players")["players"],
+                                     lambda players: any(p["language"] == "en_us" for p in players))
+                    assert alpha.command("plugins run componentprobe broadcast") == "published"
+                    assert plain(viewer.message()) == "Hallo Steve"
+                    assert plain(watcher.message()) == "Hello Steve"
             await eventually(lambda: alpha.command("players"), lambda p: len(p["players"]) == 1)
             assert alpha.command("plugins run probe menu") == "queued"
             window, state = menu(viewer)
@@ -338,13 +385,15 @@ async def test(binary):
             async with bravo.client("RIFT_LOBBY") as client:
                 context = {"uuid": offline("Walker").hex, "contexts": {"region": "spawn"}}
                 assert await service(client, "rift.perms.context", context)
-            assert request(alpha, "players/Walker/transfer", {"server": "vip"}) == {"online": True}
-            walker.moved()
+            with concurrent_action(request, alpha, "players/Walker/transfer", {"server": "vip"}) as response:
+                walker.moved()
+            assert response.result() == {"online": True, "transferred": True}
             assert walker.where() == "games"
             await eventually(lambda: alpha.command("players"),
                              lambda p: p["players"][0]["server"] == "vip")
-            assert alpha.command("transfer Walker lobby") == "Player action queued."
-            walker.moved()
+            with concurrent_action(alpha.command, "transfer Walker lobby") as response:
+                walker.moved()
+            assert response.result() == "Player transferred."
             assert walker.client.receive()[0] == walker.ids["join"]
             walker.echo(b"routed again")
     print("ok: remote roster, visibility, scoped HTTP and CLI, menu patches, clicks, dialogs and reloads")

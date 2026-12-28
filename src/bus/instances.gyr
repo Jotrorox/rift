@@ -20,16 +20,6 @@ static var EPOCHS: [u64; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
 static var ADVERTISED: [u8; ..255] = []
 static var HOST: [u8; ..255] = []
 
-fn add_grant(out: &mut [[u8; ..SUBJECT]; ..GRANTS], grant: &[u8]) -> bool {
-    if !valid_subject(grant, true) { return false }
-    for i in 0..out.len() { if str.eq(&out[i], grant) { return true } }
-    if out.len() == GRANTS { return false }
-    var value: [u8; ..SUBJECT] = []
-    value.extend(grant)
-    out.push(value)
-    true
-}
-
 fn read_grants(m: &mut lua.VM, t: HostValue, p: &mut Principal) -> Result<bool, lua.Error> {
     let v = lua.get_field(m, t, "preset")?
     if !nil(v) {
@@ -70,6 +60,7 @@ fn instance_grants(m: &mut lua.VM, item: HostValue, i: usize, name: &[u8]) -> Re
     if !fields(m, item, &allowed, "instance messaging")? { return Ok(false) }
     if name.len() > NAME - 7 || !valid_name(name) { return Ok(bad("invalid instance name")) }
     let p = &mut PROPOSED[i]
+    principal_rows(p, MANUAL_ROWS * 2 + INSTANCE_STAGE * INSTANCE_ROWS + i * 2)
     p.name.extend("server.")
     p.name.extend(name)
     if !read_grants(m, item, p)? { return Ok(false) }
@@ -77,7 +68,8 @@ fn instance_grants(m: &mut lua.VM, item: HostValue, i: usize, name: &[u8]) -> Re
     private.extend("_INBOX.")
     private.extend(&p.name)
     private.extend(".>")
-    for grant in &p.subscribe {
+    for j in 0..p.subscribe.count {
+        let grant = grant_at(&p.subscribe, j)
         if intersects(&grant, "_INBOX.>") && !covers(&private, &grant) {
             return Ok(bad("instances may subscribe only to their own inbox"))
         }
@@ -111,13 +103,16 @@ fn commit_instances() {
             revoke_login(i)
             drop_remote_login(i)
         } else if !same_grants(&p.publish, &q.publish) || !same_grants(&p.subscribe, &q.subscribe) {
-            expire_sessions(i)
+            // A live owner can already have supplied the verifier for
+            // this grant set. Detached authority needs a new delegation.
+            if ROUTES[i] != 0 && KEEPERS[i].port != 0 { drop_remote_login(i) } else { expire_sessions(i) }
         }
         let token = p.token
         INSTANCES[i] = PROPOSED[i]
         INSTANCES[i].token = token
         update_export(i)
     }
+    INSTANCE_STAGE = 1 - INSTANCE_STAGE
 }
 
 fn principal_at(id: usize) -> &Principal {
@@ -229,11 +224,17 @@ pub fn rename_instance(i: usize, name: &[u8]) {
     p.name = []
     p.name.extend("server.")
     p.name.extend(name)
-    var grants_: [[u8; ..SUBJECT]; ..GRANTS] = []
-    for grant in &p.subscribe {
-        if !intersects(&grant, "_INBOX.>") { grants_.push(grant) }
+    var grants_ = NO_GRANTS
+    grants_.row = RENAME_ROW
+    for j in 0..p.subscribe.count {
+        let grant = grant_at(&p.subscribe, j)
+        if !intersects(&grant, "_INBOX.>") && !add_grant(&mut grants_, &grant, false) {
+            p.subscribe.count = 0
+            p.subscribe.first.clear()
+            return
+        }
     }
     let private = fmt.text(n = 80, "_INBOX.{}.>", &p.name)
-    let _ = add_grant(&mut grants_, private.bytes())
-    p.subscribe = grants_
+    if !add_grant(&mut grants_, private.bytes()) { p.subscribe.count = 0; p.subscribe.first.clear(); return }
+    replace_grants(&mut p.subscribe, grants_)
 }

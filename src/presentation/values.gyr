@@ -144,9 +144,13 @@ fn arguments(m: &mut lua.VM, args: HostValue, out: &mut [u8; >..]) -> Result<boo
         at = key
         let k = match lua.value_bytes(m, key) { Ok(s) => s, Err(_) => return Ok(false) }
         if !identifier(k, 64) { return Ok(false) }
+        let rich = table(m, value)
+        if rich { out.push(b'@') }
         out.extend(k)
         out.push(0)
-        if let Ok(v) = lua.value_bytes(m, value) {
+        if rich {
+            if !lua_json(m, value, out, 0)? { return Ok(false) }
+        } else if let Ok(v) = lua.value_bytes(m, value) {
             if v.len() > 2048 || !utf8.valid(v) || str.find(v, 0).is_some() { return Ok(false) }
             out.extend(v)
         } else if !number_text(out, value) { return Ok(false) }
@@ -162,7 +166,9 @@ fn style_value(m: &mut lua.VM, value: HostValue, args: HostValue, kind: u32, out
     match kind {
         200 => {
             out.extend("mini:")
-            if !substitute(out, raw, &values) { return Ok(false) }
+            if str.find(raw, 0).is_some() { return Ok(false) }
+            out.extend(raw)
+            if values.len() > 0 { out.push(0); out.extend(&values) }
         }
         201 => {
             out.extend("legacy:")

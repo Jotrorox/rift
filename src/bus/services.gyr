@@ -8,7 +8,6 @@ use encoding.json
 use fmt
 use managed
 use players
-use policy
 use str
 use wire
 
@@ -51,9 +50,7 @@ fn server_rows(out: &mut [u8; >..], p: &mut RosterPage, filter: PlayerScope, bud
         row.extend(",\"state\":")
         quote(&mut row, if control.drained(i) || control.CORDON[managed.group_base(i)] || managed.slot_paused(i) { "draining" } else if control.HEALTHY[i] { "running" } else { "offline" })
         control.report_json(i, &mut row)
-        var capacity = policy.capacity(i)
-        if capacity == 0 { capacity = policy.capacity(managed.group_base(i)) }
-        if capacity == 0 { capacity = managed.capacity(i) }
+        let capacity = managed.admission_limit(i)
         fmt.push(&mut row, ",\"players\":{},\"max_players\":{}}}", players.count(i) + cluster.remote_count(name), capacity)
         if !append_row(p, &row, out, budget) { break }
     }

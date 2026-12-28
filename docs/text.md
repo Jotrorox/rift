@@ -53,6 +53,10 @@ strings, `"\\<"` prints a literal angle bracket.
 | `<click:run_command:'/hub'>Hub</click>` | Run a command when clicked |
 | `<hover:show_text:'Return to spawn'>Hub</hover>` | Show a plain tooltip |
 | `<insert:'Example'>`, `<font:minecraft:default>` | Shift-click insertion and resource-pack fonts |
+| `<shadow:black:0.5>`, `<!shadow>` | Set a shadow color and opacity or disable the shadow |
+| `<lang:menu.quit>`, `<lang_or:menu.quit:'Quit'>` | Translate a client key, optionally with fallback text |
+| `<key:key.jump>` | Show the current key binding |
+| `<head:Alex>`, `<sprite:item/diamond>` | Insert a player head or an item sprite |
 
 Click actions also include `suggest_command`, `copy_to_clipboard` and
 `open_url`. URLs must begin with `https://` or `http://`, and run commands
@@ -91,7 +95,18 @@ fields. Use item metadata and payloads supported by the target client.
 
 Catalogues store markup strings. Keep player-supplied values in `args`.
 An argument such as `"<red>Alex"` is inserted literally and cannot add
-markup to the template. Supply up to 32 string or number arguments.
+markup to the template. Supply up to 32 arguments as strings, numbers,
+components or styles. A component retains its formatting. A style changes
+the text between the matching tags. Nested `mini` and `message` objects
+use the recipient's language.
+
+```lua
+local badge = rift.mini("<team>[<tag>]</team> <who>", {
+    team = { style = "<green><bold>" },
+    tag = "Builders",
+    who = { text = "Alex", color = "gold" },
+})
+```
 
 ```lua
 rift.config.text = {
@@ -99,7 +114,7 @@ rift.config.text = {
     theme = { styles = { greeting = "<gold><bold>" } },
     messages = {
         welcome = "<greeting>Welcome, <who>!",
-        ["server.denied"] = "<red>You cannot join this server.",
+        ["queue.no_access"] = "<red>You cannot join this server.",
     },
     languages = {
         de = { welcome = "<greeting>Willkommen, <who>!" },
@@ -119,15 +134,50 @@ login has no client settings and uses the configured default. A built-in
 message without a matching translation uses Rift's original wording.
 
 Common keys include `login.full`, `login.duplicate`, `login.maintenance`,
-`login.version`, `server.denied`, `server.switching`, `queue.help`,
+`login.version`, `server.unavailable`, `switch.starting`, `queue.help`,
+`queue.no_access`, `server.list`, `command.no_permission`,
 `queue.left`, `queue.absent`, `command.failed`, `status.motd`,
 `status.maintenance`, `status.version`, `status.unknown_host` and
 `status.unavailable`.
 
-There are up to 1024 message entries and 128 named styles. A message can
-contain up to 8192 UTF-8 bytes. Named styles contain colors and decorations.
+The default catalog and each of up to 64 languages can hold 1024 entries
+apiece. A message can contain up to 8192 UTF-8 bytes. Define up to 256
+named styles containing colors and decorations.
 Built-in names include `heading`, `good`, `bad`, `muted`, `accent`,
 `info` and `plain`.
+
+### Plugin catalogs
+
+An enabled script or persistent plugin can ship a `messages.toml` file
+in its folder. For example, save this file in `plugins/party/messages.toml`.
+
+```toml
+[messages]
+welcome = "Welcome to the party!"
+invited = { text = "<team><who></team> invited you.", args = ["who"], styles = ["team"] }
+
+[languages.de]
+welcome = "Willkommen in der Gruppe!"
+invited = "<team><who></team> hat dich eingeladen."
+```
+
+In the persistent plugin, `rift.text.message("welcome")` chooses the
+plugin's own key first. Use `party:welcome` from any other caller,
+including `rift.lua` and script plugins. The `rift:` namespace selects
+Rift's built-in messages, for example `rift:queue.full`. To override a
+translation set `["party:welcome"]` in the matching `text.languages`
+table. At each step of the language lookup the operator's template has
+priority over the plugin's. An override in `text.messages` replaces
+the default without masking a more specific translation.
+
+Each plugin catalog accepts 256 default messages and up to 64 languages.
+Keys contain 1–64 lowercase letters, digits, underscores, hyphens or dots.
+Declare up to 16 arguments and styles together. Supply every declared
+value when calling the message. Translations refer to keys in `[messages]`
+and use the same declarations. Each template holds up to 4096 UTF-8 bytes
+and the complete file up to 256 KiB. A configuration reload picks up the
+file without restarting the plugin. If a candidate catalog is invalid,
+Rift keeps the active translations.
 
 ## Converting text
 

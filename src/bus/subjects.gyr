@@ -8,9 +8,6 @@ use crypto.sha256
 pub const SUBJECT: usize = 1024
 pub const NAME: usize = 64
 pub const QUEUE_NAME: usize = 128
-const GRANTS: usize = 32
-const IDENTITIES: usize = 32
-
 pub fn valid_name(name: &[u8]) -> bool {
     if name.len() == 0 || name.len() > NAME { return false }
     for c in name {
@@ -87,12 +84,12 @@ fn under(subject: &[u8], prefix: &[u8]) -> bool {
 struct Principal {
     name: [u8; ..NAME],
     token: [u8; 32],
-    publish: [[u8; ..SUBJECT]; ..GRANTS],
-    subscribe: [[u8; ..SUBJECT]; ..GRANTS],
+    publish: Grants,
+    subscribe: Grants,
     control: bool,
     players: bool,
 }
-const ANONYMOUS: Principal = Principal { name: [], token: [0; 32], publish: [], subscribe: [], control: false, players: false }
+const ANONYMOUS: Principal = Principal { name: [], token: [0; 32], publish: NO_GRANTS, subscribe: NO_GRANTS, control: false, players: false }
 
 fn authenticate(token: &[u8]) -> Option<usize> {
     let digest = sha256.digest_of(token)
@@ -101,13 +98,6 @@ fn authenticate(token: &[u8]) -> Option<usize> {
         if hkdf.ct_eq(&LIVE.principals[i].token, &digest) { principal = Some(i) }
     }
     principal
-}
-
-fn authorized(grants: &[[u8; ..SUBJECT]], subject: &[u8]) -> bool {
-    for i in 0..grants.len() {
-        if covers(&grants[i], subject) { return true }
-    }
-    false
 }
 
 fn can_subscribe(p: &Principal, pattern: &[u8]) -> bool {
@@ -130,8 +120,7 @@ fn can_publish(p: &Principal, subject: &[u8], reply: &[u8]) -> bool {
     if reply.len() > 0 && (!str.starts_with(reply, "_INBOX.") || str.starts_with(reply, DECISION_PREFIX) ||
         !can_subscribe(p, reply) || !valid_subject(reply, false)) { return false }
     if wire.equal(subject, SERVER_STATE) {
-        for grant in p.publish { if wire.equal(&grant, SERVER_STATE) { return p.control || str.starts_with(&p.name, "server.") } }
-        return false
+        return authorized(&p.publish, SERVER_STATE, true) && (p.control || str.starts_with(&p.name, "server."))
     }
     if under(subject, "rift.events") || under(subject, "rift.node") || under(subject, "rift.server") { return false }
     if under(subject, "rift.perms") {
@@ -140,18 +129,14 @@ fn can_publish(p: &Principal, subject: &[u8], reply: &[u8]) -> bool {
             wire.equal(subject, "rift.perms.group.get") { return true }
         // A broad read grant such as rift.perms.> must never grant writes.
         // Actor ownership and the verb's permission are checked by the service.
-        for i in 0..p.publish.len() {
-            if wire.equal(&p.publish[i], subject) {
-                let backend = str.starts_with(&p.name, "server.") && p.name.len() > 7
-                return match subject {
-                    "rift.perms.hello" | "rift.perms.register" | "rift.perms.command" | "rift.perms.apply" => backend || p.control,
-                    "rift.perms.context" => backend,
-                    "rift.perms.sync" => p.control,
-                    _ => false,
-                }
-            }
+        if !authorized(&p.publish, subject, true) { return false }
+        let backend = str.starts_with(&p.name, "server.") && p.name.len() > 7
+        return match subject {
+            "rift.perms.hello" | "rift.perms.register" | "rift.perms.command" | "rift.perms.apply" => backend || p.control,
+            "rift.perms.context" => backend,
+            "rift.perms.sync" => p.control,
+            _ => false,
         }
-        return false
     }
     if under(subject, "rift.control") && !p.control { return false }
     if under(subject, "rift.players") && !p.players { return false }
@@ -159,8 +144,7 @@ fn can_publish(p: &Principal, subject: &[u8], reply: &[u8]) -> bool {
     // retained addresses or implicitly grant language preference edits.
     match subject {
         "rift.players.lookup" | "rift.players.search" | "rift.players.set_language" => {
-            for grant in p.publish { if wire.equal(&grant, subject) { return true } }
-            return false
+            return authorized(&p.publish, subject, true)
         }
         _ => {}
     }

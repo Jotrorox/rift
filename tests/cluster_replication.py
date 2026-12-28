@@ -500,9 +500,11 @@ async def run(nodes, backend, repo):
     # Simulate a previous transfer which stopped after two blocks. One
     # cached block is intact, the other has the right size but bad bytes.
     # Catch-up must verify the prefix and fetch both missing and bad data.
-    saved = sorted((leader.root / ("state-" + leader.name)).glob("raft.blob.*"))
-    assert len(saved) >= 3
+    # Do not damage a block needed to boot the receiver's old snapshot.
     destination = offline.root / ("state-" + offline.name)
+    saved = sorted(path for path in (leader.root / ("state-" + leader.name)).glob("raft.blob.*")
+                   if not (destination / path.name).exists())
+    assert len(saved) >= 3
     shutil.copyfile(saved[0], destination / saved[0].name)
     damaged = destination / saved[1].name
     damaged.write_bytes(bytes(saved[1].stat().st_size))

@@ -75,6 +75,7 @@ async fn supervise() {
         cluster.drain_tick()
         await timer.after(25.ms())
     }
+    if stats.ACTIVE > 0 || control.forced() { stats.FORCED_SHUTDOWNS += 1 }
     await cluster.shutdown(until)
     if !cluster.is_witness() {
         await plugins.shutdown()
@@ -129,6 +130,7 @@ async fn main() {
             if config.ONLINE && !auth.configure() { database.shutdown(); cli.exit(1) }
             if args.strict && !cli.strict_check() { database.shutdown(); cli.exit(1) }
             if !database.finish_check() { cli.exit(1) }
+            cli.finish_node_setup()
             fmt.println("rift: configuration valid ({} listeners, {} backends)", config.NLISTENERS, config.NBACKENDS)
             os.exit(0)
         }
@@ -138,7 +140,7 @@ async fn main() {
         }
     }
     let witness = cluster.is_witness()
-    if !witness && !config.ONLINE { logger.warn("offline identities are not authenticated") }
+    if !witness && !config.NODE_AGENT && !config.ONLINE { logger.warn("offline identities are not authenticated") }
     if !await admin.start(&args.path) || !cluster.start() {
         await control.close_listeners()
         database.shutdown()
@@ -155,7 +157,7 @@ async fn main() {
         await timer.after(10.ms())
     }
     if !witness {
-        if !bus.start() || !await gateway.bind() {
+        if !config.NODE_AGENT && (!bus.start() || !await gateway.bind()) {
             await control.close_listeners()
             database.shutdown()
             cli.exit(1)
@@ -166,13 +168,14 @@ async fn main() {
             database.shutdown()
             cli.exit(1)
         }
+        if !config.NODE_AGENT { bus.resume_keepers() }
     }
     control.READY = true
     admin.track_deployment()
     if let cli.Action.Dev = args.action { cli.dev_ready() }
     config.emit_event("lifecycle", "{\"state\":\"ready\"}")
     event.wake()
-    if !witness {
+    if !witness && !config.NODE_AGENT {
         spawn health.run()
         spawn queue.run()
     }

@@ -450,6 +450,12 @@ def check_errors(binary, root):
         proxy.check(valid=False)
     proxy.path.write_text(proxy.source.replace("backend='sqlite'", "backend='postgres',url_env='DB_URL'"))
     for url in ("postgres://a:TopSecret@127.0.0.1/db?sslmode=prefer",
+                "postgres://a:TopSecret@host/db?sslmode=disable&sslmode=require",
+                "postgres://a:TopSecret@host/db?target_session_attrs=unsupported",
+                "postgres://a:TopSecret@host,,host/db",
+                "postgres://a:TopSecret@host:5555,host:5556/db?port=4444",
+                "postgres://a:TopSecret@/db?host=one,two,three&port=1,2",
+                "postgres://a:TopSecret@/db?host=%2ftmp&sslmode=require",
                 "mariadb://a:TopSecret@127.0.0.1/db", "postgres://a:TopSecret@host:0/db"):
         proxy.env["DB_URL"] = url
         error = run(proxy, "check")

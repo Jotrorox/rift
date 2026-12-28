@@ -17,9 +17,9 @@ The backend remains authoritative for inventory, recipes and movement.
 An older client can see a substitute for an item, mob or window introduced
 after its release. It cannot provide all the interactions of a newer UI.
 For example, 1.12.2 shows a trident as an iron sword named Trident.
-Returning the exact stack in a click or creative update for the same
-slot restores the trident. Rift checks the slot it sent before restoring
-the original ID.
+Returning the exact stack in a click on that slot restores the trident.
+In creative mode, copying the stack to a different player inventory
+slot also restores it when Rift can identify a single source.
 Newer crafting stations with no corresponding recipe kind on the client
 are omitted from the recipe list.
 

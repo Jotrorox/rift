@@ -88,7 +88,7 @@ async def operations(nodes, leader):
         failure(await send_one(viewer, store("game.job", b"private")), 1)
         failure(await send_one(viewer, consumer(pattern="game.>")), 1)
         failure(await send_one(right, consumer(wait=0)), 2)
-        failure(await send_one(primary, consumer(pending=65)), 2)
+        failure(await send_one(primary, consumer(pending=65537)), 2)
         assert await send_one(left, consumer()) == OK
         assert await send_one(right, consumer()) == OK
         failure(await send_one(right, consumer(wait=999)), 2)
@@ -202,6 +202,43 @@ async def restart(nodes):
     await committed(nodes, consumers=0, pending=0, next=21)
 
 
+async def mixed_streams(nodes, durable):
+    grants = ", ".join(['"fixture.%d"' % i for i in range(1023)] + ['"game.>"'])
+    for node in nodes:
+        cfg = source(node, nodes, True).replace("replicated_streams = true,", "")
+        if durable:
+            cfg = cfg.replace("jobs = { subjects", 'jobs = { storage_path = "jobs.bin", subjects')
+        cfg = cfg.replace('subscribe={"game.>", "rift.events.>"}', 'subscribe={' + grants + '}')
+        node.start(cfg)
+    leader = await converge(nodes)
+    followers = [n for n in nodes if n is not leader]
+    async with leader.client() as primary, followers[0].client() as writer, followers[1].client() as reader:
+        assert await append(writer, b"temporary", "maps") == 1
+        assert await send_one(reader, consumer(stream="maps", pending=65536)) == OK
+        assert await fetch(reader, stream="maps", limit=256) == [(1, 1, b"temporary")]
+        assert await fetch(primary, stream="maps") == []
+        assert await fetch(writer, stream="maps") == []
+        assert not streams(leader)["maps"]["persistent"]
+        assert streams(leader)["maps"]["pending"] == 1
+        for node in followers:
+            assert streams(node)["maps"]["messages"] == 0
+        if durable:
+            assert await append(writer, b"committed") == 1
+            assert await send_one(reader, consumer(pending=65536)) == OK
+            assert await fetch(primary, limit=256) == [(1, 1, b"committed")]
+            await committed(nodes, pending=1, next=2)
+    leader.stop()
+    await converge(followers)
+    async with followers[0].client() as writer, followers[1].client() as reader:
+        assert await append(writer, b"fresh", "maps") == 1
+        assert await send_one(reader, consumer(stream="maps", pending=1)) == OK
+        assert await fetch(reader, stream="maps") == [(1, 1, b"fresh")]
+        if durable:
+            assert await fetch(reader) == [(1, 2, b"committed")]
+            assert await send_one(writer, ack(1)) == OK
+            assert not (leader.root / "jobs.bin").exists()
+
+
 async def test(nodes):
     first = nodes[0]
     first.check(first.source(extra='replicated_streams = true, streams = { jobs = { subjects = {"game.>"} } },'),
@@ -229,6 +266,10 @@ def main():
                 if node.log.exists():
                     print(f"--- {node.name} ---\n{node.log.read_text()[-2000:]}")
             raise
+    for durable in (False, True):
+        with network(binary, ["alpha", "bravo", "charlie"]) as nodes:
+            asyncio.run(asyncio.wait_for(mixed_streams(nodes, durable), 60))
+    print("ok shared memory streams, mixed storage, wide ACLs and election reset")
     print("ok replicated stream ACLs, concurrent pulls, offsets, failover, snapshot catch-up and restart")
 
 

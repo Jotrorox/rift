@@ -6,6 +6,8 @@ use bytes
 use cluster
 use database
 use logger
+use kv
+use mem
 use history
 use lua
 use lua.HostValue
@@ -17,25 +19,25 @@ const UNCONFIRMED_STORE: [u8] = "Lua storage commit unconfirmed after quorum tim
 static var STORE_PROJECTION: bool = false
 
 pub fn initialize_store() {
-    ROWS.clear()
-    ACTIVE_IMAGE = 0
-    IMAGES[0].clear()
-    IMAGES[0].extend(&STORE_VERSION)
-    end_image(&mut IMAGES[0])
+    var image = kv.empty()
+    let ready = kv.initialize(&mut image)
+    assert(ready)
+    kv.replace(0, image)
     STORE_PROJECTION = true
 }
 
 pub fn store_image(out: &mut [u8; >..]) {
-    if IMAGES[ACTIVE_IMAGE].len() == 0 { initialize_store() }
-    var size: [u8; 4] = [0; 4]
-    bytes.set_u32be(&mut size, 0, IMAGES[ACTIVE_IMAGE].len() as u32)
-    out.extend(&size)
-    out.extend(&IMAGES[ACTIVE_IMAGE])
+    if store_size() == 0 { initialize_store() }
+    var image = kv.take(0)
+    kv.snapshot_image(out, &mut image)
+    kv.replace(0, image)
 }
 
 pub fn restore_store(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
-    let n = r.read_u32be()? as usize
-    if n > STORE_BYTES + 8 || !decode_store(r.read_bytes(n)?) { return Err(bytes.Error.Tag) }
+    var raw = mem.empty<u8>()
+    let ok = kv.restore(r, &mut raw).is_ok() && decode_store(mem.values(&raw))
+    let _ = mem.release(raw)
+    if !ok { return Err(bytes.Error.Tag) }
     STORE_PROJECTION = true
     Ok(())
 }
@@ -43,7 +45,11 @@ pub fn restore_store(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
 pub fn project_store() {
     if !STORE_PROJECTION || database.CHECK_ONLY || cluster.is_witness() || database.recovering() { return }
     STORE_PROJECTION = false
-    if STORAGE.sql && !save_store(&IMAGES[ACTIVE_IMAGE]) {
+    if !STORAGE.sql { return }
+    var image = kv.take(0)
+    let ok = save_store(&mut image)
+    kv.replace(0, image)
+    if !ok {
         // Retry the latest committed image, never the counter operation.
         STORE_PROJECTION = database.recovering()
         logger.error("cannot mirror the committed Lua store to SQL")
@@ -51,7 +57,14 @@ pub fn project_store() {
 }
 
 pub fn apply_store(r: &mut bytes.Reader) -> Result<cluster.Outcome, bytes.Error> {
-    if IMAGES[ACTIVE_IMAGE].len() == 0 { initialize_store() }
+    if store_size() == 0 { initialize_store() }
+    var image = kv.take(0)
+    let outcome = apply_lua_record(r, &mut image)
+    kv.replace(0, image)
+    outcome
+}
+
+fn apply_lua_record(r: &mut bytes.Reader, image: &mut kv.Image) -> Result<cluster.Outcome, bytes.Error> {
     let op = r.read_u8()? as u32
     let entries = r.read_u32be()? as usize
     let quota_bytes = r.read_u32be()? as usize
@@ -62,14 +75,14 @@ pub fn apply_store(r: &mut bytes.Reader) -> Result<cluster.Outcome, bytes.Error>
         !valid_key(name, key) || arg.len() > STORE_VALUE || (op != STORE_ADD && op != STORE_PUT && op != STORE_DELETE) {
         return Err(bytes.Error.Tag)
     }
-    let (i, found) = store_lookup(name, key)
+    let (i, found) = kv.lookup(image, name, key)
     var reply = cluster.APPLIED_WRITE
     if op == STORE_DELETE && !found { return Ok(reply) }
     var number: [u8; >..] = []
     if op == STORE_ADD {
         let delta = match str.parse_i64(arg) { Some(n) => n, None => return Err(bytes.Error.Tag) }
         let current = if found {
-            match str.parse_i64(value_at(i)) {
+            match str.parse_i64(kv.value(image, i)) {
                 Some(n) => n,
                 None => return Ok(cluster.Outcome { status: STORE_NON_INTEGER, value: 0 }),
             }
@@ -82,9 +95,11 @@ pub fn apply_store(r: &mut bytes.Reader) -> Result<cluster.Outcome, bytes.Error>
         str.push_i64(&mut number, reply.value)
     } else if op == STORE_DELETE { reply.value = 1 }
     let value: &[u8] = if op == STORE_ADD { &number } else { arg }
-    if mutate_store(i, found, name, key, value, op == STORE_DELETE, entries, quota_bytes, true).is_err() {
+    let limits = kv.Quota { entries: entries, bytes: quota_bytes }
+    if !kv.edit(image, "", name, key, value, op == STORE_DELETE, limits)? {
         return Ok(cluster.REFUSED_WRITE)
     }
+    STORE_PROJECTION = true
     Ok(reply)
 }
 
@@ -120,8 +135,12 @@ fn lua_entry(m: &mut lua.VM, req: lua.Request) -> Result<[u8; ..STORE_VALUE + 27
     data.push(cluster.STORE_LUA)
     data.push(req.id as u8)
     var limits: [u8; 8] = [0; 8]
-    bytes.set_u32be(&mut limits, 0, STORAGE.entries as u32)
-    bytes.set_u32be(&mut limits, 4, STORAGE.bytes as u32)
+    // Older voters reject larger admission limits during log replay.
+    let extended = cluster.external_payloads()
+    let entries = if extended { STORAGE.entries } else { STORAGE.entries.min(65536) }
+    let size = if extended { STORAGE.bytes } else { STORAGE.bytes.min(8388608) }
+    bytes.set_u32be(&mut limits, 0, entries as u32)
+    bytes.set_u32be(&mut limits, 4, size as u32)
     data.extend(&limits)
     bus.put_string(&mut data, name)
     bus.put_string(&mut data, key)

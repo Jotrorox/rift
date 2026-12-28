@@ -408,3 +408,10 @@ dialog .actions { margin-top: 1.5rem; justify-content: flex-end }
   .change-comparison pre { min-width: 0; width: 100% }
   .request-line { grid-template-columns: 1fr }
 }
+
+.client-versions, .software-settings { border-top: 1px solid var(--line); padding-top: 1.25rem; row-gap: .9rem }
+.version-families { min-width: 0; margin: 0; border: 0; padding: 0 }
+.version-families legend { font-weight: 550; font-size: .94rem; padding: 0 }
+.version-families .actions { margin-block: .6rem 1rem; gap: .6rem 1.25rem }
+.version-families .toggle { font-weight: 400; gap: .4rem; font-variant-numeric: tabular-nums }
+.client-versions p, .software-settings p { overflow-wrap: anywhere }

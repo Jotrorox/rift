@@ -192,7 +192,7 @@ end)
             p.close()
         games.close()
     await active_claims(nodes, 0)
-    edit(remote, f"demote {middle.name}")
+    edit(remote, f"demote {middle.name} --force")
     roles[middle.name] = "learner"
     await converge(nodes, roles, leader=remote)
     assert middle.command("cluster")["state"]["voters"] == [1, 255]
@@ -253,6 +253,9 @@ async def expiry(nodes, lobby):
     for node in nodes:
         node.start(options(node, True))
     leader = await queues_ready(nodes)
+    limits = leader.command("cluster")
+    assert limits["partition_grace_ms"] == 60000 and limits["effective_partition_grace_ms"] == 650
+    assert limits["owner_expiry_ms"] == 2600
     paused, other = (n for n in nodes if n is not leader)
     holder = Player(leader.game, "Holder", 767)
     holder.command("server games")
@@ -587,7 +590,7 @@ async def retired_voter(nodes, backend):
         await converge([old, seed], roles, leader=seed)
     marker(seed, "before-churn")
     await wait_value([old, seed], "before-churn")
-    edit(seed, f"demote {old.name}")
+    edit(seed, f"demote {old.name} --force")
     roles[old.name] = "learner"
     await converge([old, seed], roles)
     old.stop()
@@ -648,7 +651,7 @@ async def churn(nodes, backend):
         await eventually(lambda: members(seed), lambda r: r[old.name]["role"] == "removed")
         writer.write_eof()
     src, roles = await reuse_address(nodes, backend, former, False)
-    edit(seed, f"demote {new.name}")
+    edit(seed, f"demote {new.name} --force")
     roles[new.name] = "learner"
     await converge([seed, new], roles)
     seed.command("reload")

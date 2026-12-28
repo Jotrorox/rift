@@ -6,6 +6,7 @@ use config
 use lua
 use lua.HostValue
 use managed
+use os.clock
 use permissions
 use players
 use presentation
@@ -35,6 +36,9 @@ const POSITION: u32 = 19
 const WAITING_COUNT: u32 = 20
 const NETWORK_GET: u32 = 21
 const VISIBLE: u32 = 22
+const RIFT_CLOCK: u32 = 25
+const RIFT_TIME: u32 = 26
+static var SCRIPT_ORIGIN: u64 = 0
 const SEND: u32 = 30
 const BROADCAST: u32 = 31
 const REMOVE: u32 = 32
@@ -54,6 +58,11 @@ fn native(m: &mut lua.VM, api: HostValue, name: &[u8], id: u32) -> Result<(), lu
 
 fn bind(m: &mut lua.VM, rt: &Runtime, out: &mut [u8; >..]) -> Result<(), lua.Error> {
     let a = rt.api
+    if SCRIPT_ORIGIN == 0 { SCRIPT_ORIGIN = clock.monotonic_us() }
+    native(m, a, "clock", RIFT_CLOCK)?
+    native(m, a, "time", RIFT_TIME)?
+    let protected = lua.global_value(m, "pcall")?
+    lua.set_field(m, a, "try", protected)?
     native(m, a, "setup", SETUP)?
     native(m, a, "plugin", PLUGIN)?
     native(m, a, "on", ON)?
@@ -106,6 +115,10 @@ fn bind(m: &mut lua.VM, rt: &Runtime, out: &mut [u8; >..]) -> Result<(), lua.Err
     lua.set_field(m, rt.loaded, "rift.cluster", network)?
 
     let servers = lua.new_table(m)?
+    native(m, servers, "create", CREATE_SERVER)?
+    native(m, servers, "remove", REMOVE_SERVER)?
+    native(m, servers, "start", START_SERVER)?
+    native(m, servers, "stop", STOP_SERVER)?
     native(m, servers, "download", DOWNLOAD)?
     native(m, servers, "sync", SYNC_TEMPLATE)?
     lua.set_field(m, a, "servers", servers)?
@@ -196,7 +209,7 @@ fn action(m: &mut lua.VM, id: u32, a: HostValue, b: HostValue, c: HostValue) -> 
     }
     let value = lua.value_bytes(m, b)?
     let backend = match managed.destination(value) { Some(i) => i, None => return Err(error("unknown backend")) }
-    if id == QUEUE { return Ok(HostValue.Integer(queue.enter(slot, backend) as i64)) }
+    if id == QUEUE { return Ok(HostValue.Integer(queue.enter(slot, backend, managed.requested_id(backend, value)) as i64)) }
     Ok(HostValue.Bool(bus.move_player(&row, "", backend, "extension", 0, value)))
 }
 
@@ -215,6 +228,14 @@ fn host(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, out: &mut [u8; >..])
     let b = if req.count > 1 { lua.arg_value(m, 1)? } else { HostValue.Nil }
     let c = if req.count > 2 { lua.arg_value(m, 2)? } else { HostValue.Nil }
     let value = match id {
+        RIFT_CLOCK | RIFT_TIME => {
+            if req.count != 0 { return Err(error("clock and time expect no arguments")) }
+            if id == RIFT_CLOCK {
+                HostValue.Number((clock.monotonic_us() - SCRIPT_ORIGIN) as f64 / 1000000.0)
+            } else {
+                HostValue.Integer((clock.realtime_ns() / 1000000000) as i64)
+            }
+        }
         SETUP => {
             if !rt.loading { return lua.raise_values(m, "setup is only available during configuration", out) }
             merge(m, rt.root, a)?
@@ -253,13 +274,22 @@ fn host(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, out: &mut [u8; >..])
         },
         NETWORK_SET => HostValue.Bool(cluster.set(lua.value_bytes(m, a)?, lua.value_bytes(m, b)?)),
         SYNC_TEMPLATE => {
+            if !server_allowed(&rt.current_job, "sync") { return Err(error("operator needs servers permission")) }
             if req.count != 1 { return Err(error("expected a Git source name")) }
             HostValue.Bool(managed.sync_source(lua.value_bytes(m, a)?))
         }
+        CREATE_SERVER | REMOVE_SERVER | START_SERVER | STOP_SERVER => request_server(m, rt, req, a, b)?,
         DOWNLOAD => {
+            if !server_allowed(&rt.current_job, "download") { return Err(error("operator needs servers permission")) }
             let refresh = match req.count {
                 1 => false,
-                2 => match b { HostValue.Bool(flag) => flag, _ => return Err(error("expected a boolean refresh flag")) },
+                2 => match b {
+                    HostValue.Bool(flag) => flag,
+                    _ => {
+                        let address = request_server(m, rt, req, a, b)?
+                        return lua.resume_values(m, &[address], out)
+                    }
+                },
                 _ => return Err(error("expected a template name and optional refresh flag")),
             }
             HostValue.Bool(managed.download(lua.value_bytes(m, a)?, refresh))

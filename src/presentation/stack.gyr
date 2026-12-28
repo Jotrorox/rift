@@ -11,6 +11,7 @@ use players
 use presentation.catalog
 use str
 use str.utf8
+use translate
 use wire
 
 fn empty_stack(out: &mut [u8; >..], protocol: i32) {
@@ -195,8 +196,8 @@ fn stack(m: &mut lua.VM, t: HostValue, p: &players.Player, anvil_text: &[u8], ou
     let (id, damage) = match requested {
         Some(pair) => pair,
         None => {
-            if catalog.item_id(777, short).is_none() { return Ok(false) }
-            match stack_id(protocol, "barrier") { Some(pair) => pair, None => return Ok(false) }
+            let newest = match catalog.item_id(777, short) { Some(n) => n, None => return Ok(false) }
+            translate.menu_item(protocol, newest).unwrap_or((1, 0))
         }
     }
     let count = match integer(lua.get_field(m, t, "count")?, 1, 1, 99) { Some(n) => n, None => return Ok(false) }
@@ -231,8 +232,17 @@ fn stack(m: &mut lua.VM, t: HostValue, p: &players.Player, anvil_text: &[u8], ou
     if hidden || !absent(custom) || requested.is_none() || anvil_text.len() != 0 {
         if modern { wire.put_varint(&mut data, ids.name); components += 1 } else { tag(&mut data, 8, "Name") }
         let label = if hidden || anvil_text.len() > 0 { HostValue.Nil } else { custom }
-        let fallback: &[u8] = if hidden { " " } else if anvil_text.len() != 0 { anvil_text } else { short }
-        if !stack_label(m, p, label, fallback, false, &mut data)? { return Ok(false) }
+        var substitute: [u8; >..] = []
+        if hidden { substitute.push(b' ') } else if anvil_text.len() != 0 { substitute.extend(anvil_text) } else if requested.is_none() && absent(custom) {
+            var upper = true
+            for b in short {
+                if b == b'_' { substitute.push(b' '); upper = true } else {
+                    substitute.push(if upper && b >= 97 && b <= 122 { b - 32 } else { b })
+                    upper = false
+                }
+            }
+        }
+        if !stack_label(m, p, label, &substitute, false, &mut data)? { return Ok(false) }
     }
     if !hidden && lines > 0 {
         if modern { wire.put_varint(&mut data, ids.lore); components += 1; wire.put_varint(&mut data, lines as i32) } else { tag(&mut data, 9, "Lore"); data.push(8); be32(&mut data, lines as u32) }

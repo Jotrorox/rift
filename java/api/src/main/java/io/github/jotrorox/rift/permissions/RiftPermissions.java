@@ -97,6 +97,15 @@ public interface RiftPermissions {
     /** Group weights are available when the client enables the group directory. */
     List<GroupInfo> groups();
 
+    /**
+     * Run on the event thread after a new group table is available through {@link #groups()}.
+     * Enable the group directory on the client to receive these callbacks.
+     */
+    default Subscription onGroups(Runnable listener) {
+        java.util.Objects.requireNonNull(listener, "listener");
+        return events().subscribe(GroupsUpdatedEvent.class, event -> listener.run());
+    }
+
     /** Request a refresh on every revision and until the player leaves. */
     CompletableFuture<CompiledSubject> playerJoined(UUID uuid);
 
@@ -111,6 +120,11 @@ public interface RiftPermissions {
      * player on this backend. A null actor requires a control principal.
      */
     CompletableFuture<CommandReply> command(UUID actor, String line);
+
+    /** Forward the server's command arguments and request a rich reply when supported. */
+    default CompletableFuture<CommandReply> command(UUID actor, List<String> args) {
+        return command(actor, String.join(" ", args));
+    }
 
     /** Whether the last synchronization with the proxy succeeded. */
     boolean isAvailable();

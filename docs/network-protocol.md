@@ -57,7 +57,9 @@ exercises each protocol with scripted peers.
 The [session](../src/session/session.gyr) reads a handshake, resolves the
 listener and hostname, and sends status requests to the listing handler.
 Login uses intent 2. Clients from protocol 766 can also arrive with transfer
-intent 3. Rift opens a separate login to each backend.
+intent 3. A standalone offline proxy passes that intent to its first backend
+when the backend also supports it. Online-mode logins, cluster arrivals,
+older backends and every subsequent switch use intent 2.
 
 When a cluster member drains for a rolling restart or leaves explicitly,
 Rift can send a Transfer packet in configuration or play to clients on
@@ -87,7 +89,10 @@ starts changing worlds. A failure during the world change can end the session.
 An unexpected backend close can send the player to a configured hub or
 fallback. `network.on_kick = "disconnect"` keeps an explicit play kick final.
 With recovery enabled, Rift preserves the original kick component if it
-cannot connect to a replacement. A backend login refusal stops retries.
+cannot connect to a replacement. On successful recovery it displays the
+reason, including styles and nested components, after the new world loads.
+The [message catalog](text.md) can customize `connection.kicked` with
+`<server>` and `<reason>`. A backend login refusal stops retries.
 
 ### Protocol 764 and later
 
@@ -100,9 +105,12 @@ cannot connect to a replacement. A backend login refusal stops retries.
 4. Starting at protocol 765, pop the old resource-pack stack. Forward the
    destination's configuration exchange, then resume play.
 
-The destination's Join Game supplies the new entity ID and world. The proxy
-does not synthesize Respawn or replay a previous backend's signed chat
-session during this transition.
+The destination's Join Game supplies the new entity ID and world. Rift
+allows 30 seconds for the configuration relay and world entry, even with
+play idle timeouts disabled. Exchanging other packets does not restart this
+timer. A transfer succeeds only once the player receives the new world.
+The proxy does not synthesize Respawn or replay a previous backend's signed
+chat session during this transition.
 
 The current backend can also start its own configuration exchange. In that
 case Rift cancels any pending transfer, closes an open bundle and forwards
@@ -138,12 +146,37 @@ must supply the registry for a modern client's configuration phase.
 
 ## Proxy commands
 
-Rift recognizes `/server [name] [player]`, `/hub`, `/lobby`, `/queue [name|leave]`,
-`/perms` and registered Lua commands. Through protocol 758 a leading slash
+Through protocol 758 a leading slash
 distinguishes commands from ordinary chat. Later versions send command
 packets. From protocol 766 clients can send a separate unsigned command.
 
-`/server` lists accessible destinations and `/server <name>` moves the
+On a plain single-backend route the backend handles its own commands.
+Multiple backends, service groups, network routing or access settings and
+player hooks enable `/server`, `/hub`, `/perms` and its alias `/rp`. A permissions
+configuration alone enables `/perms` and leaves `/rp` to the backend.
+Queue settings, backend capacity or a service group
+enable `/queue`. The `/lobby` alias is opt-in. Set individual flags under
+`network.commands` to override these defaults.
+
+```lua
+network = {
+    hubs = { "spawn" },
+    commands = { lobby = true, perms = false },
+},
+```
+
+In this example Rift handles `/lobby`, and the backend handles `/perms` and `/rp`.
+All six flags (`server`, `hub`, `lobby`, `queue`, `perms`, `rp`) accept booleans.
+An explicit `rp` setting takes precedence over `perms` for the alias. Lua
+or Wasm commands named `lobby`, `queue`, `perms` or `rp` take precedence
+over the corresponding built-ins.
+The permission commands appear in the tree for players with a matching
+permission management grant in their current context.
+The same settings control command execution, suggestions and which roots
+Rift adds to each command tree. A reload applies to subsequent commands,
+requests and command trees.
+
+`/server` shows the current game and accessible destinations. `/server <name>` moves the
 caller. To restrict both, set `network.server_permission` to a single
 permission node, for example `"rift.command.server"`. With no node these
 forms are available to everyone. Access to the destination itself is
@@ -154,12 +187,21 @@ order. A player already on a hub stays there. If a candidate refuses
 login or none completes login, Rift keeps the original connection open.
 Without configured hubs these commands use the listener's route.
 
-`/server <name> <player>` requires `rift.command.server.others`
+`/server <name> <player>` accepts a player name or UUID, with or without
+hyphens. It requires `rift.command.server.others`
 independently of the caller's own command gate. It can move a visible
 local or cluster player, including the caller, to a destination outside
 the target's ordinary access and development permissions. Availability,
 protocol, capacity and transfer hooks still apply. The exception lasts
 for one move. Grant this permission only to trusted operators.
+
+The [message catalog](text.md) accepts `server.list` with `<current>`
+and `<servers>`, `server.already_on` with `<current>`, and `queue.joined`
+with `<server>` and `<position>`. Use `server.transfer_sent`,
+`server.transfer_failed`, `server.player_already_on` and
+`server.player_unavailable` with `<player>` and `<server>`.
+`server.player_not_found` takes `<player>`. `switch.failed` and
+`queue.transfer_failed` take `<reason>`.
 
 Commands carrying argument signatures belong to the backend. The chat
 hook can moderate these and signed messages under the
@@ -181,6 +223,9 @@ queue cancellation. With permission to move others, `/server` also
 suggests administrative destinations and visible player names in the
 second argument. Lua and component commands can suggest visible players,
 available servers, a fixed list or values computed for each request.
+Fixed lists and callbacks support up to 1,024 entries. The proxy uses
+ASCII case-insensitive prefix matching, drops exact duplicates and sends
+up to 100 matches. Dynamic results can include [rich tooltips](lua.md#player-commands).
 Rift checks command permissions before invoking a callback and again before
 sending its results. A configuration reload discards outstanding callback
 results. The client receives matches for the current word, with replacement

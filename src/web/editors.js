@@ -234,7 +234,7 @@ window.createRiftEditors = function ({el, glyph, button, field, ask, group, bloc
   const sections = {
     service_groups: {title: "Service groups", single: "group", fields: [
       ["template", "Template", "template"], ["directory", "Working directory", "text", "servers/{name}"],
-      ["version", "Minecraft version", "text", "1.21.11"], ["translation", "Accepted clients", "json", '["1.20.*", ">=1.21.4"]'],
+      ["version", "Minecraft version"],
       ["port_range", "Port range", "ports", "25570–25579"], ["instances", "Fixed instances", "number"],
       ["storage", "Storage", ["persistent", "disposable", "ephemeral"]], ["memory_mb", "Memory (MiB)", "number"],
       ["autostart", "Start automatically", "bool"], ["start_on_connect", "Start when needed", "bool"],
@@ -249,7 +249,7 @@ window.createRiftEditors = function ({el, glyph, button, field, ask, group, bloc
     templates: {title: "Templates", single: "template", fields: [
       ["directory", "Base folder", "text", "templates/lobby"], ["source", "Git source"],
       ["server_jar", "Server JAR"], ["accept_eula", "Accept the Minecraft EULA", "bool"],
-      ["map", "World folder"], ["software", "Server software", "json"],
+      ["map", "World folder"],
       ["configs", "Configuration layers · one path per line", "lines"], ["plugins", "Plugins · one path per line", "lines"],
     ]},
     server_list: {title: "Server list", fields: [
@@ -352,9 +352,213 @@ window.createRiftEditors = function ({el, glyph, button, field, ask, group, bloc
     return {key, input, row: extra ? el("div", "editor-extra wide", container, extra) : container, changed, read};
   }
 
+  function suggestions(input, id, entries) {
+    const list = el("datalist");
+    list.id = id;
+    input.setAttribute("list", id);
+    list.replaceChildren(...entries.map(([value, label]) => new Option(label, value)));
+    return list;
+  }
+
+  function softwareField(name, value, jar, stamp) {
+    const type = select("Server software", [["", "Local files"], ["paper", "Paper"], ["folia", "Folia"],
+      ["purpur", "Purpur"], ["vanilla", "Vanilla"], ["fabric", "Fabric"], ["url", "Pinned URL"]], value?.type || "");
+    type.name = "software.type";
+    function setting(key, label, attrs = {}) {
+      const input = field(label, {name: "software." + key, required: false, value: value?.[key] || "", ...attrs});
+      return {input, row: el("label", "editor-label", label, input)};
+    }
+    const version = setting("version", "Software version", {placeholder: "latest", maxLength: 64});
+    const origin = setting("origin", "Catalog origin", {placeholder: "Use provider default", maxLength: 1024});
+    const url = setting("url", "Download URL", {placeholder: "https://…", maxLength: 1024});
+    const pin = setting("sha256", "SHA-256", {pattern: "[a-fA-F0-9]{64}", maxLength: 64});
+    const versions = suggestions(version.input, "software-versions", []);
+    const note = el("p", "muted wide");
+    note.setAttribute("role", "status");
+    const row = el("div", "wide definition-grid software-settings",
+      el("label", "editor-label", "Server software", type), version.row, versions, url.row, origin.row, pin.row, note);
+    let lookup = 0;
+    async function catalog() {
+      const kind = type.value, id = ++lookup;
+      versions.replaceChildren(new Option("Latest stable release", "latest"));
+      if (!kind || kind === "url") {
+        note.textContent = kind ? "Enter the exact download URL and the jar’s SHA-256 digest." : "Use a server JAR or a prepared folder.";
+        return;
+      }
+      const mirror = origin.input.value.trim();
+      if (mirror && (kind !== value?.type || mirror !== value?.origin)) {
+        note.textContent = "Enter a release or use latest. Save the mirror before listing its versions.";
+        return;
+      }
+      note.textContent = "Loading releases…";
+      try {
+        const data = await request("software/" + kind + "/versions" + (mirror ? "?template=" + encodeURIComponent(name) : ""));
+        if (stamp !== ticket() || id !== lookup) return;
+        for (const release of data.versions) versions.append(new Option(release, release));
+        note.textContent = data.versions.length ? "Newest stable release is " + data.versions[0] +
+          ". Choose a suggestion or type a release." : "Enter a release or use latest.";
+      } catch {
+        if (stamp !== ticket() || id !== lookup) return;
+        note.textContent = "Could not load releases. Enter a version manually or use latest.";
+      }
+    }
+    function check() {
+      type.setCustomValidity(type.value && jar.value ? "Clear Server JAR to download software." : "");
+      pin.input.setCustomValidity(pin.input.value && !pin.input.disabled && type.value !== "url" &&
+        ["", "latest"].includes(version.input.value.trim()) ? "Choose an exact release before pinning a digest." : "");
+    }
+    function update() {
+      const fixed = type.value === "url";
+      for (const f of [version, origin]) f.row.hidden = f.input.disabled = !type.value || fixed;
+      url.row.hidden = url.input.disabled = !fixed;
+      pin.row.hidden = pin.input.disabled = !type.value;
+      url.input.required = pin.input.required = fixed;
+      pin.input.placeholder = fixed ? "Required · 64 hex digits" : "Optional · pins an exact release";
+      check();
+      catalog();
+    }
+    jar.oninput = check;
+    pin.input.oninput = version.input.oninput = check;
+    type.onchange = update;
+    origin.input.onchange = catalog;
+    update();
+    function current() {
+      if (!type.value) return undefined;
+      const data = {type: type.value};
+      for (const f of [version, origin, url, pin]) {
+        if (!f.input.disabled && f.input.value.trim()) data[f.input.name.slice(9)] = f.input.value.trim();
+      }
+      return data;
+    }
+    const start = JSON.stringify(current());
+    const changed = () => start !== JSON.stringify(current());
+    return {key: "software", row, changed, read: () => changed() ? current() : value};
+  }
+
+  // Resolve aliases by protocol, just as the proxy does. The actual
+  // release list and translation boundaries come from this running build.
+  function clientPreview(settings, version, selected) {
+    const {enabled, detect, releases, range: [min, max]} = settings;
+    const named = text => {
+      const entry = releases.find(([name, protocol]) => name === text || /^\d+$/.test(text) && Number(text) === protocol);
+      if (!entry) throw Error("Unknown Minecraft version or protocol “" + text + "”.");
+      return entry[1];
+    };
+    const span = text => {
+      if (!text.endsWith(".*") && !text.endsWith(".x")) return [named(text), named(text)];
+      const prefix = text.slice(0, -2);
+      const hits = releases.filter(([name]) => name === prefix || name.startsWith(prefix + "."));
+      if (!hits.length) throw Error("Unknown release family “" + text + "”.");
+      return [hits[0][1], hits.at(-1)[1]];
+    };
+    const backend = version ? named(version) : null;
+    const selectors = selected ?? settings.clients ?? "all";
+    const patterns = typeof selectors === "boolean" ? [selectors ? "all" : "none"] :
+      typeof selectors === "string" ? [selectors] : Array.isArray(selectors) ? selectors : [];
+    if (patterns.length > 64) throw Error("Choose at most 64 client selectors.");
+    let newer = false, older = false;
+    const ranges = [];
+    for (const text of patterns) {
+      if (text === "none") continue;
+      if (text === "all" || text === "newer") newer = true;
+      if (text === "all" || text === "older") older = true;
+      if (["newer", "older", "all"].includes(text)) continue;
+      const dash = text.indexOf("-");
+      const [lo, hi] = text.startsWith(">=") ? [span(text.slice(2))[0], max] :
+        text.startsWith("<=") ? [0, span(text.slice(2))[1]] :
+        text.endsWith("+") ? [span(text.slice(0, -1))[0], max] :
+        dash >= 0 ? [span(text.slice(0, dash))[0], span(text.slice(dash + 1))[1]] : span(text);
+      if (lo > hi) throw Error("Put the older version first in “" + text + "”.");
+      ranges.push([lo, hi]);
+    }
+    const inherited = selected == null ? "Following the proxy setting. " : "";
+    if (!backend && !detect) return "No server version is declared and discovery is off. Rift uses each client’s protocol.";
+    if (!enabled) return "Translation is disabled on the proxy. Only clients using the server’s own protocol can join.";
+    const runs = [];
+    let last = -2, count = 0;
+    releases.forEach(([name, protocol], index) => {
+      const native = protocol === backend;
+      const inRange = protocol >= min && protocol <= max && (!backend || backend >= min && backend <= max);
+      const match = ranges.some(([lo, hi]) => protocol >= lo && protocol <= hi) ||
+        (backend ? (newer && protocol > backend || older && protocol < backend) : newer && older);
+      if (!native && !(inRange && match)) return;
+      if (last === index - 1) runs.at(-1)[1] = name;
+      else runs.push([name, name]);
+      last = index;
+      count++;
+    });
+    const names = runs.map(([a, b]) => a === b ? a : a + "–" + b).join(", ");
+    if (backend) return inherited + count + (count === 1 ? " release passes" : " releases pass") +
+      " the version check for protocol " + backend + ". " + names + ".";
+    const directions = newer === older ? "" : newer ? " and newer supported clients" : " and older supported clients";
+    return inherited + "Rift detects the server version. Its own protocol" + directions +
+      (names ? " and clients on " + names : "") + " can join within the supported translation range.";
+  }
+
+  function clientField(value, settings, server) {
+    const {releases, range: [min, max]} = settings;
+    const families = [...new Set(releases.filter(([, p]) => p >= min && p <= max)
+      .map(([name]) => name.split(".").slice(0, 2).join(".")))];
+    const preset = value == null ? "inherit" : value === false ? "none" : value === true ? "all" :
+      ["all", "none", "older", "newer"].includes(value) ? value : "custom";
+    const mode = select("Accepted clients", [["inherit", "Follow proxy setting"], ["all", "All supported versions"],
+      ["newer", "Same version or newer"], ["older", "Same version or older"], ["none", "Same protocol only"],
+      ["custom", "Choose versions"]], preset);
+    mode.name = "translation";
+    const chosen = new Set(), extra = [];
+    if (preset === "custom") {
+      const patterns = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+      for (const pattern of patterns) {
+        const prefix = pattern.slice(0, -2);
+        if (/\.[*x]$/.test(pattern) && families.includes(prefix)) chosen.add(prefix);
+        else extra.push(pattern);
+      }
+    }
+    const options = families.map(name => field("All " + name + " releases",
+      {type: "checkbox", checked: chosen.has(name), value: name, required: false}));
+    const other = field("Versions and ranges", {value: extra.join(", "), placeholder: "1.20.4, 1.16-1.18.2, >=1.21.4", required: false});
+    const custom = el("fieldset", "wide version-families",
+      el("legend", "", "Release families"), group(...options.map(input => el("label", "toggle", input, input.value))),
+      el("label", "editor-label", "Versions and ranges", other), el("small", "", "Separate more releases, protocol numbers or ranges with commas."));
+    const preview = el("p", "muted wide");
+    preview.setAttribute("role", "status");
+    const row = el("div", "wide definition-grid client-versions", server.row, el("label", "editor-label", "Accepted clients", mode), custom, preview);
+    server.input.placeholder = settings.detect ? "Detect automatically" : "Use client protocol";
+    server.row.append(suggestions(server.input, "minecraft-releases",
+      releases.map(([name, protocol]) => [name, "Protocol " + protocol])));
+    function current() {
+      if (mode.value === "inherit") return undefined;
+      if (mode.value !== "custom") return mode.value;
+      return [...options.filter(input => input.checked).map(input => input.value + ".*"),
+        ...other.value.split(",").map(x => x.trim()).filter(Boolean)];
+    }
+    const initial = JSON.stringify(current());
+    const changed = () => initial !== JSON.stringify(current());
+    function update() {
+      custom.hidden = mode.value !== "custom";
+      try {
+        const selected = current();
+        if (Array.isArray(selected) && !selected.length && changed()) throw Error("Choose a release family or enter a version or range.");
+        preview.textContent = clientPreview(settings, server.input.value, selected);
+        preview.className = "muted wide";
+        mode.setCustomValidity("");
+      } catch (e) {
+        preview.textContent = e.message;
+        preview.className = "warning wide";
+        mode.setCustomValidity(e.message);
+      }
+    }
+    row.oninput = row.onchange = update;
+    update();
+    return {key: "translation", row, changed, read: () => changed() ? current() : value};
+  }
+
   async function definitions() {
     const stamp = ticket();
     const data = await request("definitions");
+    // The proxy lists each protocol's preferred display label first.
+    // Put its aliases in release order when showing a range of versions.
+    data.translation.releases.sort(([a, x], [b, y]) => x - y || a.localeCompare(b, "en", {numeric: true}));
     if (stamp !== ticket()) return [];
     const {kind} = selection, section = sections[kind];
     const named = Boolean(section.single);
@@ -397,7 +601,15 @@ window.createRiftEditors = function ({el, glyph, button, field, ask, group, bloc
     if (creating) grid.append(el("label", "editor-label wide", "Name", nameField));
     const templates = Object.keys(data.templates || {}).sort();
     const fields = section.fields.map(spec => definitionField(spec, record[spec[0]], templates));
-    grid.append(...fields.map(item => item.row));
+    if (kind === "service_groups") {
+      const version = fields.find(f => f.key === "version");
+      fields.push(clientField(record.translation, data.translation, version));
+    }
+    if (kind === "templates") {
+      const jar = fields.find(f => f.key === "server_jar").input;
+      fields.push(softwareField(name, record.software, jar, stamp));
+    }
+    grid.append(...fields.filter(f => kind !== "service_groups" || f.key !== "version").map(item => item.row));
     const form = el("form", "stack definition-form", grid);
     form.onsubmit = e => e.preventDefault();
     let scale = [], enableScale;

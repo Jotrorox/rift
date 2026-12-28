@@ -37,11 +37,12 @@ enum Phase { Status, Login, Config, Finishing, Play }
 // The two names belong to this particular attempted transfer.
 struct Attempt { source: [u8; ..32], target: [u8; ..32], cause: players.Cause }
 
-struct Player {
+affine struct Player {
     trace: logger.Trace,
     protocol: i32,
     ids: ids.Ids,
     phase: Phase,
+    transfer_arrival: bool,
     listener: usize,
     host: [u8; ..255],
     port: u16,
@@ -62,17 +63,19 @@ struct Player {
     forced: bool,    // true only in a privileged transfer preflight
     cause: players.Cause,
     attempt: Option<Attempt>,
+    receipt: Option<players.TransferReply>,
     signed_chat: bool,
     playing: bool,
     announced: bool,    // first usable world delivered on this client connection
-    switch_reason: [u8; ..1024],
+    switch_reason: mem.Buffer<u8>,
+    notice: Notice,
     failure: [u8; ..1024],
 }
 
 fn in_play(p: &Player) -> bool { match p.phase { Phase.Play => true, _ => false } }
 
-// Gyr limits an individual dynamic pool to 1 GiB. Keep a second arena
-// for busy proxies. Both execute exactly the same connection state machine.
+// One Gyr dynamic pool is limited to 1 GiB. Four arenas cover all
+// 65,535 player slots, sharing the same connection state machine.
 #[pool(dynamic, stack = sessions)]
 pub async fn run(sock: tcp.TcpStream, listener: usize, id: u64) {
     await serve_player(sock, listener, id)
@@ -83,21 +86,33 @@ pub async fn overflow(sock: tcp.TcpStream, listener: usize, id: u64) {
     await serve_player(sock, listener, id)
 }
 
+#[pool(dynamic, stack = sessions_c)]
+pub async fn run_c(sock: tcp.TcpStream, listener: usize, id: u64) {
+    await serve_player(sock, listener, id)
+}
+
+#[pool(dynamic, stack = sessions_d)]
+pub async fn run_d(sock: tcp.TcpStream, listener: usize, id: u64) {
+    await serve_player(sock, listener, id)
+}
+
 async fn serve_player(sock: tcp.TcpStream, listener: usize, id: u64) {
-    var c = link.of(sock)
+    var c = link.of(sock, true)
     var body = mem.empty<u8>()
     var props = mem.empty<u8>()
     var p = Player {
         trace: logger.trace(id, listener),
-        protocol: 0, ids: ids.NONE, phase: Phase.Status, listener: listener,
+        protocol: 0, ids: ids.NONE, phase: Phase.Status, transfer_arrival: false, listener: listener,
         host: [], port: 0, peer: [], peer_port: 0, name: [], uuid: [0; 16], world_id: [0; 16],
         key: [], key_start: 0, key_end: 0, settings: [], brand: [],
-        slot: config.NONE, negotiated: false, admitted: false, identified: false, forced: false, cause: players.Cause.Command, attempt: None, signed_chat: policy.CURRENT.signed_chat, playing: false, announced: false, switch_reason: [], failure: [],
+        slot: config.NONE, negotiated: false, admitted: false, identified: false, forced: false, cause: players.Cause.Command, attempt: None, receipt: None, signed_chat: policy.CURRENT.signed_chat, playing: false, announced: false,
+        switch_reason: mem.empty<u8>(), notice: Notice.Failed, failure: [],
     }
     if let Some(ticket) = await admit_address(&mut p, &mut c) {
         if let Some((target, routed, generation)) = await route(&mut p, &mut c, &mut body, &mut props, ticket) {
             await admitted(&mut p, &mut c, &mut body, target, routed, generation)
             await report_transfer(&mut p, false)
+            answer_operator(&mut p, false)
             await depart(&p)
         } else if p.identified && config.ON_LEAVE {
             // A rejected login may never own a directory slot. Its identity
@@ -112,6 +127,8 @@ async fn serve_player(sock: tcp.TcpStream, listener: usize, id: u64) {
     // Login Success may already have advanced the client to configuration
     // when an older backend fails to supply its first world.
     if !p.admitted && p.phase != Phase.Status { stats.FAILED_LOGINS += 1 }
+    let Player { switch_reason, .. } = p
+    let _ = mem.release(switch_reason)
     c.close()
     let _ = mem.release(body)
     let _ = mem.release(props)
@@ -245,6 +262,7 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
     var override = target != config.NONE
     if !override {
         target = config.route(p.listener, &p.host).unwrap_or(config.NONE)
+        generation = config.route_generation(p.listener, &p.host)
         override = config.LISTENERS[p.listener].by_host
     }
     if config.ON_HANDSHAKE {
@@ -258,10 +276,10 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
         }
         if a.backend != config.NONE { target = a.backend; generation = a.generation; override = true }
     }
-    p.trace.backend = target
+    logger.backend(&mut p.trace, target)
     if !login {
         var q = listing.Query { listener: p.listener, host: p.host, ip: p.peer, port: p.port, protocol: p.protocol, backend: target }
-        if (await with_timeout(15.s(), listing.serve(&mut q, c, body, override, &mut p.trace))).is_err() {
+        if (await with_timeout(15.s(), listing.serve(&mut q, c, body, override, &mut p.trace, generation))).is_err() {
             logger.failed(&p.trace, "status", "status_timeout", "TimedOut", "The status exchange timed out.")
         }
         return None
@@ -292,7 +310,12 @@ async fn route(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>, props: &
     }
     p.identified = true
     let uuid = auth.dashed(&p.uuid)
-    if next == 3 { await cluster.await_release(&p.name, p.uuid, &uuid) }
+    if next == 3 {
+        // A clustered arrival may be an internal handoff. Only a standalone
+        // offline backend can receive the original external transfer intent.
+        p.transfer_arrival = !config.ONLINE && !cluster.monitoring()
+        await cluster.await_release(&p.name, p.uuid, &uuid)
+    }
     if control.DRAINING { return await deny(p, c, "login.maintenance", "The network is undergoing maintenance.") }
     if cluster.admission_partitioned() { return await deny(p, c, cluster.partition_key(), cluster.partition_message()) }
     if !cluster.access_ready() { return await deny(p, c, "login.unavailable", "Network permissions are still synchronizing.") }
@@ -354,6 +377,7 @@ async fn depart(p: &Player) {
     }
     network.clear(p.slot)
     presentation.leave(p.slot)
+    permissions.forget_report(p.slot)
     players.release(p.slot)
     if players.count(config.NONE) < 2 { link.clear_terrain() }
     if presentation.active() { players.refresh() }

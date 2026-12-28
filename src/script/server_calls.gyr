@@ -1,0 +1,81 @@
+// Queue value copies only. A callback can remember the returned subject
+// before any reply is dispatched, and no queued work holds a Lua reference.
+use admin
+use bus
+use config
+use control
+use lua
+use lua.HostValue
+use managed
+use os.clock
+
+const CREATE_SERVER: u32 = 85
+const REMOVE_SERVER: u32 = 86
+const START_SERVER: u32 = 87
+const STOP_SERVER: u32 = 88
+const SERVER_QUEUE: usize = 64
+struct ServerRequest {
+    revision: u64, job: JobRun, op: [u8; ..8], target: [u8; ..32], reply: [u8; ..256],
+}
+const NO_SERVER_REQUEST: ServerRequest = ServerRequest { revision: 0, job: NO_JOB, op: [], target: [], reply: [] }
+static var SERVER_REQUESTS: [ServerRequest; SERVER_QUEUE] = [NO_SERVER_REQUEST; SERVER_QUEUE]
+static var SERVER_HEAD: usize = 0
+static var SERVER_COUNT: usize = 0
+
+fn server_allowed(job: &JobRun, op: &[u8]) -> bool {
+    if let Caller.Operator(name) = job.caller { return admin.permits_control(&name, op) }
+    true
+}
+
+fn request_server(m: &mut lua.VM, rt: &Runtime, req: lua.Request, a: HostValue, b: HostValue) -> Result<HostValue, lua.Error> {
+    let op = match req.id {
+        CREATE_SERVER => "create",
+        REMOVE_SERVER => "remove",
+        START_SERVER => "start",
+        STOP_SERVER => "stop",
+        DOWNLOAD => "download",
+        _ => return Err(error("unknown server operation")),
+    }
+    if !control.READY || control.DRAINING || !job_valid(&rt.current_job) { return Err(error("server controls unavailable")) }
+    if !server_allowed(&rt.current_job, op) { return Err(error("operator needs servers permission")) }
+    if req.count < 1 || req.count > 2 { return Err(error("expected a server target and optional reply subject")) }
+    let target = lua.value_bytes(m, a)?
+    if !managed.valid_name(target) { return Err(error("invalid server target")) }
+    let requested: &[u8] = if is_nil(b) { "" } else { lua.value_bytes(m, b)? }
+    if !is_nil(b) && requested.len() == 0 { return Err(error("empty reply subject")) }
+    let address = match bus.lua_control_inbox(requested) { Ok(v) => v, Err(msg) => return Err(error(msg)) }
+    if SERVER_COUNT == SERVER_QUEUE { return Err(error("server request queue is full")) }
+    let q = &mut SERVER_REQUESTS[(SERVER_HEAD + SERVER_COUNT) % SERVER_QUEUE]
+    q.revision = config.REVISION
+    q.job = rt.current_job
+    q.op.clear()
+    q.op.extend(op)
+    q.target.clear()
+    q.target.extend(target)
+    q.reply = address
+    let result = lua.new_string(m, &address)?
+    SERVER_COUNT += 1
+    Ok(result)
+}
+
+// Service one request per interpreter turn. Supervisor and remote actions
+// keep their usual asynchronous receipts. Do not retry under new rules.
+fn serve_server_request() -> bool {
+    if SERVER_COUNT == 0 { return false }
+    let q = &SERVER_REQUESTS[SERVER_HEAD]
+    var out: [u8; >..] = []
+    let ok = if !control.READY || control.DRAINING || q.revision != config.REVISION || !job_valid(&q.job) ||
+        (q.job.until != 0 && clock.monotonic_us() >= q.job.until) || !server_allowed(&q.job, &q.op) {
+        out.extend("server request expired")
+        false
+    } else {
+        var actor: [u8; ..64] = []
+        actor.extend("lua")
+        if let Caller.Operator(name) = q.job.caller { actor.extend(":operator:"); actor.extend(&name) }
+        bus.managed_action(&actor, &q.op, &q.target, "", false, &mut out)
+    }
+    bus.lua_control_result(&q.reply, ok, &out)
+    SERVER_HEAD = (SERVER_HEAD + 1) % SERVER_QUEUE
+    SERVER_COUNT -= 1
+    SERVER_COUNT != 0
+}

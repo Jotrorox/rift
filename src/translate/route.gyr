@@ -138,6 +138,7 @@ fn traverse(r: &mut Route, begin: usize, end: usize, down: bool, phase: u8, pack
     data.extend(packet)
     var carried = false
     var projected: [u64; 4] = [0; 4]
+    var creative_source: u8 = 0
     for i in 0..count {
         let slot = if down { end - i - 1 } else { begin + i }
         if i != 0 {
@@ -160,8 +161,12 @@ fn traverse(r: &mut Route, begin: usize, end: usize, down: bool, phase: u8, pack
         // Another stage may project a substitute's name or components
         // through a format that cannot be rebuilt byte for byte.
         t.projected_slots = projected
+        // A creative copy must refer to the same issued slot at every
+        // stage, even when two distinct items share an intermediate form.
+        t.creative_source = creative_source
         let result = pass_stage(&mut t, down, phase, &mut data, &ends, out, cuts)
         projected = t.projected_slots
+        creative_source = t.creative_source
         // Keep ownership of any pages acquired before an invalid packet.
         write_step(&mut r.steps, slot, t)
         result?

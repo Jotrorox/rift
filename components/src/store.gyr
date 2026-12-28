@@ -1,6 +1,8 @@
 // The same proxy-owned store backs every runtime. Initialization runs
 // against a private candidate until the proxy explicitly activates it.
+use bytes
 use component_io as ipc
+use os.stdio
 use str
 use wasm
 use wasm.rift
@@ -24,17 +26,17 @@ fn store(id: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slot) -> Re
     ipc.put(&mut OUT, op)
     ipc.bytes(&mut OUT, wasi.text(wasi.item(args, 0)?)?)
     ipc.bytes(&mut OUT, wasi.text(wasi.item(args, 1)?)?)
-    if op == ipc.STORE_SET {
-        let data = wasi.blob_bytes(wasi.item(args, 2)?)?
-        if data.len() > 4096 { return reject(w, reply, "store value exceeds 4096 bytes") }
-        ipc.bytes(&mut OUT, data)
+    var delta: [u8; >..] = []
+    let data: &[u8] = if op == ipc.STORE_SET {
+        wasi.blob_bytes(wasi.item(args, 2)?)?
     } else if op == ipc.STORE_INCREMENT {
-        var delta: [u8; >..] = []
         str.push_i64(&mut delta, wasi.signed(wasi.item(args, 2)?)?)
-        ipc.bytes(&mut OUT, &delta)
-    } else { ipc.bytes(&mut OUT, "") }
+        &delta
+    } else { "" }
+    if data.len() > ipc.STORE_VALUE_LIMIT { return reject(w, reply, "store value exceeds 64 KiB") }
+    ipc.number(&mut OUT, data.len() as u32)
     if OUT.bad { return reject(w, reply, "invalid namespace or key") }
-    if !send() || !receive() { return Err(wasm.Error.Host) }
+    if !send() || stdio.write_out(data).is_err() || !receive() { return Err(wasm.Error.Host) }
     var r = ipc.reader()
     if ipc.byte(&IN, &mut r) != ipc.REPLY { return Err(wasm.Error.Signature) }
     let ok = ipc.byte(&IN, &mut r) == 1
@@ -43,19 +45,28 @@ fn store(id: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slot) -> Re
     if !ok { return reject(w, reply, msg) }
     let dest = wasi.set_case(w, reply, "ok")?
     if op == ipc.STORE_GET && n != 0 {
-        wasi.set_bytes(w, wasi.set_case(w, dest, "some")?, msg)?
+        let size = ipc.read_number(&IN, &mut r) as usize
+        if n != 1 || r.bad || size > ipc.STORE_VALUE_LIMIT { return Err(wasm.Error.Signature) }
+        if !exact(&mut JOB_BYTES[0..size]) { return Err(wasm.Error.Host) }
+        wasi.set_bytes(w, wasi.set_case(w, dest, "some")?, &JOB_BYTES[0..size])?
     } else if op == ipc.STORE_DELETE {
         wasi.set_bool(w, dest, n != 0)?
     } else if op == ipc.STORE_INCREMENT {
         let value = match str.parse_i64(msg) { Some(v) => v, None => return Err(wasm.Error.Signature) }
         wasi.set_signed(w, dest, value)?
     } else if op == ipc.STORE_LIST {
-        if n > 128 { return Err(wasm.Error.Signature) }
+        if n > ipc.STORE_ENTRY_LIMIT { return Err(wasm.Error.Signature) }
         wasi.set_list(w, dest, n)?
         for k in 0..n {
+            var row: [u8; 6] = [0; 6]
+            if !exact(&mut row) { return Err(wasm.Error.Host) }
+            let key = bytes.get_u16be(&row, 0) as usize
+            let size = bytes.get_u32be(&row, 2) as usize
+            if key == 0 || key > 128 || size > ipc.STORE_VALUE_LIMIT { return Err(wasm.Error.Signature) }
+            if !exact(&mut JOB_BYTES[0..key + size]) { return Err(wasm.Error.Host) }
             let item = wasi.at_item(w, dest, k)?
-            wasi.set_text(w, wasi.at_item(w, item, 0)?, ipc.read(&IN, &mut r))?
-            wasi.set_bytes(w, wasi.at_item(w, item, 1)?, ipc.read(&IN, &mut r))?
+            wasi.set_text(w, wasi.at_item(w, item, 0)?, &JOB_BYTES[0..key])?
+            wasi.set_bytes(w, wasi.at_item(w, item, 1)?, &JOB_BYTES[key..key + size])?
         }
     }
     if !ipc.done(&IN, &r) { return Err(wasm.Error.Signature) }

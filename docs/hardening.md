@@ -62,11 +62,11 @@ login_rate_limit = { per_ip_per_second = 5, per_ip_burst = 10 },
 | `max_connections_per_address` | 256 | IPv4 address or IPv6 /64, including players behind a shared gateway |
 | `max_players` | 16,384 | Local player reservations, including pending first logins |
 | `handshake_timeout_ms` | 5,000 | Deadline for each handshake and login start read |
-| `connect_timeout_ms` | 5,000 | Backend connection and login deadlines |
+| `connect_timeout_ms` | 5,000 | Backend connection and login deadlines, from 10 to 3,600,000 ms |
 | `idle_timeout_ms` | 0 | Maximum idle time in play. Zero disables this deadline |
-| `buffer_size` | 32,768 | Starting receive buffer size, from 1,024 to 1,048,576 bytes |
+| `buffer_size` | 32,768 | Starting receive buffer size, from 1,024 to 8,388,608 bytes |
 
-The three connection and player limits each accept 1–32,768. Each live
+The three connection and player limits each accept 1–65,535. Each live
 session may wait on two sockets. Rift stages up to 1,024 transfer logins
 concurrently and keeps 1,024 I/O operations available for other work.
 Additional transfers wait while the player's current server stays live.

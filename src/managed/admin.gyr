@@ -29,7 +29,7 @@ fn service_fields(i: usize, out: &mut [u8; >..]) {
     let drain = control.drained(i) || base != i && control.CORDON[base] || slot_paused(i)
     fmt.push(out, "\"draining\":{}", drain)
     if LIVE[i].group.slots != 0 {
-        fmt.push(out, ",\"slot\":\"{}\",\"instance_id\":{}", &config.BACKENDS[i].name, instance_id(i))
+        fmt.push(out, ",\"slot\":\"{}\",\"instance_id\":{},\"destination\":\"{}\"", &config.BACKENDS[i].name, instance_id(i), &addressable(i))
     }
     control.report_json(i, out)
     out.push(b',')
@@ -56,6 +56,10 @@ pub fn snapshot_for(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) 
             let demand_ = total_demand(i)
             fmt.push(out, "{{\"name\":\"{}\",\"group\":\"{}\",\"state\":\"{}\",\"owner\":\"{}\",\"remote\":true,",
                 instance_name(i), &group, service_label(i), remote_owner(i))
+            let launch = &LIVE[group_base(i)]
+            if launch.recipe.name.len() > 0 {
+                fmt.push(out, "\"template\":\"{}\",\"storage\":\"{}\",", &launch.recipe.name, storage_name(launch.policy.storage))
+            }
             if distributed(i) { fmt.push(out, "\"configured_node\":\"{}\",", configured_owner(i)) }
             service_fields(i, out)
             if MOVE_DETAILS[i].len() != 0 { out.extend("\"move\":"); out.extend(&MOVE_DETAILS[i]); out.push(b',') }
@@ -65,6 +69,7 @@ pub fn snapshot_for(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) 
         }
         fmt.push(out, "{{\"name\":\"{}\",\"group\":\"{}\",\"state\":\"{}\",\"pid\":{},\"players\":{},\"reservations\":{},", &d.name, &group, state_name(s.state), s.pid, s.players, s.reservations)
         service_fields(i, out)
+        if elastic(i) { fmt.push(out, "\"waiting_for_capacity\":{},", !can_serve(i)) }
         if distributed(i) { fmt.push(out, "\"owner\":\"{}\",\"configured_node\":\"{}\",\"remote\":false,", &LIVE[i].place.owner, configured_owner(i)) }
         if MOVE_DETAILS[i].len() != 0 { out.extend("\"move\":"); out.extend(&MOVE_DETAILS[i]); out.push(b',') }
         fmt.push(out, "\"address\":\"{}\",\"template\":\"{}\",\"storage\":\"{}\",\"capacity\":{},", &d.address, &d.recipe.name, storage_name(d.policy.storage), admission_limit(i))
@@ -99,8 +104,9 @@ pub fn snapshot_for(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) 
                 if (owns(j) || remote_status(j) > UNEXPORTED) && !slot_paused(j) { enabled = true }
             }
         }
-        fmt.push(out, "{{\"name\":\"{}\",\"instances\":{},\"max_instances\":{},\"enabled\":{},", &config.BACKENDS[i].name, members(g), g.slots, enabled)
+        fmt.push(out, "{{\"name\":\"{}\",\"instances\":{},\"max_instances\":{},\"reserved_ports\":{},\"enabled\":{},", &config.BACKENDS[i].name, members(g), g.limit, g.slots, enabled)
         fmt.push(out, "\"mode\":\"{}\",", if dev_mode(i) { "dev" } else { "active" })
+        if LIVE[i].recipe.name.len() > 0 { fmt.push(out, "\"template\":\"{}\",", &LIVE[i].recipe.name) }
         if distributed(i) {
             fmt.push(out, "\"placement\":\"{}\",", placement_name(g.placement))
             group_hosts(g, out)
@@ -139,8 +145,29 @@ fn group_action(g: Group, action: &[u8], out: &mut [u8; >..]) -> bool {
 }
 
 pub fn console_line(line: &[u8]) -> bool {
-    if line.len() == 0 || line.len() >= MAX_LINE || !utf8.valid(line) { return false }
-    for c in line { if c < 32 || c == 127 { return false } }
+    if line.len() == 0 || line.len() > CONSOLE_LIMIT { return false }
+    var at: usize = 0
+    var content = false
+    while at < line.len() {
+        let (c, width) = match utf8.decode(&line[at..line.len()]) { Some(v) => v, None => return false }
+        at += width
+        if c < 32 || c >= 127 && c <= 159 { return false }
+        // Unicode White_Space excluding the control characters above.
+        if c == 32 || c == 0xa0 || c == 0x1680 || c >= 0x2000 && c <= 0x200a ||
+            c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 { continue }
+        content = true
+    }
+    content
+}
+
+pub fn log_cursor(value: &[u8]) -> bool {
+    value.len() == 0 || value.len() <= 20 && str.parse_u64(value).is_some()
+}
+
+fn read_log(i: usize, value: &[u8], page: &mut LogPage, out: &mut [u8; >..]) -> bool {
+    if !SERVERS[i].active { return reject(out, "Instance is not registered.") }
+    if !log_cursor(value) { return reject(out, "Expected a nonnegative byte cursor.") }
+    if !tail(i, str.parse_u64(value), page, out) { return reject(out, "Server log is not available.") }
     true
 }
 
@@ -149,20 +176,20 @@ fn accepting_commands() -> bool { control.READY && !cluster.is_witness() }
 
 // Both local admin and authenticated controllers enter here. No peer can
 // choose another operation, a filesystem path or a command interpreter.
-pub fn owner_console(i: usize, send: bool, line: &[u8], out: &mut [u8; >..]) -> bool {
+pub fn owner_console(i: usize, send: bool, line: &[u8], out: &mut [u8; >..], page: &mut LogPage) -> bool {
     if !accepting_commands() { return reject(out, "Managed servers are starting.") }
     if !owns(i) { return reject(out, "Unknown managed server.") }
     if CLOSING { return reject(out, "Proxy is stopping.") }
     if OWNER == i { return reject(out, "A backup or restore is in progress.") }
     if send && moving_group(i) { return reject(out, "A world move is in progress.") }
-    if !send && line.len() != 0 { return reject(out, "Unexpected argument.") }
-    member_action(i, if send { "console" } else { "logs" }, line, out)
+    if !send { return read_log(i, line, page, out) }
+    member_action(i, "console", line, out)
 }
 
 fn console(i: usize, line: &[u8], out: &mut [u8; >..]) -> bool {
     if !running(i) { return reject(out, "Server is not running.") }
     if !console_line(line) {
-        return reject(out, "Expected one console line of up to 511 bytes.")
+        return reject(out, "Expected one console line of up to 4096 bytes without control characters.")
     }
     let queue = &mut SERVERS[i].console
     if queue.len() + line.len() + 1 > MAX_QUEUE { return reject(out, "Console queue is full.") }
@@ -222,6 +249,10 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
     let g = LIVE[i].group
     if str.eq(verb, "backup") || str.eq(verb, "restore") { return backup_request(i, str.eq(verb, "restore"), rest, out) }
     if OWNER == i { return reject(out, "A backup or restore is in progress.") }
+    if str.eq(verb, "logs") {
+        var page = EMPTY_LOG
+        return read_log(i, rest, &mut page, out)
+    }
     if !str.eq(verb, "console") && rest.len() > 0 { return reject(out, "Unexpected argument.") }
     if group || str.eq(verb, "create") {
         if g.slots == 0 || g.first != i { return reject(out, "Unknown service group.") }
@@ -241,10 +272,6 @@ pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
 fn member_action(i: usize, verb: &[u8], rest: &[u8], out: &mut [u8; >..]) -> bool {
     let g = LIVE[i].group
     if !SERVERS[i].active { return reject(out, "Instance is not registered.") }
-    if str.eq(verb, "logs") {
-        if !tail(i, out) { return reject(out, "Server log is not available.") }
-        return true
-    }
     if str.eq(verb, "console") { return console(i, rest, out) }
     if str.eq(verb, "start") {
         if paused(i) { return reject(out, "Group is stopped.") }

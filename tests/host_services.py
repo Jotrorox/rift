@@ -43,12 +43,21 @@ def validate(binary, path):
     """, options))
     assert "must not run" not in text
     assert not list(path.parent.glob("visits.state*"))
+    check(binary, path, source(options="""
+        storage = { quota = { entries = 1048576, bytes = 1073741824,
+                              plugins = { example = { entries = 1048576, bytes = 1073741824 } } } },
+    """))
     for entry, why in (
         ('storage = { path = "missing/file" }', "existing directory"),
         ('storage = { path = "visits.state", database = true }', "instance database"),
         ('storage = { database = true }', "instance database"),
         ('storage = { quota = { entries = 0 } }', "quota out of range"),
-        ('storage = { quota = { bytes = 8388609 } }', "quota out of range"),
+        ('storage = { quota = { bytes = 1073741825 } }', "quota out of range"),
+        ('storage = { quota = { entries = 1048577 } }', "quota out of range"),
+        ('storage = { quota = { plugins = true } }', "plugins must be a table"),
+        ('storage = { quota = { plugins = { BAD = {} } } }', "invalid plugin quota name"),
+        ('storage = { quota = { plugins = { demo = { bytes = 0 } } } }', "quota out of range"),
+        ('storage = { quota = { plugins = { demo = { x = 1 } } } }', "unknown plugin quota"),
         ('storage = { quota = { size = 1 } }', "unknown storage quota"),
         ('jobs = { foo = { scope = "node", every_ms = 100, run = function() end } }', "job scope"),
         ('jobs = { foo = { every_ms = 99, run = function() end } }', "job every_ms"),

@@ -121,7 +121,9 @@ fn describe_decision(hook: usize, p: &players.Player, target: usize, line: &[u8]
     decision_field(out, "name", &p.name)
     decision_field(out, "peer_ip", &p.peer)
     decision_field(out, "hostname", config.trim_host(&p.host))
-    decision_field(out, "default_server", if hook < 2 { backend_label(target) } else { "" })
+    if hook < 2 && details.destination.len() > 0 {
+        decision_field(out, "default_server", &details.destination)
+    } else { decision_field(out, "default_server", if hook < 2 { backend_label(target) } else { "" }) }
     decision_field(out, "server", if hook == 2 { &details.source } else { backend_label(p.backend) })
     decision_field(out, "target", if hook == 2 { &details.destination } else { "" })
     decision_field(out, "reason", if hook == 2 || hook == 3 { line } else { "" })

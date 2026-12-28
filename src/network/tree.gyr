@@ -2,6 +2,9 @@
 // intact. Only edit the root's child list and append new nodes. If an
 // unfamiliar parser appears, leave the original tree untouched.
 use config
+use permissions
+use players
+use policy
 use str
 use wire
 
@@ -139,10 +142,10 @@ fn shadowed(packet: &[u8], node: Node) -> bool {
     r.at = node.tail
     if flags & 8 != 0 { let _ = wire.varint(packet, &mut r) }
     let (a, b) = wire.string(packet, &mut r, 32767)
-    b - a <= 32 && (config.reserved(&packet[a..b]) || config.command(&packet[a..b]))
+    b - a <= 32 && (policy.builtin(&packet[a..b]) || config.command(&packet[a..b]))
 }
 
-pub fn command_tree(protocol: i32, packet: &[u8], out: &mut [u8; >..]) -> bool {
+pub fn command_tree(protocol: i32, packet: &[u8], out: &mut [u8; >..], slot: usize = players.MAX) -> bool {
     var r = wire.reader()
     let id = wire.varint(packet, &mut r)
     if id < 0 || id != play(protocol).tree { return false }
@@ -185,16 +188,25 @@ pub fn command_tree(protocol: i32, packet: &[u8], out: &mut [u8; >..]) -> bool {
             added += 1
         }
     }
-    append("server", "name", true)
-    append("hub", "", false)
-    append("lobby", "", false)
-    append("perms", "args", true)
-    append("queue", "name", true)
+    if policy.builtin("server") { append("server", "name", true) }
+    if policy.builtin("hub") { append("hub", "", false) }
+    if policy.builtin("lobby") { append("lobby", "", false) }
+    let perms = policy.builtin("perms")
+    let rp = policy.builtin("rp")
+    if (perms || rp) && slot < players.limit() {
+        let viewer = &players.SLOTS[slot]
+        if viewer.active && viewer.backend < config.NBACKENDS &&
+            permissions.command_visible(&viewer.name, config.instance(viewer.backend)) {
+            if perms { append("perms", "args", true) }
+            if rp { append("rp", "args", true) }
+        }
+    }
+    if policy.builtin("queue") { append("queue", "name", true) }
     for k in 0..config.NCOMMANDS {
         let name = &config.COMMANDS[k]
-        if !config.reserved(name) { append(name, "args", config.COMMAND_INFO[k].suggest != config.Suggest.None) }
+        if !policy.builtin(name) { append(name, "args", config.COMMAND_INFO[k].suggest != config.Suggest.None) }
     }
-    if count + added > 65536 { return false }
+    if added == 0 && kept == n || count + added > 65536 { return false }
     wire.put_varint(out, id)
     wire.put_varint(out, count + added)
     out.extend(&packet[first..node.start])

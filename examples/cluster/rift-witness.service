@@ -1,0 +1,43 @@
+[Unit]
+Description=Rift cluster witness
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=rift
+Group=rift
+WorkingDirectory=/var/lib/rift
+StateDirectory=rift
+StateDirectoryMode=0700
+EnvironmentFile=/etc/rift/cluster.env
+# The main source may be recovered from a committed deployment. Refuse a
+# configuration with the wrong role before activating the host.
+ExecStart=/usr/local/bin/rift witness --config /var/lib/rift/rift.lua
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=90s
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=262144
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=true
+RemoveIPC=true
+
+[Install]
+WantedBy=multi-user.target

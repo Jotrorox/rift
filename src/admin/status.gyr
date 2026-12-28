@@ -54,6 +54,13 @@ fn public_summary(out: &mut [u8; >..], online: usize) {
     let line = fmt.text(n = 320, "{{\"ready\":{},\"players_online\":{},\"max_players\":{},\"backends_available\":{},\"backends_total\":{},\"maintenance\":{},\"draining\":{},\"uptime_seconds\":{}",
         ready(admitted), online, policy.maximum(), accepting, total, control.MAINTENANCE, control.DRAINING, now - now.min(control.STARTED))
     out.extend(line.bytes())
+    fmt.push(out, ",\"health_checks_enabled\":{}", policy.CURRENT.health_ms > 0)
+}
+
+// Routing starts optimistically so a disabled probe must not look like
+// a successful check. Availability still includes on-demand admission.
+fn reported_health(i: usize) -> &[u8] {
+    if policy.CURRENT.health_ms == 0 { "null" } else if control.HEALTHY[i] { "true" } else { "false" }
 }
 
 fn page_json(out: &mut [u8; >..]) {
@@ -109,7 +116,7 @@ fn operator_status(out: &mut [u8; >..]) {
         let l = &config.LISTENERS[i]
         out.extend("{\"name\":")
         quote(out, &l.name)
-        let addr = fmt.text(n = 100, ",\"address\":\"{}\"}}", control.BOUND[i].unwrap_or(l.addr))
+        let addr = fmt.text(n = 100, ",\"address\":\"{}\"}}", config.BOUND[i].unwrap_or(l.addr))
         out.extend(addr.bytes())
     }
     out.push(b']')
@@ -140,13 +147,13 @@ fn status_backend(out: &mut [u8; >..], i: usize, operator: bool, online: usize) 
     quote(out, &display_name(i))
     if operator {
         out.extend(",\"address\":")
-        quote(out, socket.display_socket_addr(&config.BACKENDS[i].addr).bytes())
+        quote(out, &config.backend_label(i))
     }
     out.extend(",\"version\":")
     let label = translate.release_label(policy.CURRENT.versions[i])
     if label.len() == 0 { out.extend("null") } else { quote(out, &label) }
     let row = fmt.text(n = 144, ",\"healthy\":{},\"available\":{},\"players\":{}}}",
-        control.HEALTHY[i], available(i), online)
+        reported_health(i), available(i), online)
     out.extend(row.bytes())
 }
 
@@ -156,7 +163,7 @@ fn status_document(out: &mut [u8; >..]) {
     if !PAGE.details { out.push(b'}'); return }
     out.extend(",\"exposure\":")
     quote(out, if PAGE.operator { "operator" } else { "public" })
-    let head = fmt.text(n = 110, ",\"players\":{},\"health_checks_enabled\":{},\"backends\":[", count.online, policy.CURRENT.health_ms > 0)
+    let head = fmt.text(n = 64, ",\"players\":{},\"backends\":[", count.online)
     out.extend(head.bytes())
     var first = true
     for i in 0..config.NBACKENDS {
@@ -217,15 +224,16 @@ fn status_badge(out: &mut [u8; >..]) {
     let offline = !ready(accepting) || (visible > 0 && healthy == 0)
     let paused = control.MAINTENANCE || control.DRAINING
     let color: &[u8] = if paused || offline { "#923d26" } else if policy.CURRENT.health_ms == 0 { "#23638b" } else if visible == healthy { "#006c69" } else { "#935514" }
-    let state: &[u8] = if paused { "Maintenance" } else if offline { "Unavailable" } else { "Online" }
-    let width = 168 + 9 * utf8.count(&PAGE.title).unwrap_or(4)
+    let unknown = policy.CURRENT.health_ms == 0
+    let state: &[u8] = if paused { "Maintenance" } else if offline { "Unavailable" } else if unknown { "Health unknown" } else { "Online" }
+    let width = 232 + 9 * utf8.count(&PAGE.title).unwrap_or(4)
     let svg = fmt.text(n = 200, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"24\" role=\"img\" aria-label=\"", width)
     out.extend(svg.bytes())
     escape_markup(out, &PAGE.title)
     let background = fmt.text(n = 300, ": {} online ({})\"><rect width=\"100%\" height=\"24\" rx=\"4\" fill=\"{}\"/><text x=\"50%\" y=\"16\" font-family=\"sans-serif\" font-size=\"13\" text-anchor=\"middle\" fill=\"white\">", online, state, color)
     out.extend(background.bytes())
     escape_markup(out, &PAGE.title)
-    let text = fmt.text(n = 96, " · {} {}</text></svg>", online, if paused { "Maintenance" } else if offline { "offline" } else { "online" })
+    let text = fmt.text(n = 96, " · {} {} · {}</text></svg>", online, if online == 1 { "player" } else { "players" }, state)
     out.extend(text.bytes())
 }
 

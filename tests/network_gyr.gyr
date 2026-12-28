@@ -2,10 +2,18 @@
 use config
 use network
 use players
+use policy
 use str
+use translate
 use wire
 
 fn equal(a: &[u8], b: &[u8]) -> bool { str.cmp(a, b) == str.Ordering.Equal }
+
+fn enable_network_commands() {
+    policy.CURRENT.commands.network = true
+    policy.CURRENT.commands.lobby = true
+    policy.CURRENT.commands.queue = true
+}
 
 fn command_packet(protocol: i32, packet: &[u8], expected: &[u8], acknowledgement: &[u8]) {
     match network.inspect(protocol, packet, false) {
@@ -83,6 +91,7 @@ fn signed_packet_with_no_arguments_keeps_only_its_offset() {
 
 #[test]
 fn suggestion_ranges_count_utf16_units() {
+    enable_network_commands()
     var request = network.Suggestion { id: 44, text: [] }
     request.text.extend("/server 🚀")
     var out: [u8; >..] = []
@@ -95,6 +104,7 @@ fn suggestion_ranges_count_utf16_units() {
 
 #[test]
 fn command_parser_registries_preserve_backend_argument_properties() {
+    enable_network_commands()
     let protocols: [i32; 10] = [393, 758, 759, 761, 762, 765, 766, 770, 771, 777]
     for v in protocols {
         let id: u8 = if v == 758 { 18 } else if v == 759 { 15 } else if v == 761 { 14 } else if v == 762 || v >= 770 { 16 } else { 17 }
@@ -122,6 +132,7 @@ fn command_parser_registries_preserve_backend_argument_properties() {
 
 #[test]
 fn unknown_parsers_and_malformed_nodes_preserve_the_original_tree() {
+    enable_network_commands()
     var out: [u8; >..] = []
     assert(!network.command_tree(774, &[16, 1, 0, 1, 1, 0], &mut out)) // child index
     assert(!network.command_tree(774, &[16, 1, 0, 0, 1], &mut out)) // root index
@@ -135,6 +146,7 @@ fn unknown_parsers_and_malformed_nodes_preserve_the_original_tree() {
 
 #[test]
 fn restricted_redirects_only_shadow_matching_root_children() {
+    enable_network_commands()
     var tree: [u8; >..] = []
     tree.extend(&[16, 3, 0, 2, 1, 2, 0x29, 0, 2])
     wire.put_string(&mut tree, "Server")
@@ -144,10 +156,63 @@ fn restricted_redirects_only_shadow_matching_root_children() {
     var out: [u8; >..] = []
     assert(!network.command_tree(770, &tree, &mut out))
     assert(network.command_tree(771, &tree, &mut out))
-    // The existing "other" edge leads the five proxy-command literals.
+    // The existing "other" edge leads the four public proxy commands.
+    // A tree built without a player must not advertise permission commands.
     // Both original nodes, including the redirect, remain byte-exact.
-    assert(out[3] == 6 && out[4] == 2 && out[5] == 3)
+    assert(out[3] == 5 && out[4] == 2 && out[5] == 3)
+    assert(!str.contains(&out, "perms") && !str.contains(&out, &[2, 114, 112]))
     assert(str.contains(&out, &tree[6..tree.len() - 1]))
+}
+
+#[test]
+fn disabled_commands_keep_backend_tree_edges_and_suggestions() {
+    let old = policy.CURRENT.commands
+    let registered = config.NCOMMANDS
+    config.NCOMMANDS = 0
+    policy.CURRENT.commands.server = Some(false)
+    policy.CURRENT.commands.hub = Some(false)
+    policy.CURRENT.commands.perms = Some(false)
+    policy.CURRENT.commands.lobby = false
+    policy.CURRENT.commands.queue = false
+    var tree: [u8; >..] = []
+    tree.extend(&[16, 3, 0, 2, 1, 2, 5, 0])
+    wire.put_string(&mut tree, "Server")
+    tree.extend(&[5, 0])
+    wire.put_string(&mut tree, "queue")
+    tree.push(0)
+    var out: [u8; >..] = []
+    assert(!network.command_tree(774, &tree, &mut out))
+    var query = network.Suggestion { id: 32, text: [] }
+    query.text.extend("/SeRvEr c")
+    assert(!network.suggest(774, players.MAX, &query, &mut out))
+    assert(out.len() == 0)
+    policy.CURRENT.commands.queue = true
+    assert(network.command_tree(774, &tree, &mut out))
+    assert(out[1] == 5 && out[3] == 2 && out[4] == 1 && out[5] == 3)
+    assert(str.contains(&out, &tree[6..tree.len() - 1]))
+    policy.CURRENT.commands = old
+    config.NCOMMANDS = registered
+}
+
+#[test]
+fn kick_components_decode_mutf_and_require_a_complete_tag() {
+    var data: [u8; >..] = []
+    data.extend(&[10, 8, 0, 4])
+    data.extend("text")
+    assert(wire.mutf(&mut data, "End 🚀"))
+    data.extend(&[1, 0, 4])
+    data.extend("bold")
+    data.extend(&[1, 0])
+    var json: [u8; >..] = []
+    assert(translate.component_json(&data, &mut json))
+    assert(equal(&json, "{\"text\":\"End 🚀\",\"bold\":true}"))
+    for i in 0..data.len() {
+        var partial: [u8; >..] = []
+        assert(!translate.component_json(&data[0..i], &mut partial))
+    }
+    data.push(0)
+    var trailing: [u8; >..] = []
+    assert(!translate.component_json(&data, &mut trailing))
 }
 
 #[test]
@@ -284,7 +349,7 @@ fn bungee_lookups_use_canonical_names_and_exact_packet_sizes() {
     assert(!bungee_request(alice, "ConnectOther", "bob", "games", "", &mut out))
     var body: [u8; >..] = []
     match players.take(bob, &mut body) {
-        Some(players.Action.Move(k, cause)) => assert(k == 1 && cause == players.Cause.BungeeCord),
+        Some(players.Action.Move(k, cause, ticket)) => assert(k == 1 && cause == players.Cause.BungeeCord && ticket == 0),
         _ => assert(false),
     }
     players.release(bob)
@@ -422,6 +487,7 @@ fn check_suggestion(slot: usize, input: &[u8], expected: &[u8]) {
 
 #[test]
 fn command_suggestions_observe_visibility_permissions_and_current_server() {
+    enable_network_commands()
     config.NBACKENDS = 2
     config.BACKENDS[0].name.extend("home")
     config.BACKENDS[1].name.extend("game")
@@ -441,9 +507,7 @@ fn command_suggestions_observe_visibility_permissions_and_current_server() {
     check_suggestion(alice, "/server Bob g", &[15, 8, 12, 1, 0])
     check_suggestion(alice, "/queue l", &[15, 8, 7, 1, 1, 5, 108, 101, 97, 118, 101, 0])
     config.COMMAND_INFO[0].suggest = config.Suggest.Values
-    var word: [u8; ..64] = []
-    word.extend("yes")
-    config.COMMAND_INFO[0].values.push(word)
+    config.COMMAND_INFO[0].fixed = config.save_list(&[0, 3, 121, 101, 115]).unwrap()
     check_suggestion(alice, "/ask 🚀 Y", &[15, 8, 8, 1, 1, 3, 121, 101, 115, 0])
     var tree: [u8; >..] = []
     assert(network.command_tree(774, &[16, 1, 0, 0, 0], &mut tree))

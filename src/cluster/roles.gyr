@@ -65,6 +65,7 @@ fn address_for(id: usize) -> &[u8] {
 
 fn role_json(out: &mut [u8; >..], id: usize, leading: bool) {
     fmt.push(out, ",\"id\":{},\"slot\":{},\"role\":\"{}\",\"voter\":{},\"witness\":{}", id, id, role(id), voter(id), witness(id))
+    capability_json(out, id)
     if leading && allocated(id) {
         fmt.push(out, ",\"matched\":{},\"lag\":{}", MATCHED[id], LAST_LOG - MATCHED[id].min(LAST_LOG))
     }

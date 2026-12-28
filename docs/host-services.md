@@ -99,31 +99,48 @@ exclusive lock on the sibling `.lock` file for the lifetime of the proxy.
 A second writer, a symbolic link or a corrupt snapshot prevents startup.
 Rift writes a checksummed snapshot to a private sibling, syncs it and
 atomically renames it over the previous file. Keep the data file when moving
-a stopped proxy. A SQL-backed store commits a complete snapshot through the
-database owner. Writes complete synchronously, so keep high-volume history
-in a separate service.
+a stopped proxy. A SQL-backed store commits through the database owner.
+Writes complete synchronously, so keep high-volume history in a separate
+service. Large snapshots use multiple SQL rows. The final header write
+makes all pages visible together.
 
 ```lua
 storage = {
     path = "visits.state",
-    quota = { entries = 8192, bytes = 2 * 1024 * 1024 },
+    quota = {
+        entries = 8192,
+        bytes = 2 * 1024 * 1024,
+        plugins = {
+            visits = { entries = 100000, bytes = 32 * 1024 * 1024 },
+            reports = { entries = 16384 }, -- inherits the 2 MiB limit
+        },
+    },
 },
 ```
 
 | Limit | Default | Maximum |
 | --- | ---: | ---: |
-| Entries | 4096 | 65536 |
-| Total bytes | 1048576 | 8388608 |
+| Entries per owner | 4096 | 1048576 |
+| Bytes per owner | 1048576 | 1073741824 |
 | Value | | 65536 bytes |
 | Namespace and key | | 128 UTF-8 bytes each |
 
-A namespace and key must each contain at least one byte. The prefixes
-`rift.` and `plugin.` are reserved for namespaces. Each record costs the
-combined length of its namespace, key and value plus eight bytes. Set both
-quotas to positive integers, or omit either for its default. Changing the
-storage mode, path or quotas requires a restart. Lower quotas preserve the
-existing data. Deletions and replacements that keep or reduce the current
-size continue to work above the limit.
+The main interpreter and each persistent plugin are separate owners.
+`storage.quota.entries` and `storage.quota.bytes` set the defaults for all
+owners. Use `storage.quota.plugins.NAME` to change either limit for a
+specific persistent plugin. Each owner keeps its own records in memory.
+Allow room for the combined actual usage, candidate workers and snapshots.
+
+A namespace and key must each contain at least one byte. Main Lua reserves
+the namespace prefixes `rift.` and `plugin.`. Each record costs the combined
+length of its namespace, key and value plus eight bytes. A persistent
+plugin's implicit `plugin.NAME.` prefix counts toward both the namespace
+limit and the byte quota. Set both quotas to positive integers, or omit
+either for its default. Changing the storage mode, path or quotas requires
+a restart. A [rolling cluster upgrade](shared-data.md#confirming-changes)
+keeps the previous limits until all members support extended snapshots.
+Lower quotas preserve existing data. Deletions and replacements that keep
+or reduce the current size continue to work above the limit.
 
 ## Scheduled jobs
 

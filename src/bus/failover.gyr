@@ -75,19 +75,25 @@ fn broker_addresses() {
 
 pub fn instance_addresses() -> &[u8] { &ADDRESSES }
 
-fn verifier(i: usize, digest: &[u8]) -> [u8; 32] {
+fn grant_profile(i: usize) -> [u8; 32] {
     let p = &INSTANCES[i]
     var grants = sha256.new()
     sha256.update(&mut grants, &p.name)
-    for item in &p.publish {
+    for j in 0..p.publish.count {
+        let item = grant_at(&p.publish, j)
         sha256.update(&mut grants, &[0])
         sha256.update(&mut grants, &item)
     }
-    for item in &p.subscribe {
+    for j in 0..p.subscribe.count {
+        let item = grant_at(&p.subscribe, j)
         sha256.update(&mut grants, &[1])
         sha256.update(&mut grants, &item)
     }
-    hkdf.hmac_sha256_2(digest, "rift/instance-failover/v1/", &sha256.finish(&mut grants))
+    sha256.finish(&mut grants)
+}
+
+fn verifier(i: usize, digest: &[u8]) -> [u8; 32] {
+    hkdf.hmac_sha256_2(digest, "rift/instance-failover/v1/", &grant_profile(i))
 }
 
 fn update_export(i: usize) {
@@ -104,6 +110,7 @@ pub fn exported_login(i: usize) -> &[u8] {
 
 pub fn drop_remote_login(i: usize) {
     if ROUTES[i] == 0 { return }
+    if KEEPERS[i].port != 0 { changed_keepers(true) }
     ROUTES[i] = 0
     KEEPERS[i] = NO_KEEPER
     VERIFIERS[i] = [0; 32]
@@ -125,6 +132,7 @@ pub fn import_login(i: usize, peer: usize, value: &[u8]) {
 enum Access { Granted, Paused, Withdrawn }
 
 fn remote_login(i: usize) -> Access {
+    if KEEPERS[i].restoring { return Access.Paused }
     if direct_login(i) { return Access.Granted }
     if live_keeper(i) { return if cluster.login_quorum() { Access.Granted } else { Access.Paused } }
     drop_remote_login(i)

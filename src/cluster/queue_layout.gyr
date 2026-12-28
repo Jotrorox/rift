@@ -1,0 +1,470 @@
+// Configuration slots are process-local. Only this dictionary supplies the
+// u16 seat codes in the replicated log. Changing the order of a Lua table,
+// or keeping a removed slot alive for its last player, cannot retarget one.
+use bus
+use bytes
+use config
+use crypto.sha256
+use managed
+use os.clock
+use os.file
+use policy
+use raft
+use str
+
+const QUEUE_LAYOUT: u8 = 23
+const LAYOUT_BYTES: usize = 6 + 43 * config.MAX_BACKENDS
+const ANCHOR_BYTES: usize = 8 + 50 * config.MAX_BACKENDS
+const QUEUE_TARGETS: usize = 65536
+struct QueueDestination {
+    name: [u8; ..32], group: u16, limited: bool, direct: usize, pooled: usize, members: usize,
+}
+const NO_DESTINATION: QueueDestination = QueueDestination { name: [], group: 0, limited: false, direct: 0, pooled: 0, members: 0 }
+
+// A nonempty name with no group is a retired destination. Keep it until
+// the last active or pending reservation and ticket have been released.
+static var DESTINATIONS: [QueueDestination; QUEUE_TARGETS] = [NO_DESTINATION; QUEUE_TARGETS]
+static var LAST_CODE: usize = 0
+static var QUEUE_LIMIT: usize = 0
+static var QUEUE_INDEX: u64 = 0
+static var QUEUE_HASH: [u8; 32] = [0; 32]
+static var QUEUE_ANCHOR: [u8; ..ANCHOR_BYTES] = []
+static var NEXT_ANCHOR: [u8; ..ANCHOR_BYTES] = []
+static var NEXT_LAYOUT: [u8; ..LAYOUT_BYTES] = []
+static var NEXT_LAYOUT_HASH: [u8; 32] = [0; 32]
+static var REQUESTED_LAYOUT: [u8; ..LAYOUT_BYTES] = []
+static var REQUESTED_HASH: [u8; 32] = [0; 32]
+static var LOCAL_LABELS: [[u8; ..32]; config.MAX_BACKENDS] = [[]; config.MAX_BACKENDS]
+static var LOCAL_CODES: [u16; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+static var TRACKING: [bool; OWNERS] = [false; OWNERS]
+
+fn wire_proof(modern: bool) -> &[u8] {
+    if modern && LIVE.queues { &LIVE.modern_identity } else { &LIVE.identity }
+}
+
+fn queue_code(name: &[u8]) -> u16 {
+    if name.len() != 0 {
+        for i in 1..LAST_CODE + 1 {
+            if equal_bytes(name, &DESTINATIONS[i].name) { return i as u16 }
+        }
+    }
+    0
+}
+
+fn bind_queues() {
+    for i in 0..config.MAX_BACKENDS { LOCAL_CODES[i] = queue_code(&LOCAL_LABELS[i]) }
+}
+
+// Both the member count and the presence of a limited member are
+// derived from the committed dictionary, including on snapshot replay.
+fn count_member(code: usize) {
+    let group = DESTINATIONS[code].group as usize
+    DESTINATIONS[group].members += 1
+    if DESTINATIONS[code].direct != 0 || DESTINATIONS[group].pooled != 0 {
+        DESTINATIONS[group].limited = true
+    }
+}
+
+fn open_line(code: usize) -> bool {
+    let line = &DESTINATIONS[code]
+    code != 0 && line.group as usize == code && (QUEUE_INDEX == 0 || line.limited)
+}
+
+fn commit_queues() {
+    if !NEXT.queues { return }
+    REQUESTED_LAYOUT = NEXT_LAYOUT
+    REQUESTED_HASH = NEXT_LAYOUT_HASH
+    for i in 0..config.MAX_BACKENDS {
+        LOCAL_LABELS[i].clear()
+        if i < config.NBACKENDS { LOCAL_LABELS[i] = config.BACKENDS[i].name }
+    }
+    if !INITIALIZED { start_queues() } else { bind_queues() }
+}
+
+fn clear_destinations() {
+    for i in 1..LAST_CODE + 1 { DESTINATIONS[i] = NO_DESTINATION }
+    LAST_CODE = 0
+}
+
+// This is exactly the ordered byte sequence used in the original group
+// identity. Both disk files authenticate the anchor. It is also the only
+// safe interpretation of commands before the first layout in the log.
+fn initial_queue_bytes(out: &mut [u8; >..]) {
+    put_number(out, policy.candidate_queue_limit() as u64)
+    for i in 0..config.NBACKENDS {
+        let group = managed.candidate_group_base(i)
+        var cap = policy.candidate_capacity(i)
+        if cap == 0 { cap = policy.candidate_capacity(group) }
+        if cap == 0 { cap = managed.candidate_capacity(i) }
+        bus.put_string(out, &config.BACKENDS[i].name)
+        put_number(out, (group + 1) as u64)
+        put_number(out, cap as u64)
+    }
+}
+
+fn read_anchor_bytes(data: &[u8], install: bool) -> Result<(), bytes.Error> {
+    var r = bytes.reader(data)
+    let limit = r.read_u64be()?
+    if limit == 0 || limit > SEATS as u64 { return Err(bytes.Error.Tag) }
+    var n: usize = 0
+    var groups: [u16; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+    while !r.is_done() {
+        let name = bus.read_string(&mut r)?
+        let group = r.read_u64be()?
+        let cap = r.read_u64be()?
+        if n == config.MAX_BACKENDS || name.len() == 0 || name.len() > 32 || group == 0 ||
+            group > config.MAX_BACKENDS as u64 || cap > SEATS as u64 { return Err(bytes.Error.Tag) }
+        groups[n] = group as u16
+        n += 1
+        if install {
+            DESTINATIONS[n].name.extend(name)
+            DESTINATIONS[n].group = group as u16
+            DESTINATIONS[n].direct = cap as usize
+        }
+    }
+    for i in 0..n {
+        let g = groups[i] as usize
+        if g > n || groups[g - 1] as usize != g { return Err(bytes.Error.Tag) }
+        if install { count_member(i + 1) }
+    }
+    if install { LAST_CODE = n; QUEUE_LIMIT = limit as usize }
+    Ok(())
+}
+
+fn start_queues() {
+    if !LIVE.queues { return }
+    clear_destinations()
+    QUEUE_ANCHOR = NEXT_ANCHOR
+    QUEUE_INDEX = 0
+    QUEUE_HASH = [0; 32]
+    TRACKING = [false; OWNERS]
+    if read_anchor_bytes(&QUEUE_ANCHOR, true).is_err() { fatal("invalid queue anchor") }
+    bind_queues()
+}
+
+fn read_queue_anchor() -> bool {
+    if !NEXT.queues { return true }
+    candidate_layout()
+    let name = companion(&NEXT.store, "/raft.queues")
+    var data: [u8; >..] = []
+    if missing(&name) {
+        if INITIALIZED && ORIGINAL.queues && equal_bytes(&NEXT.store, &ORIGINAL.store) {
+            return bad("missing raft.queues file for the active store")
+        }
+        initial_queue_bytes(&mut data)
+    } else if !read_local(&name, ANCHOR_BYTES, &mut data) ||
+        missing(&companion(&NEXT.store, "/raft.lock")) || missing(&companion(&NEXT.store, "/raft.state")) {
+        return bad("invalid raft.queues file or missing Raft state")
+    }
+    if read_anchor_bytes(&data, false).is_err() { return bad("invalid raft.queues file") }
+    NEXT_ANCHOR.clear()
+    NEXT_ANCHOR.extend(&data)
+    if INITIALIZED && !feature(QUEUE_FEATURE) {
+        var local: [u8; >..] = []
+        initial_queue_bytes(&mut local)
+        if !config.COLD_LAYOUT || config.backend_count() != config.NBACKENDS || !equal_bytes(&local, &data) {
+            return bad("upgrade every cluster member before editing the replicated queue layout")
+        }
+    }
+    true
+}
+
+fn keep_queue_anchor(root: &[u8]) -> bool {
+    if !LIVE.queues { return true }
+    let name = companion(root, "/raft.queues")
+    if !missing(&name) {
+        var data: [u8; >..] = []
+        return read_local(&name, ANCHOR_BYTES, &mut data) && equal_bytes(&data, &QUEUE_ANCHOR)
+    }
+    file.write_atomic_mode(&name, &QUEUE_ANCHOR, 0x180).is_ok() && sync_directory(root)
+}
+
+// A canonical candidate uses the group's ordinal in the sorted name list,
+// never the physical slot chosen by a particular proxy or at a cold start.
+fn candidate_layout() {
+    var order: [u16; ..config.MAX_BACKENDS] = []
+    var rank: [u16; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+    for i in 0..config.NBACKENDS {
+        if !config.present(i) { continue }
+        var j = order.len()
+        order.push(i as u16)
+        while j > 0 && str.less(&config.BACKENDS[i].name, &config.BACKENDS[order[j - 1] as usize].name) {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = i as u16
+    }
+    for j, i in order { rank[i as usize] = (j + 1) as u16 }
+    var head: [u8; 6] = [0; 6]
+    bytes.set_u32be(&mut head, 0, policy.candidate_queue_limit() as u32)
+    bytes.set_u16be(&mut head, 4, order.len() as u16)
+    NEXT_LAYOUT.clear()
+    NEXT_LAYOUT.extend(&head)
+    for k in order {
+        let i = k as usize
+        let group = managed.candidate_group_base(i)
+        let pooled = if managed.candidate_group_slot(i) { policy.candidate_capacity(group) } else { 0 }
+        var direct = policy.candidate_member_capacity(i)
+        if pooled == 0 && direct == 0 { direct = managed.candidate_capacity(i) }
+        let name = &config.BACKENDS[i].name
+        var item: [u8; 11] = [0; 11]
+        item[0] = name.len() as u8
+        bytes.set_u16be(&mut item, 1, rank[group])
+        bytes.set_u32be(&mut item, 3, direct as u32)
+        if i == group { bytes.set_u32be(&mut item, 7, pooled as u32) }
+        NEXT_LAYOUT.extend(&item)
+        NEXT_LAYOUT.extend(name)
+    }
+    NEXT_LAYOUT_HASH = sha256.digest_of(&NEXT_LAYOUT)
+}
+
+fn read_destination(r: &mut bytes.Reader) -> Result<QueueDestination, bytes.Error> {
+    let len = r.read_u8()? as usize
+    var row = NO_DESTINATION
+    row.group = r.read_u16be()?
+    row.direct = r.read_u32be()? as usize
+    row.pooled = r.read_u32be()? as usize
+    if len == 0 || len > 32 || row.direct > SEATS || row.pooled > SEATS { return Err(bytes.Error.Tag) }
+    row.name.extend(r.read_bytes(len)?)
+    Ok(row)
+}
+
+static var PROPOSED: [QueueDestination; ..config.MAX_BACKENDS] = []
+static var CHOSEN: [u16; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+static var KEEP_CODE: [bool; QUEUE_TARGETS] = [false; QUEUE_TARGETS]
+
+fn parse_layout(data: &[u8]) -> Result<usize, bytes.Error> {
+    var r = bytes.reader(data)
+    let limit = r.read_u32be()? as usize
+    let count = r.read_u16be()? as usize
+    if limit == 0 || limit > SEATS || count > config.MAX_BACKENDS { return Err(bytes.Error.Tag) }
+    PROPOSED.clear()
+    for i in 0..count {
+        let row = read_destination(&mut r)?
+        if row.group == 0 || row.group as usize > count || (row.pooled != 0 && row.group as usize != i + 1) ||
+            (i != 0 && !str.less(&PROPOSED[i - 1].name, &row.name)) { return Err(bytes.Error.Tag) }
+        PROPOSED.push(row)
+    }
+    if !r.is_done() { return Err(bytes.Error.Length) }
+    for row in PROPOSED {
+        if PROPOSED[row.group as usize - 1].group != row.group { return Err(bytes.Error.Tag) }
+    }
+    Ok(limit)
+}
+
+// Never recycle a code that still has a user. An old packet that names a
+// recycled slot is harmless because every batch also carries QUEUE_INDEX.
+fn assign_codes() -> bool {
+    for code in 1..LAST_CODE + 1 { KEEP_CODE[code] = false }
+    for i, row in PROPOSED {
+        CHOSEN[i] = queue_code(&row.name)
+        KEEP_CODE[CHOSEN[i] as usize] = true
+    }
+    var free: usize = 1
+    for i in 0..PROPOSED.len() {
+        if CHOSEN[i] != 0 { continue }
+        while free <= LAST_CODE && (KEEP_CODE[free] || OCCUPIED[free] != 0 || WAITING[free] != 0) { free += 1 }
+        if free >= QUEUE_TARGETS { return false }
+        CHOSEN[i] = free as u16
+        KEEP_CODE[free] = true
+        free += 1
+    }
+    true
+}
+
+fn install_layout(data: &[u8], index: u64) -> Result<(), bytes.Error> {
+    let limit = parse_layout(data)?
+    if !assign_codes() { return Err(bytes.Error.Length) }
+    for i in 1..LAST_CODE + 1 {
+        if KEEP_CODE[i] { continue }
+        if OCCUPIED[i] == 0 && WAITING[i] == 0 {
+            DESTINATIONS[i] = NO_DESTINATION
+        } else {
+            DESTINATIONS[i].group = 0
+            DESTINATIONS[i].members = 0
+            DESTINATIONS[i].direct = 0
+            DESTINATIONS[i].pooled = 0
+        }
+    }
+    for i, row in PROPOSED {
+        let code = CHOSEN[i] as usize
+        LAST_CODE = LAST_CODE.max(code)
+        DESTINATIONS[code] = row
+        DESTINATIONS[code].group = CHOSEN[row.group as usize - 1]
+    }
+    for i in 0..PROPOSED.len() { count_member(CHOSEN[i] as usize) }
+    while LAST_CODE != 0 && DESTINATIONS[LAST_CODE].name.len() == 0 { LAST_CODE -= 1 }
+    QUEUE_LIMIT = limit
+    QUEUE_HASH = sha256.digest_of(data)
+    QUEUE_INDEX = index
+    recount_pools()
+    for code in 1..LAST_CODE + 1 {
+        if WAITING[code] != 0 && !open_line(code) { close_line(code) }
+    }
+    bind_queues()
+    refresh_intents()
+    Ok(())
+}
+
+// Older releases did not put unlimited seats in the log. Each registered
+// owner republishes its unmetered sessions before a cap can be introduced.
+// A lost owner is covered by the same fencing and expiry as all its seats.
+fn start_tracking(index: u64) {
+    for id in 1..OWNERS { TRACKING[id] = EPOCHS[id] != 0 }
+    // A joining disk can have a newer anchor. Give it the decided legacy
+    // seats and dictionary in the first upgraded snapshot.
+    LEGACY_ADMISSION = index
+    COMPACT_NOW = true
+}
+
+fn tracked() -> bool {
+    for id in 1..OWNERS { if TRACKING[id] { return false } }
+    true
+}
+
+fn layout_image(out: &mut [u8; >..]) {
+    put_number(out, QUEUE_INDEX)
+    out.extend(&QUEUE_HASH)
+    for i in 1..OWNERS { out.push(if TRACKING[i] { 1 } else { 0 }) }
+    var n: usize = 0
+    for i in 1..LAST_CODE + 1 { if DESTINATIONS[i].name.len() != 0 { n += 1 } }
+    var header: [u8; 6] = [0; 6]
+    bytes.set_u32be(&mut header, 0, QUEUE_LIMIT as u32)
+    bytes.set_u16be(&mut header, 4, n as u16)
+    out.extend(&header)
+    for i in 1..LAST_CODE + 1 {
+        let row = &DESTINATIONS[i]
+        if row.name.len() == 0 { continue }
+        var item: [u8; 13] = [0; 13]
+        bytes.set_u16be(&mut item, 0, i as u16)
+        item[2] = row.name.len() as u8
+        bytes.set_u16be(&mut item, 3, row.group)
+        bytes.set_u32be(&mut item, 5, row.direct as u32)
+        bytes.set_u32be(&mut item, 9, row.pooled as u32)
+        out.extend(&item)
+        out.extend(&row.name)
+    }
+}
+
+fn restore_layout(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let index = r.read_u64be()?
+    let hash = r.read_bytes(32)?
+    if index < QUEUE_INDEX || index == QUEUE_INDEX && !equal_bytes(hash, &QUEUE_HASH) {
+        return Err(bytes.Error.Tag)
+    }
+    QUEUE_INDEX = index
+    for i in 0..32 { QUEUE_HASH[i] = hash[i] }
+    for i in 1..OWNERS {
+        let value = r.read_u8()?
+        if value > 1 || index != 0 && value != 0 { return Err(bytes.Error.Tag) }
+        TRACKING[i] = value == 1
+    }
+    QUEUE_LIMIT = r.read_u32be()? as usize
+    if QUEUE_LIMIT == 0 || QUEUE_LIMIT > SEATS { return Err(bytes.Error.Tag) }
+    clear_destinations()
+    let count = r.read_u16be()? as usize
+    var live: usize = 0
+    for _ in 0..count {
+        let code = r.read_u16be()? as usize
+        let row = read_destination(r)?
+        if code <= LAST_CODE || queue_code(&row.name) != 0 ||
+            row.pooled != 0 && row.group as usize != code { return Err(bytes.Error.Tag) }
+        if row.group != 0 { live += 1 }
+        DESTINATIONS[code] = row
+        LAST_CODE = code
+    }
+    if live > config.MAX_BACKENDS { return Err(bytes.Error.Tag) }
+    for i in 1..LAST_CODE + 1 {
+        let group = DESTINATIONS[i].group
+        if group == 0 { continue }
+        if DESTINATIONS[group as usize].group != group { return Err(bytes.Error.Tag) }
+        count_member(i)
+    }
+    bind_queues()
+    Ok(())
+}
+
+const LAYOUT_SEED: u8 = 0
+const LAYOUT_DEPLOY: u8 = 1
+
+fn apply_layout(r: &mut bytes.Reader, index: u64) -> Result<(), bytes.Error> {
+    if !LIVE.queues || !feature(QUEUE_FEATURE) || !tracked() { return Err(bytes.Error.Tag) }
+    let kind = r.read_u8()?
+    let length = r.read_u16be()? as usize
+    let layout = r.read_bytes(length)?
+    if kind == LAYOUT_DEPLOY {
+        let source = r.rest()
+        if source.len() < 8 { return Err(bytes.Error.Length) }
+        if bytes.get_u64be(source, 0) != REVISION { return Ok(()) }
+        apply_deployment(source, index)?
+    } else if kind == LAYOUT_SEED {
+        let base = r.read_u64be()?
+        let revision = r.read_u64be()?
+        if !r.is_done() || LIVE.configuration && base != 0 { return Err(bytes.Error.Tag) }
+        if base != QUEUE_INDEX || revision != REVISION { return Ok(()) }
+    } else { return Err(bytes.Error.Tag) }
+    install_layout(layout, index)
+}
+
+struct LayoutVote { at: u64, term: u64, base: u64, hash: [u8; 32] }
+static var LAYOUT_VOTES: [LayoutVote; OWNERS] = [LayoutVote { at: 0, term: 0, base: 0, hash: [0; 32] }; OWNERS]
+static var LAYOUT_DUE: u64 = 0
+static var LAYOUT_TERM: u64 = 0
+static var LAYOUT_SENT: u64 = 0
+
+fn layout_pending() -> bool {
+    LIVE.queues && (QUEUE_INDEX == 0 || !equal_bytes(&QUEUE_HASH, &REQUESTED_HASH))
+}
+
+fn layout_vote(id: usize, data: &[u8]) -> bool {
+    if !LIVE.queues || LIVE.configuration || !active_leader() || !feature(QUEUE_FEATURE) ||
+        data.len() != 48 || !voter(id) || bytes.get_u64be(data, 0) != TERM ||
+        bytes.get_u64be(data, 8) != QUEUE_INDEX { return false }
+    let vote = &mut LAYOUT_VOTES[id]
+    vote.term = TERM
+    vote.base = QUEUE_INDEX
+    vote.at = clock.monotonic_us()
+    for i in 0..32 { vote.hash[i] = data[16 + i] }
+    true
+}
+
+// Separate files can be rolled out in any order. Keep the last effective
+// policy until all voters agree on the replacement for this term and base.
+fn matching_layout(now: u64) -> bool {
+    for id in 1..ALLOCATED + 1 {
+        if id == LIVE.id || !voter(id) { continue }
+        let vote = &LAYOUT_VOTES[id]
+        let link = &LINKS[route_index(id)]
+        if !link.inbound || !link.outbound || vote.term != TERM || vote.base != QUEUE_INDEX ||
+            now - vote.at >= 1000000 || !equal_bytes(&vote.hash, &REQUESTED_HASH) { return false }
+    }
+    true
+}
+
+fn submit_layout(node: &mut raft.Node) {
+    if !feature(QUEUE_FEATURE) || !layout_pending() || LEADER == 0 ||
+        LIVE.configuration && (QUEUE_INDEX != 0 || !policy_installed()) { return }
+    let now = clock.monotonic_us()
+    if LEADER != LIVE.id {
+        if LIVE.configuration || !voter(LIVE.id) || now < LAYOUT_DUE { return }
+        LAYOUT_DUE = now + 250000
+        var data: [u8; 48] = [0; 48]
+        bytes.set_u64be(&mut data, 0, TERM)
+        bytes.set_u64be(&mut data, 8, QUEUE_INDEX)
+        for i in 0..32 { data[16 + i] = REQUESTED_HASH[i] }
+        let _ = bus.send_action(route_index(LEADER), "queue.layout", "", &data)
+        return
+    }
+    if !active_leader() || raft.leader(node) != LIVE.id || raft.term(node) != TERM ||
+        (LAYOUT_TERM == TERM && LAYOUT_SENT > APPLIED) || !tracked() ||
+        (!LIVE.configuration && !matching_layout(now)) { return }
+    if parse_layout(&REQUESTED_LAYOUT).is_err() || !assign_codes() { return }
+    var entry: [u8; >..] = []
+    entry.push(QUEUE_LAYOUT)
+    entry.push(LAYOUT_SEED)
+    bus.put_string(&mut entry, &REQUESTED_LAYOUT)
+    put_number(&mut entry, QUEUE_INDEX)
+    put_number(&mut entry, REVISION)
+    LAYOUT_TERM = TERM
+    LAYOUT_SENT = submit_log(node, &entry).unwrap_or(0)
+}

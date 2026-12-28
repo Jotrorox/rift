@@ -1,4 +1,5 @@
 use component_io as ipc
+use str
 use wasm
 use wasm.wasi
 
@@ -40,23 +41,60 @@ fn status(value: wasi.Value) -> Result<(), wasm.Error> {
     Ok(())
 }
 
+// A component worker runs one call at a time. The guest may make further
+// host calls that overwrite the incoming frame before returning the list.
+static var PREFIX: [u8; ..1024] = []
+
+fn choice_field(at: usize, value: &[u8]) -> usize {
+    JOB_BYTES[at] = (value.len() >> 8) as u8
+    JOB_BYTES[at + 1] = value.len() as u8
+    for i, c in value { JOB_BYTES[at + 2 + i] = c }
+    at + 2 + value.len()
+}
+
 fn choices(list: wasi.Value) -> Result<(), wasm.Error> {
-    let n = wasi.count(list)?.min(32)
+    let n = wasi.count(list)?
+    let start = OUT.end
     ipc.put(&mut OUT, ipc.CHOICES)
-    ipc.put(&mut OUT, n as u8)
+    ipc.put(&mut OUT, 0)
+    if n > ipc.SUGGESTIONS { return Ok(()) }
+    var seen: [[u8; ..ipc.WORD_BYTES]; >..] = []
+    var at: usize = 1
     for i in 0..n {
         let item = wasi.item(list, i)?
         let word = wasi.text(wasi.field(item, "text")?)?
-        ipc.bytes(&mut OUT, word)
+        if !ipc.valid_word(word) { return Ok(()) }
         var tip: [u8; >..] = []
-        if let Some(value) = wasi.payload(wasi.field(item, "tooltip")?)? { encode_text(value, &mut tip)? }
-        if tip.len() <= 1024 { ipc.bytes(&mut OUT, &tip) } else { ipc.bytes(&mut OUT, "") }
+        if let Some(value) = wasi.payload(wasi.field(item, "tooltip")?)? {
+            let text = wasi.text(payload(value)?)?
+            if !str.eq(wasi.case(value)?, "json") && !ipc.valid_word(text) || text.len() > 32768 {
+                return Ok(())
+            }
+            encode_text(value, &mut tip)?
+        }
+        if !ipc.matches_word(&seen, word, &PREFIX) { continue }
+        var name: [u8; ..ipc.WORD_BYTES] = []
+        name.extend(word)
+        seen.push(name)
+        if tip.len() > ipc.TIP_BYTES || at + 4 + word.len() + tip.len() > JOB_BYTES.len() { return Ok(()) }
+        at = choice_field(at, word)
+        at = choice_field(at, &tip)
+    }
+    JOB_BYTES[0] = seen.len() as u8
+    OUT.end = start
+    if start + 1 + at <= OUT.data.len() {
+        ipc.put(&mut OUT, ipc.CHOICES)
+        for i in 0..at { ipc.put(&mut OUT, JOB_BYTES[i]) }
+    } else {
+        ipc.put(&mut OUT, ipc.STREAMED_CHOICES)
+        ipc.number(&mut OUT, at as u32)
+        WEB_REPLY = at
     }
     Ok(())
 }
 
-// Only one call runs at a time. Use the same scratch area as job messages
-// for the two web request fields and the eventual response body.
+// Only one call runs at a time. Job messages, web bodies and large
+// completion batches can share the same scratch area and output path.
 static var WEB_HTTP: bool = false
 static var WEB_REPLY: usize = 0
 

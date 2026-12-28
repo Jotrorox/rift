@@ -1,0 +1,54 @@
+// SQL drivers require a connected byte stream. Hand local descriptors to
+// the same nonblocking transport as TCP, without DNS or TCP-only options.
+use fmt
+use hal.host.{Errno, Fd}
+use os.socket.tcp
+use os.sys
+use os.wake
+use platform
+
+// A timed-out readiness wait must dispose of the descriptor as well.
+affine struct PendingSocket { fd: Fd }
+
+fn close(s: PendingSocket) {
+    let PendingSocket { fd } = s
+    let _ = sys.close(fd)
+}
+
+async fn dial(target: &Endpoint, pg: bool) -> Result<tcp.TcpStream, Errno> {
+    if target.host[0] != b'/' {
+        let socket = await tcp.connect_host(&target.host, target.port)?
+        let _ = tcp.set_nodelay(&socket, true)
+        return Ok(socket)
+    }
+    var path: [u8; ..288] = []
+    path.extend(&target.host)
+    if pg {
+        if path[path.len() - 1] != b'/' { path.push(b'/') }
+        path.extend(fmt.text(n = 24, ".s.PGSQL.{}", target.port).bytes())
+    }
+    var sa: [u8; 110] = [0; 110]
+    let length = path.len() + 3
+    if length > sa.len() { return Err(Errno { code: sys.EINVAL }) }
+    for i, c in &path { sa[2 + i] = c }
+    let fd = platform.local_fd(&mut sa, length)?
+    match sys.connect(&fd, &sa[0..length]) {
+        Ok(_) => return Ok(tcp.of_fd(fd)),
+        Err(e) => if e.code != sys.EINPROGRESS && e.code != sys.EINTR {
+            let _ = sys.close(fd)
+            return Err(e)
+        },
+    }
+    let pending = PendingSocket { fd: fd }
+    if let Err(e) = await wake.ready(&pending.fd, wake.Interest.Write) {
+        close(pending)
+        return Err(e)
+    }
+    let PendingSocket { fd: connected } = pending
+    let error = sys.socket_error(&connected)
+    if error != 0 {
+        let _ = sys.close(connected)
+        return Err(Errno { code: error })
+    }
+    Ok(tcp.of_fd(connected))
+}

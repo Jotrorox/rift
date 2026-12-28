@@ -19,7 +19,7 @@ const CHANGE: usize = VALUE + 69
 const ASSIGN: u8 = 1
 const ACCESS: u8 = 2
 const ADMISSION: u8 = 3
-const VERSION: [u8] = "RCSB"
+const VERSION: [u8] = "RCSC"
 static var COMPACT_NOW: bool = false
 static var LEGACY_ADMISSION: u64 = 0
 struct Entry { key: [u8; ..64], value: [u8; ..VALUE] }
@@ -37,6 +37,11 @@ static var APPLIED: u64 = 0
 static var COMPACTED: u64 = 0
 
 pub fn get(key: &[u8]) -> Option<&[u8]> {
+    if DIVERGED != 0 { return None }
+    committed_value(key)
+}
+
+fn committed_value(key: &[u8]) -> Option<&[u8]> {
     for i in 0..IMAGE.entries.len() {
         if equal_bytes(&IMAGE.entries[i].key, key) { return Some(&IMAGE.entries[i].value) }
     }
@@ -193,7 +198,13 @@ fn apply_change(data: &[u8], index: u64) -> Result<(), bytes.Error> {
         }
         ACCESS => return apply_permission(&mut r),
         DEPLOY => return apply_deployment(r.rest(), index),
+        QUEUE_LAYOUT => return apply_layout(&mut r, index),
         NETWORK_LIMITS => return apply_limits(r.rest(), index),
+        ENABLE_FEATURES => {
+            let tracking = feature(QUEUE_FEATURE)
+            apply_features(&mut r)?
+            if LIVE.queues && !tracking && feature(QUEUE_FEATURE) { start_tracking(index) }
+        }
         BACKUP_BARRIER => return apply_barrier(r.rest(), index),
         EXPIRE_OWNER => return apply_expiry(&mut r),
         ADMISSION => {
@@ -221,8 +232,11 @@ fn restore_checkpoint(data: &[u8]) -> Result<(), bytes.Error> {
     var r = bytes.reader(data)
     let version = r.read_bytes(4)?
     if equal_bytes(version, &VERSION) {
+        enable_features(r.read_u64be()?)?
         restore_limits(&mut r)?
-    } else if equal_bytes(version, "RCSA") && LIMITS_INDEX == 0 {
+    } else if equal_bytes(version, "RCSB") && ENABLED == 0 {
+        restore_limits(&mut r)?
+    } else if equal_bytes(version, "RCSA") && LIMITS_INDEX == 0 && ENABLED == 0 {
         use_limits(LIVE.anchor)
     } else { return Err(bytes.Error.Tag) }
     restore_membership(&mut r)?
@@ -240,7 +254,7 @@ fn read_payload(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error>
     for _ in 0..keys {
         let key = bus.read_string(r)?
         let value = bus.read_string(r)?
-        if !valid_change(key, value) || value.len() == 0 || get(key).is_some() { return Err(bytes.Error.Tag) }
+        if !valid_change(key, value) || value.len() == 0 || committed_value(key).is_some() { return Err(bytes.Error.Tag) }
         update(key, value)
     }
     if IMAGE.entries.len() != keys { return Err(bytes.Error.Tag) }
@@ -248,6 +262,7 @@ fn read_payload(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error>
     let image = r.read_bytes(size)?
     if !portable && LIVE.permissions { read_permission_prefix(r)? }
     if size != 0 && !restore_permissions(image) { return Err(bytes.Error.Tag) }
+    if !portable && LIVE.queues && feature(QUEUE_FEATURE) { restore_layout(r)? }
     if !portable && coordinated() { restore_admission(r)? }
     if LIVE.configuration { restore_deployment(r)? }
     restore_leases(r)?
@@ -260,7 +275,7 @@ fn read_payload(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error>
 }
 
 fn checkpoint(buf: &mut [u8; >..]) {
-    buf.extend(&VERSION)
+    if ENABLED == 0 { buf.extend("RCSB") } else { buf.extend(&VERSION); put_number(buf, ENABLED) }
     write_limits(buf)
     membership_image(buf)
     write_payload(buf, false)
@@ -287,6 +302,7 @@ fn write_payload(buf: &mut [u8; >..], portable: bool) {
     buf.extend(&size)
     buf.extend(&IMAGE.permissions)
     if !portable && LIVE.permissions { write_permission_prefix(buf) }
+    if !portable && LIVE.queues && feature(QUEUE_FEATURE) { layout_image(buf) }
     if !portable && coordinated() { admission_image(buf) }
     if LIVE.configuration { put_deployment(buf) }
     if portable {

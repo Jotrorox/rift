@@ -46,7 +46,7 @@ class Backend:
         self.session_seconds = session_seconds
         self.status_json = status_json
         self.players, self.settings, self.forwarded, self.handshakes = [], [], [], []
-        self.protocols, self.login_starts = [], []
+        self.protocols, self.login_starts, self.login_intents = [], [], []
         self.refuse = None
         self.bad_profile = None
         self.login_queries = None
@@ -88,12 +88,14 @@ class Backend:
         self.protocols.append(protocol)
         self.handshakes.append(body.read(read_varint(body)))
         body.read(2)
-        if read_varint(body) == 1:
+        intent = read_varint(body)
+        if intent == 1:
             peer.receive()
             status_json = self.status_json if self.status_json is not None else f'{{"description":"{self.name}"}}'
             peer.send(0, string(status_json))
             peer.send(*peer.receive())
             return
+        self.login_intents.append(intent)
         _, body = peer.receive()
         body = io.BytesIO(body)
         name = body.read(read_varint(body)).decode()
@@ -280,6 +282,7 @@ return {{
 
 
 def check_switch(binary):
+    from presentation_gyr import component, plain as plain_text
     lobby, games = Backend("lobby", 256), Backend("games", 64)
     plain = Backend("plain", -1)
     with proxy(binary, configuration(lobby, games, plain)) as (port, _):
@@ -299,13 +302,14 @@ def check_switch(binary):
             player.command("server lobby")
             assert b"already" in player.message()
             player.command("server nowhere")
-            assert all(name in player.message() for name in (b"lobby",))
+            assert b"cannot join" in player.message()
             assert player.where() == "lobby"
             player.close()
         games.refuse = "Full."
         player = Player(port, "Walker", 774)
         player.command("server games")
-        assert b"refused" in player.message()
+        failure = component(io.BytesIO(player.message()), player.protocol)
+        assert plain_text(failure) == "Unable to switch servers: Full.", failure
         games.refuse = None
         for bad, why in ((b"", b"invalid"), (offline("Wrong").bytes + string("Walker") + b"\0", b"identity"),
                          (offline("Walker").bytes + string("Wrong") + b"\0", b"invalid"),
@@ -562,9 +566,9 @@ def rsa_encrypt(public_key, data):
                                "-inkey", str(path)], input=data, capture_output=True, check=True).stdout
 
 
-def online_login(port, name, protocol, spoil=None):
+def online_login(port, name, protocol, spoil=None, *, intent=2):
     """What the encrypted client is told first: (packet ID, body), and the client."""
-    client = Client(port, 2, protocol)
+    client = Client(port, intent, protocol)
     client.send(0, login_start(name, uuid.uuid4(), protocol))
     packet_id, body = client.receive()
     assert packet_id == 1, (packet_id, body)

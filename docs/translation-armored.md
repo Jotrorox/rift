@@ -86,7 +86,9 @@ same tag preserves the original item type when a stand-in is needed.
 Plugins should leave this field intact on a round trip. A saved patch
 is restored only when it parses completely and the item still corresponds
 to the expected old type. For client input, restoring a substituted ID
-also requires the unchanged stack from the same server-issued slot.
+also requires the unchanged server-issued stack. Clicks must match the
+original slot. Creative copies can change slots when Rift can identify
+a single source in the player inventory.
 
 Nested inventories are projected through eight levels, with up to 256
 slots per list. Deeper data remains available for the return trip. A

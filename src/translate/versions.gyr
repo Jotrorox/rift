@@ -1,6 +1,7 @@
 // Protocol numbers of the vanilla releases in tests/servers.json.
 // Distinct releases sharing a protocol use the same path through the proxy.
 use ids
+use fmt
 use str
 
 struct Release { label: &flash [u8], protocol: i32 }
@@ -73,6 +74,17 @@ static RELEASES: [Release; 66] = [
     Release { label: "26.2", protocol: 776 },
     Release { label: "26.3", protocol: 777 },
 ]
+
+// The editor uses the same protocol aliases and translation boundaries
+// as the login path. Include older releases for same-version routing.
+pub fn release_catalog(out: &mut [u8; >..]) {
+    fmt.push(out, "\"range\":[{},{}],\"releases\":[", BOUNDARIES[0], BOUNDARIES[HOPS])
+    for i in 0..RELEASES.len() {
+        if i != 0 { out.push(b',') }
+        fmt.push(out, "[\"{}\",{}]", RELEASES[i].label, RELEASES[i].protocol)
+    }
+    out.push(b']')
+}
 
 // A numeric protocol can cover multiple vanilla releases. Use the
 // first matching release label for protocol-only status displays.

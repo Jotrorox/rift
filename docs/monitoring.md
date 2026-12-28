@@ -85,6 +85,40 @@ separately and retain an instance label.
 | How much data is moving? | `rift_bytes_total` | The `direction` label is `client_to_backend` or `backend_to_client`. |
 | Are hooks failing? | `rift_plugin_callbacks_total`, `rift_plugin_failures_total`, `rift_plugin_calls_total`, `rift_plugin_call_seconds`, `rift_plugin_restarts_total`, `rift_plugin_up` | Use the per-plugin call histogram and restart count to identify a slow or crashing plugin. Check `rift admin plugins` for per-worker counts. |
 
+### Connection and transfer outcomes
+
+The counters `rift_connections_proxy_rejected_total`,
+`rift_connections_capacity_rejected_total`,
+`rift_connections_route_rejected_total` and
+`rift_connections_access_rejected_total` distinguish admission decisions.
+`rift_connections_rate_limited_total` counts new socket throttles and
+`rift_logins_rate_limited_total` counts throttled login attempts.
+`rift_client_bytes_read_total` and `rift_client_bytes_written_total`
+measure the game protocol on the client connection, including status
+and login packets.
+
+The player’s proxy increments `rift_player_transfers_total` when a player
+enters a new world through a command, queue, plugin, operator action or
+recovery. `rift_player_transfer_failures_total` counts failed operator
+requests. A single failure can also increment
+`rift_backend_connect_failures_total`, which counts failed lookups,
+timeouts and refused backend connections. Compare
+`rift_health_check_failures_total` with `rift_health_checks_total` for
+scheduled health probes.
+
+With replicated configuration, each proxy reports its installed revision,
+last reload outcome and shared settings digest. Look for zero on
+`rift_cluster_config_in_sync{peer="…"}` or one on
+`rift_cluster_config_reload_failed{peer="…"}` and
+`rift_cluster_config_shared_mismatch{peer="…"}`. Compare the age of the
+last report in `rift_cluster_config_report_age_seconds` with the peer’s
+connection status. A digest mismatch only applies once both proxies
+are running the same committed revision.
+
+On Linux, `rift_process_resident_memory_bytes` reports the proxy’s resident
+memory from procfs. Check `rift_process_resident_memory_available` first.
+Rift omits the byte count if it cannot read the value.
+
 ### Login latency and timeouts
 
 `rift_login_duration_seconds` measures time from the start of a client session
@@ -118,8 +152,10 @@ sum by (phase) (increase(rift_backend_timeouts_total[10m]))
 
 Use the `backend` label to separate destinations. A TCP health check only
 tests reachability. Enable probes for external backends with the following
-root field. Without probes, health starts and stays true until a different
-service supplies state. After a reload, allow the thresholds to settle.
+root field. Without probes, the status API reports `health_checks_enabled`
+as false and backend `healthy` as `null`. The internal routing flag and
+`rift_backend_healthy` start true until a different service supplies state.
+After a reload, allow the thresholds to settle.
 
 ```lua
 health = {

@@ -37,21 +37,12 @@ fn allowed_grant(actor: &[u8], n: &Node) -> bool {
     // supply missing keys, including all values of a custom multi-value key.
     // Never let the actor's current server replace an explicit destination.
     let active = match active_context(actor) { Some(ctx) => ctx, None => return false }
-    var target = n.ctx
-    var live = str.fields(&active.text)
-    while let Some(pair) = live.next() {
-        let (key, _) = str.split_once(pair, b'=').unwrap()
-        var existing = str.fields(&n.ctx.text)
-        var present = false
-        while let Some(item) = existing.next() {
-            if str.starts_with(item, &pair[0..key.len() + 1]) { present = true; break }
-        }
-        if !present && !add_pair(&mut target, pair) { return false }
-    }
+    var target = builder(TARGET_POOL)
+    if !merge(&mut target, &n.ctx) || !merge(&mut target, &active) { return false }
     let s = current()
     if !compile_subject(s, user(s, actor), now()) { return false }
-    if n.kind == PERM { return winner(s, &n.key, &target).allow }
-    member(s, &n.key, &target)
+    if n.kind == PERM { return winner(s, &blob_text(n.key), &target).allow }
+    member(s, &blob_text(n.key), &target)
 }
 
 fn clear_nodes(s: &mut State, owner: usize, ctx: &Context, all_contexts: bool, kind: u8) -> Edit {
@@ -60,7 +51,7 @@ fn clear_nodes(s: &mut State, owner: usize, ctx: &Context, all_contexts: bool, k
     for i in 0..s.nodes.len() {
         let n = &s.nodes[i]
         let wanted = kind == 255 || n.kind == kind || (kind == META && (n.kind == PREFIX || n.kind == SUFFIX))
-        if n.owner == owner && wanted && (all_contexts || equal(&n.ctx.text, &ctx.text)) {
+        if n.owner == owner && wanted && (all_contexts || same_bytes(n.ctx.data, ctx.data)) {
             if n.source == CONFIG { return Err(Issue.Configured) }
             changed = true
             continue
@@ -70,6 +61,42 @@ fn clear_nodes(s: &mut State, owner: usize, ctx: &Context, all_contexts: bool, k
     }
     while s.nodes.len() > keep { let _ = s.nodes.pop() }
     Ok(changed)
+}
+
+// A synchronous Vault setter needs to win over inherited decorations and
+// replace its previous value in the same revision. Never clear manual slots.
+fn vault_decoration(s: &mut State, node: Node, remove: bool) -> Edit {
+    var n = node
+    var mine = ANY_NODE
+    mine.subject = true
+    mine.owner = n.owner
+    mine.kind = n.kind
+    mine.scoped = true
+    mine.ctx = n.ctx
+    mine.source.extend("plugin:vault")
+    if !remove {
+        let live = current()
+        let owner = if n.owner < GROUPS { n.owner } else { user(live, &s.users[n.owner - GROUPS].uuid) }
+        if !compile_subject(live, owner, now()) { return Err(Issue.Limit) }
+        for i in 0..SCRATCH.entries.len() {
+            let e = &SCRATCH.entries[i]
+            if e.index == NO { continue }
+            let cur = &live.nodes[e.index]
+            if cur.kind != n.kind || matches_node(&mine, cur) { continue }
+            let above = (cur.priority +? 10).unwrap_or(2147483647)
+            if above > n.priority { n.priority = above }
+        }
+        n.source = PLUGIN
+        n.plugin = match save_bytes(PLUGIN_POOL, "vault") { Some(b) => b, None => return Err(Issue.Limit) }
+        let slot = node_index(s, &n)
+        if slot != NO && !matches_node(&mine, &s.nodes[slot]) { return Err(Issue.Exists) }
+        if slot != NO && same_value(&s.nodes[slot], &n) { return Ok(false) }
+    }
+    var delete = UNCHANGED
+    delete.delete = true
+    let changed = bulk_edit(s, "", &mine, &delete)?
+    if remove { return Ok(changed) }
+    save_node(s, n)
 }
 
 fn change_node(s: &mut State, owner: usize, actor: &[u8], a: &Args) -> Edit {
@@ -115,9 +142,17 @@ fn change_node(s: &mut State, owner: usize, actor: &[u8], a: &Args) -> Edit {
     var n = node(owner, kind, STORE)
     if kind == PREFIX || kind == SUFFIX {
         n.priority = match str.parse_i32(arg(a, 4)) { Some(p) => p, None => return Err(Issue.Syntax) }
+        let option: usize = if remove { 5 } else { 6 }
+        if !temporary && is(a, option, "--vault") {
+            if actor.len() != 0 { return Err(Issue.Denied) }
+            if (!remove && !set_text(&mut n, arg(a, 5))) || !context_args(a, option + 1, &mut n.ctx) {
+                return Err(Issue.Syntax)
+            }
+            return vault_decoration(s, n, remove)
+        }
     } else {
         if !key_valid(kind, arg(a, 4)) { return Err(Issue.Syntax) }
-        n.key = lower_text(arg(a, 4))
+        if !set_key(&mut n, arg(a, 4)) { return Err(Issue.Limit) }
     }
     if remove {
         if !context_args(a, 5, &mut n.ctx) { return Err(Issue.Syntax) }
@@ -132,10 +167,9 @@ fn change_node(s: &mut State, owner: usize, actor: &[u8], a: &Args) -> Edit {
         if is(a, 5, "false") || is(a, 5, "true") { n.allow = is(a, 5, "true"); pos = 6 } else if temporary { return Err(Issue.Syntax) }
     } else if kind == PARENT {
         n.allow = !is(a, 3, "deny")
-        if group(s, &n.key) == NO { return Err(Issue.Group) }
+        if group(s, &blob_text(n.key)) == NO { return Err(Issue.Group) }
     } else {
-        if a.spans.len() < 6 || arg(a, 5).len() > MAX_TEXT { return Err(Issue.Syntax) }
-        n.text.extend(arg(a, 5))
+        if a.spans.len() < 6 || !set_text(&mut n, arg(a, 5)) { return Err(Issue.Syntax) }
         pos = 6
     }
     if temporary {
@@ -159,7 +193,8 @@ fn edit_group(s: &mut State, a: &Args) -> Edit {
         if a.spans.len() > 3 {
             s.groups[g].weight = match str.parse_i32(arg(a, 3)) { Some(n) => n, None => return Err(Issue.Syntax) }
         }
-        s.groups[g].display = match join_args(a, 4) { Some(d) => d, None => return Err(Issue.Syntax) }
+        let display = match join_args(a, 4) { Some(d) => d, None => return Err(Issue.Syntax) }
+        if !set_display(s, g, &display) { return Err(Issue.Limit) }
         return Ok(true)
     }
     if i == NO { return Err(Issue.Missing) }
@@ -174,8 +209,8 @@ fn edit_group(s: &mut State, a: &Args) -> Edit {
         s.groups[i].source = STORE
     } else if is(a, 2, "setdisplayname") {
         let display = match join_args(a, 3) { Some(n) => n, None => return Err(Issue.Syntax) }
-        if equal(&s.groups[i].display, &display) { return Ok(false) }
-        s.groups[i].display = display
+        if equal(&blob_text(s.groups[i].display), &display) { return Ok(false) }
+        if !set_display(s, i, &display) { return Err(Issue.Limit) }
         s.groups[i].source = STORE
     } else { return Err(Issue.Syntax) }
     Ok(true)
@@ -193,7 +228,7 @@ fn edit_track(s: &mut State, a: &Args) -> Edit {
             if !unique_group(&t, arg(a, i)) || group(s, arg(a, i)) == NO { return Err(Issue.Group) }
             t.groups.push(normalized(arg(a, i)))
         }
-        s.tracks.push(t)
+        append_track(s, t)
         return Ok(true)
     }
     if pos == NO { return Err(Issue.Missing) }
@@ -245,7 +280,7 @@ fn move_on_track(s: &mut State, owner: usize, actor: &[u8], name: &[u8], ctx: Co
     for i in 0..t.groups.len() {
         if equal(&t.groups[i], "default") { default_at = i; continue }
         var n = node(owner, PARENT, STORE)
-        n.key.extend(&t.groups[i])
+        if !set_key(&mut n, &t.groups[i]) { return Err(Issue.Limit) }
         n.ctx = ctx
         let j = node_index(s, &n)
         if j == NO || !s.nodes[j].allow || (s.nodes[j].exp != 0 && s.nodes[j].exp <= at) { continue }
@@ -267,9 +302,9 @@ fn move_on_track(s: &mut State, owner: usize, actor: &[u8], name: &[u8], ctx: Co
         index -= 1
     }
     var target = node(owner, PARENT, STORE)
-    target.key.extend(&t.groups[index])
+    if !set_key(&mut target, &t.groups[index]) { return Err(Issue.Limit) }
     target.ctx = ctx
-    if group(s, &target.key) == NO { return Err(Issue.Group) }
+    if group(s, &t.groups[index]) == NO { return Err(Issue.Group) }
     if !allowed_grant(actor, &target) { return Err(Issue.Denied) }
     if old != NO {
         if s.nodes[old].source == CONFIG { return Err(Issue.Configured) }

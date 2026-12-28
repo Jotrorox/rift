@@ -89,7 +89,7 @@ or use the guides included with every archive.
 | Route traffic and change servers | [Lua configuration](docs/lua.md), [queues](docs/queues.md), [switching](docs/network-protocol.md), [BungeeCord messaging](docs/bungeecord.md) |
 | Admit public traffic | [Authentication](docs/authentication.md), [hardening](docs/hardening.md), [deployment](docs/deployment.md) |
 | Operate the proxy | [Admin CLI](docs/admin.md), [dashboard and HTTP API](docs/http.md), [monitoring](docs/monitoring.md), [operations](docs/operations.md) |
-| Run game processes | [Managed servers](docs/managed-servers.md), [Git templates and game downloads](docs/templates.md), [distributed service groups](docs/managed-peers.md) |
+| Run game processes | [Managed servers](docs/managed-servers.md), [console and logs](docs/http.md#managed-server-console), [Git templates and game downloads](docs/templates.md), [distributed service groups](docs/managed-peers.md), [game-only hosts](docs/nodes.md) |
 | Keep state and recover worlds | [Shared state](docs/shared-data.md), [SQL storage and standby](docs/database.md), [live snapshots](docs/backups.md), [S3](docs/backups.md#mirror-snapshots-to-s3) |
 | Coordinate multiple proxies | [Messaging and replicated streams](docs/messaging.md), [membership and recovery](docs/clustering.md), [shared configuration](docs/cluster-configuration.md) |
 | Extend a network | [Lua services, jobs and leases](docs/host-services.md), [LuaJIT workers](docs/plugins-lua.md), [remote policy decisions](docs/remote-decisions.md), [C, Go and Rust plugin SDKs](docs/plugins.md#guest-sdks), [WIT interface](wit/rift-plugin.wit) |

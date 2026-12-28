@@ -147,9 +147,16 @@ fn preserve_projection(t: &State, r: &mut Reader, index: usize) -> bool {
 
 fn observe_item(t: &mut State, r: &mut Reader, window: i32, index: usize) {
     let save = window >= 0 && window < 254 && index < 256
+    let player = window == 0 && index < PLAYER_SLOTS && r.source > r.target
     if save { standin_forget(t, window, index) }
     let name = standin_name(r)
-    if name.len() == 0 && (!save || !preserve_projection(t, r, index)) { inventory_item(r); return }
+    if name.len() == 0 && (!save || !preserve_projection(t, r, index)) {
+        if player { flush_to(r, r.at) }
+        let start = r.out.len()
+        inventory_item(r)
+        if player { record_view(t, r, index, start) }
+        return
+    }
 
     // Some converters edit equal-width fields in place. Save the original
     // bytes before such edits, limited to what a record can retain.
@@ -170,11 +177,12 @@ fn observe_item(t: &mut State, r: &mut Reader, window: i32, index: usize) {
     if visible.len() > link.MAX_PACKET || r.out.len() > link.MAX_PACKET - visible.len() { r.bad = true; return }
     r.out.extend(&visible)
     let size = r.at - start
-    if !save || size > source.len() || visible.len() > 65535 { return }
+    if !save || visible.len() > 65535 { return }
     var original: [u8; >..] = []
     var expected: [u8; >..] = []
-    if standin_wire(&mut source[0..size], r.source, r.target, &mut original) &&
-        standin_wire(&mut visible, r.target, r.source, &mut expected) {
+    if !standin_wire(&mut visible, r.target, r.source, &mut expected) { return }
+    if player { t.player_views[index] = creative_key(&expected) }
+    if size <= source.len() && standin_wire(&mut source[0..size], r.source, r.target, &mut original) {
         standin_save(t, window, index, &expected, &original)
     }
 }

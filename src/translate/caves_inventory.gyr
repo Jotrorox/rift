@@ -27,6 +27,7 @@ fn caves_find_record(t: &State, window: u8, slot: usize) -> usize {
 }
 
 fn caves_clear_window(t: &mut State, window: u8) {
+    forget_view(t, window as i32, ALL_SLOTS)
     var pos: usize = 0
     while pos < t.saved.len() {
         if t.saved[pos] == window { caves_drop_record(t, pos) } else { pos += caves_record_size(t, pos) }
@@ -34,6 +35,7 @@ fn caves_clear_window(t: &mut State, window: u8) {
 }
 
 fn caves_forget_slot(t: &mut State, window: u8, index: usize) {
+    forget_view(t, window as i32, index)
     let pos = caves_find_record(t, window, index)
     if pos < t.saved.len() { caves_drop_record(t, pos) }
 }
@@ -44,6 +46,7 @@ fn caves_observe_slot(t: &mut State, r: &mut Reader, window: u8, index: usize) {
     flush_to(r, r.at)
     let start = r.out.len()
     let record = caves_stack(r, 0)
+    if window == 0 && index < PLAYER_SLOTS { record_view(t, r, index, start) }
     if record == 0 || r.bad { return }
     flush_to(r, r.at)
     note_standin(t, index)
@@ -70,6 +73,7 @@ fn caves_plain_tag(raw: &[u8], label: &[u8]) -> bool {
 }
 
 fn caves_pick_slot(t: &mut State, r: &mut Reader, window: u8, index: usize, allow: bool) {
+    forget_view(t, window as i32, index)
     let pos = caves_find_record(t, window, index)
     if pos == t.saved.len() { slot(r); return }
     let record = (t.saved[pos + 2] as i32 << 8) | t.saved[pos + 3] as i32
@@ -142,7 +146,7 @@ fn caves_creative(t: &mut State, r: &mut Reader) {
     let index = int16(r) as usize
     // Creative updates always address the player inventory, even with
     // another menu open. A menu snapshot cannot authorize such a write.
-    caves_pick_slot(t, r, 0, index, index < 46)
+    creative_stack(t, r, index)
     var pos: usize = 0
     while pos < t.saved.len() {
         if t.saved[pos] != 0 { caves_drop_record(t, pos) } else { pos += caves_record_size(t, pos) }

@@ -1,0 +1,250 @@
+// A committed mark identifies one exact state-machine prefix. Capture
+// that prefix on every live replica, then compare against a second entry
+// containing the leader's digest. The digest covers the same durable
+// bytes as a checkpoint, plus both voter sets. Local clocks and network
+// observations are deliberately absent.
+use bus
+use bytes
+use crypto.sha256
+use fmt
+use logger
+use os.clock
+use quic
+use quic.peers
+use raft
+
+const INTEGRITY: u8 = 32
+const REPAIR_RPC: u8 = 26
+const CHECK_ENTRIES: u64 = 10000
+const CHECK_US: u64 = 60000000
+const MARK: u8 = 1
+const COMPARE: u8 = 2
+const REPAIR_BARRIER: u8 = 3
+struct Checksum {
+    index: u64, term: u64, hashing: bool, submitted: bool, complete: bool,
+    digest: [u8; 32],
+}
+const NO_CHECK: Checksum = Checksum {
+    index: 0, term: 0, hashing: false, submitted: false, complete: false, digest: [0; 32],
+}
+static var CHECK: Checksum = NO_CHECK
+static var VERIFIED_AT: u64 = 0
+static var CHECK_REQUEST: u64 = 0
+static var MARK_TERM: u64 = 0
+static var MARK_INDEX: u64 = 0
+static var NEXT_CHECK: u64 = 0
+static var CHECK_BASE: u64 = 0
+static var DIVERGED: u64 = 0
+static var REPAIR_FLOOR: u64 = 0
+static var REPAIR_AFTER: u64 = 0
+static var REPAIR_FROM: [u64; bus.PEERS] = [0; bus.PEERS]
+static var FAULTS: u64 = 0
+static var REPAIRS: u64 = 0
+
+fn checking() -> bool {
+    CHECK_REQUEST == TERM && TERM != 0 || MARK_TERM == TERM && MARK_INDEX > APPLIED ||
+        CHECK.index != 0 && CHECK.term == TERM && !CHECK.complete
+}
+
+fn can_check() -> bool {
+    feature(INTEGRITY_FEATURE) && active_leader() && (!coordinated() || LIMITS_INDEX != 0) &&
+        (!LIVE.configuration || REVISION != 0)
+}
+
+fn request_check() -> bool {
+    if !can_check() || checking() || changing_membership() { return false }
+    CHECK_REQUEST = TERM
+    true
+}
+
+fn integrity_json(out: &mut [u8; >..]) {
+    fmt.push(out, ",\"checking\":{},\"verified_index\":{},\"diverged_at\":{},\"repairs\":{}",
+        checking(), VERIFIED_AT, DIVERGED, REPAIRS)
+}
+
+// Borrow the compactor's single image buffer. An interrupted older
+// capture is disposable until published. Retain the dirty-log counters:
+// this image is for comparison and must never be published on mismatch.
+fn mark_state(work: &mut Compaction, index: u64, term: u64) {
+    if work.index != 0 { COMPACT_NOW = true }
+    clear_compaction(work)
+    CHECK = NO_CHECK
+    CHECK.index = index
+    CHECK.term = term
+    CHECK.hashing = true
+    let dirty = SHARED_LOG_BYTES
+    let stream_bytes = STREAM_LOG_BYTES
+    let threshold = STREAM_COMPACT_AT
+    if !capture_checkpoint(&mut work.image, &mut work.refs) { fatal("cannot capture verification payloads") }
+    SHARED_LOG_BYTES = dirty
+    STREAM_LOG_BYTES = stream_bytes
+    STREAM_COMPACT_AT = threshold
+    if work.image.len() > MAX_IMAGE { fatal("state image exceeds verification limit") }
+    work.descriptor.extend("RIFT-CHECK-1")
+    put_number(&mut work.descriptor, index)
+    work.descriptor.extend(&raft.encode_members(VOTERS))
+    work.descriptor.extend(&raft.encode_members(LEAVING))
+    put_number(&mut work.descriptor, work.image.len() as u64)
+}
+
+// Hash a bounded piece between Raft heartbeats even for multi-GiB
+// snapshots. A large image never needs a second complete allocation.
+fn hash_step(work: &mut Compaction, offline: bool = false) {
+    // The metadata already commits to these exact hashes. Verify the
+    // immutable files too, one per turn, so local damage triggers repair
+    // even when the in-memory manifest still agrees with the leader.
+    if work.refs.len() != 0 {
+        let at = work.next
+        work.next += REFERENCE
+        if !payload_valid(payload_root(), &work.refs[at..work.next]) {
+            if offline || LEADER == LIVE.id && CHECK.term == TERM { fatal("corrupt verification payload") }
+            work.descriptor.extend("damaged payload")
+        }
+        // A run of equal references names just one immutable file.
+        let stop = (work.next + 128 * REFERENCE).min(work.refs.len())
+        while work.next < stop && equal_bytes(&work.refs[at..at + REFERENCE], &work.refs[work.next..work.next + REFERENCE]) {
+            work.next += REFERENCE
+        }
+        if work.next == work.refs.len() { work.next = 0; work.refs.clear() }
+        return
+    }
+    let end = (work.next + BLOCK).min(work.image.len())
+    work.descriptor.extend(&sha256.digest_of(&work.image[work.next..end]))
+    work.next = end
+    if end < work.image.len() { return }
+    CHECK.digest = sha256.digest_of(&work.descriptor)
+    CHECK.hashing = false
+    clear_compaction(work)
+}
+
+fn apply_integrity(work: &mut Compaction, data: &[u8], index: u64, term: u64, offline: bool) -> bool {
+    if !feature(INTEGRITY_FEATURE) || data.len() < 2 { fatal("invalid verification entry") }
+    if data[1] == MARK && data.len() == 2 {
+        mark_state(work, index, term)
+        if offline { while CHECK.hashing { hash_step(work, true) } }
+        return true
+    }
+    if data[1] == REPAIR_BARRIER && data.len() == 2 { return true }
+    if data[1] != COMPARE || data.len() != 42 { fatal("invalid checksum entry") }
+    let at = bytes.get_u64be(data, 2)
+    if at == 0 || at >= index { fatal("invalid verification index") }
+    // A snapshot installed after the mark already came from the leader.
+    // It may be the first image received by a newly admitted learner.
+    if at <= COMPACTED { return true }
+    if CHECK.index != at || CHECK.term != term || CHECK.complete { fatal("missing verification mark") }
+    if CHECK.hashing { return false }
+    CHECK.complete = true
+    if equal_bytes(&CHECK.digest, &data[10..42]) {
+        VERIFIED_AT = at
+        // Checking a multi-GiB stream can outlast the normal interval.
+        // Schedule from completion so compaction gets a chance to run.
+        if !offline && LEADER == LIVE.id && term == TERM {
+            NEXT_CHECK = clock.monotonic_us() + CHECK_US
+            CHECK_BASE = index
+        }
+    } else {
+        if offline { fatal("cannot recover a divergent replica") }
+        DIVERGED = at
+        FAULTS += 1
+        logger.error(fmt.text(n = 144, "cluster checksum mismatch at {}, waiting for a replacement snapshot", at).bytes())
+    }
+    true
+}
+
+fn installed_snapshot(index: u64) {
+    CHECK = NO_CHECK
+    if DIVERGED == 0 { return }
+    if index <= REPAIR_FLOOR { fatal("repair snapshot did not advance the committed prefix") }
+    REPAIRS += 1
+    DIVERGED = 0
+    REPAIR_FLOOR = 0
+    REPAIR_AFTER = 0
+    logger.info(fmt.text(n = 96, "cluster replica repaired at index {}", index).bytes())
+}
+
+fn submit_integrity(node: &mut raft.Node) {
+    if !feature(INTEGRITY_FEATURE) || !active_leader() || TERM != raft.term(node) ||
+        raft.leader(node) != LIVE.id || EDIT.term != 0 { return }
+    // Finish the active comparison first. Compaction is intentionally
+    // held until its result, even if a lagging peer has requested repair.
+    if CHECK.index != 0 && CHECK.term == TERM && !CHECK.complete {
+        if CHECK.hashing || CHECK.submitted { return }
+        var verify: [u8; 42] = [0; 42]
+        verify[0] = INTEGRITY
+        verify[1] = COMPARE
+        bytes.set_u64be(&mut verify, 2, CHECK.index)
+        for i in 0..32 { verify[10 + i] = CHECK.digest[i] }
+        CHECK.submitted = submit_log(node, &verify).is_ok()
+        return
+    }
+    // A snapshot at or below the follower's commit index is a duplicate
+    // under Raft. Ensure a fresh prefix exists even on an idle network.
+    for i in 0..LIVE.members.len() {
+        let floor = REPAIR_FROM[i]
+        if floor == 0 || floor < COMPACTED || !allocated(LIVE.members[i].id) { continue }
+        if APPLIED > floor { COMPACT_NOW = true } else if raft.last_index(node) <= floor {
+            let barrier: [u8; 2] = [INTEGRITY, REPAIR_BARRIER]
+            let _ = submit_log(node, &barrier)
+        }
+        return
+    }
+    if !can_check() || MARK_TERM == TERM && MARK_INDEX > APPLIED { return }
+    let now = clock.monotonic_us()
+    if NEXT_CHECK == 0 { NEXT_CHECK = now + CHECK_US; CHECK_BASE = APPLIED }
+    if CHECK_REQUEST != TERM && now < NEXT_CHECK && APPLIED - CHECK_BASE < CHECK_ENTRIES { return }
+    let mark: [u8; 2] = [INTEGRITY, MARK]
+    if let Ok(index) = submit_log(node, &mark) {
+        MARK_INDEX = index
+        MARK_TERM = TERM
+        CHECK_REQUEST = 0
+        CHECK_BASE = APPLIED
+        NEXT_CHECK = now + CHECK_US
+    }
+}
+
+async fn ask_repair(peer: usize, route: &mut peers.Route) -> bool {
+    if DIVERGED == 0 || LIVE.members[peer].id != LEADER || REPAIR_FLOOR == 0 ||
+        clock.monotonic_us() < REPAIR_AFTER { return true }
+    REPAIR_AFTER = clock.monotonic_us() + 500000
+    let kind = peers.Kind { code: REPAIR_RPC, class: peers.Class.Control }
+    var request: [u8; 16] = [0; 16]
+    bytes.set_u64be(&mut request, 0, TERM)
+    bytes.set_u64be(&mut request, 8, REPAIR_FLOOR)
+    var ack: [u8; 2] = [0; 2]
+    (await peers.call(route, kind, &request, &mut ack, RPC_TIMEOUT)).unwrap_or(0) == ack.len()
+}
+
+async fn receive_repair(peer: usize, s: &mut quic.Stream, data: &[u8]) -> bool {
+    if data.len() != 16 || !feature(INTEGRITY_FEATURE) { return false }
+    let floor = bytes.get_u64be(data, 8)
+    var reply: [u8; 1] = [0; 1]
+    if active_leader() && bytes.get_u64be(data, 0) == TERM && allocated(LIVE.members[peer].id) &&
+        floor != 0 && floor <= APPLIED {
+        REPAIR_FROM[peer] = REPAIR_FROM[peer].max(floor)
+        reply[0] = 1
+    }
+    (await peers.respond(s, peers.OK, &reply, RPC_TIMEOUT)).is_ok()
+}
+
+// The follower's log can be fully matched even when its application
+// state is wrong. Send an ordinary Raft snapshot without rewinding a
+// match or truncating a committed log. Until then continue replicating
+// entries (the voter may be needed for quorum), holding back only the
+// commit notification so the snapshot strictly advances its prefix.
+fn next_request(node: &mut raft.Node, peer: usize, id: usize) -> Option<raft.Request> {
+    let floor = REPAIR_FROM[peer]
+    if floor != 0 && raft.role(node) == raft.Role.Leader {
+        if let Some(image) = raft.snapshot(node) {
+            if image.index > floor {
+                return Some(raft.Request {
+                    sender: LIVE.id, target: id, kind: raft.Kind.Snapshot, term: raft.term(node),
+                    index: image.index, log_term: image.term, commit: image.index, entry_term: 0,
+                    voters: image.config.voters, outgoing: image.config.outgoing, data: image.data,
+                })
+            }
+        }
+    }
+    var frame = match raft.poll_peer(node, id) { Some(r) => r, None => return None }
+    if floor != 0 && frame.kind != raft.Kind.Vote { frame.commit = frame.commit.min(floor) }
+    Some(frame)
+}

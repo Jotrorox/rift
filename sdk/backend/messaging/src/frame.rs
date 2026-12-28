@@ -14,7 +14,9 @@ use crate::{MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, Message, Result};
 /// Longest encoded string, including tokens.
 pub const MAX_STRING: usize = 4096;
 /// Most deliveries one CONSUMER_FETCH may return.
-pub const MAX_FETCH: usize = 64;
+pub const MAX_FETCH: usize = 256;
+/// Maximum acknowledgements a single consumer can have outstanding.
+pub const MAX_ACK_PENDING: usize = 65_536;
 
 pub const AUTH: u8 = 1;
 pub const OK: u8 = 2;

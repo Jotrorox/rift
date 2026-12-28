@@ -1,11 +1,26 @@
 // Read-only management views share the production compiler and resolver.
 // A node id is stable across reloads, edits to other slots and reindexing.
 use config
+use crypto.sha256
 use fmt
 use players
 use str
 
 fn slot_id(n: &Node, out: &mut [u8; >..]) {
+    // Preserve short readable IDs. A long context must still fit in a URL
+    // after percent encoding. No node kind starts with "sha256:".
+    var raw: [u8; >..] = []
+    describe_slot(n, &mut raw)
+    if raw.len() <= 512 { out.extend(&raw); return }
+    out.extend("sha256:")
+    let digits = "0123456789abcdef"
+    for b in sha256.digest_of(&raw) {
+        out.push(digits[(b >> 4) as usize])
+        out.push(digits[(b & 15) as usize])
+    }
+}
+
+fn describe_slot(n: &Node, out: &mut [u8; >..]) {
     out.extend(kind_name(n.kind))
     out.push(b':')
     for c in storage_key(n) {
@@ -13,8 +28,10 @@ fn slot_id(n: &Node, out: &mut [u8; >..]) {
     }
     if n.ctx.count != 0 {
         out.push(b'@')
-        for c in n.ctx.text {
-            if c == b' ' { out.push(b';') } else if c == b'%' { out.extend("%25") } else if c == b';' { out.extend("%3B") } else { out.push(c) }
+        var text: [u8; >..] = []
+        load_bytes(n.ctx.data, &mut text)
+        for c in text {
+            if c == 10 { out.push(b';') } else if c == b'%' { out.extend("%25") } else if c == b';' { out.extend("%3B") } else { out.push(c) }
         }
     }
 }
@@ -77,7 +94,7 @@ fn positive_parent(s: &State, owner: usize, key: &[u8]) -> bool {
     var cursor = first(owner)
     while cursor != 0 {
         let n = &s.nodes[cursor - 1]
-        if n.kind == PARENT && n.allow && equal(&n.key, key) { return true }
+        if n.kind == PARENT && n.allow && equal(&blob_text(n.key), key) { return true }
         cursor = NEXT[cursor - 1] as usize
     }
     false
@@ -133,7 +150,7 @@ fn list_users(s: &State, o: &Options, out: &mut [u8; >..]) {
             if n.kind != PARENT || n.ctx.count != 0 || !n.allow { continue }
             if comma { out.push(b',') }
             comma = true
-            quote(out, &n.key)
+            quote(out, &blob_text(n.key))
         }
         out.extend("]}")
     }
@@ -162,10 +179,26 @@ fn group_label(g: &Group, out: &mut [u8; >..]) {
     out.extend("{\"name\":")
     quote(out, &g.name)
     fmt.push(out, ",\"weight\":{},\"display_name\":", g.weight)
-    if g.display.len() == 0 { out.extend("null") } else { quote(out, &g.display) }
+    if g.display.size == 0 { out.extend("null") } else { quote(out, &blob_text(g.display)) }
 }
 
+struct TrackLink { track: usize, next: usize }
+
 fn list_groups(s: &State, out: &mut [u8; >..]) {
+    // Invert the directory once, preserving track order. Scanning every
+    // track once per group would do billions of string comparisons.
+    var heads: [usize; >..] = []
+    var links: [TrackLink; >..] = []
+    for _ in 0..s.groups.len() { heads.push(0) }
+    for i in (0..s.tracks.len()).rev() {
+        let t = &s.tracks[i]
+        for j in 0..t.groups.len() {
+            let g = group(s, &t.groups[j])
+            if g == NO { continue }
+            links.push(TrackLink { track: i, next: heads[g] })
+            heads[g] = links.len()
+        }
+    }
     fmt.push(out, "{{\"revision\":{},\"groups\":[", s.revision)
     for i in 0..s.groups.len() {
         if i > 0 { out.push(b',') }
@@ -184,8 +217,15 @@ fn list_groups(s: &State, out: &mut [u8; >..]) {
             write_node(n, out)
         }
         fmt.push(out, "],\"nodes\":{}", count)
-        member_tracks(s, i, out)
-        out.push(b'}')
+        out.extend(",\"tracks\":[")
+        var link = heads[i]
+        while link != 0 {
+            let item = &links[link - 1]
+            quote(out, &s.tracks[item.track].name)
+            link = item.next
+            if link != 0 { out.push(b',') }
+        }
+        out.extend("]}")
     }
     out.extend("]}")
 }
@@ -210,12 +250,13 @@ fn track_resource(s: &State, name: &[u8], out: &mut [u8; >..]) -> u16 {
 }
 
 fn compiled_view(s: &State, name: &[u8], query: &[u8], out: &mut [u8; >..]) -> u16 {
-    var ctx = GLOBAL
+    var ctx = builder(ACTIVE_POOL)
     if query.len() == 0 {
         ctx = match active_context(name) { Some(c) => c, None => return 400 }
     } else if !query_context(query, &mut ctx) { return 400 }
     var subject: [u8; >..] = []
-    if !compiled(name, &mut subject) { return 404 }
+    if user(s, name) == NO && uuid(name).is_none() { return 404 }
+    if !compiled(name, &mut subject) { return 409 }
     out.extend("{\"subject\":")
     out.extend(&subject)
     out.extend(",\"ranks\":{\"0\":\"user\"")

@@ -1,0 +1,63 @@
+// Confirm a transfer only once the destination has delivered a usable world.
+// Peer mailboxes must stay nonblocking while the backend and client negotiate.
+use bytes
+use cluster
+use config
+use control
+use managed
+use network
+use players
+use stats
+use str
+
+fn post_transfer(peer: usize, slot: usize, source: &[u8], to: usize, name: &[u8], key: [u8; 16]) -> bool {
+    if slot >= players.limit() || !players.SLOTS[slot].joined { return false }
+    let at = players.SLOTS[slot].backend
+    if !str.eq(source, server_name(at)) || !cluster.access_ready() || !network.allowed(slot, to) { return false }
+    players.confirm_move(slot, to, name, players.TransferReply { peer: peer, key: key, source: at })
+}
+
+pub fn request_transfer(row: &Online, to: usize, requested: &[u8], receipt: usize) -> bool {
+    if !awaiting_delivery(receipt) || to >= config.NBACKENDS || !control.available(to) { return false }
+    let name = managed.route_name(to, requested)
+    let key = transfer_address(receipt, row.peer)
+    if row.peer == LOCAL { return post_transfer(LOCAL, row.index, &row.backend, to, &name, key) }
+    var data: [u8; >..] = []
+    data.extend(&key)
+    put_string(&mut data, &row.backend)
+    put_string(&mut data, &name)
+    cluster.action_at(row.index, "player.transfer", &data, receipt)
+}
+
+pub fn receive_transfer(peer: usize, slot: usize, body: &[u8]) -> Result<bool, bytes.Error> {
+    var r = bytes.reader(body)
+    let ticket = r.read_bytes(16)?
+    let source = read_string(&mut r)?
+    let name = read_string(&mut r)?
+    if !r.is_done() || source.len() > 32 || name.len() > 32 { return Err(bytes.Error.Length) }
+    var key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = ticket[i] }
+    let to = match managed.destination(name) { Some(i) => i, None => return Ok(false) }
+    Ok(post_transfer(peer, slot, source, to, name, key))
+}
+
+pub fn transfer_done(reply: players.TransferReply, success: bool) {
+    if !success { stats.TRANSFER_FAILURES += 1 }
+    let data: [u8; 1] = [if success { 1 } else { 0 }]
+    if reply.peer == LOCAL {
+        let _ = transfer_result(LOCAL, &reply.key, &data)
+    } else {
+        let _ = send_action(reply.peer, "player.result", &reply.key, &data)
+    }
+}
+
+pub fn transfer_result(peer: usize, ticket: &[u8], data: &[u8]) -> bool {
+    if ticket.len() != 16 || data.len() != 1 || data[0] > 1 { return false }
+    for i in 0..WAITERS {
+        let w = &WAITING[i]
+        if TRANSFER_PEER[i] != peer || !awaiting_delivery(w.leader) || !str.eq(ticket, &w.key) { continue }
+        complete_receipt(w.leader, if data[0] == 1 { Acknowledgement.Accepted } else { Acknowledgement.Failed })
+        return true
+    }
+    false
+}

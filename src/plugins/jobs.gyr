@@ -73,9 +73,9 @@ fn handle_reply(i: usize, handle: u64, reason: &[u8]) -> bool {
 
 // Job records use a u32 length in the ordinary frame followed by exactly
 // that many bytes on the same pipe, all under the original call deadline.
-async fn read_payload(capture: &mut file.File, payload: &mut mem.Buffer<u8>, size: usize) -> bool {
+async fn read_payload(capture: &mut file.File, payload: &mut mem.Buffer<u8>, size: usize, limit: usize = ipc.JOB_LIMIT) -> bool {
     mem.clear(payload)
-    if size > ipc.JOB_LIMIT || mem.try_extend_zeroed(payload, size).is_err() { return false }
+    if size > limit || mem.try_extend_zeroed(payload, size).is_err() { return false }
     var at: usize = 0
     while at < size {
         match sys_read(file.fd(capture), &mut mem.values_mut(payload)[at..size]) {
@@ -159,15 +159,22 @@ async fn deliver_job(i: usize, feed: &file.File, capture: &mut file.File) -> boo
 async fn job_exchange(n: usize, feed: &file.File, capture: &mut file.File, payload: &mut mem.Buffer<u8>, starting: bool, packet: &mut ipc.Frame) -> bool {
     let i = n % MAX
     var first = true
+    var store_bytes = false
     loop {
-        if !await send(n, feed) || (first && !await send_bytes(feed, mem.values(payload))) ||
+        if !await send(n, feed) || ((first || store_bytes) && !await send_bytes(feed, mem.values(payload))) ||
             !await receive(n, capture, packet) { return fail(i, "background worker pipe closed") }
         first = false
+        store_bytes = false
         let f = packet
         var r = ipc.reader()
         let tag = ipc.byte(f, &mut r)
         if tag == ipc.FAIL { return fail(i, ipc.read(f, &mut r)) }
         if tag == ipc.SERVICE {
+            if f.end > 3 && f.data[3] == ipc.STORE_CALL {
+                if !await store_call(n, f, capture, payload) { return fail(i, "invalid background store request") }
+                store_bytes = mem.len(payload) != 0
+                continue
+            }
             if !await service(n, &mut r, f) { return fail(i, "invalid background service") }
             continue
         }
@@ -189,7 +196,9 @@ async fn cancelled_job(n: usize) {
 
 async fn job_call(n: usize, feed: &file.File, capture: &mut file.File, payload: &mut mem.Buffer<u8>, starting: bool, packet: &mut ipc.Frame) -> bool {
     let i = n % MAX
-    let limit = (budget(i, if starting { INIT } else { WORK }) as u64).ms()
+    let ms = budget(i, if starting { INIT } else { WORK })
+    begin_services(n, ms)
+    let limit = (ms as u64).ms()
     let since = clock.monotonic_us()
     let answer: Option<bool> = select {
         _ = cancelled_job(n) => return false,
@@ -209,10 +218,16 @@ async fn job_call(n: usize, feed: &file.File, capture: &mut file.File, payload: 
 async fn run_jobs(n: usize, child: &mut process.Child, feed: &file.File, capture: &mut file.File, packet: &mut ipc.Frame) -> bool {
     let i = n % MAX
     if !await bridge(n, feed) { return fail(i, "cannot start LuaJIT job worker") }
+    // A worker can start independently during an in-place primary reload.
+    // Bind the header and payload to one committed settings snapshot.
     boot(n)
-    var empty = mem.empty<u8>()
-    let ready = await job_call(n, feed, capture, &mut empty, true, packet)
-    let _ = mem.release(empty)
+    var settings = mem.empty<u8>()
+    if mem.try_extend(&mut settings, &LIVE[i].settings).is_err() {
+        let _ = mem.release(settings)
+        return fail(i, "unable to copy worker settings")
+    }
+    let ready = await job_call(n, feed, capture, &mut settings, true, packet)
+    let _ = mem.release(settings)
     if !ready { return false }
     if stopping(i) || JOB_STATE[n] != JobState.Starting { return true }
     JOB_STATE[n] = JobState.Running

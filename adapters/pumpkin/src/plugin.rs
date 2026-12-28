@@ -599,12 +599,35 @@ struct PermsCommand {
     with_args: bool,
 }
 
+fn command_args(line: &str) -> Vec<String> {
+    // The proxy parses quoted command lines itself. Preserve repeated spaces inside quotes.
+    if line.contains('"') {
+        vec![line.to_owned()]
+    } else {
+        line.split_ascii_whitespace().map(str::to_owned).collect()
+    }
+}
+
+fn reply_component(reply: rift_permissions::wire::CommandArgsReply) -> TextComponent {
+    reply
+        .component
+        .and_then(|json| serde_json::from_value(json).ok())
+        .unwrap_or_else(|| {
+            let text = TextComponent::text(reply.text);
+            if reply.accepted {
+                text
+            } else {
+                text.color_named(NamedColor::Red)
+            }
+        })
+}
+
 impl CommandExecutor for PermsCommand {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let line = if self.with_args {
-            StringArgumentType::get(context, PERMS_ARGS)?.to_owned()
+        let args = if self.with_args {
+            command_args(StringArgumentType::get(context, PERMS_ARGS)?)
         } else {
-            String::new()
+            Vec::new()
         };
         let source = context.source.clone();
         let actor = match &source.output {
@@ -618,11 +641,10 @@ impl CommandExecutor for PermsCommand {
             }
         };
 
-        let request = self.backend.command(actor, line);
+        let client = self.backend.client.clone();
         self.backend.runtime.spawn(async move {
-            let message = match request.await {
-                Ok(reply) if reply.accepted => TextComponent::text(reply.text),
-                Ok(reply) => TextComponent::text(reply.text).color_named(NamedColor::Red),
+            let message = match client.command_args(actor, args).await {
+                Ok(reply) => reply_component(reply),
                 Err(error) => TextComponent::text(format!(
                     "Rift permissions request failed ({error}). Verify the result before retrying."
                 ))
@@ -637,6 +659,29 @@ impl CommandExecutor for PermsCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_arguments_keep_quoted_values_intact() {
+        assert_eq!(
+            command_args("check   Builder fly"),
+            ["check", "Builder", "fly"]
+        );
+        let quoted = r#"user Builder meta set title "First  Last""#;
+        assert_eq!(command_args(quoted), [quoted]);
+    }
+
+    #[test]
+    fn proxy_replies_use_adventure_with_a_plain_fallback() {
+        let mut reply = rift_permissions::wire::CommandArgsReply {
+            revision: 3,
+            accepted: true,
+            text: "Plain".to_owned(),
+            component: Some(serde_json::json!({"text":"Rich","color":"green"})),
+        };
+        assert_eq!(reply_component(reply.clone()).get_text(), "Rich");
+        reply.component = Some(serde_json::json!({"text":"Invalid","color":7}));
+        assert_eq!(reply_component(reply).get_text(), "Plain");
+    }
 
     #[test]
     fn exports_match_pumpkins_loader() {

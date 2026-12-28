@@ -110,8 +110,12 @@ Scope limits the actions in the [command table](#commands-and-permissions).
 - Messages and kicks require the player's current server to be in scope.
   A transfer requires both the current and destination servers in scope.
 - An operator can manage assigned instances with the corresponding grants.
-  Fleet-wide scheduling, host recovery with `restore --node`, broadcasts,
-  shared templates, plugin commands and player history are unavailable.
+  The template list shows only templates used by assigned groups, even
+  when a group has no running games. With `servers` the operator can
+  download or refresh that software. Other groups that share the cache
+  also use the refreshed jar on their next install.
+- Fleet-wide scheduling, host recovery with `restore --node`, broadcasts,
+  template files, Git sync, plugin commands and player history are unavailable.
   The audit view shows only that account's events.
 
 ## Commands and permissions
@@ -145,7 +149,7 @@ additional rules, enforced on both HTTP resources and command entry.
 | `read` or `servers` | `templates` | Show [Git commits, software versions and installer jobs](templates.md) |
 | `maintenance` | `maintenance on`, `maintenance off` | Pause or resume new player logins on this proxy |
 | `drain` | `drain SERVER on`, `drain SERVER off` | Stop or resume new attachments to a backend |
-| `transfer` | `transfer PLAYER SERVER` | Queue a move to an available backend |
+| `transfer` | `transfer PLAYER SERVER` | Wait for the player to enter the destination world |
 | `console` | `message PLAYER TEXT`, `broadcast TEXT`, `kick PLAYER REASON` | Send a message, broadcast across connected peers or disconnect a player |
 | `servers` | `start SERVER`, `stop SERVER`, `restart SERVER` | Control a configured managed process |
 | `servers` | `sync SOURCE`, `download TEMPLATE [refresh]` | Queue a Git sync, cache check or software refresh on this host |
@@ -161,8 +165,8 @@ additional rules, enforced on both HTTP resources and command entry.
 | `backups` | `restore SERVER [s3] [ID] --node DEST`, `restore SERVER [ID] --from-here --node DEST` | [Recover a persistent server onto an eligible peer](backups.md#recover-onto-another-peer) |
 | `backups` | `backup SERVER refresh`, `backup SERVER upload [ID]`, `restore SERVER s3 [ID]` | Refresh the [S3 catalog](backups.md#mirror-snapshots-to-s3), retry an upload or restore a remote snapshot |
 | `files` | [File API](http.md#template-and-server-files) | List, download, upload and delete files under managed servers and template storage |
-| `logs` | `logs SERVER` | Read recent process output |
-| `console` | `console SERVER COMMAND` | Send a single line of up to 511 bytes to a managed server |
+| `logs` | `logs SERVER [CURSOR]` | Read up to 64 KiB of process output from a byte offset or the end of the file |
+| `console` | `console SERVER COMMAND` | Send one nonblank line of up to 4,096 UTF-8 bytes to a running managed server |
 | `perms` | `perms`, `perms listgroups`, `perms COMMAND` | Inspect and edit the permission store with console rights |
 | `perms` | `perms registered`, `perms backends`, `perms sync` | List registered nodes and clients or request a fresh snapshot on connected backends |
 | `perms` | `perms bulk [SUBJECTS] [FILTERS] ACTION [--dry-run]` | Preview or apply a [bulk permission edit](permissions.md#bulk-edits) to `users`, `groups` or `all` |
@@ -183,15 +187,17 @@ The ordinary player commands work across connected cluster peers.
 rule. It includes hidden players on servers in the operator's scope.
 Use the returned `next_offset` to continue a long list. The offset starts
 at zero and counts matching players. A transfer requires access to both
-the current server and destination. Commands for a remote player wait
-up to four seconds for the owning peer to acknowledge the action.
+the current server and destination. Transfers wait up to 35 seconds for
+confirmation. If the result is unknown, check `players` before retrying.
+Other commands for a remote player wait up to four seconds for the owning
+peer to acknowledge the action.
 
 Player targets accept a name, a UUID with or without dashes or a connection ID prefixed with
 `#`. Quote connection IDs in a shell, for example `./rift admin transfer '#4' games`.
 Names take precedence over bare numeric IDs. Messages and kick reasons have a
 2,048-byte limit. Commands fit on one UTF-8 line of at most 8,192 bytes.
 
-A successful player action or managed process command indicates acceptance.
+Successful messages, kicks and managed process commands indicate acceptance.
 Check `players` or `servers` to see the result. Draining lets existing players
 stay connected. To take a managed server down, drain it, wait for players and
 pending reservations to leave, then stop it. After starting it again, verify
@@ -209,7 +215,7 @@ In **Managed servers**, inspect processes, groups and their hosts.
 group and drains occupied instances. Choose **Development** to limit a group
 to developers, then **Go active** to restore normal access and scaling.
 Use **Console** on the owner or an [authorized controller](managed-peers.md#read-logs-and-send-console-commands)
-for game commands and **Follow logs** for recent process output.
+for game commands and [**Follow logs**](#follow-a-managed-server-log) for recent process output.
 The `console` and `logs` grants are independent.
 
 On a controller, open **Host scheduling** with an unscoped `servers` grant.
@@ -231,6 +237,37 @@ Choose **Resume scheduling** when the host can take games again. See
 launch requirements. Use existing destination files only for
 [lost-host recovery](managed-peers.md#recover-a-lost-host) after fencing
 the previous owner.
+
+## Follow a managed server log
+
+Open [**Console**](http.md#managed-server-console) to select a game. If the
+account lacks both `read` and `servers`, type the game's name instead.
+**Follow logs** reads new output from the last byte received and keeps up
+to 128 KiB visible. A new selection starts with the latest 64 KiB of that
+game's current log.
+
+```sh
+rift admin logs lobby
+rift admin logs lobby 0
+rift admin console lobby say Welcome
+```
+
+Omit the cursor to read the tail. Pass `0` to start at the beginning.
+Each response contains `message`, `cursor`, `truncated` and `has_more`.
+Pass the returned cursor to the next read, even when a page ends in the
+middle of a line. If `has_more` is true, the next page is ready. If
+`truncated` is true, the file has shrunk past the requested offset.
+Discard previously displayed output and use the new tail. A missing log
+returns an empty page with cursor zero.
+
+The HTTP API uses the same server scope and operator grants as the CLI.
+`GET /api/servers/lobby/logs?cursor=0` returns the page in `text` along
+with the same cursor fields. Omit the query to tail the file. Offsets count
+raw bytes, including any malformed UTF-8 replaced in the response.
+`POST /api/servers/lobby/console` accepts a JSON object such as
+`{"command":"say Welcome"}`. Commands must fit in 4,096 bytes after decoding
+and cannot contain control characters. A successful response means Rift
+queued the command. Check the log for its effect.
 
 ## Manage game and template files
 
@@ -377,6 +414,9 @@ confirmation before a restore. The `backups` grant controls jobs and catalog
 access. Starting and stopping processes also needs `servers`.
 When S3 mirroring is configured, check both the local and remote catalogs.
 A failed upload leaves the local snapshot available to retry.
+With [S3-only storage](backups.md#keep-snapshots-only-in-s3), `backups` and
+`restore` use the bucket by default. Local staging files are temporary.
+After a failed upload, refresh the catalog and take another backup if necessary.
 
 On a controller, `backups lobby` normally queries the owner. Use
 `backups lobby --from-here` or **Controller copies** → **List copies** to
@@ -445,7 +485,14 @@ With `config` access, open **Definitions** to edit **Service groups**,
 **Templates**, **Server list** or **Tab list**. Select a group or template
 by name or create a new one. The forms cover launch arguments, automatic
 scaling, templates, displayed messages and player visibility.
-**Additional settings** accepts a JSON object for properties outside the form. Use
+For a service group, select a Minecraft release and choose **Accepted clients**.
+The preview shows release names that pass the protocol check, including
+releases that share one protocol. **Choose versions** accepts whole release
+families, individual versions, protocol numbers and ranges. **Follow proxy
+setting** restores the inherited policy. For a template, choose **Server
+software** and a [provider release](templates.md#choose-a-server-jar) separately.
+
+**Additional properties** accepts a JSON object for properties outside the form. Use
 **Validate** to check the candidate, then **Save definition** to apply it.
 **Remove** deletes the selected definition. **Lua source** opens the full
 configuration and its revision history.
@@ -453,6 +500,8 @@ configuration and its revision history.
 For automation, run `rift admin definitions` or request `GET /api/definitions`
 with the same grant. The response includes the four sections as evaluated
 at the last successful load and the 64-character `revision` of the Lua file.
+The read-only `translation` section supplies the effective global settings,
+supported protocol range and release-to-protocol pairs for previews.
 An absent section can be `null`. Reading the definitions does not run Lua
 again.
 
@@ -489,17 +538,44 @@ the [configuration rollback](#edit-or-restore-a-configuration) workflow.
 
 ## Records on disk
 
-Rift uses a private directory beside the configuration. For `rift.lua` the
-directory is `rift.lua.records/`. A running proxy holds an advisory lock
-on `running`. The `deployment` file records settings and endpoint digests
-and a summary of cluster health for [strict checks](install.md#check-a-deployment).
-These records are optional on a read-only host with both operator services
-disabled. On writable hosts Rift also records file reloads while those
-services are off. The lock is released when the process exits.
+By default Rift keeps local history and operator audit events beside the
+configuration, in `rift.lua.records/` for a file named `rift.lua`. A running
+proxy also holds an advisory lock on `running`. The `deployment` file records
+settings and endpoint digests and a summary of cluster health for
+[strict checks](install.md#check-a-deployment). The lock is released when
+the process exits. File reloads enter history even when both operator
+services are off.
 
-Enabling `admin` or `web` requires access to this directory. Keep its contents
-private and include them in your backup policy. It holds up to 64 distinct
-Lua sources named by digest, including the active standalone version.
+To use a read-only configuration mount with persistent history, give this
+instance a private writable directory and set `records_directory` on
+`web` or `admin`. Relative paths resolve beside the main Lua file. Both
+services use the same store. If you set the option twice, the paths must
+agree. Changing the destination requires a restart.
+
+```lua
+web = {
+    listen = "127.0.0.1:8080",
+    token_env = "RIFT_WEB_TOKEN",
+    records_directory = "/var/lib/rift/operator-records",
+},
+```
+
+If the default directory is unavailable because of file permissions or a
+read-only volume, Rift warns at startup and keeps the last 64 distinct
+sources and up to 64 KiB of complete local audit events in memory.
+Set `records_directory = false` to choose this behavior explicitly. Local
+records then disappear on restart and strict checks cannot identify the
+running process through its deployment lock. Replicated audit events and
+deployments remain governed by the cluster's storage policy. A malformed
+store, symlink or inaccessible explicitly configured destination is an
+error. History in another directory does not grant permission to overwrite
+a read-only configuration. Saves, rollback and cluster adoption still need
+a writable source directory. Adoption of an unpublished file requires a
+durable local archive.
+
+Keep disk records private and include them in your backup policy. The store
+holds up to 64 distinct Lua sources named by digest, including the active
+standalone version.
 Rift checks the digest before displaying
 or restoring an archived source. The archive covers the main file only. Keep
 separate backups of plugins, permission data, managed servers and certificates.

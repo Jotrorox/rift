@@ -1,8 +1,22 @@
 use bus
 use component_io as ipc
+use exec.event
 use plugin_frames.tx
 
-const BUS_WAIT_MS: usize = 400
+// Imports execute under the deadline chosen for this specific exchange.
+// Keep each background channel independent of the primary's active hook.
+static var CALL_END: [u32; CHANNELS] = [0; CHANNELS]
+
+fn begin_services(i: usize, ms: u32) {
+    let now = event.now()
+    CALL_END[i] = now +% (ms * 1000)
+    if i < MAX && BOXES[i].active > 0 {
+        let q = &REQUESTS[BOXES[i].active - 1]
+        // A timer or completed job may follow a released mailbox slot.
+        if q.owner == i && q.state == Status.Active && q.caller != 0 &&
+            ((q.deadline -% CALL_END[i]) as i32) < 0 { CALL_END[i] = q.deadline }
+    }
+}
 
 // A component with a restricted import list must not regain player
 // directory or transfer access by addressing a built-in bus service.
@@ -28,17 +42,22 @@ async fn bus_call(i: usize, r: &mut ipc.Reader, frame: &ipc.Frame) -> bool {
     let owner = i % MAX
     let kind = ipc.byte(frame, r)
     if kind != 1 && kind != 2 { return false }
-    let ms = (ipc.read_number(frame, r) as usize).min(BUS_WAIT_MS)
+    let requested = ipc.read_number(frame, r)
     let subject = ipc.read(frame, r)
     let payload = ipc.read(frame, r)
     if !ipc.done(frame, r) { return false }
-    if !available(owner) {
+    if !available(owner) || (i >= MAX && JOB_STATE[i] != JobState.Running) {
         return bus_result(i, false, 0, "bus calls require an active component")
     }
     let operation: &[u8] = if kind == 1 { "bus.request" } else { "bus.stream-publish" }
     if !explicitly_granted(owner, operation) { return bus_result(i, false, 0, "bus operation requires an explicit grant") }
     if !bus.valid_subject(subject, false) { return bus_result(i, false, 0, "invalid bus subject") }
-    if ms == 0 { return bus_result(i, false, 0, "invalid subject or timeout") }
+    if requested == 0 || requested > ipc.MAX_REQUEST_MS {
+        return bus_result(i, false, 0, "bus request timeout must be 1 through 60000 ms")
+    }
+    let remaining = (CALL_END[i] -% event.now()) as i32
+    if remaining < 101000 { return bus_result(i, false, 0, "insufficient bus request time remaining") }
+    let ms = (requested as usize).min((remaining as usize - 100000) / 1000)
     if kind == 2 {
         return match await bus.component_append(&LIVE[owner].name, subject, payload, ms) {
             Ok(n) => bus_result(i, true, n, ""),
@@ -47,9 +66,12 @@ async fn bus_call(i: usize, r: &mut ipc.Reader, frame: &ipc.Frame) -> bool {
     }
     // The primary instance serializes its callbacks. Its own message
     // handler cannot run while this import is on the stack.
-    for s in &SUBS {
-        if s.active && s.owner == i && bus.covers(&s.subject, subject) {
-            return bus_result(i, false, 0, "cannot request a subject handled by this component")
+    if i == owner {
+        for k in owner * PER_PLUGIN..(owner + 1) * PER_PLUGIN {
+            let s = &SUBS[k]
+            if s.active && bus.covers(&s.subject, subject) {
+                return bus_result(i, false, 0, "cannot request a subject handled by this component")
+            }
         }
     }
     if !network_access(owner, subject) { return bus_result(i, false, 0, "network request requires the matching player import") }

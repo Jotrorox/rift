@@ -46,15 +46,56 @@ journalctl -u rift -f
 
 The example keeps `/etc/rift` read-only and uses `/var/lib/rift` for
 writable data. Edit the file as an administrator and let `--watch` load
-it. For dashboard editing, revision history or [shared configuration](cluster-configuration.md), use a dedicated
-writable directory under `/var/lib/rift` for the Lua file and update both
-unit commands. Treat dashboard editors as trusted operators.
+it, or use `systemctl reload rift` to request a reload. For durable history
+set [records_directory](admin.md#records-on-disk) to
+`/var/lib/rift/operator-records` in the operator service settings. For
+dashboard editing or [shared configuration](cluster-configuration.md), put
+the Lua file under `/var/lib/rift` and update both unit commands. Treat
+dashboard editors as trusted operators.
 
 `KillMode=mixed` lets Rift drain players and stop managed children first.
 Set the service stop deadline above the player drain and managed server
-stop budgets. If Linux cgroup controls are enabled, separately configure
+stop budgets. For service groups without a database, set `managed_state`
+to a writable path such as `/var/lib/rift/instances.json`. Its default
+location is beside the Lua file. If Linux cgroup controls are enabled, separately configure
 delegation for the required controllers and a writable subtree as described
 in [managed servers](managed-servers.md).
+
+### Cluster peers and witnesses
+
+Install one of the two cluster units as `/etc/systemd/system/rift.service`
+on each machine. Both use the same binary and the `rift` account above.
+
+| Unit | Startup check |
+| --- | --- |
+| [Serving peer](../examples/cluster/rift-cluster.service) | `rift peer` requires a cluster listener and a serving role. |
+| [Witness](../examples/cluster/rift-witness.service) | `rift witness` requires this member in `cluster.witnesses`. |
+
+These commands check the configured role before opening the listeners.
+The ordinary `rift --config FILE` command still selects the role from Lua.
+A witness stores the complete replicated data and opens only the peer and
+operator endpoints. Each host needs its own private state directory.
+
+1. Prepare `/var/lib/rift` and the configured `cluster.storage_path` on
+   local storage, owned by `rift:rift` with mode `0700`. Place the launch
+   source at `/var/lib/rift/rift.lua`. Keep its modules, CA, certificate
+   and private key accessible to this service. Use a distinct certificate
+   and name for each host.
+2. Install a root-owned `/etc/rift/cluster.env` with mode `0600`. Include
+   the variables named by the configuration, such as `RIFT_PEER`,
+   `RIFT_CLUSTER_TOKEN`, `RIFT_FORWARDING_SECRET` and `RIFT_ADMIN_TOKEN`.
+3. Follow the [cluster startup sequence](clustering.md#enable-durable-state)
+   and start enough voters to reach quorum. Check `rift admin cluster`
+   on each host. Configure subsequent starts with bootstrap disabled.
+4. Use the [shared configuration workflow](cluster-configuration.md)
+   for replicated edits. These units let Rift recover a committed deployment
+   before validating the active file. They do not watch for local edits.
+
+### Dedicated game hosts
+
+For a host that only runs games, see [game-only hosts](nodes.md).
+`rift node init` generates the setup. The [agent service](../examples/rift-node.service)
+starts the host without joining it to the Raft group.
 
 ## Container
 
@@ -90,6 +131,37 @@ worlds and configure their absolute paths. Use a directory mount so
 atomic replacements of `rift.lua` are visible to the watcher. Deploy the
 corresponding Java runtime and game server assets separately if you want
 to run game servers in the same container.
+
+### Compose
+
+The [Compose example](../examples/compose.yaml) builds from the same
+extracted distribution. Use Docker Compose v2 with BuildKit. Keep the
+[build input list](../examples/Dockerfile.dockerignore) beside the
+Dockerfile so the build receives only the four release executables.
+Create `deployment/rift.lua` in the distribution root and put imported
+modules beside it. Grant UID 10001 read access to these files and search
+access to their directories. Keep secrets out of the image and source
+control. Set the environment variables referenced by your Lua configuration
+before starting the service.
+
+Configure a listener on `0.0.0.0:25565`. Use backend addresses reachable
+from the container. To use game containers by name, attach the Rift service
+to their private Docker network as well. Use absolute paths under
+`/srv/rift` for stores such as `/srv/rift/rift.sqlite3` or
+`/srv/rift/instances.json` for file-backed `managed_state`.
+
+```sh
+docker compose -f examples/compose.yaml config --quiet
+docker compose -f examples/compose.yaml up --build -d
+docker compose -f examples/compose.yaml logs -f rift
+```
+
+The example publishes only the game port, watches the read-only configuration
+directory and mounts the named volume `rift-state` at `/srv/rift`. Use that
+volume for persistent writes. For example, set `web.records_directory` to
+`/srv/rift/operator-records`. Set the stop grace period above the sum of
+your drain and child shutdown timeouts. To stop the service while retaining
+the volume, run `docker compose -f examples/compose.yaml down`.
 
 ## Upgrade and rollback
 

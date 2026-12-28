@@ -104,7 +104,7 @@ fn setup_local(db: &mut sqlite.Database, check: bool, strict: bool) -> Result<bo
     let high = "SELECT COUNT(*) FROM rift_state WHERE slot>=? AND (slot>2147483647 OR format IS NOT 3 OR payload IS NULL OR length(payload)=0)"
     if count_local(db, high, &[sqlite.Value.Integer(AUDIT_BASE)])? != 0 ||
         count_local(db, "SELECT COUNT(*) FROM rift_state WHERE slot IS NULL")? != 0 ||
-        count_local(db, "SELECT COUNT(*) FROM rift_state WHERE slot < 4 AND (slot < 1 OR format IS NOT 1 OR payload IS NULL OR length(payload) = 0)")? != 0 ||
+        count_local(db, "SELECT COUNT(*) FROM rift_state WHERE slot < 4 AND (slot=0 OR slot < -2147483647 OR (slot < 0 AND format IS NOT 4) OR (slot > 0 AND format IS NOT 1) OR payload IS NULL OR length(payload) = 0)")? != 0 ||
         !validate_history(db)? {
         fmt.eprintln("rift: unsupported SQLite schema version or malformed row")
         return Err(sqlite.Error.State)
@@ -133,10 +133,18 @@ fn records(q: &mut sqlite.Statement, out: &mut [u8; >..], first: usize) -> Resul
 }
 
 fn read_local(db: &mut sqlite.Database, item: Component, out: &mut [u8; >..<]) -> Result<(), sqlite.Error> {
-    if item == Component.Audit {
+    if item == Component.NextExtension {
         let row = match key(item, out) { Some(i) => i, None => return Err(sqlite.Error.InvalidInput) }
         out.clear()
-        var q = sqlite.query(db, "SELECT payload FROM rift_state WHERE slot=? AND format=3", &[sqlite.Value.Integer(row)])?
+        let next = count_local(db, "SELECT COALESCE(-MAX(slot),0) FROM rift_state WHERE slot<=? AND format=4", &[sqlite.Value.Integer(row)])?
+        str.push_i64(out, next)
+        return Ok(())
+    }
+    if item == Component.Audit || item == Component.Extension {
+        let row = match key(item, out) { Some(i) => i, None => return Err(sqlite.Error.InvalidInput) }
+        out.clear()
+        let args = [sqlite.Value.Integer(row), sqlite.Value.Integer(if item == Component.Audit { 3 } else { 4 })]
+        var q = sqlite.query(db, "SELECT payload FROM rift_state WHERE slot=? AND format=?", &args)?
         let result = read_text(&mut q, out)
         sqlite.finalize(q)?
         return result
@@ -159,7 +167,7 @@ fn read_local(db: &mut sqlite.Database, item: Component, out: &mut [u8; >..<]) -
 
 fn write_local(db: &mut sqlite.Database, item: Component, data: &[u8]) -> Result<(), sqlite.Error> {
     let row = match key(item, data) { Some(k) => k, None => return Err(sqlite.Error.InvalidInput) }
-    let version: i64 = if item == Component.History { 2 } else if item == Component.Audit { 3 } else { 1 }
+    let version: i64 = if item == Component.History { 2 } else if item == Component.Audit { 3 } else if item == Component.Extension { 4 } else { 1 }
     let args = [sqlite.Value.Integer(row), sqlite.Value.Integer(version), sqlite.Value.Text(data)]
     sqlite.execute(db, "INSERT OR REPLACE INTO rift_state(slot,format,payload) VALUES(?,?,?)", &args)
 }

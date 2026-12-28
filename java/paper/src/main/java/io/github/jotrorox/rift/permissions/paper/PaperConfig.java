@@ -167,8 +167,8 @@ record PaperConfig(
             return Set.of();
         }
         List<?> list = config.getList("report_contexts");
-        if (list == null || list.size() > 32) {
-            throw new IllegalArgumentException("report_contexts must list up to 32 custom keys");
+        if (list == null || list.size() > 64) {
+            throw new IllegalArgumentException("report_contexts must list up to 64 custom keys");
         }
         Set<String> keys = new HashSet<>();
         for (Object value : list) {

@@ -9,56 +9,122 @@ use os.clock
 use quic
 use str
 
-const STORES: usize = 32
+const STORES: usize = 1024
 const CHANGES_SLOT: usize = STORES
 const CHANGES: &[u8] = "rift.perms.changes"
 const RECORDS: usize = 100000
 const CONSUMERS: usize = 128
 const STREAM_BYTES: usize = 64 * 1024 * 1024
-const PENDING: usize = 64
+const MAX_RECORDS: usize = 10000000
+const MAX_CONSUMERS: usize = 65536
+const MAX_BYTES: usize = 16 * 1024 * 1024 * 1024
+const PENDING: usize = 65536
+const FETCH: usize = 256
 const MAX_WAIT: u32 = 3600000
 const MAX_SEQUENCE: u64 = 0x7fffffffffffffff
 
+// Only local disk lanes hold file handles. A global journal retains its
+// original slot. Each explicit stream path has an independent lock, write
+// policy and failure flag. Memory streams on Raft groups use the leader.
+const GLOBAL_LANE: usize = 0
+const CHANGE_LANE: usize = 1
+const FILE_LANE: usize = 2
+const REPLICA_LANE: usize = FILE_LANE + STORES
+const SHARED_LANE: usize = REPLICA_LANE + 1
+const MEMORY_LANE: usize = SHARED_LANE + 1
+
 struct Retention {
-    name: [u8; ..NAME], subjects: [[u8; ..SUBJECT]; ..GRANTS],
+    name: [u8; ..NAME], subjects: Grants,
     records: usize, size: usize, payload: usize, consumers: usize,
+    lane: usize, file: [u8; ..MAX_PATH], sync: bool,
 }
 const DEFAULT_RETENTION: Retention = Retention {
-    name: [], subjects: [], records: RECORDS, size: STREAM_BYTES, payload: PAYLOAD, consumers: CONSUMERS,
+    name: [], subjects: NO_GRANTS, records: RECORDS, size: STREAM_BYTES, payload: PAYLOAD, consumers: CONSUMERS,
+    lane: MEMORY_LANE, file: [], sync: true,
 }
 
-fn retention(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+fn retention(m: &mut lua.VM, t: HostValue, clustered: bool) -> Result<bool, lua.Error> {
     let list = lua.get_field(m, t, "streams")?
     let storage = lua.get_field(m, t, "storage_path")?
     if NEXT.replicated && (nil(list) || !nil(storage)) {
         return Ok(bad("replicated_streams requires streams and uses cluster.storage_path in place of messaging.storage_path"))
     }
-    if nil(list) && nil(storage) { return Ok(true) }
+    if nil(list) && nil(storage) && nil(lua.get_field(m, t, "sync_on_write")?) { return Ok(true) }
     if nil(list) { return Ok(bad("storage_path requires streams")) }
     if !nil(storage) && !path(m, t, "storage_path", &mut NEXT.storage)? { return Ok(bad("invalid storage_path")) }
-    let known: [&[u8]; 5] = ["subjects", "max_messages", "max_bytes", "max_payload_bytes", "max_consumers"]
+    let default_sync = match lua.get_field(m, t, "sync_on_write")? {
+        HostValue.Nil => true,
+        HostValue.Bool(b) => b,
+        _ => return Ok(bad("sync_on_write must be a boolean")),
+    }
+    let all = NEXT.replicated
+    NEXT.replicated = false
+    let known: [&[u8]; 8] = ["subjects", "max_messages", "max_bytes", "max_payload_bytes", "max_consumers",
+        "storage_path", "sync_on_write", "replicated"]
     var at = HostValue.Nil
     while let Some((key, item)) = lua.table_next(m, list, at)? {
         at = key
         let name = lua.value_bytes(m, key)?
-        if str.eq(name, CHANGES) || !valid_name(name) || NEXT.retained.len() == STORES { return Ok(bad("invalid or reserved stream name, or more than 32 streams")) }
+        if str.eq(name, CHANGES) || !valid_name(name) || NEXT.retained.len() == STORES { return Ok(bad("invalid or reserved stream name, or more than 1024 streams")) }
         if !fields(m, item, &known, "messaging.streams")? { return Ok(false) }
         var rule = DEFAULT_RETENTION
         rule.name.extend(name)
+        rule.subjects.row = manual_row(2 * IDENTITIES + NEXT.retained.len())
         if nil(lua.get_field(m, item, "subjects")?) {
-            var all: [u8; ..SUBJECT] = []
-            all.push(b'>')
-            rule.subjects.push(all)
-        } else if !grants(m, item, "subjects", &mut rule.subjects)? || rule.subjects.len() == 0 { return Ok(bad("each stream needs subject patterns")) }
-        if !number(m, item, "max_messages", &mut rule.records, RECORDS)? ||
-            !number(m, item, "max_bytes", &mut rule.size, AGGREGATE)? ||
-            !number(m, item, "max_consumers", &mut rule.consumers, CONSUMERS)? { return Ok(false) }
+            let _ = add_grant(&mut rule.subjects, ">")
+        } else if !grants(m, item, "subjects", &mut rule.subjects)? || rule.subjects.count == 0 { return Ok(bad("each stream needs subject patterns")) }
+        if !number(m, item, "max_messages", &mut rule.records, MAX_RECORDS)? ||
+            !number(m, item, "max_bytes", &mut rule.size, MAX_BYTES)? ||
+            !number(m, item, "max_consumers", &mut rule.consumers, MAX_CONSUMERS)? { return Ok(false) }
         rule.payload = NEXT.payload.min(rule.size)
         if !number(m, item, "max_payload_bytes", &mut rule.payload, NEXT.payload.min(rule.size))? { return Ok(false) }
+        rule.sync = match lua.get_field(m, item, "sync_on_write")? {
+            HostValue.Nil => default_sync,
+            HostValue.Bool(b) => b,
+            _ => return Ok(bad("stream sync_on_write must be a boolean")),
+        }
+        let location = lua.get_field(m, item, "storage_path")?
+        let replica = lua.get_field(m, item, "replicated")?
+        let memory = if clustered || all { SHARED_LANE } else { MEMORY_LANE }
+        if !nil(replica) && !nil(location) { return Ok(bad("choose either replicated or storage_path for each stream")) }
+        rule.lane = match replica {
+            HostValue.Bool(true) => REPLICA_LANE,
+            HostValue.Bool(false) => memory,
+            HostValue.Nil => match location {
+                HostValue.Nil => if all { REPLICA_LANE } else if NEXT.storage.len() > 0 { GLOBAL_LANE } else { memory },
+                HostValue.Bool(false) => memory,
+                _ => {
+                    if !path(m, item, "storage_path", &mut rule.file)? { return Ok(bad("invalid stream storage_path")) }
+                    if clustered || all {
+                        // The path selects durability on a Raft cluster. The
+                        // cluster log and snapshot are the only disk copy.
+                        rule.file.clear()
+                        REPLICA_LANE
+                    } else {
+                        if journal_overlap(&rule.file, &NEXT.storage) { return Ok(bad("stream journal conflicts with messaging.storage_path")) }
+                        for j in 0..NEXT.retained.len() {
+                            if journal_overlap(&rule.file, &NEXT.retained[j].file) { return Ok(bad("duplicate stream journal path")) }
+                        }
+                        FILE_LANE + NEXT.retained.len()
+                    }
+                }
+            },
+            _ => return Ok(bad("stream replicated must be a boolean")),
+        }
+        if rule.lane == REPLICA_LANE { NEXT.replicated = true }
+        if rule.lane == SHARED_LANE { NEXT.transient = true }
         NEXT.retained.push(rule)
     }
     if NEXT.retained.len() == 0 { return Ok(bad("streams must not be empty")) }
-    if !INITIALIZED && !restore(&NEXT, false) { return Ok(bad("unreadable, corrupt or incompatible messaging storage_path")) }
+    if all && !NEXT.replicated { return Ok(bad("replicated_streams requires a durable stream")) }
+    if NEXT.storage.len() > 0 && lane_count(&NEXT, GLOBAL_LANE) == 0 { return Ok(bad("no stream uses messaging.storage_path")) }
+    if !INITIALIZED {
+        for i in 0..NEXT.retained.len() { reset_journal(i) }
+        if NEXT.storage.len() > 0 && !restore(&NEXT, GLOBAL_LANE) { return Ok(bad("unreadable, corrupt or incompatible messaging storage_path")) }
+        for i in 0..NEXT.retained.len() {
+            if NEXT.retained[i].file.len() > 0 && !restore(&NEXT, FILE_LANE + i) { return Ok(bad("unreadable, corrupt or incompatible stream storage_path")) }
+        }
+    }
     Ok(true)
 }
 
@@ -71,12 +137,13 @@ fn lookup(settings: &Settings, name: &[u8]) -> Option<usize> {
 }
 
 fn same_retention(a: &Settings, b: &Settings) -> bool {
-    if a.replicated != b.replicated || !str.eq(&a.storage, &b.storage) || a.retained.len() != b.retained.len() { return false }
+    if a.replicated != b.replicated || a.transient != b.transient || !str.eq(&a.storage, &b.storage) || a.retained.len() != b.retained.len() { return false }
     for i in 0..a.retained.len() {
         let x = &a.retained[i]
         let index = match lookup(b, &x.name) { Some(j) => j, None => return false }
         let y = &b.retained[index]
         if x.records != y.records || x.size != y.size || x.payload != y.payload || x.consumers != y.consumers ||
+            x.sync != y.sync || !str.eq(&x.file, &y.file) || (x.file.len() == 0 && x.lane != y.lane) ||
             !same_grants(&x.subjects, &y.subjects) { return false }
     }
     true
@@ -85,23 +152,6 @@ fn same_retention(a: &Settings, b: &Settings) -> bool {
 fn retention_rule(settings: &Settings, index: usize) -> &Retention {
     if index == CHANGES_SLOT { return &CHANGE_RULE }
     &settings.retained[index]
-}
-
-struct Delivery { sequence: u64, due: u64, count: u32 }
-struct Consumer {
-    owner: [u8; ..NAME], name: [u8; ..NAME], filter: [u8; ..SUBJECT],
-    start: u64, wait: u32, limit: u32, cursor: u64, pending: [Delivery; ..PENDING],
-}
-const NO_CONSUMER: Consumer = Consumer { owner: [], name: [], filter: [], start: 0, wait: 0, limit: 0, cursor: 0, pending: [] }
-
-fn remove_pending(c: &mut Consumer, j: usize) {
-    // Keep redeliveries in sequence order.
-    var i = j + 1
-    while i < c.pending.len() {
-        c.pending[i - 1] = c.pending[i]
-        i += 1
-    }
-    let _ = c.pending.pop()
 }
 
 fn word(out: &mut [u8; >..], value: u32) {
@@ -131,14 +181,6 @@ fn write_record(index: usize, p: &Principal, r: &mut bytes.Reader, args: &[u8], 
     ResultCode.Done
 }
 
-fn consumer(s: &Journal, owner: &[u8], name: &[u8]) -> Option<usize> {
-    for i in 0..s.consumers.len() {
-        let c = &s.consumers[i]
-        if str.eq(&c.owner, owner) && str.eq(&c.name, name) { return Some(i) }
-    }
-    None
-}
-
 fn valid_consumer(c: &Consumer, rule: &Retention) -> bool {
     valid_name(&c.name) && valid_name(&c.owner) && valid_subject(&c.filter, true) &&
         authorized(&rule.subjects, &c.filter) && c.start < MAX_SEQUENCE &&
@@ -160,20 +202,16 @@ fn open_consumer(index: usize, p: &Principal, name: &[u8], r: &mut bytes.Reader,
     if !can_subscribe(p, filter) { return ResultCode.Denied }
     if check { return ResultCode.Done }
     let s = &mut LOG[index]
-    if let Some(i) = consumer(s, &p.name, name) {
-        let prev = &s.consumers[i]
+    if let Some(prev) = consumer(s, &p.name, name) {
         if !str.eq(&prev.filter, filter) || prev.start != c.start || prev.limit != c.limit || prev.wait != c.wait {
             return ResultCode.Invalid
         }
         return ResultCode.More
     }
-    var owned: usize = 0
-    for i in 0..s.consumers.len() {
-        if str.eq(&s.consumers[i].owner, &p.name) { owned += 1 }
-    }
-    if s.consumers.len() >= rule.consumers || owned >= (rule.consumers / 4).max(1) { return ResultCode.Full }
+    if s.consumers >= rule.consumers || owned_consumers(s, &p.name) >= (rule.consumers / 4).max(1) ||
+        !replica_room(index, CONSUMER_SIZE, true) { return ResultCode.Full }
     c.cursor = c.start.max(s.first)
-    s.consumers.push(c)
+    if !insert_consumer(s, &mut c) { return ResultCode.Full }
     ResultCode.Done
 }
 
@@ -193,23 +231,31 @@ fn delivery(index: usize, pending: &mut Delivery, wait: u32, now: u64, out: &mut
     true
 }
 
-fn fetch(index: usize, c: &mut Consumer, limit: usize, now: u64, out: &mut [u8; >..]) -> ResultCode {
+fn fetch(index: usize, c: &mut Consumer, row: &mut mem.Buffer<Delivery>, limit: usize, now: u64, out: &mut [u8; >..]) -> ResultCode {
+    let room = limit.min(c.limit as usize + c.head - mem.len(row)).min((LOG[index].next.max(c.cursor) - c.cursor) as usize)
+    if mem.try_reserve(row, room).is_err() { return ResultCode.Full }
     var sent: usize = 0
-    for i in 0..c.pending.len() {
+    let pending = mem.values_mut(row)
+    for i in c.head..pending.len() {
         if sent == limit { break }
-        if c.pending[i].due > now { continue }
-        if !delivery(index, &mut c.pending[i], c.wait, now, out) { return ResultCode.Done }
+        if pending[i].due > now { continue }
+        if !delivery(index, &mut pending[i], c.wait, now, out) { return ResultCode.Done }
         sent += 1
     }
     let previous = c.cursor
-    while sent < limit && c.pending.len() < c.limit as usize && c.cursor < LOG[index].next {
+    while sent < limit && mem.len(row) - c.head < c.limit as usize && c.cursor < LOG[index].next {
         let seq = c.cursor
         c.cursor += 1
         let record = record_at(index, seq)
         if !covers(&c.filter, &record.subject) { continue }
+        if !replica_room(index, (mem.len(row) - c.head + 1) * 20, true) {
+            c.cursor -= 1
+            if sent == 0 && c.cursor == previous { return ResultCode.Full }
+            break
+        }
         var item = Delivery { sequence: seq, due: 0, count: 0 }
         if !delivery(index, &mut item, c.wait, now, out) { c.cursor -= 1; break }
-        c.pending.push(item)
+        mem.try_push(row, item).unwrap()
         sent += 1
     }
     if sent == 0 && previous == c.cursor { ResultCode.More } else { ResultCode.Done }
@@ -225,25 +271,22 @@ fn pull(index: usize, p: &Principal, opcode: u8, r: &mut bytes.Reader, now: u64,
         16 => 1,
         _ => return ResultCode.Invalid,
     }
-    if !r.is_done() || value == 0 || (opcode == 13 && value > PENDING as u64) { return ResultCode.Invalid }
+    if !r.is_done() || value == 0 || (opcode == 13 && value > FETCH as u64) { return ResultCode.Invalid }
     if check { return ResultCode.Done }
     let s = &mut LOG[index]
-    let i = match consumer(s, &p.name, name) { Some(j) => j, None => return ResultCode.Invalid }
-    let c = &mut s.consumers[i]
+    var c = match consumer(s, &p.name, name) { Some(v) => v, None => return ResultCode.Invalid }
     if !can_subscribe(p, &c.filter) { return ResultCode.Denied }
     if opcode == 16 {
-        let last = s.consumers.pop().unwrap()
-        if i < s.consumers.len() { s.consumers[i] = last }
+        delete_consumer(s, &c)
         return ResultCode.Done
     }
-    if opcode == 13 { return fetch(index, c, value as usize, now, out) }
-    for j in 0..c.pending.len() {
-        if c.pending[j].sequence == value {
-            remove_pending(c, j)
-            return ResultCode.Done
-        }
-    }
-    ResultCode.Invalid
+    var row = take_pending(s, c.slot)
+    var result = ResultCode.Invalid
+    if opcode == 13 {
+        result = fetch(index, &mut c, &mut row, value as usize, now, out)
+    } else if acknowledge(&mut c, &mut row, value) { result = ResultCode.Done }
+    save_pending(s, &c, row)
+    result
 }
 
 // A replicated operation first checks its wire fields and explicit subject
@@ -262,7 +305,7 @@ fn stream_command(p: &Principal, opcode: u8, prefix: &[u8], args: &[u8], now: u6
     }
     if check { return result }
     match result {
-        ResultCode.Done => if !replicated(index) && !persist(index, opcode, &p.name, prefix) {
+        ResultCode.Done => if !routed(index) && !persist(index, opcode, &p.name, prefix, out) {
             FAILED[lane(index)] = true
             logger.error("retained stream disabled after journal write failure")
             return ResultCode.Full
@@ -288,7 +331,7 @@ async fn stream_operation(s: &mut quic.Stream, principal: usize, opcode: u8, pre
     let name = match read_string(&mut r) { Ok(v) => v, Err(_) => return ResultCode.Invalid }
     let index = match lookup(&LIVE, name) { Some(j) => j, None => return ResultCode.Invalid }
     if storage_failed(index) { return ResultCode.Full }
-    let remote = replicated(index)
+    let remote = routed(index)
     let budget: usize = if opcode == 13 { FRAME_LIMIT } else { 21 }
     if budget > RX_LIMIT - RESERVED { return ResultCode.Full }
     var buf = mem.empty<u8>()

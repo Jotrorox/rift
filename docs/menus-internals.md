@@ -6,17 +6,19 @@ Their implementation lives in `src/presentation`.
 ## Session ownership
 
 The script task validates a definition, resolves text for the client and
-encodes the packets into a free screen record. Only a complete candidate
+encodes the packets into a temporary screen. Only a complete candidate
 can replace the current one. The player task writes the packets with its
 usual framing, compression and encryption. An invalid patch leaves the
 previous screen and its callbacks available.
 
-There are 256 screen records across the proxy. Each screen keeps up to
-64 KiB of framed packet bodies and 24 KiB of callback data. A menu also
-retains a bounded JSON definition for patches. Queued notifications store
-the submitting session's identity, the component owner and the event data.
-No Lua handles cross tasks or survive a callback. The 128-entry event
-queue holds messages up to 24 KiB each. A full queue drops new events.
+Each session can have one open screen. Rift allocates its storage on demand
+and releases it when the screen closes. A screen can hold up to 2 MiB of
+framed packets and 256 KiB of callback data. Menus also retain the JSON
+definition for patches, up to 256 KiB. Notifications contain the submitting
+session's identity, the owner and the event data. No Lua handles cross tasks
+or survive a callback. The queue holds 128 ordinary notifications of up to
+24 KiB each. When it fills, Rift drops new ordinary notifications and keeps
+space for close events from all open menus.
 
 ## Inventory windows
 
@@ -26,8 +28,14 @@ single byte either way. After a close, Rift consumes late packets for the
 retired ID until it or the backend reuses the number. From 1.17.1 onward,
 the state ID also distinguishes updates to the same window.
 
-Each redraw supplies the upper slots and an empty cursor. A client
-prediction can briefly show a button item on the cursor. The proxy consumes
+Opening a menu supplies the upper slots and an empty cursor. Subsequent
+updates send changed slots. A title change sends the open packet with the
+same window ID and refreshes the full contents. A change to an action,
+allowed clicks, close behavior, payload or shared state advances the
+affected button's earliest valid state. Cosmetic changes preserve it.
+At state 32767 the next update rotates the window ID to avoid ambiguity.
+
+Client prediction can briefly show a button item on the cursor. The proxy consumes
 the click, validates the position, state and click kind, and looks up the
 action and payload in its own table. Clicks never give the backend any
 claimed button stack. For 1.20.5 through 1.21.4, an unknown component

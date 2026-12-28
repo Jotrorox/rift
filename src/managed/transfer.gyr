@@ -1,6 +1,7 @@
 // Transfers are fenced by the committed move ticket in cluster. A peer can
 // choose only relative entries, never the configured destination, address,
 // ownership record or launch settings.
+use bytes
 use config
 use crypto.sha256
 use fmt
@@ -20,14 +21,21 @@ pub const WORLD_PART_CHECK: u8 = 5
 pub const WORLD_PART_DATA: u8 = 6
 pub const WORLD_PART_COMMIT: u8 = 7
 pub const WORLD_PART_ABORT: u8 = 8
+pub const WORLD_PART_FILE_META: u8 = 9
+pub const WORLD_PART_DIR_META: u8 = 10
+
+struct WorldAttributes { mode: u32, mtime: u64 }
+struct WorldFolder { name: [u8; ..1024], attributes: WorldAttributes }
+static var WORLD_FOLDERS: [WorldFolder; ..dir.WALK_DEPTH_MAX] = []
 
 struct Receiving {
     slot: usize, ticket: u64, cache: [u8; ..1024], stage: [u8; ..1024],
-    file: [u8; ..1024], size: u64, offset: u64, executable: bool, files: u64, bytes: u64,
+    file: [u8; ..1024], size: u64, offset: u64, executable: bool, attributes: Option<WorldAttributes>,
+    files: u64, bytes: u64,
     entries: u64, expected_files: u64, expected_bytes: u64,
 }
 const NO_TREE: Receiving = Receiving { slot: config.NONE, ticket: 0, cache: [], stage: [], file: [], size: 0, offset: 0,
-    executable: false, files: 0, bytes: 0, entries: 0, expected_files: 0, expected_bytes: 0 }
+    executable: false, attributes: None, files: 0, bytes: 0, entries: 0, expected_files: 0, expected_bytes: 0 }
 static var TREE: Receiving = NO_TREE
 static var WORLD_PART_BUFFER: [u8; FILE_PART] = [0; FILE_PART]
 static var CLEAN_CACHE: [u8; ..1024] = []
@@ -87,6 +95,7 @@ fn begin_tree(i: usize, ticket: u64, size: u64, files: u64) -> Result<(), Errno>
     temp.create_dir_in(&cache, ".rift-stage-", &mut stage)?
     if TREE.slot != config.NONE { CLEAN_STAGE = TREE.stage }
     TREE = NO_TREE
+    WORLD_FOLDERS.clear()
     TREE.slot = i
     TREE.ticket = ticket
     TREE.expected_bytes = size
@@ -96,30 +105,84 @@ fn begin_tree(i: usize, ticket: u64, size: u64, files: u64) -> Result<(), Errno>
     Ok(())
 }
 
-fn finish_tree_file() -> Result<(), Errno> {
-    if TREE.offset != TREE.size { return Err(CONFLICT) }
-    if TREE.executable { file.chmod(&TREE.file, 0x1C0)? }
-    TREE.file = []
-    TREE.files += 1
-    TREE.bytes += TREE.size
+// A depth-first sender creates directories before their children. Restore
+// their attributes as it leaves each subtree, in reverse order. The root
+// and the cache remain private and the peer cannot name arbitrary paths.
+fn finish_directories(next: &[u8]) -> Result<(), Errno> {
+    while WORLD_FOLDERS.len() != 0 {
+        let parent = &WORLD_FOLDERS[WORLD_FOLDERS.len() - 1]
+        let n = parent.name.len()
+        if next.len() > n && next[n] == b'/' && str.eq(&next[0..n], &parent.name) { break }
+        let path_ = target_file(&TREE.stage, &parent.name, false)?
+        let f = file.open_with(&path_, sys.O_RDONLY | NOFOLLOW | sys.O_NONBLOCK, 0)?
+        let directory = match file.fstat(&f) { Ok(m) => m.kind == file.Kind.Dir, Err(_) => false }
+        let result = if directory {
+            restore_file_metadata(&f, parent.attributes.mode, parent.attributes.mtime)
+        } else { Err(INVALID) }
+        file.close(f)?
+        result?
+        let _ = WORLD_FOLDERS.pop()
+    }
     Ok(())
 }
 
-fn open_tree_file(action: u8, name: &[u8], size: u64) -> Result<(), Errno> {
+fn seal_tree_file(f: &file.File) -> Result<(), Errno> {
+    if file.size(f)? != TREE.size { return Err(CONFLICT) }
+    if let Some(meta) = TREE.attributes {
+        restore_file_metadata(f, meta.mode, meta.mtime)?
+    } else if TREE.executable { file.chmod(&TREE.file, 0x1C0)? }
+    file.sync(f)
+}
+
+fn finish_tree_part(f: file.File, end: u64) -> Result<(), Errno> {
+    let result = if end == TREE.size { seal_tree_file(&f) } else { Ok(()) }
+    file.close(f)?
+    result?
+    TREE.offset = end
+    if end == TREE.size {
+        TREE.file = []
+        TREE.files += 1
+        TREE.bytes += TREE.size
+    }
+    Ok(())
+}
+
+fn open_tree_file(action: u8, name: &[u8], size: u64, data: &[u8]) -> Result<(), Errno> {
     if TREE.file.len() != 0 || name.len() == 0 || !file_relative(name) || TREE.entries >= 1000000 ||
         size > TREE.expected_bytes - TREE.bytes { return Err(INVALID) }
+    let attributes = if action == WORLD_PART_FILE_META || action == WORLD_PART_DIR_META {
+        if data.len() != 10 { return Err(INVALID) }
+        let mode = bytes.get_u16be(data, 0) as u32
+        if mode > 0x1ff { return Err(INVALID) }
+        Some(WorldAttributes { mode: mode, mtime: bytes.get_u64be(data, 2) })
+    } else {
+        if data.len() != 0 { return Err(INVALID) }
+        None
+    }
+    finish_directories(name)?
     TREE.entries += 1
     let target = target_file(&TREE.stage, name, false)?
-    if action == WORLD_PART_DIR { return dir.create(&target) }
+    if action == WORLD_PART_DIR || action == WORLD_PART_DIR_META {
+        if size != 0 || WORLD_FOLDERS.len() == dir.WALK_DEPTH_MAX { return Err(INVALID) }
+        dir.create(&target)?
+        if let Some(meta) = attributes {
+            // Only restore directories on hosts that can pin them
+            // without following a replacement link.
+            if NOFOLLOW != 0 {
+                var folder = WorldFolder { name: [], attributes: meta }
+                folder.name.extend(name)
+                WORLD_FOLDERS.push(folder)
+            }
+        }
+        return Ok(())
+    }
     if TREE.files >= TREE.expected_files { return Err(INVALID) }
     let f = regular(&target, sys.O_WRONLY | sys.O_EXCL | sys.O_CREAT)?
-    file.close(f)?
     TREE.file = target
     TREE.executable = action == WORLD_PART_EXEC
-    TREE.offset = 0
+    TREE.attributes = attributes
     TREE.size = size
-    if size == 0 { finish_tree_file()? }
-    Ok(())
+    finish_tree_part(f, 0)
 }
 
 fn cached_part(path_: &[u8], length: usize, digest: &[u8; 32]) -> bool {
@@ -139,25 +202,25 @@ fn accept_chunk(probe: bool, offset: u64, digest: &[u8; 32], data: &[u8]) -> Res
         if data.len() != length || !config.equal(&sha256.digest_of(data), digest) { return Err(DAMAGED) }
         file.write_atomic_mode(&target, data, 0x180)?
     }
-    var f = regular(&TREE.file, sys.O_RDWR | sys.O_APPEND)?
-    let wrote: Result<(), Errno> = if file.size(&f).unwrap_or(0xffffffffffffffff) != offset {
+    var f = regular(&TREE.file, sys.O_RDWR | WORLD_APPEND)?
+    let wrote: Result<(), Errno> = if file.seek(&mut f, file.Seek.End(0)).unwrap_or(0xffffffffffffffff) != offset {
         Err(CONFLICT)
     } else if probe {
         file.write(&mut f, &WORLD_PART_BUFFER[0..length])
     } else { file.write(&mut f, data) }
     let read = wrote.is_ok() && file.read_exact_at(&f, &mut WORLD_PART_BUFFER[0..length], offset).is_ok()
-    let end = offset + length as u64
-    let done = end < TREE.size || file.sync(&f).is_ok()
-    let _ = file.close(f)
-    if !done || !read || !config.equal(&sha256.digest_of(&WORLD_PART_BUFFER[0..length]), digest) { return Err(DAMAGED) }
-    TREE.offset = end
-    if end == TREE.size { finish_tree_file()? }
+    if !read || !config.equal(&sha256.digest_of(&WORLD_PART_BUFFER[0..length]), digest) {
+        let _ = file.close(f)
+        return Err(DAMAGED)
+    }
+    finish_tree_part(f, offset + length as u64)?
     Ok(true)
 }
 
 fn commit_tree(i: usize, files: u64, size: u64) -> Result<(), Errno> {
     if TREE.file.len() != 0 || files != TREE.files || size != TREE.bytes || files != TREE.expected_files ||
         size != TREE.expected_bytes || !restore_target(i) { return Err(CONFLICT) }
+    finish_directories("")?
     bind_restored(i, &TREE.stage)?
     let old = rollback_path(i)
     install_restore(i, &TREE.stage, &old)?
@@ -172,7 +235,8 @@ pub fn receive_tree(i: usize, ticket: u64, action: u8, name: &[u8], size: u64, o
     if action == WORLD_PART_BEGIN { return file_status(begin_tree(i, ticket, size, offset)) }
     if TREE.slot != i || TREE.ticket != ticket { return 409 }
     match action {
-        WORLD_PART_DIR | WORLD_PART_FILE | WORLD_PART_EXEC => file_status(open_tree_file(action, name, size)),
+        WORLD_PART_DIR | WORLD_PART_FILE | WORLD_PART_EXEC | WORLD_PART_FILE_META | WORLD_PART_DIR_META =>
+            file_status(open_tree_file(action, name, size, data)),
         WORLD_PART_CHECK | WORLD_PART_DATA => match accept_chunk(action == WORLD_PART_CHECK, offset, digest, data) {
             Ok(true) => 200,
             Ok(false) => 404,
@@ -226,7 +290,7 @@ async fn selected_snapshot(i: usize, which: &[u8], cloud: bool) -> Result<u64, E
 async fn extract_backup(i: usize, id: u64, cloud: bool, root: &[u8]) -> Result<(), Errno> {
     var tmp: [u8; ..1024] = []
     var input = if cloud { make_archive(i, &mut tmp)? } else { regular(&archive_path(i, id), sys.O_RDONLY)? }
-    var result = if cloud { await download_archive(i, id, &mut input) } else { await verify_snapshot(i, id, &input) }
+    var result = if cloud { await download_archive(i, id, &mut input) } else { await verify_snapshot(backup_name(i), id, &input) }
     if result.is_ok() { result = await decode_snapshot(i, id, root, &mut input, cloud) }
     let _ = file.close(input)
     if cloud { let _ = file.remove(&tmp) }
@@ -235,7 +299,7 @@ async fn extract_backup(i: usize, id: u64, cloud: bool, root: &[u8]) -> Result<(
 
 async fn prepare_saved_world(i: usize, which: &[u8], remote: bool, output: &mut [u8; ..1024]) -> Result<(), Errno> {
     let spec = str.strip_prefix(which, "s3 ")
-    let cloud = spec.is_some()
+    let cloud = BACKUP.s3_only || spec.is_some()
     let id = (await selected_snapshot(i, spec.unwrap_or(which), cloud))?
     if !remote {
         if !moving(i) || !restore_target(i) { return Err(CONFLICT) }
@@ -243,7 +307,8 @@ async fn prepare_saved_world(i: usize, which: &[u8], remote: bool, output: &mut 
     }
     let _ = repository(i, true)?
     var root: [u8; >..] = []
-    temp.create_dir_in(&bucket(i), ".rift-move-", &mut root)?
+    let parent = if BACKUP.s3_only { BACKUP.directory } else { bucket(i) }
+    temp.create_dir_in(&parent, ".rift-move-", &mut root)?
     output.extend(&root)
     await extract_backup(i, id, cloud, output)
 }
@@ -265,7 +330,8 @@ pub async fn restore_world(i: usize, which: &[u8]) -> bool {
 }
 
 pub async fn release_saved_world(i: usize, root: &[u8]) {
-    if root.len() != 0 && config.equal(path.dirname(root), &bucket(i)) && str.starts_with(path.basename(root), ".rift-move-") {
+    let parent = if BACKUP.s3_only { BACKUP.directory } else { bucket(i) }
+    if root.len() != 0 && config.equal(path.dirname(root), &parent) && str.starts_with(path.basename(root), ".rift-move-") {
         let _ = await remove_tree(root, false)
     }
 }

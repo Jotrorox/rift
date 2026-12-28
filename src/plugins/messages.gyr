@@ -5,90 +5,72 @@ use exec.event
 use lua
 use presentation
 
-const MAX_SUBS: usize = 64
+// Every generation has a private range. A replacement can register its
+// entire set before the previous worker retires, without consuming another
+// plugin's quota or exposing staged filters to the broker.
+const PER_PLUGIN: usize = bus.COMPONENT_SUBSCRIPTIONS
+const MAX_SUBS: usize = MAX * PER_PLUGIN
 struct Subscription {
-    active: bool, dynamic: bool, owner: usize, subject: [u8; ..bus.SUBJECT], group: [u8; ..bus.QUEUE_NAME],
+    active: bool, handle: u32, subject: [u8; ..bus.SUBJECT], group: [u8; ..bus.QUEUE_NAME],
 }
-const NONE_SUB: Subscription = Subscription { active: false, dynamic: false, owner: MAX, subject: [], group: [] }
+const NONE_SUB: Subscription = Subscription { active: false, handle: 0, subject: [], group: [] }
 static var SUBS: [Subscription; MAX_SUBS] = [NONE_SUB; MAX_SUBS]
+static var BOUND: [usize; ..bus.DYNAMIC_SCRIPTS] = []
 static var CURSOR: usize = 0
-static var RENEW: [bool; MAX_SUBS] = [false; MAX_SUBS]
+static var NEXT_SUB: [u32; MAX] = [0; MAX]
 static var REFRESH: bool = false
 static var LUA_LISTENER: bool = false
 
 fn restore_subscriptions(i: usize) {
-    for k in 0..MAX_SUBS {
+    for k in i * PER_PLUGIN..(i + 1) * PER_PLUGIN {
         let s = &mut SUBS[k]
-        if s.owner == i && s.active != RENEW[k] {
-            s.active = RENEW[k]
+        if s.handle != 0 && !s.active {
+            s.active = true
             REFRESH = true
         }
     }
     if REFRESH { event.wake_set(LUA_OWNER) }
 }
 
+// A restarted worker builds new registrations during init. Stale handles,
+// including ones released during init, never address a replacement.
 fn pause_subscriptions(i: usize) {
-    for k in 0..MAX_SUBS {
-        let s = &mut SUBS[k]
-        if s.owner != i { continue }
-        if s.active { REFRESH = true }
-        s.active = false
-        RENEW[k] = false
-        if s.dynamic { SUBS[k] = NONE_SUB }
+    for k in i * PER_PLUGIN..(i + 1) * PER_PLUGIN {
+        if SUBS[k].active { REFRESH = true }
+        SUBS[k] = NONE_SUB
     }
     if REFRESH { event.wake_set(LUA_OWNER) }
 }
 
 fn subscribe(i: usize, subject: &[u8], group: &[u8]) -> bool {
     let dynamic = WORKERS[i].state != State.Starting
-    if dynamic {
-        if !available(i) || !requested(i, ipc.BUS) || config.PENDING {
-            return reply(i, false, 0, "subscribe from init or a running message handler")
-        }
-        var used: usize = 0
-        for s in &SUBS { if s.owner != MAX && PUBLISHED[s.owner] { used += 1 } }
-        if used >= MAX_SUBS / 2 { return reply(i, false, 0, "too many component subscriptions") }
+    if dynamic && (!available(i) || !requested(i, ipc.BUS) || config.PENDING) {
+        return reply(i, false, 0, "subscribe from init or a running message handler")
     }
-    if !bus.valid_subject(subject, true) || !bus.valid_queue(group) { return reply(i, false, 0, "invalid subject or group") }
-    if PUBLISHED[i] && !dynamic {
-        for k in 0..MAX_SUBS {
-            let s = &SUBS[k]
-            if s.owner == i && !RENEW[k] && config.equal(subject, &s.subject) && config.equal(group, &s.group) {
-                RENEW[k] = true
-                return reply(i, true, k + 1, "")
-            }
-        }
-        return reply(i, false, 0, "changing subscriptions requires a plugin reload")
-    }
-    for k in 0..MAX_SUBS {
-        if SUBS[k].owner != MAX { continue }
-        SUBS[k] = NONE_SUB
-        SUBS[k].owner = i
+    if !bus.component_subscription(subject, group) { return reply(i, false, 0, "invalid subject or group") }
+    for k in i * PER_PLUGIN..(i + 1) * PER_PLUGIN {
+        if SUBS[k].handle != 0 { continue }
+        if NEXT_SUB[i] == 0xffffffff { return reply(i, false, 0, "subscription handles exhausted") }
+        NEXT_SUB[i] += 1
+        SUBS[k].handle = NEXT_SUB[i]
         SUBS[k].active = dynamic
-        SUBS[k].dynamic = dynamic
-        RENEW[k] = true
         SUBS[k].subject.extend(subject)
         SUBS[k].group.extend(group)
         if dynamic { REFRESH = true; event.wake_set(LUA_OWNER) }
-        return reply(i, true, k + 1, "")
+        return reply(i, true, NEXT_SUB[i] as usize, "")
     }
-    reply(i, false, 0, "too many component subscriptions")
+    reply(i, false, 0, "a plugin may hold at most 256 subscriptions")
 }
 
 fn unsubscribe(i: usize, handle: u64) -> bool {
-    if handle == 0 || handle > MAX_SUBS as u64 { return false }
-    let s = &mut SUBS[handle as usize - 1]
-    if s.owner != i { return false }
-    if WORKERS[i].state == State.Starting {
-        let existed = RENEW[handle as usize - 1]
-        RENEW[handle as usize - 1] = false
-        return existed
+    if handle == 0 { return false }
+    for k in i * PER_PLUGIN..(i + 1) * PER_PLUGIN {
+        if SUBS[k].handle as u64 != handle { continue }
+        if SUBS[k].active { REFRESH = true; event.wake_set(LUA_OWNER) }
+        SUBS[k] = NONE_SUB
+        return true
     }
-    if !s.active { return false }
-    s.active = false
-    if s.dynamic { SUBS[handle as usize - 1] = NONE_SUB; RENEW[handle as usize - 1] = false }
-    if PUBLISHED[i] { REFRESH = true; event.wake_set(LUA_OWNER) }
-    true
+    false
 }
 
 pub fn bind(lua_listener: bool) {
@@ -98,13 +80,17 @@ pub fn bind(lua_listener: bool) {
     LUA_OWNER = event.me()
     REFRESH = false
     LUA_LISTENER = lua_listener
-    var needed = lua_listener
-    for k in 0..MAX_SUBS { if SUBS[k].active { needed = true } }
-    if !needed { bus.unbind(); return }
+    BOUND.clear()
+    for i in &ORDER {
+        for k in i * PER_PLUGIN..(i + 1) * PER_PLUGIN {
+            if SUBS[k].active { BOUND.push(k) }
+        }
+    }
+    if !lua_listener && BOUND.len() == 0 { bus.unbind(); return }
     bus.bind()
-    for k in 0..MAX_SUBS {
+    for k in &BOUND {
         let s = &SUBS[k]
-        if s.active && !bus.subscribe_script(&s.subject, &s.group) { config.FAILURES += 1 }
+        if !bus.subscribe_script(&s.subject, &s.group) { config.FAILURES += 1 }
     }
 }
 
@@ -131,21 +117,23 @@ pub fn message(m: &mut lua.VM, ctx: lua.HostValue) -> Result<bool, lua.Error> {
     let data = field(m, ctx, "payload")?
     let response = field(m, ctx, "reply")?
     var sent = false
-    for k in 0..MAX_SUBS {
-        let j = (k + CURSOR) % MAX_SUBS
+    for k in 0..BOUND.len() {
+        let slot = (k + CURSOR) % BOUND.len()
+        let j = BOUND[slot]
+        let owner = j / PER_PLUGIN
         let s = &SUBS[j]
-        if !s.active || !requested(s.owner, ipc.BUS) || !config.equal(group, &s.group) || !config.equal(filter, &s.subject) { continue }
-        let at = match acquire(s.owner, 0) { Some(at) => at, None => { observer_metric(s.owner, ipc.BUS, false); config.FAILURES += 1; continue } }
+        if !s.active || !requested(owner, ipc.BUS) || !config.equal(group, &s.group) || !config.equal(filter, &s.subject) { continue }
+        let at = match acquire(owner, 0) { Some(at) => at, None => { observer_metric(owner, ipc.BUS, false); config.FAILURES += 1; continue } }
         let f = &mut QUEUE[LOCAL_SLOTS]
         ipc.start(f, ipc.CALL)
         ipc.put(f, ipc.BUS as u8)
-        ipc.wide(f, j as u64 + 1)
+        ipc.wide(f, s.handle as u64)
         ipc.bytes(f, subject)
         ipc.bytes(f, data)
         ipc.bytes(f, response)
         accepted(at)
         sent = true
-        if group.len() != 0 { CURSOR = j + 1; break }
+        if group.len() != 0 { CURSOR = slot + 1; break }
     }
     Ok(sent)
 }

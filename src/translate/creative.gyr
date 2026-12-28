@@ -1,0 +1,100 @@
+// A creative write names the destination, never the source. Keep a small
+// index of the actual views sent to the player, including ordinary items
+// and evicted observations. A key can only locate or veto a candidate.
+// The existing record checks still require the complete issued stack.
+use str
+use wire
+
+const PLAYER_SLOTS: usize = 46
+const CREATIVE_BLOCKED: u8 = 255
+
+fn creative_key(stack: &[u8]) -> u32 {
+    let key = str.hash(stack) as u32
+    if key == 0 { 1 } else { key }
+}
+
+fn record_view(t: &mut State, r: &mut Reader, index: usize, start: usize) {
+    flush_to(r, r.at)
+    let end = r.out.len()
+    if r.bad || end <= start + 2 { return }
+    if r.target < 770 {
+        t.player_views[index] = creative_key(&r.out[start..end])
+        return
+    }
+    if end - start > 65535 { return }
+    // A stack without added components has identical wire encodings.
+    var header = wire.reader()
+    let _ = wire.varint(&r.out[start..end], &mut header)
+    let _ = wire.varint(&r.out[start..end], &mut header)
+    if wire.varint(&r.out[start..end], &mut header) == 0 && !header.bad {
+        t.player_views[index] = creative_key(&r.out[start..end])
+        return
+    }
+    // A native item can have the same appearance as a named substitute.
+    // Compare both in the length-delimited creative packet format.
+    var expected: [u8; >..] = []
+    if standin_wire(&mut r.out[start..end], r.target, r.source, &mut expected) {
+        t.player_views[index] = creative_key(&expected)
+    }
+}
+
+fn forget_player_slot(t: &mut State, index: usize) {
+    if caves_pair(t.client, t.backend) { caves_forget_slot(t, 0, index) } else { standin_forget(t, 0, index) }
+}
+
+fn discard_lifted(t: &mut State) {
+    if t.lifted_slot == 0 { return }
+    forget_player_slot(t, t.lifted_slot as usize - 1)
+    t.lifted_slot = 0
+}
+
+// Slots are encoded as index + 1. Zero means no earlier stage has
+// identified a source. 255 blocks restoration for the rest of the route.
+fn creative_origin(t: &State, index: usize, key: u32) -> u8 {
+    if t.creative_source == CREATIVE_BLOCKED { return CREATIVE_BLOCKED }
+    if t.creative_source != 0 {
+        let expected = t.player_views[t.creative_source as usize - 1]
+        if expected != 0 && expected != key { return CREATIVE_BLOCKED }
+        return t.creative_source
+    }
+    if t.lifted_slot != 0 && t.player_views[t.lifted_slot as usize - 1] == key {
+        if t.lifted_slot as usize == index + 1 { return CREATIVE_BLOCKED }
+        return t.lifted_slot
+    }
+    if t.player_views[index] == key { return (index + 1) as u8 }
+    var candidate: u8 = 0
+    var observed = false
+    for i in 0..PLAYER_SLOTS {
+        if t.player_views[i] != 0 { observed = true }
+        if t.player_views[i] != key { continue }
+        if candidate != 0 { return CREATIVE_BLOCKED }
+        candidate = (i + 1) as u8
+    }
+    // Do not let a later stage dropping the changed field turn a
+    // mismatched stack into an apparently exact copy.
+    if observed && candidate == 0 { CREATIVE_BLOCKED } else { candidate }
+}
+
+fn creative_stack(t: &mut State, r: &mut Reader, index: usize) {
+    if r.bad { return }
+    let raw = &r.bytes[r.at..r.end]
+    let empty = if r.source < 404 { str.eq(raw, &[255, 255]) } else { str.eq(raw, &[0]) }
+    let caves = caves_pair(t.client, t.backend)
+    if index < PLAYER_SLOTS && empty {
+        // A move can arrive as clear followed directly by placement.
+        // Expire the old slot on the very next packet, successful or not.
+        discard_lifted(t)
+        if t.player_views[index] != 0 { t.lifted_slot = (index + 1) as u8 } else { forget_player_slot(t, index) }
+        inventory_item(r, true)
+    } else {
+        t.creative_source = if index < PLAYER_SLOTS { creative_origin(t, index, creative_key(raw)) } else { CREATIVE_BLOCKED }
+        let source = if t.creative_source == 0 { index } else { t.creative_source as usize - 1 }
+        if source != index && index < PLAYER_SLOTS { forget_player_slot(t, index) }
+        if source >= PLAYER_SLOTS { inventory_item(r, true) } else if caves {
+            caves_pick_slot(t, r, 0, source, true)
+        } else if !standin_return(t, r, 0, source, true) { inventory_item(r, true) }
+        discard_lifted(t)
+    }
+    // Open menus can mirror a player slot under a different index.
+    if !caves { standin_forget(t, -1) }
+}

@@ -7,23 +7,28 @@ use link
 use lua
 use lua.HostValue
 use managed
+use mem
 use permissions
 use players
 use str
 use wire
 
-struct TabOverride { owner: usize, head: bool, foot: bool, header: [u8; ..4096], footer: [u8; ..4096] }
-const OVERRIDES: usize = 512
-static var CUSTOM: [TabOverride; OVERRIDES] = [TabOverride { owner: 0, head: false, foot: false, header: [], footer: [] }; OVERRIDES]
+static var CUSTOM: Option<mem.Rows<u8>> = None
 static var NCUSTOM: usize = 0
 
+fn take_custom() -> mem.Rows<u8> {
+    let owned = CUSTOM
+    CUSTOM = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
+
 fn free_custom(slot: usize) {
-    let owner = VIEWS[slot].custom
-    if owner > 0 {
-        CUSTOM[owner - 1].owner = 0
-        VIEWS[slot].custom = 0
-        NCUSTOM -= 1
-    }
+    if VIEWS[slot].custom == 0 { return }
+    var rows = take_custom()
+    erase_row(&mut rows, slot)
+    CUSTOM = Some(rows)
+    VIEWS[slot].custom = 0
+    NCUSTOM -= 1
 }
 
 fn custom_tab(slot: usize, m: &mut lua.VM, first: HostValue, second: HostValue) -> Result<bool, lua.Error> {
@@ -43,32 +48,23 @@ fn custom_tab(slot: usize, m: &mut lua.VM, first: HostValue, second: HostValue) 
     let n = data.len()
     if !absent(foot) && !text_value(m, foot, &mut data)? { return Ok(false) }
     if !tab_list(slot, &data[0..n], &data[n..data.len()]) { return Ok(false) }
-    let item = &mut CUSTOM[VIEWS[slot].custom - 1]
-    item.head = !absent(head)
-    item.foot = !absent(foot)
+    if absent(head) { VIEWS[slot].custom = 2 }
+    if absent(foot) { VIEWS[slot].custom = 1 }
     Ok(true)
 }
 
 pub fn tab_list(slot: usize, header: &[u8], footer: &[u8]) -> bool {
     if slot >= players.MAX || !players.SLOTS[slot].joined || header.len() > 4096 || footer.len() > 4096 { return false }
-    if VIEWS[slot].custom == 0 {
-        for i in 0..OVERRIDES {
-            if CUSTOM[i].owner == 0 {
-                CUSTOM[i].owner = slot + 1
-                VIEWS[slot].custom = i + 1
-                NCUSTOM += 1
-                break
-            }
-        }
-    }
-    if VIEWS[slot].custom == 0 { return false }
-    let entry = &mut CUSTOM[VIEWS[slot].custom - 1]
-    entry.head = true
-    entry.foot = true
-    entry.header.clear()
-    entry.footer.clear()
-    entry.header.extend(header)
-    entry.footer.extend(footer)
+    var data: [u8; >..] = []
+    data.extend(header)
+    data.extend(footer)
+    var rows = take_custom()
+    let ok = store_bytes(&mut rows, slot, &data)
+    CUSTOM = Some(rows)
+    if !ok { return false }
+    if VIEWS[slot].custom == 0 { NCUSTOM += 1 }
+    VIEWS[slot].custom = 3
+    VIEWS[slot].split = header.len()
     players.wake(slot)
     true
 }
@@ -141,16 +137,16 @@ fn update_header(slot: usize, c: &mut link.Link, force: bool) -> Result<(), link
     let (total, here) = counts(p)
     var packet: [u8; >..] = []
     wire.put_varint(&mut packet, tab_ids(p.protocol).header)
-    if index == 0 || !CUSTOM[index - 1].head {
-        tab_line(&mut packet, p, view(cfg, cfg.tabs.header), total, here)
-    } else {
-        tab_line(&mut packet, p, &CUSTOM[index - 1].header, total, here)
+    var custom: [u8; >..] = []
+    if index != 0 {
+        let rows = take_custom()
+        custom.extend(mem.row(&rows, slot))
+        CUSTOM = Some(rows)
     }
-    if index == 0 || !CUSTOM[index - 1].foot {
-        tab_line(&mut packet, p, view(cfg, cfg.tabs.footer), total, here)
-    } else {
-        tab_line(&mut packet, p, &CUSTOM[index - 1].footer, total, here)
-    }
+    let head: &[u8] = if index & 1 == 0 { view(cfg, cfg.tabs.header) } else { &custom[0..state.split] }
+    let foot: &[u8] = if index & 2 == 0 { view(cfg, cfg.tabs.footer) } else { &custom[state.split..custom.len()] }
+    tab_line(&mut packet, p, head, total, here)
+    tab_line(&mut packet, p, foot, total, here)
     let hash = str.hash(&packet)
     if force || !state.owns || state.header != hash {
         link.queue(c, &packet)?
@@ -250,24 +246,24 @@ fn shared_group(cfg: &Settings, a: usize, b: usize) -> bool {
     false
 }
 
-fn sync_entry(slot: usize, c: &mut link.Link, uuid: &[u8; 16], name: &[u8], server: &[u8], profile_slot: usize, connection: u64, elsewhere: bool) -> Result<(), link.Fault> {
+fn sync_entry(slot: usize, page: &mut mem.Buffer<Record>, c: &mut link.Link, uuid: &[u8; 16], name: &[u8], server: &[u8], profile_slot: usize, connection: u64, elsewhere: bool) -> Result<(), link.Fault> {
     let viewer = &players.SLOTS[slot]
     let cfg = &CONFIGS[CURRENT]
     if !elsewhere && !cfg.tabs.all || profile_slot < players.MAX && !visible(viewer, name, server) { return Ok(()) }
-    var id = find_record(slot, uuid, false)
+    var id = find_record(slot, page, uuid, false)
     var add = id == 0
     if add {
         if !elsewhere { return Ok(()) }
-        id = find_record(slot, uuid, true)
+        id = find_record(slot, page, uuid, true)
         if id == 0 { return Ok(()) }
-        RECORDS[id as usize - 1].remote = true
+        mem.values_mut(page)[id as usize - 1].remote = 1
     }
-    let e = &mut RECORDS[id as usize - 1]
-    if e.seen == CYCLE || e.remote && !elsewhere || !e.remote && !cfg.tabs.all { return Ok(()) }
+    let e = &mut mem.values_mut(page)[id as usize - 1]
+    if e.seen == CYCLE || e.remote != 0 && !elsewhere || e.remote == 0 && !cfg.tabs.all { return Ok(()) }
     e.seen = CYCLE
     // A logout and new login can coalesce into a single roster snapshot.
     // Refresh the profile even when the account UUID and display survived.
-    if e.remote && !add && e.connection != connection {
+    if e.remote != 0 && !add && e.connection != connection {
         removals(c, viewer.protocol, uuid)?
         add = true
     }
@@ -289,6 +285,17 @@ fn sync_entry(slot: usize, c: &mut link.Link, uuid: &[u8; 16], name: &[u8], serv
 }
 
 fn sync_roster(slot: usize, c: &mut link.Link) -> Result<(), link.Fault> {
+    let tabs = &CONFIGS[CURRENT].tabs
+    if VIEWS[slot].head == 0 && !tabs.network && !tabs.group && !tabs.all { return Ok(()) }
+    var page = mem.empty<Record>()
+    if !swap_records(slot, &mut page) { let _ = mem.release(page); return Err(link.Fault.Invalid) }
+    let result = sync_page(slot, &mut page, c)
+    let _ = swap_records(slot, &mut page)
+    let _ = mem.release(page)
+    result
+}
+
+fn sync_page(slot: usize, page: &mut mem.Buffer<Record>, c: &mut link.Link) -> Result<(), link.Fault> {
     let viewer = &players.SLOTS[slot]
     let cfg = &CONFIGS[CURRENT]
     let append = cfg.tabs.network || cfg.tabs.group
@@ -299,7 +306,7 @@ fn sync_roster(slot: usize, c: &mut link.Link) -> Result<(), link.Fault> {
             let p = &players.SLOTS[i]
             if !p.joined { continue }
             let elsewhere = p.backend != viewer.backend && (cfg.tabs.network || shared_group(cfg, viewer.backend, p.backend))
-            sync_entry(slot, c, &p.uuid, &p.name, config.instance(p.backend), i, p.id, elsewhere)?
+            sync_entry(slot, page, c, &p.uuid, &p.name, config.instance(p.backend), i, p.id, elsewhere)?
         }
         for i in 0..cluster.count() {
             if let Some(p) = cluster.remote(i) {
@@ -309,7 +316,7 @@ fn sync_roster(slot: usize, c: &mut link.Link) -> Result<(), link.Fault> {
                 if !same && cfg.tabs.group {
                     if let Some(at) = config.backend(&p.backend) { elsewhere = shared_group(cfg, viewer.backend, at) }
                 }
-                sync_entry(slot, c, &p.uuid, &p.name, &p.backend, players.MAX + i, p.id, elsewhere)?
+                sync_entry(slot, page, c, &p.uuid, &p.name, &p.backend, players.MAX + i, p.id, elsewhere)?
             }
         }
     }
@@ -317,11 +324,11 @@ fn sync_roster(slot: usize, c: &mut link.Link) -> Result<(), link.Fault> {
     var prev: u32 = 0
     var id = VIEWS[slot].head
     while id != 0 {
-        let e = &mut RECORDS[id as usize - 1]
+        let e = &mut mem.values_mut(page)[id as usize - 1]
         let next = e.next
-        if e.seen != CYCLE && e.remote {
+        if e.seen != CYCLE && e.remote != 0 {
             gone.extend(&e.uuid)
-            forget(slot, id, prev)
+            forget(slot, page, id, prev)
         } else {
             if e.seen != CYCLE && e.display != 0 {
                 update_player(c, viewer, "", "", &e.uuid, false, "", 0)?
@@ -349,11 +356,13 @@ pub fn clear_tab(slot: usize, protocol: i32, c: &mut link.Link) -> Result<(), li
     if slot >= players.MAX { return Ok(()) }
     var gone: [u8; >..] = []
     var id = VIEWS[slot].head
+    let rows = take_records()
     while id != 0 {
-        let e = &RECORDS[id as usize - 1]
+        let e = mem.row(&rows, slot)[id as usize - 1]
         gone.extend(&e.uuid)
         id = e.next
     }
+    RECORDS = Some(rows)
     removals(c, protocol, &gone)?
     drop_records(slot)
     refresh_bars(slot, c, true)?

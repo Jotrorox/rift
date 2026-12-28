@@ -1,0 +1,29 @@
+// SQL headers are numbered densely. Raft uses the same deterministic
+// order on every replica. An owner survives an uninstall or a reload.
+use str
+
+static var NAMES: [[u8; ..32]; ..OWNERS] = []
+
+pub fn owners() -> usize { NAMES.len() }
+
+pub fn owner_at(slot: usize) -> &[u8] { &NAMES[slot - 1] }
+
+pub fn find(owner: &[u8]) -> usize {
+    for k in 0..NAMES.len() { if str.eq(owner, &NAMES[k]) { return k + 1 } }
+    0
+}
+
+pub fn register(name: &[u8]) -> usize {
+    let n = find(name)
+    if n != 0 { return n }
+    if name.len() == 0 || name.len() > 32 || NAMES.len() == OWNERS { return 0 }
+    var owner: [u8; ..32] = []
+    owner.extend(name)
+    NAMES.push(owner)
+    NAMES.len()
+}
+
+pub fn forget_owners() {
+    for k in 0..NAMES.len() { release(take(k + 1)) }
+    NAMES.clear()
+}

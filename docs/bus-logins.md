@@ -28,8 +28,8 @@ messaging = {
 Names are case-sensitive, 1–64 ASCII letters, digits, dots, underscores or
 hyphens. Tokens must be distinct, 32–1,024 bytes each, with no control
 characters. Generate them with a cryptographically secure random source,
-for example `openssl rand -hex 32`. The broker supports 32 manual principals
-and 32 distinct grants in each direction per principal after preset
+for example `openssl rand -hex 32`. The broker supports 1,024 manual principals
+and 1,024 distinct grants in each direction per principal after preset
 expansion. Repeated grants are collapsed. Restart the broker to change the
 manual principals, their grants or environment tokens.
 
@@ -147,8 +147,8 @@ that definition, even when another host currently runs the game.
 
 The owner supplies a verifier for the current launch over the authenticated
 peer link. An alternate must have received that verifier and have matching
-grants. A broker restart clears its in-memory verifiers. A stopped or
-replaced game loses its sessions and its old token stops working.
+grants. A stopped or replaced game loses its sessions and its old token
+stops working.
 
 With `cluster.storage_path` and [`keep_running = true`](managed-servers.md),
 an alternate can keep an existing connection and accept a reconnect while
@@ -158,6 +158,20 @@ alternate pauses delivery and refuses new logins until quorum returns.
 After three seconds without a fresh confirmation, the alternate closes
 the sessions and needs the owner to supply the verifier again. Other
 launches and clusters without Raft still require a live link to the owner.
+
+An alternate that already knows a kept launch can also restart while the
+owner is down. It stores the verifier and the launch's probe key in
+encrypted `.rift-broker-logins` inside its private `cluster.storage_path`.
+The file contains no game tokens. It is local to this member and excluded
+from Raft snapshots and portable backups. Keep the directory out of game,
+template and backup trees. Never copy this file to a replacement member.
+
+On restart, the alternate consumes that file and refuses logins until it
+has a majority, the same committed registration and a fresh reply from
+the original keeper. A missing or unreadable file, a changed owner,
+endpoint or grant list, or a withdrawn delegation requires a new
+confirmation from the owner. Disabling the delegation and enabling it
+again also requires a new confirmation.
 
 Allow private UDP traffic from the alternate to the game host for this
 check. The keeper binds a separate ephemeral port on the configured game

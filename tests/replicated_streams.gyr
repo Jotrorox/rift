@@ -244,7 +244,7 @@ fn journal_checkpoint_keeps_maximum_labels_and_pending_deliveries() {
 
 #[test]
 fn journal_full_size_ring_wraps_and_keeps_default_consumer_capacity() {
-    assert(!journal_config("local t={} for i=1,33 do t['s'..i]={} end return {messaging={replicated_streams=true,streams=t}}"))
+    assert(!journal_config("local t={} for i=1,1025 do t['s'..i]={} end return {messaging={replicated_streams=true,streams=t}}"))
     assert(journal_config("local t={jobs={subjects={'game.>'}}} for i=1,31 do t['s'..i]={} end return {messaging={replicated_streams=true,streams=t}}"))
     bus.commit()
     var payload: [u8; >..] = []
@@ -277,4 +277,169 @@ fn journal_full_size_ring_wraps_and_keeps_default_consumer_capacity() {
     assert(reader.is_done())
     journal_apply(13, 2, 2202000, &mut reply)
     assert(reply[5] == 14 && bytes.get_u64be(&reply, 6) == 2 && bytes.get_u32be(&reply, 22) == 2)
+}
+
+#[test]
+fn journal_large_consumers_and_pending_round_trip() {
+    assert(journal_config("return {messaging={replicated_streams=true,streams={jobs={max_messages=10000000,max_bytes=17179869184,max_consumers=65536}}}}"))
+    bus.commit()
+    var reply: [u8; >..<] = []
+    var args: [u8; >..<] = []
+    journal_op(10, "game.>", &mut args)
+    for i in 0..257 {
+        reply.clear()
+        bus.apply_stream(&args, 1, 2000000 + i as u64, &mut reply).unwrap()
+        assert(reply[0] == 0 && bytes.get_u64be(&reply, 6) == (i + 1) as u64)
+    }
+    args.clear()
+    journal_op(12, "game.>", &mut args)
+    bytes.set_u32be(&mut args, args.len() - 4, 65536)
+    assert(bus.valid_stream_request(&args) && !bus.valid_stream_request(&args, true))
+    reply.clear()
+    bus.apply_stream(&args, 1, 2001000, &mut reply).unwrap()
+    assert(reply[0] == 0)
+    args.clear()
+    journal_op(13, "game.>", &mut args)
+    bytes.set_u32be(&mut args, args.len() - 4, 257)
+    assert(!bus.valid_stream_request(&args))
+    bytes.set_u32be(&mut args, args.len() - 4, 256)
+    assert(bus.valid_stream_request(&args) && !bus.valid_stream_request(&args, true))
+    reply.clear()
+    bus.apply_stream(&args, 1, 2001001, &mut reply).unwrap()
+    assert(reply.len() == 6 + 256 * (29 + 8 + 7))
+    journal_apply(13, 1, 2001002, &mut reply)
+    assert(reply[5] == 14 && bytes.get_u64be(&reply, 6) == 257)
+    // Insert names in reverse order. The directory cannot rely on slot
+    // order when searching or serializing restored consumers.
+    var owner: [u8; 3] = [b'a'; 3]
+    for i in 0..256 {
+        owner[1] = b'z' - (i / 16) as u8
+        owner[2] = b'z' - (i % 16) as u8
+        journal_full_request(12, "jobs", &owner, "game.job", &mut args)
+        reply.clear()
+        bus.apply_stream(&args, 1, 2001003, &mut reply).unwrap()
+        assert(reply[0] == 0)
+    }
+    var image: [u8; >..] = []
+    bus.stream_image(&mut image)
+    assert(str.eq(&image[4..8], "RBR3"))
+    var reader = bytes.reader(&image)
+    bus.restore_streams(&mut reader).unwrap()
+    assert(reader.is_done())
+    var stable: [u8; >..] = []
+    bus.stream_image(&mut stable)
+    assert(str.eq(&image, &stable))
+    journal_apply(15, 2, 2001004, &mut reply)
+    assert(reply[0] == 0)
+    journal_apply(13, 2, 2001005, &mut reply)
+    assert(bytes.get_u64be(&reply, 6) == 2 && bytes.get_u32be(&reply, 22) == 2)
+}
+
+#[test]
+fn journal_memory_streams_never_enter_snapshots_or_raft() {
+    assert(journal_config("return {messaging={replicated_streams=true,streams={jobs={replicated=false},durable={}}}}"))
+    bus.commit()
+    assert(bus.shared_streams() && bus.replicated_streams())
+    var original: [u8; >..] = []
+    bus.stream_image(&mut original)
+    var args: [u8; >..<] = []
+    var reply: [u8; >..<] = []
+    for code in 10..14 {
+        if code == 11 { continue }
+        args.clear()
+        journal_op(code as u8, "game.>", &mut args)
+        assert(!bus.valid_stream_request(&args))
+        args[0] |= 64
+        assert(!bus.valid_stream_request(&args))
+        reply.clear()
+        bus.execute_transient(&args, 5, 2000000, &mut reply).unwrap()
+        assert(reply[0] == 0)
+    }
+    assert(reply[5] == 14 && bytes.get_u64be(&reply, 6) == 1)
+    var current: [u8; >..] = []
+    bus.stream_image(&mut current)
+    assert(str.eq(&original, &current))
+    var reader = bytes.reader(&current)
+    bus.restore_streams(&mut reader).unwrap()
+    reply.clear()
+    bus.execute_transient(&args, 5, 2000001, &mut reply).unwrap()
+    assert(reply.len() == 6 && reply[5] == 2)
+    reply.clear()
+    bus.execute_transient(&args, 6, 2000002, &mut reply).unwrap()
+    assert(reply[0] == 2)
+    args.clear()
+    journal_op(10, "game.>", &mut args)
+    args[0] |= 64
+    reply.clear()
+    bus.execute_transient(&args, 6, 2000003, &mut reply).unwrap()
+    assert(reply[5] == 11 && bytes.get_u64be(&reply, 6) == 1)
+}
+
+#[test]
+fn journal_full_consumer_and_delivery_windows() {
+    assert(journal_config("return {messaging={replicated_streams=true,streams={jobs={max_consumers=65536,max_messages=10000000,max_bytes=17179869184}}}}"))
+    bus.commit()
+    var args: [u8; >..<] = []
+    var out: [u8; >..<] = []
+    journal_op(10, "game.>", &mut args)
+    for i in 0..65537 {
+        out.clear()
+        bus.apply_stream(&args, 1, 2000000 + i as u64, &mut out).unwrap()
+        assert(out[0] == 0)
+    }
+    args.clear()
+    journal_op(12, "game.>", &mut args)
+    bytes.set_u32be(&mut args, args.len() - 4, 65536)
+    out.clear()
+    bus.apply_stream(&args, 1, 2200000, &mut out).unwrap()
+    assert(out[0] == 0)
+    args.clear()
+    journal_op(13, "game.>", &mut args)
+    bytes.set_u32be(&mut args, args.len() - 4, 256)
+    for i in 0..256 {
+        out.clear()
+        bus.apply_stream(&args, 1, 2200000 + i as u64, &mut out).unwrap()
+        assert(out.len() == 6 + 256 * 44 && bytes.get_u64be(&out, 6) == i as u64 * 256 + 1)
+    }
+    journal_apply(13, 1, 2201000, &mut out)
+    assert(out.len() == 6)
+    var owner: [u8; 2] = [b'A'; 2]
+    var name: [u8; 4] = [b'A'; 4]
+    for i in 0..65536 {
+        owner[1] = b'A' + (i / 16384) as u8
+        name[0] = b'A' + ((i / 4096) % 16) as u8
+        name[1] = b'A' + ((i / 256) % 16) as u8
+        name[2] = b'A' + ((i / 16) % 16) as u8
+        name[3] = b'A' + (i % 16) as u8
+        args.clear()
+        args.push(12)
+        bus.put_string(&mut args, &owner)
+        args.extend("\x00\x01")
+        bus.put_string(&mut args, "game.>")
+        bus.put_string(&mut args, "jobs")
+        bus.put_string(&mut args, &name)
+        bus.put_string(&mut args, "game.job")
+        var settings: [u8; 16] = [0; 16]
+        bytes.set_u32be(&mut settings, 8, 60000)
+        bytes.set_u32be(&mut settings, 12, 65536)
+        args.extend(&settings)
+        out.clear()
+        bus.apply_stream(&args, 1, 2202000 + i as u64, &mut out).unwrap()
+        assert(out[0] == (if i < 65535 { 0 } else { 3 }))
+    }
+    var image: [u8; >..] = []
+    bus.stream_image(&mut image)
+    var r = bytes.reader(&image)
+    bus.restore_streams(&mut r).unwrap()
+    assert(r.is_done())
+    args.clear()
+    journal_op(15, "game.>", &mut args)
+    for i in 0..65536 {
+        bytes.set_u64be(&mut args, args.len() - 8, i as u64 + 1)
+        out.clear()
+        bus.apply_stream(&args, 1, 2300000 + i as u64, &mut out).unwrap()
+        assert(out[0] == 0)
+    }
+    journal_apply(13, 2, 4000000, &mut out)
+    assert(bytes.get_u64be(&out, 6) == 65537)
 }

@@ -34,7 +34,7 @@ fn same_track(a: &Track, b: &Track) -> bool {
 }
 
 fn same_group(a: &Group, b: &Group) -> bool {
-    a.source == b.source && a.weight == b.weight && equal(&a.display, &b.display)
+    a.source == b.source && a.weight == b.weight && same_bytes(a.display, b.display)
 }
 
 fn record(kind: EffectKind, old: usize, new: usize, previous: usize, destination: usize) {
@@ -45,6 +45,11 @@ fn record(kind: EffectKind, old: usize, new: usize, previous: usize, destination
 // Shared scratch keeps large imports off the command and session stacks.
 static var OWNER_MAP: [usize; OWNERS] = [0; OWNERS]
 static var PAIRED: [bool; OWNERS] = [false; OWNERS]
+
+static var EFFECT_SEEN: [bool; NODES] = [false; NODES]
+static var EFFECT_DIRTY: [bool; GROUPS] = [false; GROUPS]
+static var EFFECT_HEADS: [u32; GROUPS] = [0; GROUPS]
+static var EFFECT_LINKS: [u32; NODES] = [0; NODES]
 
 fn collect_effects(old: &State, next: &State) {
     EFFECTS.clear()
@@ -92,7 +97,8 @@ fn collect_effects(old: &State, next: &State) {
         if track(old, &next.tracks[i].name) == NO { record(EffectKind.Track, NO, i, NO, NO) }
     }
     build_slots(next)
-    var seen: [bool; NODES] = [false; NODES]
+    let seen = &mut EFFECT_SEEN
+    for i in 0..next.nodes.len() { seen[i] = false }
     for i in 0..old.nodes.len() {
         let n = &old.nodes[i]
         let owner = owners[n.owner]
@@ -110,22 +116,24 @@ fn collect_effects(old: &State, next: &State) {
     }
     // A group change invalidates every reachable user's cached subject.
     // Walk the reverse parent edges once. Cycles cannot add a group twice.
-    var dirty: [bool; GROUPS] = [false; GROUPS]
-    var pending: [usize; ..GROUPS] = []
+    let dirty = &mut EFFECT_DIRTY
+    var pending: [usize; >..] = []
     var removed = false
     for i in 0..old.groups.len() { if REMOVED[i] { removed = true; break } }
     for i in 0..next.groups.len() {
-        if AFFECTED[i] { dirty[i] = true; pending.push(i) }
+        dirty[i] = AFFECTED[i]
+        if dirty[i] { pending.push(i) }
     }
     if pending.len() == 0 && !removed { return }
-    var heads: [u16; GROUPS] = [0; GROUPS]
-    var links: [u16; NODES] = [0; NODES]
+    let heads = &mut EFFECT_HEADS
+    let links = &mut EFFECT_LINKS
+    for i in 0..next.groups.len() { heads[i] = 0 }
     for i in 0..next.nodes.len() {
         let n = &next.nodes[i]
         if n.kind != PARENT { continue }
-        let parent = group(next, &n.key)
+        let parent = group(next, &blob_text(n.key))
         if parent == NO {
-            let prev = group(old, &n.key)
+            let prev = group(old, &blob_text(n.key))
             if prev == NO || !REMOVED[prev] { continue }
             if n.owner >= GROUPS { AFFECTED[n.owner] = true } else if !dirty[n.owner] {
                 dirty[n.owner] = true
@@ -133,10 +141,13 @@ fn collect_effects(old: &State, next: &State) {
             }
         } else {
             links[i] = heads[parent]
-            heads[parent] = (i + 1) as u16
+            heads[parent] = (i + 1) as u32
         }
     }
-    while let Some(g) = pending.pop() {
+    var at: usize = 0
+    while at < pending.len() {
+        let g = pending[at]
+        at += 1
         var cursor = heads[g] as usize
         while cursor != 0 {
             let owner = next.nodes[cursor - 1].owner
@@ -167,7 +178,7 @@ fn effect_value(kind: EffectKind, s: &State, index: usize, out: &mut [u8; >..]) 
         EffectKind.Group => {
             let g = &s.groups[index]
             fmt.push(out, "{{\"weight\":{}", g.weight)
-            if g.display.len() > 0 { out.extend(",\"display_name\":"); quote(out, &g.display) }
+            if g.display.size > 0 { out.extend(",\"display_name\":"); quote(out, &blob_text(g.display)) }
             out.push(b'}')
         }
         EffectKind.Track => track_json(&s.tracks[index], out),

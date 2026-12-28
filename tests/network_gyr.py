@@ -186,7 +186,8 @@ def check_tree(data, protocol):
     assert 0 not in children and 1 in children and 4 in children
     names = [nodes[i][1] for i in children]
     assert len(set(names)) == len(names)
-    assert {"server", "hub", "lobby", "queue", "perms", "backend", "alias",
+    assert not set(names).intersection({"perms", "rp"}), names
+    assert {"server", "hub", "lobby", "queue", "backend", "alias",
             "choose", "who", "visit", "secret", "word"} <= set(names), names
     for name in ("server", "queue", "choose", "who", "visit", "secret", "word"):
         argument = nodes[nodes[children[names.index(name)]][2][0]]
@@ -470,7 +471,7 @@ def check(binary, protocols, backend_protocol=None):
         config.write_text(COMMANDS + "return {authentication={allow_offline_hooks=true},listeners={public='127.0.0.1:" + str(port)
                           + "'},backends={" + ",".join(addresses) + "},routes={public='lobby'},"
                           + "translation={enabled=true,detect=false},"
-                          + "network={hubs={'lobby'},bungeecord=true}}")
+                          + "network={hubs={'lobby'},bungeecord=true,commands={lobby=true,queue=true}}}")
         log = directory / "rift.log"
         proxy = stack.enter_context(process([str(binary), "--config", str(config)], directory, "rift.log"))
         wait_ready(proxy, lambda: "rift: listening on" in log.read_text(), log)

@@ -18,8 +18,14 @@ const EMPTY_LIMITS: Limits = Limits {
     contexts: 0, tracks: 0, compiled_entries: 0, batch: 0, sweep_ms: 0,
 }
 const DEFAULT_LIMITS: Limits = Limits {
-    groups: GROUPS, group_nodes: NODES, user_nodes: NODES, parents: NODES,
-    contexts: 32, tracks: TRACKS, compiled_entries: MAX_ENTRIES, batch: 16, sweep_ms: 60000,
+    groups: GROUPS, group_nodes: DIRECT_NODES, user_nodes: DIRECT_NODES, parents: DIRECT_NODES,
+    contexts: MAX_PAIRS, tracks: TRACKS, compiled_entries: MAX_ENTRIES, batch: 16, sweep_ms: 60000,
+}
+
+fn same_limits(a: &Limits, b: &Limits) -> bool {
+    a.groups == b.groups && a.group_nodes == b.group_nodes && a.user_nodes == b.user_nodes &&
+        a.parents == b.parents && a.contexts == b.contexts && a.tracks == b.tracks &&
+        a.compiled_entries == b.compiled_entries && a.batch == b.batch && a.sweep_ms == b.sweep_ms
 }
 
 fn bound(m: &mut lua.VM, t: HostValue, field: &[u8], maximum: usize, fallback: usize) -> Result<usize, lua.Error> {
@@ -35,10 +41,10 @@ fn read_limits(s: &mut State, m: &mut lua.VM, section: HostValue) -> Result<bool
         if !fields(m, t, "groups group_nodes user_nodes parents contexts tracks compiled_entries batch")? { return Ok(false) }
         let v = &mut s.limits
         v.groups = bound(m, t, "groups", GROUPS, GROUPS)?
-        v.group_nodes = bound(m, t, "group_nodes", NODES, NODES)?
-        v.user_nodes = bound(m, t, "user_nodes", NODES, NODES)?
-        v.parents = bound(m, t, "parents", NODES, NODES)?
-        v.contexts = bound(m, t, "contexts", 32, 32)?
+        v.group_nodes = bound(m, t, "group_nodes", DIRECT_NODES, DIRECT_NODES)?
+        v.user_nodes = bound(m, t, "user_nodes", DIRECT_NODES, DIRECT_NODES)?
+        v.parents = bound(m, t, "parents", DIRECT_NODES, DIRECT_NODES)?
+        v.contexts = bound(m, t, "contexts", MAX_PAIRS, MAX_PAIRS)?
         v.tracks = bound(m, t, "tracks", TRACKS, TRACKS)?
         v.compiled_entries = bound(m, t, "compiled_entries", MAX_ENTRIES, MAX_ENTRIES)?
         v.batch = bound(m, t, "batch", 256, DEFAULT_LIMITS.batch)?
@@ -58,15 +64,18 @@ fn write_limits(limits: &Limits, out: &mut [u8; >..]) {
 
 pub fn batch_limit() -> usize { STATES[LIVE].limits.batch }
 
-static var NODE_COUNTS: [u16; OWNERS] = [0; OWNERS]
-static var PARENT_COUNTS: [u16; OWNERS] = [0; OWNERS]
+static var NODE_COUNTS: [u32; OWNERS] = [0; OWNERS]
+static var PARENT_COUNTS: [u32; OWNERS] = [0; OWNERS]
 
 fn within_limits(s: &State) -> bool {
     let limits = &s.limits
     if s.groups.len() > limits.groups || s.tracks.len() > limits.tracks { return false }
-    if limits.group_nodes == NODES && limits.user_nodes == NODES && limits.parents == NODES && limits.contexts == 32 { return true }
-    NODE_COUNTS = [0; OWNERS]
-    PARENT_COUNTS = [0; OWNERS]
+    if s.nodes.len() <= limits.group_nodes.min(limits.user_nodes).min(limits.parents) && limits.contexts == MAX_PAIRS { return true }
+    for i in 0..s.nodes.len() {
+        let owner = s.nodes[i].owner
+        NODE_COUNTS[owner] = 0
+        PARENT_COUNTS[owner] = 0
+    }
     let nodes = &mut NODE_COUNTS
     let parents = &mut PARENT_COUNTS
     for i in 0..s.nodes.len() {
@@ -102,7 +111,7 @@ fn sweep_expired() {
         let n = &s.nodes[i]
         if n.source == CONFIG || n.exp == 0 || n.exp > at { continue }
         let next = &mut STATES[1 - LIVE]
-        copy_state(next, s)
+        if !copy_state(next, s) { return }
         if !sweep(next, at) { return }
         collect_effects(s, next)
         var message: [u8; >..] = []

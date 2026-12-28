@@ -19,7 +19,7 @@ const chapters = {
     monitoring: 'Monitoring', performance: 'Measuring performance', database: 'Databases',
   },
   'Hosting': {
-    'managed-servers': 'Managed servers', 'managed-peers': 'Multiple hosts',
+    'managed-servers': 'Managed servers', 'managed-peers': 'Multiple hosts', nodes: 'Game-only hosts',
     templates: 'Git templates', backups: 'Backups and restores',
   },
   'Clusters': {

@@ -3,6 +3,21 @@
 
 static const uint8_t bytes[] = {0, 0x52, 0xff, 0x54};
 static uint8_t oversized[65536];
+static char long_subject[1026];
+
+bool exports_rift_plugin_handler_work_init(rift_string_t *config, rift_string_t *err) {
+    rift_string_free(config);
+    rift_bytes_t response;
+    rift_string_t failure = {0};
+    if (rift_bus_request("game.echo", bytes, sizeof bytes, 60000, &response, &failure))
+        abort();
+    if (!rift_string_eq(&failure, "bus calls require an active component")) {
+        *err = failure;
+        return false;
+    }
+    rift_string_free(&failure);
+    return true;
+}
 
 bool exports_rift_plugin_handler_init(rift_string_t *config, rift_registration_t *reg, rift_string_t *err) {
     rift_string_free(config);
@@ -40,6 +55,13 @@ void exports_rift_plugin_handler_command(rift_context_t *ctx, rift_decision_t *r
         rift_bytes_t response;
         if (rift_bus_request("game.echo", oversized, sizeof oversized, 100, &response, &error))
             abort();
+    } else if (rift_string_eq(arg, "long") || rift_string_eq(arg, "overlong")) {
+        size_t length = rift_string_eq(arg, "long") ? 1024 : 1025;
+        memset(long_subject, 'x', length);
+        long_subject[length] = 0;
+        rift_bytes_t response;
+        if (rift_bus_request(long_subject, bytes, sizeof bytes, 100, &response, &error))
+            abort();
     } else if (rift_string_eq(arg, "network")) {
         const char request[] = "{\"player\":\"Tester\"}";
         rift_bytes_t reply;
@@ -59,7 +81,8 @@ void exports_rift_plugin_handler_command(rift_context_t *ctx, rift_decision_t *r
                               rift_string_eq(arg, "absent") ? "game.none" :
                               rift_string_eq(arg, "self") ? "game.self" :
                               rift_string_eq(arg, "reserved") ? "rift.control.reload" : "game.echo";
-        uint32_t ms = rift_string_eq(arg, "deadline") ? 50 : rift_string_eq(arg, "zero") ? 0 : 5000;
+        uint32_t ms = rift_string_eq(arg, "deadline") ? 50 : rift_string_eq(arg, "zero") ? 0 :
+                      rift_string_eq(arg, "maximum") ? 60000 : rift_string_eq(arg, "too-long") ? 60001 : 5000;
         rift_bytes_t reply;
         if (rift_bus_request(subject, bytes, sizeof bytes, ms, &reply, &error)) {
             const uint8_t expected[] = {0xff, 0, 'O', 'K'};

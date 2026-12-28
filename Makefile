@@ -92,6 +92,7 @@ site: site-check
 
 unit: toolchain
 	"$(GYR)" test --locked $(STD) --host native $(NATIVE_WAKE) $(SUITES)
+	"$(PYTHON)" tests/pool_reuse.py --gyr "$(GYR)" $(STD)
 
 session-test: toolchain
 	"$(PYTHON)" scripts/build-test-proxy.py --compiler "$(GYR)" $(STD) --output "$(SESSION_TEST)"
@@ -113,6 +114,8 @@ dashboard: build
 
 capacity: build
 	"$(PYTHON)" tests/plugins_persistent.py --binary "$(RIFT)" --deferred-capacity
+	"$(PYTHON)" tests/plugin_limits.py --binary "$(RIFT)" --capacity
+	"$(PYTHON)" tests/private_stores.py --binary "$(RIFT)" --capacity
 	"$(PYTHON)" tests/cluster_admission_capacity.py --gyr "$(GYR)" $(STD)
 	"$(PYTHON)" tests/cluster_routes.py --binary "$(RIFT)" --gyr "$(GYR)" $(STD)
 	"$(PYTHON)" tests/cluster_capacity.py --binary "$(RIFT)"
@@ -125,7 +128,7 @@ sdk: sdk-c sdk-go sdk-rust
 sdk-c: build session-test
 	$(MAKE) -C examples/plugins/c OUT="$(SDK_OUT)/c/upper.wasm"
 	"$(PYTHON)" tests/sdk_c.py --binary "$(RIFT)" --guest "$(SDK_OUT)/c/upper.wasm"
-	@set -e; for fixture in permissions servers bus profile deferred files; do \
+	@set -e; for fixture in permissions servers bus profile deferred files limits; do \
 		./sdk/c/build.sh -o "$(SDK_OUT)/c/$$fixture.wasm" "tests/fixtures/guests/$$fixture.c"; \
 		exe="$(RIFT)"; set --; \
 		case "$$fixture" in permissions) set -- --cluster;; servers) set -- --quic;; profile) exe="$(SESSION_TEST)";; esac; \

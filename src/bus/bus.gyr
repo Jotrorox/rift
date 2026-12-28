@@ -151,45 +151,63 @@ pub fn publish(subject: &[u8], payload: &[u8], reply: &[u8]) -> usize {
     publish_as(subject, payload, reply, "").unwrap_or(0)
 }
 
+// Configured subscriptions remain at the front of SCRIPTS_IN_USE across
+// reloads. A generation-local index shares identical component callbacks
+// without rescanning every live QUIC subscription on each registration.
+const SCRIPT_BUCKETS: usize = SCRIPT_SLOTS * 2
+static var SCRIPT_INDEX: [usize; SCRIPT_BUCKETS] = [0; SCRIPT_BUCKETS]
+static var CONFIGURED_SCRIPTS: usize = 0
+
+fn script_bucket(subject: &[u8], group: &[u8]) -> usize {
+    var at = (str.hash(subject) ^ (str.hash(group) << 1)) as usize % SCRIPT_BUCKETS
+    while SCRIPT_INDEX[at] != 0 {
+        let filter = filter_at(SCRIPT_INDEX[at] - 1)
+        if str.eq(subject, &filter.subject) && str.eq(group, &filter.queue) { break }
+        at = (at + 1) % SCRIPT_BUCKETS
+    }
+    at
+}
+
+fn trim_scripts(keep: usize) {
+    while SCRIPTS_IN_USE.len() > keep { unsubscribe(SCRIPTS_IN_USE[SCRIPTS_IN_USE.len() - 1]) }
+}
+
 pub fn bind() {
     if LUA_BOUND {
         // A successful reload can hand the same queues to a different VM.
-        for i in 0..USED {
-            if SUBS[i].script && SUBS[i].interest.id != 0 {
-                if SUBS[i].dynamic { unsubscribe(i) } else { SUBS[i].messages.owner = event.me() }
-            }
-        }
+        trim_scripts(CONFIGURED_SCRIPTS)
+        for i in &SCRIPTS_IN_USE { SUBS[i].messages.owner = event.me() }
         if pending() { event.wake_set(event.me()) }
-        return
+    } else {
+        for i in 0..LIVE.subscriptions.len() {
+            let _ = subscribe(&LIVE.subscriptions[i], true, event.me())
+        }
+        CONFIGURED_SCRIPTS = SCRIPTS_IN_USE.len()
+        LUA_BOUND = true
     }
-    for i in 0..LIVE.subscriptions.len() {
-        let _ = subscribe(&LIVE.subscriptions[i], true, event.me())
+    SCRIPT_INDEX = [0; SCRIPT_BUCKETS]
+    for i in &SCRIPTS_IN_USE {
+        let filter = filter_at(i)
+        let at = script_bucket(&filter.subject, &filter.queue)
+        SCRIPT_INDEX[at] = i + 1
     }
-    LUA_BOUND = true
 }
 
-// Registrations from an active plugin belong to this VM generation. An
-// identical configured subscription already feeds this callback queue.
 pub fn subscribe_script(subject: &[u8], group: &[u8]) -> bool {
     if !LUA_BOUND || subject.len() > LIVE.subjects || !valid_subject(subject, true) || !valid_queue(group) { return false }
-    var n: usize = 0
-    for i in 0..USED {
-        if !SUBS[i].script || SUBS[i].interest.id == 0 { continue }
-        let filter = filter_at(i)
-        if str.eq(subject, &filter.subject) && str.eq(group, &filter.queue) { return true }
-        if SUBS[i].dynamic { n += 1 }
-    }
-    if n == SCRIPTS { return false }
+    let at = script_bucket(subject, group)
+    if SCRIPT_INDEX[at] != 0 { return true }
+    if SCRIPTS_IN_USE.len() >= CONFIGURED_SCRIPTS + DYNAMIC_SCRIPTS { return false }
     var filter = NO_FILTER
     filter.subject.extend(subject)
     filter.queue.extend(group)
     let i = match subscribe(&filter, true, event.me()) { Some(k) => k, None => return false }
-    SUBS[i].dynamic = true
+    SCRIPT_INDEX[at] = i + 1
     true
 }
 
 pub fn unbind() {
-    for i in 0..USED { if SUBS[i].script && SUBS[i].interest.id != 0 { unsubscribe(i) } }
+    trim_scripts(0)
     LUA_BOUND = false
 }
 

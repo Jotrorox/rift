@@ -1,0 +1,145 @@
+// A catalog belongs to the enabled plugin's directory. It is staged with
+// display settings independently of worker code and survives worker restarts.
+use config
+use encoding.toml
+use lua
+use lua.HostValue
+use os.file
+use os.path
+use str
+
+const MAX_CATALOG: usize = 262144
+static var CATALOG_SOURCE: [u8; MAX_CATALOG + 1] = [0; MAX_CATALOG + 1]
+static var TOML_NODES: [toml.Node; 24576] = [toml.NODE; 24576]
+static var TEMPLATE: [u8; 8192] = [0; 8192]
+
+fn catalog_name(name: &[u8], key: bool) -> bool {
+    if name.len() == 0 || name.len() > 64 { return false }
+    for c in name {
+        if c >= b'a' && c <= b'z' || c >= b'0' && c <= b'9' || c == b'_' || c == b'-' || key && c == b'.' { continue }
+        return false
+    }
+    if key { return true }
+    var style = UNSET
+    if paint(&mut style, name) || insert_tag(name) { return false }
+    let reserved: [&[u8]; 18] = ["color", "colour", "c", "reset", "gradient", "transition", "rainbow",
+        "hover", "click", "insert", "font", "shadow", "newline", "br", "selector", "score", "nbt", "keybind"]
+    for tag in reserved { if equal(tag, name) { return false } }
+    true
+}
+
+fn plugin_samples(value: toml.Value, styles: bool, out: &mut [u8; >..]) -> bool {
+    if !value.exists() { return true }
+    if !value.is_array() || value.len() > 16 { return false }
+    var entries = value.iter()
+    while let Some(entry) = entries.next() {
+        var key: [u8; 64] = [0; 64]
+        let name = match entry.text(&mut key) { Some(s) => s, None => return false }
+        if !catalog_name(name, false) || argument(&out[1..out.len()], name).is_some() { return false }
+        if out.len() > 1 { out.push(0) }
+        if styles { out.push(b'@') }
+        out.extend(name)
+        out.push(0)
+        if styles { out.extend("{\"style\":\"<red>\"}") } else { out.push(b'x') }
+    }
+    true
+}
+
+fn plugin_entry(cfg: &mut Settings, key: &[u8], language: &[u8], value: toml.Value) -> bool {
+    var sample: [u8; >..<] = []
+    var text = value
+    if language.len() == 0 {
+        sample.push(1)
+        if value.is_table() {
+            text = value.get("text")
+            let args = value.get("args")
+            let styles = value.get("styles")
+            let count: usize = 1 + (if args.exists() { 1 } else { 0 }) + (if styles.exists() { 1 } else { 0 })
+            if value.len() != count || args.len() + styles.len() > 16 ||
+                !plugin_samples(args, false, &mut sample) || !plugin_samples(styles, true, &mut sample) { return false }
+        }
+    } else {
+        var default: [u8; >..] = []
+        if !lookup(cfg, key, "", &mut default, &mut sample, true) || sample.len() == 0 { return false }
+    }
+    let raw = match text.text(&mut TEMPLATE) { Some(s) => s, None => return false }
+    if raw.len() == 0 || raw.len() > 4096 { return false }
+    var check: [u8; >..] = []
+    if !styled(&mut check, cfg, raw, 777, true, false, &sample[1..sample.len()]) { return false }
+    if language.len() > 0 { sample.clear() }
+    insert_message(cfg, key, language, raw, 1, &sample)
+}
+
+fn plugin_messages(cfg: &mut Settings, name: &[u8], language: &[u8], table: toml.Value) -> bool {
+    if !table.is_table() || table.len() > 256 { return false }
+    var entries = table.iter()
+    while let Some(value) = entries.next() {
+        var label: [u8; 128] = [0; 128]
+        let key = match value.key_text(&mut label) { Some(k) => k, None => return false }
+        if !catalog_name(key, true) { return false }
+        var qualified: [u8; >..] = []
+        qualified.extend(name)
+        qualified.push(b':')
+        qualified.extend(key)
+        if !plugin_entry(cfg, &qualified, language, value) { return false }
+    }
+    true
+}
+
+fn catalog_file(cfg: &mut Settings, name: &[u8]) -> bool {
+    if !identifier(name, 128) || !str.is_alnum(name[0]) || str.find(name, b'/').is_some() || str.find(name, b':').is_some() {
+        return false
+    }
+    var parent: [u8; >..] = []
+    var folder: [u8; >..] = []
+    var spec: [u8; >..] = []
+    path.join(&mut parent, &config.BASE_DIR, "plugins")
+    path.join(&mut folder, &parent, name)
+    path.join(&mut spec, &folder, "messages.toml")
+    if !file.exists(&spec) && !file.is_link(&spec) { return true }
+    if equal(name, "rift") || file.is_link(&parent) || file.is_link(&folder) || file.is_link(&spec) || !file.is_file(&spec) { return false }
+    if cfg.catalogs.len() == config.MAX_PLUGINS + config.MAX_ACTIVE_COMPONENTS { return false }
+    for earlier in cfg.catalogs { if equal(view(cfg, earlier), name) { return false } }
+    let label = match save(cfg, name) { Some(p) => p, None => return false }
+    cfg.catalogs.push(label)
+    var f = match file.open(&spec) { Ok(f) => f, Err(_) => return false }
+    let n = file.read_all(&mut f, &mut CATALOG_SOURCE).unwrap_or(MAX_CATALOG + 1)
+    let _ = file.close(f)
+    if n > MAX_CATALOG { return false }
+    let doc = match toml.parse(&CATALOG_SOURCE[0..n], &mut TOML_NODES) { Ok(v) => v, Err(_) => return false }
+    let base = doc.get("messages")
+    let langs = doc.get("languages")
+    let count: usize = (if base.exists() { 1 } else { 0 }) + (if langs.exists() { 1 } else { 0 })
+    if doc.len() != count || base.exists() && !plugin_messages(cfg, name, "", base) { return false }
+    if !langs.exists() { return true }
+    if !langs.is_table() || langs.len() > MAX_LANGUAGES { return false }
+    var seen: [[u8; ..32]; ..MAX_LANGUAGES] = []
+    var list = langs.iter()
+    while let Some(lang) = list.next() {
+        var key: [u8; 32] = [0; 32]
+        let tag = match lang.key_text(&mut key) { Some(k) => locale(k), None => return false }
+        if tag.len() == 0 { return false }
+        for prior in seen { if equal(&prior, &tag) { return false } }
+        seen.push(tag)
+        if !plugin_messages(cfg, name, &tag, lang) { return false }
+    }
+    true
+}
+
+fn plugin_catalogs(m: &mut lua.VM, t: HostValue, scripts: &[[u8; ..128]], cfg: &mut Settings) -> Result<bool, lua.Error> {
+    for name in scripts {
+        if !catalog_file(cfg, &name) { return Ok(bad("invalid script plugin messages.toml")) }
+    }
+    let components = lua.get_field(m, t, "components")?
+    if absent(components) { return Ok(true) }
+    var at = HostValue.Nil
+    while let Some((key, _)) = lua.table_next(m, components, at)? {
+        at = key
+        let label = lua.value_bytes(m, key)?
+        if label.len() > 128 { return Ok(false) }
+        var name: [u8; ..128] = []
+        name.extend(label)
+        if !catalog_file(cfg, &name) { return Ok(bad("invalid component messages.toml")) }
+    }
+    Ok(true)
+}

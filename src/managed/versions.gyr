@@ -1,0 +1,145 @@
+// The same installer that fetches a jar owns the provider metadata buffers.
+// Readers share a bounded lookup by provider and configured mirror. No HTTP
+// argument can supply a new URL, and a lookup never fetches a jar.
+use config
+use encoding.json
+use fmt
+use hal.timer
+use mem
+use str
+
+const CATALOG_SLOTS: usize = 8
+const MAX_VERSIONS: usize = 200
+struct CatalogList {
+    kind: [u8; ..16],
+    origin: [u8; ..1024],
+    versions: [[u8; ..64]; ..MAX_VERSIONS],
+    expires: u64,
+}
+const EMPTY_CATALOG: CatalogList = CatalogList { kind: [], origin: [], versions: [], expires: 0 }
+static var CATALOGS: [CatalogList; CATALOG_SLOTS] = [EMPTY_CATALOG; CATALOG_SLOTS]
+
+// Match latest_build's numeric ordering, including 1.21.10 after 1.21.9.
+// Keep only the newest results even if a provider lists them oldest first.
+fn add_version(list: &mut CatalogList, name: &[u8]) {
+    if !release_name(name) || str.ends_with(name, ".") || !newer(name, "") { return }
+    let n = list.versions.len()
+    var lo: usize = 0
+    var hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if newer(&list.versions[mid], name) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == MAX_VERSIONS || lo < n && str.eq(&list.versions[lo], name) { return }
+    if n < MAX_VERSIONS { list.versions.push([]) }
+    var i = list.versions.len() - 1
+    while i > lo { list.versions[i] = list.versions[i - 1]; i -= 1 }
+    list.versions[lo].clear()
+    list.versions[lo].extend(name)
+}
+
+fn list_releases(list: &mut CatalogList, entries: json.Value) {
+    if !entries.is_array() { return }
+    var it = entries.iter()
+    while let Some(row) = it.next() {
+        if str.eq(&list.kind, "vanilla") {
+            if row.get("type").eq("release") { add_version(list, row.get("id").as_str().unwrap_or("")) }
+        } else if str.eq(&list.kind, "fabric") {
+            if row.get("stable").as_bool().unwrap_or(false) { add_version(list, row.get("version").as_str().unwrap_or("")) }
+        } else { add_version(list, row.as_str().unwrap_or("")) }
+    }
+}
+
+fn parse_releases(list: &mut CatalogList) -> bool {
+    let root = match catalog() { Ok(v) => v, Err(_) => return false }
+    let rows = if str.eq(&list.kind, "fabric") { root } else { root.get("versions") }
+    if rows.is_object() {
+        var groups = rows.iter()
+        while let Some(group) = groups.next() { list_releases(list, group) }
+    } else { list_releases(list, rows) }
+    list.versions.len() != 0
+}
+
+async fn fetch_versions(slot: usize) {
+    let list = &mut CATALOGS[slot]
+    let kind: &[u8] = &list.kind
+    let path: &[u8] = match kind {
+        "paper" => "/v3/projects/paper",
+        "folia" => "/v3/projects/folia",
+        "purpur" => "/v2/purpur",
+        "vanilla" => "/mc/game/version_manifest_v2.json",
+        "fabric" => "/v2/versions/game",
+        _ => return,
+    }
+    let url = fmt.text(n = 1200, "{}{}", &list.origin, path)
+    if (await metadata_request(url.bytes(), "")).is_ok() && parse_releases(list) {
+        list.expires = now_ms() + 600000
+    }
+}
+
+fn reserve_catalog(kind: &[u8], origin: &[u8]) -> Option<usize> {
+    var free = CATALOG_SLOTS
+    for i in 0..CATALOG_SLOTS {
+        let row = &CATALOGS[i]
+        let task = &FETCH[VERSION_TASK + i]
+        if str.eq(kind, &row.kind) && str.eq(origin, &row.origin) {
+            if task.state != Fetch.Idle || task.waiting != 0 || row.expires > now_ms() { return Some(i) }
+            free = i
+            break
+        }
+        if task.state == Fetch.Idle && task.waiting == 0 &&
+            (free == CATALOG_SLOTS || row.expires < CATALOGS[free].expires) { free = i }
+    }
+    if free == CATALOG_SLOTS { return None }
+    let list = &mut CATALOGS[free]
+    list.kind.clear()
+    list.kind.extend(kind)
+    list.origin.clear()
+    list.origin.extend(origin)
+    list.versions.clear()
+    list.expires = 0
+    FETCH[VERSION_TASK + free] = NO_TASK
+    FETCH[VERSION_TASK + free].state = Fetch.Check
+    Some(free)
+}
+
+fn version_json(kind: &[u8], slot: usize, reply: &mut mem.Buffer<u8>) -> u16 {
+    var out: [u8; >..] = []
+    fmt.push(&mut out, "{{\"type\":\"{}\",\"versions\":[", kind)
+    if slot < CATALOG_SLOTS {
+        let list = &CATALOGS[slot]
+        for i in 0..list.versions.len() {
+            if i != 0 { out.push(b',') }
+            fmt.push(&mut out, "\"{}\"", &list.versions[i])
+        }
+    }
+    out.extend("]}")
+    if mem.try_extend(reply, &out).is_err() { 503 } else { 200 }
+}
+
+pub async fn software_versions(kind: &[u8], name: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    var origin = software_origin(kind)
+    if name.len() != 0 {
+        let k = package_index(name)
+        if k == config.NONE || !str.eq(kind, &ASSETS.packages[k].kind) { return 404 }
+        origin = &ASSETS.packages[k].origin
+    }
+    if str.eq(kind, "url") { return version_json(kind, CATALOG_SLOTS, reply) }
+    if software_origin(kind).len() == 0 { return 404 }
+    if CLOSING || STARTUP != 1 { return 503 }
+    let slot = match reserve_catalog(kind, origin) { Some(i) => i, None => return 503 }
+    let task = &mut FETCH[VERSION_TASK + slot]
+    task.waiting += 1
+    let revision = config.REVISION
+    let until = now_ms() + 15000
+    while !CLOSING && task.state != Fetch.Idle && revision == config.REVISION && now_ms() < until {
+        await timer.after(10.ms())
+    }
+    task.waiting -= 1
+    if task.state != Fetch.Idle {
+        if task.waiting == 0 && task.state == Fetch.Check { task.state = Fetch.Idle }
+        return 503
+    }
+    if CATALOGS[slot].expires == 0 { return 502 }
+    version_json(kind, slot, reply)
+}

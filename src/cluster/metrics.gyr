@@ -4,13 +4,16 @@ use history
 
 fn reserved_total() -> usize {
     var count: usize = 0
-    for i in 1..TARGETS { count += OCCUPIED[i] }
+    for i in 1..LAST_CODE + 1 {
+        let row = &DESTINATIONS[i]
+        if row.pooled != 0 { count += POOLED[i] } else if row.direct != 0 && DESTINATIONS[row.group as usize].pooled == 0 { count += OCCUPIED[i] }
+    }
     count
 }
 
 fn waiting_total() -> usize {
     var count: usize = 0
-    for i in 1..TARGETS { count += WAITING[i] }
+    for i in 1..LAST_CODE + 1 { count += WAITING[i] }
     count
 }
 
@@ -33,6 +36,7 @@ pub fn metrics(out: &mut [u8; >..]) {
         fmt.push(out, "rift_cluster_bus_lost_total{{peer=\"{}\"}} {}\n", name, l.lost)
         if LIVE.store.len() != 0 && LEADER == LIVE.id && allocated(id) {
             fmt.push(out, "rift_cluster_replication_lag{{peer=\"{}\"}} {}\n", name, LAST_LOG - MATCHED[id].min(LAST_LOG))
+            fmt.push(out, "rift_cluster_repair_requested{{peer=\"{}\"}} {}\n", name, if REPAIR_FROM[i] == 0 { 0 } else { 1 })
         }
         connections += l.connected
         sent += l.sent
@@ -44,6 +48,9 @@ pub fn metrics(out: &mut [u8; >..]) {
     fmt.push(out, "rift_cluster_membership_changing {}\n", if changing_membership() { 1 } else { 0 })
     if LIVE.store.len() != 0 {
         proposal_metrics(out)
+        fmt.push(out, "rift_cluster_features {}\nrift_cluster_verified_index {}\n", ENABLED, VERIFIED_AT)
+        fmt.push(out, "rift_cluster_diverged {}\n", if DIVERGED != 0 { 1 } else { 0 })
+        fmt.push(out, "rift_cluster_checksum_mismatches_total {}\nrift_cluster_repairs_total {}\n", FAULTS, REPAIRS)
         let through = AUDITED[local_allocation()]
         fmt.push(out, "rift_cluster_audit_outbox_entries {}\n", AUDIT_TAIL.max(through) - through)
         fmt.push(out, "rift_cluster_audit_outbox_ready {}\n", if AUDIT_READY { 1 } else { 0 })
@@ -69,6 +76,7 @@ pub fn metrics(out: &mut [u8; >..]) {
     fmt.push(out, "rift_cluster_queue_ready {}\n", if LIVE.queues && owner_ready() { 1 } else { 0 })
     fmt.push(out, "rift_cluster_claims_ready {}\n", if LIVE.claims && owner_ready() { 1 } else { 0 })
     if LIVE.configuration {
+        config_reports(out)
         fmt.push(out, "rift_cluster_configuration_index {}\nrift_cluster_configuration_installed {}\n", REVISION, INSTALLED)
         fmt.push(out, "rift_cluster_configuration_pending_restart {}\n", if pending_restart() { 1 } else { 0 })
         fmt.push(out, "rift_cluster_configuration_ready {}\n", if configuration_ready() { 1 } else { 0 })

@@ -5,50 +5,68 @@ use encoding.json
 use link
 use lua
 use lua.HostValue
+use mem
 use os.clock
+use bus
+use config
 use players
 use str
 use wire
 
-pub const MAX_SCREENS: usize = 256
-const BODY_LIMIT: usize = 65536
-const VALUES_LIMIT: usize = 24576
+pub const MAX_SCREENS: usize = players.MAX
+const BODY_LIMIT: usize = 262144
 const ACTIONS: usize = 64
 const INPUTS: usize = 32
+const MAX_FIELDS: usize = INPUTS * ACTIONS
+// An item can be repeated in every slot. Bound the total encoded packet
+// data independently of the size of the JSON definition.
+const PACKETS_LIMIT: usize = 2097152
+const ALL_SLOTS: u64 = 0x003fffffffffffff
+const OPEN_WINDOW: u64 = 1 << 54
+const CURSOR: u64 = 1 << 55
+const FULL_SCREEN: u64 = ALL_SLOTS | OPEN_WINDOW | CURSOR
 
-struct Button { id: Part, payload: Part, close: bool, dynamic: bool, clicks: u16, start: usize, stop: usize }
-const NO_BUTTON: Button = Button { id: BLANK, payload: BLANK, close: false, dynamic: false, clicks: 0, start: 0, stop: 0 }
+// Menu buttons carry stack offsets and the first state that presented the
+// current action. Dialog actions instead use start..stop for their inputs.
+struct Button {
+    id: Part, payload: Part, close: u8, dynamic: u8, clicks: u16,
+    start: usize, stop: usize, changed: i32,
+}
+const NO_BUTTON: Button = Button {
+    id: BLANK, payload: BLANK, close: 0, dynamic: 0, clicks: 0, start: 0, stop: 0, changed: 1,
+}
 struct Input { name: Part, kind: u8 }
+struct ScreenInfo {
+    owner: usize, plugin: usize, origin: Origin, menu: bool, serial: u64,
+    delivered: bool, pending: u64, redraw: usize, id: Part, state: Part,
+    window: u8, shape: i32, version: i32, visible: i32, anvil: bool,
+    typing: bool, text: [u8; ..200], packets_end: usize, values_end: usize,
+}
+const CLOSED: ScreenInfo = ScreenInfo {
+    owner: 0, plugin: 0, origin: LOCAL_ORIGIN, menu: false, serial: 0,
+    delivered: false, pending: 0, redraw: 0, id: BLANK, state: BLANK,
+    window: 0, shape: 0, version: 1, visible: 0, anvil: false,
+    typing: false, text: [], packets_end: 0, values_end: 0,
+}
 struct Screen {
-    owner: usize,
-    plugin: usize,
-    origin: Origin,
-    menu: bool,
-    serial: u64,
-    delivered: bool,
-    dirty: bool,
-    packets: [u8; ..BODY_LIMIT],
+    info: ScreenInfo,
+    packets: [u8; ..PACKETS_LIMIT],
     definition: [u8; ..BODY_LIMIT],
-    redraw: usize,
-    values: [u8; ..VALUES_LIMIT],
-    id: Part,
-    state: Part,
+    values: [u8; ..BODY_LIMIT],
     buttons: [Button; ..ACTIONS],
-    fields: [Input; ..INPUTS],
-    window: u8,
-    version: i32,
-    anvil: bool,
-    typing: bool,
-    text: [u8; ..1024],
+    fields: [Input; ..MAX_FIELDS],
 }
-const NONE_OPEN: Screen = Screen {
-    owner: 0, plugin: 0, origin: LOCAL_ORIGIN, menu: false, serial: 0, delivered: false, dirty: false,
-    packets: [], definition: [], redraw: 0, values: [], id: BLANK, state: BLANK,
-    buttons: [], fields: [], window: 0, version: 0, anvil: false, typing: false, text: [],
-}
+const NONE_OPEN: Screen = Screen { info: CLOSED, packets: [], definition: [], values: [], buttons: [], fields: [] }
 
-static var SCREENS: [Screen; MAX_SCREENS] = [NONE_OPEN; MAX_SCREENS]
-static var OPEN: [usize; players.MAX] = [0; players.MAX]
+// Only the small mutable header is resident for every player. The immutable
+// actions and bytes are sized to each live menu. No operation on the draft
+// or the active screen yields to another session.
+static var DRAFT: Screen = NONE_OPEN
+static var ACTIVE: Screen = NONE_OPEN
+static var OPEN: [ScreenInfo; players.MAX] = [CLOSED; players.MAX]
+static var CONTENT: Option<mem.Rows<u8>> = None
+static var BUTTONS: Option<mem.Rows<Button>> = None
+static var FIELDS: Option<mem.Rows<Input>> = None
 static var SERIAL: u64 = 0
 static var NSCREENS: usize = 0
 static var WINDOW: [u8; players.MAX] = [0; players.MAX]
@@ -60,7 +78,7 @@ static var EXPECT_ACK: [bool; players.MAX] = [false; players.MAX]
 fn value_part(s: &Screen, p: Part) -> &[u8] { &s.values[p.start..p.to] }
 fn store_part(s: &mut Screen, data: &[u8]) -> Option<Part> {
     let n = s.values.len()
-    if data.len() > VALUES_LIMIT - n { return None }
+    if data.len() > BODY_LIMIT - n { return None }
     s.values.extend(data)
     Some(Part { start: n, to: s.values.len() })
 }
@@ -75,7 +93,7 @@ fn payload(m: &mut lua.VM, v: HostValue, s: &mut Screen, max: usize) -> Result<O
 // Save a sequence of unframed packets. The client task frames/compresses
 // them only when it owns both directions of the connection.
 fn append_packet(s: &mut Screen, packet: &[u8]) -> bool {
-    if packet.len() == 0 || s.packets.len() + packet.len() + 3 > BODY_LIMIT { return false }
+    if packet.len() == 0 || s.packets.len() + packet.len() + 5 > PACKETS_LIMIT { return false }
     var n: [u8; ..5] = []
     link.small_varint(&mut n, packet.len() as i32)
     s.packets.extend(&n)
@@ -83,36 +101,101 @@ fn append_packet(s: &mut Screen, packet: &[u8]) -> bool {
     true
 }
 
+fn take_content() -> mem.Rows<u8> {
+    let owned = CONTENT
+    CONTENT = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
+
+fn take_buttons() -> mem.Rows<Button> {
+    let owned = BUTTONS
+    BUTTONS = None
+    match owned { Some(rows) => rows, None => mem.rows<Button>() }
+}
+
+fn take_fields() -> mem.Rows<Input> {
+    let owned = FIELDS
+    FIELDS = None
+    match owned { Some(rows) => rows, None => mem.rows<Input>() }
+}
+
+fn clear_screen(s: &mut Screen) {
+    s.packets.clear()
+    s.definition.clear()
+    s.values.clear()
+    s.buttons.clear()
+    s.fields.clear()
+}
+
+// A serial identifies one immutable snapshot. The mutable header can have
+// changed since the last read, for example on a rename or a repair click.
+fn load_screen(slot: usize) {
+    let info = OPEN[slot]
+    let reload = ACTIVE.info.serial != info.serial
+    ACTIVE.info = info
+    if !reload { return }
+    clear_screen(&mut ACTIVE)
+    let rows = take_content()
+    let data = mem.row(&rows, slot)
+    ACTIVE.packets.extend(&data[0..info.packets_end])
+    ACTIVE.values.extend(&data[info.packets_end..info.values_end])
+    ACTIVE.definition.extend(&data[info.values_end..data.len()])
+    CONTENT = Some(rows)
+    let buttons = take_buttons()
+    for b in mem.row(&buttons, slot) { ACTIVE.buttons.push(b) }
+    BUTTONS = Some(buttons)
+    let inputs = take_fields()
+    for f in mem.row(&inputs, slot) { ACTIVE.fields.push(f) }
+    FIELDS = Some(inputs)
+}
+
+fn free_screen(slot: usize) {
+    var rows = take_content()
+    erase_row(&mut rows, slot)
+    CONTENT = Some(rows)
+    var buttons = take_buttons()
+    erase_row(&mut buttons, slot)
+    BUTTONS = Some(buttons)
+    var inputs = take_fields()
+    erase_row(&mut inputs, slot)
+    FIELDS = Some(inputs)
+}
+
 fn show_pending(slot: usize, c: &mut link.Link) -> Result<(), link.Fault> {
-    let index = OPEN[slot]
-    if index == 0 { return Ok(()) }
-    let s = &mut SCREENS[index - 1]
-    if !s.dirty { return Ok(()) }
+    if OPEN[slot].pending == 0 { return Ok(()) }
+    load_screen(slot)
+    let s = &ACTIVE
+    let mask = s.info.pending
     var r = wire.reader()
-    if s.delivered { r.at = s.redraw }
+    var index: usize = 0
     while r.at < s.packets.len() {
-        let (a, b) = wire.string(&s.packets, &mut r, BODY_LIMIT)
+        let (a, b) = wire.string(&s.packets, &mut r, PACKETS_LIMIT)
         if r.bad { return Err(link.Fault.Invalid) }
-        link.queue(c, &s.packets[a..b])?
+        let send = if index == 0 { mask & OPEN_WINDOW != 0 } else if index <= s.buttons.len() {
+            mask & (1 << (index - 1) as u32) != 0
+        } else { r.at != s.packets.len() || mask & CURSOR != 0 }
+        if send { link.queue(c, &s.packets[a..b])? }
+        index += 1
     }
-    s.delivered = true
-    s.dirty = false
+    OPEN[slot].delivered = true
+    OPEN[slot].visible = s.info.version
+    OPEN[slot].pending = 0
     Ok(())
 }
 
 fn menu_prefix(s: &Screen, out: &mut [u8; >..], kind: &[u8]) {
-    event_prefix(out, s.owner - 1)
+    event_prefix(out, s.info.owner - 1)
     out.extend(",\"menu\":")
-    quote(out, value_part(s, s.id))
+    quote(out, value_part(s, s.info.id))
     out.extend(",\"kind\":")
     quote(out, kind)
-    if s.state.to != 0 {
+    if s.info.state.to != 0 {
         out.extend(",\"state\":")
-        out.extend(value_part(s, s.state))
+        out.extend(value_part(s, s.info.state))
     }
-    if s.anvil {
+    if s.info.anvil {
         out.extend(",\"text\":")
-        quote(out, &s.text)
+        quote(out, &s.info.text)
     }
 }
 
@@ -126,10 +209,10 @@ fn on_action(out: &mut [u8; >..], s: &Screen, button: &Button) {
 }
 
 fn discard_screen(slot: usize, reason: &[u8]) {
-    let id = OPEN[slot]
-    if id == 0 { return }
-    let s = &mut SCREENS[id - 1]
-    if s.menu && s.delivered {
+    if !owns_screen(slot) { return }
+    load_screen(slot)
+    let s = &ACTIVE
+    if s.info.menu && s.info.delivered {
         if reason.len() > 0 {
             var out: [u8; >..] = []
             menu_prefix(s, &mut out, "close")
@@ -138,18 +221,17 @@ fn discard_screen(slot: usize, reason: &[u8]) {
             out.push(b'}')
             let _ = screen_event(s, true, &out, true)
         }
-        RETIRED[slot] |= 1 << (s.window - 101)
+        RETIRED[slot] |= 1 << (s.info.window - 101)
         if !equal(reason, "player") { CREATIVE_UNTIL[slot] = clock.monotonic_us() + 1000000 }
     }
-    s.owner = 0
-    OPEN[slot] = 0
+    free_screen(slot)
+    OPEN[slot] = CLOSED
     NSCREENS -= 1
 }
 
 fn end_screen(slot: usize, reason: &[u8]) -> bool {
-    let id = OPEN[slot]
-    if id == 0 { return false }
-    let s = &SCREENS[id - 1]
+    if !owns_screen(slot) { return false }
+    let s = &OPEN[slot]
     if s.delivered {
         let ids = screen_ids(players.SLOTS[slot].protocol)
         var packet: [u8; ..5] = []
@@ -162,9 +244,10 @@ fn end_screen(slot: usize, reason: &[u8]) -> bool {
 }
 
 fn stop_screen(slot: usize, menu: bool, id: &[u8]) -> bool {
-    if OPEN[slot] == 0 { return false }
-    let s = &SCREENS[OPEN[slot] - 1]
-    if s.menu != menu || id.len() > 0 && !equal(value_part(s, s.id), id) { return false }
+    if !owns_screen(slot) { return false }
+    load_screen(slot)
+    let s = &ACTIVE
+    if s.info.menu != menu || id.len() > 0 && !equal(value_part(s, s.info.id), id) { return false }
     end_screen(slot, "plugin")
 }
 
@@ -182,89 +265,88 @@ fn screen_table(m: &mut lua.VM, v: HostValue) -> Result<HostValue, lua.Error> {
     Ok(HostValue.Nil)
 }
 
-fn begin_screen(slot: usize, m: &mut lua.VM, value: HostValue, menu: bool) -> Result<bool, lua.Error> {
-    prepare_screen(slot, m, value, menu, false, false)
+// Reserve every column before notifying the old owner, even when changing
+// between dialogs and menus. A failed allocation leaves the old UI intact.
+fn store_screen(slot: usize, s: &mut Screen, redraw: bool) -> bool {
+    var content = take_content()
+    var buttons = take_buttons()
+    var inputs = take_fields()
+    var body = mem.empty<u8>()
+    var actions = mem.empty<Button>()
+    var fields = mem.empty<Input>()
+    s.info.packets_end = s.packets.len()
+    s.info.values_end = s.info.packets_end + s.values.len()
+    var ok = reserve_row(&mut content, slot) && reserve_row(&mut buttons, slot) && reserve_row(&mut inputs, slot) &&
+        mem.try_reserve(&mut body, s.info.values_end + s.definition.len()).is_ok() &&
+        mem.try_extend(&mut body, &s.packets).is_ok() && mem.try_extend(&mut body, &s.values).is_ok() &&
+        mem.try_extend(&mut body, &s.definition).is_ok() && mem.try_extend(&mut actions, &s.buttons).is_ok() &&
+        mem.try_extend(&mut fields, &s.fields).is_ok()
+    CONTENT = Some(content)
+    BUTTONS = Some(buttons)
+    FIELDS = Some(inputs)
+    if ok && owns_screen(slot) && !redraw {
+        if OPEN[slot].menu != s.info.menu { ok = end_screen(slot, "replaced") } else { discard_screen(slot, "replaced") }
+    }
+    if ok {
+        var data = take_content()
+        mem.swap_row(&mut data, slot, &mut body)
+        CONTENT = Some(data)
+        var btn = take_buttons()
+        mem.swap_row(&mut btn, slot, &mut actions)
+        BUTTONS = Some(btn)
+        var args = take_fields()
+        mem.swap_row(&mut args, slot, &mut fields)
+        FIELDS = Some(args)
+        if s.info.menu {
+            WINDOW[slot] = s.info.window
+            RETIRED[slot] &= ~(1 << (s.info.window - 101))
+        }
+        if !redraw { NSCREENS += 1 }
+        OPEN[slot] = s.info
+        if s.info.pending != 0 { players.wake(slot) }
+    }
+    let _ = mem.release(body)
+    let _ = mem.release(actions)
+    let _ = mem.release(fields)
+    ok
 }
 
-fn prepare_screen(slot: usize, m: &mut lua.VM, value: HostValue, menu: bool, patch: bool, reopen: bool) -> Result<bool, lua.Error> {
+fn begin_screen(slot: usize, m: &mut lua.VM, value: HostValue, menu: bool, origin: Origin) -> Result<bool, lua.Error> {
     let player = &players.SLOTS[slot]
     if !player.joined || player.protocol < (if menu { 335 } else { 771 }) { return Ok(false) }
     let t = screen_table(m, value)?
     if !table(m, t) { return Ok(false) }
-    var index: usize = 0
-    while index < MAX_SCREENS && SCREENS[index].owner > 0 { index += 1 }
-    if index == MAX_SCREENS { return Ok(false) }
     SERIAL +%= 1
-    let s = &mut SCREENS[index]
-    s.plugin = 0
-    s.origin = LOCAL_ORIGIN
-    s.serial = SERIAL
-    s.delivered = false
-    s.dirty = true
-    s.menu = menu
-    s.packets.clear()
-    s.definition.clear()
-    s.redraw = 0
-    s.values.clear()
-    s.id = BLANK
-    s.state = BLANK
-    s.buttons.clear()
-    s.fields.clear()
-    s.text.clear()
-    s.anvil = false
-    s.typing = false
-    s.window = if WINDOW[slot] < 101 || WINDOW[slot] == 127 { 101 } else { WINDOW[slot] + 1 }
-    s.version = (SERIAL % 32767) as i32 + 1
+    let s = &mut DRAFT
+    clear_screen(s)
+    let owner = if origin.peer == bus.LOCAL { origin.owner } else { config.NONE }
+    let window: u8 = if WINDOW[slot] < 101 || WINDOW[slot] == 127 { 101 } else { WINDOW[slot] + 1 }
+    s.info = ScreenInfo {
+        owner: slot + 1, plugin: owner, origin: origin, serial: SERIAL,
+        menu: menu, window: window, pending: FULL_SCREEN, ..CLOSED,
+    }
+    var redraw = false
     if menu {
-        if patch {
-            let previous = &SCREENS[OPEN[slot] - 1]
-            s.plugin = previous.plugin
-            s.origin = previous.origin
-            if !reopen && player.protocol >= 756 {
-                s.window = previous.window
-                s.delivered = previous.delivered
-            }
-        }
-        // Keep a bounded JSON copy for later patches, never Lua handles.
         var raw: [u8; >..] = []
         if !lua_json(m, t, &mut raw, 0)? || raw.len() > BODY_LIMIT { return Ok(false) }
         s.definition.extend(&raw)
-        if !menu_spec(m, t, s, player)? { return Ok(false) }
-    } else {
-        if !dialog_spec(m, t, s, player)? { return Ok(false) }
-    }
-    if OPEN[slot] != 0 {
-        if SCREENS[OPEN[slot] - 1].menu != menu {
-            if !end_screen(slot, "replaced") { return Ok(false) }
-        } else {
-            discard_screen(slot, if patch { "" } else { "replaced" })
-        }
-    }
-    if menu {
-        WINDOW[slot] = s.window
-        RETIRED[slot] &= ~(1 << (s.window - 101))
-    }
-    s.owner = slot + 1
-    OPEN[slot] = index + 1
-    NSCREENS += 1
-    players.wake(slot)
-    Ok(true)
-}
-
-// Assign the component immediately after a successful show. The previous
-// screen's close notice has already captured its own component ID.
-pub fn set_owner(slot: usize, owner: usize) {
-    if slot < players.MAX && OPEN[slot] != 0 { SCREENS[OPEN[slot] - 1].plugin = owner }
+        let same = OPEN[slot].menu && same_origin(&origin, &OPEN[slot].origin)
+        if same { load_screen(slot) }
+        if !menu_spec(m, t, s, player, same)? { return Ok(false) }
+        redraw = same && s.info.window == OPEN[slot].window
+        if redraw { menu_changes(s, &ACTIVE) }
+    } else if !dialog_spec(m, t, s, player)? { return Ok(false) }
+    Ok(store_screen(slot, s, redraw))
 }
 
 pub fn screen_owner(slot: usize) -> usize {
-    if owns_screen(slot) { SCREENS[OPEN[slot] - 1].plugin } else { 0 }
+    if owns_screen(slot) { OPEN[slot].plugin } else { 0 }
 }
 
-pub fn owns_screen(slot: usize) -> bool { slot < players.MAX && OPEN[slot] != 0 }
+pub fn owns_screen(slot: usize) -> bool { slot < players.MAX && OPEN[slot].owner != 0 }
 
 fn screen_backend(slot: usize, protocol: i32, packet: &[u8], id: i32, r: &mut wire.Reader) -> bool {
-    if protocol < 335 || OPEN[slot] == 0 && !EXPECT_ACK[slot] && RETIRED[slot] == 0 { return false }
+    if protocol < 335 || !owns_screen(slot) && !EXPECT_ACK[slot] && RETIRED[slot] == 0 { return false }
     let ids = screen_ids(protocol)
     if id == ids.ack && EXPECT_ACK[slot] && wire.left(packet, r) == 4 &&
         wire.u8_(packet, r) == 0 && read16(packet, r) == 65535 && wire.u8_(packet, r) == 0 {
@@ -276,8 +358,8 @@ fn screen_backend(slot: usize, protocol: i32, packet: &[u8], id: i32, r: &mut wi
         let window = if protocol >= 477 { wire.varint(packet, r) } else { wire.u8_(packet, r) as i32 }
         if window >= 101 && window <= 127 { RETIRED[slot] &= ~(1 << (window - 101) as u32) }
     }
-    if OPEN[slot] == 0 { return false }
-    let s = &SCREENS[OPEN[slot] - 1]
+    if !owns_screen(slot) { return false }
+    let s = &OPEN[slot]
     if id == ids.open || id == ids.mount || id == ids.book || id == ids.sign || id == ids.respawn ||
         id == ids.show || id == ids.close && s.menu || id == ids.clear && !s.menu {
         discard_screen(slot, "backend")
@@ -287,13 +369,13 @@ fn screen_backend(slot: usize, protocol: i32, packet: &[u8], id: i32, r: &mut wi
 
 pub fn intercept(slot: usize, protocol: i32, packet: &[u8]) -> bool {
     if protocol < 335 || slot >= players.MAX { return false }
-    if OPEN[slot] == 0 && RETIRED[slot] == 0 && protocol < 771 { return false }
+    if !owns_screen(slot) && RETIRED[slot] == 0 && protocol < 771 { return false }
     var r = wire.reader()
     let id = wire.varint(packet, &mut r)
     if r.bad || id < 0 { return false }
     let ids = screen_ids(protocol)
     if id == ids.custom { return dialog_click(slot, packet, &mut r) }
-    if OPEN[slot] == 0 && RETIRED[slot] == 0 { return false }
+    if !owns_screen(slot) && RETIRED[slot] == 0 { return false }
     menu_input(slot, protocol, packet, id, &ids, &mut r)
 }
 
@@ -343,20 +425,20 @@ fn component(m: &mut lua.VM, v: HostValue, p: &players.Player, out: &mut [u8; >.
 
 // JSON callers share the exact validation and packet encoders used by Lua.
 // Pin only the temporary values created while decoding the specification.
-fn from_json(m: &mut lua.VM, slot: usize, spec: &[u8], is_menu: bool) -> bool {
+fn from_json(m: &mut lua.VM, slot: usize, spec: &[u8], is_menu: bool, origin: Origin) -> bool {
     if slot >= players.MAX || spec.len() > BODY_LIMIT { return false }
     let root = match json.parse(spec, &mut NODES) { Ok(v) => v, Err(_) => return false }
     if !root.is_object() { return false }
     let mark = lua.value_mark(m)
     let ok = match as_lua(m, root, 0) {
-        Ok(v) => match begin_screen(slot, m, v, is_menu) { Ok(b) => b, Err(_) => false },
+        Ok(v) => match begin_screen(slot, m, v, is_menu, origin) { Ok(b) => b, Err(_) => false },
         Err(_) => false,
     }
     let _ = lua.release_values(m, mark)
     ok
 }
 
-pub fn menu(m: &mut lua.VM, slot: usize, spec: &[u8]) -> bool { from_json(m, slot, spec, true) }
-pub fn dialog(m: &mut lua.VM, slot: usize, spec: &[u8]) -> bool { from_json(m, slot, spec, false) }
+pub fn menu(m: &mut lua.VM, slot: usize, spec: &[u8], owner: usize = 0) -> bool { from_json(m, slot, spec, true, local_origin(owner)) }
+pub fn dialog(m: &mut lua.VM, slot: usize, spec: &[u8], owner: usize = 0) -> bool { from_json(m, slot, spec, false, local_origin(owner)) }
 pub fn close_menu(slot: usize, name: &[u8]) -> bool { slot < players.MAX && stop_screen(slot, true, name) }
 pub fn clear_dialog(slot: usize) -> bool { slot < players.MAX && stop_screen(slot, false, "") }

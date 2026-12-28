@@ -7,9 +7,11 @@ use lua
 use lua.HostValue
 use managed
 use mem
+use policy
 use presentation
 use str
 use str.utf8
+use translate
 
 const DEFINITIONS: &[u8] = "/api/definitions"
 const RECORD_BYTES: usize = 524288
@@ -32,6 +34,14 @@ fn capture_records(m: &mut lua.VM, t: HostValue) {
         let ok = presentation.record_json(m, value, &mut data, RECORD_BYTES).unwrap_or(false)
         if lua.release_values(m, mark).is_err() || !ok || data.len() > RECORD_BYTES { return }
     }
+    let mark = lua.value_mark(m)
+    let translation = match lua.get_field(m, t, "translation") { Ok(v) => v, Err(_) => return }
+    let clients = if str.eq(lua.value_type(m, translation).unwrap_or(""), "table") {
+        match lua.get_field(m, translation, "clients") { Ok(v) => v, Err(_) => return }
+    } else { HostValue.Nil }
+    data.extend(",\"translation\":{\"clients\":")
+    let ok = presentation.record_json(m, clients, &mut data, RECORD_BYTES).unwrap_or(false)
+    if lua.release_values(m, mark).is_err() || !ok || data.len() > RECORD_BYTES { return }
     NEXT_RECORDS.extend(&data)
 }
 
@@ -52,7 +62,10 @@ fn definitions_json(out: &mut [u8; >..]) -> u16 {
     out.extend("{\"revision\":")
     quote(out, &RECORD_ID)
     out.extend(&CURRENT_RECORDS)
-    out.push(b'}')
+    out.extend(if policy.CURRENT.translation { ",\"enabled\":true," } else { ",\"enabled\":false," })
+    out.extend(if policy.CURRENT.detect { "\"detect\":true," } else { "\"detect\":false," })
+    translate.release_catalog(out)
+    out.extend("}}")
     200
 }
 

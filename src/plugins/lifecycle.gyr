@@ -93,6 +93,7 @@ fn inventory(i: usize) {
     c.workers = spec.workers
     c.job_capacity = spec.capacity
     c.cluster_warning = spec.cluster_warning
+    c.memory_mb = spec.memory_mb
     c.ffi = spec.ffi
     c.native_modules = spec.native
     c.network = spec.network
@@ -128,9 +129,7 @@ fn retire(i: usize) {
         presentation.retire_owner(i + 1)
         abandon(i)
     }
-    for k in 0..MAX_SUBS {
-        if SUBS[k].owner == i { SUBS[k] = NONE_SUB; RENEW[k] = false }
-    }
+    pause_subscriptions(i)
     WORKERS[i].retire = true
     event.wake_set(WORKERS[i].task)
 }
@@ -192,11 +191,11 @@ async fn ready(state: State) -> bool {
 
 static var CHANGED: [bool; MAX] = [false; MAX]
 
-async fn reload_settings(i: usize, value: &[u8]) -> bool {
+async fn reload_settings(i: usize, staged: usize) -> bool {
     let slot = match acquire(i, event.me()) { Some(k) => k, None => return false }
     let guard = Reservation { slot: slot }
     ipc.start(&mut QUEUE[LOCAL_SLOTS], ipc.RELOAD)
-    ipc.bytes(&mut QUEUE[LOCAL_SLOTS], value)
+    ipc.put(&mut QUEUE[LOCAL_SLOTS], staged as u8)
     let ok = await answered(slot, queue_deadline(i, RELOAD)) && REQUESTS[slot].action == ipc.CONTINUE
     if !ok {
         let d = read_answer(slot)
@@ -212,7 +211,7 @@ pub async fn cancel_stage() {
     for i in &PLAN {
         if i == MAX { continue }
         if !KEPT[i] { retire(i) } else if CHANGED[i] {
-            let _ = await reload_settings(i, &LIVE[i].settings)
+            let _ = await reload_settings(i, MAX)
             CHANGED[i] = false
         }
     }
@@ -237,11 +236,6 @@ fn valid_registrations(names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
             }
         }
     }
-    var total: usize = 0
-    for s in &SUBS {
-        if s.owner != MAX && (KEPT[s.owner] || !PUBLISHED[s.owner]) { total += 1 }
-    }
-    if total > MAX_SUBS / 2 { return problem("too many component subscriptions") }
     true
 }
 
@@ -284,7 +278,7 @@ async fn prepare_set(check: bool, names: &[[u8; ..32]], plugins: &[[u8; ..128]])
     for n in 0..PLAN.len() {
         let i = PLAN[n]
         if RECONFIGURE[i] {
-            if !await reload_settings(i, &DESIRED[n].settings) { return problem("plugin rejected hot reload") }
+            if !await reload_settings(i, n) { return problem("plugin rejected hot reload") }
             CHANGED[i] = true
         }
     }
@@ -341,6 +335,8 @@ pub fn publish() {
 fn check_capabilities(spec: &Spec) {
     var line: [u8; >..] = []
     line.extend(if spec.luajit { "trusted LuaJIT, ordinary OS access" } else { "Wasm" })
+    line.extend(", memory_limit_mb=")
+    str.push_u64(&mut line, spec.memory_mb as u64)
     if spec.data { line.extend(", data") }
     if spec.config_dir { line.extend(", config") }
     if spec.direct_data || spec.mounts.len() != 0 { line.extend(", live WASI files") }

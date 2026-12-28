@@ -36,11 +36,11 @@ fn menu_action(m: &mut lua.VM, t: HostValue, s: &mut Screen) -> Result<Option<Bu
     let data = lua.get_field(m, t, "payload")?
     let clicks = lua.get_field(m, t, "clicks")?
     var button = NO_BUTTON
-    button.close = match bool_field(m, t, "close", false)? { Some(b) => b, None => return Ok(None) }
+    button.close = match bool_field(m, t, "close", false)? { Some(b) => if b { 1 } else { 0 }, None => return Ok(None) }
     if !absent(id) {
         button.id = match named_part(m, s, id) { Some(p) => p, None => return Ok(None) }
         button.payload = match payload(m, data, s, 4096)? { Some(p) => p, None => return Ok(None) }
-    } else if !absent(data) || !absent(clicks) && !button.close { return Ok(None) }
+    } else if !absent(data) || !absent(clicks) && button.close == 0 { return Ok(None) }
     button.clicks = match click_mask(m, clicks)? { Some(mask) => mask, None => return Ok(None) }
     Ok(Some(button))
 }
@@ -121,19 +121,22 @@ fn rename_ok(value: &[u8], protocol: i32) -> bool {
 fn anvil_defaults(m: &mut lua.VM, t: HostValue, s: &mut Screen, p: &players.Player, cells: &mut [HostValue; 54]) -> Result<bool, lua.Error> {
     let initial = lua.get_field(m, t, "text")?
     let typing = lua.get_field(m, t, "typing")?
-    s.typing = match typing { HostValue.Bool(b) => b, HostValue.Nil => false, _ => return Ok(false) }
-    if !s.anvil { return Ok(absent(initial) && absent(typing)) }
+    s.info.typing = match typing { HostValue.Bool(b) => b, HostValue.Nil => false, _ => return Ok(false) }
+    if !s.info.anvil { return Ok(absent(initial) && absent(typing)) }
+    if absent(initial) && s.info.window == ACTIVE.info.window && s.info.owner == ACTIVE.info.owner && s.info.version > 1 {
+        s.info.text.extend(&ACTIVE.info.text)
+    }
     if !absent(initial) {
         let value = match lua.value_bytes(m, initial) { Ok(raw) => raw, Err(_) => return Ok(false) }
         if !rename_ok(value, p.protocol) { return Ok(false) }
-        s.text.extend(value)
+        s.info.text.extend(value)
     }
     for i in 0..3 {
         if i == 1 || !absent(cells[i]) { continue }
         let button = lua.new_table(m)?
         let paper = lua.new_string(m, "paper")?
         lua.set_field(m, button, "item", paper)?
-        let label = lua.new_string(m, &s.text)?
+        let label = lua.new_string(m, &s.info.text)?
         lua.set_field(m, button, "name", label)?
         if i == 2 {
             let action = lua.new_string(m, "submit")?
@@ -153,53 +156,51 @@ fn slot_prefix(out: &mut [u8; >..], protocol: i32, packet: i32, window: u8, vers
 
 fn menu_slots(m: &mut lua.VM, s: &mut Screen, p: &players.Player, cells: &[HostValue; 54],
     count: usize, ids: &ScreenIds) -> Result<bool, lua.Error> {
-    var positions: [Part; 54] = [BLANK; 54]
     var packet: [u8; >..<] = []
     for i in 0..count {
         packet.clear()
-        slot_prefix(&mut packet, p.protocol, ids.slot, s.window, s.version, i as u16)
+        slot_prefix(&mut packet, p.protocol, ids.slot, s.info.window, s.info.version, i as u16)
         let offset = packet.len()
         let button = cells[i]
         if absent(button) { empty_stack(&mut packet, p.protocol); s.buttons.push(NO_BUTTON) } else {
             var previous: usize = i
             for j in 0..i {
-                if !(s.anvil && j == 0) && lua.same_value(m, cells[j], button)? { previous = j; break }
+                if !(s.info.anvil && j == 0) && lua.same_value(m, cells[j], button)? { previous = j; break }
             }
             if previous < i {
-                let part = positions[previous]
-                packet.extend(&s.packets[part.start..part.to])
+                let part = s.buttons[previous]
+                packet.extend(&s.packets[part.start..part.stop])
                 s.buttons.push(s.buttons[previous])
             } else {
                 let action = match menu_action(m, button, s)? { Some(b) => b, None => return Ok(false) }
                 s.buttons.push(action)
-                let label: &[u8] = if s.anvil && i == 0 { &s.text } else { "" }
+                let label: &[u8] = if s.info.anvil && i == 0 { &s.info.text } else { "" }
                 if !stack(m, button, p, label, &mut packet)? { return Ok(false) }
             }
         }
         if !append_packet(s, &packet) { return Ok(false) }
-        positions[i] = Part { start: s.packets.len() - packet.len() + offset, to: s.packets.len() }
-        // Sending an anvil's left item again resets the client's text field.
-        if s.anvil && i == 0 { s.redraw = s.packets.len() }
+        s.buttons[i].start = s.packets.len() - packet.len() + offset
+        s.buttons[i].stop = s.packets.len()
     }
-    if s.anvil {
+    if s.info.anvil {
         packet.clear()
         wire.put_varint(&mut packet, ids.data)
-        packet.push(s.window)
+        packet.push(s.info.window)
         be32(&mut packet, 0)
         if !append_packet(s, &packet) { return Ok(false) }
     }
     packet.clear()
-    if ids.cursor >= 0 { wire.put_varint(&mut packet, ids.cursor) } else { slot_prefix(&mut packet, p.protocol, ids.slot, 255, s.version, 65535) }
+    if ids.cursor >= 0 { wire.put_varint(&mut packet, ids.cursor) } else { slot_prefix(&mut packet, p.protocol, ids.slot, 255, s.info.version, 65535) }
     empty_stack(&mut packet, p.protocol)
     Ok(append_packet(s, &packet))
 }
 
-fn menu_spec(m: &mut lua.VM, t: HostValue, s: &mut Screen, p: &players.Player) -> Result<bool, lua.Error> {
+fn menu_spec(m: &mut lua.VM, t: HostValue, s: &mut Screen, p: &players.Player, same: bool) -> Result<bool, lua.Error> {
     if !fields(m, t, &["id", "type", "rows", "title", "layout", "keys", "slots", "state", "text", "typing"])? { return Ok(false) }
     let id = lua.get_field(m, t, "id")?
-    s.id = match named_part(m, s, id) { Some(v) => v, None => return Ok(false) }
+    s.info.id = match named_part(m, s, id) { Some(v) => v, None => return Ok(false) }
     let state = lua.get_field(m, t, "state")?
-    s.state = match payload(m, state, s, 16384)? { Some(v) => v, None => return Ok(false) }
+    s.info.state = match payload(m, state, s, 16384)? { Some(v) => v, None => return Ok(false) }
     let kind = lua.get_field(m, t, "type")?
     let name: &[u8] = if absent(kind) { "chest" } else {
         match lua.value_bytes(m, kind) { Ok(raw) => raw, Err(_) => return Ok(false) }
@@ -215,11 +216,21 @@ fn menu_spec(m: &mut lua.VM, t: HostValue, s: &mut Screen, p: &players.Player) -
         let n = integer(height, derived, 1, 6).unwrap_or(0)
         if n <= 0 { return Ok(false) }
         (n - 1, n as usize, 9)
-    } else if equal(name, "hopper") { (types.hopper, 1, 5) } else if equal(name, "dispenser") { (types.dispenser, 3, 3) } else if equal(name, "anvil") { s.anvil = true; (types.anvil, 1, 3) } else { return Ok(false) }
+    } else if equal(name, "hopper") { (types.hopper, 1, 5) } else if equal(name, "dispenser") { (types.dispenser, 3, 3) } else if equal(name, "anvil") { s.info.anvil = true; (types.anvil, 1, 3) } else { return Ok(false) }
 
+    s.info.shape = if equal(name, "chest") { rows as i32 } else if columns == 5 { 7 } else if s.info.anvil { 8 } else { 9 }
+    // A client cannot distinguish two incarnations of the same state
+    // number. Rotate the container on wrap to keep delayed clicks safe.
+    if same && ACTIVE.info.version < 32767 && s.info.shape == ACTIVE.info.shape &&
+        equal(value_part(s, s.info.id), value_part(&ACTIVE, ACTIVE.info.id)) {
+        s.info.version = ACTIVE.info.version + 1
+        s.info.window = ACTIVE.info.window
+        s.info.visible = ACTIVE.info.visible
+        s.info.delivered = ACTIVE.info.delivered
+    }
     var packet: [u8; >..] = []
     wire.put_varint(&mut packet, ids.open)
-    packet.push(s.window)
+    packet.push(s.info.window)
     if p.protocol >= 477 { wire.put_varint(&mut packet, registry) } else {
         var legacy: [u8; ..32] = []
         legacy.extend("minecraft:")
@@ -231,11 +242,37 @@ fn menu_spec(m: &mut lua.VM, t: HostValue, s: &mut Screen, p: &players.Player) -
         var text: [u8; >..] = []
         if !component(m, title, p, &mut text, false)? || !put_json(&mut packet, &text, p.protocol >= 765) { return Ok(false) }
     }
-    if p.protocol < 477 { packet.push(if s.anvil { 0 } else { (rows * columns) as u8 }) }
+    if p.protocol < 477 { packet.push(if s.info.anvil { 0 } else { (rows * columns) as u8 }) }
     if !append_packet(s, &packet) { return Ok(false) }
-    s.redraw = s.packets.len()
+    s.info.redraw = s.packets.len()
 
     var cells: [HostValue; 54] = [HostValue.Nil; 54]
     if !place(m, t, layout, rows, columns, &mut cells)? || !anvil_defaults(m, t, s, p, &mut cells)? { return Ok(false) }
     menu_slots(m, s, p, &cells, rows * columns, &ids)
+}
+
+// Keep edits already waiting for the client and add only changed slots.
+// Comparing encoded stacks ignores the packet's state ID. A change to an
+// action alone still needs a slot packet to publish a new state ID.
+fn menu_changes(s: &mut Screen, previous: &Screen) {
+    var mask = previous.info.pending
+    if !equal(&s.packets[0..s.info.redraw], &previous.packets[0..previous.info.redraw]) { mask = FULL_SCREEN }
+    let same_state = equal(value_part(s, s.info.state), value_part(previous, previous.info.state))
+    for i in 0..s.buttons.len() {
+        let old = &previous.buttons[i]
+        let current = s.buttons[i]
+        let action = old.close != current.close || old.clicks != current.clicks ||
+            (!same_state && current.id.to != 0) ||
+            !equal(value_part(previous, old.id), value_part(s, current.id)) ||
+            !equal(value_part(previous, old.payload), value_part(s, current.payload))
+        s.buttons[i].changed = if action { s.info.version } else { old.changed }
+        if action || !equal(&previous.packets[old.start..old.stop], &s.packets[current.start..current.stop]) {
+            mask |= 1 << (i as u32)
+        }
+    }
+    if s.info.anvil {
+        if !equal(&s.info.text, &previous.info.text) { mask |= 1 }
+        if mask & 3 != 0 { mask |= 4 }
+    }
+    s.info.pending = mask
 }

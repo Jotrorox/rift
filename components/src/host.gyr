@@ -250,6 +250,10 @@ fn serve(id: u32, p: &wasi.Instance, app: &wasi.App, w: &mut wasi.Writer) -> Res
         rift.STORE_GET | rift.STORE_SET | rift.STORE_DELETE | rift.STORE_INCREMENT | rift.STORE_LIST => store(id, args, w, reply),
         _ => {
             let kind = op(id)?
+            if kind == ipc.SHOW_MENU || kind == ipc.PATCH_MENU {
+                let body = wasi.text(wasi.item(args, if kind == ipc.PATCH_MENU { 2 } else { 1 })?)?
+                if body.len() > 60000 { return menu_data(kind, args, body, w, reply) }
+            }
             request(kind, args)?
             if !send() || !receive() { return Err(wasm.Error.Host) }
             response(kind, w, reply)

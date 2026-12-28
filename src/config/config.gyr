@@ -1,27 +1,30 @@
 // Configuration shared by network tasks. The Lua owner replaces these values
 // as one synchronous operation, never yielding with a partial table.
+use component_io as ipc
 use os.socket
 use raft
 use str
 
-// One-based Raft slots include the local peer. Keep every route table
-// and host placement limit on the same bound as the voting masks.
+// The first range of service routes belongs to cluster members. Dedicated
+// game hosts use separate indices and can never acquire a Raft identity.
 pub const CLUSTER_MEMBERS: usize = raft.MEMBERS_MAX
-pub const MAX_LISTENERS: usize = 128
-pub const MAX_BACKENDS: usize = 512
+pub const SERVICE_ROUTES: usize = (CLUSTER_MEMBERS - 1) * 2
+pub static var NODE_AGENT: bool = false
+pub const MAX_LISTENERS: usize = 256
+pub const MAX_BACKENDS: usize = 1024
 pub static ALL_BACKENDS: [bool; MAX_BACKENDS] = [true; MAX_BACKENDS]
-pub const MAX_HOSTS: usize = 1024
+pub const MAX_HOSTS: usize = 4096
 pub const MAX_COMMANDS: usize = 64
 pub const NONE: usize = 65535
 
 pub enum Suggest { None, Players, Servers, Values, Dynamic }
-// Pack optional tooltips together to bound per-session memory. End offsets
-// preserve the association when the client filters out earlier suggestions.
+// One of the bounded script query slots owns each batch. No suggestion
+// storage lives on an idle player task.
 pub struct Suggestions {
-    pub values: [[u8; ..64]; ..32],
-    pub tips: [u8; ..2048], pub ends: [u16; 32],
+    pub values: [[u8; ..ipc.WORD_BYTES]; ..ipc.MATCHES],
+    pub ends: [u32; ipc.MATCHES],
 }
-pub const NO_SUGGESTIONS: Suggestions = Suggestions { values: [], tips: [], ends: [0; 32] }
+pub const NO_SUGGESTIONS: Suggestions = Suggestions { values: [], ends: [0; ipc.MATCHES] }
 
 // Keep the unfinished argument, including a final empty argument after a
 // space. Repeated spaces between arguments do not change their position.
@@ -42,9 +45,9 @@ pub struct CommandInfo {
     pub console: bool,
     pub permission: [u8; ..256],
     pub suggest: Suggest,
-    pub values: [[u8; ..64]; ..32],
+    pub fixed: usize,
 }
-pub const OPEN_COMMAND: CommandInfo = CommandInfo { console: false, permission: [], suggest: Suggest.None, values: [] }
+pub const OPEN_COMMAND: CommandInfo = CommandInfo { console: false, permission: [], suggest: Suggest.None, fixed: NONE }
 pub static var COMMAND_INFO: [CommandInfo; MAX_COMMANDS] = [OPEN_COMMAND; MAX_COMMANDS]
 
 pub struct Listener { pub name: [u8; ..32], pub addr: socket.SocketAddr, pub route: usize, pub by_host: bool }
@@ -147,15 +150,18 @@ pub fn address(s: &[u8]) -> Option<socket.SocketAddr> {
     addresses(s, &mut rest)
 }
 
-// Resolve once at configuration time. Never block the executor on DNS for
-// each status ping, health check, player login or transfer.
-pub fn addresses(s: &[u8], rest: &mut [socket.IpAddr; ..15]) -> Option<socket.SocketAddr> {
-    let host = match host_part(s) { Some(h) => h, None => return None }
-    if host.len() > 255 { return None }
+fn read_port(s: &[u8], host: &[u8]) -> Option<u16> {
     let colon = host.len() + (if s[0] == b'[' { 2 } else { 0 })
     for c in &s[colon + 1..s.len()] { if c < b'0' || c > b'9' { return None } }
     let port = match str.parse_u32(&s[colon + 1..s.len()]) { Some(p) => p, None => return None }
     if port > 65535 { return None }
+    Some(port as u16)
+}
+
+// Listening addresses and local services need a concrete address up front.
+fn addresses(s: &[u8], rest: &mut [socket.IpAddr; ..15]) -> Option<socket.SocketAddr> {
+    let host = match host_part(s) { Some(h) => h, None => return None }
+    let port = match read_port(s, host) { Some(p) => p, None => return None }
     var found: [socket.IpAddr; 16] = [socket.IpAddr.V4([0; 4]); 16]
     rest.clear()
     match socket.resolve(host, &mut found) {
@@ -165,7 +171,7 @@ pub fn addresses(s: &[u8], rest: &mut [socket.IpAddr; ..15]) -> Option<socket.So
         }
         Err(_) => return None,
     }
-    Some(socket.SocketAddr { ip: found[0], port: port as u16 })
+    Some(socket.SocketAddr { ip: found[0], port: port })
 }
 
 // Shared comparison for bounded command, hook and route strings.
@@ -176,7 +182,7 @@ pub fn equal(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub fn reserved(name: &[u8]) -> bool {
-    var words = str.fields("server hub lobby perms queue")
+    var words = str.fields("server hub")
     while let Some(word) = words.next() { if str.eq_ignore_case(name, word) { return true } }
     false
 }
@@ -184,6 +190,9 @@ pub fn reserved(name: &[u8]) -> bool {
 // A service-group slot is a stable routing and replication address. Its
 // current instance may have a newer name after the slot was retired.
 pub static var INSTANCE_NAMES: [[u8; ..32]; MAX_BACKENDS] = [[]; MAX_BACKENDS]
+// A group's first endpoint has two destinations. The plain name balances
+// the pool, while the numbered alias addresses its first registration.
+pub static var FIRST_NAMES: [[u8; ..32]; MAX_BACKENDS] = [[]; MAX_BACKENDS]
 
 pub fn instance(i: usize) -> &[u8] {
     if INSTANCE_NAMES[i].len() > 0 { &INSTANCE_NAMES[i] } else { &BACKENDS[i].name }
@@ -209,10 +218,28 @@ pub fn backend_slot(name: &[u8]) -> Option<usize> {
 }
 
 pub fn backend(name: &[u8]) -> Option<usize> {
-    if let Some(i) = backend_slot(name) { return Some(i) }
     if name.len() == 0 { return None }
-    for i in 0..NBACKENDS { if present(i) && equal(&INSTANCE_NAMES[i], name) { return Some(i) } }
-    None
+    // A replacement recovered from an older, narrower group can share
+    // its name with the stable key of a newly reserved endpoint.
+    for i in 0..NBACKENDS {
+        if present(i) && (equal(&INSTANCE_NAMES[i], name) || equal(&FIRST_NAMES[i], name)) { return Some(i) }
+    }
+    backend_slot(name)
+}
+
+// Keep the first-member selector with a configured route or policy list.
+// Decode before indexing any backend table. NONE is never a selector.
+pub fn target(name: &[u8]) -> Option<usize> {
+    let i = match backend(name) { Some(i) => i, None => return None }
+    if equal(&FIRST_NAMES[i], name) { Some(MAX_BACKENDS + i) } else { Some(i) }
+}
+
+pub fn target_slot(target: usize) -> usize {
+    if target >= MAX_BACKENDS && target < 2 * MAX_BACKENDS { target - MAX_BACKENDS } else { target }
+}
+
+pub fn target_generation(target: usize) -> u64 {
+    if target_slot(target) == target { 0 } else { 1 }
 }
 
 pub fn listener(name: &[u8]) -> Option<usize> {
@@ -237,7 +264,7 @@ pub fn trim_host(name: &[u8]) -> &[u8] {
 // Exact names win, then the longest matching *.suffix, then the listener's
 // default. A wildcard requires a label before the dot, so the bare suffix
 // never matches. Matching is ASCII case-insensitive.
-pub fn route(listener: usize, host: &[u8]) -> Option<usize> {
+fn route_target(listener: usize, host: &[u8]) -> Option<usize> {
     if listener >= NLISTENERS { return None }
     let h = trim_host(host)
     var selected = LISTENERS[listener].route
@@ -254,4 +281,25 @@ pub fn route(listener: usize, host: &[u8]) -> Option<usize> {
         } else if str.eq_ignore_case(name, h) { return Some(HOSTS[i].backend) }
     }
     if selected == NONE { None } else { Some(selected) }
+}
+
+pub fn route(listener: usize, host: &[u8]) -> Option<usize> {
+    match route_target(listener, host) { Some(t) => Some(target_slot(t)), None => None }
+}
+
+pub fn route_generation(listener: usize, host: &[u8]) -> u64 {
+    target_generation(route_target(listener, host).unwrap_or(NONE))
+}
+
+// Hooks may return the supplied default unchanged. Preserve whether it
+// was a group alias or the first game, even though both use one index.
+pub fn route_label(listener: usize, host: &[u8]) -> &[u8] {
+    target_label(route_target(listener, host).unwrap_or(NONE))
+}
+
+pub fn target_label(target: usize) -> &[u8] {
+    let i = target_slot(target)
+    if !present(i) { return "" }
+    if target_generation(target) != 0 { return &FIRST_NAMES[i] }
+    if FIRST_NAMES[i].len() > 0 { &BACKENDS[i].name } else { instance(i) }
 }

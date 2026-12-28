@@ -57,6 +57,8 @@ fn world_message(peer: usize, packet: &[u8]) -> u16 {
     if path_end > packet.len() || path_end - name_end > 1023 { return 400 }
     let i = config.backend_slot(&packet[WORLD_PART_HEADER..name_end]).unwrap_or(config.NONE)
     if i >= GAMES || !receiving_world(i, peer, ticket) { return 403 }
+    if (packet[0] == managed.WORLD_PART_FILE_META || packet[0] == managed.WORLD_PART_DIR_META) &&
+        INBOUND_CAPS[peer].supported & WORLD_METADATA_FEATURE == 0 { return 400 }
     var digest: [u8; 32] = [0; 32]
     for j in 0..32 { digest[j] = packet[28 + j] }
     var relative: [u8; ..1024] = []
@@ -65,7 +67,8 @@ fn world_message(peer: usize, packet: &[u8]) -> u16 {
         &digest, &packet[path_end..packet.len()])
 }
 
-async fn send_tree_part(source: &TreeSource, action: u8, path: &[u8], size: u64, offset: u64, chunk: usize) -> u16 {
+async fn send_tree_part(source: &TreeSource, action: u8, path: &[u8], size: u64, offset: u64, chunk: usize,
+    attributes: &[u8] = "") -> u16 {
     // Membership may reuse a physical route during a long copy. Bind
     // every request to the destination in the committed transaction.
     if world_cancelled(source.game, source.ticket) || !serving_peer(source.peer) ||
@@ -85,7 +88,8 @@ async fn send_tree_part(source: &TreeSource, action: u8, path: &[u8], size: u64,
     var packet = mem.empty<u8>()
     var answer = mem.empty<u8>()
     let ready = mem.try_extend(&mut packet, &header).is_ok() && mem.try_extend(&mut packet, name).is_ok() &&
-        mem.try_extend(&mut packet, path).is_ok() && (action != managed.WORLD_PART_DATA || mem.try_extend(&mut packet, &WORLD_BYTES[0..chunk]).is_ok())
+        mem.try_extend(&mut packet, path).is_ok() && mem.try_extend(&mut packet, attributes).is_ok() &&
+        (action != managed.WORLD_PART_DATA || mem.try_extend(&mut packet, &WORLD_BYTES[0..chunk]).is_ok())
     let ok = ready && await file_call(source.peer, WORLD_RPC, &packet, &mut answer)
     let status: u16 = if ok && mem.len(&answer) >= FILE_RESULT { bytes.get_u16be(mem.values(&answer), 0) } else { 503 }
     let _ = mem.release(answer)
@@ -95,13 +99,23 @@ async fn send_tree_part(source: &TreeSource, action: u8, path: &[u8], size: u64,
 
 async fn send_tree_file(source: &mut TreeSource, full: &[u8], name: &[u8]) -> bool {
     let m = match file.lstat(full) { Ok(m) => m, Err(_) => return false }
-    if m.kind == file.Kind.Dir {
-        return await send_tree_part(source, managed.WORLD_PART_DIR, name, 0, 0, 0) == 200
+    let folder = m.kind == file.Kind.Dir
+    if !folder && m.kind != file.Kind.File { return false }
+    // A legacy receiver understands only the executable flag. Use distinct
+    // actions so a stale route cannot silently discard the new metadata.
+    let size: u64 = if folder { 0 } else { m.size }
+    if peer_supports(source.peer, WORLD_METADATA_FEATURE) {
+        var attributes: [u8; 10] = [0; 10]
+        bytes.set_u16be(&mut attributes, 0, managed.world_mode(m.mode) as u16)
+        bytes.set_u64be(&mut attributes, 2, m.mtime)
+        let action = if folder { managed.WORLD_PART_DIR_META } else { managed.WORLD_PART_FILE_META }
+        if await send_tree_part(source, action, name, size, 0, 0, &attributes) != 200 { return false }
+    } else {
+        let action = if folder { managed.WORLD_PART_DIR } else if m.mode & 0x49 == 0 { managed.WORLD_PART_FILE } else { managed.WORLD_PART_EXEC }
+        if await send_tree_part(source, action, name, size, 0, 0) != 200 { return false }
     }
-    if m.kind != file.Kind.File { return false }
+    if folder { return true }
     let before = source.sent
-    let action = if m.mode & 0x49 == 0 { managed.WORLD_PART_FILE } else { managed.WORLD_PART_EXEC }
-    if await send_tree_part(source, action, name, m.size, 0, 0) != 200 { return false }
     var pos: u64 = 0
     while pos < m.size {
         if world_cancelled(source.game, source.ticket) { return false }
@@ -116,7 +130,7 @@ async fn send_tree_file(source: &mut TreeSource, full: &[u8], name: &[u8]) -> bo
         world_progress(source)
     }
     let after = match file.lstat(full) { Ok(info) => info, Err(_) => return false }
-    if after.kind != file.Kind.File || after.size != m.size || after.mtime != m.mtime { return false }
+    if after.kind != file.Kind.File || after.size != m.size || after.mtime != m.mtime || after.mode != m.mode { return false }
     source.files += 1
     if source.sent == before && m.size != 0 { source.matched += 1 }
     world_progress(source)

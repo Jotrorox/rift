@@ -1,6 +1,7 @@
 // Plan against the exact admission constraints used by move. Consume
 // destinations in a private simulation. Applying a suggestion is always
 // an explicit operator action and revalidates the live reports.
+use bus
 use bytes
 use config
 use fmt
@@ -58,7 +59,7 @@ fn host_usage_snapshot() -> [managed.HostUsage; HOST_COUNT] {
 }
 
 fn movable_slot(i: usize, host: usize) -> bool {
-    if !managed.distributed(i) || !host_online(host) { return false }
+    if host >= bus.PEERS && host < HERE || !managed.distributed(i) || !host_online(host) { return false }
     let slot = &MACHINES[host].slots[i]
     let required = PERSISTENT_SLOT | managed.MAY_CONTROL | managed.ACTIVE_SLOT
     slot.flags & required == required && slot.flags & STANDBY_SLOT == 0
@@ -68,7 +69,7 @@ fn movable_slot(i: usize, host: usize) -> bool {
 // without changing either logical name. A named game's alternative hosts
 // have the same port and do not consume a vacant group slot.
 fn destination(i: usize, host: usize, usage: managed.HostUsage, locked: &[bool; GAMES]) -> Option<usize> {
-    if !managed.distributed(i) || !known_host(host) || !host_online(host) ||
+    if host >= bus.PEERS && host < HERE || !managed.distributed(i) || !known_host(host) || !host_online(host) ||
         equal_bytes(managed.service_owner(i), host_name(host)) || !managed.hosts_game(i, host_name(host)) { return None }
     let m = &MACHINES[host]
     let slot = &m.slots[i]

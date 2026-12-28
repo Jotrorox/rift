@@ -118,6 +118,31 @@ fn bus_script_subscriptions_share_payloads_and_survive_reload() {
 }
 
 #[test]
+fn bus_script_slots_support_every_active_component() {
+    assert(broker_settings("local subs={} for i=1,1024 do subs[i]={subject='fixed.'..i} end return {messaging={subscriptions=subs}}"))
+    bus.commit()
+    bus.bind()
+    assert(bus.COMPONENT_SUBSCRIPTIONS == 256 && bus.DYNAMIC_SCRIPTS >= 8192)
+    for i in 0..bus.DYNAMIC_SCRIPTS {
+        let subject = fmt.text(n = 32, "dynamic.{}", i)
+        assert(bus.subscribe_script(subject.bytes(), "worker"))
+    }
+    // Sharing a filter costs no additional slot at capacity.
+    assert(bus.subscribe_script("dynamic.0", "worker"))
+    assert(bus.subscribe_script("fixed.1", ""))
+    assert(!bus.subscribe_script("extra", "worker"))
+    assert(bus.publish("dynamic.0", "one", "") == 1)
+    assert(bus.publish("fixed.1", "two", "") == 1)
+    bus.bind()
+    assert(bus.publish("dynamic.0", "", "") == 0)
+    assert(bus.publish("fixed.1", "", "") == 1)
+    assert(bus.subscribe_script("extra", "worker"))
+    assert(bus.publish("extra", "", "") == 1)
+    bus.unbind()
+    assert(bus.publish("extra", "", "") == 0)
+}
+
+#[test]
 fn bus_peer_interests_and_scoped_delivery() {
     assert(broker_settings("return {messaging={subscriptions={{subject='game.*',scope='local',queue='local'}}}}"))
     bus.commit()

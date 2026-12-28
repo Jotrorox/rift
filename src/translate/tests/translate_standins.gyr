@@ -50,13 +50,17 @@ fn translation_legacy_slot_standins() {
     check_translation(&mut t, false, &click, &[8, 0, 0, 36, 0, 0, 1, 0, 3, 13, 1, 0])
     check_translation(&mut t, true, original, &visible)
     check_translation(&mut t, false, &creative, &[36, 0, 36, 3, 13, 1, 0])
+    check_translation(&mut t, true, original, &visible)
+    creative[2] = 37
+    check_translation(&mut t, false, &creative, &[36, 0, 37, 3, 13, 1, 0])
+    creative[2] = 36
     assert(translate.retained_bytes() == before)
-    // An unsolicited label, changed count or different slot is just a
+    // An unsolicited label, changed count or invalid destination is just a
     // named iron sword. Closing or overwriting a slot consumes its record.
     for i in 0..6 {
         if i > 0 { check_translation(&mut t, true, original, &visible) }
         if i == 1 { creative[5] = 2 }
-        if i == 2 { creative[2] = 37 }
+        if i == 2 { creative[2] = 46 }
         if i == 3 { creative[creative.len() - 3] = b's' }
         if i == 4 { check_translation(&mut t, false, &[8, 0], &[9, 0]) }
         if i == 5 { check_translation(&mut t, true, &[23, 0, 0, 36, 255, 255], &[22, 0, 0, 36, 255, 255]) }
@@ -120,9 +124,12 @@ fn translation_standin_custom_components() {
     let restored: &[u8] = &[55, 0, 36, 1, 176, 6, 2, 1, 5, 6, 8, 0, 3, 82, 101, 100, 3, 1, 4, 1]
     check_translation(&mut t, true, source, visible)
     check_translation(&mut t, false, &creative, restored)
+    check_translation(&mut t, true, source, visible)
+    creative[2] = 37
+    check_translation(&mut t, false, &creative, &[55, 0, 37, 1, 176, 6, 2, 1, 5, 6, 8, 0, 3, 82, 101, 100, 3, 1, 4, 1])
     for i in 0..5 {
         check_translation(&mut t, true, source, visible)
-        if i == 0 { creative[2] = 37 }
+        if i == 0 { creative[2] = 46 }
         if i == 1 { creative[3] = 2 }
         if i == 2 { creative[13] = 66 }
         if i == 3 { creative[18] = 3 }
@@ -304,11 +311,102 @@ fn translation_standin_fractional_model() {
     nbt_s(&mut expected, "Straw Bed")
     expected.extend(&[14, 1])
     assert(str.eq(&visible, &expected))
-    var creative: [u8; >..] = [52, 0, 36]
+    var creative: [u8; >..] = [52, 0, 37]
     creative.extend(&visible[5..visible.len()])
     var restored: [u8; >..<] = []
     translate.single(&mut route, &creative, false, translate.PLAY, &mut restored).unwrap()
-    assert(str.eq(&restored, &[57, 0, 36, 1, 211, 9, 1, 0, 17, 8, 1, 63, 160, 0, 0, 0, 0, 0]))
+    assert(str.eq(&restored, &[57, 0, 37, 1, 211, 9, 1, 0, 17, 8, 1, 63, 160, 0, 0, 0, 0, 0]))
+    translate.close(route)
+    assert(translate.retained_bytes() == before)
+}
+
+#[test]
+fn translation_creative_ambiguous_origins() {
+    // All three look the same to the 1.21.5 client. Only the server
+    // knows which named saddle was a white harness, red harness or saddle.
+    let before = translate.retained_bytes()
+    var t = translate.new(770, 771)
+    let red: &[u8] = &[20, 0, 1, 0, 36, 1, 176, 6, 1, 0, 5, 8, 0, 1, 88]
+    var second: [u8; ..20] = [20, 0, 1, 0, 37, 1, 162, 6, 1, 0, 5, 8, 0, 1, 88]
+    var view: [u8; ..20] = [20, 0, 1, 0, 36, 1, 160, 6, 1, 0, 5, 8, 0, 1, 88]
+    var creative: [u8; ..20] = [54, 0, 38, 1, 160, 6, 1, 0, 5, 4, 8, 0, 1, 88]
+    var expected: [u8; ..20] = [55, 0, 38, 1, 161, 6, 1, 0, 5, 4, 8, 0, 1, 88]
+    for i in 0..2 {
+        // Test a second projected item and an ordinary native lookalike.
+        if i == 1 { second[6] = 161 }
+        view[4] = 37
+        check_translation(&mut t, true, &second, &view)
+        view[4] = 36
+        check_translation(&mut t, true, red, &view)
+        check_translation(&mut t, false, &creative, &expected)
+        // The original slot is still conclusive even if another player
+        // slot holds a stack with the same appearance.
+        creative[2] = 36
+        expected[2] = 36
+        expected[4] = 176
+        check_translation(&mut t, false, &creative, &expected)
+        creative[2] = 38
+        expected[2] = 38
+        expected[4] = 161
+    }
+    check_translation(&mut t, true, red, &view)
+    check_translation(&mut t, true, &[20, 0, 2, 0, 37, 0], &[20, 0, 2, 0, 37, 0])
+    expected[4] = 176
+    check_translation(&mut t, false, &creative, &expected)
+    assert(translate.retained_bytes() == before)
+}
+
+#[test]
+fn translation_creative_moves_expire() {
+    let before = translate.retained_bytes()
+    var t = translate.new(770, 771)
+    let red: &[u8] = &[20, 0, 1, 0, 36, 1, 176, 6, 1, 0, 5, 8, 0, 1, 88]
+    let view: &[u8] = &[20, 0, 1, 0, 36, 1, 160, 6, 1, 0, 5, 8, 0, 1, 88]
+    var creative: [u8; ..20] = [54, 0, 37, 1, 160, 6, 1, 0, 5, 4, 8, 0, 1, 88]
+    var fallback: [u8; ..20] = [55, 0, 37, 1, 161, 6, 1, 0, 5, 4, 8, 0, 1, 88]
+    for i in 0..5 {
+        check_translation(&mut t, true, red, view)
+        check_translation(&mut t, false, &[54, 0, 36, 0], &[55, 0, 36, 0])
+        // A replay at the cleared source, another action, a backend update,
+        // an unrelated creative write or a changed count cannot use a move.
+        if i == 0 { creative[2] = 36; fallback[2] = 36 }
+        if i == 1 { check_translation(&mut t, false, &[16, 0, 1, 0, 37, 0, 0, 0, 0], &[17, 0, 1, 0, 37, 0, 0, 0, 0]) }
+        if i == 2 { check_translation(&mut t, true, &[20, 0, 2, 0, 36, 0], &[20, 0, 2, 0, 36, 0]) }
+        if i == 3 { check_translation(&mut t, false, &[54, 0, 38, 0], &[55, 0, 38, 0]) }
+        if i == 4 { creative[3] = 2; fallback[3] = 2 }
+        check_translation(&mut t, false, &creative, &fallback)
+        creative[2] = 37
+        fallback[2] = 37
+        assert(translate.retained_bytes() == before)
+    }
+}
+
+#[test]
+fn translation_creative_overwrite_and_transfer() {
+    let before = translate.retained_bytes()
+    var route = translate.route(340)
+    assert(translate.target(&mut route, 735))
+    let source: &[u8] = &[22, 0, 0, 36, 1, 222, 4, 1, 0]
+    let replaced: &[u8] = &[22, 0, 0, 37, 1, 223, 4, 1, 0]
+    var visible: [u8; >..<] = []
+    var result: [u8; >..<] = []
+    translate.single(&mut route, replaced, true, translate.PLAY, &mut visible).unwrap()
+    var previous: [u8; >..] = [27, 0, 38]
+    previous.extend(&visible[4..visible.len()])
+    translate.single(&mut route, source, true, translate.PLAY, &mut visible).unwrap()
+    var creative: [u8; >..] = [27, 0, 37]
+    creative.extend(&visible[4..visible.len()])
+    translate.single(&mut route, &creative, false, translate.PLAY, &mut result).unwrap()
+    assert(str.eq(&result, &[39, 0, 37, 1, 222, 4, 1, 0]))
+    translate.single(&mut route, &previous, false, translate.PLAY, &mut result).unwrap()
+    assert(!str.eq(&result, &[39, 0, 38, 1, 223, 4, 1, 0]))
+    // A transfer can select the same protocol again. The new connection
+    // must not inherit the previous backend's pending creative move.
+    translate.single(&mut route, source, true, translate.PLAY, &mut visible).unwrap()
+    translate.single(&mut route, &[27, 0, 36, 255, 255], false, translate.PLAY, &mut result).unwrap()
+    assert(translate.target(&mut route, 735))
+    translate.single(&mut route, &creative, false, translate.PLAY, &mut result).unwrap()
+    assert(!str.eq(&result, &[39, 0, 37, 1, 222, 4, 1, 0]))
     translate.close(route)
     assert(translate.retained_bytes() == before)
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise remote player decisions through a real QUIC service and game sockets."""
 import asyncio
+import io
 import json
 import shutil
 import socket
@@ -23,6 +24,7 @@ from bus_gyr import (
 from cluster_gyr import eventually
 from minecraft import Client, login_start, varint
 from prometheus import parse_metrics
+from presentation_gyr import component, plain
 from proxy import Backend, Player, offline
 
 PROTOCOL = 774
@@ -199,7 +201,8 @@ async def lifecycle(node, lobby, games):
                                 reason="kick")
         await publish(worker, move, CONTINUE)
         await asyncio.to_thread(player.moved)
-        assert b"You were kicked from games: World closed" in await asyncio.to_thread(player.message)
+        notice = io.BytesIO(await asyncio.to_thread(player.message))
+        assert plain(component(notice, player.protocol)) == "You were kicked from games: World closed"
         assert player.where() == "lobby"
         kicked_by(lobby, player)
         kick, _ = await receive(reader, "kick", "Visitor", server="lobby",

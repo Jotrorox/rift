@@ -246,6 +246,8 @@ fn wire_fixture(fixture: &Value) -> Result<(), String> {
         "apply_request" => round_trip::<wire::ApplyRequest>(json),
         "register_request" => round_trip::<wire::RegisterRequest>(json),
         "command_request" => round_trip::<wire::CommandRequest>(json),
+        "command_args_request" => round_trip::<wire::CommandArgsRequest>(json),
+        "command_args_reply" => round_trip::<wire::CommandArgsReply>(json),
         "command_reply" => round_trip::<wire::CommandReply>(json),
         "context_report" => round_trip::<wire::ContextReport>(json),
         "resync_request" => round_trip::<wire::ResyncRequest>(json),

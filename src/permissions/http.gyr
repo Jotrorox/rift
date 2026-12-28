@@ -40,10 +40,10 @@ fn decoded(raw: &[u8]) -> Option<Text> {
 
 struct Options {
     query: Text, group: Text, subject: Text, actor: Text, exact: Text,
-    since: Option<u64>, limit: usize, search: Selection, flag: bool,
+    since: Option<u64>, limit: usize, search: Selection, flag: bool, strict: bool,
 }
 const DEFAULT_OPTIONS: Options = Options { query: [], group: [], subject: [], actor: [], exact: [],
-    since: None, limit: 100, search: ANY_NODE, flag: false }
+    since: None, limit: 100, search: ANY_NODE, flag: false, strict: false }
 
 fn options(query: &[u8], category: &[u8]) -> Option<Options> {
     var o = DEFAULT_OPTIONS
@@ -69,6 +69,10 @@ fn options(query: &[u8], category: &[u8]) -> Option<Options> {
             } else if equal(key, "subjects") {
                 if !select_scope(&mut o.search, &v) { return None }
             } else if equal(key, "source") && source_code(&v).is_some() { o.search.source = v } else { return None }
+        } else if equal(category, "export") && equal(key, "strict") {
+            if equal(&v, "1") || equal(&v, "true") { o.strict = true } else if equal(&v, "0") || equal(&v, "false") {
+                o.strict = false
+            } else { return None }
         } else if (equal(category, "import") && equal(key, "replace")) || (equal(category, "export") && equal(key, "gzip")) {
             if equal(&v, "1") || equal(&v, "true") { o.flag = true } else if equal(&v, "0") || equal(&v, "false") {
                 o.flag = false
@@ -101,7 +105,7 @@ fn read_route(p: &Resource, query: &[u8], o: &Options, out: &mut [u8; >..]) -> u
         "registered" => registered(out),
         "search" => search_json(o, out),
         "audit" => return audit_events(o, out),
-        "export" => return download(o.flag, out),
+        "export" => return download(o.flag, o.strict, out),
         "import" | "apply" | "sync" | "bulk" | "trace" => return 405,
         _ => return 404,
     }

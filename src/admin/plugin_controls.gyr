@@ -1,0 +1,22 @@
+// Console and HTTP handlers run on behalf of an authenticated operator.
+// Check the current account, including when a Lua job outlives its caller.
+use str
+
+pub fn permits_control(name: &[u8], op: &[u8], command: &[u8] = "") -> bool {
+    for account in &LIVE.accounts {
+        let who = &account.actor
+        if !str.eq(&who.name, name) { continue }
+        if scoped(who) { return false }
+        let required = match op {
+            "plugins" => match command {
+                "restart" => PLUGINS,
+                "logs" => LOGS | PLUGINS,
+                _ => READ | PLUGINS,
+            },
+            "group-start" | "group-stop" => SERVERS,
+            _ => operator_grant(who, op, command),
+        }
+        return who.grants & required != 0
+    }
+    false
+}

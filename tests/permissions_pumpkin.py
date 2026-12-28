@@ -33,6 +33,7 @@ def config(node, port):
     """
     rules = """
       forwarding = {mode="velocity"},
+      network = {commands={rp=false}},
       permissions = {
         report_contexts = {"region"},
         groups = {
@@ -79,7 +80,7 @@ def check_player(node, regions):
                 time.sleep(0.25)
             raise AssertionError((allowed, answer))
 
-        expect(True)
+        assert b"green" in expect(True)
         assert backend_commands(node) == [200]
         scoped = "server=lobby gamemode=creative"
         if regions:

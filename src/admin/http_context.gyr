@@ -58,12 +58,11 @@ fn http_backends(m: &mut lua.VM, t: HostValue) -> Result<(), lua.Error> {
         if !managed.registered(i) { continue }
         let mark = lua.value_mark(m)
         let row = lua.new_table(m)?
-        let b = &config.BACKENDS[i]
         http_string(m, row, "name", config.instance(i))?
         http_string(m, row, "display", &display_name(i))?
         let version = translate.release_label(policy.CURRENT.versions[i])
         if version.len() > 0 { http_string(m, row, "version", &version)? }
-        http_string(m, row, "address", socket.display_socket_addr(&b.addr).bytes())?
+        http_string(m, row, "address", &config.backend_label(i))?
         lua.set_field(m, row, "healthy", HostValue.Bool(control.HEALTHY[i]))?
         lua.set_field(m, row, "available", HostValue.Bool(available(i)))?
         http_number(m, row, "players", (players.count(i) + cluster.remote_count(config.instance(i))) as u64)?
@@ -80,7 +79,7 @@ fn http_listeners(m: &mut lua.VM, t: HostValue) -> Result<(), lua.Error> {
         let mark = lua.value_mark(m)
         let row = lua.new_table(m)?
         let l = &config.LISTENERS[i]
-        let addr = control.BOUND[i].unwrap_or(l.addr)
+        let addr = config.BOUND[i].unwrap_or(l.addr)
         http_string(m, row, "name", &l.name)?
         http_string(m, row, "address", socket.display_socket_addr(&addr).bytes())?
         lua.table_set(m, rows, HostValue.Integer(i as i64 + 1), row)?

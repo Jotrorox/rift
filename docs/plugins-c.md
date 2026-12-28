@@ -109,8 +109,8 @@ nodes are read-only. In a replicated store, acceptance can precede commitment.
 
 Use future Unix seconds for `expiry`, or zero for a permanent value. Supply
 `contexts` as a JSON object such as `{"server":"lobby","world":"spawn"}`
-or pass `NULL` for the global scope. Metadata values fit in 256 bytes.
-The host accepts 32 context pairs and 384 bytes of canonical contexts.
+or pass `NULL` for the global scope. Metadata values can use up to 1024 bytes.
+The host accepts up to 256 context pairs within the component frame limit.
 Writes log errors and return `false`. Use the generated imports directly
 to distinguish an unchanged result from a host error.
 
@@ -130,8 +130,11 @@ Each helper runs on the active primary and requires its own explicit
 | `rift_server_download(template_name, &out, &err)` | `servers.download` |
 | `rift_server_control(operation, payload_json, &out, &err)` | `servers.control` and the corresponding action grant for a mutation |
 
-Control accepts `servers`, `groups` or `templates` with `{}` or `NULL` to
-read a snapshot. For `create`, `group-start` and `group-stop`, provide
+The [server controls](plugins.md#server-controls) accept a JSON object of
+up to 8 KiB, including status, nodes, player transfers and administrative
+actions. Use `servers`, `groups`, `templates` or `nodes` with `{}` or
+`NULL` to read a snapshot. For `nodes`, a console or HTTP operator also
+needs the `servers` permission. For `create`, `group-start` and `group-stop`, provide
 `group` and optionally `peer`. For `start`, `stop`, `remove` and `restart`,
 provide `name`. Restart requires both start and stop grants. Use `download`
 with `template` and an optional `refresh` boolean, or `sync` with `source`.
@@ -139,14 +142,15 @@ Both require the download grant.
 
 ### Requests and retained messages
 
-Use the active primary and explicitly grant `bus.request` or
+Use an active primary or background worker and explicitly grant `bus.request` or
 `bus.stream-publish`. Both helpers borrow a byte buffer and its length,
 including any embedded zeros.
 
 - `rift_bus_request(subject, data, len, timeout_ms, &reply, &err)` waits for
   the first binary reply. Free the `rift_bytes_t` with `rift_bytes_free(&reply)`.
-  The timeout must be positive. Rift caps it at 400 ms and the time left
-  in the hook. A component cannot wait on its own subscription. For built-in
+  Set `timeout_ms` to 1 through 60000. Rift reserves at least 100 ms of
+  the remaining hook or job deadline for returning to the guest.
+  A primary cannot wait on its own subscription. For built-in
   subjects only the [network API](messaging-subjects.md#network-api) accepts
   requests, with additional player grants for lookup, listing and transfer.
 - `rift_bus_stream_publish(subject, data, len, &sequence, &err)` writes to

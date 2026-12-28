@@ -12,6 +12,10 @@ static var CANDIDATE_RULES: [u8; ..IMAGE_LIMIT] = []
 static var DESIRED_RULES: [u8; ..IMAGE_LIMIT] = []
 static var RULES: State = EMPTY
 static var SOURCE_HASH: [u8; 32] = [0; 32]
+static var SOURCE_LEGACY: [u8; 32] = [0; 32]
+static var NEXT_LEGACY: [u8; 32] = [0; 32]
+static var SOURCE_LIMITS: Limits = EMPTY_LIMITS
+static var NEXT_LIMITS: Limits = EMPTY_LIMITS
 static var PREVIOUS_RULES: [u8; 32] = [0; 32]
 static var NEXT_RULES: [u8; 32] = [0; 32]
 static var DESIRED_HASH: [u8; 32] = [0; 32]
@@ -25,6 +29,7 @@ static var CONFLICT_REVISION: u64 = 0
 fn overlay(s: &mut State, rules: &State) -> bool {
     s.replicated = true
     s.baseline = rules.baseline
+    s.legacy_baseline = rules.legacy_baseline
     s.limits = rules.limits
     s.report_contexts = rules.report_contexts
     s.access.clear()
@@ -35,8 +40,9 @@ fn overlay(s: &mut State, rules: &State) -> bool {
         if owner == NO { return false }
         OWNER_MAP[i] = owner
         if g.source == CONFIG {
-            if s.groups[owner].weight != 0 || s.groups[owner].display.len() > 0 { return false }
+            if s.groups[owner].weight != 0 || s.groups[owner].display.size > 0 { return false }
             s.groups[owner] = rules.groups[i]
+            if !retain_blob(s.pool, &mut s.groups[owner].display) { return false }
         }
     }
     for i in 0..rules.users.len() {
@@ -56,19 +62,21 @@ fn overlay(s: &mut State, rules: &State) -> bool {
         n.owner = OWNER_MAP[n.owner]
         let slot = slot_bucket(s, &n, n.owner)
         if SLOTS[slot] != 0 || s.nodes.len() == NODES { return false }
+        if !retain_node(s, &mut n) { return false }
         s.nodes.push(n)
-        SLOTS[slot] = s.nodes.len() as u16
+        SLOTS[slot] = s.nodes.len() as u32
     }
     for i in 0..rules.tracks.len() {
         if s.tracks.len() == TRACKS || track(s, &rules.tracks[i].name) != NO { return false }
-        s.tracks.push(rules.tracks[i])
+        append_track(s, rules.tracks[i])
     }
     within_limits(s)
 }
 
 fn rebase(s: &mut State, rules: &[u8], hash: &[u8; 32], image: &mut [u8; >..]) -> bool {
-    if !unpack_state(&mut RULES, rules) { return false }
+    if !unpack_state(&mut RULES, rules, RULE_POOL) { return false }
     for i in 0..32 { RULES.baseline[i] = hash[i] }
+    RULES.legacy_baseline = compatibility_hash(&RULES)
     drop_source(s, CONFIG)
     if s.revision == 18446744073709551615 || !overlay(s, &RULES) { return false }
     collect_effects(current(), s)
@@ -79,7 +87,7 @@ fn rebase(s: &mut State, rules: &[u8], hash: &[u8; 32], image: &mut [u8; >..]) -
 
 fn prepare_image(rules: &[u8], hash: &[u8; 32], image: &mut [u8; >..]) -> bool {
     let s = &mut STATES[1 - LIVE]
-    copy_state(s, current())
+    if !copy_state(s, current()) { return false }
     rebase(s, rules, hash, image)
 }
 
@@ -120,9 +128,14 @@ pub fn replicated_config(digest: &mut [u8; 32]) -> bool {
     candidate.revision = 1
     var definition: [u8; >..] = []
     if !encode_replica(candidate, &mut definition) { return bad("permission rules exceed the cluster store limits") }
+    // Keep the full digest for reloads. Changing from the new defaults
+    // to an explicit old maximum must remain a real policy change.
+    NEXT_LIMITS = candidate.limits
     NEXT_RULES = sha256.digest_of(&definition)
     candidate.baseline = NEXT_RULES
-    for i in 0..32 { digest[i] = NEXT_RULES[i] }
+    NEXT_LEGACY = compatibility_hash(candidate)
+    candidate.legacy_baseline = NEXT_LEGACY
+    for i in 0..32 { digest[i] = NEXT_LEGACY[i] }
     CANDIDATE_RULES.clear()
     CANDIDATE_RULES.extend(&definition)
     prepare_reload()
@@ -146,6 +159,8 @@ pub fn stage_rules() {
 fn startup_rules() {
     start_peer_archive()
     SOURCE_HASH = NEXT_RULES
+    SOURCE_LIMITS = NEXT_LIMITS
+    SOURCE_LEGACY = NEXT_LEGACY
     // A rolling deployment may have committed the Lua file but still
     // carry the older permission layer in its last Raft checkpoint.
     if cluster.permission_deployments() { reserve_rules() }
@@ -158,6 +173,8 @@ fn commit_rules() {
         PREVIOUS_RULES = current().baseline
     }
     SOURCE_HASH = NEXT_RULES
+    SOURCE_LIMITS = NEXT_LIMITS
+    SOURCE_LEGACY = NEXT_LEGACY
     CANDIDATE_RULES.clear()
     reconcile()
 }

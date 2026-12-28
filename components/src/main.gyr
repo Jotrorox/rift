@@ -2,6 +2,7 @@
 // only protocol frames. Diagnostics go to stderr.
 use component_io as ipc
 use fmt
+use hal.host
 use os.env
 use process_guard
 use os.file
@@ -14,6 +15,11 @@ use wasm.wasi
 static var IN: ipc.Frame = ipc.EMPTY
 static var OUT: ipc.Frame = ipc.EMPTY
 static var WORKER: bool = false
+static var SETTINGS: [u8; ipc.CONFIG_LIMIT] = [0; ipc.CONFIG_LIMIT]
+
+fn read_settings(n: usize) -> bool {
+    n > 0 && n <= ipc.CONFIG_LIMIT && exact(&mut SETTINGS[0..n])
+}
 
 fn exact(bytes: &mut [u8]) -> bool {
     var at: usize = 0
@@ -96,7 +102,7 @@ fn main() -> u8 {
     if release.len() == 0 || release.len() > 128 { return fail("invalid release version") }
     RELEASE.extend(release)
     let name = ipc.read(&IN, &mut r)
-    let config = ipc.read(&IN, &mut r)
+    let bytes = ipc.read_number(&IN, &mut r) as usize
     let root = ipc.read(&IN, &mut r)
     if root.len() > 960 { return fail("plugin path is too long") }
     ROOT.extend(root)
@@ -111,12 +117,20 @@ fn main() -> u8 {
     NETWORK.extend(routes)
     let timeout = ipc.read_number(&IN, &mut r)
     if timeout == 0 || timeout > 300000 { return fail("invalid worker timeout") }
+    let memory = ipc.read_number(&IN, &mut r) as usize
+    if memory > 4096 || host.size_of<usize>() < 8 { return fail("invalid Wasm memory limit") }
+    // A nonempty wasm32 memory cannot grow by a full 65536 pages.
+    // Keep byte arithmetic in 64 bits, including the 4 GiB endpoint.
+    let bytes_limit = (if memory == 0 { 4096 } else { memory }) * 1024 * 1024
+    let pages = bytes_limit / wasm.PAGE_SIZE
+    if pages > wasm.MAX_LIMITS.pages { return fail("unsupported Wasm memory limit") }
+    POLICY.limits.pages = pages
     UNRESTRICTED = ipc.byte(&IN, &mut r) == 1
     DIRECT_DATA = ipc.byte(&IN, &mut r) == 1
     let mounts = ipc.read(&IN, &mut r)
     if mounts.len() > 4096 { return fail("invalid filesystem grants") }
     MOUNTS.extend(mounts)
-    POLICY.timeout_ns = (if timeout <= 1000 { timeout.min(500) } else { timeout - 100 }) as u64 * 1000000
+    POLICY.timeout_ns = (if timeout <= 200 { timeout } else { timeout - 100 }) as u64 * 1000000
     loop {
         let key = ipc.read(&IN, &mut r)
         if key.len() == 0 { break }
@@ -128,7 +142,7 @@ fn main() -> u8 {
         item.extend(value)
         ENVIRONMENT.push(item)
     }
-    if name.len() == 0 || name.len() > 32 || !ipc.done(&IN, &r) { return fail("invalid component settings") }
+    if name.len() == 0 || name.len() > 32 || !ipc.done(&IN, &r) || !read_settings(bytes) { return fail("invalid component settings") }
     var binary: [u8; >..] = []
     if !load(&path, &mut binary) { return fail("cannot read the component file") }
     var code = wasi.linked()
@@ -136,7 +150,7 @@ fn main() -> u8 {
         let msg = fmt.text(n = 512, "component linking failed ({:?}): {}", e, wasi.problem(&code))
         return fail(msg.bytes())
     }
-    if let Err(e) = run(&code, name, config) {
+    if let Err(e) = run(&code, name, &SETTINGS[0..bytes]) {
         let msg = fmt.text(n = 512, "component failed: {:?}", e)
         return fail(msg.bytes())
     }

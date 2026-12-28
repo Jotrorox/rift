@@ -6,6 +6,7 @@ from hashlib import sha256
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import secrets
 import ssl
@@ -109,7 +110,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET" and not key:
             assert query["encoding-type"] == "url" and query["list-type"] == "2"
             prefix = query["prefix"]
-            assert prefix.startswith(PREFIX + "snapshots/lobby/")
+            assert prefix.startswith(PREFIX) and "/snapshots/" in prefix
             # Force pagination. Include nearby files that must not be pruned.
             values = [name for name in sorted(store.objects) if name.startswith(prefix)]
             if "continuation-token" not in query:
@@ -117,14 +118,20 @@ class Handler(BaseHTTPRequestHandler):
                                   "<NextContinuationToken>another/page+2==&amp;cursor</NextContinuationToken>"
                                   "</ListBucketResult>")
             assert query["continuation-token"] == CONTINUATION
-            if fault == "broken-list":
+            scan = prefix == PREFIX + "snapshots/"
+            if fault == "broken-list" or scan and fault == "broken-scan":
                 return self.reply("<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>")
+            if scan and fault == "stale-scan":
+                values = [name for name in values if "/snapshots/park/" not in name]
+            recorded = len(values)
+            if scan and fault == "missing-entry":
+                values = values[:-1]
             contents = "".join(f"<Contents><Key>{quote(name)}</Key><Size>{len(store.objects[name])}</Size></Contents>"
                                for name in values)
             return self.reply(f'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-                              f"{contents}<IsTruncated>false</IsTruncated></ListBucketResult>")
-        content = key.startswith(PREFIX + "objects/lobby/")
-        assert content or key.startswith(PREFIX + "snapshots/lobby/") and key.endswith(".rfb")
+                              f"<KeyCount>{recorded}</KeyCount>{contents}<IsTruncated>false</IsTruncated></ListBucketResult>")
+        content = "/objects/" in key
+        assert key.startswith(PREFIX) and (content or "/snapshots/" in key and key.endswith(".rfb"))
         if self.command == "HEAD":
             assert content
             return self.reply(store.objects[key]) if key in store.objects else self.reply(status=404)
@@ -312,6 +319,206 @@ def exercise(binary, root, server):
     print("ok: drain cancels an outstanding S3 connection before the request timeout")
 
 
+def legacy_manifest(data):
+    """Reconstruct the original RIFTBK02 layout without file attributes."""
+    assert data.startswith(b"RIFTBK02") and data[51] == 2
+    result = bytearray(data[:116])
+    result[51] = 0
+    pos = 116
+    while pos < len(data) - 68:
+        contents = data[pos] != 1
+        end = pos + 12 + int.from_bytes(data[pos + 2:pos + 4], "big") + (32 if contents else 0)
+        result.extend(data[pos:end])
+        pos = end + (10 if contents else 0)
+    assert pos == len(data) - 68
+    result.extend(data[pos:-32])
+    return bytes(result) + sha256(result).digest()
+
+
+def exercise_repositories(binary, root, server, mode):
+    """Test the same two independent games on each retained repository."""
+    root.mkdir()
+    server.objects.clear()
+    server.visits.clear()
+    server.fault = ""
+    base = free_range(4)
+    content = b"shared world bytes" * 32768
+    checksum = sha256(content).hexdigest()
+    object_key = PREFIX + f"objects/{checksum[:2]}/{checksum}"
+    store = root / "archive"
+    pooled = store / ".rift-objects" / checksum[:2] / checksum
+    staging = store / ".rift-stage"
+    lobby = root / "lobby"
+    progress = lobby / "progress"
+    other = root / "park"
+    for game in (lobby, other):
+        game.mkdir()
+        (game / "progress").write_bytes(content)
+    if os.name == "posix":
+        progress.chmod(0o750)
+    stamp = 1680012345123456000
+    os.utime(progress, ns=(stamp, stamp))
+    expected_mtime = progress.stat().st_mtime_ns
+    cloud = f"""s3={{bucket='{BUCKET}', region='{REGION}', prefix='{PREFIX}', session_token_env='TEST_SESSION',
+                   endpoint='http://127.0.0.1:{server.server_port}', timeout_ms=1500}},"""
+    park = f""",park={{directory='park', {command()}}}"""
+    settings = f"""managed_servers={{lobby={{directory='lobby', {command()}}}{park}}},
+        backups={{directory='archive',interval_ms=0,keep=1,deduplicate=true,repository='{mode}',
+                 {cloud if mode != 'local' else ''}}}"""
+    p = Proxy(binary, root, base, f"lobby='127.0.0.1:{base + 2}',park='127.0.0.1:{base + 3}'", "lobby", settings)
+    p.env.update(RIFT_BACKUP_ACCESS_KEY=ACCESS, RIFT_BACKUP_SECRET_KEY=SECRET, TEST_SESSION=TOKEN)
+    for invalid in ("invalid", "local" if mode != "local" else "s3"):
+        p.path.write_text(p.source.replace(f"repository='{mode}'", f"repository='{invalid}'"))
+        p.check(False)
+    p.path.write_text(p.source.replace("deduplicate=true", "deduplicate=1"))
+    p.check(False)
+    p.path.write_text(p.source)
+    p.check()
+    assert not server.visits
+
+    def empty_stage():
+        if mode == "s3":
+            assert not [path for path in store.rglob("*") if path.is_file() and
+                        path.name not in (".rift-instance", ".rift-backups.lock", "old-local-data")], list(store.rglob("*"))
+
+    def job(name, line, failed=False):
+        p.request(line)
+        result = wait_job(p, name, failed=failed)
+        assert not server.errors, server.errors
+        assert result["repository"] == mode and result["deduplicate"]
+        empty_stage()
+        return result
+
+    def check_pool(expected):
+        if mode != "s3":
+            assert pooled.exists() == expected
+            if expected:
+                assert pooled.read_bytes() == content
+        if mode != "local":
+            assert (object_key in server.objects) == expected
+
+    with p.running():
+        wait_job(p, "lobby")
+        for game in ("lobby", "park"):
+            p.request("start " + game)
+            p.wait(game, "running")
+            p.request("stop " + game)
+            p.wait(game, "stopped")
+        first, = job("lobby", "backup lobby")["snapshots"]
+        second, = job("park", "backup park")["snapshots"]
+        assert first["changed_bytes"] >= len(content) > second["changed_bytes"], (first, second)
+        check_pool(True)
+        if mode != "local":
+            assert sum(method == "PUT" and key == object_key for method, key, _ in server.visits) == 1
+        if mode == "s3":
+            assert not (store / "lobby").exists()
+            p.request("backup lobby upload", success=False)
+            server.fault = "403"
+            progress.write_text("unpublished")
+            failed = job("lobby", "backup lobby", True)
+            assert failed["snapshots"] == [first] and "403" in failed["last_error"]
+            assert "local backup retained" not in failed["last_error"]
+            server.fault = ""
+        progress.write_text("lost")
+        progress.chmod(0o600)
+        job("lobby", "restore lobby " + first["id"])
+        assert progress.read_bytes() == content
+        assert progress.stat().st_mtime_ns == expected_mtime
+        if os.name == "posix":
+            assert progress.stat().st_mode & 0o777 == 0o750
+
+    if mode == "s3":
+        # A previous interrupted staging operation and old local backups
+        # can coexist. Only Rift's marked temporary directory is disposable.
+        (staging / "interrupted").write_bytes(content)
+        (store / "lobby").mkdir()
+        (store / "lobby" / "old-local-data").write_text("keep")
+    p.path.write_text(p.source.replace(park, ""))
+    with p.running():
+        assert wait_job(p, "lobby")["snapshots"] == [first]
+        assert backup_status(p, "park")["snapshots"] == [second]
+        assert {s["name"] for s in p.request(endpoint="/api/backups")["servers"]} == {"lobby", "park"}
+        empty_stage()
+        # A damaged manifest belonging to a retired game or an incomplete
+        # repository scan must block deletion of the active game's data.
+        if mode != "local":
+            saved = dict(server.objects)
+            key, = [name for name in saved if "/snapshots/park/" in name]
+            faults = ["broken-scan", "missing-entry", "corrupt-park"]
+            if mode == "s3":
+                faults.append("stale-scan")
+            for fault in faults:
+                if fault == "corrupt-park":
+                    server.objects[key] = saved[key][:-1] + bytes([saved[key][-1] ^ 1])
+                server.fault = fault
+                job("lobby", "backups forget lobby all", True)
+                server.objects[key] = saved[key]
+                assert saved == server.objects
+                check_pool(True)
+            server.fault = ""
+        if mode != "s3":
+            manifest = store / "park" / (second["id"] + ".rfb")
+            original = manifest.read_bytes()
+            manifest.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+            job("lobby", "backups forget lobby all", True)
+            check_pool(True)
+            assert (store / "lobby" / (first["id"] + ".rfb")).exists()
+            if mode == "mirror":
+                assert server.objects == saved
+            manifest.write_bytes(original)
+        progress.write_text("new progress")
+        current, = job("lobby", "backup lobby")["snapshots"]
+        assert int(current["id"]) > int(first["id"])
+        check_pool(True)
+        if mode == "s3":
+            assert (store / "lobby" / "old-local-data").read_text() == "keep"
+    if mode == "s3":
+        store.rename(root / "lost-staging")
+    with p.running():
+        assert wait_job(p, "lobby")["snapshots"] == [current]
+        assert backup_status(p, "park")["snapshots"] == [second]
+        progress.write_text("later")
+        job("lobby", "restore lobby")
+        assert progress.read_text() == "new progress"
+        assert not job("park", "backups forget park " + second["id"])["snapshots"]
+        check_pool(False)
+
+    # A repository may contain both old and new storage layouts. Old
+    # snapshots remain readable and deletion must use the recorded pool.
+    p.path.write_text(p.source.replace("deduplicate=true", "deduplicate=false"))
+    with p.running():
+        wait_job(p, "lobby")
+        progress.write_text("uncommitted")
+        p.request("restore lobby latest")
+        wait_job(p, "lobby")
+        assert progress.read_text() == "new progress"
+        p.request("backup lobby")
+        wait_job(p, "lobby")
+        empty_stage()
+        digest = sha256(b"new progress").hexdigest()
+        if mode != "local":
+            assert PREFIX + f"objects/lobby/{digest[:2]}/{digest}" in server.objects
+            assert PREFIX + f"objects/{digest[:2]}/{digest}" not in server.objects
+        if mode != "s3":
+            assert (store / "lobby" / "objects" / digest[:2] / digest).is_file()
+            assert not (store / ".rift-objects" / digest[:2] / digest).exists()
+    if mode != "s3":
+        path, = (store / "lobby").glob("*.rfb")
+        path.write_bytes(legacy_manifest(path.read_bytes()))
+    if mode != "local":
+        key, = [name for name in server.objects if "/snapshots/lobby/" in name]
+        server.objects[key] = legacy_manifest(server.objects[key])
+    p.path.write_text(p.source)
+    with p.running():
+        wait_job(p, "lobby")
+        progress.unlink()
+        job("lobby", "restore lobby")
+        assert progress.read_text() == "new progress"
+        assert not job("lobby", "backups forget lobby all")["snapshots"]
+        assert not server.objects, list(server.objects)
+    print(f"ok: {mode} repository, cross-game sharing, complete scans, retired games, restart, restore and layout changes")
+
+
 def exercise_tls(binary, root, server):
     base = free_range(3)
     game = root / "game"
@@ -375,7 +582,11 @@ def main():
         worker.start()
         try:
             check = exercise_tls if args.tls else exercise
-            check(args.binary.resolve(strict=True), root, server)
+            binary = args.binary.resolve(strict=True)
+            check(binary, root, server)
+            if not args.tls:
+                for mode in ("local", "mirror", "s3"):
+                    exercise_repositories(binary, root / mode, server, mode)
         finally:
             server.shutdown()
             worker.join()

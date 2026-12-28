@@ -73,6 +73,7 @@ fn decode_registry(data: &[u8], install: bool, peer: &[u8], login: usize = confi
     var info = RegistryInfo { portable: true, active_login: false }
     if install {
         SAVED = [UNSET; MAX]
+        SAVED_SERIALS = [0; MAX]
         SCHEDULE = schedule_
         STATE_REVISION = revision
     }

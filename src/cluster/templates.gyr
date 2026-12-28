@@ -15,13 +15,15 @@ use os.path
 use os.sys
 
 const TREE_BYTES: usize = 256 * 1024 * 1024
-const TREE_BLOCK: usize = 512 * 1024
+const TREE_BLOCK: usize = managed.TREE_PART
+const BODY_PART: u64 = 0x8000000000000000
+const BODY_REPEAT: u64 = 0x4000000000000000
 const TREE_COUNT: usize = 1024
 struct Folder {
-    name: [u8; ..255], len: usize, revision: u64,
+    name: [u8; ..255], len: usize, refs: usize, revision: u64,
     installed: u64, retry: u64,
 }
-const NO_FOLDER: Folder = Folder { name: [], len: 0, revision: 0, installed: 0, retry: 0 }
+const NO_FOLDER: Folder = Folder { name: [], len: 0, refs: 0, revision: 0, installed: 0, retry: 0 }
 static var TREES: [Folder; TREE_COUNT] = [NO_FOLDER; TREE_COUNT]
 // Each committed folder owns one mapping. The in-flight prefix stays
 // separate until its hash, format and base revision all validate. Publishing
@@ -31,6 +33,7 @@ static var TREE_UPLOAD: Option<mem.Buffer<u8>> = None
 static var TREE_USED: usize = 0
 static var FOLDERS: usize = 0
 static var PARTIAL: usize = 0
+static var PARTIAL_REFS: usize = 0
 static var UPLOAD: u64 = 0
 static var SENDING: u64 = 0
 static var APPLYING: [u8; ..255] = []
@@ -78,7 +81,7 @@ fn append_tree(buf: &mut mem.Buffer<u8>, data: &[u8]) {
     for i, b in data { dst[at + i] = b }
 }
 
-fn commit_folder(i: usize, name: &[u8], image: &mut mem.Buffer<u8>, revision: u64, local: bool) {
+fn commit_folder(i: usize, name: &[u8], image: &mut mem.Buffer<u8>, refs: usize, revision: u64, local: bool) {
     let n = mem.len(image)
     var rows = take_tree_rows()
     if i == mem.count(&rows) && mem.add_row(&mut rows).is_err() {
@@ -91,6 +94,7 @@ fn commit_folder(i: usize, name: &[u8], image: &mut mem.Buffer<u8>, revision: u6
     TREES[i] = NO_FOLDER
     TREES[i].name.extend(name)
     TREES[i].len = n
+    TREES[i].refs = refs
     TREES[i].revision = revision
     if local { TREES[i].installed = revision }
     TREE_USED += n
@@ -98,30 +102,78 @@ fn commit_folder(i: usize, name: &[u8], image: &mut mem.Buffer<u8>, revision: u6
 
 // A restored or seeded folder borrows a larger input image. Retain only
 // the bytes of this folder once the caller has validated the envelope.
-fn publish_folder(i: usize, name: &[u8], data: &[u8], revision: u64, local: bool) {
+fn publish_folder(i: usize, name: &[u8], data: &[u8], refs: usize, revision: u64, local: bool) {
     var image = mem.empty<u8>()
     append_tree(&mut image, data)
-    commit_folder(i, name, &mut image, revision, local)
+    commit_folder(i, name, &mut image, refs, revision, local)
     let _ = mem.release(image)
+}
+
+// A live sender streams file contents through the same bounded Raft
+// command as before. Each replica stores the chunk before adding its
+// reference to the staged descriptor. Init writes directly to the new,
+// unpublished directory and needs no running quorum.
+pub async fn send_template_chunk(token: u64, part: &[u8], refs: &mut mem.Buffer<u8>) -> bool {
+    if !external_payloads() || part.len() == 0 || part.len() > TREE_BLOCK { return false }
+    let digest = sha256.digest_of(part)
+    let key = block_reference(part.len(), &digest)
+    let at = mem.len(refs)
+    // Runs of identical blocks (sparse world files in particular) can
+    // reuse the previous part of this committed upload on every voter.
+    let repeat = at >= REFERENCE && equal_bytes(&mem.values(refs)[at - REFERENCE..at], &key)
+    if token == 0 {
+        if PREPARED.len() == 0 || !repeat && !save_payload(&PREPARED, part, &digest) { return false }
+    } else {
+        var header: [u8; 17] = [0; 17]
+        header[0] = TEMPLATE_PART
+        bytes.set_u64be(&mut header, 1, token)
+        let tag = if repeat { BODY_REPEAT } else { BODY_PART }
+        bytes.set_u64be(&mut header, 9, tag | at as u64)
+        var command = mem.empty<u8>()
+        let ok = mem.try_extend(&mut command, &header).is_ok() &&
+            (if repeat { mem.try_extend(&mut command, &key) } else { mem.try_extend(&mut command, part) }).is_ok() &&
+            (await write_data(mem.values(&command))).status == ACCEPTED_WRITE
+        let _ = mem.release(command)
+        if !ok { return false }
+    }
+    mem.try_extend(refs, &key).is_ok()
 }
 
 fn template_part(r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
     let token = r.read_u64be()?
-    let offset = r.read_u64be()?
+    let position = r.read_u64be()?
+    let tag = position & (BODY_PART | BODY_REPEAT)
+    let body = tag != 0
+    let offset = position & ~(BODY_PART | BODY_REPEAT)
     let part = r.rest()
     if token == 0 || part.len() == 0 || part.len() > TREE_BLOCK { return Err(bytes.Error.Length) }
+    if body && (!feature(PAYLOAD_FEATURE) || tag != BODY_PART && tag != BODY_REPEAT ||
+        tag == BODY_REPEAT && (part.len() != REFERENCE || offset < REFERENCE as u64)) { return Ok(REFUSED_WRITE) }
     if offset == 0 {
         let _ = mem.release(take_tree_upload())
         UPLOAD = token
         PARTIAL = 0
+        PARTIAL_REFS = 0
     }
-    if UPLOAD != token || offset != PARTIAL as u64 || part.len() > managed.TREE_LIMIT - PARTIAL {
-        return Ok(REFUSED_WRITE)
-    }
+    let length = if body { REFERENCE } else { part.len() }
+    if UPLOAD != token || offset != PARTIAL as u64 || length > managed.TREE_LIMIT - PARTIAL ||
+        body && PARTIAL != PARTIAL_REFS { return Ok(REFUSED_WRITE) }
     var image = take_tree_upload()
-    append_tree(&mut image, part)
+    if tag == BODY_REPEAT {
+        if !equal_bytes(&mem.values(&image)[PARTIAL - REFERENCE..PARTIAL], part) {
+            TREE_UPLOAD = Some(image)
+            return Ok(REFUSED_WRITE)
+        }
+        append_tree(&mut image, part)
+        PARTIAL_REFS += REFERENCE
+    } else if body {
+        let hash = sha256.digest_of(part)
+        if !save_payload(payload_root(), part, &hash) { fatal("cannot store committed template block") }
+        append_tree(&mut image, &block_reference(part.len(), &hash))
+        PARTIAL_REFS += REFERENCE
+    } else { append_tree(&mut image, part) }
     TREE_UPLOAD = Some(image)
-    PARTIAL += part.len()
+    PARTIAL += length
     Ok(APPLIED_WRITE)
 }
 
@@ -142,13 +194,40 @@ fn template_install(origin: usize, r: &mut bytes.Reader) -> Result<Outcome, byte
     assembled.extend(mem.values(&image))
     let valid = i != TREE_COUNT && base == template_revision(name) &&
         TREE_USED - old + PARTIAL <= TREE_BYTES && equal_bytes(&sha256.digest_of(&assembled), hash) &&
-        managed.check_template(&assembled).is_ok()
+        managed.check_template(&assembled, PARTIAL_REFS).is_ok()
     if valid {
-        commit_folder(i, name, &mut image, base + 1, origin == LIVE.id && SENDING == token)
+        commit_folder(i, name, &mut image, PARTIAL_REFS, base + 1, origin == LIVE.id && SENDING == token)
     }
     let _ = mem.release(image)
     PARTIAL = 0
+    PARTIAL_REFS = 0
     Ok(if valid { APPLIED_WRITE } else { REFUSED_WRITE })
+}
+
+// Template changes can commit after the compactor has captured an older
+// prefix. Pin both the current rows and any uncommitted publication.
+fn pin_trees(pins: &mut [PayloadPins; >..]) -> bool {
+    let rows = take_tree_rows()
+    var ok = true
+    for i in 0..FOLDERS {
+        let refs = TREES[i].refs
+        if refs != 0 && !pin_references(pins, &mem.row(&rows, i)[0..refs]) { ok = false; break }
+    }
+    TREE_DATA = Some(rows)
+    if PARTIAL_REFS != 0 {
+        let image = take_tree_upload()
+        if !pin_references(pins, &mem.values(&image)[0..PARTIAL_REFS]) { ok = false }
+        TREE_UPLOAD = Some(image)
+    }
+    ok
+}
+
+// Legacy lengths always fit in 32 bits. The high word now gives the
+// number of leading reference bytes. The low word includes that prefix.
+fn write_tree(buf: &mut [u8; >..], data: &[u8], refs: usize) {
+    put_number(buf, (refs as u64 << 32) | data.len() as u64)
+    if refs != 0 { let _ = reuse_payload_blocks(&data[0..refs]) }
+    buf.extend(data)
 }
 
 fn template_image(buf: &mut [u8; >..], portable: bool) {
@@ -158,8 +237,7 @@ fn template_image(buf: &mut [u8; >..], portable: bool) {
         let tree = &TREES[i]
         bus.put_string(buf, &tree.name)
         put_number(buf, tree.revision)
-        put_number(buf, tree.len as u64)
-        buf.extend(mem.row(&rows, i))
+        write_tree(buf, mem.row(&rows, i), tree.refs)
     }
     TREE_DATA = Some(rows)
     if portable {
@@ -167,13 +245,33 @@ fn template_image(buf: &mut [u8; >..], portable: bool) {
         put_number(buf, 0)
     } else {
         put_number(buf, UPLOAD)
-        put_number(buf, PARTIAL as u64)
-        if PARTIAL != 0 {
+        if PARTIAL == 0 { put_number(buf, 0) } else {
             let image = take_tree_upload()
-            buf.extend(mem.values(&image))
+            write_tree(buf, mem.values(&image), PARTIAL_REFS)
             TREE_UPLOAD = Some(image)
         }
     }
+}
+
+fn restore_tree_blocks(data: &[u8], refs: usize) -> Result<(), bytes.Error> {
+    if refs > data.len() || refs % REFERENCE != 0 || refs != 0 && !feature(PAYLOAD_FEATURE) {
+        return Err(bytes.Error.Length)
+    }
+    // Live transfer already authenticated every block in small batches.
+    // Avoid re-reading an entire world on the supervisor's last turn.
+    // The ordered digest in restore_application also checks that those
+    // are exactly the references consumed by this application image.
+    let transferred = match READING { Some(state) => state.transferred, None => false }
+    var part: [u8; >..<] = []
+    for i in 0..refs / REFERENCE {
+        let at = i * REFERENCE
+        let key = &data[at..at + REFERENCE]
+        if reference_size(key) == 0 || reference_size(key) > TREE_BLOCK { return Err(bytes.Error.Length) }
+        if transferred || i != 0 && equal_bytes(&data[at - REFERENCE..at], key) { note_reference(key); continue }
+        part.clear()
+        if !read_payload_block(key, &mut part) { return Err(bytes.Error.Tag) }
+    }
+    Ok(())
 }
 
 fn restore_templates(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
@@ -186,21 +284,27 @@ fn restore_templates(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.E
     for i in 0..count as usize {
         let name = bus.read_string(r)?
         let rev = r.read_u64be()?
-        let n = r.read_u64be()?
+        let length = r.read_u64be()?
+        let n = length & 0xffffffff
+        let refs = (length >> 32) as usize
         if !managed.valid_template_name(name) || tree_index(name) != i || rev == 0 || rev == 0xffffffffffffffff ||
             n > managed.TREE_LIMIT as u64 || n > (TREE_BYTES - TREE_USED) as u64 { return Err(bytes.Error.Length) }
         let data = r.read_bytes(n as usize)?
-        managed.check_template(data)?
-        publish_folder(i, name, data, rev, false)
+        managed.check_template(data, refs)?
+        restore_tree_blocks(data, refs)?
+        publish_folder(i, name, data, refs, rev, false)
     }
     UPLOAD = r.read_u64be()?
-    let staged = r.read_u64be()?
-    if staged > managed.TREE_LIMIT as u64 || (staged == 0) != (UPLOAD == 0) || portable && staged != 0 {
+    let length = r.read_u64be()?
+    let staged = length & 0xffffffff
+    PARTIAL_REFS = (length >> 32) as usize
+    if PARTIAL_REFS > staged as usize || staged > managed.TREE_LIMIT as u64 || (staged == 0) != (UPLOAD == 0) || portable && staged != 0 {
         return Err(bytes.Error.Length)
     }
     PARTIAL = staged as usize
     if PARTIAL != 0 {
         let prefix = r.read_bytes(PARTIAL)?
+        restore_tree_blocks(prefix, PARTIAL_REFS)?
         var image = mem.empty<u8>()
         append_tree(&mut image, prefix)
         TREE_UPLOAD = Some(image)
@@ -211,12 +315,11 @@ fn restore_templates(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.E
 async fn publish_tree(source: &[u8], name: &[u8], token: u64,
     image: &mut mem.Buffer<u8>, command: &mut mem.Buffer<u8>) -> bool {
     let base = template_revision(name)
-    if (await managed.capture_template(source, image)).is_err() { return false }
+    var offset = match await managed.capture_template(source, image, token) { Ok(n) => n, Err(_) => return false }
     let hash = sha256.digest_of(mem.values(image))
     var header: [u8; 17] = [0; 17]
     header[0] = TEMPLATE_PART
     bytes.set_u64be(&mut header, 1, token)
-    var offset: usize = 0
     while offset < mem.len(image) {
         bytes.set_u64be(&mut header, 9, offset as u64)
         let end = (offset + TREE_BLOCK).min(mem.len(image))
@@ -335,7 +438,7 @@ async fn materialize(i: usize) {
     data.extend(mem.row(&rows, i))
     TREE_DATA = Some(rows)
     APPLYING = folder.name
-    let ok = await managed.install_template(&folder.name, &data)
+    let ok = await managed.install_template(&folder.name, &data, folder.refs)
     APPLYING.clear()
     let k = tree_index(&folder.name)
     if k == FOLDERS || TREES[k].revision != folder.revision { return }

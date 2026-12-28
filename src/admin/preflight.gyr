@@ -26,9 +26,11 @@ pub fn operator_bound(web: bool) -> Option<socket.SocketAddr> {
     ACTIVE[if web { WEB } else { ADMIN }].bound
 }
 
-const FILE_LIMIT: usize = 65536
-const MAGIC: &[u8] = "RFP1"
-const BINDS: usize = config.MAX_LISTENERS + 6
+// A full deployment can report both game hosts and cluster peers, including
+// per-peer release warnings, alongside all backend and listener digests.
+const FILE_LIMIT: usize = 256 * 1024
+const MAGIC: &[u8] = "RFP2"
+const BINDS: usize = config.MAX_LISTENERS + 7
 const FIELDS: usize = 10
 static RESTART: [&[u8]; FIELDS] = [
     "listeners", "database", "managed_state", "storage", "messaging", "cluster", "backups",
@@ -67,10 +69,9 @@ fn prepare_preflight(m: &mut lua.VM, t: lua.HostValue) -> Result<(), lua.Error> 
     Ok(())
 }
 
-pub fn record_path(name: &[u8]) -> [u8; ..1100] {
-    var p: [u8; ..1100] = []
-    p.extend(&config.PATH)
-    p.extend(".records")
+pub fn record_path(name: &[u8]) -> [u8; ..RECORD_PATH] {
+    var p: [u8; ..RECORD_PATH] = []
+    p.extend(&record_directory(&config.PATH))
     if name.len() > 0 { p.push(b'/'); p.extend(name) }
     p
 }
@@ -88,18 +89,19 @@ fn encode_record(out: &mut [u8; >..]) {
     out.extend(&buf)
     for i in 0..config.NBACKENDS { if config.present(i) { out.extend(&sha256.digest_of(&config.BACKENDS[i].name)) } }
     let at = out.len()
-    out.push(0)
+    out.extend(&[0, 0])
     if !cluster.is_witness() {
         for i in 0..config.NLISTENERS {
-            if let Some(addr) = control.BOUND[i] { out.extend(&bind_id(addr, false)) }
+            if let Some(addr) = config.BOUND[i] { out.extend(&bind_id(addr, false)) }
         }
         if let Some(addr) = bus.active_address() { out.extend(&bind_id(addr, true)) }
+        if let Some(addr) = cluster.node_listener() { out.extend(&bind_id(addr, true)) }
     }
     for i in 0..4 {
         if let Some(addr) = ACTIVE[i].bound { out.extend(&bind_id(addr, false)) }
     }
     if let Some(addr) = cluster.active_address() { out.extend(&bind_id(addr, true)) }
-    out[at] = ((out.len() - at - 1) / 32) as u8
+    bytes.set_u16be(out, at, ((out.len() - at - 2) / 32) as u16)
 }
 
 fn write_record(force: bool) {
@@ -159,12 +161,12 @@ fn begin_monitor() -> bool {
 
 pub fn track_deployment() {
     if config.PATH.len() == 0 { return }
-    if !begin_monitor() { logger.warn("cannot track this deployment for strict checks") }
+    if !VOLATILE && !LIVE.records.memory && !begin_monitor() { logger.warn("cannot track this deployment for strict checks") }
     // Binding gameplay listeners and starting managed games may still fail
     // after Lua has published. Archive the startup version only when ready.
     // With no operator listeners, keep history if the host allows writes.
-    if cluster.distributed() || !TRACKING && STORE.len() == 0 { return }
-    if STORE.len() == 0 && !init_records(&config.PATH) { return }
+    if cluster.distributed() { return }
+    if !has_records() && !init_records(&config.PATH) { return }
     if !stage_history(&ACTIVE_SOURCE) { logger.warn("cannot archive the active configuration") }
     finish_history(true)
 }
@@ -180,7 +182,9 @@ fn compare(data: &[u8], running: bool) -> Result<bool, bytes.Error> {
     let body = &data[0..end]
     if !str.eq(&sha256.digest_of(body), &data[end..data.len()]) { return Ok(false) }
     var r = bytes.reader(body)
-    if !str.eq(r.read_bytes(4)?, MAGIC) { return Ok(false) }
+    let version = r.read_bytes(4)?
+    let prior = str.eq(version, "RFP1")
+    if !prior && !str.eq(version, MAGIC) { return Ok(false) }
     for i in 0..FIELDS {
         if !str.eq(r.read_bytes(32)?, &PREPARED_ID[i]) { incompatible(RESTART[i], running) }
     }
@@ -189,7 +193,7 @@ fn compare(data: &[u8], running: bool) -> Result<bool, bytes.Error> {
     // A static backend can retire without invalidating existing sessions.
     // The managed launch and replicated queue digests guard fixed layouts.
     let _ = r.read_bytes(n * 32)?
-    let count = r.read_u8()? as usize
+    let count = if prior { r.read_u8()? as usize } else { r.read_u16be()? as usize }
     if count > BINDS { return Ok(false) }
     for _ in 0..count {
         let raw = r.read_bytes(32)?
@@ -218,6 +222,7 @@ fn held_lock() -> Option<bool> {
 }
 
 pub fn strict_reload() -> bool {
+    if memory_records() { return true }
     let path = record_path("deployment")
     if file.is_link(&record_path("")) || file.is_link(&path) { return invalid("refusing symlinked deployment records") }
     if let Err(e) = file.lstat(&path) {

@@ -17,13 +17,12 @@ use os.wake.wait
 use players
 use policy
 use presentation
-use queue
 use stats
 use str.utf8
 use translate
 use wire
 
-enum Flow { Continue, Close, Lost, Kicked, Reconfigure, Reattach, Move(Destination, bool, players.Cause) }
+enum Flow { Continue, Close, Lost, Kicked, Reconfigure, Reattach, Move(Destination, bool, players.Cause, u64) }
 
 // Bound uninterrupted CPU time even when every socket operation succeeds
 // immediately. A single packet is always translated and queued atomically.
@@ -142,7 +141,7 @@ async fn upstream(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.
         match decision {
             Command.Handled => return Ok(Flow.Continue),
             Command.Reattach => return Ok(Flow.Reattach),
-            Command.Move(destination) => return Ok(Flow.Move(destination, false, players.Cause.Command)),
+            Command.Move(destination) => return Ok(Flow.Move(destination, false, players.Cause.Command, 0)),
             Command.Pass => {}
         }
     }
@@ -155,9 +154,9 @@ async fn upstream(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.
 fn entered(p: &mut Player, c: &mut Link) -> Result<(), Fault> {
     p.playing = true
     presentation.refresh(p.slot, c, true)?
-    if p.switch_reason.len() > 0 {
-        tell(p, c, "", &p.switch_reason)?
-        p.switch_reason.clear()
+    if mem.len(&p.switch_reason) > 0 {
+        link.queue(c, mem.values(&p.switch_reason))?
+        mem.clear(&mut p.switch_reason)
     }
     Ok(())
 }
@@ -374,13 +373,33 @@ fn packet_failure(p: &Player, fault: Fault, from_client: bool) -> Flow {
     Flow.Close
 }
 
+// Configuration packets and keepalives must not renew the deadline for
+// entering a world. A zero play idle timeout only applies after Join Game.
+fn phase_wait(deadline: u64, limit: u64) -> u64 {
+    if deadline == 0 { return limit }
+    let now = clock.monotonic_us()
+    if now >= deadline { return 1 }
+    let remaining = (deadline - now + 999) / 1000
+    if limit == 0 || remaining < limit { remaining } else { limit }
+}
+
 async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Route,
     body: &mut mem.Buffer<u8>) -> Flow {
     var left = false
     var backend_first = true
     var final_batches: usize = 0
     var work_us: u64 = 0
+    var deadline: u64 = 0
     loop {
+        if p.playing && in_play(p) && !t.configuring {
+            deadline = 0
+        } else if deadline == 0 {
+            deadline = clock.monotonic_us() + 30000000
+        } else if clock.monotonic_us() >= deadline {
+            logger.failed(&p.trace, "configuration", "world_timeout", "TimedOut", "The world did not finish loading.")
+            await kick(p, c, "connection.timeout", "The connection timed out.")
+            return Flow.Close
+        }
         if (cluster.draining() || cluster.partitioned() || players.closing(p.slot)) && leave_peer(p, c).unwrap_or(true) {
             let _ = await with_timeout(5.s(), link.flush(c))
             let _ = tcp.shutdown(&c.sock)
@@ -446,17 +465,16 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
             if mem.len(&b.tx) >= 65536 || mem.len(&c.tx) >= 65536 || players.pending(p.slot) && in_play(p) && !t.configuring { break }
         }
         if processed > 0 { work_us += clock.monotonic_us() - started }
-        if let Flow.Move(_, _, cause) = result {
+        if let Flow.Move(_, _, _, _) = result {
             // The configuration acknowledgement only changes packet IDs.
             // Keep the pending attempt until its world arrives or fails.
             if !p.playing || moving(p.slot) {
-                if cause == players.Cause.Queue { queue.failure(p.slot) }
                 result = Flow.Continue
                 let message: &[u8] = if p.playing { "A transfer is in progress." } else { "Wait for your world to load before changing servers." }
-                if tell(p, c, "server.switching", message).is_err() { return Flow.Close }
+                if tell(p, c, "switch.starting", message).is_err() { return Flow.Close }
             }
         }
-        let sent = match await with_timeout(15.s(), flush(c, b)) {
+        let sent = match await with_timeout(phase_wait(deadline, 15000).ms(), flush(c, b)) {
             Ok(flow) => flow,
             Err(_) => {
                 logger.failed(&p.trace, "session", "write_timeout", "TimedOut", "The connection stopped accepting packets.")
@@ -464,6 +482,7 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
             }
         }
         if !continuing(sent) {
+            if let Flow.Move(_, _, _, _) = result { answer_operator(p, false) }
             // The client has left the play packet namespace. It cannot
             // receive a play kick or start another transfer at this point.
             if let Flow.Reconfigure = result { return Flow.Close }
@@ -490,18 +509,18 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
         if processed > 0 || (!t.configuring && in_play(p) && players.pending(p.slot)) { continue }
         link.idle(c, b, body)
         if left {
-            match await with_timeout(5.s(), link.fill(b)) {
+            match await with_timeout(phase_wait(deadline, 5000).ms(), link.fill(b)) {
                 Ok(Ok(_)) => continue,
                 _ => return Flow.Close,
             }
         }
         if !in_play(p) && translate.old_backend(t) {
-            if !(await with_timeout(30.s(), configuration_read(c, p.slot))).unwrap_or(false) { return Flow.Close }
+            if !(await with_timeout(phase_wait(deadline, 30000).ms(), configuration_read(c, p.slot))).unwrap_or(false) { return Flow.Close }
             continue
         }
-        let ms = if in_play(p) && !t.configuring { policy.CURRENT.idle_ms } else { 30000 }
+        let ms = if p.playing && in_play(p) && !t.configuring { policy.CURRENT.idle_ms as u64 } else { phase_wait(deadline, 30000) }
         let ready = if ms == 0 { await read(c, b, p.slot, in_play(p) && !t.configuring, backend_first) } else {
-            (await with_timeout((ms as u64).ms(), read(c, b, p.slot, in_play(p) && !t.configuring, backend_first))).unwrap_or(Ready.Idle)
+            (await with_timeout(ms.ms(), read(c, b, p.slot, in_play(p) && !t.configuring, backend_first))).unwrap_or(Ready.Idle)
         }
         if let Ready.Client(_) = ready { backend_first = true }
         if let Ready.Backend(_) = ready { backend_first = false }
@@ -521,6 +540,7 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
             Ready.Client(Err(_)) => return Flow.Close,
             Ready.Backend(Err(_)) => return Flow.Lost,
             Ready.Idle => {
+                if deadline != 0 { continue }
                 logger.failed(&p.trace, "session", "idle_timeout", "TimedOut", "The connection timed out.")
                 await kick(p, c, "connection.timeout", "The connection timed out.")
                 return Flow.Close

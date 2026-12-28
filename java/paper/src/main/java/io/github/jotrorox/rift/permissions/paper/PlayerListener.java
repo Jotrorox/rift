@@ -2,10 +2,8 @@ package io.github.jotrorox.rift.permissions.paper;
 
 import io.github.jotrorox.rift.permissions.client.PermissionsClient;
 import java.time.Duration;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -21,12 +19,14 @@ import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerLoginEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.permissions.PermissibleBase;
+import org.bukkit.event.server.ServerLoadEvent;
 import org.bukkit.plugin.Plugin;
+import org.spigotmc.event.player.PlayerSpawnLocationEvent;
 
 /**
- * The player lifecycle: wait for the snapshot during pre-login, install the permissible at join,
+ * Wait for the snapshot during pre-login, install the permissible before join,
  * track who is online, and recompute contexts when the world or game mode changes.
  */
 final class PlayerListener implements Listener {
@@ -36,10 +36,9 @@ final class PlayerListener implements Listener {
     private final Duration joinTimeout;
     private final Set<String> reportKeys;
     private final Logger logger;
-    private final Map<UUID, Injected> injected = new ConcurrentHashMap<>();
     private volatile Consumer<Player> refreshed = player -> {};
-
-    private record Injected(RiftPermissible permissible, PermissibleBase previous) {}
+    private boolean listeningAtLogin;
+    private boolean listeningAtSpawn;
 
     PlayerListener(Plugin plugin, PermissionsClient client, PaperPlatform platform, Duration joinTimeout,
                    Set<String> reportKeys) {
@@ -67,11 +66,28 @@ final class PlayerListener implements Listener {
         }
     }
 
-    void inject(Player player) {
-        RiftPermissible permissible = new RiftPermissible(player, client);
+    // Modern configuration events expose a connection or profile. Registering the older
+    // hooks forces early player creation or disables reconfiguration, so install each
+    // only when another plugin already needs that event and may check permissions there.
+    @EventHandler(priority = EventPriority.MONITOR)
+    @SuppressWarnings({"deprecation", "removal"})
+    public void onServerLoad(ServerLoadEvent event) {
+        var manager = plugin.getServer().getPluginManager();
+        if (!listeningAtLogin && PlayerLoginEvent.getHandlerList().getRegisteredListeners().length > 0) {
+            manager.registerEvent(PlayerLoginEvent.class, this, EventPriority.LOWEST,
+                    (listener, login) -> inject(((PlayerLoginEvent) login).getPlayer()), plugin);
+            listeningAtLogin = true;
+        }
+        if (!listeningAtSpawn && PlayerSpawnLocationEvent.getHandlerList().getRegisteredListeners().length > 0) {
+            manager.registerEvent(PlayerSpawnLocationEvent.class, this, EventPriority.LOWEST,
+                    (listener, spawn) -> inject(((PlayerSpawnLocationEvent) spawn).getPlayer()), plugin);
+            listeningAtSpawn = true;
+        }
+    }
+
+    private void inject(Player player) {
         try {
-            PermissibleBase previous = PermissibleInjector.inject(player, permissible);
-            injected.put(player.getUniqueId(), new Injected(permissible, previous));
+            PermissibleInjector.inject(player, client);
         } catch (ReflectiveOperationException | RuntimeException e) {
             logger.log(Level.SEVERE, "Cannot inject Rift permissions for " + player.getName()
                     + ". Bukkit's defaults will apply", e);
@@ -81,20 +97,15 @@ final class PlayerListener implements Listener {
     /** Give every player their original permissible back, when the plugin disables. */
     void restoreAll(Iterable<? extends Player> players) {
         for (Player player : players) {
-            Injected entry = injected.remove(player.getUniqueId());
-            if (entry != null && entry.previous() != null) {
-                try {
-                    PermissibleInjector.restore(player, entry.permissible(), entry.previous());
-                } catch (ReflectiveOperationException | RuntimeException e) {
-                    logger.log(Level.WARNING, "Cannot restore the permissible of " + player.getName(), e);
-                }
+            try {
+                PermissibleInjector.restore(player, client);
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                logger.log(Level.WARNING, "Cannot restore the permissible of " + player.getName(), e);
             }
         }
     }
 
-    // Paper disables its reconfiguration APIs if any plugin registers the
-    // legacy PlayerLoginEvent. Joining is the first point with a real Player
-    // on every supported version. Install before ordinary join listeners.
+    // A server can skip spawn preparation or supply a replacement player at join.
     @EventHandler(priority = EventPriority.LOWEST)
     public void onJoin(PlayerJoinEvent event) {
         joined(event.getPlayer());
@@ -102,9 +113,8 @@ final class PlayerListener implements Listener {
 
     void joined(Player player) {
         UUID id = player.getUniqueId();
-        if (!injected.containsKey(id)) {
-            inject(player);
-        }
+        platform.invalidate(id);
+        inject(player);
         client.playerJoined(id);
         if (reportKeys.isEmpty()) {
             return;
@@ -139,7 +149,6 @@ final class PlayerListener implements Listener {
         UUID uuid = event.getPlayer().getUniqueId();
         client.playerLeft(uuid);
         platform.invalidate(uuid);
-        injected.remove(uuid);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)

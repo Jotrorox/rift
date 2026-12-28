@@ -32,7 +32,8 @@ fn snapshot_source(peer: usize, out: &mut mem.Buffer<u8>) -> bool {
     var image: [u8; >..] = []
     let id = LIVE.members[peer].id
     let role: [u8; 2] = [id as u8, if voter(id) || raft.has(LEAVING, id) { 1 } else { 0 }]
-    if mem.try_extend(out, &role).is_err() || mem.try_extend(out, &sha256.digest_of(&LIVE.identity)).is_err() { return false }
+    let proof = wire_proof(feature(QUEUE_FEATURE))
+    if mem.try_extend(out, &role).is_err() || mem.try_extend(out, &sha256.digest_of(proof)).is_err() { return false }
     cache_image(&mut image)
     mem.try_extend(out, &image).is_ok()
 }
@@ -149,9 +150,14 @@ async fn fetch_deployment(filename: &[u8]) -> bool {
 fn target_matches() -> bool {
     if ENROLL.name.len() == 0 { return true }
     RESTORING = false
+    // An older group still requires the original ordered layout. Once
+    // upgraded, a fresh learner can start with the latest deployment.
+    let offered = &DOWNLOAD[3..35]
+    let matches = hkdf.ct_eq(&sha256.digest_of(&NEXT.identity), offered) ||
+        NEXT.queues && hkdf.ct_eq(&sha256.digest_of(&NEXT.modern_identity), offered)
     if NEXT.id != DOWNLOAD[1] as usize || !equal_bytes(&NEXT.name, &ENROLL.name) ||
         !equal_bytes(&NEXT.group, &ENROLL.group) || !hkdf.ct_eq(&NEXT.token, &ENROLL.token) ||
-        !hkdf.ct_eq(&sha256.digest_of(&NEXT.identity), &DOWNLOAD[3..35]) { return false }
+        !matches { return false }
     let state = companion(&NEXT.store, "/raft.state")
     let marker = companion(&NEXT.store, "/raft.lock")
     if !missing(&state) || !missing(&marker) {

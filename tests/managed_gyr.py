@@ -34,6 +34,16 @@ def child(mode, delay, literal):
     port = int(os.environ["RIFT_SERVER_PORT"])
     group = os.environ["RIFT_SERVER_GROUP"]
     assert os.environ["INSTANCE"] == f"{group}:{name}:{port}"
+    if mode == "inherit-owner":
+        assert os.environ["LOBBY_REGION"] == Path.cwd().parent.name
+    if mode in ("inherit", "inherit-none"):
+        assert "OPERATOR_KEY" not in os.environ and "JAVA_HOME" not in os.environ
+        assert "UNKNOWN_TEST_PATH" not in os.environ
+        if mode == "inherit":
+            assert os.environ["LOBBY_REGION"] == "east"
+            assert os.environ["EMPTY_TEST_VARIABLE"] == ""
+        else:
+            assert "LOBBY_REGION" not in os.environ
     with Path("starts").open("a") as log:
         print(os.getpid(), file=log)
     print("boot", name, port, flush=True)
@@ -231,6 +241,124 @@ return {{
                     if proc.poll() is None:
                         proc.kill()
                         proc.wait(timeout=2)
+
+
+def check_inheritance(binary, root):
+    base = free_range(5)
+    (root / "named").mkdir()
+    (root / "none").mkdir()
+    inherited = "{'PATH','SystemRoot','LOBBY_REGION','INSTANCE','EMPTY_TEST_VARIABLE','UNKNOWN_TEST_PATH'}"
+    keep = "keep_running=true,keep_timeout_ms=3000," if os.name == "posix" else ""
+    opts = f"""managed_servers={{
+        named={{directory='named',inherit_env={inherited},{keep}{command('inherit')}}},
+        none={{directory='none',inherit_env={{}},{command('inherit-none')}}}
+    }}, service_groups={{group={{
+        port_range={{{base + 4},{base + 4}}},inherit_env={inherited},{command('inherit')}
+    }}}}"""
+    servers = f"named='127.0.0.1:{base + 2}',none='127.0.0.1:{base + 3}'"
+    proxy = Proxy(binary, root, base, servers, "named", opts)
+    proxy.env.pop("UNKNOWN_TEST_PATH", None)
+    proxy.env.update(LOBBY_REGION="east", JAVA_HOME="unlisted", INSTANCE="overridden",
+                     EMPTY_TEST_VARIABLE="", OPERATOR_KEY=proxy.env["RIFT_ADMIN_TOKEN"])
+    source = proxy.source.replace("admin={listen=", "admin={token_env='OPERATOR_KEY',listen=")
+    boundary = ["A" * 256, *(f"NAME_{i}" for i in range(127))]
+    proxy.path.write_text(source.replace(inherited, "{" + ",".join(map(repr, boundary)) + "}", 1))
+    proxy.check()
+    for wrong in ("'PATH'", "{''}", "{2}", "{'2X'}", "{'X=Y'}", "{'X-Y'}", "{'PATH','PATH'}",
+                  "{'" + "A" * 257 + "'}", "{" + ",".join(map(repr, boundary + ["EXTRA"])) + "}",
+                  "{[2]='PATH'}", "{name='PATH'}", "{'OPERATOR_KEY'}", "{'operator_key'}",
+                  "{'RIFT_ADMIN_TOKEN'}", "{'RIFT_FORWARDING_SECRET'}"):
+        proxy.path.write_text(source.replace(inherited, wrong, 1))
+        proxy.check(False)
+    proxy.path.write_text(source)
+    proxy.check()
+    with proxy.running():
+        for name in ("named", "none", "group"):
+            proxy.request("start " + name)
+            proxy.wait(name, "running")
+        # A reorder preserves the keeper binding. A credential remains
+        # protected even after the operator switches to a new name.
+        changed = proxy.source.replace("'PATH','SystemRoot'", "'SystemRoot','PATH'")
+        proxy.path.write_text(changed)
+        proxy.request("reload")
+        for name in ("group", "named", "none"):
+            proxy.request("stop " + name)
+            proxy.wait(name, "stopped")
+        named, group = changed.split("service_groups=")
+        proxy.path.write_text(named + "service_groups=" + group.replace("'LOBBY_REGION'", "'OPERATOR_KEY'"))
+        proxy.request("reload", success=False)
+        assert "inherit_env includes a Rift credential" in proxy.log.read_text()
+    print("ok: named, kept and group environment lists, empty values, explicit overrides and credential protection")
+
+
+def check_console(binary, root):
+    base = free_range(3)
+    live = root / "lobby"
+    live.mkdir()
+    log = live / "rift-server.log"
+    proxy = Proxy(binary, root, base, f"lobby='127.0.0.1:{base + 2}'", "lobby",
+                  f"managed_servers={{lobby={{directory='lobby', {command()}}}}}")
+    path = "/api/servers/lobby/"
+
+    def post(data, status=200):
+        with closing(http.client.HTTPConnection("127.0.0.1", proxy.admin, timeout=4)) as conn:
+            headers = {"Authorization": "Bearer " + proxy.env["RIFT_ADMIN_TOKEN"],
+                       "Content-Type": "application/json"}
+            conn.request("POST", path + "console", json.dumps(data).encode(), headers)
+            response = conn.getresponse()
+            payload = json.loads(response.read())
+            assert response.status == status, (response.status, payload)
+
+    def cli(*args):
+        result = subprocess.run([binary, "admin", "--address", f"127.0.0.1:{proxy.admin}", *args],
+                                env=proxy.env, capture_output=True, timeout=8)
+        assert result.returncode == 0, (args, result.stderr)
+        return json.loads(result.stdout)
+
+    with proxy.running():
+        assert proxy.request(endpoint=path + "logs") == dict(text="", cursor=0, truncated=False, has_more=False)
+        assert proxy.request("logs lobby 7") == dict(ok=True, message="", cursor=0, truncated=True, has_more=False)
+        for value in ("", "-1", "1.5", "1&cursor=1", "18446744073709551616"):
+            proxy.request(endpoint=path + "logs?cursor=" + value, success=False)
+            if value:
+                proxy.request("logs lobby " + value, success=False)
+        proxy.request("logs lobby 1 2", success=False)
+        proxy.request(endpoint=path + "logs?offset=0", success=False)
+        proxy.request(endpoint=path + "console", success=False)
+        # A cursor is a byte offset, including malformed UTF-8 bytes.
+        original = b"head\n" + b"x" * 131072 + b"\nend\xff\n"
+        log.write_bytes(original)
+        assert proxy.request("logs lobby")["message"] == original[-65536:].decode(errors="replace")
+        for offset in range(0, len(original), 65536):
+            page = cli("logs", "lobby", str(offset))
+            stop = min(offset + 65536, len(original))
+            assert page == dict(ok=True, message=original[offset:stop].decode(errors="replace"),
+                                cursor=stop, truncated=False, has_more=stop < len(original))
+        assert proxy.request(endpoint=path + f"logs?cursor={stop}") == dict(
+            text="", cursor=stop, truncated=False, has_more=False)
+        log.write_bytes(b"fresh\n")
+        assert proxy.request(endpoint=path + f"logs?cursor={stop}") == dict(
+            text="fresh\n", cursor=6, truncated=True, has_more=False)
+        log.unlink()
+        if os.name != "nt":
+            log.symlink_to(proxy.path)
+            proxy.request(endpoint=path + "logs", success=False)
+            log.unlink()
+        proxy.request("start lobby")
+        proxy.wait("lobby", "running")
+        for bad in (None, {}, {"command": 1}, {"command": "list", "extra": 1}):
+            post(bad, 400)
+        for bad in ("", " ", "\u3000\xa0", "op\nstop", "op\rstop", "op\x00stop", "op\x9fstop", "x" * 4097):
+            post({"command": bad}, 400)
+        line = "say " + "é" * 2046
+        assert len(line.encode()) == 4096
+        post({"command": line})
+        await_condition(lambda: "received " + line in proxy.request("logs lobby")["message"])
+        post({"command": line + "!"}, 400)
+        cli("console", "lobby", "say " + "a" * 4092)
+        await_condition(lambda: "received say " + "a" * 4092 in proxy.request(endpoint=path + "logs")["text"])
+        assert line not in json.dumps(proxy.request("audit"), ensure_ascii=False)
+    print("ok: 4096-byte console commands, 64 KiB log pages, truncation and CLI/API byte cursors")
 
 
 def check_named(binary, root):
@@ -469,12 +597,34 @@ def check_group_capacity(binary, root):
             with closing(proxy.player("Geoff")) as two:
                 assert one.where() == "games" and two.where() == "games-2"
                 assert proxy.state("games-2")["capacity"] == 1
+                # The sibling move retains Fiona's place in the full
+                # pool. The now empty first world is not a third seat.
+                one.command("server games-2")
+                one.moved()
+                assert one.where() == two.where() == "games-2"
                 with closing(Player(first, "Harry", 774)) as blocked:
                     assert blocked.kicked is not None
+                one.command("queue games-1")
+                assert b"position 1" in one.message()
+                one.moved()
+                assert one.where() == "games"
             await_condition(lambda: proxy.state("games-2")["reservations"] == 0)
             with closing(proxy.player("Ivana")) as replacement:
                 assert replacement.where() == "games-2"
-    print("ok: fixed group fill respects shared queue capacity and releases seats")
+    # A member override still applies to an existing group member. The
+    # ticket must stay pinned until this particular sibling has room.
+    proxy = Proxy(binary, root, first, "", "games", opts.replace("games=1", "games=1,['games-2']=1"))
+    with proxy.running(), closing(proxy.player("Fiona")) as one:
+        with closing(proxy.player("Geoff")) as two:
+            assert one.where() == "games" and two.where() == "games-2"
+            one.command("server games-2")
+            assert b"full" in one.message()
+            one.command("queue games-2")
+            assert b"position 1" in one.message()
+            assert one.where() == "games"
+        one.moved()
+        assert one.where() == "games-2"
+    print("ok: group moves retain pooled seats and honor explicit sibling capacities")
 
 
 def check_group_failover(binary, root):
@@ -1063,8 +1213,9 @@ def check_kept(binary, root):
             assert resumed["reattached"] and resumed["pid"] == first["pid"]
             with closing(proxy.player("Rejoined")) as player:
                 assert player.where() == "lobby"
-            proxy.request("console lobby say hello again")
-            await_condition(lambda: "received say hello again" in proxy.request("logs lobby")["message"])
+            line = "say " + "k" * 4092
+            proxy.request("console lobby " + line)
+            await_condition(lambda: "received " + line in proxy.request("logs lobby")["message"])
         with proxy.running():
             resumed = proxy.wait("lobby", "running")
             assert resumed["reattached"] and resumed["pid"] == first["pid"]
@@ -1158,7 +1309,7 @@ def main():
         parser.error("assertions must be enabled")
     if args.child:
         return child(args.child, args.delay, args.literal)
-    for check in (check_named, check_abandoned_login, check_failure, check_scaling, check_group_capacity,
+    for check in (check_inheritance, check_console, check_named, check_abandoned_login, check_failure, check_scaling, check_group_capacity,
                   check_group_failover, check_group_start_failure, check_group_versions, check_group_discovery,
                   check_storage, check_recovery,
                   check_backups, check_live_backups, check_backup_space, check_scheduled_backup, check_kept, check_keeper_expiry):

@@ -32,12 +32,12 @@ fn d_custom(m: &mut lua.VM, t: HostValue, s: &mut Screen, scope: Scope, dynamic:
     var button = NO_BUTTON
     button.id = match store_part(s, name) { Some(p) => p, None => return Ok(false) }
     button.payload = match payload(m, data, s, 8192)? { Some(p) => p, None => return Ok(false) }
-    button.close = scope.closes
-    button.dynamic = dynamic
+    button.close = if scope.closes { 1 } else { 0 }
+    button.dynamic = if dynamic { 1 } else { 0 }
     button.start = scope.start
     button.stop = scope.stop
     out.extend("\"rift:dialog/")
-    str.push_u64(out, s.serial)
+    str.push_u64(out, s.info.serial)
     out.push(b'/')
     str.push_u32(out, s.buttons.len() as u32)
     out.push(b'"')

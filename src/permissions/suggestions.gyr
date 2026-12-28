@@ -5,6 +5,24 @@ use str
 
 type Choices = [[u8; ..256]; ..100]
 
+// Make the permission roots discoverable for players with a grant in
+// their current context. Execution still authorizes each individual verb.
+pub fn command_visible(actor: &[u8], server: &[u8]) -> bool {
+    if !ready() { return false }
+    let active = match player_context(actor, server) { Some(ctx) => ctx, None => return false }
+    let s = current()
+    if !compile_subject(s, query_user(s, actor), now()) { return false }
+    for e in &SCRATCH.entries {
+        if e.index == NO { continue }
+        let node = &s.nodes[e.index]
+        if node.kind != PERM || !node.allow || !subset(&e.ctx, &active) { continue }
+        let key = blob_text(node.key)
+        if equal(&key, "*") || str.eq_ignore_case(&key, "rift.*") ||
+            (key.len() >= 11 && str.eq_ignore_case(&key[0..11], "rift.perms.")) { return true }
+    }
+    false
+}
+
 fn candidate(out: &mut Choices, prefix: &[u8], name: &[u8]) {
     if name.len() == 0 || name.len() > MAX_TEXT || out.len() == 100 ||
         prefix.len() > name.len() || !str.eq_ignore_case(&name[0..prefix.len()], prefix) { return }

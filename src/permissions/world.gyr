@@ -4,6 +4,7 @@ use config
 use encoding.json
 use lua
 use lua.HostValue
+use mem
 use os.clock
 use players
 use str
@@ -18,12 +19,72 @@ static var REPORT_CHANGED: bool = false
 static var PROVIDERS: bool = false
 
 pub fn provider_key(key: &[u8]) -> bool {
-    valid_name(key) && !reserved(&normalized(key))
+    context_key(key) && !reserved(&normalized(key))
+}
+
+// Pack ordinary reports into lazy 8 or 64 KiB pages. Giving every
+// provider and backend report a separate mapping would use over 130,000
+// mappings at the session limit. Larger reports own a variable-size row.
+const PAGE_SLOTS: usize = 64
+const REPORT_PAGES: usize = ((players.MAX * 2 + PAGE_SLOTS - 1) / PAGE_SLOTS) * 2
+static var REPORT_OCCUPANCY: [u8; REPORT_PAGES] = [0; REPORT_PAGES]
+
+fn release_report(old: Blob) {
+    if old.size == 0 { return }
+    let pool = old.pool as usize
+    let page = pool - REPORT_POOL
+    if page < REPORT_PAGES {
+        REPORT_OCCUPANCY[page] -= 1
+        if REPORT_OCCUPANCY[page] != 0 { return }
+    }
+    reset_payload(pool, true)
+}
+
+fn save_report(id: usize, old: Blob, text: &[u8]) -> Option<Blob> {
+    if text.len() == 0 { release_report(old); return Some(EMPTY_BLOB) }
+    if text.len() > 1024 {
+        let b = match save_bytes(REPORT_POOL + REPORT_PAGES + id, text) { Some(b) => b, None => return None }
+        if b.pool != old.pool { release_report(old) }
+        return Some(b)
+    }
+    let width: usize = if text.len() <= 128 { 128 } else { 1024 }
+    let page = id / PAGE_SLOTS * 2 + (if width == 128 { 0 } else { 1 })
+    let pool = REPORT_POOL + page
+    let start = id % PAGE_SLOTS * width
+    var rows = take_payloads()
+    if !payload_room(&mut rows, pool) { PAYLOADS = Some(rows); return None }
+    var buf = mem.empty<u8>()
+    mem.swap_row(&mut rows, pool, &mut buf)
+    let ok = mem.len(&buf) != 0 || mem.try_extend_zeroed(&mut buf, width * PAGE_SLOTS).is_ok()
+    if ok {
+        let dst = mem.values_mut(&mut buf)
+        for i, b in text { dst[start + i] = b }
+    }
+    mem.swap_row(&mut rows, pool, &mut buf)
+    PAYLOADS = Some(rows)
+    let _ = mem.release(buf)
+    if !ok { return None }
+    if old.pool as usize != pool {
+        REPORT_OCCUPANCY[page] += 1
+        release_report(old)
+    }
+    Some(Blob { pool: pool as u32, at: start as u32, size: text.len() as u32 })
+}
+
+fn clear_provided(slot: usize) {
+    release_report(REPORTS[slot].provided.data)
+    REPORTS[slot].provided = GLOBAL
+}
+
+fn clear_custom(slot: usize) {
+    release_report(REPORTS[slot].custom.data)
+    REPORTS[slot].custom = GLOBAL
+    REPORTS[slot].deadline = 0
 }
 
 pub fn provider_policy(enabled: bool) {
     if PROVIDERS {
-        for i in 0..players.limit() { REPORTS[i].provided = GLOBAL }
+        for i in 0..players.limit() { clear_provided(i) }
         players.refresh()
     }
     PROVIDERS = enabled
@@ -35,24 +96,34 @@ pub fn provide(m: &mut lua.VM, slot: usize, id: u64, backend: usize, values: Hos
     if !p.joined || p.backend != backend || p.id != id { return Ok(false) }
     var ctx = GLOBAL
     if !lua_contexts(m, values, &mut ctx)? { return Ok(false) }
-    var pairs = str.fields(&ctx.text)
+    var text: [u8; >..] = []
+    load_bytes(ctx.data, &mut text)
+    var pairs = str.lines(&text)
     while let Some(pair) = pairs.next() {
         let (key, _) = str.split_once(pair, b'=').unwrap()
         if reserved(key) { return Ok(false) }
     }
     bind_report(slot)
-    if !equal(&ctx.text, &REPORTS[slot].provided.text) {
+    if !same_bytes(ctx.data, REPORTS[slot].provided.data) {
+        ctx.data = match save_report(slot * 2, REPORTS[slot].provided.data, &text) { Some(b) => b, None => return Ok(false) }
         REPORTS[slot].provided = ctx
         players.refresh()
     }
     Ok(true)
 }
 
+pub fn forget_report(slot: usize) {
+    if !REPORTING || slot >= players.MAX { return }
+    clear_provided(slot)
+    clear_custom(slot)
+    REPORTS[slot] = NO_REPORT
+}
+
 fn bind_report(slot: usize) {
     let p = &players.SLOTS[slot]
     let r = &mut REPORTS[slot]
     if r.id != p.id || r.backend != p.backend {
-        REPORTS[slot] = NO_REPORT
+        forget_report(slot)
         r.id = p.id
         r.backend = p.backend
     }
@@ -68,7 +139,7 @@ fn same_context_policy(a: &State, b: &State) -> bool {
 }
 
 fn revoke_reports() {
-    for slot in 0..players.limit() { REPORTS[slot].deadline = 0 }
+    for slot in 0..players.limit() { clear_custom(slot) }
     NEXT_REPORT = 0
     REPORT_CHANGED = false
     players.refresh()
@@ -96,7 +167,7 @@ fn expire_reports() {
         let deadline = REPORTS[slot].deadline
         if deadline == 0 { continue }
         if deadline > at { schedule_report(deadline); continue }
-        REPORTS[slot].deadline = 0
+        clear_custom(slot)
         changed = true
     }
     if changed { players.refresh() }
@@ -104,8 +175,10 @@ fn expire_reports() {
 
 fn reportable(ctx: &Context) -> bool {
     let s = current()
-    if s.report_contexts.len() == 0 || ctx.count > 16 || ctx.text.len() > 192 { return false }
-    var pairs = str.fields(&ctx.text)
+    if s.report_contexts.len() == 0 || ctx.count > MAX_PAIRS { return false }
+    var text: [u8; >..] = []
+    load_bytes(ctx.data, &mut text)
+    var pairs = str.lines(&text)
     while let Some(pair) = str.next(&mut pairs) {
         let (key, _) = str.split_once(pair, b'=').unwrap()
         var allowed = false
@@ -127,7 +200,10 @@ pub fn report_contexts(slot: usize, contexts: json.Value, ttl_ms: u64) -> bool {
     bind_report(slot)
     let r = &mut REPORTS[slot]
     let at = clock.monotonic_us()
-    let changed = !equal(&r.custom.text, &custom.text) || (r.deadline <= at && custom.count != 0)
+    let changed = !same_bytes(r.custom.data, custom.data) || (r.deadline <= at && custom.count != 0)
+    var text: [u8; >..] = []
+    load_bytes(custom.data, &mut text)
+    custom.data = match save_report(slot * 2 + 1, r.custom.data, &text) { Some(b) => b, None => return false }
     r.custom = custom
     r.deadline = 0
     if custom.count != 0 {
@@ -151,8 +227,8 @@ pub fn world(name: &[u8], dimension: &[u8], mode: &[u8]) {
     // The session resets the world before publishing a backend switch.
     // Rejoining the old backend must not revive the previous report.
     if mode.len() == 0 && dimension.len() == 0 && (r.deadline != 0 || r.provided.count != 0) {
-        r.deadline = 0
-        r.provided = GLOBAL
+        clear_custom(slot)
+        clear_provided(slot)
         players.refresh()
     }
     r.dimension = []

@@ -7,7 +7,7 @@ use os.socket.IpAddr
 use policy
 use proxyproto
 
-const SIZE: usize = 65536
+const SIZE: usize = 131072
 const PROBES: usize = 32
 const ONE: u64 = 1000000
 struct Bucket { updated: u64, tokens: u64 }

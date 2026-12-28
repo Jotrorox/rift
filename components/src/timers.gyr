@@ -4,7 +4,7 @@ use wasm.rift
 use wasm.wasi
 
 struct Timer { id: u64, due: u64, period: u64 }
-const MAX: usize = 64
+const MAX: usize = 1024
 const EMPTY: Timer = Timer { id: 0, due: 0, period: 0 }
 static var TIMERS: [Timer; MAX] = [EMPTY; MAX]
 static var SERIAL: u64 = 0
@@ -27,7 +27,10 @@ fn schedule(op: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slot) ->
         TIMERS[i] = Timer { id: SERIAL, due: clock.monotonic_us() + ms * 1000, period: if op == rift.TIMERS_EVERY { ms * 1000 } else { 0 } }
         return wasi.set_unsigned(w, reply, SERIAL)
     }
-    Err(wasm.Error.Limit)
+    // The WIT return type has no error variant. Return a unique inactive
+    // handle, as for a timer that has already fired, without killing the VM.
+    SERIAL += 1
+    wasi.set_unsigned(w, reply, SERIAL)
 }
 
 fn nearest() -> usize {

@@ -78,6 +78,10 @@ Use one of `server_jar = "assets/server.jar"` for a file or `software = { ... }`
 
 Catalogs default to `version = "latest"`. That follows the provider's release schedule and can download a version newer than Rift supports. For a live network, set an explicit [supported release](translation.md#choosing-a-backend-version) such as `version = "26.3"` in both the template's `software` table and the corresponding backend or service group. The download setting alone does not configure protocol translation.
 
+In **Definitions → Templates**, choose a provider to see release suggestions. You can also type a release if the catalog is unavailable. Save a custom mirror before requesting suggestions from it.
+
+With `servers` or `config` access, `GET /api/software/paper/versions` returns the provider `type` and an array of up to 200 stable `versions`, newest first. Substitute another provider for `paper`. The pinned `url` provider returns an empty list. Add `?template=NAME` to use the configured origin of an authorized template with the same provider. Rift caches successful lookups for ten minutes and downloads only metadata. A malformed catalog returns HTTP 502. An unavailable or busy installer can return HTTP 503.
+
 To pin a particular build, specify a Minecraft version and its `sha256` as 64 hex digits. A pin cannot be combined with `latest`. If a catalog moves to a different build, refresh fails until its checksum matches the pin. For an immutable download under your control, use `software = { type = "url", url = "https://downloads.example.org/server.jar", sha256 = digest }`, where `digest` is the independently verified SHA-256 string. This type accepts neither `version` nor `origin`.
 
 A catalog's optional `origin` selects a compatible mirror without a query string or trailing slash. The native client verifies TLS 1.3 against the host trust store. Plain HTTP is restricted to loopback mirrors. HTTPS redirects must stay on HTTPS. Limits are five redirects, 8 MiB per catalog response, 512 MiB per jar and ten minutes per install job. Pin mirrored artifacts whenever the provider lacks a published checksum.
@@ -98,6 +102,10 @@ The server's `start_timeout_ms` includes provisioning and time spent waiting for
 The commands queue local work. `sync` fetches the configured Git revision again. `download` verifies an existing entry and fetches missing or corrupt bytes. Adding `refresh` requests a new download, including a new catalog lookup. Rift follows moving branches and release aliases only on a fresh fetch. It serializes jobs, shares work between simultaneous first starts, and rejects duplicate operator requests while an entry is busy.
 
 Poll `templates` or `GET /api/templates` until `job` becomes `idle`, then check `last_error`. Each source reports its current commit. Software records include the resolved version, build, size, SHA-256 and download time in Unix seconds. `cached` reflects the last known record. Listing the inventory does not hash every jar. Use `download` to check the bytes on disk.
+
+The inventory includes `sources`, `software` and `templates`. Each template lists its `name`, visible `groups` and `software` record, or `null` for local files. A [group-scoped operator](admin.md) sees only templates used by assigned groups and no Git sources.
+
+With the `servers` grant, send an empty POST to `/api/templates/NAME/download` to verify or download the jar, or send `{"refresh":true}` to refresh it. Unscoped operators can also POST to `/api/template-sources/NAME/sync` with an empty body. Both routes return HTTP 202 when queued. Poll the inventory for completion.
 
 - The [admin API](http.md) accepts these commands as text at `POST /api/command`. Listing requires `read` or `servers`. Mutations require `servers`.
 - A running [Lua hook](lua.md#runtime-api) can call `rift.servers.sync("network")` or `rift.servers.download("hub", true)`. The optional boolean requests a refresh.

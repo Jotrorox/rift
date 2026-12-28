@@ -1,11 +1,12 @@
 // A player owns a slot from Login Start through cleanup. Only the player's
 // task writes its sockets. Other tasks append actions to its bounded mailbox
 // and wake it. Nothing in this module yields while changing the directory.
+use bus
 use config
 use exec.event
 use os.clock
 
-pub const MAX: usize = 32768
+pub const MAX: usize = 65535
 pub struct Player {
     pub active: bool,
     pub joined: bool,
@@ -125,7 +126,10 @@ pub fn trigger(cause: Cause) -> &[u8] {
     }
 }
 
-pub enum Action { Message, Kick, Move(usize, Cause), CommandTransfer(usize), ToClient, ToBackend(usize), Disconnect, Refresh }
+// Transfers requested by an operator carry a private reply address.
+// No player-controlled data or connection ID can acknowledge a request.
+pub struct TransferReply { pub peer: usize, pub key: [u8; 16], pub source: usize }
+pub enum Action { Message, ConfirmMove(usize, TransferReply), Notice(usize), Kick, Move(usize, Cause, u64), CommandTransfer(usize), ToClient, ToBackend(usize), Disconnect, Refresh }
 const PAGE: usize = 2048
 const PAGES: usize = MAX
 const PER_PLAYER: usize = 64
@@ -154,7 +158,8 @@ pub fn backend_references() -> [bool; config.MAX_BACKENDS] {
         while link != 0 {
             let block = &BLOCKS[link - 1]
             let target = match block.action {
-                Action.Move(to, _) => to,
+                Action.Move(to, _, _) => to,
+                Action.ConfirmMove(to, _) => to,
                 Action.CommandTransfer(to) => to,
                 Action.ToBackend(to) => to,
                 _ => config.NONE,
@@ -169,6 +174,13 @@ pub fn backend_references() -> [bool; config.MAX_BACKENDS] {
 fn discard(slot: usize) {
     let p = &mut SLOTS[slot]
     if p.last > 0 {
+        // A terminal action supersedes all earlier mailbox entries.
+        var link = p.first
+        while link != 0 {
+            let item = &BLOCKS[link - 1]
+            if let Action.ConfirmMove(_, reply) = item.action { bus.transfer_done(reply, false) }
+            link = item.next
+        }
         BLOCKS[p.last - 1].next = FREE
         FREE = p.first
         AVAILABLE += p.blocks
@@ -264,6 +276,16 @@ pub fn send(slot: usize, message: &[u8]) -> bool {
     message.len() <= PAGE && post(slot, Action.Message, message, false)
 }
 
+// Keep the catalog key until the message reaches its recipient. Their
+// language may change while the mailbox is waiting for play to resume.
+pub fn send_message(slot: usize, key: &[u8], fallback: &[u8]) -> bool {
+    if key.len() + fallback.len() > PAGE { return false }
+    var data: [u8; >..] = []
+    data.extend(key)
+    data.extend(fallback)
+    post(slot, Action.Notice(key.len()), &data, false)
+}
+
 // Checked service components can span several mailbox pages. Keep the
 // normal message/kick actions so disconnects use the current client phase.
 pub fn component(slot: usize, value: &[u8], kick: bool) -> bool {
@@ -271,11 +293,16 @@ pub fn component(slot: usize, value: &[u8], kick: bool) -> bool {
         post(slot, if kick { Action.Kick } else { Action.Message }, value, kick)
 }
 
+pub fn confirm_move(slot: usize, backend: usize, name: &[u8], reply: TransferReply) -> bool {
+    slot < LIMIT && SLOTS[slot].joined && config.present(backend) && name.len() <= 32 &&
+        post(slot, Action.ConfirmMove(backend, reply), name, false)
+}
+
 pub fn move_to(slot: usize, backend: usize) -> bool {
     transfer_from(slot, backend, "extension")
 }
 
-pub fn transfer_from(slot: usize, backend: usize, reason: &[u8], destination: &[u8] = "") -> bool {
+pub fn transfer_from(slot: usize, backend: usize, reason: &[u8], destination: &[u8] = "", ticket: u64 = 0) -> bool {
     let cause = match reason {
         "admin" => Cause.Admin,
         "queue" => Cause.Queue,
@@ -285,7 +312,7 @@ pub fn transfer_from(slot: usize, backend: usize, reason: &[u8], destination: &[
         _ => return false,
     }
     slot < LIMIT && SLOTS[slot].joined && config.present(backend) &&
-        post(slot, Action.Move(backend, cause), destination, false)
+        post(slot, Action.Move(backend, cause, ticket), destination, false)
 }
 
 // Only the two-argument /server command and its authenticated peer
@@ -307,6 +334,10 @@ pub fn broadcast(message: &[u8]) -> usize {
         if SLOTS[i].joined && send(i, message) { n += 1 }
     }
     n
+}
+
+pub fn notify(slot: usize) {
+    if slot < LIMIT && SLOTS[slot].active { event.wake_set(SLOTS[slot].task) }
 }
 
 pub fn wake(slot: usize) {

@@ -49,6 +49,9 @@ fn ports() -> bool {
         if !admin.has_owner() { fmt.println("rift: cluster peer connectivity can only be checked while this controller is running") }
     }
     if !witness {
+        if let Some(a) = cluster.check_node_listener() {
+            if !bind_probe("nodes.listen", a, true) { ok = false }
+        }
         for i in 0..config.NLISTENERS {
             if !bind_probe(&config.LISTENERS[i].name, config.LISTENERS[i].addr, false) { ok = false }
         }
@@ -125,10 +128,16 @@ fn same_file(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn check_records() -> bool {
-    if admin.check_service(0).is_none() && admin.check_service(1).is_none() { return true }
+    if admin.memory_records() || admin.check_service(0).is_none() && admin.check_service(1).is_none() { return true }
     let folder = admin.record_path("")
     match file.lstat(&folder) {
-        Err(e) => return e.code == sys.ENOENT && writable_parent(&folder, false),
+        Err(e) => {
+            if e.code != sys.ENOENT { return false }
+            if writable_parent(&folder, false) { return true }
+            if !admin.automatic_records() { return false }
+            fmt.println("rift: operator records will stay in memory if the configuration directory is read-only")
+            return true
+        }
         Ok(m) => if m.kind != file.Kind.Dir || !probe_directory(&folder) { return false },
     }
     writable_file(&admin.record_path("audit.jsonl"), false, false) &&
@@ -186,10 +195,22 @@ fn stores() -> bool {
             }
         } else if !check_file(labels[i], name, i == 0, busy_ok) { ok = false }
     }
+    for i in 0..bus.check_stream_count() {
+        let name = bus.check_stream_path(i)
+        if name.len() == 0 { continue }
+        for j in 0..names.len() {
+            if names[j].len() > 0 && store_overlap(names[j], name, j == 0 && database.enabled()) {
+                fmt.eprintln("rift: error: {} and stream {} must use different files", labels[j], name)
+                ok = false
+            }
+        }
+        // Pairwise stream and sidecar checks already ran while parsing.
+        if !check_file("stream journal", name, false, admin.has_owner()) { ok = false }
+    }
     if database.enabled() && names[0].len() == 0 { fmt.println("rift: instance database connection and records checked") }
     if database.permissions() { fmt.println("rift: permission database records checked") }
     if !check_records() {
-        fmt.eprintln("rift: error: cannot initialize or write operator records beside the configuration file")
+        fmt.eprintln("rift: error: cannot initialize or write the operator records directory")
         ok = false
     }
     let dir = cluster.check_directory()

@@ -1,9 +1,10 @@
-// The socket owner and its temporary backend logins share one trace.
-// Keep denial text and peer addresses out of the diagnostic formatter.
+// The socket owner and its temporary backend logins share a connection ID.
+// Each keeps its own destination until the staged login takes over.
 use config
 use fmt
 use os.clock
 use os.socket
+use stats
 use str.utf8
 use wire
 
@@ -12,16 +13,29 @@ pub struct Trace {
     pub listener: usize,
     pub started: u64,
     pub peer: [u8; ..64],
-    pub backend: usize,
+    backend: [u8; ..32],
+    backend_address: [u8; ..264],
 }
 
 pub fn trace(id: u64, listener: usize) -> Trace {
-    Trace { id: id, listener: listener, started: clock.monotonic_us(), peer: [], backend: config.NONE }
+    Trace { id: id, listener: listener, started: clock.monotonic_us(), peer: [], backend: [], backend_address: [] }
 }
 
 pub fn address(t: &mut Trace, peer: socket.SocketAddr) {
     t.peer.clear()
     t.peer.extend(fmt.text(n = 64, "{}", peer).bytes())
+}
+
+// A deferred hook can outlive a managed game. A reload can also change the
+// address behind a stable name while its previous socket is still in use.
+pub fn backend(t: &mut Trace, i: usize) {
+    if i < config.NBACKENDS {
+        t.backend = config.instance_label(i)
+        t.backend_address = config.backend_label(i)
+    } else {
+        t.backend.clear()
+        t.backend_address.clear()
+    }
 }
 
 fn quoted(out: &mut [u8; >..], value: &[u8]) {
@@ -37,11 +51,11 @@ fn record(t: &Trace, event: &[u8], stage: &[u8], failure: &[u8], kind: &[u8], me
     quoted(&mut out, &config.LISTENERS[t.listener].name)
     out.extend(",\"peer\":")
     quoted(&mut out, &t.peer)
-    if t.backend < config.NBACKENDS {
-        let dest = &config.BACKENDS[t.backend]
+    if t.backend.len() > 0 {
         out.extend(",\"backend\":")
-        quoted(&mut out, &dest.name)
-        fmt.push(&mut out, ",\"backend_address\":\"{}\"", dest.addr)
+        quoted(&mut out, &t.backend)
+        out.extend(",\"backend_address\":")
+        quoted(&mut out, &t.backend_address)
     } else { out.extend(",\"backend\":null,\"backend_address\":null") }
     fmt.push(&mut out, ",\"duration_ms\":{},\"stage\":\"{}\",\"failure\":",
         (clock.monotonic_us() - t.started) / 1000, stage)
@@ -57,10 +71,14 @@ fn record(t: &Trace, event: &[u8], stage: &[u8], failure: &[u8], kind: &[u8], me
 }
 
 pub fn failed(t: &Trace, stage: &[u8], failure: &[u8], kind: &[u8], message: &[u8]) {
+    stats.CONNECTION_ERRORS += 1
     record(t, "connection_failed", stage, failure, kind, message, 0)
 }
 
 pub fn attempt(t: &Trace, stage: &[u8], failure: &[u8], kind: &[u8], message: &[u8]) {
+    if wire.equal(failure, "resolve_error") || wire.equal(failure, "connect_error") || wire.equal(failure, "connect_timeout") {
+        stats.CONNECT_FAILURES += 1
+    }
     record(t, "backend_attempt_failed", stage, failure, kind, message, 0)
 }
 
@@ -81,6 +99,7 @@ static var SUPPRESSED: u64 = 0
 
 pub fn rejected(t: &Trace, stage: &[u8], failure: &[u8], message: &[u8]) {
     let now = clock.monotonic_us()
+    stats.rejected(failure)
     if WRITTEN == 0 || now - WINDOW >= 1000000 {
         WINDOW = now
         WRITTEN = 0
@@ -92,6 +111,6 @@ pub fn rejected(t: &Trace, stage: &[u8], failure: &[u8], message: &[u8]) {
 }
 
 pub fn attached(t: &Trace) {
-    if LEVEL < DEBUG || t.backend >= config.NBACKENDS { return }
-    debug(fmt.text(n = 192, "connection {} joined backend {}", t.id, config.instance(t.backend)).bytes())
+    if LEVEL < DEBUG || t.backend.len() == 0 { return }
+    debug(fmt.text(n = 192, "connection {} joined backend {}", t.id, &t.backend).bytes())
 }

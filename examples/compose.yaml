@@ -1,0 +1,42 @@
+# Run from the extracted Linux distribution for this machine's architecture.
+# Put rift.lua and its modules in deployment/. Use absolute paths under
+# /srv/rift for the database, records and other writable state.
+# docker compose -f examples/compose.yaml up --build -d
+services:
+  rift:
+    image: ${RIFT_IMAGE:-rift:local}
+    build:
+      context: ..
+      dockerfile: examples/Dockerfile
+    command: ["--config", "/etc/rift/rift.lua", "--watch"]
+    environment:
+      - RIFT_FORWARDING_SECRET
+      - RIFT_ADMIN_TOKEN
+      - RIFT_WEB_TOKEN
+    volumes:
+      - type: bind
+        source: ../deployment
+        target: /etc/rift
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: rift-state
+        target: /srv/rift
+    ports:
+      - "25565:25565"
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: on-failure
+    stop_signal: SIGTERM
+    stop_grace_period: 90s
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+
+volumes:
+  rift-state:

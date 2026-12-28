@@ -108,7 +108,7 @@ or starting the proxy. Use `openssl rand -hex 32` to generate each value.
 Tokens must contain 32–1,024 bytes with no ASCII control characters. Keep
 them stable across restarts and distribute each token only to its own client.
 Each principal has separate publish and subscribe lists, both empty by default.
-Rift accepts up to 32 manual principals and 32 distinct patterns per list.
+Rift accepts up to 1,024 manual principals and 1,024 distinct patterns per list.
 For managed games the supervisor can issue a separate token on each
 launch. See [automatic logins, environment variables and
 failover](bus-logins.md#supervised-instances).
@@ -159,8 +159,9 @@ All settings below are positive integers in the `messaging` table.
 
 Address limits count individual IPv4 addresses and IPv6 /64 prefixes.
 Requests that need a reply inbox and active subscriptions share the local
-`max_subscriptions` limit. This includes up to 32 configured script
-subscriptions and 32 dynamic component subscriptions. `subscription_capacity`
+`max_subscriptions` limit. This includes up to 1,024 configured script
+subscriptions and 8,192 distinct component subscriptions shared across
+active plugins. `subscription_capacity`
 bounds the queued messages on each subscription and outbound peer route.
 A registered subscriber releases its request buffer while waiting for messages.
 `max_subject_bytes` applies to client subjects, reply addresses and filters.
@@ -194,9 +195,9 @@ checks and the portions of the namespace reserved for the proxy.
 
 ## Retained streams
 
-For a local queue, add the following inside a broker with a listener and
-principals. The parent directory must exist. Omit `storage_path` for a
-memory-only queue that resets when the process exits.
+For a standalone broker, add the following inside `messaging` with a
+listener and principals. The example uses a durable job queue, a separate
+journal for reports and a memory-only queue for hints.
 
 ```lua
 storage_path = "bus.bin",
@@ -208,8 +209,22 @@ streams = {
     max_payload_bytes = 65536,
     max_consumers = 32,
   },
+  reports = {
+    subjects = { "game.reports.>" },
+    storage_path = "reports.bin",
+    sync_on_write = false,
+  },
+  hints = { subjects = { "game.hints.>" }, storage_path = false },
 },
 ```
+
+Omit both storage paths for an in-memory stream. A stream inherits the
+broker's file when it omits its own `storage_path`. Set a different file
+for an independent journal or `false` to opt out. The parent directories
+must already exist. By default, Rift waits for a disk flush before replying.
+With `sync_on_write = false` it replies after the operating system accepts
+the write. A crash can lose acknowledged work. Set this option per stream
+or at broker level for a common default.
 
 Use STREAM_PUBLISH explicitly. It stores a record without also publishing it
 live. Each stream has its own sequence starting at 1. Its subject list must
@@ -233,27 +248,27 @@ duplicate work. Retention wins over pending acknowledgements. When a byte or
 count limit is reached, the oldest records and their pending entries expire.
 Delete a consumer to reset its cursor and pending deliveries.
 
-Configure up to **32 user streams**. For each one, `subjects` accepts up
-to 32 distinct patterns. Omitting it selects `>`. An explicit empty list
+Configure up to **1,024 user streams**. For each one, `subjects` accepts up
+to 1,024 distinct patterns. Omitting it selects `>`. An explicit empty list
 is invalid.
 
 | Per-stream setting | Default | Maximum |
 | --- | ---: | ---: |
-| `max_messages` | 100,000 | 100,000 |
-| `max_bytes` | 64 MiB | 256 MiB |
+| `max_messages` | 100,000 | 10,000,000 |
+| `max_bytes` | 64 MiB | 16 GiB |
 | `max_payload_bytes` | Smaller of `max_bytes` and the broker payload limit | Same |
-| `max_consumers` | 128 | 128 |
+| `max_consumers` | 128 | 65,536 |
 
 The byte charge for each retained record is its payload plus the subject,
-reply address and 32 bytes. A record must fit by itself. User streams share
-a 256 MiB limit on occupied bytes. If evicting records from the current
-stream to satisfy its own limits still leaves the total over budget, the
-broker rejects the write. It never evicts records from another stream.
-Allow additional memory for the record index and consumer state.
+reply address and 32 bytes. A record must fit by itself. Each stream evicts
+its own oldest records as it fills. The broker allocates the record ring,
+consumer directory and pending entries as traffic arrives. Plan for the
+retained data, indexes, consumer state and extra space during growth and
+snapshot installation. The configured limits do not reserve memory or disk.
 
 One principal can own a quarter of the configured consumers on a stream,
 rounded down with a minimum of one. Use `ack_wait_ms` of 1–3,600,000 and
-`max_ack_pending` of 1–64. The broker checks the caller's current subscribe
+`max_ack_pending` of 1–65,536. The broker checks the caller's current subscribe
 grants on each pull, ACK and deletion.
 
 The separate [permission change feed](messaging-storage.md#permission-change-feed)
@@ -261,8 +276,8 @@ uses the reserved stream and subject `rift.perms.changes`. Each proxy owns
 its own feed and cursors. Use `messaging.changes_path` to select its file or
 `false` to keep it in memory. It does not consume any user stream quota.
 
-Local storage appends checksummed changes, syncs them and periodically
-replaces a checkpoint. The adjacent lock file prevents two writers from
+Local storage appends checksummed changes and periodically replaces a
+checkpoint. The adjacent lock file prevents two writers from
 opening the same store. `./rift admin bus streams` shows each range,
 payload bytes, pending count and storage status. See [journal format and
 recovery](messaging-storage.md#journal-format) for space planning and
@@ -270,42 +285,52 @@ failure handling.
 
 ### Replicated streams
 
-To let clients connect through any proxy, configure
-[durable cluster state](clustering.md) and add these fields inside
-`messaging` on **every** member, including witnesses and learners.
-Enable this before bootstrapping the cluster. Omit `messaging.storage_path`.
-Raft stores the records, consumer positions, pending deliveries and
-acknowledgements in each member's `cluster.storage_path`.
+With [durable cluster state](clustering.md), a stream without a file or
+replication setting runs in memory on the current leader. A client on any
+peer can publish, fetch and acknowledge work on the same queue. An election
+empties these streams, including their consumers and sequence counters.
+
+For work that must survive an election, set `replicated = true` on a
+stream. Configure the following under `messaging` on every member,
+including witnesses and learners. Choose the durable streams before
+bootstrapping the cluster.
 
 ```lua
-replicated_streams = true,
 streams = {
-  jobs = {
-    subjects = { "game.tasks.>" },
-    max_messages = 256,
-    max_bytes = 1048576,
-    max_payload_bytes = 65536,
-    max_consumers = 32,
-  },
+  jobs = { subjects = { "game.tasks.>" }, replicated = true },
+  hints = { subjects = { "game.hints.>" } },
 },
 ```
 
-Use the same stream names, patterns and effective limits on every peer.
-They form part of the cluster identity. An incompatible peer cannot join
-or open an existing store. A peer can replicate these queues without
-configuring a broker listener, certificates or principals under `messaging`.
-The cluster connection still uses mutual TLS. Existing local files are
-independent of the replicated journals.
+To replicate by default, set `messaging.replicated_streams = true` and
+omit `messaging.storage_path`. Individual streams can still opt into memory
+with `replicated = false` or `storage_path = false`. On a Raft group a
+per-stream path also selects replication. Raft stores these records under
+`cluster.storage_path` on each member and leaves the named file untouched.
+Use either `replicated` or `storage_path` on a stream. The broker-level
+`messaging.storage_path` still selects a local journal for streams that
+inherit it. Deferred sync applies only to local file writes.
 
-The receiving proxy authenticates the client. The leader orders each
-operation through Raft and replies after the majority commits it. This
-includes FETCH, so concurrent workers on different peers can share one
-consumer. Every replica checks the grants supplied by the receiving proxy.
+Use the same stream names, patterns and effective limits on every peer.
+Replicated definitions form part of the cluster identity. An incompatible
+peer cannot join or open an existing store. A peer can serve these queues
+without configuring a broker listener, certificates or principals under
+`messaging`. The cluster connection still uses mutual TLS. During rolling
+upgrades the shared memory service and extended limits require cluster
+feature activation. Keep client requests within the earlier limits until
+all members support the new format.
+
+The receiving proxy authenticates the client. The leader runs memory
+operations while it holds a quorum lease. It commits durable operations
+through Raft before replying, including FETCH. This lets concurrent workers
+on different peers share one consumer. The leader and each replica apply
+the grants supplied by the receiving proxy.
 Assign each principal name to the same owner across all brokers. A change
 to a broker's subscription grants can block that caller from fetching,
 acknowledging or deleting an existing consumer.
 
-After an election, pending records are eligible for immediate redelivery.
+After an election, pending records in replicated streams are eligible for
+immediate redelivery.
 A late ACK can still succeed if its sequence remains pending. Earlier ACKs
 survive the election, including ones received out of order. Restarting one
 follower in the same term preserves delivery deadlines. If a reply is lost
@@ -313,13 +338,14 @@ or times out, the operation may already have committed. Include a stable
 job identifier and make handlers safe to run more than once.
 
 At startup the broker listener waits for the cluster's first quorum.
-If the proxy later loses quorum, replicated operations return ERROR and
-local stream statistics may be stale. Use `./rift admin bus streams` to check the
-`replicated` and `unavailable` fields, or monitor
+If the proxy later loses quorum, shared operations return ERROR and
+local stream statistics may be stale. Shared memory statistics reflect
+records only on the leader. Use `./rift admin bus streams` to check the
+`shared`, `replicated`, `sync_on_write` and `unavailable` fields, or monitor
 `rift_bus_streams_replicated` and `rift_bus_streams_unavailable`.
 Each broker shares 128 pending reply slots between replicated requests and
 remote backend permission checks, within its memory budget.
-The leader stages up to 64 operations and 4 MiB at a time. A client
+The leader stages up to 512 durable operations and 4 MiB at a time. A client
 operation waits up to the smaller of five seconds and `io_timeout_ms`.
 This includes up to 500 ms for a follower to catch up before submission.
 Live publications continue to use normal subscription delivery.
@@ -368,7 +394,7 @@ stream for every other operation. SUBSCRIBE scope is 0 for cluster (default)
 or 1 for local. Cancel a subscription by resetting the stream or sending
 QUIC STOP_SENDING for the reply. Finishing the sending half alone leaves
 it subscribed. REQUEST accepts 1–120,000 ms.
-FETCH accepts 1–64 records. Timestamps count milliseconds since the Unix
+FETCH accepts 1–256 records. Timestamps count milliseconds since the Unix
 epoch. ERROR closes the operation stream. Code 1 indicates denied access and
 code 2 covers protocol errors, capacity, timeouts and missing responders.
 

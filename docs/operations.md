@@ -52,11 +52,15 @@ effect across replacements, and `drain arena off` works even when the
 group is empty. The same names work with `cluster cordon` and
 `cluster uncordon` for a replicated change.
 
-An accepted transfer queues the request. The session checks access, hooks
-and capacity before attaching the new backend. If the destination refuses
-the move during preflight, the old connection can continue. A failure during
-the client's world transition can end the session. Verify the destination
-with `rift admin players` before stopping the old backend.
+The admin command and HTTP player transfer endpoint wait for the client
+to enter the destination world. This also applies when another peer owns
+the session. The session checks access, hooks and capacity before attaching
+the new backend. A rejected preflight can leave the original connection
+running. A failure during the client's world transition can end the session.
+The API returns HTTP 409 for a refusal or a failed move. If the owner
+disconnects or the 35-second confirmation deadline expires, the outcome
+may be unknown. Check `rift admin players` before retrying or stopping the
+old server. During a rolling upgrade the owner must support confirmations.
 
 For a [managed server](managed-servers.md), wait for `reservations` to reach
 zero. This count includes attached players and pending connections. A
@@ -73,6 +77,10 @@ rift admin logs games
 rift admin drain games off
 rift admin status
 ```
+
+To monitor startup, open [**Console**](http.md#managed-server-console)
+and enable **Follow logs**, or pass the returned byte cursor to
+`rift admin logs games CURSOR`.
 
 Take a [backup](backups.md#take-a-snapshot) before a change that could
 affect world data. A persistent game with a configured repository can
@@ -141,6 +149,7 @@ configuration stays live. Look for the error in the proxy log and repair
 the file on disk before restarting.
 
 On Linux and macOS, send `SIGHUP` to reload a file-based configuration.
+In a Windows console press **Ctrl+Break**. Ctrl+C starts shutdown.
 The process keeps existing connections. A rejected edit leaves the previous
 configuration in effect. Use `rift admin reload` on any platform for an
 immediate response.
@@ -163,9 +172,10 @@ or certificate file.
 | Broker transport and other cluster settings | Check the [cluster rollout rules](cluster-configuration.md#roll-out-a-change-that-needs-a-restart). Some settings are fixed for the lifetime of a Raft group. |
 
 Remove references to a retired backend from routes, fallbacks and policies
-in the same edit. Players there can finish or transfer out. With replicated
-queues, the stored slot layout must remain stable. Drain the backend to
-stop new joins without changing that layout.
+in the same edit. Players there can finish or transfer out. With
+[replicated queues](clustering.md#queue-reservations), deploy the edit
+through shared configuration or reload every voter. Existing reservations
+follow the backend name across changes to the list order.
 
 ## Recover from a backend failure
 

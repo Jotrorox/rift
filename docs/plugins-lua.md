@@ -86,7 +86,7 @@ and candidate initialization execute plugin code too.
 | `jit` | `true` | Set to `false` to run the interpreter without compiling traces |
 | `ffi` | `false` | Enables `require("ffi")` |
 | `native_modules` | `false` | Enables the C loaders, `package.loadlib` and the native search path, including the plugin's own directory and `lua/` |
-| `memory_limit_mb` | 256 | Lua heap threshold between callbacks and at interpreted instruction checks, from 4 to 4096 MiB. Native allocations and compiled loops may exceed it |
+| `memory_limit_mb` | 256 | Lua heap threshold between callbacks and at interpreted instruction checks, from 1 to 65536 MiB. Set 0 to disable the check. Native allocations and compiled loops may exceed it |
 | `env` | `{}` | Names available through `os.getenv`. The process starts with a cleared environment |
 | `network` | `{}` | Exact routes for `rift.http.request` or `true` for arbitrary destinations |
 | `allow` | Ordinary host operations | When supplied, list all permitted host operations. Use hyphens in grants, for example `players.action-bar` for `rift.players.action_bar` |
@@ -106,6 +106,8 @@ Use `rift.on(name, fn)` during initialization. The ordinary names are
 table with `run`, optional `aliases`, `permission`, `console` and `suggest`.
 A suggestion can name a built-in completion source, list fixed words or
 be a function returning words or entries with `text` and `tooltip`.
+Return up to 1,024 entries. Rift sends the first 100 distinct prefix
+matches. See [completion and tooltip limits](lua.md#player-commands).
 
 Player callbacks receive a table with the available identity, connection,
 protocol, host, listener, server, target and language fields. Command
@@ -160,13 +162,30 @@ another player's name. Pass `nil` for the viewer to check public visibility.
 | `permissions` | `has`, `check`, `meta`, `in_group`, `groups`, `list_groups`, `set`, `set_meta`, `add_group`, `remove_group`. Edits require explicit grants. `check(player, node, contexts)` returns true, false or nil |
 | `store` | `get(ns, key)`, `set(ns, key, bytes)`, `delete(ns, key)`, `increment(ns, key, delta)`, `list(ns, prefix)`. Increment defaults to 1. List returns entries with `key` and `value` |
 | `bus` | `publish`, `request`, `stream_publish`, `subscribe`, `unsubscribe`. `rift.subscribe(subject, fn)` receives a message with `subject`, `payload`, `reply` and `handle`. Pass a queue name before the callback for queue delivery |
-| `servers` | `create`, `remove`, `start`, `stop`, `download` and `control`, subject to [server grants](plugins-c.md#managed-servers) |
+| `servers` | `create`, `remove`, `start`, `stop`, `download` and `control`, subject to [server grants](plugins.md#server-controls) |
 | `text` | `render`, `plain`, `to_legacy`, `to_mini`, `mini`, `legacy`, `escape` and `message` |
-| `timers` | `after(ms, fn)`, `every(ms, fn)`, `cancel(handle)`. Up to 128 timers per primary. `rift.every(name, ms, {scope = "cluster"}, fn)` runs a named job on the leader. Use `scope = "peer"` on each peer |
+| `timers` | `after(ms, fn)`, `every(ms, fn)`, `cancel(handle)`. Up to 1024 timers per primary. `rift.every(name, ms, {scope = "cluster"}, fn)` runs a named job on the leader. Use `scope = "peer"` on each peer |
 | `meta` | `name`, `version` (Rift), `plugin_version`, `api`, `data_dir`, `config_dir`, `clock()` and `time()` |
 | `cluster` | `is_leader()`, `peer()`, `lease(name, ttl_ms)`, `renew(name, token, ttl_ms)`, `release(name, token)`. Leases belong to the plugin name. Keep the token and check the result of renewal |
 | `json` | `encode(value)`, `decode(text)`, `array()` for an empty JSON array and `null` for JSON null |
 | `http` | `request(url, {method = "GET", headers = {}, body = ""})` returns `status`, `headers` and `body` for a granted outbound route |
+
+`rift.servers.control("status")` returns the decoded inventory.
+To list nodes, use `rift.servers.control("nodes")` with `servers.control`.
+Console and HTTP operators also need the `servers` permission to list nodes.
+Grant `servers.control` and `servers.drain` to use
+`rift.servers.control("drain", {backend = "arena", enabled = true})`.
+It returns `true` on acceptance. Direct lifecycle calls such as
+`rift.servers.create("arena")` return a text receipt. Use `pcall` to
+handle a refusal. `rift.enabled` indicates that the broker is present.
+The plugin still needs grants for each bus operation.
+
+`rift.request(subject, payload, timeout_ms)` accepts 1 through 60000 ms
+and defaults to 5000 ms. The remaining callback or job deadline may
+shorten the wait. Use a separate responder for requests from the primary.
+Each plugin can hold 256 subscriptions. Call `rift.unsubscribe(handle)`
+to release a slot. Use `pcall` to handle a timeout or a full subscription
+or timer table.
 
 Use `rift.log("warn", "text")` or `print(...)` for diagnostics. View
 `rift admin plugins logs NAME` and `rift admin plugins status NAME` to
@@ -176,7 +195,9 @@ See [operations and recovery](plugins.md#operations-and-recovery).
 
 ## Background jobs
 
-Set `background = true` and omit `hot_reload`. Define a worker in
+Set `background = true`. With `hot_reload = true`, the primary receives
+the new settings. Running workers keep their startup settings until they
+restart. Pass changing values with each job if necessary. Define a worker in
 `plugins/NAME/worker.lua`. When this file is absent, Rift loads
 `init.lua` in the worker too. Branch on `rift.background.is_worker()` in
 that case. Use `background = {workers = 4, capacity = 64, entry = "jobs/upper.lua"}`

@@ -267,6 +267,11 @@ async fn route(req: &http.MessageHead, service: usize, body: &mut mem.Buffer<u8>
     if str.starts_with(req.path, PERMS_PATH) { return await permission_route(&who, req, body, reply, binary) }
     if str.starts_with(req.path, FILES_PATH) { return await file_route(&who, req, body, reply, binary) }
     if str.starts_with(req.path, "/api/definitions/") { return await definition_route(&who, req, body, reply) }
+    if str.starts_with(req.path, "/api/software/") { return await versions_route(&who, req, reply) }
+    if str.starts_with(req.path, "/api/templates/") || str.starts_with(req.path, "/api/template-sources/") {
+        return await template_route(&who, req, mem.values(body), reply, stop)
+    }
+    if str.starts_with(req.path, SERVER_ACTIONS) { return await server_action(&who, req, body, reply) }
     if str.starts_with(req.path, PLAYER_ACTIONS) { return await player_route(&who, req, body, reply) }
     if str.starts_with(req.path, PLUGIN_HTTP) {
         if cluster.is_witness() { return fail(reply, 409, "A witness does not run plugins.") }
@@ -344,7 +349,7 @@ async fn exchange<T: Stream>(s: &mut T, service: usize, id: usize, encrypted: bo
     let perms = service != STATUS && str.starts_with(req.path, PERMS_PATH)
     let editing = service != STATUS && (str.starts_with(req.path, "/api/config") || str.starts_with(req.path, DEFINITIONS))
     let timeout = if files || perms { 120.s() } else { 5.s() }
-    let limit = if site { plugins.WEB_LIMIT } else if perms { permission_limit(&req) } else if files && req.method == http.Put { managed.FILE_LIMIT } else if files { 0 } else if service == STATUS { MAX_LINE } else if str.starts_with(req.path, PLUGIN_HTTP) { MAX_HTTP_BODY } else if editing { MAX_SOURCE } else if str.starts_with(req.path, PLAYER_ACTIONS) { PLAYER_BODY } else { MAX_LINE }
+    let limit = if site { plugins.WEB_LIMIT } else if perms { permission_limit(&req) } else if files && req.method == http.Put { managed.FILE_LIMIT } else if files { 0 } else if service == STATUS { MAX_LINE } else if str.starts_with(req.path, PLUGIN_HTTP) { MAX_HTTP_BODY } else if editing { MAX_SOURCE } else if str.starts_with(req.path, SERVER_ACTIONS) { CONSOLE_BODY } else if str.starts_with(req.path, PLAYER_ACTIONS) { PLAYER_BODY } else { MAX_LINE }
     let rejected = forbidden || req.chunked || n > limit || (read && !site && n != 0)
     if !rejected && read && LIVE.services[service].ui {
         if let Some(asset) = web.asset(req.path, service == STATUS) {

@@ -25,6 +25,7 @@ const NOWHERE: socket.SocketAddr = socket.SocketAddr { ip: socket.IpAddr.V4([0; 
 static var OLD_LISTENERS: [config.Listener; config.MAX_LISTENERS] = [config.Listener { name: [], addr: NOWHERE, route: config.NONE, by_host: false }; config.MAX_LISTENERS]
 static var OLD_BACKENDS: [config.Backend; config.MAX_BACKENDS] = [config.Backend { name: [], addr: NOWHERE, more: [], retired: false }; config.MAX_BACKENDS]
 static var OLD_DNS: [[u8; ..255]; config.MAX_BACKENDS] = [[]; config.MAX_BACKENDS]
+static var OLD_FIRST_NAMES: [[u8; ..32]; config.MAX_BACKENDS] = [[]; config.MAX_BACKENDS]
 static var OLD_HOSTS: [config.Host; config.MAX_HOSTS] = [config.Host { listener: 0, name: [], backend: 0 }; config.MAX_HOSTS]
 static var OLD_NLISTENERS: usize = 0
 static var OLD_NBACKENDS: usize = 0
@@ -35,9 +36,12 @@ static var OLD_FALLBACK: bool = false
 static var OLD_SECRET: [u8; ..1024] = []
 
 fn begin() {
+    config.prepare_lists()
     OLD_LISTENERS = config.LISTENERS
     OLD_BACKENDS = config.BACKENDS
     OLD_DNS = config.BACKEND_HOSTS
+    OLD_FIRST_NAMES = config.FIRST_NAMES
+    config.FIRST_NAMES = [[]; config.MAX_BACKENDS]
     OLD_HOSTS = config.HOSTS
     OLD_NLISTENERS = config.NLISTENERS
     OLD_NBACKENDS = config.NBACKENDS
@@ -58,6 +62,7 @@ fn revert() {
     config.LISTENERS = OLD_LISTENERS
     config.BACKENDS = OLD_BACKENDS
     config.BACKEND_HOSTS = OLD_DNS
+    config.FIRST_NAMES = OLD_FIRST_NAMES
     config.HOSTS = OLD_HOSTS
     config.NLISTENERS = OLD_NLISTENERS
     config.NBACKENDS = OLD_NBACKENDS
@@ -244,7 +249,7 @@ fn backends(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
                 Ok(s) => s,
                 Err(_) => return Ok(problem("missing address for backend", name)),
             }
-            let addr = match config.addresses(s, &mut config.BACKENDS[n].more) {
+            let addr = match config.backend_address(s, &mut config.BACKENDS[n].more) {
                 Some(a) => a,
                 None => return Ok(problem("expected HOST:PORT for backend", name)),
             }
@@ -272,11 +277,17 @@ fn targets() -> bool {
         if !config.present(i) { continue }
         let b = &config.BACKENDS[i]
         for j in 0..i {
-            if config.present(j) && str.eq_ignore_case(&b.name, &config.BACKENDS[j].name) {
+            if !config.present(j) { continue }
+            if str.eq_ignore_case(&b.name, &config.BACKENDS[j].name) ||
+                str.eq_ignore_case(&b.name, &config.FIRST_NAMES[j]) ||
+                str.eq_ignore_case(&config.FIRST_NAMES[i], &config.BACKENDS[j].name) ||
+                config.FIRST_NAMES[i].len() > 0 && str.eq_ignore_case(&config.FIRST_NAMES[i], &config.FIRST_NAMES[j]) ||
+                managed.candidate_group_base(i) != managed.candidate_group_base(j) &&
+                    (str.eq_ignore_case(&b.name, &config.INSTANCE_NAMES[j]) || str.eq_ignore_case(&config.INSTANCE_NAMES[i], &config.BACKENDS[j].name)) {
                 return problem("backend names must be distinct ignoring case", &b.name)
             }
         }
-        if !config.valid_target(b) { return problem("backend would route back to a listener or has an unspecified address", &b.name) }
+        if !config.valid_backend(i) { return problem("backend would route back to a listener or has an unspecified address", &b.name) }
     }
     true
 }
@@ -320,7 +331,7 @@ fn routes(m: &mut lua.VM, t: HostValue, dynamic: bool) -> Result<bool, lua.Error
             while let Some((host, to)) = lua.table_next(m, target, h)? {
                 h = host
                 let backend = lua.value_bytes(m, to)?
-                let n = match config.backend(backend) {
+                let n = match config.target(backend) {
                     Some(n) => n,
                     None => return Ok(problem("route names an unknown backend", backend)),
                 }
@@ -328,7 +339,7 @@ fn routes(m: &mut lua.VM, t: HostValue, dynamic: bool) -> Result<bool, lua.Error
             }
         } else {
             let backend = lua.value_bytes(m, target)?
-            config.LISTENERS[i].route = match config.backend(backend) {
+            config.LISTENERS[i].route = match config.target(backend) {
                 Some(n) => n,
                 None => return Ok(problem("route names an unknown backend", backend)),
             }
@@ -381,13 +392,28 @@ fn directory_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
 
 fn read_config(m: &mut lua.VM, rt: &mut Runtime, registrations: [u8; 32]) -> Result<bool, lua.Error> {
     let t = rt.root
-    let allowed = "players jobs storage integrations listeners backends routes metrics authentication forwarding fallback fallbacks translation health health_check proxy_protocol limits rate_limit login_rate_limit maintenance maintenance_permission shutdown shutdown_timeout_ms status_cache_ms status_cache draining network queue backups database managed_state managed_servers service_groups templates template_sources template_storage software_cache permissions admin web status messaging cluster server_list tab_list text on_http on_status on_route on_handshake on_login on_initial_server on_join on_leave on_disconnect on_transfer on_before_transfer on_switch on_after_transfer on_kick on_chat on_command on_message on_menu on_dialog on_event on_permission_change context_providers extensions commands plugins components"
-    if !keys(m, t, allowed, "unknown setting")? { return Ok(false) }
-    if !register_web(m, rt, t)? || !register_hooks(m, rt)? || !listeners(m, t)? || !backends(m, t)? { return Ok(false) }
+    let agent = !is_nil(lua.get_field(m, t, "node")?)
+    if config.NODE_AGENT && !agent { return Ok(bad("rift node requires a node configuration")) }
+    if agent && !config.NODE_AGENT && !CHECK_ONLY { return Ok(bad("start this game host with rift node --config FILE")) }
+    // The Lua sandbox precreates these three proxy sections for scripts
+    // that assign individual fields. Hosts can leave them empty only.
+    if agent {
+        var defaults = str.fields("listeners routes limits")
+        while let Some(name) = defaults.next() {
+            let section = lua.get_field(m, t, name)?
+            if !is_nil(section) && (!is_table(m, section) || lua.table_next(m, section, HostValue.Nil)?.is_some()) {
+                return Ok(problem("proxy setting on a game host", name))
+            }
+        }
+    }
+    let host_options = "node listeners routes limits backends managed_servers service_groups templates template_sources template_storage software_cache backups managed_state database shutdown shutdown_timeout_ms"
+    let allowed = "nodes players jobs storage integrations listeners backends routes metrics authentication forwarding fallback fallbacks translation health health_check proxy_protocol limits rate_limit login_rate_limit maintenance maintenance_permission shutdown shutdown_timeout_ms status_cache_ms status_cache draining network queue backups database managed_state managed_servers service_groups templates template_sources template_storage software_cache permissions admin web status messaging cluster server_list tab_list text on_http on_status on_route on_handshake on_login on_initial_server on_join on_leave on_disconnect on_transfer on_before_transfer on_switch on_after_transfer on_kick on_chat on_command on_message on_menu on_dialog on_event on_permission_change context_providers extensions commands plugins components"
+    if !keys(m, t, if agent { host_options } else { allowed }, "unknown setting")? { return Ok(false) }
+    if !register_web(m, rt, t)? || !register_hooks(m, rt)? || !agent && !listeners(m, t)? || !backends(m, t)? { return Ok(false) }
     if !directory_settings(m, t)? { return Ok(false) }
     if !managed.configure(m, t)? { return Ok(bad("invalid managed server configuration")) }
     let dynamic = rt.counts[ROUTE] > 0 || rt.counts[HANDSHAKE] > 0 || rt.counts[LOGIN] > 0 || rt.counts[INITIAL] > 0
-    if !targets() || !routes(m, t, dynamic)? || !metrics(m, t)? { return Ok(false) }
+    if !targets() || !agent && !routes(m, t, dynamic)? || !metrics(m, t)? { return Ok(false) }
     let groups = managed.pending_groups()
     if !policy.configure(m, t, &groups)? { return Ok(bad("invalid proxy policy")) }
     if !policy.candidate_player_hooks() {
@@ -403,7 +429,7 @@ fn read_config(m: &mut lua.VM, rt: &mut Runtime, registrations: [u8; 32]) -> Res
     if !bus.configure(m, t)? { return Ok(bad("invalid messaging configuration")) }
     if !cluster.configure(m, t, registrations)? { return Ok(bad("invalid cluster configuration")) }
     if !configure_integrations(m, t)? || !configure_storage(m, t)? || !configure_jobs(m, rt)? { return Ok(false) }
-    if !presentation.configure(m, t)? { return Ok(bad("invalid display settings")) }
+    if !presentation.configure(m, t, &rt.plugins[0..rt.nplugins])? { return Ok(bad("invalid display settings")) }
     for rule in &NEXT_DECISIONS {
         if rule.denial.len() > 0 && !presentation.candidate_reason(&rule.denial) {
             return Ok(bad("plugins.decisions deny_message must be valid player text in the default language"))
@@ -412,6 +438,7 @@ fn read_config(m: &mut lua.VM, rt: &mut Runtime, registrations: [u8; 32]) -> Res
     if !plugins.configure(m, t)? || !plugins.compatible(&rt.names[0..rt.ncommands], &rt.plugins[0..rt.nplugins]) { return Ok(false) }
     if !plugins.check_http(&rt.http_ids) { return Ok(false) }
     if !admin.configure(m, t)? { return Ok(bad("invalid administration settings")) }
+    managed.check_inheritance()?
     if config.REVISION == 0 {
         for i in 0..rt.ncommands { permissions.check_command_grant(&rt.names[i], &DETAILS[i].permission) }
     }

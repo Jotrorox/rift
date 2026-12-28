@@ -3,6 +3,7 @@
 use auth
 use cluster
 use collections.vec
+use component_io as ipc
 use config
 use managed
 use crypto.sha256
@@ -121,7 +122,7 @@ static var DETAILS: [config.CommandInfo; config.MAX_COMMANDS] = [config.OPEN_COM
 // Calls to rift.command are already evaluated by the time the returned
 // configuration table is parsed. Preserve their normalized metadata even
 // if the script mutates or reuses the table it passed to the registration.
-fn command_hash(name: &[u8], info: &config.CommandInfo) -> [u8; 32] {
+fn command_hash(name: &[u8], info: &config.CommandInfo, fixed: &[u8]) -> [u8; 32] {
     var entry: [u8; >..] = []
     entry.extend("command")
     entry.push(if info.console { 1 } else { 0 })
@@ -132,7 +133,10 @@ fn command_hash(name: &[u8], info: &config.CommandInfo) -> [u8; 32] {
     entry.push(name.len() as u8)
     entry.extend(name)
     entry.extend(&info.permission)
-    for word in &info.values { entry.push(0); entry.extend(&word) }
+    if info.suggest == config.Suggest.Values {
+        entry.push(0)
+        entry.extend(fixed)
+    }
     sha256.digest_of(&entry)
 }
 
@@ -162,33 +166,19 @@ fn registration_hash(rt: &Runtime) -> [u8; 32] {
     sha256.finish(&mut state)
 }
 
-fn suggestions(m: &mut lua.VM, v: HostValue, info: &mut config.CommandInfo) -> Result<(), lua.Error> {
+fn suggestions(m: &mut lua.VM, v: HostValue, info: &mut config.CommandInfo, fixed: &mut [u8; >..]) -> Result<(), lua.Error> {
     if !is_table(m, v) {
         let kind = lua.value_bytes(m, v)?
         if config.equal(kind, "players") { info.suggest = config.Suggest.Players } else if config.equal(kind, "servers") { info.suggest = config.Suggest.Servers } else if !config.equal(kind, "none") { return Err(error("suggest must be players, servers, none, a function or a list of words")) }
         return Ok(())
     }
-    var n: usize = 0
-    var prev = HostValue.Nil
-    while let Some((key, _)) = lua.table_next(m, v, prev)? {
-        prev = key
-        n += 1
-        if n > 32 { return Err(error("at most 32 command suggestions are allowed")) }
-    }
+    let n = suggestion_count(m, v)?
+    var words: [[u8; ..ipc.WORD_BYTES]; >..<] = []
     for i in 0..n {
         let item = lua.table_get(m, v, HostValue.Integer(i as i64 + 1))?
-        let value = lua.value_bytes(m, item)?
-        if value.len() == 0 || value.len() > 64 || !utf8.valid(value) { return Err(error("suggestions must be words of 1 to 64 bytes")) }
-        var word: [u8; ..64] = []
-        for c in value {
-            if c <= 32 || c == 127 { return Err(error("command suggestions cannot contain whitespace")) }
-            word.push(c)
-        }
-        for j in 0..i {
-            if str.eq_ignore_case(value, &info.values[j]) { return Err(error("duplicate command suggestion")) }
-        }
-        info.values.push(word)
+        words.push(suggestion_word(m, item)?)
     }
+    config.encode_list(&mut words, fixed)
     info.suggest = config.Suggest.Values
     Ok(())
 }
@@ -204,6 +194,7 @@ fn command(m: &mut lua.VM, rt: &mut Runtime, key: HostValue, def: HostValue) -> 
     if command_index(rt, &name).is_some() { return Err(error("duplicate command")) }
     let i = rt.ncommands
     var info = config.OPEN_COMMAND
+    var fixed: [u8; >..] = []
     var callback = def
     if is_table(m, def) {
         if !keys(m, def, "run permission suggest console", "unknown command setting")? { return Err(error("invalid command")) }
@@ -224,13 +215,18 @@ fn command(m: &mut lua.VM, rt: &mut Runtime, key: HostValue, def: HostValue) -> 
         if is_function(m, suggest) {
             info.suggest = config.Suggest.Dynamic
             lua.table_set(m, rt.suggesters, HostValue.Integer(i as i64 + 1), suggest)?
-        } else if !is_nil(suggest) { suggestions(m, suggest, &mut info)? }
+        } else if !is_nil(suggest) { suggestions(m, suggest, &mut info, &mut fixed)? }
     }
     if !is_function(m, callback) { return Err(error("command must be a function or a table with run")) }
     lua.table_set(m, rt.commands, HostValue.Integer((i + 1) as i64), callback)?
     // A verification VM cannot alter the pending interpreter's commands.
-    if !rt.variant { DETAILS[i] = info }
-    rt.registered.push(command_hash(&name, &info))
+    if !rt.variant {
+        if info.suggest == config.Suggest.Values {
+            info.fixed = match config.save_list(&fixed) { Some(row) => row, None => return Err(error("cannot store command suggestions")) }
+        }
+        DETAILS[i] = info
+    }
+    rt.registered.push(command_hash(&name, &info, &fixed))
     rt.names[i] = name
     rt.ncommands += 1
     Ok(())
@@ -332,7 +328,8 @@ fn context(m: &mut lua.VM, rt: &mut Runtime, s: &Slot) -> Result<HostValue, lua.
         lua.set_field(m, t, "protocol", HostValue.Integer(q.protocol as i64))?
     }
     if q.ask == Ask.Route || q.ask == Ask.Handshake {
-        if let Some(i) = config.route(q.listener, &q.host) { put(m, t, "default_backend", config.instance(i))? }
+        let label = config.route_label(q.listener, &q.host)
+        if label.len() > 0 { put(m, t, "default_backend", label)? }
         put(m, t, "peer_addr", &plugin_host.endpoint(&q.ip, q.details.peer_port))?
         put(m, t, "local_addr", &plugin_host.endpoint(&q.details.local_ip, q.details.local_port))?
         put(m, t, "local_ip", &q.details.local_ip)?
@@ -350,6 +347,8 @@ fn context(m: &mut lua.VM, rt: &mut Runtime, s: &Slot) -> Result<HostValue, lua.
     if q.ask == Ask.Transfer || q.ask == Ask.Switch {
         put(m, t, "server", &q.details.source)?
         put(m, t, "target", &q.details.destination)?
+    } else if (q.ask == Ask.Login || q.ask == Ask.Initial) && q.details.destination.len() > 0 {
+        put(m, t, "default_server", &q.details.destination)?
     } else if s.target < config.NBACKENDS {
         put(m, t, if q.ask == Ask.Login || q.ask == Ask.Initial { "default_server" } else { "target" }, config.instance(s.target))?
     }

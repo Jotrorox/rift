@@ -1,0 +1,206 @@
+// Initializers can write more than one Raft entry before activation.
+// One ordered prefix per origin lets concurrent peers finish their own
+// uploads. Only the final piece compares the base and publishes a store.
+use bus
+use bytes
+use hal.timer
+use kv
+use mem
+use os.clock
+use os.sys
+use plugins
+
+const PRIVATE_PART: usize = 768 * 1024
+struct Upload {
+    token: [u8; 16], base: [u8; 32], name: [u8; ..32], total: usize,
+}
+const NO_UPLOAD: Upload = Upload { token: [0; 16], base: [0; 32], name: [], total: 0 }
+static var UPLOADS: [Upload; SLOTS + 1] = [NO_UPLOAD; SLOTS + 1]
+static var PARTIAL_PRIVATE: Option<mem.Rows<u8>> = None
+
+fn exchange_upload(origin: usize, buf: &mut mem.Buffer<u8>, pages: bool = false) {
+    let row = 2 * origin + (if pages { 1 } else { 0 })
+    let owned = PARTIAL_PRIVATE
+    PARTIAL_PRIVATE = None
+    var rows = match owned { Some(r) => r, None => mem.rows<u8>() }
+    while mem.count(&rows) <= row { mem.add_row(&mut rows).unwrap() }
+    mem.swap_row(&mut rows, row, buf)
+    PARTIAL_PRIVATE = Some(rows)
+}
+
+fn forget_upload_pages(origin: usize) {
+    var pages = mem.empty<u8>()
+    exchange_upload(origin, &mut pages, true)
+    let _ = mem.release(pages)
+}
+
+// A retired member can never finish its previous proposal. Release the
+// unpublished bytes and their block pins when the retirement commits.
+fn retire_private_upload(origin: usize) {
+    if UPLOADS[origin].total == 0 { return }
+    UPLOADS[origin] = NO_UPLOAD
+    var buf = mem.empty<u8>()
+    exchange_upload(origin, &mut buf)
+    let _ = mem.release(buf)
+    forget_upload_pages(origin)
+}
+
+fn private_upload_refs(out: &mut [u8; >..]) {
+    let owned = PARTIAL_PRIVATE
+    PARTIAL_PRIVATE = None
+    if let Some(rows) = owned {
+        for i in 0..mem.count(&rows) / 2 { out.extend(mem.row(&rows, 2 * i + 1)) }
+        PARTIAL_PRIVATE = Some(rows)
+    }
+}
+
+fn clear_uploads() {
+    let owned = PARTIAL_PRIVATE
+    PARTIAL_PRIVATE = None
+    if let Some(rows) = owned { let _ = mem.release_rows(rows) }
+    for i in 1..SLOTS + 1 { UPLOADS[i] = NO_UPLOAD }
+}
+
+fn pending_uploads() -> usize {
+    var count: usize = 0
+    for i in 1..SLOTS + 1 { if UPLOADS[i].total != 0 { count += 1 } }
+    count
+}
+
+async fn publish_image(name: &[u8], base: &[u8], data: &[u8]) -> u8 {
+    var entry = mem.empty<u8>()
+    var token: [u8; 16] = [0; 16]
+    sys.random(&mut token)
+    let split = data.len() > PRIVATE_PART
+    var pos: usize = 0
+    var result = ACCEPTED_WRITE
+    while pos < data.len() {
+        mem.clear(&mut entry)
+        let header = [STORE_PRIVATE, 0, name.len() as u8]
+        if split {
+            let tag = [STORE_PRIVATE, 0, 0, PRIVATE_PIECE, 0, name.len() as u8]
+            if mem.try_extend(&mut entry, &tag).is_err() { result = WRITE_DENIED; break }
+        } else if mem.try_extend(&mut entry, &header).is_err() { result = WRITE_DENIED; break }
+        if mem.try_extend(&mut entry, name).is_err() || mem.try_extend(&mut entry, base).is_err() { result = WRITE_DENIED; break }
+        if split {
+            var size: [u8; 8] = [0; 8]
+            bytes.set_u32be(&mut size, 0, data.len() as u32)
+            bytes.set_u32be(&mut size, 4, pos as u32)
+            if mem.try_extend(&mut entry, &token).is_err() || mem.try_extend(&mut entry, &size).is_err() { result = WRITE_DENIED; break }
+        }
+        let end = (pos + PRIVATE_PART).min(data.len())
+        if mem.try_extend(&mut entry, &data[pos..end]).is_err() { result = WRITE_DENIED; break }
+        result = (await write_data(mem.values(&entry))).status
+        if result != ACCEPTED_WRITE { break }
+        pos = end
+    }
+    let _ = mem.release(entry)
+    result
+}
+
+pub async fn publish_private(name: &[u8], base: &[u8], s: &mut kv.Image, initializing: bool = true) -> u8 {
+    var small = mem.empty<u8>()
+    let status = if kv.compact(s, &mut small) {
+        await publish_image(name, base, mem.values(&small))
+    } else {
+        // The first worker on a newly bootstrapped group can finish
+        // before the leader's initial capabilities entry is committed.
+        let until = clock.monotonic_us() + 5000000
+        while initializing && !external_payloads() && clock.monotonic_us() < until { await timer.after(10.ms()) }
+        if external_payloads() {
+            kv.seal(s)
+            await publish_image(name, base, kv.data(s))
+        } else { WRITE_DENIED }
+    }
+    let _ = mem.release(small)
+    status
+}
+
+fn private_header(r: &mut bytes.Reader) -> Result<Upload, bytes.Error> {
+    let name = bus.read_string(r)?
+    if !plugins.valid_name(name) { return Err(bytes.Error.Tag) }
+    var upload = NO_UPLOAD
+    upload.name.extend(name)
+    r.read_into(&mut upload.base)?
+    r.read_into(&mut upload.token)?
+    upload.total = r.read_u32be()? as usize
+    if upload.total <= PRIVATE_PART || upload.total > kv.MAX_IMAGE { return Err(bytes.Error.Length) }
+    Ok(upload)
+}
+
+fn apply_private_piece(origin: usize, r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
+    if !allocated(origin) || witness(origin) { return Ok(REFUSED_WRITE) }
+    let part = private_header(r)?
+    let pos = r.read_u32be()? as usize
+    if pos >= part.total || pos % PRIVATE_PART != 0 ||
+        r.remaining() != PRIVATE_PART.min(part.total - pos) { return Err(bytes.Error.Length) }
+    let current = &UPLOADS[origin]
+    if pos == 0 {
+        if !equal_bytes(&part.base, &private_hash(&part.name)) { return Ok(PRIVATE_CONFLICT) }
+    } else if current.total != part.total || !equal_bytes(&current.name, &part.name) ||
+        !equal_bytes(&current.token, &part.token) || !equal_bytes(&current.base, &part.base) {
+        return Ok(PRIVATE_CONFLICT)
+    }
+    var buf = mem.empty<u8>()
+    exchange_upload(origin, &mut buf)
+    if pos == 0 { mem.clear(&mut buf); forget_upload_pages(origin) }
+    if mem.len(&buf) != pos { exchange_upload(origin, &mut buf); let _ = mem.release(buf); return Ok(PRIVATE_CONFLICT) }
+    if !kv.append_owned(&mut buf, r.rest()) { let _ = mem.release(buf); return Err(bytes.Error.Length) }
+    if mem.len(&buf) != part.total {
+        UPLOADS[origin] = part
+        exchange_upload(origin, &mut buf)
+        let _ = mem.release(buf)
+        return Ok(APPLIED_WRITE)
+    }
+    forget_upload_pages(origin)
+    UPLOADS[origin] = NO_UPLOAD
+    let result = if equal_bytes(&part.base, &private_hash(&part.name)) {
+        private_set(&part.name, mem.values(&buf))
+    } else { Ok(PRIVATE_CONFLICT) }
+    let _ = mem.release(buf)
+    result
+}
+
+fn write_private_uploads(out: &mut [u8; >..], pending: usize) {
+    out.push(pending as u8)
+    for i in 1..SLOTS + 1 {
+        let part = &UPLOADS[i]
+        if part.total == 0 { continue }
+        out.push(i as u8)
+        bus.put_string(out, &part.name)
+        out.extend(&part.base)
+        out.extend(&part.token)
+        var size: [u8; 4] = [0; 4]
+        bytes.set_u32be(&mut size, 0, part.total as u32)
+        out.extend(&size)
+        var buf = mem.empty<u8>()
+        exchange_upload(i, &mut buf)
+        var pages = mem.empty<u8>()
+        exchange_upload(i, &mut pages, true)
+        kv.snapshot_pages(out, mem.values(&buf), &mut pages)
+        exchange_upload(i, &mut pages, true)
+        let _ = mem.release(pages)
+        exchange_upload(i, &mut buf)
+        let _ = mem.release(buf)
+    }
+}
+
+fn restore_private_uploads(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let pending = r.read_u8()? as usize
+    if pending == 0 || pending > SLOTS { return Err(bytes.Error.Length) }
+    for _ in 0..pending {
+        let i = r.read_u8()? as usize
+        if !allocated(i) || witness(i) || UPLOADS[i].total != 0 { return Err(bytes.Error.Tag) }
+        let part = private_header(r)?
+        var buf = mem.empty<u8>()
+        if kv.restore(r, &mut buf).is_err() || mem.len(&buf) == 0 || mem.len(&buf) >= part.total ||
+            mem.len(&buf) % PRIVATE_PART != 0 {
+            let _ = mem.release(buf)
+            return Err(bytes.Error.Tag)
+        }
+        UPLOADS[i] = part
+        exchange_upload(i, &mut buf)
+        let _ = mem.release(buf)
+    }
+    Ok(())
+}

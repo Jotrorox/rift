@@ -1,0 +1,44 @@
+[Unit]
+Description=Rift game host
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=rift
+Group=rift
+StateDirectory=rift-node
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/rift-node
+EnvironmentFile=/etc/rift/node.env
+ExecStartPre=/usr/local/bin/rift check /etc/rift/node.lua
+ExecStart=/usr/local/bin/rift node --config /etc/rift/node.lua --watch
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=90s
+Delegate=memory
+DelegateSubgroup=rift
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=true
+RemoveIPC=true
+
+[Install]
+WantedBy=multi-user.target

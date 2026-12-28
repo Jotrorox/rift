@@ -48,22 +48,21 @@ fn merge_slots(m: &mut lua.VM, def: HostValue, patch: HostValue, n: usize) -> Re
 
 fn patch_menu(m: &mut lua.VM, slot: usize, id: &[u8], raw: HostValue) -> Result<bool, lua.Error> {
     if !owns_screen(slot) { return Ok(false) }
-    let s = &SCREENS[OPEN[slot] - 1]
-    if !s.menu || !equal(value_part(s, s.id), id) { return Ok(false) }
+    load_screen(slot)
+    let s = &ACTIVE
+    if !s.info.menu || !equal(value_part(s, s.info.id), id) { return Ok(false) }
     let patch = screen_table(m, raw)?
     if !fields(m, patch, &["title", "text", "typing", "state", "keys", "slots"])? { return Ok(false) }
     let data = match json.parse(&s.definition, &mut NODES) { Ok(root) => root, Err(_) => return Ok(false) }
     let def = as_lua(m, data, 0)?
     if !table(m, def) { return Ok(false) }
-    var reopen = false
     let keys: [&[u8]; 4] = ["title", "text", "typing", "state"]
     for i in 0..4 {
         let item = lua.get_field(m, patch, keys[i])?
         if !absent(item) {
-            if i < 2 { reopen = true }
             lua.set_field(m, def, keys[i], item)?
-        } else if i == 1 && s.anvil {
-            let current = lua.new_string(m, &s.text)?
+        } else if i == 1 && s.info.anvil {
+            let current = lua.new_string(m, &s.info.text)?
             lua.set_field(m, def, keys[i], current)?
         }
     }
@@ -75,7 +74,7 @@ fn patch_menu(m: &mut lua.VM, slot: usize, id: &[u8], raw: HostValue) -> Result<
         lua.set_field(m, def, "keys", target)?
     }
     if !absent(lua.get_field(m, patch, "slots")?) && !merge_slots(m, def, patch, s.buttons.len())? { return Ok(false) }
-    prepare_screen(slot, m, def, true, true, reopen)
+    begin_screen(slot, m, def, true, s.info.origin)
 }
 
 pub fn update_menu(m: &mut lua.VM, slot: usize, id: &[u8], patch: &[u8]) -> bool {

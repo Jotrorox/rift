@@ -201,21 +201,22 @@ A table accepts the following keys.
 | --- | --- |
 | `path` | Relative path to a regular `.wasm` file under the configuration directory, or `plugins/NAME/init.lua` with `trusted = true`. Entry files can be up to 16 MiB |
 | `version` | Optional label of up to 64 ASCII letters, digits or `-._+` used in inventory and events |
-| `config_json` | A UTF-8 JSON string passed to `init`, up to 16 KiB, default `"{}"` |
+| `config_json` | A UTF-8 JSON string of up to 64 KiB, default `"{}"`. Rift sends all bytes to the primary, background initializers and hot reloads |
 | `http` | Expose the guest's registered HTTP hook on `/ext` and `/api/plugins/NAME` to authorized operators. Defaults to `false` |
 | `background` | `false` by default. Set `true` for one worker or choose [worker count and queue capacity](#background-jobs) in a table |
 | `cluster` | Set `true` or `"aware"` when the plugin supports a separate instance on each peer. The default is `false` |
-| `allow` | Optional list of exact `interface.function` import names. Omitting it enables the default set. An empty table permits none |
+| `allow` | Optional list of exact `interface.function` import names and [server control grants](#server-controls). Omitting it enables the default set. An empty table permits none |
 | `env` | Array of up to 16 environment variable names to pass through the plugin API |
 | `network` | Up to 16 exact HTTP method and URL pairs, or `true` for unrestricted host access |
 | `filesystem` | Up to 16 live [WASI directory grants](#filesystem-environment-and-network). Empty by default |
-| `hot_reload` | With `true`, send settings-only changes to `reload` on a running primary. Incompatible with `background` |
+| `hot_reload` | With `true`, send settings-only changes to `reload` on a running primary. Running background workers keep their startup settings |
 | `restart` | `"never"` (default), `"on-failure"` or `"always"` |
 | `restart_ms`, `restart_max_ms`, `restart_reset_ms` | Initial delay, maximum delay and stable run duration before resetting the delay. Defaults are 1000, 60000 and 60000 ms. Each accepts 1–600000 ms |
-| `timeout_ms` | Default runtime exchange limit of 1000 ms, configurable from 1 through 30000 ms |
+| `timeout_ms` | Default runtime exchange limit of 1000 ms, configurable from 1 through 300000 ms |
 | `deadlines` | Table of individual deadlines in milliseconds, described below |
 | `on_failure`, `on_timeout` | `"deny"` by default. Choose `"continue"` to pass a failed or timed out decision to the remaining handlers |
-| `trusted`, `ffi`, `native_modules`, `jit`, `memory_limit_mb` | [LuaJIT-specific settings](plugins-lua.md#trust-and-capabilities) |
+| `memory_limit_mb` | Per instance, default 256 MiB. Wasm accepts 0 through 4096. Zero allows the full 4 GiB wasm32 address space. The guest’s own memory maximum can be lower. See [LuaJIT heap limits](plugins-lua.md#trust-and-capabilities) for Lua |
+| `trusted`, `ffi`, `native_modules`, `jit` | [LuaJIT-specific settings](plugins-lua.md#trust-and-capabilities) |
 
 A component name uses 1 to 32 lowercase ASCII letters, digits, underscores
 or hyphens and starts with a letter or digit. Install up to 32 persistent plugins
@@ -270,8 +271,9 @@ files = {
   error during publication can leave earlier files in the batch updated.
 * `env` names may use up to 63 ASCII letters, digits or underscores. Rift
   sends selected values over the private pipe after starting the runtime.
-  The combined settings, imports, routes and environment must fit the
-  65,535-byte startup frame. Avoid granting access to administrative tokens.
+  Imports, paths, routes and environment values share the 65,535-byte
+  startup frame. Rift sends `config_json` separately. Avoid granting
+  access to administrative tokens.
 * `network` authorizes exact outbound requests from WASI HTTP and
   `rift.http.request` in LuaJIT. Include the method, path and any query.
   Use HTTPS, or HTTP to loopback for local services. Rift checks the
@@ -313,8 +315,12 @@ store for small values that need replication.
 Each component has one persistent primary process and can opt into a
 pool of background processes. Each runs `rift-component` with a cleared
 environment and private pipes. The runner serializes calls to each
-instance. A Wasm invocation has at most five million instructions and 128
-host callbacks. Its default execution budget is 500 ms. The proxy allows
+instance. A Wasm invocation has at most five million instructions and 4096
+host callbacks. Growing linear memory also uses this budget, at one unit
+per 64 new bytes plus one per byte moved. A single call requesting 320 MiB
+of growth will exhaust its budget even with a larger memory limit.
+With the default one-second exchange deadline the runner
+allows 900 ms for guest execution and imports. The proxy allows
 five seconds for initialization and one second per subsequent exchange
 by default. A deployment with distributed configuration or durable cluster
 storage allows at least 5.5 seconds by default for replicated operations.
@@ -322,8 +328,8 @@ storage allows at least 5.5 seconds by default for replicated operations.
 Each persistent plugin can queue 1024 calls in addition to its active
 callback and deferred decisions. A full queue drops observers and applies
 `on_timeout` immediately to player decisions. Other plugins continue
-accepting work. Each plugin reserves additional space for menu close
-notifications from up to 256 open screens. Player calls wait up to one
+accepting work. Rift reserves additional space for close notifications
+from all open menus. Player calls wait up to one
 second by default. Status and completion queries have a 250 ms deadline.
 A call's deadline includes the time spent waiting in its queue. Set
 `deadlines = {login = 1500, command = 500, work = 3000}` to override
@@ -361,12 +367,18 @@ receive the canonical command name even for an alias.
 
 Use `fixed`, `players` or `servers` for standard completion. A `dynamic`
 registration requires the `suggest` hook. It receives the argument text,
-the current word and the one-based argument position. Return up to 32
-words of 1 to 64 UTF-8 bytes. Rift filters by prefix and renders optional
-tooltips in the player's language. A tooltip may contain up to 1024 encoded
-bytes. Rift omits tooltips beyond the 2048-byte budget for the full list
-and still sends the matching words. A component that
-registers `chat` receives messages and unhandled commands on their way to
+the current word and the one-based argument position. Each list can contain
+up to 1,024 entries of 1 to 256 UTF-8 bytes each, with no control characters.
+Rift filters by prefix ignoring ASCII case and sends up to 100 matches
+after removing exact duplicates. Fixed entries are sorted by name.
+Dynamic entries keep the callback's order.
+
+Optional tooltips can be literal strings of 1 to 256 UTF-8 bytes or text
+components of up to 32 KiB of JSON. Rift renders them in the player's
+language. If the reply exceeds the client's frame limit, Rift sends the
+matching entries without tooltips.
+
+A component that registers `chat` receives messages and unhandled commands on their way to
 the backend. Built-ins and registered commands bypass this hook.
 
 The `status` hook receives a ping with the selected backend when available,
@@ -414,13 +426,13 @@ the component in the audit log. Any serving proxy can submit a replicated
 edit. The component receives a successful result after local application.
 Check the change log before retrying a request with an uncertain outcome.
 The JSON `servers.control` interface accepts specific
-[operations and arguments](plugins-c.md#managed-servers). A write through
-`control` also requires the corresponding direct action grant.
+[operations and grants](#server-controls).
 
 `bus.request` waits for the first binary reply from a separate responder.
-Give it a positive timeout in milliseconds. Rift caps the wait at 400 ms
-and reserves time for the rest of the callback. A component cannot wait
-on its own subscription. The [network API](messaging-subjects.md#network-api)
+Specify 1 through 60000 ms. The callback or job deadline still applies,
+and Rift reserves at least 100 ms for returning to the guest. For long
+waits, use a background worker with a sufficient `deadlines.work` budget.
+A primary cannot wait on its own subscription. The [network API](messaging-subjects.md#network-api)
 is the only built-in service available through this import. For both
 `bus.request` and `bus.publish`, a restricted import list must also grant
 `players.get` for `rift.network.player`, `players.list` for
@@ -438,18 +450,21 @@ It returns the committed sequence. Check the stream before retrying a
 timeout as a write may already have committed.
 
 Call `bus.subscribe` from `init` or from a running plugin that registered
-the `message` hook. Components share 32 subscription slots.
-Each component can register 64 timers with a minimum repeating interval
-of 10 ms. The private pipe limits each encoded request or response to
-65,535 bytes. Filter large player lists by server. The directory supplies
+the `message` hook. Each plugin may hold 256 subscriptions and 1024
+timers. Unsubscribing or cancelling releases a slot immediately. Wasm
+repeating timers have a minimum interval of 10 ms. At capacity, a Wasm
+timer returns an inactive handle and a LuaJIT timer raises an error. Ordinary private pipe frames hold up to 65,535 bytes.
+Menu definitions and patches can carry up to 256 KiB of JSON in a
+separate payload. Filter large player lists by server. The directory supplies
 joined identities and connection details, including the `visible-to` node
 for hidden players. Check that node before sharing a name with another
 player. `players.get` and `players.list` include authenticated profile
 properties with their optional signatures. Offline profiles have none.
 
-The directory includes online players on connected peers. The session
-owner renders messages, titles, bars, tab headers, menus and dialogs in
-the client's protocol. Menu and dialog events return to the component
+The directory includes online players on connected peers. The sending
+peer resolves [plugin messages](text.md#plugin-catalogs) in each
+recipient's language. The session owner encodes the resulting components
+in the client's protocol. Menu and dialog events return to the component
 that opened the screen, even if the session owner has no copy of that
 component. Restarting a component retires the screens it opened.
 
@@ -468,15 +483,72 @@ the effective choice. The [Rust example](plugins-rust.md) demonstrates
 both settings. Only an active primary instance may change preferences.
 
 The proxy mediates private store calls from primary and background
-processes. In a single deployment it writes `.rift-NAME.store` beside the
-configuration. Protect these files and include them in backups. A
-[persistent cluster](shared-data.md) shares up to 128 named stores across
-peers. Initialization stages writes and checks the original state before
-activation. A private store holds up to
-128 records and 65,535 encoded bytes. Namespace, key and value limits are
-64, 128 and 4096 bytes respectively. Values are binary-safe. Increment uses
-signed decimal integers and rejects overflow. A corrupt store fails startup
-without overwriting its contents.
+processes. Initialization stages writes and checks the original state before
+activation. A corrupt store fails startup without overwriting its contents.
+
+- A standalone proxy with an [instance database](database.md) keeps private
+  stores in that database, including them in database copies and standby
+  takeover. This also applies when the main Lua store is in memory or a file.
+  On first activation, an existing `.rift-NAME.store` file is imported if
+  the database has no store for that name. Rift leaves the old file untouched.
+  Once an owner has SQL data, its database copy takes precedence.
+- Without an instance database, a standalone proxy writes `.rift-NAME.store`
+  beside the configuration. Protect these files and include them in backups.
+- A [persistent cluster](shared-data.md) replicates private stores across
+  peers. Use a cluster backup to retain them.
+
+Each store defaults to 4,096 records and 1 MiB. You can raise either limit
+up to 1,048,576 records or 1 GiB per owner. Configure defaults and per-plugin
+overrides in [storage.quota](host-services.md#persistent-state).
+Keys and fully qualified namespaces use 1 to 128 UTF-8 bytes, including
+the automatically added `plugin.NAME.` prefix on namespaces. Values are
+binary-safe and may contain up to 65,536 bytes. Increment uses signed
+decimal integers between −9,007,199,254,740,991 and 9,007,199,254,740,991.
+List returns matching keys in byte order. Narrow the prefix for large
+results so they fit the guest's memory and callback deadline. Wasm list
+results must also fit the 64 MiB I/O limit, including list descriptors.
+
+On a [persistent cluster](shared-data.md#confirming-changes), wait for
+all voters, learners and witnesses to upgrade and connect before deploying
+a plugin that needs larger stores. The leader activates extended storage
+automatically once all members support it.
+
+## Server controls
+
+An active primary with `servers.control` can submit an operation and a
+JSON object of up to 8 KiB. Inventory calls return JSON. Lifecycle calls
+return the same text receipt as the operator command. A refused operation
+returns an error. For a console or HTTP call the authenticated operator
+also needs the corresponding admin rights. For example, `nodes` needs
+the plugin's `servers.control` grant and the operator's `servers`
+permission. The operator's `read` permission suffices for `status`.
+
+| Operation | Fields | Additional `allow` entries |
+| --- | --- | --- |
+| `servers`, `groups`, `templates`, `nodes` | None | None |
+| `status` | Optional [filter and page settings](messaging-subjects.md#control-subjects) | `players.list` for connection rows and paging. Otherwise `connections` is null |
+| `create`, `group-start`, `group-stop` | `group`, optional `peer` | `servers.create`, `servers.start` or `servers.stop` respectively |
+| `start`, `stop`, `remove` | `name` | The matching direct grant, such as `servers.start` |
+| `restart` | `name` | `servers.start` and `servers.stop` |
+| `download`, `sync` | `template` and optional boolean `refresh`, or `source` for sync | `servers.download` |
+| `drain` | `backend`, boolean `enabled` | `servers.drain` |
+| `maintenance` | Boolean `enabled` | `servers.maintenance` |
+| `transfer` | `backend`, either `target` or numeric `connection_id` | `players.transfer` |
+| `reload` | None | `servers.reload` |
+| `plugins` | `action` defaults to `list`. Supply `name` for `status`, `logs` or `restart` | None for list or status. Use `servers.plugin-logs` for logs or `servers.plugin-restart` for restart |
+| `cluster` | `command` defaults to `status`. Optional `args` contains individual strings | None for status or members. Use `players.list` for players and `servers.cluster` for membership, verification or leadership changes |
+
+Use `allow = {"servers.control", "servers.drain"}` to let a plugin
+inspect the fleet and drain a backend. An operator invoking both calls
+needs `servers` and `drain` permissions. The action grants apply inside
+`servers.control`. Guests use the existing import for all these operations.
+The direct create, start, stop, remove and download imports still need
+only their respective grants.
+
+Maintenance, drain, transfer, reload and plugin restart return `true`
+when accepted. A queued transfer, reload or restart can invoke hooks on
+the calling plugin. The host returns the receipt first so the plugin can
+finish its callback. Check status or watch events to confirm completion.
 
 ## Operator commands and HTTP
 
@@ -590,7 +662,11 @@ failed candidate leaves the previous registrations available. Unchanged
 instances keep their state, subscriptions, timers and pending jobs.
 
 A settings change normally starts a fresh process. With `hot_reload = true`
-only a change to `config_json` calls the current instance's `reload` hook.
+only a change to `config_json` calls the current primary's `reload` hook.
+Each background worker keeps the settings it received at startup. A worker
+started after the reload commits receives the new settings. Pass values
+that must change immediately in the job payload, or restart the plugin to
+refresh every worker.
 Validate settings before mutating live state. Rift can reject a reload but
 cannot undo an external effect performed by trusted code. An executable
 change, a changed import grant or changed worker options starts a new

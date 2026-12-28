@@ -549,8 +549,25 @@ async def shared_queues(nodes, lobby, games):
         first.moved()
         assert first.where() == "games"
         await queues_ready(nodes, 1)
-        a.config.write_text(queued_source(a, nodes, lobby, games, False).replace("games = 1", "games = 3"))
-        a.command("reload", ok=False)
+        # A partial rollout must keep the original limit on every proxy.
+        index = a.command("cluster")["queue_index"]
+        for node in nodes:
+            node.config.write_text(queued_source(node, nodes, lobby, games, False).replace("games = 1", "games = 3"))
+            node.command("reload")
+            if node is a:
+                assert a.command("cluster")["queue_pending"]
+                extra = Player(a.game, "Extra", 767)
+                clients.append(extra)
+                assert extra.kicked is None
+                extra.command("server games")
+                assert b"full" in extra.message()
+        for node in nodes:
+            await eventually(lambda node=node: node.command("cluster"),
+                             lambda s: s["queue_index"] > index and not s["queue_pending"])
+        extra.command("server games")
+        extra.moved()
+        assert extra.where() == "games"
+        await queues_ready(nodes, 2)
     finally:
         for p in clients:
             p.close()
@@ -562,7 +579,7 @@ async def last_owner_queue(nodes, lobby, games):
     """Keep the live voter at slot 255 and exercise rank changes across rotations."""
     node, = nodes
     members = high_slot_members(nodes)
-    seats = CLUSTER_MEMBERS * 32768
+    seats = CLUSTER_MEMBERS * 65535
     learners = ", ".join(json.dumps(m.name) for m in members[:-1])
     priorities = [(i * 13) % 7 - 3 for i in range(25)]
     users = ", ".join(f'["{offline(f"Queue{i}")}"] = {{meta = {{queue_priority = "{priority}"}}}}'

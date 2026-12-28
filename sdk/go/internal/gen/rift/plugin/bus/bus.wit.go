@@ -27,8 +27,8 @@ func Publish(subject string, payload cm.List[uint8], reply cm.Option[string]) (r
 
 // Request represents the imported function "request".
 //
-// Wait for the first binary reply in the primary instance. A positive
-// timeout is capped at 400 ms and the remaining callback budget.
+// Wait for the first binary reply. Set a timeout of 1 through 60000 ms,
+// subject to the remaining callback or job budget.
 //
 //	request: func(subject: string, payload: list<u8>, timeout-ms: u32) -> result<list<u8>,
 //	string>

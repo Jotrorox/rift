@@ -130,7 +130,8 @@ fn request_inventory(slot: usize, protocol: i32, ids: &ScreenIds) {
 }
 
 fn clicked(slot: usize, s: &mut Screen, d: &[u8], r: &mut wire.Reader, protocol: i32, ids: &ScreenIds) {
-    if protocol >= 756 && wire.varint(d, r) != s.version { return }
+    let version = if protocol >= 756 { wire.varint(d, r) } else { s.info.version }
+    if protocol >= 756 && (version <= 0 || version > s.info.visible) { return }
     let position = read16(d, r) as i16
     let button = wire.u8_(d, r)
     if protocol < 755 {
@@ -139,7 +140,7 @@ fn clicked(slot: usize, s: &mut Screen, d: &[u8], r: &mut wire.Reader, protocol:
         // The confirmation belongs to this window even after it retires.
         let number = read16(d, r)
         if r.bad { return }
-        let reply: [u8; 5] = [ids.ack as u8, s.window, (number >> 8) as u8, number as u8, 0]
+        let reply: [u8; 5] = [ids.ack as u8, s.info.window, (number >> 8) as u8, number as u8, 0]
         if !players.packet(slot, false, &reply) { return }
     }
     let mode = wire.varint(d, r)
@@ -158,7 +159,7 @@ fn clicked(slot: usize, s: &mut Screen, d: &[u8], r: &mut wire.Reader, protocol:
     if r.bad || r.at != d.len() || position < 0 || position as usize >= s.buttons.len() { return }
     let index = match click_kind(mode, button) { Some(i) => i, None => return }
     let action = &s.buttons[position as usize]
-    if action.clicks & (1 << index as u32) == 0 { return }
+    if version < action.changed || action.clicks & (1 << index as u32) == 0 { return }
     if action.id.to > 0 {
         var out: [u8; >..] = []
         menu_prefix(s, &mut out, "click")
@@ -174,16 +175,17 @@ fn clicked(slot: usize, s: &mut Screen, d: &[u8], r: &mut wire.Reader, protocol:
         out.push(b'}')
         if !screen_event(s, true, &out) { return }
     }
-    if action.close { let _ = end_screen(slot, "button") }
+    if action.close != 0 { let _ = end_screen(slot, "button") }
 }
 
 fn rename_item(s: &mut Screen, protocol: i32, d: &[u8], r: &mut wire.Reader) {
-    if !s.anvil || !s.delivered { return }
+    if !s.info.anvil || !s.info.delivered { return }
     let (a, b) = if protocol < 393 && r.at == d.len() { (r.at, r.at) } else { wire.string(d, r, 200) }
-    if r.bad || r.at != d.len() || !rename_ok(&d[a..b], protocol) || equal(&d[a..b], &s.text) { return }
-    s.text.clear()
-    s.text.extend(&d[a..b])
-    if s.typing {
+    if r.bad || r.at != d.len() || !rename_ok(&d[a..b], protocol) || equal(&d[a..b], &s.info.text) { return }
+    s.info.text.clear()
+    s.info.text.extend(&d[a..b])
+    OPEN[s.info.owner - 1].text = s.info.text
+    if s.info.typing {
         var out: [u8; >..] = []
         menu_prefix(s, &mut out, "text")
         out.push(b'}')
@@ -192,18 +194,16 @@ fn rename_item(s: &mut Screen, protocol: i32, d: &[u8], r: &mut wire.Reader) {
 }
 
 fn menu_input(slot: usize, protocol: i32, packet: &[u8], id: i32, ids: &ScreenIds, r: &mut wire.Reader) -> bool {
-    let current = OPEN[slot]
-    let menu = current > 0 && SCREENS[current - 1].menu
+    let menu = OPEN[slot].menu
     if id == ids.creative { return menu || clock.monotonic_us() < CREATIVE_UNTIL[slot] }
     if menu {
-        let s = &mut SCREENS[current - 1]
-        if id == ids.rename { rename_item(s, protocol, packet, r); return true }
+        if id == ids.rename { load_screen(slot); rename_item(&mut ACTIVE, protocol, packet, r); return true }
         if id == ids.trade || id == ids.beacon || id == ids.bundle { return true }
         if protocol < 393 && id == ids.payload {
             let (a, b) = wire.string(packet, r, 20)
             if r.bad { return false }
             let channel = &packet[a..b]
-            if equal(channel, "MC|ItemName") { rename_item(s, protocol, packet, r); return true }
+            if equal(channel, "MC|ItemName") { load_screen(slot); rename_item(&mut ACTIVE, protocol, packet, r); return true }
             return equal(channel, "MC|TrSel") || equal(channel, "MC|Beacon")
         }
     }
@@ -214,12 +214,15 @@ fn menu_input(slot: usize, protocol: i32, packet: &[u8], id: i32, ids: &ScreenId
     if r.bad { return menu }
     if window >= 101 && window <= 127 && RETIRED[slot] & (1 << (window - 101) as u32) != 0 { return true }
     if !menu { return false }
-    let s = &mut SCREENS[current - 1]
-    if window != s.window as i32 || !s.delivered { return true }
+    if window != OPEN[slot].window as i32 || !OPEN[slot].delivered { return true }
     if id == ids.client_close && r.at == packet.len() { discard_screen(slot, "player") } else if id == ids.click {
-        s.dirty = true
+        // Repair the client's predicted move. Do not reset typed anvil text.
+        OPEN[slot].pending |= if OPEN[slot].anvil { (ALL_SLOTS - 1) | CURSOR } else { ALL_SLOTS | CURSOR }
         players.wake(slot)
-        if packet.len() <= 262144 { clicked(slot, s, packet, r, protocol, ids) }
+        if packet.len() <= 262144 {
+            load_screen(slot)
+            clicked(slot, &mut ACTIVE, packet, r, protocol, ids)
+        }
     }
     true
 }

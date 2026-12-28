@@ -51,7 +51,7 @@ fn stress_slot(pos: usize) -> usize {
 fn stress_queue() {
     stress_settings()
     let n = SLOTS * PAGE
-    assert(SEATS == 8355840 && n == 65280 && stress_slot(n - 1) == SEATS - 1)
+    assert(SEATS == 16711425 && n == 65280 && stress_slot(n - 1) == SEATS - 1)
     ORDER = n as u64
     for i in 0..n {
         let seat = stress_make(stress_slot(i), i + 1)
@@ -65,7 +65,7 @@ fn stress_queue() {
     var r = bytes.reader(&buf)
     restore_admission(&mut r).unwrap()
     assert(r.is_done() && seat_count() == n)
-    assert(seat_at(SEATS - 1).owner == 255 && seat_at(SEATS - 1).slot == 32767)
+    assert(seat_at(SEATS - 1).owner == 255 && seat_at(SEATS - 1).slot == 65534)
     for i in 0..n { verify_ticket(stress_slot(i), i + 1) }
     // 7919 and 65280 are coprime. Remove half the entries out of order
     // and independently verify every surviving rank and AVL invariant.
@@ -166,7 +166,7 @@ fn stress_directory() {
         raw.extend(&[0, 0, 3, 6, 0, 7])
         raw.extend(&s.identity.uuid)
         bus.put_string(&mut raw, name.bytes())
-        bus.put_string(&mut raw, if i % 2 == 0 { "first" } else { "last" })
+        bus.put_string(&mut raw, if i % 2 == 1 { "first" } else { "last" })
         bus.put_string(&mut raw, "127.0.0.1")
         bus.put_string(&mut raw, "fr_CA")
         raw.push(1)
@@ -178,16 +178,16 @@ fn stress_directory() {
     let row = remote(i).unwrap()
     assert(row.peer == peer && row.id == SEATS as u64 && str.eq(&row.backend, "last"))
     assert(str.eq(&row.locale, "fr_CA") && row.port == 7 && row.protocol == 774 && str.eq(&row.ip, "127.0.0.1"))
-    assert(remote_index("S8355840").unwrap() == i && remote_connection(SEATS as u64).unwrap() == i)
+    assert(remote_index("S16711425").unwrap() == i && remote_connection(SEATS as u64).unwrap() == i)
     assert(account_online(&row.uuid) && str.eq(&remote_rule(&row), &key))
     assert(replace_players(peer, &raw[0..raw.len() - 1]).is_err())
     assert(count() == players.MAX && str.eq(&remote_rule(&row), &key))
     replace_players(0, &raw).unwrap()
-    assert(count() == 2 * players.MAX && remote_count("last") == players.MAX)
+    assert(count() == 2 * players.MAX && remote_count("last") == players.MAX + 1)
     var totals: [usize; bus.PEERS] = [0; bus.PEERS]
-    assert(add_player_counts("last", &mut totals) == players.MAX)
-    assert(totals[0] == players.MAX / 2 && totals[peer] == players.MAX / 2)
-    assert(add_player_counts("first", &mut totals) == players.MAX)
+    assert(add_player_counts("last", &mut totals) == players.MAX + 1)
+    assert(totals[0] == players.MAX / 2 + 1 && totals[peer] == players.MAX / 2 + 1)
+    assert(add_player_counts("first", &mut totals) == players.MAX - 1)
     assert(totals[0] == players.MAX && totals[peer] == players.MAX)
     assert(public_count("") == 0 && public_count("last") == 0)
     assert(remote(2 * players.MAX - 1).unwrap().peer == peer)
@@ -225,14 +225,14 @@ fn saturated_directory() {
         replace_players(peer, &raw).unwrap()
     }
     let total = bus.PEERS * players.MAX
-    assert(count() == 8323072 && remote_count("hub") == total)
-    assert(remote_index("N8323072").unwrap() == total - 1)
+    assert(count() == 16645890 && remote_count("hub") == total)
+    assert(remote_index("N16645890").unwrap() == total - 1)
     assert(remote_connection(last).unwrap() == total - 1)
     let row = remote(total - 1).unwrap()
     assert(row.peer == bus.PEERS - 1 && row.id == last && account_online(&row.uuid))
     var response: [u8; >..] = []
     assert(roster_page((total - 1) as u64, 4096, &mut response))
-    assert(str.contains(&response, "n8323072") && str.contains(&response, "peer254"))
+    assert(str.contains(&response, "n16645890") && str.contains(&response, "peer254"))
     clear_players(0)
     assert(remote_connection(last).unwrap() == total - 1 - players.MAX)
     for peer in 1..bus.PEERS { clear_players(peer) }
@@ -267,6 +267,8 @@ fn saturated_claims() {
     assert(seat_count() == SEATS - players.MAX)
     assert(!duplicate(&stress_make(SEATS - 1, 0).identity))
     assert(!owner_has_seats(255) && owner_has_seats(254))
+    // The final slot on 254 and the first on 255 share a mapped page.
+    assert(seat_at(seat_number(254, players.MAX - 1)).owner == 254)
     fmt.eprintln("released owner 255, remaining sessions {}", seat_count())
 }
 

@@ -57,6 +57,11 @@ jobs:
         run: |
           ulimit -n 8192
           python tests/translate_matrix.py --binary ./rift --deep --concurrent
+      - name: Fill all 65,535 connection slots and verify reuse
+        if: matrix.host == 'linux-x86_64'
+        run: |
+          ulimit -Sn 98304
+          python tests/connection_capacity.py --binary ./rift
       - name: Test cluster capacity, paged directories and the dashboard
         if: matrix.host == 'linux-x86_64'
         run: |
@@ -119,6 +124,8 @@ jobs:
           python scripts/verify-package.py $archive.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive $archive.FullName -DestinationPath build
+          python tests/console_reload.py --binary "build/$($archive.BaseName)/rift.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/protocol_wire.py --binary "build/$($archive.BaseName)/rift.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/script_gyr_components.py --binary "build/$($archive.BaseName)/rift.exe" --smoke

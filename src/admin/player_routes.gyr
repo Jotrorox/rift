@@ -212,7 +212,7 @@ fn submit_player(who: &Actor, target: &[u8], op: &[u8], data: &[u8], reply: &mut
 fn action_receipt(who: &Actor, op: &[u8], target: &[u8]) -> Option<usize> {
     if who.grants & grant_for(op) != 0 {
         if let Some(p) = bus.target_row(target) {
-            if p.peer != bus.LOCAL && allows_server(who, &p.backend) {
+            if (p.peer != bus.LOCAL || str.eq(op, "transfer")) && allows_server(who, &p.backend) {
                 let receipt = bus.begin_delivery()
                 if receipt == 0 { return None }
                 return Some(receipt)
@@ -225,14 +225,20 @@ fn action_receipt(who: &Actor, op: &[u8], target: &[u8]) -> Option<usize> {
 async fn confirm_action(receipt: usize, code: u16, reply: &mut mem.Buffer<u8>) -> u16 {
     var status = code
     if receipt != 0 {
+        let transfer = bus.awaiting_transfer(receipt)
         match await bus.finish_delivery(receipt, status == 200) {
             bus.Acknowledgement.Accepted => {}
+            bus.Acknowledgement.Failed => {
+                mem.clear(reply)
+                status = fail(reply, 409, "Transfer failed. The player did not join the destination.")
+            }
             bus.Acknowledgement.Refused => {
                 mem.clear(reply)
                 status = fail(reply, 409, "The owning peer declined this player action.")
             }
             bus.Acknowledgement.Unavailable => {
                 mem.clear(reply)
+                if transfer { return fail(reply, 503, "The transfer outcome is unknown. Check the player's current server before retrying.") }
                 status = fail(reply, 503, "The owning peer did not confirm delivery.")
             }
         }

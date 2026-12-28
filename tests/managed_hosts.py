@@ -208,12 +208,16 @@ def console(nodes, first, lobby):
     alpha.command("start arena")
     operation(alpha, "arena", "start")
     online(alpha, "running", "arena")
-    line = "say " + "x" * 505 + "é"
-    assert len(line.encode()) == 511
+    line = "say " + "x" * 4090 + "é"
+    assert len(line.encode()) == 4096
     api(alpha, "command", token="RIFT_TEST_BUS", line="console arena " + line)
     until(lambda: api(alpha, "command", token="RIFT_TEST_VIEW", line="logs arena"),
           lambda reply: "received " + line in reply["message"])
     api(alpha, "command", token="RIFT_TEST_BUS", line="console arena " + line + "!", status=400)
+    api(alpha, "servers/arena/console", token="RIFT_TEST_VIEW", line='{"command":"stop"}', status=403)
+    api(alpha, "servers/arena/logs?cursor=0", token="RIFT_TEST_BUS", status=403)
+    api(alpha, "servers/arena/logs", token="RIFT_TEST_SERVICE", status=403)
+    api(alpha, "servers/lobby/logs", token="RIFT_TEST_VIEW", status=403)
     for token, verb in (("RIFT_TEST_VIEW", "console arena stop"), ("RIFT_TEST_BUS", "logs arena"),
                         ("RIFT_TEST_SERVICE", "console arena stop"), ("RIFT_TEST_SERVICE", "logs arena"),
                         ("RIFT_TEST_VIEW", "logs lobby")):
@@ -221,11 +225,20 @@ def console(nodes, first, lobby):
     # The owner's log can contain broken UTF-8. Only a bounded, valid JSON
     # tail crosses the controller's operator interface.
     log = alpha.root / "bravo/arena/rift-server.log"
+    cursor = api(alpha, "servers/arena/logs", token="RIFT_TEST_VIEW")["cursor"]
+    assert cursor == log.stat().st_size
+    added = b"sentinel-before-tail\n" + b"x\n" * 40000 + b"bad:\xff done\n"
     with log.open("ab") as f:
-        f.write(b"sentinel-before-tail\n" + b"x\n" * 20000 + b"bad:\xff done\n")
+        f.write(added)
+    page = api(alpha, f"servers/arena/logs?cursor={cursor}", token="RIFT_TEST_VIEW")
+    assert page == dict(cursor=cursor + 65536, truncated=False, has_more=True, text=added[:65536].decode())
+    page = api(alpha, "command", token="RIFT_TEST_VIEW", line=f"logs arena {page['cursor']}")
+    assert page == dict(ok=True, cursor=cursor + len(added), truncated=False, has_more=False,
+                        message=added[65536:].decode(errors="replace"))
     tail = alpha.command("logs arena")
-    assert len(tail) <= 16384 and "sentinel-before-tail" not in tail and "done" in tail
-    assert "bad:" in tail
+    assert tail == added[-65536:].decode(errors="replace")
+    reset = api(alpha, f"servers/arena/logs?cursor={page['cursor']+1}", token="RIFT_TEST_VIEW")
+    assert reset == dict(cursor=page["cursor"], truncated=True, has_more=False, text=tail)
     assert line not in json.dumps(alpha.command("audit"))
     online(charlie, "running", "arena")
     charlie.command("logs arena", ok=False)

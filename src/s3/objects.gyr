@@ -3,6 +3,7 @@ use control
 use encoding.url
 use fmt
 use http
+use mem
 use os.file
 use str
 
@@ -13,6 +14,30 @@ pub struct Object { pub id: u64, pub bytes: u64 }
 pub struct Catalog { pub objects: [Object; ..MAX_LISTED] }
 struct Listing { objects: [Object; ..MAX_LISTED] }
 pub const EMPTY: Catalog = Catalog { objects: [] }
+
+// A repository scan also includes retired games. The caller validates
+// each game and identity before interpreting the relative key.
+pub struct Manifest { pub folder: [u8; 97], pub len: usize, pub object: Object }
+
+fn earlier(folder: &[u8], id: u64, next: &[u8], other: u64) -> bool {
+    if !str.eq(folder, next) { return str.less(folder, next) }
+    let a = fmt.text(n = 32, "{}.rfb", id)
+    let b = fmt.text(n = 32, "{}.rfb", other)
+    str.less(a.bytes(), b.bytes())
+}
+
+pub fn listed(rows: &mem.Buffer<Manifest>, folder: &[u8], id: u64) -> bool {
+    var low: usize = 0
+    var high = mem.len(rows)
+    while low < high {
+        let mid = low + (high - low) / 2
+        let entry = mem.values(rows)[mid]
+        let name = &entry.folder[0..entry.len]
+        if entry.object.id == id && str.eq(name, folder) { return true }
+        if earlier(name, entry.object.id, folder, id) { low = mid + 1 } else { high = mid }
+    }
+    false
+}
 
 fn element(xml: &[u8], open: &[u8], close: &[u8]) -> Option<&[u8]> {
     let pos = match str.find_str(xml, open) { Some(n) => n, None => return None }
@@ -42,11 +67,21 @@ fn decoded_xml(text: &[u8], dest: &mut [u8; ..4096]) -> bool {
     true
 }
 
-fn read_object(prefix: &[u8], contents: &[u8]) -> Result<(), Error> {
+fn read_object(prefix: &[u8], contents: &[u8], all: Option<&mut mem.Buffer<Manifest>>) -> Result<(), Error> {
     let key = match element(contents, "<Key>", "</Key>") { Some(v) => v, None => return Err(Error.Response) }
     var raw: [u8; 1024] = [0; 1024]
     let n = match url.decode(key, &mut raw) { Ok(size) => size, Err(_) => return Err(Error.Response) }
-    let rest = match str.strip_prefix(&raw[0..n], prefix) { Some(v) => v, None => return Err(Error.Response) }
+    let path = match str.strip_prefix(&raw[0..n], prefix) { Some(v) => v, None => return Err(Error.Response) }
+    var folder: [u8; 97] = [0; 97]
+    var start: usize = 0
+    if all.is_some() {
+        let slash = match str.find(path, b'/') { Some(v) => v, None => return Ok(()) }
+        let end = slash + 65
+        if slash == 0 || slash > 32 || end >= path.len() || path[end] != b'/' { return Ok(()) }
+        for i in 0..end { folder[i] = path[i] }
+        start = end + 1
+    }
+    let rest = &path[start..path.len()]
     // Never delete unrelated files, lookalikes or nested paths.
     if rest.len() < 5 || rest.len() > 20 || !str.ends_with(rest, ".rfb") || rest[0] == b'0' { return Ok(()) }
     let id = str.parse_u64(&rest[0..rest.len() - 4]).unwrap_or(0)
@@ -55,19 +90,37 @@ fn read_object(prefix: &[u8], contents: &[u8]) -> Result<(), Error> {
         Some(text) => match str.parse_u64(text) { Some(size) => size, None => return Err(Error.Response) },
         None => return Err(Error.Response),
     }
-    if SCRATCH.scan.objects.len() == MAX_LISTED { return Err(Error.Limit) }
-    SCRATCH.scan.objects.push(Object { id: id, bytes: size })
+    let object = Object { id: id, bytes: size }
+    if let Some(rows) = all {
+        let length = start - 1
+        if mem.len(rows) != 0 {
+            let previous = mem.values(rows)[mem.len(rows) - 1]
+            let before = &previous.folder[0..previous.len]
+            let current = &folder[0..length]
+            if !earlier(before, previous.object.id, current, object.id) { return Err(Error.Response) }
+        }
+        if mem.len(rows) >= 8192 || mem.try_push(rows, Manifest { folder: folder, len: length, object: object }).is_err() { return Err(Error.Limit) }
+    } else {
+        if SCRATCH.scan.objects.len() == MAX_LISTED { return Err(Error.Limit) }
+        SCRATCH.scan.objects.push(object)
+    }
     Ok(())
 }
 
-fn read_page(prefix: &[u8], token: &mut [u8; ..4096]) -> Result<(), Error> {
+fn read_page(prefix: &[u8], token: &mut [u8; ..4096], all: Option<&mut mem.Buffer<Manifest>>) -> Result<(), Error> {
     if str.find_str(&SCRATCH.response, "<ListBucketResult").is_none() ||
         str.find_str(&SCRATCH.response, "</ListBucketResult>").is_none() { return Err(Error.Response) }
     var listings = str.split_str(&SCRATCH.response, "<Contents>")
     let _ = listings.next()
+    var count: usize = 0
     while let Some(row) = listings.next() {
         let end = match str.find_str(row, "</Contents>") { Some(n) => n, None => return Err(Error.Response) }
-        read_object(prefix, &row[0..end])?
+        count += 1
+        if count > 128 { return Err(Error.Limit) }
+        read_object(prefix, &row[0..end], all)?
+    }
+    if let Some(n) = element(&SCRATCH.response, "<KeyCount>", "</KeyCount>") {
+        if str.parse_u64(n) != Some(count as u64) { return Err(Error.Response) }
     }
     let more = match element(&SCRATCH.response, "<IsTruncated>", "</IsTruncated>") {
         Some(v) => v, None => return Err(Error.Response),
@@ -105,7 +158,7 @@ fn sort_objects() -> bool {
 
 // Publish only a complete, verified listing. The caller collects content
 // after computing the references in every manifest that will be retained.
-pub async fn list(bucket: &Bucket, prefix: &[u8], published: u64, out: &mut Catalog) -> Result<(), Error> {
+async fn pages(bucket: &Bucket, prefix: &[u8], all: Option<&mut mem.Buffer<Manifest>>) -> Result<(), Error> {
     var token: [u8; ..4096] = []
     SCRATCH.scan.objects.clear()
     for _ in 0..64 {
@@ -118,11 +171,25 @@ pub async fn list(bucket: &Bucket, prefix: &[u8], published: u64, out: &mut Cata
         query.extend("encoding-type=url&list-type=2&max-keys=128&prefix=")
         escaped(&mut query, prefix, false)
         (await request(bucket, http.Get, "", &query))?
-        read_page(prefix, &mut token)?
+        read_page(prefix, &mut token, all)?
         if token.len() == 0 { break }
         if control.DRAINING { return Err(Error.Interrupted) }
     }
-    if token.len() != 0 || !sort_objects() { return Err(Error.Response) }
+    if token.len() != 0 { return Err(Error.Response) }
+    Ok(())
+}
+
+pub async fn manifests(bucket: &Bucket, out: &mut mem.Buffer<Manifest>) -> Result<(), Error> {
+    mem.clear(out)
+    var prefix: [u8; ..522] = []
+    prefix.extend(&bucket.prefix)
+    prefix.extend("snapshots/")
+    await pages(bucket, &prefix, Some(out))
+}
+
+pub async fn list(bucket: &Bucket, prefix: &[u8], published: u64, out: &mut Catalog) -> Result<(), Error> {
+    (await pages(bucket, prefix, None))?
+    if !sort_objects() { return Err(Error.Response) }
     if published != 0 {
         var seen = false
         for item in SCRATCH.scan.objects { if item.id == published { seen = true; break } }

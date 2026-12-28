@@ -187,7 +187,7 @@ fn apply_shared(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
         TEMPLATE_INSTALL => template_install(origin, r)?,
         REGISTRY => apply_registry(r)?,
         STORE_LUA => script.apply_store(r)?,
-        STORE_PRIVATE => apply_private_store(r)?,
+        STORE_PRIVATE => apply_private_store(origin, r)?,
         RECORD_AUDIT => apply_audit(origin, r)?,
         _ => return Err(bytes.Error.Tag),
     }
@@ -207,7 +207,7 @@ fn shared_image(buf: &mut [u8; >..], portable: bool) {
     }
     script.store_image(buf)
     history.image(buf)
-    private_image(buf)
+    private_image(buf, portable)
     audit_image(buf, portable)
     template_image(buf, portable)
     registry_image(buf)
@@ -227,7 +227,7 @@ fn restore_shared(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Erro
     }
     script.restore_store(r)?
     history.restore_image(r)?
-    restore_private(r)?
+    restore_private(r, portable)?
     restore_audit(r, portable)?
     restore_templates(r, portable)?
     restore_registry(r, portable)?

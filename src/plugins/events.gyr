@@ -9,6 +9,7 @@ use fmt
 use os.clock
 use permissions
 use players
+use presentation
 use queue
 use str
 use str.utf8
@@ -72,7 +73,11 @@ fn read_decision(i: usize, r: &mut ipc.Reader) -> Option<Decision> {
     if action != ipc.CONTINUE && action != ipc.LEAVE_QUEUE {
         let value = ipc.read(&RX[i], r)
         if value.len() == 0 || value.len() > 1024 || !utf8.valid(value) { return None }
-        result.value.extend(value)
+        if action == ipc.MESSAGE || action == ipc.DENY {
+            var text: [u8; >..] = []
+            if !presentation.scope_text(&LIVE[i % MAX].name, value, &mut text) || text.len() > 1024 { return None }
+            result.value.extend(&text)
+        } else { result.value.extend(value) }
     }
     if !ipc.done(&RX[i], r) { return None }
     Some(result)
@@ -141,6 +146,12 @@ fn complete(i: usize, k: usize, serial: u64) {
 }
 
 fn abandon(i: usize) {
+    if i != MAX && (BOXES[i].delayed != 0 || BOXES[i].active > CLOSE_BASE) {
+        for k in CLOSE_BASE..CLOSE_BASE + CLOSE_USED {
+            let q = &REQUESTS[k]
+            if q.owner == i && q.state != Status.Free && q.state != Status.Done { deliver(k, REJECT) }
+        }
+    }
     for k in first(i)..first(i) + BOXES[i].used {
         let q = &REQUESTS[k]
         if q.owner == i && q.state != Status.Free && q.state != Status.Done { deliver(k, REJECT) }
@@ -207,8 +218,7 @@ fn snapshot(f: &mut ipc.Frame, ctx: &Context, canonical: &[u8], id: u64, current
         ipc.bytes(f, &ctx.details.destination)
     } else {
         ipc.bytes(f, current)
-        let backend = if ctx.kind == ipc.ROUTE { config.route(ctx.listener, ctx.host).unwrap_or(config.NONE) } else { ctx.target }
-        ipc.bytes(f, server(backend))
+        if ctx.kind == ipc.ROUTE { ipc.bytes(f, config.route_label(ctx.listener, ctx.host)) } else if ctx.details.destination.len() > 0 { ipc.bytes(f, &ctx.details.destination) } else { ipc.bytes(f, server(ctx.target)) }
     }
     ipc.bytes(f, language)
     ipc.bytes(f, canonical)
@@ -267,7 +277,9 @@ fn answer(ctx: &Context, d: &Decision) -> Answer {
         }
         if d.action == ipc.QUEUE {
             let backend = match managed.destination(&d.value) { Some(j) => j, None => return FAILED }
-            if queue.enter(ctx.slot, backend) == 0 { a.text.extend("Could not join this queue.") }
+            if queue.enter(ctx.slot, backend, managed.requested_id(backend, &d.value)) == 0 {
+                a.text.extend("Could not join this queue.")
+            }
             return a
         }
     }

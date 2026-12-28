@@ -181,5 +181,6 @@ async fn poll(m: &mut lua.VM, rt: &mut Runtime) -> bool {
         }
         if PUBLISH_WAITER != 0 { event.wake_set(PUBLISH_WAITER); return true }
     }
-    sessions || bus.pending() || presentation.pending() || presentation.draw_pending() || plugins.extension_pending() || config.notices() || permission_work()
+    let requests = serve_server_request()
+    requests || sessions || bus.pending() || presentation.pending() || presentation.draw_pending() || plugins.extension_pending() || config.notices() || permission_work()
 }

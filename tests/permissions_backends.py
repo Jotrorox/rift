@@ -42,11 +42,14 @@ def configuration(node, lobby, games):
     node.env["RIFT_BACKEND_TOKEN"] = secrets.token_hex(24)
     node.env["RIFT_OPERATOR_TOKEN"] = secrets.token_hex(24)
     node.env["RIFT_OTHER_TOKEN"] = secrets.token_hex(24)
+    node.env["RIFT_WARM_TOKEN"] = secrets.token_hex(24)
     principals = """
       {name="server.lobby", token_env="RIFT_BACKEND_TOKEN", preset="backend",
        publish={"game.>"},
        subscribe={"game.>","_INBOX.server.lobby.>","rift.events.players","rift.events.servers"}},
       {name="server.games", token_env="RIFT_OTHER_TOKEN", publish={"rift.perms.command","rift.perms.context"}},
+      {name="warm", token_env="RIFT_WARM_TOKEN", publish={"rift.perms.revision","rift.perms.hello","rift.perms.groups.get"},
+       subscribe={"rift.perms.update","rift.perms.update.>"}},
       {name="automation", token_env="RIFT_OPERATOR_TOKEN", control=true, players=true, publish={"rift.perms.command","rift.perms.revision",
         "rift.perms.subject.get","rift.perms.groups.get","rift.perms.group.get","rift.perms.context","rift.control.*",
         "rift.perms.hello","rift.perms.apply","rift.perms.sync","rift.players.*",
@@ -56,7 +59,7 @@ def configuration(node, lobby, games):
     rules = """
       players = {record_ip=false},
       permissions = {
-        report_contexts = {"region", "tag"},
+        report_contexts = {"region", "tag", "rift:zone"},
         groups = {
           default = { permissions = { ["chat.read"] = true } },
           builder = {
@@ -66,6 +69,7 @@ def configuration(node, lobby, games):
               ["build.*"] = true,
               ["build.delete"] = false,
               ["world.edit"] = {value=true,contexts={world="spawn",server="lobby"}},
+              ["zone.named"] = {value=true,contexts={["rift:zone"]="north shore"}},
               ["zone.enter"] = {value=true,contexts={region="spawn",tag={"event","red"}}},
               ["rift.perms.check"] = true,
             },
@@ -124,9 +128,39 @@ async def permissions(node):
         write = {"line": f'user {ID} meta setprefix 100 "Hello Backup" server=other'}
         assert (await service(operator, COMMAND, write))["accepted"]
         assert "bus:automation" in node.command("perms log --limit 1")
+        await vault_decorations(node, operator)
         for cmd in ['export denied.json', '"IMPORT" denied.json']:
             assert not (await service(operator, COMMAND, {"line": cmd}))["accepted"]
         assert not (node.root / "denied.json").exists()
+
+
+async def vault_decorations(node, operator):
+    async def edit(line, accepted=True):
+        reply = await service(operator, COMMAND, {"line": line})
+        assert reply["accepted"] is accepted, (line, reply)
+        return reply["revision"]
+
+    async def own():
+        subject = await service(operator, SUBJECT, {"uuid": ID})
+        return {entry["p"]: entry["t"] for entry in subject["suffix"] if entry["rank"] == 0}
+
+    scope = "server=lobby world=arena"
+    await edit(f"user {ID} permission set rift.perms.user.meta.setsuffix true")
+    async with node.client("RIFT_BACKEND_TOKEN") as backend:
+        line = f"user {ID} meta setsuffix 100 forbidden --vault {scope}"
+        assert not (await service(backend, COMMAND, {"actor": ID, "line": line}))["accepted"]
+    await edit(f"user {ID} permission unset rift.perms.user.meta.setsuffix")
+    await edit(f"group builder meta setsuffix 2147483640 inherited {scope}")
+    line = f"user {ID} meta setsuffix 100 winner --vault {scope}"
+    revision = await edit(line)
+    assert await own() == {2147483647: "winner"}
+    assert await edit(line) == revision
+    await edit(f"user {ID} meta setsuffix 2147483647 manual {scope}")
+    await edit(line, accepted=False)
+    await edit(f"user {ID} meta removesuffix 100 --vault {scope}")
+    assert await own() == {2147483647: "manual"}
+    await edit(f"user {ID} meta removesuffix 2147483647 {scope}")
+    await edit(f"group builder meta removesuffix 2147483640 {scope}")
 
 
 def in_zone(node):
@@ -142,7 +176,7 @@ async def contexts(node, source):
         assert not hidden["listed"] and hidden["visible_to"] == "staff.see"
         for value in [None, "spawn", [], {"tag": []}, {"region": 4}, {"tag": ["a", 3]},
                       {"gamemode": "creative"}, {"Server": "lobby"}, {"tag": "red", "extra": "denied"},
-                      {"tag": "a" * 189}, {"tag": [str(i) for i in range(17)]}]:
+                      {"tag": "a" * 257}, {"tag": [str(i) for i in range(257)]}]:
             await service(client, CONTEXT, dict(REPORT, contexts=value), ok=False)
         for ttl in [-1, 0, 499, 15001, "500", None]:
             await service(client, CONTEXT, dict(REPORT, ttl_ms=ttl), ok=False)
@@ -150,8 +184,23 @@ async def contexts(node, source):
         for actor in ["Builder", str(uuid4()), None]:
             await service(client, CONTEXT, dict(REPORT, uuid=actor), ok=False)
         assert in_zone(node), "bad reports must leave the previous report intact"
-        assert await service(client, CONTEXT, dict(REPORT, contexts={}))
-        assert not in_zone(node)
+        # Two small reports share a page. Grow one through both size
+        # classes and into a dedicated row without changing its neighbor.
+        with closing(Player(node.game, "Neighbor", 774)) as adjacent:
+            assert adjacent.where() == "lobby"
+            other = {"uuid": str(offline("Neighbor")), "contexts": {"region": "next"}}
+            assert await service(client, CONTEXT, other)
+            medium = {"region": "Spawn", "tag": ["event", "red", "x" * 256]}
+            full = {"rift:zone": "North Shore", "region": "Spawn",
+                    "tag": [*medium["tag"], *[str(i) for i in range(251)]]}
+            for values in (medium, full, medium, REPORT["contexts"], full):
+                assert await service(client, CONTEXT, dict(REPORT, contexts=values))
+                assert in_zone(node), "the built-in server must fit alongside a full report"
+                assert "region=next" in node.command("perms user Neighbor info")
+            assert node.command("perms check Builder zone.named").endswith(" = true")
+            assert await service(client, CONTEXT, dict(REPORT, contexts={}))
+            assert not in_zone(node)
+            assert "region=next" in node.command("perms user Neighbor info")
         assert await service(client, CONTEXT, dict(REPORT, ttl_ms=500))
         assert in_zone(node)
         await asyncio.sleep(.60)
@@ -160,10 +209,10 @@ async def contexts(node, source):
         assert row["listed"] and row["visible_to"] is None
         assert await service(client, CONTEXT, REPORT)
         # Reload must revoke reports and preserve rejected policy updates atomically.
-        node.config.write_text(source.replace('{"region", "tag"}', '{"gamemode"}'))
+        node.config.write_text(source.replace('{"region", "tag", "rift:zone"}', '{"gamemode"}'))
         node.command("reload", ok=False)
         assert in_zone(node)
-        node.config.write_text(source.replace('{"region", "tag"}', '{}'))
+        node.config.write_text(source.replace('{"region", "tag", "rift:zone"}', '{}'))
         node.command("reload")
         assert not in_zone(node)
         await service(client, CONTEXT, REPORT, ok=False)
@@ -172,6 +221,31 @@ async def contexts(node, source):
         assert not in_zone(node), "old reports must not revive"
         assert await service(client, CONTEXT, REPORT)
         assert in_zone(node)
+
+
+async def prelogin(node, cmd):
+    """Only a stamped login push can satisfy a client with no subject.get grant."""
+    env = dict(os.environ, RIFT_BUS_ADDRESS=f"{HOST}:{node.bus}", RIFT_BUS_SERVER_NAME="localhost",
+               RIFT_BUS_CERT=str(node.root / "ca.pem"), RIFT_BUS_TOKEN=node.env["RIFT_WARM_TOKEN"],
+               RIFT_SERVER_NAME="lobby")
+    env.pop("RIFT_BUS_ADDRESSES", None)
+    process = await asyncio.create_subprocess_exec(*cmd, "--prelogin", ID, cwd=node.root, env=env,
+                                                   stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    try:
+        while (line := await asyncio.wait_for(process.stdout.readline(), 25)).strip() != b"LISTENING":
+            assert line, node.log.read_text()
+        with closing(Player(node.game, "Builder", 774)) as player:
+            assert player.where() == "lobby"
+            # Give a separate QUIC connection time to deliver the publication before the join callback.
+            await asyncio.sleep(.4)
+            process.stdin.write(b"\n")
+            await process.stdin.drain()
+            assert await asyncio.wait_for(process.wait(), 20) == 0, node.log.read_text()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    print("Passed pre-login snapshot reuse without a subject fetch grant.")
 
 
 async def probe(node, source, cmd, java):
@@ -501,7 +575,7 @@ async def run(args):
             source = configuration(node, lobby, games)
             for keys in ['{"Server"}', '{"group"}', '{"world"}', '{"dimension"}', '{"gameMode"}',
                          '{"region","REGION"}', '{"not a key"}', '{"region",false}']:
-                node.check(source.replace('{"region", "tag"}', keys), False)
+                node.check(source.replace('{"region", "tag", "rift:zone"}', keys), False)
             node.start(source)
             slots = node.command("cluster members")["slots"]
             assert slots == CLUSTER_MEMBERS, slots
@@ -514,6 +588,7 @@ async def run(args):
                 version = (ROOT / "VERSION").read_text().strip()
                 jars = [java_output("client") / "libs" / f"rift-client-{version}-all.jar",
                         java_output("paper") / "libs" / f"RiftPerms-{version}.jar"]
+                await prelogin(node, java_command(jars[0], "InteropProbe"))
                 for jar in jars:
                     await probe(node, source, java_command(jar, "InteropProbe"), True)
                     print(f"Passed Java networking, permissions and reconnect with {jar.name}.")
@@ -523,6 +598,7 @@ async def run(args):
             if args.sdk:
                 exe = "backend.exe" if os.name == "nt" else "backend"
                 backend = (args.sdk / "examples" / exe).resolve(strict=True)
+                await prelogin(node, [str(backend)])
                 await probe(node, source, [str(backend)], False)
                 print("Passed Rust bus, edits, events, disk recovery and reconnect.")
                 await c_client(node, args.sdk)

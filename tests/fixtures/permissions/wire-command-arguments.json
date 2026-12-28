@@ -1,0 +1,9 @@
+{
+  "kind": "wire",
+  "name": "command-arguments",
+  "type": "command_args_request",
+  "json": {
+    "actor": "0123456789abcdef0123456789abcdef",
+    "args": ["check", "Builder", "build.place", "rift:zone=north shore"]
+  }
+}

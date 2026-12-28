@@ -38,10 +38,12 @@ function renderPage(status) {
     const name = element("strong", server.display || server.name);
     if (server.version) name.append(element("small", "Minecraft " + server.version));
     if (server.address) name.append(element("small", server.address));
-    const health = !server.healthy ? "Unhealthy" : !server.available ? "Paused" : "Available";
+    const unknown = status.health_checks_enabled === false || server.healthy == null;
+    const health = unknown ? (status.exposure === "operator" && status.health_checks_enabled === false ? "Checks disabled" : "Unknown")
+      : !server.healthy ? "Unhealthy" : !server.available ? "Paused" : "Available";
     const count = server.players.toLocaleString() + (server.players === 1 ? " player" : " players");
     row.append(name, element("span", count, "muted"),
-      element("span", health, server.available && server.healthy ? "pill" : "pill attention"));
+      element("span", health, unknown ? "pill idle" : server.available && server.healthy ? "pill" : "pill attention"));
     return row;
   }));
   byId("listener-list").replaceChildren(...(status.listeners || []).map(listener => {
@@ -80,6 +82,7 @@ async function update() {
     if (!response.ok) throw Error();
     const status = await response.json();
     const available = status.backends_available;
+    const unmonitored = status.health_checks_enabled === false;
     let health = "Online";
     let detail = "The network is accepting players.";
     if (status.draining || status.maintenance) {
@@ -91,6 +94,12 @@ async function update() {
     } else if (!status.ready) {
       health = status.players_online >= status.max_players ? "Network full" : "Logins paused";
       detail = "The network cannot accept new players right now.";
+    } else if (unmonitored) {
+      health = "Proxy running";
+      detail = "Server health is unknown because checks are disabled.";
+    } else if (status.backends?.some(b => b.healthy == null)) {
+      health = "Proxy running";
+      detail = "Some servers have no health result yet.";
     } else if (available < status.backends_total) {
       health = "Partially available";
       detail = "Some destinations are unavailable.";
@@ -98,7 +107,8 @@ async function update() {
     byId("health").textContent = health;
     byId("detail").textContent = detail;
     byId("players").textContent = status.players_online.toLocaleString();
-    byId("available").textContent = available + " / " + status.backends_total;
+    byId("availability-label").textContent = unmonitored ? "Server health" : "Available servers";
+    byId("available").textContent = unmonitored ? "Unmonitored" : available + " / " + status.backends_total;
     byId("uptime").textContent = duration(status.uptime_seconds);
     renderPage(status);
     byId("checked").textContent = "Updated " + new Date().toLocaleTimeString();

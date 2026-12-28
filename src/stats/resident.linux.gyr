@@ -1,0 +1,20 @@
+use os.file
+use str
+
+// procfs reports a file size of zero. Stop at VmRSS instead of reading
+// the whole task status, which may contain a very long CPU affinity mask.
+fn resident_memory() -> Option<u64> {
+    var fd = match file.open("/proc/self/status") { Ok(f) => f, Err(_) => return None }
+    var data: [u8; 8192] = [0; 8192]
+    let n = file.read(&mut fd, &mut data).unwrap_or(0)
+    let _ = file.close(fd)
+    var lines = str.split(&data[0..n], 10)
+    while let Some(line) = lines.next() {
+        var fields = str.fields(line)
+        if !str.eq(fields.next().unwrap_or(""), "VmRSS:") { continue }
+        let kb = match str.parse_u64(fields.next().unwrap_or("")) { Some(v) => v, None => return None }
+        if !str.eq(fields.next().unwrap_or(""), "kB") || fields.next().is_some() || kb > 18014398509481983 { return None }
+        return Some(kb * 1024)
+    }
+    None
+}

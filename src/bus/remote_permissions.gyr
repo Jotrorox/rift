@@ -69,7 +69,7 @@ pub fn confirm_actor(peer: usize, slot: usize, data: &[u8]) -> Result<bool, byte
 const PROOF_MARK: usize = 0x80000000
 
 pub fn actor_reply(peer: usize, ticket: &[u8], data: &[u8]) -> bool {
-    data.len() <= 385 && cluster.serving_peer(peer) && stream_response(PROOF_MARK + peer, ticket, data)
+    data.len() <= permissions.MAX_CONTEXT + 1 && cluster.serving_peer(peer) && stream_response(PROOF_MARK + peer, ticket, data)
 }
 
 fn issue_check(index: usize, row: &Online, report: bool, data: &[u8]) -> bool {

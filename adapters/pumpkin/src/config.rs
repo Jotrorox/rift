@@ -176,11 +176,11 @@ impl Config {
             let key = key.to_ascii_lowercase();
             if ContextSet::of(&key, "value").is_err()
                 || RESERVED.contains(&key.as_str())
-                || report_contexts.len() == 32
+                || report_contexts.len() == 64
                 || !report_contexts.insert(key)
             {
                 return Err(invalid(
-                    "report_contexts must list up to 32 distinct custom keys",
+                    "report_contexts must list up to 64 distinct custom keys",
                 ));
             }
         }

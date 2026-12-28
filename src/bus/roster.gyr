@@ -84,7 +84,10 @@ fn listing(p: &Online) -> Listing {
         return view
     }
     if !permissions.visible("", "", &p.name, &p.backend) {
-        return Listing { public: false, rule: permissions.meta(&p.name, "rift.visible-to", &p.backend) }
+        var view = PRIVATE
+        let rule = permissions.meta(&p.name, "rift.visible-to", &p.backend)
+        if rule.len() <= 256 { view.rule.extend(&rule) }
+        return view
     }
     Listing { public: true, rule: [] }
 }
@@ -161,14 +164,12 @@ pub fn player_count(filter: PlayerScope) -> usize {
 }
 
 fn known(req: json.Value, keys: &[&[u8]]) -> bool {
-    var items = req.iter()
-    while let Some(item) = items.next() {
-        let key = item.key().as_str().unwrap_or("")
-        var allowed = false
-        for k in keys { if str.eq(k, key) { allowed = true; break } }
-        if !allowed { return false }
-    }
-    true
+    // Count each permitted key once. Duplicate fields, including another
+    // spelling with a JSON escape, must never select a second operation.
+    if req.len() > keys.len() { return false }
+    var count: usize = 0
+    for k in keys { if req.has(k) { count += 1 } }
+    count == req.len()
 }
 
 // Offsets count rows after filtering. Never split a JSON value at the
@@ -261,6 +262,12 @@ fn player_list(subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
 }
 
 fn status(req: json.Value, out: &mut [u8; >..]) -> bool {
+    status_page(req, out, LIVE.payload, true)
+}
+
+// Restricted components can see backend capacity and total population
+// without gaining access to the player directory through servers.control.
+fn status_page(req: json.Value, out: &mut [u8; >..], payload: usize, directory: bool) -> bool {
     if !known(req, &["offset", "limit", "backend_offset", "backend_limit", "server"]) { return false }
     let filter = match server_filter(req) { Some(i) => i, None => return false }
     var backends = match page(req, "backend_offset", "backend_limit") { Some(v) => v, None => return false }
@@ -269,12 +276,17 @@ fn status(req: json.Value, out: &mut [u8; >..]) -> bool {
         players.count(config.NONE) + cluster.count(), config.backend_count(), control.MAINTENANCE, control.DRAINING, config.REVISION)
     // Reserve room for the reply envelope, paging fields and one actual
     // connection. A long server report can use all other available space.
-    if LIVE.payload < out.len() + 140 { return false }
-    let budget = LIVE.payload - 116
+    if payload < out.len() + 140 { return false }
+    let budget = payload - 116
     var probe = connections
     probe.limit = 1
     var first: [u8; >..] = []
-    roster(&mut first, &mut probe, filter, "", budget)
+    if directory {
+        roster(&mut first, &mut probe, filter, "", budget)
+    } else {
+        if req.has("offset") || req.has("limit") { return false }
+        first.extend("null")
+    }
     if first.len() + 17 + out.len() > budget || probe.more && probe.count == 0 { return false }
     let server_budget = budget - first.len() - 15
     server_rows(out, &mut backends, filter, server_budget)

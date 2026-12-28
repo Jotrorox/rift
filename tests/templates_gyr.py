@@ -386,6 +386,21 @@ def catalog(m):
                       "sha1": hashlib.sha1(m.catalog["/release"]).hexdigest()}]}
 
 
+def check_version_limits(binary, root):
+    with mirror() as m:
+        settings = f"templates={{test={{software={{type='purpur',origin='{m.url}'}}}}}}"
+        p = make_proxy(binary, root, settings)
+        endpoint = "/api/software/purpur/versions?template=test"
+        with p.running():
+            for bad_data in (b"bad json", {"versions": ["snapshot", "1.20-rc1", "3.", 900]}):
+                m.catalog["/v2/purpur"] = bad_data
+                p.request(endpoint=endpoint, success=False)
+            releases = [f"1.{i}" for i in range(1, 251)]
+            m.catalog["/v2/purpur"] = {"versions": releases + releases[::-1]}
+            assert p.request(endpoint=endpoint)["versions"] == releases[::-1][:200]
+            assert m.calls == {"/v2/purpur": 3}
+
+
 def check_catalogs(binary, root):
     with mirror() as m:
         catalog(m)
@@ -402,6 +417,22 @@ def check_catalogs(binary, root):
         p.env["RIFT_FORWARDING_SECRET"] = 'a forwarding key with "quotes" and \\'
         p.check()
         with p.running():
+            for kind in builds:
+                path = f"/api/software/{kind}/versions?template={kind}"
+                versions = p.request(endpoint=path)
+                expected = ["1.21.10"]
+                if kind in {"paper", "folia", "purpur"}:
+                    expected.append("1.21.9")
+                if kind in {"paper", "folia"}:
+                    expected.append("1.20.21")
+                assert versions == {"type": kind, "versions": expected}, versions
+                calls = m.calls.copy()
+                assert p.request(endpoint=path) == versions and m.calls == calls
+            assert m.calls["/artifact"] == 0
+            assert p.request(endpoint="/api/software/url/versions") == {"type": "url", "versions": []}
+            p.request(endpoint="/api/software/paper/versions?template=vanilla", success=False)
+            p.request(endpoint="/api/software/paper/versions?origin=http://127.0.0.1", success=False)
+            p.request(endpoint="/api/software/unknown/versions", success=False)
             for kind in builds:
                 p.request("download " + kind)
             for kind, build in builds.items():
@@ -554,6 +585,7 @@ def main():
         (check_config, "offline validation and path isolation"),
         (check_git, "Git staging, layers, pinned revisions, interrupted swaps and failed refresh"),
         (check_cache, "coalesced downloads, chunked redirects, verified reuse and cache repair"),
+        (check_version_limits, "catalog retries, duplicate releases and bounded numeric release ordering"),
         (check_catalogs, "Paper, Folia, Purpur, vanilla and Fabric resolution and forwarding defaults"),
         (check_failures, "HTTP limits, invalid digests, TLS validation and download cancellation"),
         (check_lua, "Lua runtime sync and download"),

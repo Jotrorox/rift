@@ -6,8 +6,12 @@ use encoding.url
 use str
 use str.utf8
 
+// Keep the verified name, port and TLS policy of each endpoint together.
+// Bracketed IPv6 and per-host ports are parsed before percent decoding.
+const MAX_ENDPOINTS: usize = 64
+struct Endpoint { host: [u8; ..255], port: u16, secure: bool }
 struct Login {
-    host: [u8; ..255], port: u16, secure: bool,
+    endpoints: [Endpoint; ..MAX_ENDPOINTS], read_write: bool,
     user: [u8; ..1024], password: [u8; ..1024], db: [u8; ..1024],
 }
 
@@ -29,33 +33,113 @@ fn valid_host(host: &[u8]) -> bool {
     true
 }
 
+fn nonzero_port(value: &[u8]) -> Option<u16> {
+    if value.len() == 0 { return None }
+    for c in value { if !str.is_digit(c) { return None } }
+    let n = match str.parse_u32(value) { Some(v) => v, None => return None }
+    if n == 0 || n > 65535 { None } else { Some(n as u16) }
+}
+
+fn server(raw: &[u8], default_port: u16, explicit_port: bool) -> Option<Endpoint> {
+    if raw.len() == 0 { return None }
+    var name = raw
+    var port = default_port
+    if raw[0] == b'[' {
+        let end = match str.find(raw, b']') { Some(v) => v, None => return None }
+        name = &raw[1..end]
+        if str.find(name, b':').is_none() { return None }
+        if end + 1 < raw.len() {
+            if explicit_port || raw[end + 1] != b':' { return None }
+            port = match nonzero_port(&raw[end + 2..raw.len()]) { Some(v) => v, None => return None }
+        }
+    } else if let Some((host, digits)) = str.split_once(raw, b':') {
+        if explicit_port { return None }
+        name = host
+        port = match nonzero_port(digits) { Some(v) => v, None => return None }
+    }
+    let host = match decoded(name) { Some(v) => v, None => return None }
+    if host.len() == 0 || host.len() > 255 || (host[0] != b'/' && !valid_host(&host)) { return None }
+    var target = Endpoint { host: [], port: port, secure: true }
+    target.host.extend(&host)
+    Some(target)
+}
+
+// libpq accepts a comma-separated authority or percent-encoded host and
+// port lists in the query. A single query port applies to every host.
+fn endpoints(login: &mut Login, raw: &[u8], ports: &[u8], pg: bool) -> bool {
+    let repeated = str.find(ports, b',').is_some()
+    var listed = str.split(ports, b',')
+    var names = str.split(raw, b',')
+    while let Some(name) = names.next() {
+        if login.endpoints.len() == MAX_ENDPOINTS || (!pg && login.endpoints.len() != 0) { return false }
+        let p = if repeated { listed.next().unwrap_or("") } else { ports }
+        var port: u16 = if pg { 5432 } else { 3306 }
+        if ports.len() != 0 { port = nonzero_port(p).unwrap_or(0) }
+        if port == 0 { return false }
+        let target = match server(name, port, ports.len() != 0) { Some(t) => t, None => return false }
+        login.endpoints.push(target)
+    }
+    login.endpoints.len() != 0 && (!repeated || listed.next().is_none())
+}
+
 fn endpoint(start: &Start) -> Option<Login> {
     let settings = &start.settings
-    let u = match url.parse(&start.url) { Ok(v) => v, Err(_) => return None }
-    if !u.has_authority || u.has_fragment || !valid_host(u.host) || u.host[0] == b'*' ||
-        u.path.len() < 2 || u.path[0] != b'/' || str.find(&u.path[1..u.path.len()], b'/').is_some() { return None }
     let pg = settings.backend == Backend.Postgres
+    let (scheme, rest) = match str.split_once(&start.url, b':') { Some(v) => v, None => return None }
     if pg {
-        if !str.eq(u.scheme, "postgres") && !str.eq(u.scheme, "postgresql") { return None }
-    } else if !str.eq(u.scheme, "mariadb") && !str.eq(u.scheme, "mysql") { return None }
-    let port: u16 = if u.port.len() == 0 { if pg { 5432 } else { 3306 } } else { url.port_number(&u).unwrap_or(0) }
-    if port == 0 { return None }
-    let (a, b) = str.split_once(u.userinfo, b':').unwrap_or((u.userinfo, ""))
+        if !str.eq(scheme, "postgres") && !str.eq(scheme, "postgresql") { return None }
+    } else if !str.eq(scheme, "mariadb") && !str.eq(scheme, "mysql") { return None }
+    if !str.starts_with(rest, "//") || str.find(rest, b'#').is_some() { return None }
+    for c in rest { if c <= 32 || c == 127 { return None } }
+    let (authority, path) = match str.split_once(&rest[2..rest.len()], b'/') { Some(v) => v, None => return None }
+    let (auth, hosts) = match str.split_once(authority, b'@') { Some(v) => v, None => return None }
+    if str.find(hosts, b'@').is_some() || str.find(authority, b'?').is_some() { return None }
+    let (a, b) = str.split_once(auth, b':').unwrap_or((auth, ""))
     let user = match decoded(a) { Some(v) => v, None => return None }
     let password = match decoded(b) { Some(v) => v, None => return None }
-    var db = match decoded(&u.path[1..u.path.len()]) { Some(v) => v, None => return None }
+    let (database, query) = str.split_once(path, b'?').unwrap_or((path, ""))
+    if str.find(database, b'/').is_some() { return None }
+    var db = match decoded(database) { Some(v) => v, None => return None }
     if user.len() == 0 || db.len() == 0 { return None }
     if !pg && settings.schema.len() != 0 { db = settings.schema }
-    var secure = true
-    if u.has_query {
-        if (pg && str.eq(u.query, "sslmode=disable")) || (!pg && str.eq(u.query, "require_ssl=false")) {
-            secure = false
-        } else if pg {
-            if !str.eq(u.query, "sslmode=verify-full") && !str.eq(u.query, "sslmode=require") { return None }
-        } else if !str.eq(u.query, "require_ssl=true") { return None }
+    var login = Login { endpoints: [], read_write: false, user: user, password: password, db: db }
+    var secure: Option<bool> = None
+    var host = hosts
+    var ports: &[u8] = ""
+    var seen_host = false
+    var seen_target = false
+    if path[path.len() - 1] == b'?' && query.len() == 0 { return None }
+    if query.len() > 0 {
+        var parameters = str.split(query, b'&')
+        while let Some(param) = parameters.next() {
+            let (key, value) = match str.split_once(param, b'=') { Some(v) => v, None => return None }
+            if value.len() == 0 { return None }
+            if pg && str.eq(key, "target_session_attrs") && !seen_target {
+                seen_target = true
+                if str.eq(value, "read-write") { login.read_write = true } else if !str.eq(value, "any") { return None }
+            } else if pg && str.eq(key, "sslmode") && secure.is_none() {
+                if str.eq(value, "disable") { secure = Some(false) } else if str.eq(value, "verify-full") || str.eq(value, "require") { secure = Some(true) } else { return None }
+            } else if !pg && str.eq(key, "require_ssl") && secure.is_none() {
+                if str.eq(value, "true") { secure = Some(true) } else if str.eq(value, "false") { secure = Some(false) } else { return None }
+            } else if pg && str.eq(key, "host") && hosts.len() == 0 && !seen_host {
+                host = value
+                seen_host = true
+            } else if pg && str.eq(key, "port") && ports.len() == 0 {
+                ports = value
+            } else if !pg && str.eq(key, "socket") && !seen_host {
+                if hosts.len() != 0 && !str.eq_ignore_case(hosts, "localhost") { return None }
+                host = value
+                seen_host = true
+            } else { return None }
+        }
     }
-    if !secure && settings.ca.len() > 0 { return None }
-    var login = Login { host: [], port: port, secure: secure, user: user, password: password, db: db }
-    login.host.extend(u.host)
+    if !endpoints(&mut login, host, ports, pg) { return None }
+    for i in 0..login.endpoints.len() {
+        let target = &mut login.endpoints[i]
+        let unix = target.host[0] == b'/'
+        if unix && secure == Some(true) || !pg && seen_host && !unix { return None }
+        target.secure = !unix && secure.unwrap_or(true)
+        if !target.secure && settings.ca.len() > 0 { return None }
+    }
     Some(login)
 }

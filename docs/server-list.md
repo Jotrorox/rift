@@ -47,7 +47,7 @@ All fields are optional. An empty table enables the local defaults.
 | `max_players` | `limits.max_players` | Displayed capacity. Admission still follows the configured limits |
 | `sample` | Omitted | Up to 16 lines in the count tooltip, in order |
 | `favicon` | Omitted | Path to a 64×64 PNG up to 16 KiB, relative to the config file, or a `data:image/png;base64,` URL |
-| `hosts` | Empty | Up to 128 host-specific overrides |
+| `hosts` | Empty | Up to 256 host-specific overrides |
 
 For a matching hostname, each omitted field inherits from the main entry.
 An empty `sample` list clears the inherited lines. Rift ignores case and a
@@ -178,4 +178,4 @@ end)
 ```
 
 The three-argument form `rift.players.tab_list(player, header, footer)`
-sets both lines. The proxy can hold 512 simultaneous overrides.
+sets both lines. Each connected player can have an independent override.

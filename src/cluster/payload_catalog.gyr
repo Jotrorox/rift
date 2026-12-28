@@ -1,0 +1,151 @@
+// RBL2 keeps the Raft frame small. Its header contains the metadata image
+// size and total reference count followed by the hashes of directory pages.
+// Each page holds up to 16,384 fixed-size records. The last records point
+// to the metadata image itself. The rest are application payload blocks.
+use bytes
+use crypto.sha256
+use raft
+
+const PAGED: [u8] = "RBL2"
+const PAGE_ENTRIES: usize = 16384
+const PAGE_BYTES: usize = PAGE_ENTRIES * REFERENCE
+const MAX_REFERENCES: usize = (IMAGE_BLOCKS - 1) * PAGE_ENTRIES
+const CATALOG_HEADER: usize = 12
+
+fn paged_manifest(data: &[u8]) -> bool {
+    data.len() >= 4 && equal_bytes(&data[0..4], &PAGED)
+}
+
+fn page_count(count: usize) -> usize { (count + PAGE_ENTRIES - 1) / PAGE_ENTRIES }
+fn metadata_count(size: usize) -> usize { (size + BLOCK - 1) / BLOCK }
+
+fn valid_catalog(data: &[u8], size: usize) -> bool {
+    if data.len() < CATALOG_HEADER { return false }
+    let count = bytes.get_u32be(data, 8) as usize
+    count > metadata_count(size) && count <= MAX_REFERENCES && data.len() == CATALOG_HEADER + page_count(count) * 32
+}
+
+fn page_reference(data: &[u8], page: usize) -> [u8; REFERENCE] {
+    let count = bytes.get_u32be(data, 8) as usize
+    let at = CATALOG_HEADER + page * 32
+    block_reference((count - page * PAGE_ENTRIES).min(PAGE_ENTRIES) * REFERENCE, &data[at..at + 32])
+}
+
+fn append_metadata(root: &[u8], part: &[u8], refs: &mut [u8; >..]) -> bool {
+    let hash = sha256.digest_of(part)
+    if !save_payload(root, part, &hash) { return false }
+    refs.extend(&block_reference(part.len(), &hash))
+    true
+}
+
+fn publish_catalog(root: &[u8], size: usize, refs: &[u8], node: &mut raft.Node, index: u64) -> bool {
+    let count = refs.len() / REFERENCE
+    if size == 0 || size > MAX_IMAGE || refs.len() % REFERENCE != 0 ||
+        count <= metadata_count(size) || count > MAX_REFERENCES { return false }
+    var head: [u8; 8] = [0; 8]
+    bytes.set_u32be(&mut head, 0, size as u32)
+    bytes.set_u32be(&mut head, 4, count as u32)
+    var descriptor: [u8; >..] = []
+    descriptor.extend(&PAGED)
+    descriptor.extend(&head)
+    for i in 0..page_count(count) {
+        if !record_block(root, &refs[i * PAGE_BYTES..((i + 1) * PAGE_BYTES).min(refs.len())], &mut descriptor) { return false }
+    }
+    sync_directory(root) && raft.compact(node, index, &descriptor).is_ok()
+}
+
+fn load_catalog(root: &[u8], data: &[u8], refs: &mut [u8; >..]) -> bool {
+    if image_size(data) == 0 || !paged_manifest(data) { return false }
+    let count = bytes.get_u32be(data, 8) as usize
+    for i in 0..page_count(count) {
+        if !load_payload(root, &page_reference(data, i), refs) { return false }
+    }
+    refs.len() == count * REFERENCE
+}
+
+fn load_paged_snapshot(root: &[u8], data: &[u8], image: &mut [u8; >..]) -> bool {
+    var refs: [u8; >..] = []
+    if !load_catalog(root, data, &mut refs) { return false }
+    let size = image_size(data)
+    if !image.try_reserve(size) { return false }
+    let start = refs.len() - metadata_count(size) * REFERENCE
+    for i in 0..metadata_count(size) {
+        let at = start + i * REFERENCE
+        let reference = &refs[at..at + REFERENCE]
+        if reference_size(reference) != (size - i * BLOCK).min(BLOCK) || !load_payload(root, reference, image) { return false }
+    }
+    let transferred = VERIFIED_CATALOG && equal_bytes(&RECEIVING_IMAGE, &sha256.digest_of(data))
+    VERIFIED_CATALOG = false
+    image.len() == size && restore_application(image, &refs[0..start], transferred)
+}
+
+fn payload_valid(root: &[u8], reference: &[u8]) -> bool {
+    let n = reference_size(reference)
+    if n == 0 { return false }
+    let hash = &reference[4..REFERENCE]
+    verified_block(&block_path(root, hash), n, hash, &[])
+}
+
+fn verify_catalog(root: &[u8], data: &[u8], expected: &[u8]) -> bool {
+    var refs: [u8; >..] = []
+    if !load_catalog(root, data, &mut refs) || expected.len() != 0 && !equal_bytes(&refs, expected) { return false }
+    let size = image_size(data)
+    let meta = refs.len() / REFERENCE - metadata_count(size)
+    for i in 0..refs.len() / REFERENCE {
+        let at = i * REFERENCE
+        let key = &refs[at..at + REFERENCE]
+        if i >= meta && reference_size(key) != (size - (i - meta) * BLOCK).min(BLOCK) { return false }
+        if i != 0 && equal_bytes(&refs[at - REFERENCE..at], key) { continue }
+        if !payload_valid(root, key) { return false }
+    }
+    true
+}
+
+// Offline preflight has the store lock, but no initialized application.
+// Check every file reachable from the manifest without applying the log.
+fn valid_snapshot_blocks(root: &[u8], data: &[u8]) -> bool {
+    if !external_image(data) { return true }
+    let size = image_size(data)
+    if size == 0 { return false }
+    if paged_manifest(data) { return verify_catalog(root, data, &[]) }
+    for i in 0..metadata_count(size) {
+        let key = match transfer_reference(data, size, i) { Some(k) => k, None => return false }
+        if !payload_valid(root, &key) { return false }
+    }
+    true
+}
+
+// The disk pages are immutable. Resolve one record at a time and retain
+// only the last authenticated page across RPCs. The same cache suffices
+// for all peers because no task yields while borrowing it.
+static var PAGE_KEY: [u8; REFERENCE] = [0; REFERENCE]
+static var PAGE_DATA: [u8; ..PAGE_BYTES] = []
+
+fn transfer_reference(data: &[u8], size: usize, index: usize) -> Option<[u8; REFERENCE]> {
+    if !paged_manifest(data) {
+        if index >= metadata_count(size) { return None }
+        let at = 8 + 32 * index
+        return Some(block_reference((size - index * BLOCK).min(BLOCK), &data[at..at + 32]))
+    }
+    let count = bytes.get_u32be(data, 8) as usize
+    let pages = page_count(count)
+    if index < pages { return Some(page_reference(data, index)) }
+    let entry = index - pages
+    if entry >= count { return None }
+    let key = page_reference(data, entry / PAGE_ENTRIES)
+    if !equal_bytes(&key, &PAGE_KEY) {
+        var part: [u8; >..] = []
+        if !load_payload(&LIVE.store, &key, &mut part) { return None }
+        PAGE_DATA.clear()
+        PAGE_DATA.extend(&part)
+        PAGE_KEY = key
+    }
+    let at = entry % PAGE_ENTRIES * REFERENCE
+    var record: [u8; REFERENCE] = [0; REFERENCE]
+    for i in 0..REFERENCE { record[i] = PAGE_DATA[at + i] }
+    let n = reference_size(&record)
+    if n == 0 { return None }
+    let meta = count - metadata_count(size)
+    if entry >= meta && n != (size - (entry - meta) * BLOCK).min(BLOCK) { return None }
+    Some(record)
+}

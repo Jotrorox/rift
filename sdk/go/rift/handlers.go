@@ -64,7 +64,7 @@ func OnInit(f func(configJSON string) (Registration, error)) { onInit = f }
 // OnReload receives the full new config_json on the running instance when
 // hot_reload is true. Validate the settings before changing state. Returning
 // an error rejects the configuration. Without a handler, reloads fail with
-// ErrNoReload.
+// ErrNoReload. Background workers keep their startup settings until restart.
 func OnReload(f func(configJSON string) error) { onReload = f }
 
 // OnShutdown sets the handler called before the instance is dropped.
@@ -101,7 +101,8 @@ func OnCommand(f func(Context) Decision) {
 }
 
 // OnSuggest sets the handler for commands registered with SuggestDynamic.
-// Return up to 32 suggestions, optionally with player text tooltips.
+// Return up to 1024 suggestions, optionally with player text tooltips.
+// Rift sends the first 100 distinct prefix matches.
 func OnSuggest(f func(Context) []Suggestion) {
 	onSuggest = f
 	handled[HookSuggest] = true

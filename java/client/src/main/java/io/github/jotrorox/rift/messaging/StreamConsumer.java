@@ -20,7 +20,7 @@ public interface StreamConsumer {
     /**
      * Fetch the records that are available now, without waiting for new ones.
      *
-     * @param limit 1 to 64
+     * @param limit 1 to 256
      * @return up to {@code limit} records in sequence order, empty when none is available
      */
     CompletableFuture<List<Delivery>> fetch(int limit);

@@ -1,5 +1,6 @@
 // Backend inventory and advertised defaults are advisory. They never add a
 // grant to a subject or change the resolver's answer for an undefined node.
+use cluster
 use config
 use encoding.json
 use fmt
@@ -63,7 +64,9 @@ pub fn hello(name: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
     b.revision = rev
     b.hello_at = now()
     fmt.push(out, "{{\"revision\":{},\"protocol\":1,\"now\":{},\"resync\":{},\"limits\":", revision(), b.hello_at, RESYNC)
-    write_limits(&STATES[LIVE].limits, out)
+    let s = current()
+    let limits = if s.replicated && !cluster.expanded_permissions() { legacy_limits(s.limits) } else { s.limits }
+    write_limits(&limits, out)
     out.extend(",\"external_contexts\":")
     write_names(&STATES[LIVE].report_contexts, out)
     out.push(b'}')
@@ -168,7 +171,7 @@ pub fn register(name: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
         let k = candidate_slot(&entry.node)
         if SLOTS[k] != 0 { return false }
         CANDIDATES.push(entry)
-        SLOTS[k] = CANDIDATES.len() as u16
+        SLOTS[k] = CANDIDATES.len() as u32
     }
     var remove: [bool; MAX_REGISTERED] = [false; MAX_REGISTERED]
     var owned: usize = 0
@@ -270,7 +273,7 @@ pub fn typed_groups(req: json.Value, out: &mut [u8; >..]) -> bool {
         out.extend("{\"name\":")
         quote(out, &g.name)
         fmt.push(out, ",\"weight\":{}", g.weight)
-        if g.display.len() > 0 { out.extend(",\"display_name\":"); quote(out, &g.display) }
+        if g.display.size > 0 { out.extend(",\"display_name\":"); quote(out, &blob_text(g.display)) }
         out.extend(",\"nodes\":[")
         var cursor = first(i)
         var added = false

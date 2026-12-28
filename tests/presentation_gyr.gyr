@@ -1,6 +1,8 @@
 // End-to-end socket coverage lives in tests/presentation_gyr.py.
 use encoding.json
 use lua
+use fmt
+use translate
 use players
 use presentation
 use presentation.catalog
@@ -165,7 +167,8 @@ fn presentation_locale_fallback_keeps_arguments_literal() {
     assert(parts.at(0).get("bold").as_bool().unwrap())
     assert(parts.at(0).get("color").eq("red"))
     assert(parts.at(0).get("text").eq("Hallo, "))
-    assert(parts.at(1).get("text").eq("<dark_green>Bob!"))
+    assert(parts.at(1).get("text").eq("<dark_green>Bob"))
+    assert(parts.at(2).get("text").eq("!"))
     output.clear()
     assert(presentation.convert("json:{\"message\":\"hello\",\"args\":{\"who\":\"\\u003cred>Bob\"}}", "de", 205, &mut output))
     assert(presentation_equal(&output, "Hallo, <red>Bob!"))
@@ -199,7 +202,9 @@ fn presentation_bindings_construct_text_and_report_absent_players() {
         }
     }
     let v = lua.result_value(&mut m, 0).unwrap()
-    assert(presentation_equal(lua.value_bytes(&m, v).unwrap(), "mini:<gold>\\<admin>"))
+    var literal: [u8; >..] = []
+    assert(presentation.convert(lua.value_bytes(&m, v).unwrap(), "", 206, &mut literal))
+    assert(presentation_equal(&literal, "§6<admin>"))
     assert(!presentation.pending())
 }
 
@@ -235,9 +240,8 @@ fn presentation_menus_are_transactional_and_track_component_owner() {
     let versions: [i32; 14] = [335, 393, 404, 477, 573, 735, 756, 762, 765, 766, 768, 772, 775, 777]
     for n in versions {
         players.SLOTS[slot].protocol = n
-        assert(presentation.menu(&mut m, slot, "{\"id\":\"test\",\"type\":\"hopper\",\"layout\":[\"# \\u2665 #\"],\"keys\":{\"#\":{\"item\":\"stone\"},\"♥\":{\"item\":\"red_wool\",\"id\":\"go\",\"name\":{\"mini\":\"<gold>go\"},\"glint\":true,\"model\":10,\"lore\":[\"hello\"]}}}"))
+        assert(presentation.menu(&mut m, slot, "{\"id\":\"test\",\"type\":\"hopper\",\"layout\":[\"# \\u2665 #\"],\"keys\":{\"#\":{\"item\":\"stone\"},\"♥\":{\"item\":\"red_wool\",\"id\":\"go\",\"name\":{\"mini\":\"<gold>go\"},\"glint\":true,\"model\":10,\"lore\":[\"hello\"]}}}", 3))
         assert(!presentation.menu(&mut m, slot, "{\"id\":\"test\",\"slots\":[{\"item\":\"stone\",\"slot\":-1}]}"))
-        presentation.set_owner(slot, 3)
         assert(!presentation.update_menu(&mut m, slot, "other", "{\"title\":\"new\"}"))
         assert(!presentation.update_menu(&mut m, slot, "test", "{\"slots\":[{\"item\":\"stone\",\"slot\":12}]}"))
         assert(presentation.update_menu(&mut m, slot, "test", "{\"slots\":[{\"item\":\"player_head\",\"head\":{\"player\":\"Player\"},\"slots\":[1,3]}]}"))
@@ -330,5 +334,77 @@ fn presentation_client_component_formats() {
             assert(extra.at(3).path("hover_event.uuid").eq("entity-uuid"))
             assert(extra.at(4).path("hover_event.count").as_i32().unwrap() == 2)
         }
+    }
+}
+
+#[test]
+fn presentation_rich_arguments_and_plugin_styles() {
+    assert(presentation_config("return {text={messages={['connection.kicked']='Left <server> <reason>'}}}"))
+    var out: [u8; >..<] = []
+    let key = "connection.kicked\x00server\x00lobby\x00@reason\x00{\"text\":\"Closed\",\"color\":\"gold\"}"
+    assert(presentation.try_put_message(&mut out, key, 764, false, "de"))
+    var r = wire.reader()
+    let (a, b) = wire.string(&out, &mut r, 1024)
+    var nodes: [json.Node; 128] = [json.NODE; 128]
+    let text = json.parse(&out[a..b], &mut nodes).unwrap()
+    assert(text.get("extra").at(3).get("color").eq("gold"))
+    let before = out.len()
+    assert(!presentation.try_put_message(&mut out, "unknown", 764, false, ""))
+    assert(before == out.len())
+    out.clear()
+    assert(presentation.convert("json:{\"mini\":\"<team>Hi</team> <player>\",\"args\":{\"team\":{\"style\":\"<red><bold>\"},\"player\":{\"text\":\"Steve\",\"color\":\"gold\"}}}", "", 206, &mut out))
+    assert(presentation_equal(&out, "§c§lHi§r §6Steve"))
+    out.clear()
+    assert(presentation.convert("json:{\"mini\":\"<badge>!\",\"args\":{\"badge\":{\"message\":\"connection.kicked\",\"args\":{\"server\":{\"legacy\":\"&6Lobby\"},\"reason\":{\"mini\":\"<red><who>\",\"args\":{\"who\":\"<admin>\"}}}}}}", "de", 205, &mut out))
+    assert(presentation_equal(&out, "Left Lobby <admin>!"))
+    out.clear()
+    assert(!presentation.convert("json:{\"mini\":\"<x>text\",\"args\":{\"x\":{\"style\":\"<red>injected\"}}}", "", 204, &mut out))
+    assert(!presentation_config("return {text={messages={['queue.absent']='<invalid>Misspelled'}}}"))
+    assert(!presentation_config("return {text={languages={de_DE={},['de-de']={}}}}"))
+}
+
+#[test]
+fn presentation_item_substitutes_use_protocol_registries() {
+    let bed = catalog.item_id(777, "straw_bed").unwrap()
+    let (mapped, _) = translate.menu_item(776, bed).unwrap()
+    assert(mapped == catalog.item_id(776, "yellow_bed").unwrap())
+    let (legacy, damage) = translate.menu_item(340, bed).unwrap()
+    let (yellow, data) = catalog.legacy_item("yellow_bed").unwrap()
+    assert(legacy == yellow && damage == data)
+    let (disc, _) = translate.menu_item(766, catalog.item_id(777, "music_disc_creator").unwrap()).unwrap()
+    assert(disc != catalog.item_id(766, "barrier").unwrap())
+}
+
+#[test]
+fn presentation_display_storage_is_per_viewer() {
+    var m = lua.create()
+    var limits = lua.DEFAULT_LIMITS
+    limits.objects = 65536
+    limits.entries = 262144
+    limits.string_bytes = 8388608
+    lua.init(&mut m, &limits).unwrap()
+    assert(presentation_config("return {}"))
+    var live: [usize; ..513] = []
+    for i in 0..513 {
+        var key: [u8; 16] = [0; 16]
+        key[0] = (i >> 8) as u8
+        key[1] = i as u8
+        var name: [u8; ..16] = []
+        name.extend(fmt.text(n = 16, "Display{}", i).bytes())
+        let slot = players.reserve(name, key).unwrap()
+        players.joined(slot, 0)
+        players.SLOTS[slot].protocol = 771
+        live.push(slot)
+        assert(presentation.menu(&mut m, slot, "{\"id\":\"one\",\"type\":\"hopper\"}"))
+        assert(presentation.tab_list(slot, "Hello", "Footer"))
+        for j in 0..4 {
+            let bar = fmt.text(n = 16, "round{}", j)
+            assert(presentation.boss_bar(&mut m, slot, bar.bytes(), "{\"text\":\"test\"}"))
+        }
+    }
+    for slot in live {
+        assert(presentation.owns_screen(slot))
+        presentation.leave(slot)
+        players.release(slot)
     }
 }

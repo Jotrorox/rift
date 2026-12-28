@@ -35,6 +35,7 @@ managed_servers = {
     survival = {
         directory = "servers/survival",
         command = { "java", "-Xmx2G", "-jar", "paper.jar", "nogui" },
+        inherit_env = { "PATH", "JAVA_HOME", "LOBBY_REGION" },
         env = { GAME_PORT = "{port}", INSTANCE = "{name}" },
         idle_timeout_ms = 300000,
         start_timeout_ms = 90000,
@@ -62,11 +63,15 @@ Paths in configuration are relative to the Lua file unless absolute. The child r
 | `restart_retries` | `3` | Retry budget after a failed launch, timeout or unexpected exit, from 0 to 100 |
 | `restart_delay_ms` | `5000` | Time between retry attempts |
 | `env` | `{}` | Up to 112 explicitly supplied string or integer values |
-| `inherit_env` | `true` | Pass the small set of host variables listed below |
+| `inherit_env` | `true` | Use the default host variables, a list of names, or `false` for none |
 
 Other timeouts and delays are integer milliseconds up to one day. Only the idle timeout may be zero.
 
-Rift clears the child environment. With `inherit_env` enabled, it copies `PATH`, `HOME`, `LANG`, `JAVA_HOME`, `TMPDIR`, `SystemRoot`, `TEMP` and `USERPROFILE` when present. A variable used for a proxy credential stays excluded from this list through later reloads. It sets `RIFT_SERVER_NAME`, `RIFT_SERVER_PORT` and `RIFT_SERVER_GROUP` and applies `env`. Proxy credentials such as `RIFT_ADMIN_TOKEN` stay out of this default environment. Treat commands, templates and plugins as trusted code. They run under the account that starts Rift.
+Rift starts with an empty child environment. By default it copies `PATH`, `HOME`, `LANG`, `JAVA_HOME`, `TMPDIR`, `SystemRoot`, `TEMP` and `USERPROFILE` when present. A list replaces those defaults for a named server or service group. The example above copies just three variables from the host that runs the game. Missing variables are skipped. Both `inherit_env = false` and `inherit_env = {}` disable inheritance.
+
+Use a dense list of up to 128 distinct names. Names may contain ASCII letters, digits and underscores, must start with a letter or underscore and may be up to 256 bytes. The names count toward the 16 KiB configuration limit. The process launcher accepts up to 128 environment entries and 64 KiB in total, including the inherited values and variables Rift adds.
+
+Explicit `env` values override inherited values. Rift supplies `RIFT_SERVER_NAME`, `RIFT_SERVER_PORT` and `RIFT_SERVER_GROUP` itself. It rejects lists containing a Rift credential name, including a custom `token_env`. Credential names stay protected for the lifetime of the proxy, even after a reload switches names. Treat commands, templates and plugins as trusted code. They run under the account that starts Rift.
 
 Concurrent joins share a single startup. Each pending login holds a reservation until it connects or fails. If the client disconnects during startup, Rift releases its name and seat so it can reconnect while the server is still booting. Both pending and connected players prevent idle shutdown and operator removal.
 
@@ -158,7 +163,9 @@ service_groups = {
 },
 ```
 
-Here the four reserved slots are `arena`, `arena-2`, `arena-3` and `arena-4`. Their first occupants take those names. Routing to `arena` chooses an available member. A transfer to a numbered name such as `arena-5` targets that specific game, including when it occupies the first slot. Use `group stop arena` for the whole group and `stop NAME` for the current occupant listed by `servers`.
+Here the four reserved slots are `arena`, `arena-2`, `arena-3` and `arena-4`. Routing to `arena` chooses an available member. The original game on the first port keeps the process name and directory `arena`. Its individual destination is `arena-1`. The `servers` response includes each game's `destination`, `slot` and `instance_id`.
+
+Use `/server arena-1` or `transfer Alex arena-1` to select the first game. `drain arena-1 on` leaves its siblings available, while `drain arena on` drains the pool. Numbered destinations also work in routes, initial-server lists, hubs, fallbacks and queues. A direct transfer to `arena-1` stops working when that registration is removed. Use the replacement's own destination, such as `arena-5`. As with other slots, configured per-member queue limits apply to later occupants of the endpoint. Use `group stop arena` for the whole group and `stop NAME` for one game.
 
 A slot can change occupants. Each registration has its own `name` and numeric `instance_id` within the group. A restart or committed move preserves both. Removal retires them, including when a scaler removes an idle member. The next occupant of slot `arena-2` in this four-slot group can be `arena-6` on the same port. Its directory, automatic login and backup catalog use the new name. An old `stop arena-2` cannot stop `arena-6`. Use `backups arena-2` to inspect retained local snapshots of the previous game.
 
@@ -166,13 +173,15 @@ Each slot advances its own sequence by the number of slots. Different hosts can 
 
 Use the group's `version` and [translation rules](translation.md#choosing-which-clients-to-translate) to select client protocols for every member. For example, `version = "1.21.11", translation = "newer"` allows that release and newer clients. A reload applies changed rules to new arrivals. Players already in a world keep their negotiated protocols.
 
-The port range is inclusive. The default group directory is `servers/{name}`. A custom directory must contain `{name}`. Rift reserves the complete range at configuration time, or only the configured `max_instances` when scaling. Static backends and all reserved group slots together can occupy 512 slots. Generated names must stay within 32 bytes and be unique.
+The port range is inclusive. The default group directory is `servers/{name}`. A custom directory must contain `{name}`. Rift reserves the range when reading the configuration. Static backends and reserved group ports share a 512-slot table. When the ranges exceed the table, Rift reserves each requested maximum and at least one endpoint per host, then shares the remaining slots evenly among groups that can grow. Keep backend names and endpoints distinct, including the reserved first-member alias.
+
+Change `scaling.max_instances` and run `reload` to raise or lower the ceiling within the reserved range. The group summary shows both `max_instances` and `reserved_ports`. A higher ceiling lets demand or `create arena` allocate more games. It does not change the minimum. To shrink the group, remove surplus registrations first. Stopped games and pending removals still count. A change below the registered count fails and leaves the old configuration in effect. The remaining games keep their ports and names even if only higher-numbered slots remain occupied.
 
 - Use `instances` for a manually managed group. It defaults to one registered member and may be zero. Use `create` and `remove` to change membership. Without a template, Rift creates the directory and launches the supplied command.
 - Use `scaling` instead of `instances` for automatic membership. The minimum defaults to one and may be zero. A zero-minimum group with `start_on_connect` can wake for its first player.
 - The default `least_players` policy chooses the least occupied available instance. `fill` prefers the busiest member with room. Both count pending connections and skip manually stopped or draining members.
 - `capacity_per_instance` is required for scaling. The proxy uses it for admission unless you set an explicit queue capacity. The scaler targets 80 percent occupancy by default, rounded up to whole places. For 20 places at 80 percent, 17 reservations call for two instances.
-- `queue_threshold` defaults to one and accepts up to 8,355,840 for a shared queue. Once that many players are waiting, their queue also counts towards demand. The scaler adds `spare_instances` to the required count and clamps the result between the minimum and maximum. It changes one member per cooldown, default 5000 ms, and retires only an idle member. A paused group stops scaling.
+- `queue_threshold` defaults to one and accepts up to 16,711,425 for a shared queue. Once that many players are waiting, their queue also counts towards demand. The scaler adds `spare_instances` to the required count and clamps the result between the minimum and maximum. It changes one member per cooldown, default 5000 ms, and retires only an idle member. A paused group stops scaling.
 
 ### Recover from a failed game
 
@@ -185,6 +194,8 @@ If replacements keep failing, the delay between retirement and the next automati
 ## Registration storage
 
 A host with a local service group writes a snapshot beside its configuration by default. For `rift.lua` the file is `rift.lua.managed.json`. Set `managed_state = "state/instances.json"` at the configuration root to choose another path or configure an [instance database](database.md) instead. Use a separate store for each host. Rift holds an exclusive lock beside a file snapshot and saves each intended change atomically before acting.
+
+Rift reads older version 2 snapshots that used the scaling maximum to number replacements. It retains existing names, directories and port assignments. A distributed group upgrading without durable Raft storage uses a separate range of large instance numbers for new allocations because an offline host's last generation is unavailable.
 
 The snapshot records membership, the most recent identifier of each slot, group pauses, development mode, disabled members, host scheduling and pending disposable removals. At startup Rift restores the registrations and can finish interrupted removals. Standalone named servers start from configuration.
 
@@ -217,7 +228,7 @@ Changes are asynchronous. Inspect `servers` or `groups` for completion, process 
 
 Development mode freezes automatic creation and removal, including scale-up on demand. Existing players stay connected. New arrivals need `rift.group.arena.dev` for any member of `arena`, including direct joins, fallbacks and transfers. An authorized `/server DESTINATION PLAYER` can override this gate. Operators can still create members, remove empty members and start or stop games manually. The mode is independent of the group pause. Starting a paused group leaves its development setting in place.
 
-Rift merges standard output and error into `rift-server.log` in each configured directory, rotates at 32 MiB and retains one previous generation. `logs` returns the last 16 KiB of the current file. A console line can contain up to 511 bytes. Limit access to the console and logs since a server or plugin can print sensitive data.
+Rift merges standard output and error into `rift-server.log` in each configured directory, rotates at 32 MiB and retains one previous generation. [The logs command](admin.md#follow-a-managed-server-log) returns the latest 64 KiB of the current file or a page starting at a byte cursor. A console line can contain up to 4,096 UTF-8 bytes without control characters. Limit access to the console and logs since a server or plugin can print sensitive data.
 
 When metrics are enabled, `rift_managed_running` and `rift_managed_reservations` are per-backend gauges. `rift_managed_starting` and `rift_managed_failed` count registered instances in those states.
 

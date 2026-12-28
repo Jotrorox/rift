@@ -68,6 +68,7 @@ struct Certificate {
     key_len: usize,
 }
 struct Settings {
+    records: Destination,
     services: [Service; 3],
     accounts: [Account; ..MAX_OPERATORS],
     cert: Certificate,
@@ -75,6 +76,7 @@ struct Settings {
 }
 
 const EMPTY: Settings = Settings {
+    records: AUTOMATIC,
     services: [Service { addr: None, ui: false, metrics: false, api: true }; 3],
     accounts: [],
     temporary: false, on_http: false,
@@ -294,11 +296,12 @@ fn settings(m: &mut lua.VM, t: HostValue, i: usize) -> Result<bool, lua.Error> {
     }
     if !str.eq(lua.value_type(m, t)?, "table") { return Ok(invalid("admin, web and status must be tables or false")) }
     let known = match i {
-        ADMIN => fields(m, t, &["enabled", "listen", "token_env", "permissions"])?,
-        WEB => fields(m, t, &["enabled", "listen", "token_env", "permissions", "operators", "tls", "ui", "api"])?,
+        ADMIN => fields(m, t, &["enabled", "listen", "token_env", "permissions", "records_directory"])?,
+        WEB => fields(m, t, &["enabled", "listen", "token_env", "permissions", "operators", "tls", "ui", "api", "records_directory"])?,
         _ => fields(m, t, &["enabled", "listen", "ui", "metrics", "exposure", "backends", "cors"])?,
     }
     if !known { return Ok(false) }
+    if i != STATUS && !record_settings(m, t)? { return Ok(false) }
     let enabled = match flag(lua.get_field(m, t, "enabled")?, true) {
         Some(v) => v,
         None => return Ok(invalid("enabled must be a boolean")),
@@ -350,6 +353,14 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     for i in 0..3 {
         let v = lua.get_field(m, t, SERVICES[i])?
         if !settings(m, v, i)? { return Ok(false) }
+    }
+    if RUNNING {
+        if NEXT.services[WEB].addr.is_none() && NEXT.services[ADMIN].addr.is_none() && !explicit(&NEXT.records) {
+            NEXT.records = LIVE.records
+        }
+        if !same_directory(&LIVE.records, &NEXT.records) {
+            return Ok(invalid("changing records_directory requires a restart"))
+        }
     }
     capture_records(m, t)
     prepare_preflight(m, t)?

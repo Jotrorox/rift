@@ -157,10 +157,15 @@ async fn enqueue(q: Question, player: usize, target: usize, line: &[u8]) -> Answ
 pub async fn ask(q: Question) -> Answer { await enqueue(q, config.NONE, config.NONE, "") }
 
 // Complete admission before letting any initial-server hook select a world.
-pub async fn login(player: usize, backend: usize) -> Answer {
-    let a = await hook(Ask.Login, player, backend, "")
+pub async fn login(player: usize, backend: usize, generation: u64 = 0) -> Answer {
+    var details = plugins.NO_DETAILS
+    if backend < config.NBACKENDS && config.FIRST_NAMES[backend].len() > 0 {
+        if generation == 0 { details.destination = config.BACKENDS[backend].name }
+        if generation == 1 { details.destination = config.FIRST_NAMES[backend] }
+    }
+    let a = await hook(Ask.Login, player, backend, "", details)
     if a.failed || a.handled { return a }
-    await hook(Ask.Initial, player, backend, "")
+    await hook(Ask.Initial, player, backend, "", details)
 }
 
 pub async fn disconnected(q: Question) {

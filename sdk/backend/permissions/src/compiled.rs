@@ -48,7 +48,7 @@ use std::{
 };
 
 /// Default cap on all entries of a compiled subject.
-pub const MAX_ENTRIES: usize = 4096;
+pub const MAX_ENTRIES: usize = 65_536;
 
 /// What an [`Entry`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

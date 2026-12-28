@@ -180,14 +180,14 @@ fn clear(q: &mut Queue) {
 
 struct Interest { id: u64, served: u64, local: bool }
 const NO_INTEREST: Interest = Interest { id: 0, served: 0, local: false }
-struct Subscription { interest: Interest, messages: Queue, script: bool, dynamic: bool, slow: bool, next: u32 }
-const NO_SUB: Subscription = Subscription { interest: NO_INTEREST, messages: NO_QUEUE, script: false, dynamic: false, slow: false, next: 0 }
+struct Subscription { interest: Interest, messages: Queue, script: bool, slow: bool, next: u32 }
+const NO_SUB: Subscription = Subscription { interest: NO_INTEREST, messages: NO_QUEUE, script: false, slow: false, next: 0 }
 static var SUBS: [Subscription; SUBSCRIPTIONS] = [NO_SUB; SUBSCRIPTIONS]
 static var USED: usize = 0
 static var SUBSCRIBED: usize = 0
 static var SUB_ID: u64 = 0
 static var VACANT_SUB: u32 = 0
-static var SCRIPTS_IN_USE: [usize; ..SCRIPTS * 2] = []
+static var SCRIPTS_IN_USE: [usize; ..SCRIPT_SLOTS] = []
 pub static var REVISION: u64 = 0
 
 // Subject and queue text can dominate the slot size. Keep it in a
@@ -221,7 +221,7 @@ fn filter_at(i: usize) -> Filter {
 
 fn subscribe(filter: &Filter, script: bool, owner: u32) -> Option<usize> {
     if SUBSCRIBED >= LIVE.subscriptions_max ||
-        script && SCRIPTS_IN_USE.len() == SCRIPTS * 2 { return None }
+        script && SCRIPTS_IN_USE.len() == SCRIPT_SLOTS { return None }
     var filters = take_patterns()
     let value = pattern(&filter.subject, &filter.queue)
     let i = if VACANT_SUB == 0 {
@@ -259,7 +259,10 @@ fn unsubscribe(i: usize) {
     clear(&mut SUBS[i].messages)
     if !SUBS[i].interest.local { REVISION += 1 }
     if SUBS[i].script {
-        for j in 0..SCRIPTS_IN_USE.len() {
+        // Script generations are removed from the tail.
+        var j = SCRIPTS_IN_USE.len()
+        while j > 0 {
+            j -= 1
             if SCRIPTS_IN_USE[j] != i { continue }
             for k in j + 1..SCRIPTS_IN_USE.len() { SCRIPTS_IN_USE[k - 1] = SCRIPTS_IN_USE[k] }
             let _ = SCRIPTS_IN_USE.pop()

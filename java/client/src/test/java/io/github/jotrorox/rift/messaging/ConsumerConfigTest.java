@@ -28,7 +28,7 @@ class ConsumerConfigTest {
         assertThrows(IllegalArgumentException.class,
                 () -> ConsumerConfig.builder("a").ackWait(Duration.ofNanos(1_500_000)).build());
         assertThrows(IllegalArgumentException.class, () -> ConsumerConfig.builder("a").maxAckPending(0).build());
-        assertThrows(IllegalArgumentException.class, () -> ConsumerConfig.builder("a").maxAckPending(65).build());
-        ConsumerConfig.builder("a").ackWait(Duration.ofHours(1)).maxAckPending(64).build();
+        assertThrows(IllegalArgumentException.class, () -> ConsumerConfig.builder("a").maxAckPending(65_537).build());
+        ConsumerConfig.builder("a").ackWait(Duration.ofHours(1)).maxAckPending(65_536).build();
     }
 }

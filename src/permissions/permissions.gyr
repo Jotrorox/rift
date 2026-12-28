@@ -7,7 +7,7 @@ use players
 use str
 
 fn current() -> &State {
-    if STATES[LIVE].groups.len() == 0 { fresh(&mut STATES[LIVE]) }
+    if STATES[LIVE].groups.len() == 0 { fresh(&mut STATES[LIVE], STORE_POOL + LIVE) }
     &STATES[LIVE]
 }
 
@@ -111,7 +111,7 @@ fn service_group(server: &[u8]) -> [u8; ..32] {
 }
 
 fn server_context(server: &[u8]) -> Option<Context> {
-    var ctx = GLOBAL
+    var ctx = builder(ACTIVE_POOL)
     if server.len() != 0 && !add_context(&mut ctx, "server", server) { return None }
     let service = service_group(server)
     if service.len() != 0 && !add_context(&mut ctx, "group", &service) { return None }
@@ -136,7 +136,7 @@ pub fn in_group(player: &[u8], name: &[u8], server: &[u8]) -> bool {
     compile_subject(s, query_user(s, player), now()) && member(s, name, &active)
 }
 
-pub fn meta(player: &[u8], key: &[u8], server: &[u8]) -> [u8; ..256] {
+pub fn meta(player: &[u8], key: &[u8], server: &[u8]) -> [u8; ..1024] {
     if !ready() { return [] }
     let active = match player_context(player, server) { Some(ctx) => ctx, None => return [] }
     let s = current()

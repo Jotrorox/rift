@@ -3,6 +3,7 @@
 // next event while both banks and their before/after effects are available.
 // Each independently compressed frame can be read in either direction.
 use bytes
+use cluster
 use database
 use encoding.flate
 use str
@@ -68,7 +69,10 @@ fn pack_archive(cursor: &mut AuditCursor, revision: u64, rows: &[u8], out: &mut 
     if rows.len() == 0 { return true }
     if rows.len() > FRAME_LIMIT || revision <= cursor.revision { return false }
     var compressed: [u8; >..] = []
-    let _ = flate.gzip_compress(&mut PACKER, rows, &mut compressed, flate.LEVEL_DEFAULT)
+    // Applying a Raft entry packs its complete audit before the next
+    // heartbeat. Bound the compressor's search on large batch imports.
+    let level: u8 = if rows.len() >= 512 * 1024 && cluster.expanded_permissions() { 1 } else { flate.LEVEL_DEFAULT }
+    let _ = flate.gzip_compress(&mut PACKER, rows, &mut compressed, level)
     let size = compressed.len() + FRAME_MIN
     if compressed.len() == 0 || size > FRAME_LIMIT { return false }
     var header: [u8; FRAME_HEADER] = [0; FRAME_HEADER]

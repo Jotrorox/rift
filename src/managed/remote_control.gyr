@@ -33,6 +33,13 @@ fn possible(i: usize) -> bool {
     REMOTE[i].op.outcome != OperationOutcome.Queued && REMOTE[i].op.outcome != OperationOutcome.Sent
 }
 
+fn remote_commitment(i: usize) -> bool {
+    if !delegated(i) { return false }
+    let d = &REMOTE[i]
+    d.active || total_demand(i).reservations != 0 || d.op.code == OP_CREATE &&
+        (d.op.outcome == OperationOutcome.Queued || d.op.outcome == OperationOutcome.Sent)
+}
+
 fn queue_operation(i: usize, code: u8) {
     OP_SEQUENCE += 1
     REMOTE[i].op = Operation { code: code, outcome: OperationOutcome.Queued, sequence: OP_SEQUENCE, serial: instance_id(i) }
@@ -136,7 +143,7 @@ fn remote_action(i: usize, verb: &[u8], out: &mut [u8; >..]) -> bool {
 }
 
 fn placement_error(g: Group, host: &[u8], out: &mut [u8; >..]) -> bool {
-    var seen: [bool; config.CLUSTER_MEMBERS] = [false; config.CLUSTER_MEMBERS]
+    var seen: [bool; config.SERVICE_ROUTES + 1] = [false; config.SERVICE_ROUTES + 1]
     out.extend("No free instance.")
     for i in g.first..g.first + g.slots {
         let route = REMOTE[i].route
@@ -194,7 +201,7 @@ fn group_on(g: Group, action: &[u8], host: &[u8], out: &mut [u8; >..]) -> bool {
         "active" => OP_ACTIVE,
         _ => return reject(out, "Use group start|stop NAME [PEER]."),
     }
-    var targets: [usize; config.CLUSTER_MEMBERS] = [config.NONE; config.CLUSTER_MEMBERS]
+    var targets: [usize; config.SERVICE_ROUTES + 1] = [config.NONE; config.SERVICE_ROUTES + 1]
     var count: usize = 0
     for j in g.first..g.first + g.slots {
         if host.len() > 0 && !config.equal(host, &LIVE[j].place.owner) { continue }
@@ -217,7 +224,7 @@ fn group_on(g: Group, action: &[u8], host: &[u8], out: &mut [u8; >..]) -> bool {
 // receipt here without needing permission to inspect the whole cluster.
 fn group_hosts(g: Group, out: &mut [u8; >..]) {
     out.extend("\"hosts\":[")
-    var seen: [bool; config.CLUSTER_MEMBERS] = [false; config.CLUSTER_MEMBERS]
+    var seen: [bool; config.SERVICE_ROUTES + 1] = [false; config.SERVICE_ROUTES + 1]
     var comma = false
     for i in g.first..g.first + g.slots {
         let peer = REMOTE[i].route

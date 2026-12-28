@@ -12,30 +12,31 @@ use os.clock
 use os.dir
 use os.file
 use os.sys
+use os.temp
 use str
 use str.utf8
 
 const KEEP: usize = 64
 const AUDIT_LIMIT: u64 = 1048576
 const AUDIT_TAIL: usize = 65536
-struct Revision { id: [u8; 64], time: u64, bytes: u64 }
+struct Revision { id: [u8; 64], time: u64, bytes: u64, slot: usize }
 static var HISTORY: [Revision; ..KEEP] = []
-static var STORE: [u8; ..1050] = []
+static var STORE: [u8; ..RECORD_DIR] = []
 static var SAVING: bool = false
 // The host can replace the file without having successfully loaded it.
 // Only the deployment that became active belongs in the editor and history.
 static var ACTIVE_SOURCE: [u8; ..MAX_SOURCE] = []
 static var PREPARED_REVISION: Option<Revision> = None
 
-fn location(name: &[u8]) -> [u8; ..1150] {
-    var p: [u8; ..1150] = []
+fn location(name: &[u8]) -> [u8; ..RECORD_PATH] {
+    var p: [u8; ..RECORD_PATH] = []
     p.extend(&STORE)
     p.push(b'/')
     p.extend(name)
     p
 }
 
-fn source_path(id: &[u8]) -> [u8; ..1150] {
+fn source_path(id: &[u8]) -> [u8; ..RECORD_PATH] {
     var p = location(id)
     p.extend(".lua")
     p
@@ -66,7 +67,7 @@ fn retain(rev: Revision, prune: bool) {
     if pos == KEEP { return }
     if HISTORY.len() == KEEP {
         let evicted = HISTORY.pop().unwrap()
-        if prune && file.remove(&source_path(&evicted.id)).is_err() {
+        if prune && !VOLATILE && file.remove(&source_path(&evicted.id)).is_err() {
             logger.warn("cannot prune an archived configuration")
         }
     }
@@ -80,6 +81,8 @@ fn retain(rev: Revision, prune: bool) {
 }
 
 fn init_records(path: &[u8]) -> bool {
+    if has_records() { return true }
+    if memory_records() { VOLATILE = true; return true }
     if open_records(path) { return true }
     STORE.clear()
     HISTORY.clear()
@@ -88,13 +91,24 @@ fn init_records(path: &[u8]) -> bool {
 
 fn open_records(path: &[u8]) -> bool {
     if path.len() == 0 || path.len() > 1024 { return false }
-    STORE = []
-    STORE.extend(path)
-    STORE.extend(".records")
-    if !file.exists(&STORE) && dir.create(&STORE).is_err() { return false }
-    if file.is_link(&STORE) || !file.is_dir(&STORE) || file.chmod(&STORE, 0x1C0).is_err() { return false }
-    if file.is_link(&location("audit.jsonl")) || file.is_link(&location("audit.previous.jsonl")) { return false }
-    var folder = match dir.open(&STORE) { Ok(d) => d, Err(_) => return false }
+    STORE = record_directory(path)
+    if file.is_link(&STORE) { return false }
+    if !file.exists(&STORE) {
+        if let Err(e) = dir.create(&STORE) { return unavailable(e.code) }
+        if let Err(e) = file.chmod(&STORE, 0x1C0) { return unavailable(e.code) }
+    }
+    if !file.is_dir(&STORE) { return false }
+    for name in ["audit.jsonl", "audit.previous.jsonl"] {
+        let target = location(name)
+        if file.is_link(&target) || file.exists(&target) && !file.is_file(&target) { return false }
+    }
+    var probe: [u8; >..] = []
+    let f = match temp.create_file_in(&STORE, ".rift-records-", &mut probe) {
+        Ok(f) => f,
+        Err(e) => return unavailable(e.code),
+    }
+    if file.close(f).is_err() || file.remove(&probe).is_err() { return false }
+    var folder = match dir.open(&STORE) { Ok(d) => d, Err(e) => return unavailable(e.code) }
     HISTORY = []
     var name: [u8; 256] = [0; 256]
     var ok = true
@@ -110,7 +124,7 @@ fn open_records(path: &[u8]) -> bool {
         if !hex.is_valid(&id) { continue }
         if let Ok(info) = file.lstat(&source_path(&id)) {
             if info.kind == file.Kind.File && info.size <= MAX_SOURCE as u64 {
-                retain(Revision { id: id, time: info.mtime, bytes: info.size }, false)
+                retain(Revision { id: id, time: info.mtime, bytes: info.size, slot: 0 }, false)
             }
         }
     }
@@ -140,6 +154,12 @@ fn read_source(path: &[u8], out: &mut [u8; >..]) -> bool {
 fn read_revision(id: &[u8], out: &mut [u8; >..]) -> bool {
     if cluster.distributed() {
         if let Some(data) = cluster.archived_source(id) { out.extend(data); return true }
+    }
+    if VOLATILE {
+        for h in HISTORY {
+            if str.eq(&h.id, id) { out.extend(&SOURCES[h.slot]); return true }
+        }
+        return false
     }
     read_source(&source_path(id), out) && hkdf.ct_eq(&hash(out), id)
 }
@@ -189,7 +209,8 @@ fn history_json(out: &mut [u8; >..]) {
         out.extend(line.bytes())
     }
     if cluster.distributed() { cluster.archived_json(out, comma) }
-    out.extend("]}")
+    out.extend("],\"durable\":")
+    if cluster.distributed() || !VOLATILE && STORE.len() != 0 { out.extend("true}") } else { out.extend("false}") }
 }
 
 // Includes session IDs, dashed UUIDs and the proxy's dotted backend names.
@@ -208,7 +229,8 @@ fn record(who: &[u8], operation: &[u8], target: &[u8], status: u16) -> bool {
     let text = fmt.text(n = 256, "{{\"time\":{},\"actor\":\"{}\",\"action\":\"{}\",\"target\":\"{}\",\"status\":{}}}\n",
         clock.realtime_ns() / 1000000000, who, operation, audit_target(target), status)
     let sent = cluster.enqueue_audit(text.bytes())
-    if STORE.len() == 0 && !init_records(&config.PATH) { return false }
+    if !init_records(&config.PATH) { return false }
+    if VOLATILE { remember_audit(text.bytes()); return sent }
     let path = location("audit.jsonl")
     if file.is_link(&path) { return false }
     if let Ok(info) = file.lstat(&path) {
@@ -263,6 +285,11 @@ fn audit_json(out: &mut [u8; >..], actor: &[u8] = "") -> u16 {
         out.push(b'}')
         return 200
     }
+    if VOLATILE {
+        var recent: [u8; >..] = []
+        for i in 0..USED { recent.push(RECENT[(HEAD + i) % AUDIT_TAIL]) }
+        return audit_lines(out, actor, &recent)
+    }
     let path = location("audit.jsonl")
     if !file.exists(&path) { audit_start(out, actor); out.extend("[]}"); return 200 }
     let info = match file.lstat(&path) { Ok(s) => s, Err(_) => return error(out, 503, "Cannot read the audit log.") }
@@ -274,11 +301,15 @@ fn audit_json(out: &mut [u8; >..], actor: &[u8] = "") -> u16 {
     let read = file.read_exact_at(&f, &mut buf[0..n], size - n as u64)
     let _ = file.close(f)
     if read.is_err() { return error(out, 503, "Cannot read the audit log.") }
+    audit_lines(out, actor, &buf[0..n])
+}
+
+fn audit_lines(out: &mut [u8; >..], actor: &[u8], buf: &[u8]) -> u16 {
     audit_start(out, actor)
     out.push(b'[')
     var start: usize = 0
     var first = true
-    for i in 0..n {
+    for i in 0..buf.len() {
         if buf[i] != b'\n' { continue }
         let line = &buf[start..i]
         start = i + 1
@@ -295,10 +326,11 @@ fn audit_json(out: &mut [u8; >..], actor: &[u8] = "") -> u16 {
 // Retain the local copy of an unpublished file during peer adoption.
 pub fn archive_source(source: &[u8]) -> bool {
     if SAVING || cluster.distributed() && cluster.recognized(source) { return true }
-    if STORE.len() == 0 && !init_records(&config.PATH) { return false }
+    // Adoption overwrites an uncommitted local file and needs a durable copy.
+    if !init_records(&config.PATH) || VOLATILE { return false }
     let id = hash(source)
     if file.write_atomic_mode(&source_path(&id), source, 0x180).is_err() { return false }
-    retain(Revision { id: id, time: clock.realtime_ns(), bytes: source.len() as u64 }, true)
+    retain(Revision { id: id, time: clock.realtime_ns(), bytes: source.len() as u64, slot: 0 }, true)
     true
 }
 
@@ -306,7 +338,7 @@ pub fn archive_source(source: &[u8]) -> bool {
 // plugin preparation. A failed file replacement must not evict an older
 // deployment or publish the rejected candidate in the history.
 pub fn stage_history(source: &[u8]) -> bool {
-    if cluster.distributed() || STORE.len() == 0 { return true }
+    if cluster.distributed() || !has_records() { return true }
     // Preserve the last known-good deployment even when its archive was
     // lost after startup and the host file already contains the new edit.
     if ACTIVE_SOURCE.len() != 0 && !str.eq(source, &ACTIVE_SOURCE) {
@@ -322,19 +354,21 @@ fn stage_revision(source: &[u8]) -> bool {
         var saved: [u8; >..] = []
         if read_revision(&id, &mut saved) { return true }
     }
+    let rev = Revision { id: id, time: clock.realtime_ns(), bytes: source.len() as u64, slot: 0 }
+    if VOLATILE { keep_in_memory(rev, source); return true }
     if file.is_link(&STORE) || file.write_atomic_mode(&source_path(&id), source, 0x180).is_err() {
         if NEXT.services[ADMIN].addr.is_some() || NEXT.services[WEB].addr.is_some() { return false }
         logger.warn("cannot archive the active configuration")
         return true
     }
-    PREPARED_REVISION = Some(Revision { id: id, time: clock.realtime_ns(), bytes: source.len() as u64 })
+    PREPARED_REVISION = Some(rev)
     true
 }
 
 fn finish_history(publish: bool) {
     if let Some(rev) = PREPARED_REVISION {
         PREPARED_REVISION = None
-        if publish { retain(rev, true) } else if !known_revision(&rev.id) { let _ = file.remove(&source_path(&rev.id)) }
+        if publish { retain(rev, true) } else if !VOLATILE && !known_revision(&rev.id) { let _ = file.remove(&source_path(&rev.id)) }
     }
 }
 

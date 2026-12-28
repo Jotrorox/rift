@@ -45,6 +45,18 @@ class InMemoryRiftPermissionsTest {
     }
 
     @Test
+    void groupCallbacksReadTheUpdatedDirectoryAndCanUnsubscribe() {
+        var perms = ranks();
+        var weights = new ArrayList<Integer>();
+        var listener = perms.onGroups(() -> weights.add(perms.groups().stream()
+                .filter(g -> g.name().equals("vip")).findFirst().orElseThrow().weight()));
+        perms.apply(new Change.SetWeight("vip", 25)).join();
+        listener.close();
+        perms.apply(new Change.SetWeight("vip", 30)).join();
+        assertEquals(List.of(25), weights);
+    }
+
+    @Test
     void previewReportsTheSameEffectsWithoutWritingOrFiringEvents() {
         var perms = ranks();
         long revision = perms.revision();

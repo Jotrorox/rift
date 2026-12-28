@@ -14,13 +14,14 @@ StateDirectoryMode=0700
 EnvironmentFile=-/etc/rift/environment
 ExecStartPre=/usr/local/bin/rift check /etc/rift/rift.lua
 ExecStart=/usr/local/bin/rift --config /etc/rift/rift.lua --watch
+ExecReload=/bin/kill -HUP $MAINPID
 KillSignal=SIGTERM
 KillMode=mixed
 # Allow player drain plus the configured stop time for managed children.
 TimeoutStopSec=90s
 Restart=on-failure
 RestartSec=5s
-LimitNOFILE=32768
+LimitNOFILE=262144
 UMask=0077
 NoNewPrivileges=true
 CapabilityBoundingSet=

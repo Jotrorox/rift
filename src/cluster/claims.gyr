@@ -14,6 +14,13 @@ const UNCLAIMED: Identity = Identity { name: [0; 12], uuid: [0; 16] }
 
 fn coordinated() -> bool { LIVE.queues || LIVE.claims }
 
+// Protocol 6 checks the local player slot in every committed seat batch.
+// Stay inside its directory until the expanded layout is active on every
+// replica. Both local admission and advertised capacity use this limit.
+pub fn player_limit(configured: usize) -> usize {
+    if coordinated() && !feature(QUEUE_FEATURE) { configured.min(32768) } else { configured }
+}
+
 fn packed_name(name: &[u8]) -> [u8; 12] {
     var out: [u8; 12] = [0; 12]
     for i in 0..4 {

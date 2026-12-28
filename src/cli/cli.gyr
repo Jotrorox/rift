@@ -1,4 +1,5 @@
 // Configuration files and the two-address form share one runtime.
+use cluster
 use config
 use database
 use fmt
@@ -26,10 +27,13 @@ fn help() {
     stdio.out("Rift | Minecraft Java Edition proxy\n\n")
     stdio.out("  rift [--config FILE] [--watch]          Run a Lua configuration (default rift.lua)\n")
     stdio.out("  rift init [FILE]                       Create a starter configuration\n")
+    stdio.out("  rift node [--config FILE] [--watch]    Run a game host without proxy listeners\n")
+    stdio.out("  rift node init NAME --address IP [--controller HOST:PORT]\n")
     stdio.out("  rift check [--strict] [FILE]           Validate configuration and optionally check the host\n")
     stdio.out("  rift dev [options]                     Run a temporary proxy, broker and dashboard\n")
-    stdio.out("  rift LISTEN BACKEND [HOST=BACKEND...]  Route directly without a file\n")
+    stdio.out("  rift LISTEN [BACKEND] [HOST=BACKEND...]  Route directly with a default or named hosts\n")
     stdio.out("  rift database copy (--from FILE | --to FILE) [--replace] [CONFIG]\n")
+    stdio.out("  rift peer|witness [--config FILE]      Require this cluster role at launch\n")
     stdio.out("  rift cluster init [FILE] [--permission-store FILE] [--extension-store FILE]\n")
     stdio.out("  rift [--config FILE] [--adopt-deployed] [--join-from FILE]\n")
     stdio.out("  rift cluster restore FILE BACKUP DEST NEW_GROUP\n")
@@ -93,14 +97,14 @@ fn initialize(path: &[u8]) -> never {
 fn add_backend(value: &[u8]) -> usize {
     let n = config.NBACKENDS
     if n == config.MAX_BACKENDS { fail("too many backends") }
-    let a = match config.addresses(value, &mut config.BACKENDS[n].more) {
+    let a = match config.backend_address(value, &mut config.BACKENDS[n].more) {
         Some(a) => a,
         None => fail("expected a backend address like 127.0.0.1:25566"),
     }
     if a.port == 0 { fail("backend port cannot be zero") }
     config.BACKENDS[n].addr = a
-    if !config.valid_target(&config.BACKENDS[n]) { fail("backend would route back to a listener or has an unspecified address") }
     config.BACKEND_HOSTS[n].extend(config.host_part(value).unwrap())
+    if !config.valid_backend(n) { fail("backend would route back to a listener or has an unspecified address") }
     if n == 0 { config.BACKENDS[n].name.extend("default") } else {
         let name = fmt.text(n = 32, "backend{}", n)
         config.BACKENDS[n].name.extend(name.bytes())
@@ -112,16 +116,17 @@ fn add_backend(value: &[u8]) -> usize {
 fn direct(addr: &[u8]) {
     let listen = match config.address(addr) {
         Some(a) => a,
-        None => fail("expected LISTEN BACKEND or a command"),
+        None => fail("expected LISTEN followed by a backend, a hostname rule or a command"),
     }
     let to = argument(2)
     config.LISTENERS[0].addr = listen
     config.LISTENERS[0].name.extend("default")
     config.NLISTENERS = 1
-    config.LISTENERS[0].route = add_backend(&to)
+    let named = str.find(&to, b'=').is_some()
+    config.LISTENERS[0].route = if named { config.NONE } else { add_backend(&to) }
     var translation_set = false
     var limit_set = false
-    var i: usize = 3
+    var i: usize = if named { 2 } else { 3 }
     while i < env.count() {
         let flag = argument(i)
         i += 1
@@ -161,6 +166,7 @@ fn direct(addr: &[u8]) {
             }
             let id = add_backend(&flag[cut + 1..flag.len()])
             let route = &mut config.HOSTS[config.NHOSTS]
+            config.LISTENERS[0].by_host = true
             route.listener = 0
             route.name.extend(host)
             route.backend = id
@@ -230,6 +236,7 @@ pub fn parse() -> Arguments {
     if wire.equal(&first, "--license") { stdio.out(&LICENSE); stdio.out("\n"); stdio.out(&NOTICES); os.exit(0) }
     if wire.equal(&first, "admin") { a.action = Action.Admin; return a }
     if wire.equal(&first, "dev") { a.action = Action.Dev; return a }
+    if str.eq(&first, "node") { node_options(&mut a); return a }
     if wire.equal(&first, "cluster") {
         if env.count() >= 3 && wire.equal(&argument(2), "init") { seed_cluster(&mut a); return a }
         if env.count() >= 3 && wire.equal(&argument(2), "restore") {
@@ -271,12 +278,15 @@ pub fn parse() -> Arguments {
         a.action = Action.Check
         return a
     }
-    if !str.starts_with(&first, "-") {
+    var i: usize = 1
+    if str.eq(&first, "peer") || str.eq(&first, "witness") {
+        cluster.REQUIRED_ROLE = if str.eq(&first, "witness") { cluster.LaunchRole.Witness } else { cluster.LaunchRole.Peer }
+        i = 2
+    } else if !str.starts_with(&first, "-") {
         direct(&first)
         a.path.clear()
         return a
     }
-    var i: usize = 1
     var path_set = false
     while i < env.count() {
         let flag = argument(i)

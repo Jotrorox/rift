@@ -18,8 +18,8 @@ fn server_call(id: u32, args: wasi.Value, w: &mut wasi.Writer, reply: wasi.Slot)
     }
     let target = wasi.text(wasi.item(args, 0)?)?
     let data = if id == rift.SERVERS_CONTROL { wasi.text(wasi.item(args, 1)?)? } else { "" }
-    if target.len() == 0 || target.len() > 32 || data.len() > 2048 {
-        return reject(w, reply, "expected a name of 1 through 32 bytes and at most 2048 bytes of control JSON")
+    if target.len() == 0 || target.len() > 32 || data.len() > 8192 {
+        return reject(w, reply, "expected a name of 1 through 32 bytes and at most 8192 bytes of control JSON")
     }
     ipc.start(&mut OUT, ipc.SERVICE)
     ipc.put(&mut OUT, ipc.SERVER_CALL)

@@ -59,7 +59,7 @@ pub fn partitioned() -> bool {
     if FENCED || EPOCHS[LIVE.id] != BOOT { return true }
     // Leave at least a quarter of the timeout between disconnecting local
     // sessions and releasing their claims anywhere else in the group.
-    let deadline = RENEWED_LIMITS.timeout / 2 + RENEWED_LIMITS.grace.min(RENEWED_LIMITS.timeout / 4)
+    let deadline = RENEWED_LIMITS.timeout / 2 + effective_grace(RENEWED_LIMITS)
     RENEWED != 0 && clock.monotonic_us() - RENEWED >= deadline
 }
 
@@ -116,9 +116,10 @@ fn submit_expiry(node: &mut raft.Node) {
         for id in 1..OWNERS { SEEN[id] = now; EXPIRING[id] = 0 }
         protect_owners(now)
     }
+    let hold = owner_hold(network_limits(&LIVE))
     for id in 1..OWNERS {
         if id == LIVE.id || !allocated(id) || EPOCHS[id] == 0 || EXPIRING[id] != 0 ||
-            now < PROTECTED_UNTIL[id] || now - SEEN[id] < LIVE.timeout { continue }
+            now < PROTECTED_UNTIL[id] || now - SEEN[id] < hold { continue }
         var packet: [u8; 10] = [0; 10]
         packet[0] = EXPIRE_OWNER
         packet[1] = id as u8
@@ -224,7 +225,7 @@ async fn check_presence(peer: usize, route: &mut peers.Route) -> bool {
     bytes.set_u64be(&mut request, 8, epoch)
     bytes.set_u64be(&mut request, 16, limits)
     bytes.set_u64be(&mut request, 24, RENEWED_INDEX)
-    let desired = encode_limits(REQUESTED_LIMITS)
+    let desired = encode_limits(offered_limits(REQUESTED_LIMITS))
     for i in 0..LIMIT_BYTES { request[32 + i] = desired[i] }
     let kind = peers.Kind { code: PRESENCE, class: peers.Class.Control }
     var buf: [u8; 265] = [0; 265]

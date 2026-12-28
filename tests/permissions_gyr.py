@@ -120,7 +120,7 @@ def proxy(binary, path):
 
 
 def contexts(row):
-    return "".join(f" {k}={part}" for k, v in row.get("contexts", {}).items()
+    return "".join(" " + lua(f"{k}={part}") for k, v in row.get("contexts", {}).items()
                    for part in (v if isinstance(v, list) else [v]))
 
 

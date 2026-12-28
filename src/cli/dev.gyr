@@ -244,7 +244,7 @@ pub fn dev_ready() {
     var escaped: [u8; >..] = []
     wire.put_escaped(&mut escaped, &ca)
     fmt.println("rift dev: temporary proxy with in-memory permissions")
-    fmt.println("rift dev: players connect to {}, backend {} is {} (offline mode)", control.BOUND[0].unwrap(), &backend.name, backend.addr)
+    fmt.println("rift dev: players connect to {}, backend {} is {} (offline mode)", config.BOUND[0].unwrap(), &backend.name, backend.addr)
     fmt.println("rift dev: backend plugins connect to {} as server.{}", bus.instance_address(), &backend.name)
     instruction(0)
     fmt.println("rift dev: plugin configuration: {{\"address\":\"{}\",\"server_name\":\"localhost\",\"ca\":\"{}\",\"token_env\":\"RIFT_DEV_TOKEN\",\"server\":\"{}\"}}", bus.instance_address(), &escaped, &backend.name)

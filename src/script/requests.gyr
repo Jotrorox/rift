@@ -86,9 +86,7 @@ fn enqueue_http(m: &mut lua.VM, rt: &Runtime, req: lua.Request, a: HostValue, b:
         q.owner = config.REVISION
         q.status = 0
         q.stage = Stage.Queued
-        // Two workers drain the oldest pending requests. The compiler
-        // reserves a slot for each VM call site, including the read-only
-        // deployment validator, which cannot make HTTP requests.
+        // Two workers drain the oldest pending requests.
         if HTTP_ACTIVE < 2 && (spawn deliver_http()).is_ok() { HTTP_ACTIVE += 1 }
         return Ok(HostValue.Integer(q.ticket))
     }
@@ -103,7 +101,7 @@ fn next_exchange() -> Option<usize> {
     if first == HTTP_QUEUE { None } else { Some(first) }
 }
 
-#[pool(3)]
+#[pool(dynamic, stack = http)]
 async fn deliver_http() {
     while let Some(i) = next_exchange() {
         let q = &mut CALLS[i]

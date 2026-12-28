@@ -246,7 +246,7 @@ async def mesh(nodes, backend):
 
     rows = await eventually(summary, ready, timeout=60, interval=.25)
     leader = next(node for node in nodes if node.name == rows[0][1])
-    assert leader.command("cluster")["admission_slots"] == 255 * 32768
+    assert leader.command("cluster")["admission_slots"] == 255 * 65535
     assert nodes[-1].command("cluster")["slot"] == count
     await eventually(lambda: members(leader), lambda r: all(p["lag"] == 0 for p in r.values()))
     if leader is not nodes[-1]:

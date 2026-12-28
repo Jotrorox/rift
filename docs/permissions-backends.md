@@ -78,9 +78,9 @@ explicit lists above to limit access. A preset does not confer control rights.
 
 - The first two grants enable player checks. They expose compiled rules for
   any UUID. Only give them to trusted backends.
-- `rift.perms.groups.get` provides group weights for the Paper tab list and
-  the Vault group directory. `rift.perms.group.get` lets Vault read group
-  rules and metadata.
+- `rift.perms.groups.get` supplies the group directory for Paper command
+  completion, tab sorting and Vault. `rift.perms.group.get` lets Vault read
+  group rules and metadata.
 - `rift.perms.hello` reports the client's loaded revision. Subscribe to
   `rift.perms.update` and `rift.perms.update.>` for changes and forced
   resynchronization. Polling still works with only the two read grants.
@@ -98,8 +98,9 @@ explicit lists above to limit access. A preset does not confer control rights.
   a literal grant. A wildcard grant never enables it. A `server.NAME`
   principal may only act for a player currently on that backend at the
   receiving proxy. The proxy checks the player's verb and escalation grants.
-  The proxy handles `/perms` itself. The backend alias `/rp` goes through
-  the command service.
+  To send `/rp` through the backend's command service on a network that
+  handles `/perms` at the proxy, set
+  [`network.commands.rp = false`](network-protocol.md#proxy-commands).
 - Commands without a player require **both** `control = true` and the literal
   command grant. This gives console-level permission management to the token
   holder. Reserve it for trusted automation, or a backend that must support
@@ -114,7 +115,7 @@ For example, a backend can tell the proxy that a player is inside the spawn
 region. A rule can then grant access to another server from that region.
 Only trust a backend to report values it is allowed to decide.
 
-1. List up to 32 distinct calculator keys in the proxy's `permissions`
+1. List up to 64 distinct calculator keys in the proxy's `permissions`
    table. Grant `rift.perms.context` literally to the matching `server.NAME`
    principal. A wildcard or `control = true` alone cannot grant this action.
 
@@ -146,10 +147,17 @@ the report also removes access. The keys `server`, `group`, `world`,
 
 Other clients can request `rift.perms.context` with a body such as
 `{"uuid":"…","contexts":{"region":"spawn","tag":["event","red"]},"ttl_ms":12000}`.
-The optional TTL accepts 500–15,000 ms. A report contains at most 16 pairs
-and 192 UTF-8 bytes in the sorted, space-separated `key=value` form. An
-empty object clears it immediately. Invalid reports leave the previous
+The optional TTL accepts 500–15,000 ms. A report holds up to 256 distinct
+key-value pairs. Keys accept up to 64 ASCII letters, digits or characters
+from `-_.:`. Each value can use up to 256 UTF-8 bytes, including spaces.
+Control characters, semicolons and equals signs are excluded. An empty
+object clears the report immediately. Invalid reports leave the previous
 values and their original deadline unchanged.
+
+Permission metadata uses separate limits. A metadata key, prefix or
+suffix can occupy up to 256 UTF-8 bytes. A metadata value can occupy
+up to 1,024 UTF-8 bytes. Use typed mutations for values that would exceed
+the 1,024-byte command line limit together with the rest of the arguments.
 
 ## Paper
 
@@ -166,13 +174,21 @@ writes [config.yml](../java/paper/src/main/resources/config.yml) to
 schedulers for player updates. Avoid installing multiple plugins that
 replace a player's permissible.
 
-RiftPerms loads the snapshot during pre-login and installs a Bukkit
-permissible at the earliest join priority. Paper's reconfiguration APIs
-remain available. Bukkit attachments and
-their child grants take precedence. Otherwise a matching Rift rule decides
+RiftPerms loads the snapshot during pre-login. When another plugin uses
+legacy login or spawn events, RiftPerms installs a Bukkit permissible at
+the earliest event priority for those checks. Otherwise it installs the
+permissible at the start of join. This keeps Paper reconfiguration available
+and lets Paper choose when to create the player. Bukkit attachments
+and their child grants take precedence. Otherwise a matching Rift rule decides
 the check. An undefined node falls back to the Bukkit default. If Paper
 changes its internal permissible field and injection fails, the plugin logs
 the error and Bukkit retains its own behavior for that player.
+
+The backend `/rp` command sends the arguments to the proxy and renders its
+formatted reply. Tab suggestions use locally cached grants, visible players,
+groups and installed plugins' permission names. The proxy checks each
+command again. A timeout can occur after a change took effect. Review the
+audit log and committed revision before retrying.
 
 ### Optional Paper features
 
@@ -190,10 +206,13 @@ the error and Bukkit retains its own behavior for that player.
   players and writes can wait up to the configured request timeout. Writes
   default to off. To enable them, configure the console grant above and
   `vault.writes: true`. A world-specific write has both server and world
-  contexts. A write without a world is global. Prefix and suffix changes
-  use `vault.decoration_priority` (default 100). Clearing the value removes
-  only that priority. Check the proxy's committed revision before retrying
-  a timed-out write.
+  contexts. A write without a world is global. The proxy places a prefix
+  or suffix ten above the highest existing priority of that kind, including
+  inherited entries, with `vault.decoration_priority` (default 100) as the
+  minimum. The trusted `--vault` option on these metadata commands replaces
+  the previous `plugin:vault` entry in the same scope. Clearing the value
+  removes only that entry. A conflicting slot at the maximum signed 32-bit
+  priority causes the write to fail.
 
 ## Pumpkin
 
@@ -237,7 +256,8 @@ The adapter overrides Pumpkin's player permission event for defined
 answers. Otherwise Pumpkin keeps its default. The local permission
 `rift:perms` controls access to the backend command and defaults to operator
 level three. Players still need the corresponding `rift.perms.*` grants
-on the proxy.
+on the proxy. The plugin displays Adventure replies and uses the proxy's
+plain text if Pumpkin cannot render a component.
 
 ### Use the service from another Pumpkin plugin
 
@@ -263,6 +283,14 @@ and thread-safe. Call `perms.permissions()` to obtain the shared
 mutations and change listeners. The provider owns its network runtime.
 
 ## Refresh and outages
+
+The proxy publishes a snapshot before forwarding a login or transfer.
+Clients subscribed to `rift.perms.update.>` can reuse a matching UUID on
+the same connection after checking the peer, start time, revision, next
+expiry and forced sync counter against the current revision watch. The
+pending cache holds up to 1,024 snapshots or 8 MiB for one minute. Pending
+data cannot answer checks or reach the offline cache until the backend
+requests that player. Disconnects discard pending snapshots.
 
 Both plugins prefetch a snapshot at login, wait up to `join_timeout_ms`
 (default 2,000), and track the player until departure. Unfinished logins

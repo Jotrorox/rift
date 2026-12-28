@@ -230,6 +230,42 @@ fn permissions_do_not_publish_partial_reloads_or_invalid_commands() {
 }
 
 #[test]
+fn permission_report_pages_span_the_whole_player_directory() {
+    perms_servers()
+    assert(perms_load("return {permissions={report_contexts={'rift:zone'},groups={default={permissions={dock={value=true,contexts={['rift:zone']='north shore'}}}}}}}"))
+    var body: [u8; ..128] = []
+    body.extend("{\"rift:zone\":\"north shore\"}")
+    var nodes: [json.Node; 16] = [json.NODE; 16]
+    let report = json.parse(&body, &mut nodes).unwrap()
+    for i in 0..players.MAX {
+        var name: [u8; ..16] = []
+        name.extend(fmt.text(n = 16, "P{}", i).bytes())
+        var id: [u8; 16] = [0; 16]
+        id[0] = i as u8
+        id[1] = (i >> 8) as u8
+        assert(players.reserve(name, id).unwrap() == i)
+        players.joined(i, 0)
+        assert(permissions.report_contexts(i, report, 15000))
+    }
+    let last = players.MAX - 1
+    // Drop every other allocation on each page without affecting neighbors.
+    for i in 0..players.MAX {
+        if i % 2 == 1 { permissions.forget_report(i) }
+    }
+    assert(!permissions.has(&players.SLOTS[last - 1].name, "dock", "lobby"))
+    assert(permissions.has(&players.SLOTS[last].name, "dock", "lobby"))
+    var proof: [u8; >..] = []
+    assert(permissions.actor_context(last, &mut proof))
+    assert(permissions.begin_actor("123456781234123412341234567890ab", "lobby", &proof))
+    assert(permissions.has("123456781234123412341234567890ab", "dock", "lobby"))
+    permissions.end_actor()
+    for i in 0..players.MAX {
+        permissions.forget_report(last - i)
+        players.release(last - i)
+    }
+}
+
+#[test]
 fn permissions_visibility_and_world_do_not_survive_slot_reuse() {
     perms_servers()
     var name: [u8; ..16] = []

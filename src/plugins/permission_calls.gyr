@@ -6,6 +6,7 @@ use plugin_frames.tx
 use control
 use cluster
 use hal.timer
+use mem
 use permissions
 use permissions.ComponentEdit
 use bus
@@ -24,10 +25,71 @@ const PERM_VISIBLE: u8 = 10
 const PERM_CONTEXT_SET: u8 = 11
 
 static var GROUP_CURSORS: [permissions.GroupCursor; CHANNELS] = [permissions.GROUP_START; CHANNELS]
-// Hold only the tail of each reply, so a commit between the two frames
-// cannot change the list the guest is reading.
-type MembershipTail = [[u8; ..64]; ..1024 - ipc.MEMBERSHIP_PAGE]
-static var MEMBERSHIP_TAIL: [MembershipTail; CHANNELS] = [[]; CHANNELS]
+// A page can end between any two group names. Retain the remaining names
+// per channel so a commit cannot change an in-flight reply. Allocate rows
+// only for responses that actually span frames.
+struct MembershipCursor { at: usize, left: usize }
+static var MEMBERSHIPS: [MembershipCursor; CHANNELS] = [MembershipCursor { at: 0, left: 0 }; CHANNELS]
+static var GROUP_NAMES: Option<mem.Rows<u8>> = None
+
+fn take_names() -> mem.Rows<u8> {
+    let owned = GROUP_NAMES
+    GROUP_NAMES = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
+
+fn save_names(i: usize, groups: &[[u8; ..64]]) -> bool {
+    if groups.len() <= ipc.MEMBERSHIP_PAGE && MEMBERSHIPS[i].left == 0 { return true }
+    let start = groups.len().min(ipc.MEMBERSHIP_PAGE)
+    var rows = take_names()
+    while mem.count(&rows) <= i {
+        if mem.add_row(&mut rows).is_err() { GROUP_NAMES = Some(rows); return false }
+    }
+    var names = mem.empty<u8>()
+    mem.swap_row(&mut rows, i, &mut names)
+    mem.clear(&mut names)
+    var ok = true
+    for j in start..groups.len() {
+        if mem.try_push(&mut names, groups[j].len() as u8).is_err() || mem.try_extend(&mut names, &groups[j]).is_err() {
+            ok = false
+            break
+        }
+    }
+    MEMBERSHIPS[i] = MembershipCursor { at: 0, left: if ok { groups.len() - start } else { 0 } }
+    if MEMBERSHIPS[i].left != 0 { mem.swap_row(&mut rows, i, &mut names) }
+    GROUP_NAMES = Some(rows)
+    let _ = mem.release(names)
+    ok
+}
+
+fn forget_permission_pages(i: usize) {
+    GROUP_CURSORS[i] = permissions.GROUP_START
+    if MEMBERSHIPS[i].left == 0 { return }
+    let empty: [[u8; ..64]; ..1] = []
+    let _ = save_names(i, &empty)
+}
+
+fn next_names(i: usize) -> bool {
+    let tail = &mut MEMBERSHIPS[i]
+    if tail.left == 0 || !reply(i, true, tail.left, "") { return false }
+    var rows = take_names()
+    let names = mem.row(&rows, i)
+    let count = tail.left.min(ipc.MEMBERSHIP_PAGE)
+    for _ in 0..count {
+        let size = names[tail.at] as usize
+        tail.at += 1
+        ipc.bytes(tx(i), &names[tail.at..tail.at + size])
+        tail.at += size
+    }
+    tail.left -= count
+    if tail.left == 0 {
+        var old = mem.empty<u8>()
+        mem.swap_row(&mut rows, i, &mut old)
+        let _ = mem.release(old)
+    }
+    GROUP_NAMES = Some(rows)
+    !tx(i).bad
+}
 
 fn may_edit_permissions(i: usize) -> bool {
     available(i) && control.READY && !control.DRAINING
@@ -84,13 +146,7 @@ fn permission_now(i: usize, r: &mut ipc.Reader, f: &ipc.Frame) -> bool {
         }
         return reply(i, true, status, &out)
     }
-    if op == ipc.PERM_MORE_GROUPS {
-        let tail = &mut MEMBERSHIP_TAIL[i]
-        if !ipc.done(f, r) || tail.len() == 0 || !reply(i, true, tail.len(), "") { return false }
-        for j in 0..tail.len() { ipc.bytes(tx(i), &tail[j]) }
-        tail.clear()
-        return !tx(i).bad
-    }
+    if op == ipc.PERM_MORE_GROUPS { return ipc.done(f, r) && next_names(i) }
     let target = ipc.read(f, r)
     if op >= PERM_CHECK && op <= PERM_VISIBLE {
         if !LIVE[i % MAX].luajit { return false }
@@ -116,13 +172,10 @@ fn permission_now(i: usize, r: &mut ipc.Reader, f: &ipc.Frame) -> bool {
         if !ipc.done(f, r) || !utf8.valid(target) { return false }
         let current = online_backend(target)
         let backend = &current
-        var groups: [[u8; ..64]; ..1024] = []
+        var groups: [[u8; ..64]; >..] = []
         permissions.component_memberships(target, backend, &mut groups)
-        if !reply(i, true, groups.len(), "") { return false }
-        MEMBERSHIP_TAIL[i].clear()
-        for j in 0..groups.len() {
-            if j < ipc.MEMBERSHIP_PAGE { ipc.bytes(tx(i), &groups[j]) } else { MEMBERSHIP_TAIL[i].push(groups[j]) }
-        }
+        if !save_names(i, &groups) || !reply(i, true, groups.len(), "") { return false }
+        for j in 0..groups.len().min(ipc.MEMBERSHIP_PAGE) { ipc.bytes(tx(i), &groups[j]) }
         return !tx(i).bad
     }
     if i >= MAX { return reply(i, false, 0, "permission edits require an active primary") }

@@ -104,6 +104,13 @@ def local(binary, guest):
             # in both validation and startup, with no resulting allocation.
             assert inventory(proxy, "groups")["groups"][0]["instances"] == 0
             assert inventory(proxy, "servers")["servers"] == []
+            assert inventory(proxy, "status")["connections"] is None
+            assert "nodes" in inventory(proxy, "nodes")
+            assert not inventory(proxy, "cluster")["enabled"]
+            assert inventory(proxy, "plugins")["components"][0]["name"] == "steward"
+            for op, args in (("maintenance", {"enabled": True}), ("drain", {"backend": "arena", "enabled": True}),
+                             ("reload", {}), ("plugins", {"action": "restart", "name": "steward"})):
+                assert "ungranted" in control(proxy, op, args, ok=False)
             for name in ("", "a" * 33, "arena peer", "arena\nstop", "arena/other", "arena\x00"):
                 invoke(proxy, "create", name, ok=False)
             for op in ("shutdown", "console", "logs", "restore", "backup", "deploy", "reload", "permissions"):
@@ -145,6 +152,17 @@ def local(binary, guest):
             invoke(proxy, "remove", "arena")
             await_condition(lambda: not proxy.state("arena"))
             assert inventory(proxy, "groups")["groups"][0]["instances"] == 0
+            # Additional control rights do not require new WIT imports.
+            grants = (*GRANTS, "maintenance", "drain")
+            proxy.path.write_text(proxy.source.replace(component(), component(grants)))
+            proxy.request("reload")
+            assert control(proxy, "maintenance", {"enabled": True}) == "true"
+            assert inventory(proxy, "status")["maintenance"]
+            assert control(proxy, "maintenance", {"enabled": False}) == "true"
+            assert control(proxy, "drain", {"backend": "arena", "enabled": True}) == "true"
+            assert control(proxy, "drain", {"backend": "arena", "enabled": False}) == "true"
+            assert json.loads(invoke(proxy, "control/status", " " * 8190 + "{}"))["players"] == 0
+            invoke(proxy, "control/status", " " * 8191 + "{}", ok=False)
     print("ok explicit server grants, inactive component denial, control schemas, installer and live supervision", flush=True)
 
 

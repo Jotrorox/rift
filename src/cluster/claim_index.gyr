@@ -1,6 +1,6 @@
 // Two exact collision chains refer to stable seat numbers. An owner
 // retiring or replacing its slot never moves another player's identity.
-// At saturation each bucket holds four entries on average. The head
+// At saturation each bucket holds eight entries on average. The head
 // tables occupy 16 MiB together, and links live only in mapped seat pages.
 use players
 use str

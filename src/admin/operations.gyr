@@ -99,9 +99,57 @@ fn summary(out: &mut [u8; >..]) {
     out.extend(detail.bytes())
 }
 
+fn route_list(out: &mut [u8; >..], targets: &[usize]) {
+    out.push(b'[')
+    for i, target in targets {
+        if i != 0 { out.push(b',') }
+        quote(out, config.target_label(target))
+    }
+    out.push(b']')
+}
+
+fn routing_json(out: &mut [u8; >..]) {
+    let settings = &policy.CURRENT
+    fmt.push(out, ",\"fallback\":{},\"initial\":", settings.fallback)
+    route_list(out, &settings.initial)
+    out.extend(",\"hubs\":")
+    route_list(out, &settings.hubs)
+    out.extend(",\"fallbacks\":{")
+    var comma = false
+    for i in 0..config.NBACKENDS {
+        if !config.present(i) { continue }
+        let group = managed.group_base(i)
+        let list = &settings.fallbacks[i]
+        // Do not expand one group chain into hundreds of identical rows.
+        var inherited = group != i && list.len() == settings.fallbacks[group].len()
+        if inherited {
+            for k in 0..list.len() {
+                if list[k] != settings.fallbacks[group][k] { inherited = false; break }
+            }
+        }
+        if !inherited && list.len() != 0 {
+            if comma { out.push(b',') }
+            comma = true
+            quote(out, config.target_label(i))
+            out.push(b':')
+            route_list(out, list)
+        }
+        if settings.first_fallbacks[i].len() != 0 {
+            if comma { out.push(b',') }
+            comma = true
+            quote(out, &config.FIRST_NAMES[i])
+            out.push(b':')
+            route_list(out, &settings.first_fallbacks[i])
+        }
+    }
+    out.push(b'}')
+}
+
 fn status_json(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS], limited: bool) {
     out.push(b'{')
     summary(out)
+    fmt.push(out, ",\"health_checks_enabled\":{}", policy.CURRENT.health_ms > 0)
+    if !limited { routing_json(out) }
     let counters = fmt.text(n = 320, ",\"generation\":{},\"connections\":{},\"active\":{},\"switches\":{},\"bytes_up\":{},\"bytes_down\":{},\"online_mode\":{},\"listeners\":[",
         config.REVISION, stats.CONNECTIONS, stats.ACTIVE, stats.SWITCHES, stats.UP, stats.DOWN, config.ONLINE)
     out.extend(counters.bytes())
@@ -110,9 +158,9 @@ fn status_json(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS], limit
         let l = &config.LISTENERS[i]
         out.extend("{\"name\":")
         quote(out, &l.name)
-        let line = fmt.text(n = 98, ",\"address\":\"{}\",\"default_backend\":", control.BOUND[i].unwrap_or(l.addr))
+        let line = fmt.text(n = 98, ",\"address\":\"{}\",\"default_backend\":", config.BOUND[i].unwrap_or(l.addr))
         out.extend(line.bytes())
-        if !limited && l.route < config.NBACKENDS { quote(out, &managed.route_name(l.route, &config.BACKENDS[l.route].name)) } else { out.extend("null") }
+        if !limited && config.present(config.target_slot(l.route)) { quote(out, config.target_label(l.route)) } else { out.extend("null") }
         out.push(b'}')
     }
     out.extend("],\"routes\":[")
@@ -125,7 +173,7 @@ fn status_json(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS], limit
         out.extend(",\"host\":")
         quote(out, &h.name)
         out.extend(",\"backend\":")
-        quote(out, &managed.route_name(h.backend, &config.BACKENDS[h.backend].name))
+        quote(out, config.target_label(h.backend))
         out.push(b'}')
     }
     out.extend("],\"services\":{")
@@ -141,13 +189,18 @@ fn status_json(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS], limit
         if !visible[i] || !managed.registered(i) { continue }
         if !first { out.push(b',') }
         first = false
-        let b = &config.BACKENDS[i]
         out.extend("{\"name\":")
         quote(out, config.instance(i))
         let group = managed.group_base(i)
+        if managed.group_slot(i) {
+            let id = managed.instance_id(i)
+            fmt.push(out, ",\"group\":\"{}\",\"destination\":\"{}\",\"pool_draining\":{},\"member_available\":{}",
+                &config.BACKENDS[group].name, &managed.addressable(i), control.CORDON[group],
+                id != 0 && !control.drained(i) && destination_available(i, id))
+        }
         control.report_json(i, out)
-        let line = fmt.text(n = 300, ",\"address\":\"{}\",\"healthy\":{},\"available\":{},\"draining\":{},\"group_draining\":{},\"players\":{},\"capacity\":{},\"queued\":{}}}",
-            b.addr, control.HEALTHY[i], available(i), control.drained(i), group != i && control.CORDON[group],
+        let line = fmt.text(n = 512, ",\"address\":\"{}\",\"healthy\":{},\"available\":{},\"draining\":{},\"group_draining\":{},\"players\":{},\"capacity\":{},\"queued\":{}}}",
+            &config.backend_label(i), reported_health(i), available(i), control.drained(i), group != i && control.CORDON[group],
             players.count(i) + cluster.remote_count(config.instance(i)), managed.admission_limit(i), queue.waiting(i))
         out.extend(line.bytes())
     }
@@ -202,7 +255,12 @@ fn post_player(op: &[u8], name: &[u8], value: &[u8], http: bool, out: &mut [u8; 
         if str.eq(&row.backend, config.instance(to)) && !managed.group_alias(to, value) {
             return error(out, 409, "The player is already on that server.")
         }
-        queued = bus.move_player(&row, &row.backend, to, "admin", receipt, value)
+        if !bus.request_transfer(&row, to, value, receipt) {
+            return error(out, 409, "Could not start a confirmed transfer with this player's proxy.")
+        }
+        // confirm_action replaces the response on refusal, timeout or loss.
+        if http { out.extend("{\"online\":true,\"transferred\":true}"); return 200 }
+        return reply_text(out, true, "Player transferred.")
     } else {
         queued = bus.player_text(&row, value, str.eq(op, "kick"), true, receipt)
     }
@@ -266,7 +324,7 @@ fn snapshot(who: &Actor, op: &[u8], out: &mut [u8; >..]) -> u16 {
         "servers" | "groups" => managed.snapshot_for(out, &visible),
         "nodes" => { let _ = cluster.fleet_command("nodes", out) }
         "nodes/plan" => { let _ = cluster.fleet_command("node plan", out) }
-        "templates" => managed.templates(out),
+        "templates" => managed.templates_for(out, &visible, scoped(who)),
         "backups" => return backup_json("", out),
         "perms" => {
             // The local console can inspect a witness's replicated revision.
@@ -356,6 +414,7 @@ fn operate(who: &Actor, op: &[u8], args: &[u8], line: &[u8], out: &mut [u8; >..]
                 _ => managed.command(line, &mut text),
             }
             if str.eq(op, "cluster") || str.eq(op, "bus") {
+                if !ok && str.eq(op, "cluster") && text.len() != 0 { return error(out, 400, &text) }
                 if !ok { return error(out, 400, "Command rejected. Check the arguments and service status.") }
                 out.extend(&text)
                 return 200
@@ -433,7 +492,7 @@ async fn component_command(who: &Actor, verb: &[u8], name: &[u8], reply: &mut me
 fn status_poll(op: &[u8], args: &[u8]) -> bool {
     let (verb, _) = words(args)
     match op {
-        "status" | "players" | "metrics" | "metrics.json" | "servers" | "groups" | "nodes" | "nodes/plan" => true,
+        "status" | "players" | "metrics" | "metrics.json" | "servers" | "groups" | "templates" | "nodes" | "nodes/plan" => true,
         "perms" | "plugins" => args.len() == 0,
         "bus" => match verb { "" | "status" | "streams" | "subscriptions" => true, _ => false },
         "cluster" => match verb {

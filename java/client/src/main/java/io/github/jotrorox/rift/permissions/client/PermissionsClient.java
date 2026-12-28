@@ -23,6 +23,7 @@ import io.github.jotrorox.rift.permissions.ContextCalculator;
 import io.github.jotrorox.rift.permissions.ContextSet;
 import io.github.jotrorox.rift.permissions.Contexts;
 import io.github.jotrorox.rift.permissions.GroupInfo;
+import io.github.jotrorox.rift.permissions.GroupsUpdatedEvent;
 import io.github.jotrorox.rift.permissions.MetaView;
 import io.github.jotrorox.rift.permissions.Resolver;
 import io.github.jotrorox.rift.permissions.RiftPermissions;
@@ -116,6 +117,7 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(
             Thread.ofVirtual().name("rift-permissions").factory());
     private final Map<UUID, Player> players = new ConcurrentHashMap<>();
+    private final PreLoginSnapshots preLogin = new PreLoginSnapshots();
     private final List<Consumer<UUID>> listeners = new CopyOnWriteArrayList<>();
     private final List<ContextCalculator<?>> calculators = new CopyOnWriteArrayList<>();
     private final AtomicBoolean pending = new AtomicBoolean();
@@ -124,8 +126,14 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
     private volatile Version version;
     private volatile long freshUntil;
     private volatile List<GroupInfo> groups = List.of();
+    private boolean retryGroups;
+    private boolean groupWarning;
     private final ConnectionListener connections = new ConnectionListener() {
-        @Override public void disconnected(Throwable cause) { connection.incrementAndGet(); requestRefresh(); }
+        @Override public void disconnected(Throwable cause) {
+            connection.incrementAndGet();
+            preLogin.clear();
+            requestRefresh();
+        }
         @Override public void connected() { requestRefresh(); }
     };
 
@@ -156,7 +164,15 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
                         log.log(Level.WARNING, "Invalid permission change event", error);
                     }
                 }),
-                bus.subscribe(Protocol.UPDATE_ALL, null, message -> requestRefresh()));
+                bus.subscribe(Protocol.UPDATE_ALL, null, message -> {
+                    long session = connection.get();
+                    Protocol.parseUpdateSubject(message.subject()).ifPresent(id -> {
+                        if (!closed && !players.containsKey(id)) {
+                            preLogin.offer(id, message, session, System.nanoTime());
+                        }
+                    });
+                    requestRefresh();
+                }));
         bus.addListener(connections);
         worker.scheduleWithFixedDelay(this::synchronize, 0, 1, TimeUnit.SECONDS);
     }
@@ -318,12 +334,16 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
 
     @Override
     public CompletableFuture<CommandReply> command(UUID actor, String line) {
-        Map<String, Json> fields = new LinkedHashMap<>();
-        if (actor != null) {
-            fields.put("actor", new Json.Str(actor.toString()));
-        }
-        fields.put("line", new Json.Str(Objects.requireNonNull(line)));
-        return request("rift.perms.command", fields).thenApply(Codec::readCommandReply).thenApply(reply -> {
+        return command(Codec.toJson(new Protocol.CommandRequest(actor, line)));
+    }
+
+    @Override
+    public CompletableFuture<CommandReply> command(UUID actor, List<String> args) {
+        return command(Codec.toJson(new Protocol.CommandArgsRequest(actor, args)));
+    }
+
+    private CompletableFuture<CommandReply> command(Json command) {
+        return request(Protocol.COMMAND, Json.object(command).members()).thenApply(Codec::readCommandReply).thenApply(reply -> {
             if (reply.accepted()) {
                 requestRefresh();
             }
@@ -349,6 +369,7 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
             return;
         }
         long now = System.nanoTime();
+        preLogin.prune(now);
         for (Player p : players.values()) {
             if (p.forgetAfter != 0 && p.forgetAfter - now <= 0) {
                 Player retained = players.computeIfPresent(p.id,
@@ -368,13 +389,18 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
             Version next = new Version(session, Json.number(watch.get("started")),
                     Json.number(watch.get("revision")), Json.number(watch.get("expires")),
                     watch.get("resync") == null ? 0 : Json.number(watch.get("resync")));
-            if (!next.equals(version) && listGroups) {
+            boolean refreshGroups = listGroups && (retryGroups || !next.equals(version));
+            Protocol.GroupsReply directory = null;
+            if (refreshGroups) {
+                retryGroups = false;
                 try {
-                    var directory = fetchGroups(new Protocol.GroupsGetRequest(null, false)).join();
-                    groups = directory.revision() == next.revision ? directory.groups() : List.of();
+                    directory = fetchGroups(new Protocol.GroupsGetRequest(null, false)).join();
                 } catch (CompletionException failure) {
-                    groups = List.of();
-                    log.warning("Rift group weights unavailable. Check the rift.perms.groups.get grant.");
+                    retryGroups = failure.getCause() instanceof PermissionException e && e.code() == ErrorCode.UNAVAILABLE;
+                    if (!groupWarning) {
+                        log.warning("Rift group directory unavailable. Check the rift.perms.groups.get grant.");
+                        groupWarning = true;
+                    }
                 }
             }
             if (closed || session != connection.get()) {
@@ -385,11 +411,26 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
             offline.prune(players.keySet(), now);
             version = next;
             freshUntil = System.nanoTime() + timeout.toNanos() + TimeUnit.SECONDS.toNanos(2);
+            if (refreshGroups) {
+                if (directory != null && directory.revision() == next.revision) {
+                    groupWarning = false;
+                    groups = directory.groups();
+                    events.emit(new GroupsUpdatedEvent(next.revision));
+                } else {
+                    groups = List.of();
+                    if (directory != null) {
+                        retryGroups = true;
+                        requestRefresh();
+                    }
+                }
+            }
             List<Player> work = new ArrayList<>();
             for (Player p : players.values()) {
                 Snapshot snap = p.snapshot;
                 if (reconnect || !next.equals(p.refused) && (snap == null || !next.equals(snap.version))) {
-                    work.add(p);
+                    CompiledSubject pushed = preLogin.take(p.id, session, watch, System.nanoTime());
+                    if (pushed == null) work.add(p);
+                    else install(p, next, pushed);
                 }
             }
             for (int i = 0; i < work.size() && !closed; i += BATCH) {
@@ -415,6 +456,7 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
     }
 
     private void unavailable() {
+        preLogin.clear();
         if (version != null) {
             version = null;
             groups = List.of();
@@ -469,22 +511,18 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
                 return;
             }
         }
-        if (closed || next.connection != connection.get()) {
-            return;
-        }
         for (int i = 0; i < batch.size(); i++) {
-            Player p = batch.get(i);
-            if (players.get(p.id) == p) {
-                CompiledSubject subject = subjects.get(i);
-                offline.remember(subject);
-                var waiting = p.replace(new Snapshot(next, subject), null);
-                if (waiting != null) {
-                    waiting.complete(subject);
-                }
-                changed(p.id);
-                events.emit(new SubjectUpdatedEvent(p.id, subject.revision()));
-            }
+            install(batch.get(i), next, subjects.get(i));
         }
+    }
+
+    private void install(Player p, Version next, CompiledSubject subject) {
+        if (closed || next.connection != connection.get() || !bus.isConnected() || players.get(p.id) != p) return;
+        offline.remember(subject);
+        var waiting = p.replace(new Snapshot(next, subject), null);
+        if (waiting != null) waiting.complete(subject);
+        changed(p.id);
+        events.emit(new SubjectUpdatedEvent(p.id, subject.revision()));
     }
 
     @Override public CompletableFuture<CompiledSubject> load(UUID uuid) { return track(uuid, false); }
@@ -526,6 +564,7 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
 
     @Override
     public void playerLeft(UUID id) {
+        preLogin.forget(id);
         Player p = players.remove(id);
         if (p != null) {
             p.forget();
@@ -627,6 +666,7 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
             if (!future.cancel(false)) future.thenAccept(io.github.jotrorox.rift.messaging.Subscription::close);
         });
         events.close();
+        preLogin.clear();
         offline.flush(log);
         players.keySet().forEach(this::playerLeft);
         listeners.clear();

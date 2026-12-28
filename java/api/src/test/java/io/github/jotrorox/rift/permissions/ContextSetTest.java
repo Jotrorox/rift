@@ -36,8 +36,19 @@ class ContextSetTest {
     }
 
     @Test
+    void namespacedKeysAndQuotedValuesRoundTrip() {
+        ContextSet set = ContextSet.of("Rift:zone", "North Shore").with("tag", "a\\b\"c").with("team", "RED");
+        assertEquals("\"rift:zone=north shore\" \"tag=a\\\\b\\\"c\" team=red", set.toString());
+        assertEquals(set, ContextSet.parse(set.toString()));
+        assertEquals("rift:zone", ContextSet.customKey("Rift:ZONE"));
+        assertEquals(ContextSet.of("tag", "a\\north"), ContextSet.parse("\"tag=a\\north\""));
+        assertEquals(256, ContextSet.of("region", " ".repeat(256)).get("region").orElseThrow().length());
+    }
+
+    @Test
     void rejectsMalformedPairs() {
-        for (String bad : List.of("server", "server=", "=x", "a b=c", "k=v=w", "k=v ", "k=\u0007")) {
+        for (String bad : List.of("server", "server=", "=x", "a b=c", "k=v=w", "k=v ", "k=\u0007",
+                "k=x;y", "\"a=x y", "\"a=x\"b=y", "\"a=x\" ")) {
             assertThrows(IllegalArgumentException.class, () -> ContextSet.parse(bad), bad);
         }
         assertThrows(IllegalArgumentException.class, () -> ContextSet.of("k".repeat(65), "v"));

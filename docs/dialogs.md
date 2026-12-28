@@ -106,9 +106,9 @@ The action specifies a type and fields.
 | `copy_to_clipboard` | `value` |
 | `show_dialog` | Inline `dialog` |
 
-A screen can hold up to 64 proxy actions and 32 inputs across its nested
-definitions. Each proxy action can keep up to 8 KiB of payload, within the
-24 KiB private screen storage budget.
+A screen can hold up to 64 proxy actions. Each dialog, including a nested
+one, can define up to 32 inputs. Each proxy action can keep up to 8 KiB of
+payload, within the 256 KiB private screen storage budget.
 
 ### Inputs
 

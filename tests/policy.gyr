@@ -1,4 +1,5 @@
 use config
+use control
 use lua
 use os.socket
 use os.wake
@@ -80,13 +81,39 @@ fn group_fallbacks_follow_member_preferences_without_duplicates() {
 }
 
 #[test]
+fn first_member_selection_is_distinct_from_the_group_alias() {
+    config.NBACKENDS = 3
+    config.BACKENDS[0].name = []
+    config.BACKENDS[0].name.extend("games")
+    config.BACKENDS[1].name = []
+    config.BACKENDS[1].name.extend("games-2")
+    config.BACKENDS[2].name = []
+    config.BACKENDS[2].name.extend("lobby")
+    config.FIRST_NAMES[0].extend("games-1")
+    assert(parse("return {network={initial={'games-1','games'},hub='games-1'}, draining={'games-1'}, queue={capacity={games=8,['games-1']=2}}, fallbacks={games={'lobby'},['games-1']={'games','lobby'}}}", &[2]))
+    let options = policy.order(0, policy.Selection.Initial)
+    assert(options.len() == 2 && policy.target_slot(options[0]) == 0 && options[1] == 0)
+    assert(policy.target_generation(options[0]) == 1 && policy.target_generation(options[1]) == 0)
+    let direct = policy.order(0, policy.Selection.Route, 1)
+    assert(direct.len() == 3 && direct[0] == options[0] && direct[1] == 0 && direct[2] == 2)
+    let group = policy.order(0, policy.Selection.Route)
+    assert(group.len() == 2 && group[0] == 0 && group[1] == 2)
+    assert(policy.member_capacity(0) == 2 && policy.capacity(0) == 8)
+    assert(policy.candidate_member_capacity(0) == 2 && policy.candidate_capacity(0) == 8)
+    assert(control.drained(0) && !control.CORDON[0] && !control.drained(1))
+    assert(!parse("return {network={hubs={'games-1','games-1'}}}", &[2]))
+    assert(!parse("return {fallbacks={['games-1']={'games-1'}}}", &[2]))
+    config.FIRST_NAMES[0].clear()
+}
+
+#[test]
 fn players_and_pending_transfers_leave_runtime_io_capacity() {
     assert(policy.CONNECTIONS * 2 + policy.STAGING + 1024 <= wake.OPS_MAX)
     assert(policy.CONNECTIONS <= players.MAX)
-    assert(parse("return {limits={max_players=32768,max_connections=32768,max_connections_per_address=32768}}"))
-    assert(!parse("return {limits={max_players=32769}}"))
-    assert(!parse("return {limits={max_connections=32769}}"))
-    assert(!parse("return {limits={max_connections_per_address=32769}}"))
+    assert(parse("return {limits={max_players=65535,max_connections=65535,max_connections_per_address=65535}}"))
+    assert(!parse("return {limits={max_players=65536}}"))
+    assert(!parse("return {limits={max_connections=65536}}"))
+    assert(!parse("return {limits={max_connections_per_address=65536}}"))
 }
 
 #[test]
@@ -94,14 +121,14 @@ fn shared_queues_can_exceed_local_capacity() {
     config.NBACKENDS = 1
     config.BACKENDS[0].name = []
     config.BACKENDS[0].name.extend("one")
-    assert(!parse("return {queue={max_waiting=32769}}"))
-    assert(!parse("return {cluster={queues=false},queue={capacity={one=32769}}}"))
-    assert(!parse("return {cluster={queues=true},queue={max_waiting=8355841}}"))
-    assert(!parse("return {cluster={queues=true},queue={capacity={one=8355841}}}"))
-    assert(parse("return {cluster={queues=true},backends={one={capacity=8355840}},queue={max_waiting=8355840}}"))
-    assert(policy.capacity(0) == 8355840 && policy.CURRENT.queue_limit == 8355840)
-    assert(parse("return {cluster={queues=true},queue={capacity={one=8355840}}}"))
-    assert(policy.capacity(0) == 8355840)
+    assert(!parse("return {queue={max_waiting=65536}}"))
+    assert(!parse("return {cluster={queues=false},queue={capacity={one=65536}}}"))
+    assert(!parse("return {cluster={queues=true},queue={max_waiting=16711426}}"))
+    assert(!parse("return {cluster={queues=true},queue={capacity={one=16711426}}}"))
+    assert(parse("return {cluster={queues=true},backends={one={capacity=16711425}},queue={max_waiting=16711425}}"))
+    assert(policy.capacity(0) == 16711425 && policy.CURRENT.queue_limit == 16711425)
+    assert(parse("return {cluster={queues=true},queue={capacity={one=16711425}}}"))
+    assert(policy.capacity(0) == 16711425)
 }
 
 #[test]

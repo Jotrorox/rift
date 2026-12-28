@@ -1,5 +1,6 @@
 package io.github.jotrorox.rift.permissions.paper;
 
+import io.github.jotrorox.rift.permissions.RiftPermissions;
 import java.lang.reflect.Field;
 import java.util.List;
 import org.bukkit.entity.Player;
@@ -42,13 +43,14 @@ final class PermissibleInjector {
     }
 
     /**
-     * Install {@code permissible} on {@code player}.
-     *
-     * @return the replaced permissible, for {@link #restore}
+     * Install once per player object. Keeping the original on the player itself avoids retaining
+     * aborted logins, and lets a new connection for the same UUID have its own installation.
      */
-    static PermissibleBase inject(Player player, RiftPermissible permissible) throws ReflectiveOperationException {
+    static void inject(Player player, RiftPermissions permissions) throws ReflectiveOperationException {
         Field perm = permField(player);
         PermissibleBase previous = (PermissibleBase) perm.get(player);
+        if (previous instanceof RiftPermissible current && current.belongsTo(permissions)) return;
+        RiftPermissible permissible = new RiftPermissible(player, permissions, previous);
         if (previous != null && ATTACHMENTS != null && ATTACHMENT_OWNER != null) {
             @SuppressWarnings("unchecked")
             List<PermissionAttachment> attachments = (List<PermissionAttachment>) ATTACHMENTS.get(previous);
@@ -60,16 +62,14 @@ final class PermissibleInjector {
         }
         perm.set(player, permissible);
         permissible.recalculatePermissions();
-        return previous;
     }
 
     /** Put back the permissible that {@link #inject} replaced, with the current attachments. */
-    static void restore(Player player, RiftPermissible current, PermissibleBase previous)
-            throws ReflectiveOperationException {
+    static void restore(Player player, RiftPermissions permissions) throws ReflectiveOperationException {
         Field perm = permField(player);
-        if (perm.get(player) != current) {
-            return;
-        }
+        if (!(perm.get(player) instanceof RiftPermissible current) || !current.belongsTo(permissions)) return;
+        PermissibleBase previous = current.previous();
+        if (previous == null) return;
         if (ATTACHMENTS != null && ATTACHMENT_OWNER != null) {
             @SuppressWarnings("unchecked")
             List<PermissionAttachment> attachments = (List<PermissionAttachment>) ATTACHMENTS.get(previous);

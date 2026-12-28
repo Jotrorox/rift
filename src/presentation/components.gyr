@@ -1,0 +1,163 @@
+// Markup that carries data is parsed into complete component runs. Text
+// arguments never pass through the tag parser and style arguments can
+// change formatting only within their matching pair of tags.
+use bytes
+use encoding.num
+use str
+use wire
+
+fn escape_arg(out: &mut [u8; >..], s: &[u8]) {
+    for c in s {
+        if c == b'<' || c == 92 { out.push(92) }
+        out.push(c)
+    }
+}
+
+fn attribute(d: &mut Drawing, value: &[u8]) -> Part {
+    let at = d.attrs.len()
+    d.attrs.extend(value)
+    Part { start: at, to: d.attrs.len() }
+}
+
+fn format_tag(d: &mut Drawing, style: &mut Style, cfg: &Settings, tag: &[u8]) -> bool {
+    let n = str.find(tag, b':').unwrap_or(tag.len())
+    let name = &tag[0..n]
+    let value = &tag[(n + 1).min(tag.len())..tag.len()]
+    var deco = UNSET
+    if paint(&mut deco, tag) {
+        overlay(style, deco)
+    } else if equal(name, "click") && permitted_click(value) {
+        style.click = attribute(d, value)
+    } else if equal(name, "hover") && str.starts_with(value, "show_text:") {
+        style.hover = attribute(d, &value[10..value.len()])
+    } else if equal(name, "insert") && value.len() > 0 {
+        style.insert = attribute(d, value)
+    } else if equal(name, "font") && value.len() > 0 {
+        style.font = attribute(d, value)
+    } else if equal(tag, "!shadow") {
+        style.shadow = Some(0)
+    } else if equal(name, "shadow") {
+        let split = str.find(value, b':').unwrap_or(value.len())
+        let rgb = match color(&value[0..split]) { Some(c) => c, None => return false }
+        let alpha: f64 = if split == value.len() { 0.25 } else {
+            num.to_f64(&value[split + 1..value.len()]).unwrap_or(-1.0)
+        }
+        if !(alpha >= 0.0 && alpha <= 1.0) { return false }
+        style.shadow = Some((((alpha * 255.0 + 0.5) as u32) << 24 | rgb) as i32)
+    } else if let Some(theme) = find_style(cfg, tag) {
+        overlay(style, theme)
+    } else { return false }
+    d.attrs.len() <= LIMIT_TEXT
+}
+
+fn apply_format(d: &mut Drawing, style: &mut Style, cfg: &Settings, raw: &[u8]) -> bool {
+    var i: usize = 0
+    while i < raw.len() {
+        if raw[i] != b'<' { return false }
+        let end = match tag_end(raw, i + 1) { Some(j) => j, None => return false }
+        if !format_tag(d, style, cfg, &raw[i + 1..end]) { return false }
+        i = end + 1
+    }
+    true
+}
+
+fn component_run(d: &mut Drawing, style: Style, value: &[u8]) -> bool {
+    let at = d.words.len()
+    if value.len() == 0 || at + value.len() > LIMIT_TEXT { return false }
+    d.words.extend(value)
+    d.runs.push(Run { words: Part { start: at, to: d.words.len() }, style: style, component: true })
+    if style.fade != 0 { d.fades[style.fade - 1].size += 1 }
+    true
+}
+
+fn insert_tag(name: &[u8]) -> bool {
+    equal(name, "sprite") || equal(name, "head") || equal(name, "key") || equal(name, "keybind") ||
+        equal(name, "lang") || equal(name, "tr") || equal(name, "translate") ||
+        equal(name, "lang_or") || equal(name, "tr_or") || equal(name, "translate_or")
+}
+
+fn tag_parts(raw: &[u8], parts: &mut [Part; ..34]) -> bool {
+    var i: usize = 0
+    while i < raw.len() {
+        if parts.len() == 34 { return false }
+        let at = i
+        let q = raw[i]
+        if q == 39 || q == 34 {
+            i += 1
+            while i < raw.len() && raw[i] != q { i += if tag_escape(raw, i, q) { 2 } else { 1 } }
+            if i == raw.len() { return false }
+            i += 1
+            if i != raw.len() && raw[i] != b':' { return false }
+        } else {
+            i = str.find_from(raw, b':', i).unwrap_or(raw.len())
+            if i == at { return false }
+        }
+        parts.push(Part { start: at, to: i })
+        if i + 1 == raw.len() { return false }
+        i += 1
+    }
+    parts.len() > 0
+}
+
+fn insert_component(d: &mut Drawing, style: Style, name: &[u8], raw: &[u8]) -> bool {
+    var parts: [Part; ..34] = []
+    if !tag_parts(raw, &mut parts) { return false }
+    let first = unquoted(&raw[0..parts[0].to])
+    if first.len() == 0 { return false }
+    var out: [u8; >..] = []
+    if equal(name, "sprite") {
+        if parts.len() > 2 || !resource(first) { return false }
+        out.extend("{\"object\":\"atlas\",\"sprite\":")
+        if parts.len() == 2 {
+            let other = unquoted(&raw[parts[1].start..parts[1].to])
+            if !resource(other) { return false }
+            quote(&mut out, other)
+            out.extend(",\"atlas\":")
+        }
+        quote(&mut out, first)
+    } else if equal(name, "head") {
+        if parts.len() > 2 { return false }
+        out.extend("{\"object\":\"player\",\"player\":{")
+        if let Some(uuid) = wire.uuid(first) {
+            out.extend("\"id\":[")
+            for j in 0..4 {
+                if j != 0 { out.push(b',') }
+                str.push_i32(&mut out, bytes.get_u32be(&uuid, 4 * j) as i32)
+            }
+            out.extend("]}")
+        } else {
+            if first.len() > 16 { return false }
+            for c in first { if !str.is_alnum(c) && c != b'_' { return false } }
+            out.extend("\"name\":")
+            quote(&mut out, first)
+            out.push(b'}')
+        }
+        if parts.len() == 2 {
+            let hat = unquoted(&raw[parts[1].start..parts[1].to])
+            if equal(hat, "false") { out.extend(",\"hat\":false") } else if !equal(hat, "true") { return false }
+        }
+    } else if equal(name, "key") || equal(name, "keybind") {
+        out.extend("{\"keybind\":")
+        quote_argument(&mut out, raw)
+    } else {
+        out.extend("{\"translate\":")
+        quote_argument(&mut out, &raw[0..parts[0].to])
+        var at: usize = 1
+        if str.ends_with(name, "_or") {
+            if parts.len() < 2 { return false }
+            out.extend(",\"fallback\":")
+            quote_argument(&mut out, &raw[parts[1].start..parts[1].to])
+            at += 1
+        }
+        if at < parts.len() {
+            out.extend(",\"with\":[")
+            for i in at..parts.len() {
+                if at != i { out.push(b',') }
+                quote_argument(&mut out, &raw[parts[i].start..parts[i].to])
+            }
+            out.push(b']')
+        }
+    }
+    out.push(b'}')
+    component_run(d, style, &out)
+}

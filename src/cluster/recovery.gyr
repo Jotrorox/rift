@@ -60,11 +60,13 @@ fn write_survivor(dir_name: &[u8]) -> bool {
     if coordinated() {
         for id in 1..OWNERS { begin_owner(id, 0) }
         ORDER = 0
+        start_queues()
     }
     // Keep committed templates and placements, but abandon transactions
     // whose original controllers and uploaders no longer exist.
     UPLOAD = 0
     PARTIAL = 0
+    PARTIAL_REFS = 0
     JOB_MOVE = NO_RELOCATION
     reset_audit_sequences()
     reset_leases()
@@ -73,15 +75,16 @@ fn write_survivor(dir_name: &[u8]) -> bool {
     // Its validated Lua settings supersede the archived network limits.
     LIMITS_INDEX = 1
     PRIOR_TIMEOUT = 0
-    checkpoint(&mut image)
+    var refs: [u8; >..] = []
+    if !capture_checkpoint(&mut image, &mut refs) { return false }
     var target = match disk.open(dir_name, LIVE.group_id, LIVE.id, SLOTS) { Ok(v) => v, Err(_) => return false }
     var node = raft.new()
     var seed: [u8; 8] = [0; 8]
     sys.random(&mut seed)
     let ready = disk.start_group(&mut target, &mut node, bytes.get_u64be(&seed, 0), raft.member(LIVE.id)).is_ok() &&
         raft.campaign(&mut node).is_ok() && raft.committed(&node) == 1 &&
-        compact_snapshot(dir_name, &mut node, 1, &image) && disk.flush(&mut target, &mut node).is_ok() &&
-        keep_limits_anchor(dir_name)
+        compact_snapshot(dir_name, &mut node, 1, &image, &mut refs) && disk.flush(&mut target, &mut node).is_ok() &&
+        keep_limits_anchor(dir_name) && keep_queue_anchor(dir_name)
     if disk.close(target).is_err() || !ready { return false }
     // Read through the normal checksum, slot and group guards before
     // publishing the new directory, including a byte-for-byte image check.
@@ -90,7 +93,38 @@ fn write_survivor(dir_name: &[u8]) -> bool {
     let ok = disk.start(&mut check, &mut restored, 1, false).is_ok() && raft.committed(&restored) == 1
     if disk.close(check).is_err() || !ok { return false }
     let snap = match raft.snapshot(&restored) { Some(s) => s, None => return false }
-    raft.equal(snap.config.voters, raft.member(LIVE.id)) && !raft.any(snap.config.outgoing) && equal_snapshot(dir_name, snap.data, &image)
+    raft.equal(snap.config.voters, raft.member(LIVE.id)) && !raft.any(snap.config.outgoing) && equal_snapshot(dir_name, snap.data, &image, &refs)
+}
+
+fn discard_prepared() {
+    if PREPARED.len() == 0 { return }
+    let _ = dir.remove_all(&PREPARED)
+    PREPARED.clear()
+}
+
+fn prepare_recovery(dest: &[u8], portable: bool) -> bool {
+    let folder = path.dirname(dest)
+    let parent: &[u8] = if folder.len() == 0 { "." } else { folder }
+    var stage: [u8; >..<] = []
+    // Resolve links and dot segments before staging anything. The source
+    // directory and all its descendants must remain available for backups.
+    if !portable {
+        let source_len = path.canonicalize(&mut stage, &LIVE.store).unwrap_or(0)
+        let parent_len = path.canonicalize(&mut stage, parent).unwrap_or(0)
+        if source_len == 0 || parent_len == 0 { return bad("cannot resolve source or destination parent") }
+        if parent_len >= source_len && equal_bytes(&stage[0..source_len], &stage[source_len..2 * source_len]) &&
+            (parent_len == source_len || stage[2 * source_len] == b'/' || stage[2 * source_len] == b'\\' || source_len == 1) {
+            return bad("choose a recovery destination outside the original storage directory")
+        }
+        stage.clear()
+    }
+    if temp.create_dir_in(parent, ".rift-recover-", &mut stage).is_err() { return bad("cannot create recovery staging directory") }
+    if stage.len() > 4096 {
+        let _ = dir.remove_all(&stage)
+        return bad("recovery path too long")
+    }
+    PREPARED.extend(&stage)
+    true
 }
 
 fn publish_survivor(dest: &[u8], group: &[u8], portable: bool) -> bool {
@@ -109,31 +143,25 @@ fn publish_survivor(dest: &[u8], group: &[u8], portable: bool) -> bool {
         NEXT.witnesses = raft.EMPTY_MEMBERS
         NEXT.omitted = raft.EMPTY_MEMBERS
     }
-    NEXT.anchor = network_limits(&NEXT)
+    NEXT.anchor = legacy_limits(network_limits(&NEXT))
+    if NEXT.queues {
+        var anchor: [u8; >..] = []
+        initial_queue_bytes(&mut anchor)
+        NEXT_ANCHOR.clear()
+        NEXT_ANCHOR.extend(&anchor)
+    }
     roster()
     LIVE = NEXT
+    use_limits(offered_limits(network_limits(&NEXT)))
     initial_membership()
     let folder = path.dirname(dest)
     let parent: &[u8] = if folder.len() == 0 { "." } else { folder }
-    var stage: [u8; >..<] = []
-    // Resolve links and dot segments before staging anything. The source
-    // directory and all its descendants must remain available for backups.
-    if !portable {
-        let source_len = path.canonicalize(&mut stage, &LIVE.store).unwrap_or(0)
-        let parent_len = path.canonicalize(&mut stage, parent).unwrap_or(0)
-        if source_len == 0 || parent_len == 0 { return bad("cannot resolve source or destination parent") }
-        if parent_len >= source_len && equal_bytes(&stage[0..source_len], &stage[source_len..2 * source_len]) &&
-            (parent_len == source_len || stage[2 * source_len] == b'/' || stage[2 * source_len] == b'\\' || source_len == 1) {
-            return bad("choose a recovery destination outside the original storage directory")
-        }
-        stage.clear()
-    }
-    if temp.create_dir_in(parent, ".rift-recover-", &mut stage).is_err() { return bad("cannot create recovery staging directory") }
-    if !write_survivor(&stage) || !permissions.copy_archive(&stage, !portable) ||
-        !missing(dest) || file.rename(&stage, dest).is_err() {
-        let _ = dir.remove_all(&stage)
+    if PREPARED.len() == 0 || !write_survivor(&PREPARED) || !permissions.copy_archive(&PREPARED, !portable) ||
+        !missing(dest) || file.rename(&PREPARED, dest).is_err() {
+        discard_prepared()
         return bad("cannot verify or publish recovered storage")
     }
+    PREPARED.clear()
     if !sync_directory(parent) { return bad("new directory published but its parent could not be synced") }
     if config.SEEDING { return true }
     if staged {
@@ -153,6 +181,7 @@ pub fn recover(dest: &[u8], group: &[u8]) -> bool {
     LIVE = NEXT
     initial_membership()
     use_limits(LIVE.anchor)
+    start_queues()
     if !has_store() { return bad("the source must contain both raft.lock and raft.state") }
     var source = match disk.open(&LIVE.store, LIVE.group_id, LIVE.id, SLOTS) {
         Ok(v) => v,
@@ -160,7 +189,8 @@ pub fn recover(dest: &[u8], group: &[u8]) -> bool {
     }
     permissions.commit()
     bus.commit()
-    let ok = read_survivor(&mut source) && publish_survivor(dest, group, false)
+    let ok = prepare_recovery(dest, false) && read_survivor(&mut source) && publish_survivor(dest, group, false)
+    if !ok { discard_prepared() }
     let closed = disk.close(source)
     ok && closed.is_ok()
 }

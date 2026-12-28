@@ -77,7 +77,7 @@ precedence over that list. Ordinary routes can use [fallbacks](operations.md#rec
 
 Rift validates references, duplicate addresses, host patterns, handler types
 and unknown configuration keys before activating a configuration. The limits
-are 128 listeners, 512 backend slots including managed targets and 1,024 explicit
+are 256 listeners, 1,024 backend slots including managed targets and 4,096 explicit
 host patterns. A listener's default route uses no pattern slot.
 
 ## Hooks
@@ -211,7 +211,10 @@ policy. Dynamic replies bypass the status cache.
 
 Command names use the same length and character limits as backend names.
 Rift matches commands without regard to ASCII case. Built-in names
-`server`, `hub`, `lobby`, `queue` and `perms` are reserved. Lua and Wasm
+`server` and `hub` are reserved for the proxy and backend.
+Use [`network.commands`](network-protocol.md#proxy-commands) to choose which
+ones Rift handles. A registered `lobby`, `queue`, `perms` or `rp` command
+overrides the corresponding built-in. Lua and Wasm
 share a total of 64 command names including aliases. A registered command
 always consumes the input, even when the handler returns nothing.
 
@@ -255,9 +258,17 @@ rift.command("choose", {
 
 The callback sees the current argument `word`, its one-based `position`
 and `args` including trailing spaces. For `/choose color gr` these are
-`"gr"`, `2` and `"color gr"`. After a space, `word` is empty. Fixed and
-returned lists accept up to 32 distinct UTF-8 words of 1 to 64 bytes
-each. Rift filters the results by prefix without regard to ASCII case.
+`"gr"`, `2` and `"color gr"`. After a space, `word` is empty.
+
+Fixed lists and callbacks accept up to 1,024 entries of 1 to 256 UTF-8
+bytes each. Spaces are allowed. Control characters are invalid. Rift
+matches prefixes without regard to ASCII case, removes exact duplicates
+and sends up to 100 matches. Fixed choices are sorted by name. Callbacks
+control the order of dynamic choices. To attach a tooltip, return an
+entry such as `{text="green", tooltip={text="Grass", color="green"}}`.
+Tooltip strings are literal and follow the same limits as entry text.
+Text components can use up to 32 KiB of serialized JSON.
+
 Returning `nil` yields no suggestions. Rift checks the registered
 permission before calling either handler and again before sending
 completions. A failed completion produces an empty result.
@@ -372,6 +383,12 @@ game alone, even if it replaced the first game in the group.
 | `rift.permissions.groups()`, `track(name)`, `nodes(kind, name)` | Group, track and direct node [reports](permissions.md#read-the-live-store) |
 | `rift.permissions.compiled(target)`, `compiled_group(name)`, `profile(target, server)` | Resolved permission and metadata tables |
 | `rift.permissions.apply(arguments)`, `revision()` | [Edit permissions with the caller's authority](permissions.md#edit-permissions-from-lua), or read the current revision |
+| `rift.clock()` | Monotonic seconds from a fixed point in this process, with microsecond resolution |
+| `rift.time()` | Unix time in whole seconds |
+| `rift.try(fn, ...)` | Like `pcall`, returns a success flag followed by the results or error |
+| `rift.enabled` | True when the local message broker is available to callbacks |
+| `rift.servers.create(group, reply)` | Queue a new instance and return its reply subject |
+| `rift.servers.start(name, reply)`, `stop(name, reply)`, `remove(name, reply)` | Queue a [managed server operation](#managed-server-replies) and return its reply subject |
 | `rift.servers.sync(source)` | Whether a [Git template sync](templates.md) was queued on this host |
 | `rift.servers.download(template, refresh)` | Whether a software check or download was queued. Pass optional `true` for a fresh download |
 | `rift.publish(subject, payload, reply)` | Delivery count, with an optional reply subject |
@@ -411,6 +428,43 @@ Bus events contain `subject`, binary-safe `payload`, optional `reply` and
 `principal`, plus `subscription` and `queue_group`. Cluster writes require
 configured cluster storage and an available leader. An empty value deletes
 the key. Changes commit asynchronously. The `control.` prefix is reserved.
+
+## Managed server replies
+
+In a running callback, `create`, `start`, `stop` and `remove` return a
+unique `_INBOX.rift.lua.*` subject. You can instead supply a literal
+`_INBOX.` subject up to 256 bytes. The `_INBOX.decision.` prefix is
+reserved. To receive a reply, configure a matching subscription ahead
+of time, even on a proxy with no network broker listener.
+
+```lua
+local waiting = {}
+rift.on("message", function(m)
+    if waiting[m.subject] then
+        waiting[m.subject] = nil
+        print(m.payload)
+    end
+end)
+rift.command("provision", {console = true, run = function()
+    local inbox = rift.servers.create("arena")
+    waiting[inbox] = true
+    return inbox
+end})
+rift.setup({
+    messaging = {subscriptions = {{subject = "_INBOX.rift.lua.*", scope = "local"}}},
+})
+```
+
+The JSON payload contains `ok` and either `data` with the operator receipt
+or `error` with the refusal reason. A receipt acknowledges a request.
+Check [server state](managed-servers.md#operate-a-running-server) before
+depending on a child process being ready or stopped. Replies are ephemeral.
+The queue accepts 64 pending operations. Invalid arguments and a full
+queue raise a Lua error. Console and HTTP callers need `servers` permission.
+
+`rift.servers.download(template, "_INBOX.install")` uses the same reply
+mechanism. With a boolean refresh flag or no second argument, `download`
+continues to return a boolean immediately.
 
 ## Timers and reloads
 
@@ -462,5 +516,6 @@ Remove a static backend and its route, fallback and policy references in the
 same edit. Reload takes it out of destination lists immediately. Players
 already there keep their connections and can transfer out. Rift reserves
 their slot until it is no longer referenced, even if the table is reordered.
-Fixed managed launch identities and replicated queue layouts still have
-their own compatibility checks.
+See [shared queue changes](clustering.md#queue-reservations) for the
+agreement needed across cluster members and [managed servers](managed-servers.md)
+for launch identity requirements.

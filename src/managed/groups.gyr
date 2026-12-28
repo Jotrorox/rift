@@ -1,3 +1,4 @@
+use cluster
 use config
 use control
 use players
@@ -10,7 +11,8 @@ static var DISCOVERY_UNTIL: u64 = 0
 // Use the same overrides as the admission queue so a full instance does
 // not prevent a player from using another member with room.
 pub fn admission_limit(i: usize) -> usize {
-    let direct = policy.capacity(i)
+    if cluster.queues_enabled() { return cluster.queue_capacity(i, group_base(i)) }
+    let direct = policy.member_capacity(i)
     if direct > 0 { return direct }
     let inherited = policy.capacity(group_base(i))
     if inherited > 0 { inherited } else { capacity(i) }
@@ -114,14 +116,19 @@ pub fn choose_except(i: usize, tried: &[bool; MAX], generation: u64 = 0, current
     if selected == config.NONE { None } else { Some(selected) }
 }
 
-fn free_slot(j: usize) -> bool {
+fn usable_slot(j: usize) -> bool {
     if moving_group(j) { return false }
     if distributed(j) && SCHEDULE != AVAILABLE { return false }
     let s = &SERVERS[j]
     !s.active && !s.removing && !s.stopping && s.state == State.Stopped && s.pid == 0 && !control.drained(j) && fits_host(j)
 }
 
+fn free_slot(j: usize) -> bool {
+    usable_slot(j) && (!distributed(j) || can_allocate(LIVE[j].group, j))
+}
+
 fn free_member(g: Group) -> Option<usize> {
+    if !distributed(g.first) && local_registrations(g) >= g.limit { return None }
     var selected = config.NONE
     var best: u64 = 0
     for j in g.first..g.first + g.slots {
@@ -156,10 +163,15 @@ fn can_wake(g: Group) -> bool {
 
 // An owner's final synchronous check closes the race between proxies.
 // Only pending logins may cause registration, never old joined-only rows.
-fn admit_local(i: usize, increase: usize) -> bool {
-    let limit = admission_limit(i)
-    if limit > 0 && SERVERS[i].reservations + increase > limit { return false }
-    if SERVERS[i].active { return true }
+fn admit_local(i: usize, increase: usize, retained: usize) -> bool {
+    // The shared queue has already serialized new group admissions.
+    // Reapplying its balancing target here would reject a member move
+    // that retained a seat. A separate member limit still applies.
+    let limit = if cluster.queues_enabled() { cluster.queue_capacity(i, group_base(i), true) } else { admission_limit(i) }
+    let local_pool = !cluster.queues_enabled() && policy.capacity(group_base(i)) != 0 && policy.member_capacity(i) == 0
+    let fresh = if local_pool { increase - increase.min(retained) } else { increase }
+    if limit > 0 && fresh > 0 && SERVERS[i].reservations + fresh > limit { return false }
+    if SERVERS[i].active { return can_serve(i) }
     if vacancy(i) != VACANT { return false }
     let g = LIVE[i].group
     // Reserve the place during a cooldown. The scaler gives pending
@@ -180,6 +192,20 @@ fn members(g: Group) -> usize {
     count
 }
 
+// Count each game being woken once, even when two pending arrivals on
+// one proxy need different owners before either registration is visible.
+// Idle ports and stale joined-only reports contribute no extra capacity.
+pub fn admission_members(i: usize) -> usize {
+    let g = LIVE[i].group
+    if g.slots == 0 { return 1 }
+    let waking = !slot_active(i)
+    var observed: usize = 0
+    for j in g.first..g.first + g.slots {
+        if j == i || slot_active(j) || waking && SERVERS[j].reservations > SERVERS[j].players { observed += 1 }
+    }
+    observed.min(g.limit)
+}
+
 fn retire(i: usize) {
     withdraw_identity(i)
     SERVERS[i].active = false
@@ -192,7 +218,7 @@ fn retire(i: usize) {
 fn desired(g: Group, load: usize) -> usize {
     let places = (g.capacity * g.percent + 99) / 100
     let need = (load + places - 1) / places + g.spare
-    need.max(g.minimum).min(g.slots)
+    need.max(g.minimum).min(g.limit)
 }
 
 // Back off across generations, even when removing the only failed member
@@ -223,7 +249,10 @@ fn scale(g: Group, now: u64) {
         let demand_ = total_demand(j)
         let reservations = demand_.reservations.max(demand_.players)
         if !slot_active(j) {
-            if across && reservations > 0 {
+            // A connected player can outlive a keeper's controller.
+            // Only a reachable vacancy with a pending wake counts toward
+            // the minimum while the registration is still outstanding.
+            if across && reservations > 0 && (if owns(j) { can_serve(j) } else { remote_status(j) >= SLEEPING }) {
                 if owns(j) && vacancy(j) == VACANT {
                     if !register(j, true) { SERVERS[g.first].scale_at = now + 5000 }
                     return

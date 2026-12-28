@@ -4,10 +4,11 @@
 use hal.host.Errno
 use os.file
 use os.sys
-use str
 
 const LOG_LIMIT: u64 = 32 * 1024 * 1024
-pub const TAIL: usize = 16384
+pub const TAIL: usize = 64 * 1024
+pub struct LogPage { pub cursor: u64, pub truncated: bool, pub has_more: bool }
+pub const EMPTY_LOG: LogPage = LogPage { cursor: 0, truncated: false, has_more: false }
 
 fn regular(pathname: &[u8], flags: i32) -> Result<file.File, Errno> {
     match file.lstat(pathname) {
@@ -60,21 +61,38 @@ fn drain_log(i: usize, reader: &mut file.File) {
     }
 }
 
-fn tail(i: usize, out: &mut [u8; >..]) -> bool {
+// Offsets always count original file bytes, even when JSON encoding later
+// replaces malformed UTF-8. Never skip a partial line between two pages.
+fn tail(i: usize, cursor: Option<u64>, page: &mut LogPage, out: &mut [u8; >..]) -> bool {
     let name = match file_path(&LIVE[i].directory, "rift-server.log") { Ok(p) => p, Err(_) => return false }
-    let f = match regular(&name, sys.O_RDONLY) { Ok(f) => f, Err(_) => return false }
-    var bytes: [u8; TAIL] = [0; TAIL]
-    let length = file.size(&f).unwrap_or(0)
-    let offset = if length > TAIL as u64 { length - TAIL as u64 } else { 0 }
-    let result = file.read_at(&f, &mut bytes, offset)
-    let _ = file.close(f)
-    let n = match result { Ok(n) => n, Err(_) => return false }
-    var first: usize = 0
-    if offset > 0 {
-        if let Some(newline) = str.find(&bytes[0..n], 10) {
-            if newline + 1 < n { first = newline + 1 }
+    page = EMPTY_LOG
+    let f = match regular(&name, sys.O_RDONLY) {
+        Ok(f) => f,
+        Err(e) => {
+            page.truncated = cursor.unwrap_or(0) > 0
+            return e.code == sys.ENOENT
         }
     }
-    out.extend(&bytes[first..n])
+    let length = match file.size(&f) { Ok(n) => n, Err(_) => { let _ = file.close(f); return false } }
+    page.truncated = cursor.unwrap_or(0) > length
+    let last = if length > TAIL as u64 { length - TAIL as u64 } else { 0 }
+    let start = if page.truncated { last } else { cursor.unwrap_or(last) }
+    let limit = (length - start).min(TAIL as u64) as usize
+    var data: [u8; TAIL] = [0; TAIL]
+    var n: usize = 0
+    while n < limit {
+        match file.read_at(&f, &mut data[n..limit], start + n as u64) {
+            Ok(k) => { if k == 0 { break }; n += k }
+            Err(e) => {
+                if e.code == sys.EINTR { continue }
+                let _ = file.close(f)
+                return false
+            }
+        }
+    }
+    let _ = file.close(f)
+    page.cursor = start + n as u64
+    page.has_more = n == limit && page.cursor < length
+    out.extend(&data[0..n])
     true
 }

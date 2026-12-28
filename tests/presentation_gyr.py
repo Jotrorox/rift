@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import socket
 import struct
+import tempfile
 import time
 import uuid
 import zlib
@@ -145,7 +146,7 @@ class Lobby(Backend):
 class Viewer(Client):
     command = NetworkClient.command
 
-    def __init__(self, port, v, name="Alice", host="localhost"):
+    def __init__(self, port, v, name="Alice", host="localhost", language="de_de"):
         super().__init__(port, 2, v, host)
         self.protocol, self.packets, self.name = v, PROTOCOLS[v], name
         self.read_timeout = 4
@@ -156,7 +157,7 @@ class Viewer(Client):
             self.threshold = read_varint(io.BytesIO(data))
             packet, data = self.receive()
         assert packet == 2, (v, packet, data)
-        settings = client_settings(v).replace(b"en_us", b"de_de")
+        settings = client_settings(v).replace(string("en_us"), string(language), 1)
         if v >= 764:
             self.send(3)
             self.send(0, settings)
@@ -414,7 +415,58 @@ rift.command("pick", function(p)
     }))
     return true
 end)
+rift.command("redraw", function(p)
+    local button = {slot=2, item="paper", name="A", id="buy", payload={amount=5}}
+    if p.args=="touch" or p.args=="price" then
+        button.name="B"
+        if p.args=="price" then button.payload.amount=6 end
+        assert(rift.update_menu(p.uuid,"shop",{slots={button}}))
+    else
+        assert(rift.menu(p.uuid,{id="shop",type="hopper",slots={button}}))
+    end
+    return true
+end)
+rift.command("many", function(p)
+    local slots={}
+    for i=1,54 do
+        slots[i]={slot=i-1,item="straw_bed",id="claim",close=true,payload=string.rep("private",550)..i}
+    end
+    assert(rift.menu(p.uuid,{id="cards",rows=6,slots=slots,state={key=string.rep("state",3000)}}))
+    return true
+end)
+rift.command("nested",function(p)
+    local list={}
+    for i=1,2 do
+        local inputs={}
+        for j=1,32 do inputs[j]={type="boolean",key="ready"..j,label="Ready?"} end
+        list[i]={type="notice",title="Form",inputs=inputs,
+          action={label="Submit",action={type="dynamic/custom",id="form"..i}}}
+    end
+    assert(rift.dialog(p.uuid,{type="dialog_list",title="Choose",dialogs=list}))
+    return true
+end)
+rift.command("styled",function(p)
+    local t=rift.text
+    local args={team={style="<#55ffff><bold>"},name={text="Steve",color="gold"},tag="<red>raw"}
+    assert(t.plain({mini="<team>[<tag>]</team> <name>",args=args})=="[<red>raw] Steve")
+    local raw=t.render(t.mini("<shadow:black><lang:menu.quit><sprite:item/diamond></shadow>"))
+    assert(raw.extra[1].shadow_color==1073741824 and raw.extra[1].extra[1].translate=="menu.quit")
+    assert(raw.extra[2].extra[1].sprite=="item/diamond")
+    return {message=t.mini("<team>[<tag>]</team> <name>",args)}
+end)
 rift.on("menu", function(p)
+    if p.menu=="shop" then
+        if p.kind=="click" then assert(rift.players.message(p.uuid,p.action..p.payload.amount)) end
+        if p.kind=="close" then assert(rift.players.message(p.uuid,"shop:"..p.reason)) end
+        return
+    end
+    if p.menu=="cards" then
+        if p.kind=="click" then
+            assert(p.payload==string.rep("private",550).."3" and #p.state.key==15000)
+            assert(rift.players.message(p.uuid,"large click"))
+        end
+        return
+    end
     if p.menu=="rename" then
         if p.kind=="text" then assert(rift.players.message(p.uuid,"typing:"..p.text)) end
         if p.kind=="click" then assert(rift.players.message(p.uuid,p.action..":"..p.text)) end
@@ -443,6 +495,11 @@ rift.command("survey", function(p)
     return true
 end)
 rift.on("dialog",function(p)
+    if p.action=="form2" then
+        assert(p.values.ready32 and p.values.other==nil)
+        assert(rift.players.message(p.uuid,"nested reply"))
+        return
+    end
     assert(p.action=="submit" and p.values.secret==nil)
     local v=p.values
     assert(rift.players.message(p.uuid, "reply:"..v.name..":"..v.mode..":"..tostring(v.ready)..":"..v.speed..":"..p.payload.token))
@@ -520,6 +577,69 @@ def network_tab(port):
         alice.barrier()
 
 
+def dynamic_screens(port):
+    with Viewer(port, 771, "Forms") as client:
+        client.header("Forms on lobby", "1 / 1")
+        client.command("styled")
+        styled = client.message()
+        assert plain(styled) == "[<red>raw] Steve", styled
+        assert styled["extra"][0]["bold"] and styled["extra"][0]["color"] == "aqua"
+        assert styled["extra"][-1] == {"color": "gold", "text": "Steve"}
+
+        def slots(indexes, cursor=False):
+            for index in indexes:
+                data = io.BytesIO(client.expect(client.slot_id))
+                assert read_varint(data) == window
+                version = read_varint(data)
+                assert data.read(2) == struct.pack(">h", index)
+                item = data.read()
+                assert b"private" not in item and b"state" not in item
+            if cursor:
+                assert client.expect(89) == b"\0"
+            return version
+
+        client.command("redraw")
+        window = read_varint(io.BytesIO(client.expect(client.open_id)))
+        original = slots(range(5), True)
+        client.command("redraw touch")
+        cosmetic = slots([2])
+        assert cosmetic != original
+        client.barrier()
+        for state in (original, cosmetic):
+            client.click(window, state)
+            slots(range(5), True)
+            assert plain(client.message()) == "buy5"
+        client.command("redraw")
+        cosmetic = slots([2])  # same owner, type and ID, no close/open
+        client.barrier()
+        client.command("redraw price")
+        price = slots([2])
+        client.click(window, cosmetic)
+        slots(range(5), True)
+        client.barrier()  # a payload change invalidates the old click
+        client.click(window, price)
+        slots(range(5), True)
+        assert plain(client.message()) == "buy6"
+        client.send(client.click_id + 1, varint(window))
+        assert plain(client.message()) == "shop:player"
+
+        client.command("many")
+        window = read_varint(io.BytesIO(client.expect(client.open_id)))
+        version = slots(range(54), True)
+        client.click(window, version)
+        assert client.expect(17) == varint(window)
+        assert plain(client.message()) == "large click"
+
+        client.command("nested")
+        definitions = nbt(io.BytesIO(client.expect(133)[1:]))["dialogs"]
+        assert [len(d["inputs"]) for d in definitions] == [32, 32]
+        route = string(definitions[1]["action"]["action"]["id"])
+        values = b"\12\1\0\7ready32\1\1\0\5other\1\0"
+        client.send(65, route + varint(len(values)) + values)
+        assert plain(client.message()) == "nested reply"
+        client.barrier()
+
+
 def interactions(port, lobby):
     with Viewer(port, 771, "Carol") as client:
         client.header("Carol on lobby", "1 / 1")
@@ -547,7 +667,7 @@ def interactions(port, lobby):
         assert lobby.settings == [b"\0\xff\xff\xff\xff\x0f\xff\xff\0\0\0\0"], lobby.settings
         window, state = client.menu()
         client.command("patch")
-        for index in range(5):
+        for index in (1, 2, 3):
             data = io.BytesIO(client.expect(client.slot_id))
             assert read_varint(data) == window
             version = read_varint(data)
@@ -555,8 +675,13 @@ def interactions(port, lobby):
             contents = data.read()
             if index == 2:
                 assert b"Next" in contents
-            assert (contents != b"\0") == (1 <= index <= 3)
+            assert contents != b"\0"
+        client.barrier()
+        client.click(window, state)  # previous action is no longer safe
+        for _ in range(5):
+            client.expect(client.slot_id)
         client.expect(89)
+        client.barrier()
         client.click(window, version)
         assert client.expect(17) == varint(window)
         assert plain(client.message()) == "patched"
@@ -587,7 +712,30 @@ def interactions(port, lobby):
         assert lobby.forwarded == [(771, 65, raw)], lobby.forwarded
 
 
+def settings_capacity(binary):
+    from script_gyr import check
+
+    script = """
+        local function labels(prefix,n)
+            local entries={}
+            for i=1,n do entries["key"..i]=prefix..i end
+            return entries
+        end
+        local hosts={}
+        for i=1,256 do hosts["host"..i..".test"]={motd="host"..i} end
+        return {listeners={public="127.0.0.1:0"},backends={lobby="127.0.0.1:25566"},
+            routes={public="lobby"},server_list={hosts=hosts},
+            text={messages=labels("main",1024),languages={de=labels("de",1024),fr=labels("fr",1024)}}}
+    """
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "rift.lua"
+        check(binary, path, script)
+        check(binary, path, script.replace("1,256", "1,257"), "too many server_list.hosts")
+        check(binary, path, script.replace('labels("fr",1024)', 'labels("fr",1025)'), "too many messages")
+
+
 def exercise(binary, versions):
+    settings_capacity(binary)
     with contextlib.ExitStack() as stack:
         first = Lobby("lobby", 32)
         second = Lobby("arena", -1)
@@ -651,6 +799,7 @@ def exercise(binary, versions):
                 if v >= 765:
                     tab_order(port, v)
             network_tab(port)
+            dynamic_screens(port)
             interactions(port, first)
             assert not first.errors and not second.errors, (first.errors, second.errors)
             print(f"ok: server list, network tabs, localized chat, overlays and supported screens on {len(versions)} protocols")

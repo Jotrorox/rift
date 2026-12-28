@@ -18,8 +18,8 @@ const HOST_ACTIVE: u8 = managed.OP_LAST + 1
 const HOST_CORDON: u8 = HOST_ACTIVE + 1
 const HOST_DRAIN: u8 = HOST_ACTIVE + 2
 const CACHE_WARM: u8 = HOST_ACTIVE + 3
-const HERE: usize = bus.PEERS
-const HOST_COUNT: usize = bus.PEERS + 1
+const HERE: usize = config.SERVICE_ROUTES
+const HOST_COUNT: usize = HERE + 1
 
 struct FleetSlot {
     flags: u8, status: u8, template: [u8; ..32], cache: u8, mb: usize,
@@ -44,18 +44,26 @@ static var LOCAL_HOST: [u8; 5] = [b'l', b'o', b'c', b'a', b'l']
 
 fn host_name(host: usize) -> &[u8] {
     if host == HERE {
+        if NODES.name.len() != 0 { return &NODES.name }
         if LIVE.name.len() == 0 { return &LOCAL_HOST }
         return &LIVE.name
     }
+    if host >= bus.PEERS { return &NODES.hosts[host - bus.PEERS].name }
+    if NODES.agent { return &NODES.controllers[host].name }
     &LIVE.members[host].name
 }
 
 fn host_id(name: &[u8]) -> Option<usize> {
+    if name.len() == 0 { return None }
     if equal_bytes(name, host_name(HERE)) { return Some(HERE) }
+    for j, host in NODES.hosts { if equal_bytes(&host.name, name) { return Some(bus.PEERS + j) } }
     member(name)
 }
 
 fn known_host(host: usize) -> bool {
+    if host >= bus.PEERS && host < HERE {
+        return !NODES.agent && host - bus.PEERS < NODES.hosts.len() && NODES.hosts[host - bus.PEERS].name.len() != 0
+    }
     if host != HERE { return host < LIVE.members.len() && REQUESTED[host].targets.len() != 0 && !retired(LIVE.members[host].id) }
     for i in 0..config.NBACKENDS { if managed.local_launch(i) { return true } }
     false
@@ -63,13 +71,13 @@ fn known_host(host: usize) -> bool {
 
 fn host_online(host: usize) -> bool {
     if host == HERE { return control.READY && !control.DRAINING }
-    serving_peer(host) && MACHINES[host].until > clock.monotonic_us()
+    service_connected(host) && MACHINES[host].until > clock.monotonic_us()
 }
 
 fn controls_host(peer: usize) -> bool {
     var matched = false
     for i in &EXPORTED {
-        if !managed.distributed(i) { continue }
+        if !NODES.agent && !managed.distributed(i) { continue }
         if !controlled_by(i, peer) { return false }
         matched = true
     }
@@ -184,7 +192,7 @@ fn host_command(action: &[u8], who: &[u8], out: &mut [u8; >..]) -> bool {
         return fleet_error(out, "Host unavailable or control over every hosted group is required.")
     }
     for i in 0..config.NBACKENDS {
-        if managed.distributed(i) && fleet_queue(peer, i, code) {
+        if (managed.distributed(i) || peer >= bus.PEERS && peer < HERE) && fleet_queue(peer, i, code) {
             fmt.push(out, "Requested {} on {}.", action, who)
             return true
         }

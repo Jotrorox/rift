@@ -11,6 +11,7 @@ import time
 
 from bus_gyr import (HOST, OK, binary_argument, failure, frame, high_slot_members, network, publish, read_frame,
                      request, send_one, service, string, subscribe, unpack_message)
+from cluster_membership import closed_ports
 from cluster_streams import converge
 from managed_gyr import free_range
 from managed_peers import crash, membership, online, state, until
@@ -249,8 +250,7 @@ async def failover(nodes):
     print("ok: final owner slot, broker failover, matching grants, report relay and remote revocation")
 
 
-async def kept_failover(nodes):
-    """Keep a launch alive across an election without extending service authority."""
+async def kept_cluster(nodes, mismatched=False):
     owner, alternate, third = nodes
     for node in nodes:
         (node.root / f"state-{node.name}").mkdir()
@@ -260,16 +260,18 @@ async def kept_failover(nodes):
 
     port = free_range(1)
     (owner.root / "shared").mkdir()
-    spec = f"directory='shared',keep_running=true,keep_timeout_ms=20000,{launch(owner)}"
+    spec = f"directory='shared',keep_running=true,keep_timeout_ms=60000,{launch(owner)}"
     addresses = ",".join(f"'{HOST}:{n.bus}'" for n in nodes[1:])
     config = owner.source(
         callback=f"managed_servers={{lobby={{{spec}}}}},", backend=port,
         cluster=cluster(owner, "exports={'lobby'}"), extra=f"ca='ca.pem',failover={{{addresses}}},")
     grants = "{preset='backend',publish={'game.login'},subscribe={'game.login'}}"
+    sources = {owner: config}
     for node in nodes[1:]:
-        acl = grants if node is alternate else grants.replace("game.login", "game.>")
-        node.start(node.source(cluster=cluster(node, "owners={lobby='owner'}"), backend=port,
-                               extra=f"delegated={{lobby={acl}}},"))
+        acl = grants.replace("game.login", "game.>") if mismatched and node is third else grants
+        sources[node] = node.source(cluster=cluster(node, "owners={lobby='owner'}"), backend=port,
+                                    extra=f"delegated={{lobby={acl}}},")
+        node.start(sources[node])
     owner.start(config)
     leader = await converge(nodes)
     if leader is not owner:
@@ -279,7 +281,15 @@ async def kept_failover(nodes):
     first = await identity(owner, "lobby", alternates=nodes[1:])
     for node in nodes[1:]:
         online(node, "running", "lobby")
-    alternate.env["INSTANCE"] = first["RIFT_BUS_TOKEN"]
+        node.env["INSTANCE"] = first["RIFT_BUS_TOKEN"]
+    restart = {node: source.replace("bootstrap=true", "bootstrap=false") for node, source in sources.items()}
+    return first, restart, port
+
+
+async def kept_failover(nodes):
+    """Keep a launch alive across an election without extending service authority."""
+    owner, alternate, third = nodes
+    first, restart, port = await kept_cluster(nodes, mismatched=True)
     async with alternate.client("INSTANCE", idle_timeout=20) as client:
         messages, _hold = await subscribe(client, "game.login")
         crash(owner)
@@ -298,7 +308,7 @@ async def kept_failover(nodes):
             failure(await request(fresh, "rift.control.status", b"{}"), 1)
             failure(await request(fresh, "game.other", b"{}"), 1)
             assert unpack_message(await read_frame(messages))[2] == b"reconnected"
-        owner.start(config.replace("bootstrap=true", "bootstrap=false"))
+        owner.start(restart[owner])
         await converge(nodes)
         assert first == await identity(owner, "lobby", reattached=True, alternates=nodes[1:])
         online(alternate, "running", "lobby")
@@ -308,6 +318,8 @@ async def kept_failover(nodes):
         await asyncio.wait_for(client.wait_closed(), 5)
     await refused(alternate, first)
     state(owner, "stopped", "lobby")
+    for node in nodes[1:]:
+        until((node.root / f"state-{node.name}" / ".rift-broker-logins").exists, lambda exists: not exists)
     owner.command("start lobby")
     second = await identity(owner, "lobby", before=first, alternates=nodes[1:])
     online(alternate, "running", "lobby")
@@ -324,7 +336,7 @@ async def kept_failover(nodes):
         with socket.create_server((HOST, port)):
             await asyncio.wait_for(client.wait_closed(), 6)
             await refused(alternate, second)
-    owner.start(config.replace("bootstrap=true", "bootstrap=false"))
+    owner.start(restart[owner])
     await converge(nodes)
     last = await identity(owner, "lobby", before=second, alternates=nodes[1:])
     online(alternate, "running", "lobby")
@@ -339,12 +351,103 @@ async def kept_failover(nodes):
         await asyncio.wait_for(client.wait_closed(), 6)
         with socket.create_connection((HOST, port), timeout=2):
             await refused(alternate, last)
-    owner.start(config.replace("bootstrap=true", "bootstrap=false"))
+    owner.start(restart[owner])
     await converge([owner, alternate])
     assert last == await identity(owner, "lobby", reattached=True, alternates=nodes[1:])
     owner.command("shutdown all")
     assert owner.process.wait(timeout=8) == 0
     print("ok: kept broker login survives owner loss, election and reattachment, expires on death or partition")
+
+
+async def broker_restart(nodes):
+    """Prove a previously delegated launch again after all brokers restart."""
+    owner, alternate, third = nodes
+    game, restart, port = await kept_cluster(nodes)
+
+    def cache(node):
+        return node.root / f"state-{node.name}" / ".rift-broker-logins"
+
+    def checkpoint(node, previous=None):
+        path = cache(node)
+        until(lambda: path.is_file() and path.read_bytes() != previous, bool)
+        sealed = path.read_bytes()
+        assert path.stat().st_mode & 0o777 == 0o600 and sealed.startswith(b"GYR\x01")
+        assert game["RIFT_BUS_TOKEN"].encode() not in sealed
+        assert game["RIFT_BUS_TOKEN"] not in node.log.read_text()
+        return sealed
+
+    records = {}
+    for node in nodes[1:]:
+        record = checkpoint(node)
+        records[node] = record
+        archive = node.root / f"portable-{node.name}.rift"
+        assert node.command(f"cluster backup {archive}")["ok"]
+        backup = archive.read_bytes()
+        assert record not in backup and game["RIFT_BUS_TOKEN"].encode() not in backup
+    assert not cache(owner).exists()
+    for node in nodes:
+        crash(node)
+    alternate.start(restart[alternate])
+    assert not alternate.command("cluster")["state"]["ready"]
+    closed_ports(alternate)
+    third.start(restart[third])
+    await converge(nodes[1:])
+    for node in nodes[1:]:
+        checkpoint(node, records[node])
+        async with node.client("INSTANCE") as client:
+            await publish(client, "game.login", b"resumed")
+            failure(await request(client, "game.other", b"{}"), 1)
+            assert isinstance(await service(client, "rift.perms.revision"), int)
+            await service(client, "rift.server.state", {"state": "idle"}, ok=False)
+
+    # Changing grants consumes the old authorization. Restoring the
+    # original config cannot reactivate it while the owner is absent.
+    for source in (restart[alternate].replace("game.login", "game.other"), restart[alternate]):
+        crash(alternate)
+        alternate.start(source)
+        await converge(nodes[1:])
+        await refused(alternate, game)
+        assert not cache(alternate).exists()
+
+    crash(third)
+    path = cache(third)
+    sealed = path.read_bytes()
+    path.write_bytes(sealed[:-1] + bytes([sealed[-1] ^ 1]))
+    third.start(restart[third])
+    await converge(nodes[1:])
+    await refused(third, game)
+    assert not path.exists()
+
+    # A new owner confirmation restores eligibility. Even a matching
+    # registration and record cannot replace proof from the same keeper.
+    owner.start(restart[owner])
+    await converge(nodes)
+    assert game == await identity(owner, "lobby", reattached=True, alternates=nodes[1:])
+    for node in nodes[1:]:
+        checkpoint(node)
+
+    crash(owner)
+    await converge(nodes[1:])
+    online(alternate, "unreachable", "lobby")
+    # Removing a delegation also drops the verifier already in memory.
+    disabled = "".join(line for line in restart[alternate].splitlines(True) if "delegated=" not in line)
+    for source in (disabled, restart[alternate]):
+        alternate.config.write_text(source)
+        alternate.command("reload")
+        await refused(alternate, game)
+        assert not cache(alternate).exists()
+
+    crash(third)
+    os.kill(game["pid"], signal.SIGTERM)
+    until(lambda: (owner.root / "shared.rift-keeper/session").exists(), lambda present: not present)
+    with socket.create_server((HOST, port)):
+        third.start(restart[third])
+        await converge(nodes[1:])
+        await refused(third, game)
+        await asyncio.sleep(3.2)
+        await refused(third, game)
+        assert not cache(third).exists()
+    print("ok: alternate restart needs a live keeper, quorum, matching grants and an intact local record")
 
 
 if __name__ == "__main__":
@@ -360,3 +463,5 @@ if __name__ == "__main__":
         if sys.platform in ("darwin", "linux"):
             with network(binary, ["owner", "alternate", "third"]) as nodes:
                 asyncio.run(kept_failover(nodes))
+            with network(binary, ["owner", "alternate", "third"]) as nodes:
+                asyncio.run(broker_restart(nodes))

@@ -512,6 +512,7 @@ pub fn action(verb: &[u8], target: &[u8], argument: &[u8]) -> bool {
 // lookup and bind the action to the original connection and process.
 pub fn action_at(i: usize, verb: &[u8], argument: &[u8], receipt: usize = 0) -> bool {
     let row = match remote(i) { Some(p) => p, None => return false }
+    if equal_bytes(verb, "player.transfer") && !peer_supports(row.peer, TRANSFER_FEATURE) { return false }
     // Connection IDs restart at one after a process restart. Matching
     // both the process epoch and session prevents late actions on a relog.
     var key: [u8; 32] = [0; 32]
@@ -536,6 +537,7 @@ fn deliver_action(peer: usize, body: &[u8]) -> Result<bool, bytes.Error> {
     if equal_bytes(verb, "membership") { return Ok(receive_membership(peer, key, data)) }
     if equal_bytes(verb, "campaign") { return Ok(receive_handoff(peer, data)) }
     if equal_bytes(verb, "admission") { return Ok(stage_batch(LIVE.members[peer].id, data)) }
+    if equal_bytes(verb, "queue.layout") { return Ok(layout_vote(LIVE.members[peer].id, data)) }
     if str.starts_with(verb, "config.") { return Ok(deployment_action(peer, verb, key, data)) }
     if equal_bytes(verb, "template.sync") { return Ok(sync_template(peer, key, data)) }
     if equal_bytes(verb, "template.result") { return Ok(template_result(peer, key, data)) }
@@ -553,6 +555,7 @@ fn deliver_action(peer: usize, body: &[u8]) -> Result<bool, bytes.Error> {
     if is_witness() || witness(LIVE.members[peer].id) { return Ok(false) }
     if equal_bytes(verb, "ui.event") { return Ok(presentation.remote_event(peer, key, data)) }
     if equal_bytes(verb, "ui.retire") { return Ok(presentation.remote_retire(peer, key)) }
+    if equal_bytes(verb, "player.result") { return Ok(bus.transfer_result(peer, key, data)) }
     if equal_bytes(verb, "player.broadcast") { return Ok(bus.receive_broadcast(key, data)) }
     if equal_bytes(verb, "broadcast") && key.len() == 0 && data.len() <= 2048 {
         let _ = players.broadcast(data)
@@ -567,6 +570,7 @@ fn deliver_action(peer: usize, body: &[u8]) -> Result<bool, bytes.Error> {
     if equal_bytes(verb, "player.actor") { return bus.confirm_actor(peer, slot, data) }
     if equal_bytes(verb, "player.ui") { return Ok(presentation.accept_draw(peer, slot, data)) }
     if equal_bytes(verb, "player.present") { return bus.receive_text(slot, data) }
+    if equal_bytes(verb, "player.transfer") { return bus.receive_transfer(peer, slot, data) }
     if equal_bytes(verb, "player.move") { return bus.receive_move(slot, data) }
     if equal_bytes(verb, "message") { return Ok(players.send(slot, data)) }
     if equal_bytes(verb, "kick") { return Ok(players.kick(slot, data)) }

@@ -157,15 +157,21 @@ pub fn background(m: &mut lua.VM) {
             let _ = ipc.byte(&RX[i], &mut r)
             let _ = ipc.read(&RX[i], &mut r)
             let data = ipc.read(&RX[i], &mut r)
-            w.drew = match w.screen {
-                ipc.SHOW_MENU => presentation.menu(m, w.slot, data),
-                ipc.SHOW_DIALOG => presentation.dialog(m, w.slot, data),
-                ipc.PATCH_MENU => presentation.screen_owner(w.slot) == i + 1 && presentation.update_menu(m, w.slot, data, ipc.read(&RX[i], &mut r)),
-                ipc.BOSS_BAR => presentation.boss_bar(m, w.slot, data, ipc.read(&RX[i], &mut r)),
-                _ => false,
+            let raw = if w.screen == ipc.PATCH_MENU || w.screen == ipc.BOSS_BAR { ipc.read(&RX[i], &mut r) } else { data }
+            var body: [u8; >..] = []
+            if w.screen == ipc.MENU_DATA {
+                w.drew = draw_large_menu(i, m, w.slot, data)
+            } else if presentation.scope_document(&LIVE[i].name, raw, &mut body) {
+                w.drew = match w.screen {
+                    ipc.SHOW_MENU => presentation.menu(m, w.slot, &body, i + 1),
+                    ipc.SHOW_DIALOG => presentation.dialog(m, w.slot, &body, i + 1),
+                    ipc.PATCH_MENU => presentation.screen_owner(w.slot) == i + 1 && presentation.update_menu(m, w.slot, data, &body),
+                    ipc.BOSS_BAR => presentation.boss_bar(m, w.slot, data, &body),
+                    _ => false,
+                }
             }
-            if w.drew && (w.screen == ipc.SHOW_MENU || w.screen == ipc.SHOW_DIALOG) { presentation.set_owner(w.slot, i + 1) }
         }
+        forget_large_menu(i)
         w.screen = 0
         event.wake_set(w.task)
     }
@@ -185,9 +191,11 @@ async fn service(i: usize, r: &mut ipc.Reader, f: &ipc.Frame, actor: &[u8] = "")
     if i >= MAX {
         let owner = i % MAX
         match op {
-            ipc.CLOCK | ipc.HAS | ipc.META | ipc.PERMISSION_CALL | ipc.TEXT_RENDER |
+            // Bus replies carry a u64 sequence even on denial. Let the
+            // bus handler reject inactive workers using that response.
+            ipc.BUS_CALL | ipc.CLOCK | ipc.HAS | ipc.META | ipc.PERMISSION_CALL | ipc.TEXT_RENDER |
                 ipc.TEXT_PLAIN | ipc.TEXT_LEGACY | ipc.TEXT_MINI => {}
-            ipc.STORE_CALL | ipc.OUTBOUND_HTTP | ipc.BUS_CALL | ipc.LEASE => {
+            ipc.OUTBOUND_HTTP | ipc.LEASE => {
                 if !available(owner) || JOB_STATE[i] != JobState.Running {
                     return reply(i, false, 0, "operation requires an active worker")
                 }
@@ -198,11 +206,10 @@ async fn service(i: usize, r: &mut ipc.Reader, f: &ipc.Frame, actor: &[u8] = "")
     if op == ipc.OUTBOUND_HTTP { return await outbound_http(i, r, f) }
     if op == ipc.CLOCK { return worker_clock(i, r, f) }
     if op == ipc.LEASE { return await plugin_lease(i, r, f) }
-    if op == ipc.STORE_CALL { return await store_call(i, r, f) }
     if op == ipc.DEFER { return ipc.done(f, r) && defer_hook(i) }
     if op == ipc.RESOLVE { return resolve_hook(i, r) }
     if op == ipc.PERMISSION_CALL { return await permission_call(i, r, f, actor) }
-    if op == ipc.SERVER_CALL { return server_call(i, r) }
+    if op == ipc.SERVER_CALL { return server_call(i, r, actor) }
     if op == ipc.BUS_CALL { return await bus_call(i, r, f) }
     if op == ipc.UNSUBSCRIBE {
         let handle = ipc.read_wide(f, r)
@@ -232,7 +239,9 @@ async fn service(i: usize, r: &mut ipc.Reader, f: &ipc.Frame, actor: &[u8] = "")
     if op == ipc.TEXT_RENDER || op == ipc.TEXT_PLAIN || op == ipc.TEXT_LEGACY || op == ipc.TEXT_MINI {
         var converted: [u8; >..] = []
         let kind = if op == ipc.TEXT_MINI { 207 } else { 204 + (op - ipc.TEXT_RENDER) as u32 }
-        if !presentation.convert(target, data, kind, &mut converted) || converted.len() > 32767 {
+        var text: [u8; >..] = []
+        if !presentation.scope_text(&LIVE[i % MAX].name, target, &mut text) ||
+            !presentation.convert(&text, data, kind, &mut converted) || converted.len() > 32767 {
             return reply(i, false, 0, "invalid text or language")
         }
         return reply(i, true, 0, &converted)
@@ -258,24 +267,47 @@ async fn service(i: usize, r: &mut ipc.Reader, f: &ipc.Frame, actor: &[u8] = "")
         let filter = if data.len() == 0 { bus.ALL_PLAYERS } else {
             match bus.player_scope(data) { Some(j) => j, None => return reply(i, false, 0, "unknown server") }
         }
-        return reply(i, true, bus.broadcast_text(target, filter), "")
+        var text: [u8; >..] = []
+        if !presentation.scope_text(&LIVE[i % MAX].name, target, &mut text) || text.len() > 32773 { return reply(i, false, 0, "invalid broadcast") }
+        return reply(i, true, bus.broadcast_text(&text, filter), "")
     }
     let row = match bus.target_row(target) { Some(p) => p, None => return result(i, false) }
-    if data.len() > 32773 || extra.len() > 32773 { return reply(i, false, 0, "oversized value") }
-    if op == ipc.SEND || op == ipc.KICK_PLAYER { return result(i, bus.player_text(&row, data, op == ipc.KICK_PLAYER)) }
+    if op == ipc.SEND || op == ipc.KICK_PLAYER {
+        var text: [u8; >..] = []
+        if !presentation.scope_text(&LIVE[i % MAX].name, data, &mut text) || text.len() > 32773 { return reply(i, false, 0, "invalid player message") }
+        return result(i, bus.player_text(&row, &text, op == ipc.KICK_PLAYER))
+    }
+    if op == ipc.ACTION_BAR || op == ipc.TITLE || op == ipc.TAB_LIST {
+        var head: [u8; >..] = []
+        var foot: [u8; >..] = []
+        if !presentation.scope_text(&LIVE[i % MAX].name, data, &mut head) || !presentation.scope_text(&LIVE[i % MAX].name, extra, &mut foot) ||
+            head.len() > 32773 || foot.len() > 32773 { return reply(i, false, 0, "invalid player display") }
+        if row.peer != bus.LOCAL { return result(i, presentation.remote_component(&row, i + 1, op, &head, &foot, &times)) }
+        if op == ipc.ACTION_BAR { return result(i, presentation.action_bar(row.index, &head)) }
+        if op == ipc.TAB_LIST { return result(i, presentation.tab_list(row.index, &head, &foot)) }
+        return result(i, (head.len() > 0 || foot.len() > 0) && presentation.title(row.index, &head, &foot, times[0], times[1], times[2]))
+    }
     if op == ipc.MOVE {
         let to = match bus.destination(data) { Some(to) => to, None => return result(i, false) }
         return result(i, bus.move_player(&row, "", to, "extension", 0, data))
     }
-    if row.peer != bus.LOCAL { return result(i, presentation.remote_component(&row, i + 1, op, data, extra, &times)) }
+    if row.peer != bus.LOCAL {
+        var body: [u8; >..] = []
+        if op == ipc.SHOW_MENU || op == ipc.SHOW_DIALOG {
+            return result(i, presentation.scope_document(&LIVE[i % MAX].name, data, &mut body) &&
+                presentation.remote_component(&row, i + 1, op, &body, extra, &times))
+        }
+        if op == ipc.PATCH_MENU || op == ipc.BOSS_BAR {
+            return result(i, presentation.scope_document(&LIVE[i % MAX].name, extra, &mut body) &&
+                presentation.remote_component(&row, i + 1, op, data, &body, &times))
+        }
+        return result(i, presentation.remote_component(&row, i + 1, op, data, extra, &times))
+    }
     let j = row.index
     let ok = match op {
         ipc.SHOW_MENU | ipc.SHOW_DIALOG | ipc.PATCH_MENU | ipc.BOSS_BAR => await display(i, op, j),
-        ipc.ACTION_BAR => presentation.action_bar(j, data),
-        ipc.TITLE => (data.len() > 0 || extra.len() > 0) && presentation.title(j, data, extra, times[0], times[1], times[2]),
         ipc.CLOSE_MENU => (data.len() == 0 || presentation.screen_owner(j) == i + 1) && presentation.close_menu(j, data),
         ipc.CLEAR_DIALOG => presentation.screen_owner(j) == i + 1 && presentation.clear_dialog(j),
-        ipc.TAB_LIST => presentation.tab_list(j, data, extra),
         _ => return false,
     }
     result(i, ok)

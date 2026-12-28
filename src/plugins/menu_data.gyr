@@ -1,0 +1,61 @@
+// A large menu follows the same request/response path and deadline as a
+// normal menu. The worker pipe owns the payload until the Lua task takes it.
+use bus
+use component_io as ipc
+use lua
+use mem
+use os.file
+use presentation
+use str.utf8
+
+static var MENU_DATA: Option<mem.Rows<u8>> = None
+
+fn exchange_menu(i: usize, payload: &mut mem.Buffer<u8>) -> bool {
+    let owned = MENU_DATA
+    MENU_DATA = None
+    var rows = match owned { Some(r) => r, None => mem.rows<u8>() }
+    let ok = exchange_row(&mut rows, i, payload)
+    MENU_DATA = Some(rows)
+    ok
+}
+
+fn forget_large_menu(i: usize) {
+    if WORKERS[i].screen != ipc.MENU_DATA { return }
+    var old = mem.empty<u8>()
+    let _ = exchange_menu(i, &mut old)
+    let _ = mem.release(old)
+}
+
+fn draw_large_menu(i: usize, m: &mut lua.VM, slot: usize, key: &[u8]) -> bool {
+    var payload = mem.empty<u8>()
+    let _ = exchange_menu(i, &mut payload)
+    var raw: [u8; >..] = []
+    raw.extend(mem.values(&payload))
+    let _ = mem.release(payload)
+    var body: [u8; >..] = []
+    if !presentation.scope_document(&LIVE[i].name, &raw, &mut body) { return false }
+    if key.len() == 0 { return presentation.menu(m, slot, &body, i + 1) }
+    presentation.screen_owner(slot) == i + 1 && presentation.update_menu(m, slot, key, &body)
+}
+
+async fn accept_menu(i: usize, capture: &mut file.File, payload: &mut mem.Buffer<u8>) -> bool {
+    var r = ipc.Reader { at: 4, bad: false }
+    let target = ipc.read(&RX[i], &mut r)
+    let key = ipc.read(&RX[i], &mut r)
+    let size = ipc.read_number(&RX[i], &mut r) as usize
+    if !ipc.done(&RX[i], &r) || size > ipc.MENU_LIMIT || size == 0 || !await read_payload(capture, payload, size) { return false }
+    if !available(i) || key.len() > 64 || !utf8.valid(target) || !utf8.valid(key) || !utf8.valid(mem.values(payload)) {
+        return result(i, false)
+    }
+    let row = match bus.target_row(target) { Some(p) => p, None => return result(i, false) }
+    if row.peer != bus.LOCAL {
+        var raw: [u8; >..] = []
+        raw.extend(mem.values(payload))
+        var body: [u8; >..] = []
+        if !presentation.scope_document(&LIVE[i].name, &raw, &mut body) { return result(i, false) }
+        if key.len() == 0 { return result(i, presentation.remote_component(&row, i + 1, ipc.SHOW_MENU, &body, "", &[0; 3])) }
+        return result(i, presentation.remote_component(&row, i + 1, ipc.PATCH_MENU, key, &body, &[0; 3]))
+    }
+    if LUA_OWNER == 0 || !exchange_menu(i, payload) { return result(i, false) }
+    result(i, await display(i, ipc.MENU_DATA, row.index))
+}

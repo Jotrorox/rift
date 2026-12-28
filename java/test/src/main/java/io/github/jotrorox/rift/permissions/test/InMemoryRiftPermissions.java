@@ -9,6 +9,7 @@ import io.github.jotrorox.rift.permissions.ContextSet;
 import io.github.jotrorox.rift.permissions.Contexts;
 import io.github.jotrorox.rift.permissions.EventBus;
 import io.github.jotrorox.rift.permissions.GroupInfo;
+import io.github.jotrorox.rift.permissions.GroupsUpdatedEvent;
 import io.github.jotrorox.rift.permissions.MetaView;
 import io.github.jotrorox.rift.permissions.Node;
 import io.github.jotrorox.rift.permissions.PermissionChangeEvent;
@@ -63,6 +64,7 @@ public final class InMemoryRiftPermissions implements RiftPermissions {
     private final List<ContextCalculator<?>> calculators = new CopyOnWriteArrayList<>();
     private final Map<Class<?>, List<Consumer<Object>>> listeners = Map.of(
             PermissionChangeEvent.class, new CopyOnWriteArrayList<>(),
+            GroupsUpdatedEvent.class, new CopyOnWriteArrayList<>(),
             SubjectUpdatedEvent.class, new CopyOnWriteArrayList<>());
     private long revision;
     private final BiFunction<UUID, String, CommandReply> commands;
@@ -239,6 +241,7 @@ public final class InMemoryRiftPermissions implements RiftPermissions {
             applied = new Applied(revision, ops.size(), changed, List.copyOf(groups));
         }
         dispatch(PermissionChangeEvent.class, event);
+        if (!event.groups().isEmpty()) dispatch(GroupsUpdatedEvent.class, new GroupsUpdatedEvent(event.revision()));
         updates.forEach(update -> dispatch(SubjectUpdatedEvent.class, update));
         return CompletableFuture.completedFuture(applied);
     }

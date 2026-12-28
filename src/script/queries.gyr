@@ -20,6 +20,20 @@ const QUERIES: usize = 32
 static var PINGS: [plugins.Ping; QUERIES] = [plugins.Ping { online: 0, maximum: 0, maintenance: false }; QUERIES]
 static var PATCH: [presentation.Override; QUERIES] = [presentation.NO_OVERRIDE; QUERIES]
 static var WORDS: [config.Suggestions; QUERIES] = [config.NO_SUGGESTIONS; QUERIES]
+static var TOOLTIPS: Option<mem.Rows<u8>> = None
+
+// Keep variable-size component data only while its query is outstanding.
+// The Lua owner and player task exchange the buffer through the same slot.
+fn exchange_tips(i: usize, tips: &mut mem.Buffer<u8>) -> bool {
+    let old = TOOLTIPS
+    TOOLTIPS = None
+    var rows = match old { Some(r) => r, None => mem.rows<u8>() }
+    var ok = true
+    while ok && mem.count(&rows) <= i { ok = mem.add_row(&mut rows).is_ok() }
+    if ok { mem.swap_row(&mut rows, i, tips) }
+    TOOLTIPS = Some(rows)
+    ok
+}
 
 // Briefly queue bursts without holding a slot or displacing logins.
 async fn query_slot(revision: u64) -> usize {
@@ -158,40 +172,112 @@ fn complete_command(m: &mut lua.VM, rt: &mut Runtime, i: usize) -> Result<Invoca
     Ok(Invocation.Single(Reply.Suggest, callback, ctx))
 }
 
-fn suggestion_result(m: &mut lua.VM, value: HostValue, i: usize) -> Result<(), lua.Error> {
-    if !is_nil(value) {
-        if !is_table(m, value) { return Err(error("expected a list of suggestions")) }
-        var details = config.OPEN_COMMAND
-        suggestions(m, value, &mut details)?
-        WORDS[i].values = details.values
+fn suggestion_count(m: &mut lua.VM, list: HostValue) -> Result<usize, lua.Error> {
+    if !is_table(m, list) { return Err(error("expected a list of suggestions")) }
+    var n: usize = 0
+    var top: usize = 0
+    var prev = HostValue.Nil
+    while let Some((key, _)) = lua.table_next(m, list, prev)? {
+        prev = key
+        let k = match key { HostValue.Integer(k) => k, _ => 0 }
+        if k <= 0 || k > ipc.SUGGESTIONS as i64 { return Err(error("suggestions must be a list of at most 1024 entries")) }
+        top = top.max(k as usize)
+        n += 1
+    }
+    if n != top { return Err(error("suggestion indices must be consecutive, starting at 1")) }
+    Ok(n)
+}
+
+fn suggestion_word(m: &lua.VM, v: HostValue) -> Result<[u8; ..ipc.WORD_BYTES], lua.Error> {
+    let raw = lua.value_bytes(m, v)?
+    if !ipc.valid_word(raw) { return Err(error("suggestions require 1 to 256 UTF-8 bytes without control characters")) }
+    var word: [u8; ..ipc.WORD_BYTES] = []
+    word.extend(raw)
+    Ok(word)
+}
+
+fn collect_suggestions(m: &mut lua.VM, value: HostValue, i: usize, tips: &mut mem.Buffer<u8>) -> Result<(), lua.Error> {
+    if is_nil(value) { return Ok(()) }
+    let n = suggestion_count(m, value)?
+    let (_, start, _) = config.argument(&ASKS[i].line)
+    let prefix = &ASKS[i].line[start..ASKS[i].line.len()]
+    for k in 0..n {
+        let item = lua.table_get(m, value, HostValue.Integer(k as i64 + 1))?
+        var text = item
+        var tip = HostValue.Nil
+        if is_table(m, item) {
+            if !keys(m, item, "text tooltip", "unknown suggestion field")? { return Err(error("invalid suggestion")) }
+            text = lua.get_field(m, item, "text")?
+            tip = lua.get_field(m, item, "tooltip")?
+        }
+        let word = suggestion_word(m, text)?
+        var encoded: [u8; >..] = []
+        if !is_nil(tip) {
+            if is_table(m, tip) {
+                if !presentation.to_text(m, tip, &mut encoded)? || encoded.len() == 0 || encoded.len() > ipc.TIP_BYTES {
+                    return Err(error("invalid suggestion tooltip"))
+                }
+            } else {
+                let raw = suggestion_word(m, tip)?
+                encoded.extend("plain:")
+                encoded.extend(&raw)
+            }
+        }
+        if !ipc.matches_word(&WORDS[i].values, &word, prefix) { continue }
+        if !config.push_suggestion(&mut WORDS[i], tips, &word, &encoded) { return Err(error("cannot store suggestion tooltip")) }
     }
     Ok(())
 }
 
-pub async fn suggest(slot: usize, input: &[u8], result: &mut config.Suggestions) -> bool {
-    result.values.clear()
-    result.tips.clear()
-    if OWNER == 0 || slot >= players.limit() || !players.SLOTS[slot].joined || input.len() > 2048 { return false }
+fn suggestion_result(m: &mut lua.VM, value: HostValue, i: usize) -> Result<(), lua.Error> {
+    var tips = mem.empty<u8>()
+    let result = collect_suggestions(m, value, i, &mut tips)
+    let ok = result.is_err() || mem.len(&tips) == 0 || exchange_tips(i, &mut tips)
+    let _ = mem.release(tips)
+    if !ok { return Err(error("cannot store suggestion tooltips")) }
+    result
+}
+
+// Hold the mailbox slot until the network task has encoded the response.
+// The bounded result can be much larger than an individual player frame.
+pub affine struct Completion { guard: Reservation, pub tips: mem.Buffer<u8> }
+
+pub fn choices(batch: &Completion) -> &config.Suggestions { &WORDS[batch.guard.slot] }
+
+pub fn release_choices(batch: Completion) {
+    let Completion { guard, tips } = batch
+    let _ = mem.release(tips)
+    close(guard)
+}
+
+pub async fn suggest(slot: usize, input: &[u8]) -> Option<Completion> {
+    if OWNER == 0 || slot >= players.limit() || !players.SLOTS[slot].joined || input.len() > 2048 { return None }
     let line = str.strip_prefix(input, "/").unwrap_or(input)
-    let k = match config.command_index(command_name(line)) { Some(k) => k, None => return false }
-    if config.COMMAND_INFO[k].suggest != config.Suggest.Dynamic { return false }
+    let k = match config.command_index(command_name(line)) { Some(k) => k, None => return None }
+    if config.COMMAND_INFO[k].suggest != config.Suggest.Dynamic { return None }
     let revision = config.REVISION
     let i = await query_slot(revision)
-    if i >= QUERIES { return true }
+    if i >= QUERIES { return None }
     let p = &players.SLOTS[slot]
     let q = Question { ask: Ask.Suggest, details: plugins.NO_DETAILS, listener: p.listener, protocol: p.protocol, host: p.host, ip: p.peer, name: p.name, uuid: auth.dashed(&p.uuid) }
     let guard = Reservation { slot: i }
     WORDS[i].values.clear()
     submit(i, q, slot, config.NONE, line)
     while ASKS[i].state != ANSWERED { await event.pending() }
-    if config.REVISION != revision { close(guard); return true }
-    if ASKS[i].a.handled { result.values = WORDS[i].values } else if !ASKS[i].a.failed && plugins.enabled(ipc.SUGGEST) {
+    var tips = mem.empty<u8>()
+    let n = WORDS[i].values.len()
+    let ready = n == 0 || WORDS[i].ends[n - 1] == 0 || exchange_tips(i, &mut tips)
+    if !ready || config.REVISION != revision || ASKS[i].a.failed {
+        let _ = mem.release(tips)
+        close(guard)
+        return None
+    }
+    if !ASKS[i].a.handled && plugins.enabled(ipc.SUGGEST) {
         let ctx = plugins.Context {
             kind: ipc.SUGGEST, details: plugins.NO_DETAILS, slot: slot, listener: q.listener, protocol: q.protocol, target: config.NONE,
             name: &q.name, uuid: &q.uuid, ip: &q.ip, host: &q.host, line: line,
         }
-        await plugins.suggest(&ctx, result)
+        await plugins.suggest(&ctx, &mut WORDS[i], &mut tips)
     }
-    close(guard)
-    true
+    Some(Completion { guard: guard, tips: tips })
 }

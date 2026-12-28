@@ -1,0 +1,199 @@
+// A store owns its packed bytes and a sorted index of record offsets.
+// Neither allocation scales with the configured quota. Namespace lengths
+// include the implicit plugin.<name>. prefix for validation and charging,
+// but the prefix never reaches the guest.
+use bytes
+use math.crc32c
+use mem
+use str
+use str.utf8
+
+pub const ENTRIES: usize = 1048576
+pub const BYTES: usize = 1073741824
+pub const VALUE: usize = 65536
+pub const MAX_IMAGE: usize = BYTES + 8
+pub const OWNERS: usize = 128
+pub struct Quota { pub entries: usize, pub bytes: usize }
+pub const DEFAULT: Quota = Quota { entries: 4096, bytes: 1048576 }
+pub const MAXIMUM: Quota = Quota { entries: ENTRIES, bytes: BYTES }
+pub affine struct Image {
+    data: mem.Buffer<u8>, offsets: mem.Buffer<u32>, pages: mem.Buffer<u8>,
+}
+
+pub fn empty() -> Image { Image { data: mem.empty<u8>(), offsets: mem.empty<u32>(), pages: mem.empty<u8>() } }
+
+pub fn release(image: Image) {
+    let Image { data, offsets, pages } = image
+    let _ = mem.release(pages)
+    let _ = mem.release(data)
+    let _ = mem.release(offsets)
+}
+
+pub fn count(image: &Image) -> usize { mem.len(&image.offsets) }
+pub fn data(image: &Image) -> &mapped [u8] { mem.values(&image.data) }
+
+pub fn initialize(image: &mut Image) -> bool {
+    mem.clear(&mut image.data)
+    mem.clear(&mut image.pages)
+    mem.clear(&mut image.offsets)
+    mem.try_extend(&mut image.data, "RLS1\0\0\0\0").is_ok()
+}
+
+pub fn seal(image: &mut Image) {
+    let at = mem.len(&image.data) - 4
+    let check = crc32c.of(&mem.values(&image.data)[0..at])
+    bytes.set_u32be(mem.values_mut(&mut image.data), at, check)
+}
+
+fn extra(owner: &[u8]) -> usize { if owner.len() == 0 { 0 } else { owner.len() + 8 } }
+
+pub fn valid(owner: &[u8], name: &[u8], key: &[u8], prefix: bool = false) -> bool {
+    name.len() > 0 && name.len() + extra(owner) <= 128 && (prefix || key.len() > 0) &&
+        key.len() <= 128 && utf8.valid(name) && utf8.valid(key) &&
+        (owner.len() != 0 || !str.starts_with(name, "rift.") && !str.starts_with(name, "plugin."))
+}
+
+fn position(s: &Image, i: usize) -> usize {
+    if i == count(s) { mem.len(&s.data) - 4 } else { mem.values(&s.offsets)[i] as usize }
+}
+
+pub fn namespace(s: &Image, i: usize) -> &mapped [u8] {
+    let at = position(s, i)
+    let d = data(s)
+    &d[at + 8..at + 8 + bytes.get_u16be(d, at) as usize]
+}
+
+pub fn key_at(s: &Image, i: usize) -> &mapped [u8] {
+    let at = position(s, i)
+    let d = data(s)
+    let start = at + 8 + bytes.get_u16be(d, at) as usize
+    &d[start..start + bytes.get_u16be(d, at + 2) as usize]
+}
+
+pub fn value(s: &Image, i: usize) -> &mapped [u8] {
+    let end = position(s, i + 1)
+    let d = data(s)
+    let start = end - bytes.get_u32be(d, position(s, i) + 4) as usize
+    &d[start..end]
+}
+
+fn compare(s: &Image, i: usize, name: &[u8], key: &[u8]) -> str.Ordering {
+    let order = str.cmp(namespace(s, i), name)
+    if order == str.Ordering.Equal { str.cmp(key_at(s, i), key) } else { order }
+}
+
+pub fn lookup(s: &Image, name: &[u8], key: &[u8]) -> (usize, bool) {
+    var left: usize = 0
+    var right = count(s)
+    while left < right {
+        let i = (left + right) / 2
+        match compare(s, i, name, key) {
+            str.Ordering.Less => { left = i + 1 }
+            str.Ordering.Greater => { right = i }
+            str.Ordering.Equal => return (i, true),
+        }
+    }
+    (left, false)
+}
+
+// Complete both reserves before moving a single committed byte. Shrinking
+// needs no new allocation, even after an operator lowers either quota.
+pub fn edit(s: &mut Image, owner: &[u8], name: &[u8], key: &[u8], arg: &[u8], erase: bool, limits: Quota) -> Result<bool, bytes.Error> {
+    if arg.len() > VALUE || !valid(owner, name, key) { return Ok(false) }
+    let (i, found) = lookup(s, name, key)
+    if erase && !found { return Ok(true) }
+    let n = count(s)
+    let at = position(s, i)
+    let stop = if found { position(s, i + 1) } else { at }
+    let size = if erase { 0 } else { 8 + name.len() + key.len() + arg.len() }
+    let old = mem.len(&s.data)
+    let next = old - (stop - at) + size
+    let used = old - 8 + extra(owner) * n
+    let rows = if erase { n - 1 } else if found { n } else { n + 1 }
+    let charge = next - 8 + extra(owner) * rows
+    if (rows > limits.entries && rows > n) || (charge > limits.bytes && charge > used) { return Ok(false) }
+    if !found && mem.try_reserve(&mut s.offsets, 1).is_err() { return Err(bytes.Error.Length) }
+    if next > old && mem.try_extend_zeroed(&mut s.data, next - old).is_err() { return Err(bytes.Error.Length) }
+    mem.clear(&mut s.pages)
+    let d = mem.values_mut(&mut s.data)
+    if next > old {
+        var j = old - 4
+        while j > stop { j -= 1; d[j + next - old] = d[j] }
+    } else if next < old {
+        for j in stop..old - 4 { d[j + next - old] = d[j] }
+    }
+    if !erase {
+        bytes.set_u16be(d, at, name.len() as u16)
+        bytes.set_u16be(d, at + 2, key.len() as u16)
+        bytes.set_u32be(d, at + 4, arg.len() as u32)
+        let start = at + 8 + name.len()
+        for k, b in name { d[at + 8 + k] = b }
+        for k, b in key { d[start + k] = b }
+        for k, b in arg { d[start + key.len() + k] = b }
+    }
+    while mem.len(&s.data) > next { let _ = mem.pop(&mut s.data) }
+    if !found { mem.try_push(&mut s.offsets, 0).unwrap() }
+    let offsets = mem.values_mut(&mut s.offsets)
+    if erase {
+        for j in i..n - 1 { offsets[j] = offsets[j + 1] - (stop - at) as u32 }
+        let _ = mem.pop(&mut s.offsets)
+    } else if found {
+        if next != old {
+            for j in i + 1..n { offsets[j] = (offsets[j] as usize + next - old) as u32 }
+        }
+    } else {
+        var j = n
+        while j > i { offsets[j] = offsets[j - 1] + size as u32; j -= 1 }
+        offsets[i] = at as u32
+    }
+    Ok(true)
+}
+
+// Local changes can fail without advancing a replicated log. In log
+// application allocation failure must stop replay, never look like a quota
+// refusal on only one replica.
+pub fn change(s: &mut Image, owner: &[u8], name: &[u8], key: &[u8], arg: &[u8], erase: bool, limits: Quota) -> bool {
+    edit(s, owner, name, key, arg, erase, limits).unwrap_or(false)
+}
+
+fn index(s: &mut Image, owner: &[u8]) -> bool {
+    mem.clear(&mut s.offsets)
+    let d = mem.values(&s.data)
+    if d.len() < 8 || d.len() > MAX_IMAGE || !str.starts_with(d, "RLS1") { return false }
+    let end = d.len() - 4
+    if bytes.get_u32be(d, end) != crc32c.of(&d[0..end]) { return false }
+    var at: usize = 4
+    while at < end {
+        let d = mem.values(&s.data)
+        if end - at < 8 || count(s) == ENTRIES { return false }
+        let ns_end = at + 8 + bytes.get_u16be(d, at) as usize
+        let key_end = ns_end + bytes.get_u16be(d, at + 2) as usize
+        let size = bytes.get_u32be(d, at + 4) as usize
+        if key_end > end || size > VALUE || size > end - key_end { return false }
+        let name = &d[at + 8..ns_end]
+        let key = &d[ns_end..key_end]
+        if !valid(owner, name, key) || count(s) != 0 && compare(s, count(s) - 1, name, key) != str.Ordering.Less ||
+            mem.try_push(&mut s.offsets, at as u32).is_err() { return false }
+        at = key_end + size
+    }
+    end - 4 + extra(owner) * count(s) <= BYTES
+}
+
+// A replay buffer may become a long-lived row. Copy scalar bytes into
+// owned storage without retaining a view of the transient log input.
+pub fn append_owned(out: &mut mem.Buffer<u8>, raw: &[u8]) -> bool {
+    let at = mem.len(out)
+    if mem.try_extend_zeroed(out, raw.len()).is_err() { return false }
+    let dst = mem.values_mut(out)
+    for i, b in raw { dst[at + i] = b }
+    true
+}
+
+// A caller restores only into a fresh candidate. A corrupt input cannot
+// invalidate a live store or replace an existing committed value.
+pub fn decode(s: &mut Image, owner: &[u8], raw: &[u8]) -> bool {
+    if owner.len() != 0 && !str.starts_with(raw, "RLS1") { return legacy(s, owner, raw) }
+    mem.clear(&mut s.data)
+    mem.clear(&mut s.pages)
+    raw.len() <= MAX_IMAGE && append_owned(&mut s.data, raw) && index(s, owner)
+}

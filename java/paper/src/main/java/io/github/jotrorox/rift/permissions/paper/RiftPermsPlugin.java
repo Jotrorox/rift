@@ -66,7 +66,7 @@ public class RiftPermsPlugin extends JavaPlugin {
                     .group(config.group())
                     .requestTimeout(config.requestTimeout())
                     .offlinePolicy(config.offlinePolicy())
-                    .groupDirectory(vault || config.tab().enabled() && config.tab().sort())
+                    .groupDirectory(true) // /rp group completion also uses this directory
                     .logger(getLogger())
                     .platform(permissions -> new PaperPlatform(permissions, config.server(), getLogger()));
             if (config.registerPermissions()) {
@@ -122,6 +122,7 @@ public class RiftPermsPlugin extends JavaPlugin {
             tab = new TabList(this, client, config.tab());
             getServer().getPluginManager().registerEvents(tab, this);
             players.onRefresh(tab::apply);
+            if (config.tab().sort()) client.onGroups(tab::refreshAll);
             tab.refreshAll();
             getLogger().info("Decorating the tab list with Rift prefixes and suffixes");
         }
@@ -129,6 +130,7 @@ public class RiftPermsPlugin extends JavaPlugin {
         PermsCommand perms = new PermsCommand(this, client);
         PluginCommand command = Objects.requireNonNull(getCommand("perms"), "perms is declared in plugin.yml");
         command.setExecutor(perms);
+        command.setTabCompleter(perms);
     }
 
     @Override

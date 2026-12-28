@@ -24,6 +24,8 @@ pub static var CONNECTIONS: u64 = 0
 pub static var ACTIVE: u64 = 0
 pub static var LOGINS: u64 = 0
 pub static var FAILED_LOGINS: u64 = 0
+pub static var TRANSFERS: u64 = 0
+pub static var TRANSFER_FAILURES: u64 = 0
 pub static var SWITCHES: u64 = 0
 pub static var UP: u64 = 0
 pub static var DOWN: u64 = 0
@@ -65,6 +67,7 @@ pub fn render_for(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) {
     metric(out, "rift_config_revision", config.REVISION)
     metric(out, "rift_reloads_total", config.RELOADS)
     metric(out, "rift_reload_failures_total", config.RELOAD_FAILURES)
+    outcomes(out)
     metric(out, "rift_connections_total", CONNECTIONS)
     metric(out, "rift_connections_completed_total", CONNECTIONS - ACTIVE)
     metric(out, "rift_connection_limit", policy.CURRENT.max_connections as u64)
@@ -80,6 +83,7 @@ pub fn render_for(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) {
     metric(out, "rift_login_failures_total", FAILED_LOGINS)
     login_metrics(out)
     metric(out, "rift_player_limit", policy.maximum() as u64)
+    metric(out, "rift_players_online", players.count(config.NONE) as u64)
     metric(out, "rift_players_active", players.count(config.NONE) as u64)
     metric(out, "rift_players_reserved", players.RESERVED as u64)
     metric(out, "rift_players_queued", queue.QUEUED)
@@ -87,6 +91,8 @@ pub fn render_for(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) {
     metric(out, "rift_capacity_rejections_total", queue.REJECTIONS)
     metric(out, "rift_plugin_callbacks_total", config.CALLBACKS)
     metric(out, "rift_plugin_failures_total", config.FAILURES)
+    metric(out, "rift_player_transfers_total", TRANSFERS)
+    metric(out, "rift_player_transfer_failures_total", TRANSFER_FAILURES)
     metric(out, "rift_switches_total", SWITCHES)
     metric(out, "rift_recoveries_total", RECOVERED)
     metric(out, "rift_translated_sessions_total", TRANSLATED)
@@ -97,6 +103,7 @@ pub fn render_for(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) {
     metric(out, "rift_status_cache_misses_total", MISSES)
     metric(out, "rift_bytes_total{direction=\"client_to_backend\"}", UP)
     metric(out, "rift_bytes_total{direction=\"backend_to_client\"}", DOWN)
+    metric(out, "rift_maintenance_mode", if control.MAINTENANCE { 1 } else { 0 })
     metric(out, "rift_maintenance", if control.MAINTENANCE { 1 } else { 0 })
     metric(out, "rift_draining", if control.DRAINING { 1 } else { 0 })
     managed.metrics(out, visible)
@@ -110,6 +117,8 @@ pub fn render_for(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) {
         if managed.group_base(i) == i { backend(out, "rift_backend_waiting", &config.BACKENDS[i].name, queue.waiting(i) as u64) }
         if !managed.registered(i) { continue }
         let name = config.instance(i)
+        backend(out, "rift_backend_players_online", name, players.count(i) as u64)
+        backend(out, "rift_backend_up", name, if control.HEALTHY[i] { 1 } else { 0 })
         backend(out, "rift_backend_players", name, players.count(i) as u64)
         backend(out, "rift_backend_capacity", name, managed.admission_limit(i) as u64)
         backend(out, "rift_backend_healthy", name, if control.HEALTHY[i] { 1 } else { 0 })

@@ -71,6 +71,12 @@ async def requests(node, player, peer):
         await publish(responder, inbox, ANSWER)
         await message(player, "reply OK")
         if node is peer:
+            # A legal maximum timeout is bounded by the current hook.
+            # Replies after the former 400 ms cutoff must still arrive.
+            slow = await request(player, reader, "maximum")
+            await asyncio.sleep(.5)
+            await publish(responder, slow, ANSWER)
+            await message(player, "reply OK")
             empty = await request(player, reader, "empty")
             await publish(responder, empty, b"")
             await message(player, "reply OK")
@@ -108,13 +114,15 @@ async def local(nodes, lobby):
     node.check(cfg.replace(', "bus.publish"', ""), False)
     node.check(cfg.replace(', "bus.stream-publish"', ""), False)
     node.check(cfg, True)
+    node.check(cfg.replace(GRANTS, "background=true, " + GRANTS), True)
     node.start(cfg)
     assert streams(node)["jobs"]["next"] == 1
     player = Player(node.game, "Tester", 767)
     try:
         for action, error in (
             ("invalid", "invalid bus subject"), ("reserved", "authenticated client"),
-            ("zero", "invalid subject or timeout"), ("absent", "no responders"),
+            ("long", "no responders"), ("overlong", "invalid bus subject"),
+            ("zero", "1 through 60000"), ("too-long", "1 through 60000"), ("absent", "no responders"),
             ("self", "handled by this component"), ("missing", "no stream matches"),
             ("ambiguous", "multiple streams"), ("limit", "exceeds stream limit"),
             ("oversized", "payload exceeds the component frame"),

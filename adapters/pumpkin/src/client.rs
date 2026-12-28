@@ -135,6 +135,17 @@ impl Client {
             .map_err(io::Error::other)
     }
 
+    pub async fn command_args(
+        &self,
+        actor: Option<Uuid>,
+        args: Vec<String>,
+    ) -> io::Result<rift_permissions::wire::CommandArgsReply> {
+        self.permissions
+            .command_args(actor.map(convert), args)
+            .await
+            .map_err(io::Error::other)
+    }
+
     pub fn close(&self) {
         if let Err(error) = self.permissions.shutdown() {
             log::warn!("Cannot save Rift permission snapshots: {error}");

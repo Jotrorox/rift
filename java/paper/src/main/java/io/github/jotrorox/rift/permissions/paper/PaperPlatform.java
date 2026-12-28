@@ -41,6 +41,8 @@ final class PaperPlatform implements Platform {
     @Override
     public ContextSet contexts(Object object) {
         Player player = player(object);
+        // A denied login may never emit a quit event. Its initial world can also change before join.
+        if (!player.isOnline()) return compute(player);
         long now = System.nanoTime();
         Cached cached = cache.get(player.getUniqueId());
         if (cached != null && now - cached.at() < CACHE_NANOS) {

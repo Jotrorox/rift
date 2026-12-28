@@ -33,6 +33,20 @@ def suggestions(player):
     assert read_string(stream) == "never" and stream.read(1) == b"\x01"
     assert plain(component(stream, protocol)) == "mini:<red>Literal"
     assert not stream.read()
+    for request, text, count in [(403, "/choices l", 1), (404, "/deferred L", 100)]:
+        player.client.send(settings_id(protocol) + 1, varint(request) + string(text))
+        packet, data = player.client.receive()
+        assert packet == (16 if protocol == 764 else 15), packet
+        stream = io.BytesIO(data)
+        assert [read_varint(stream) for _ in range(4)] == [request, len(text) - 1, 1, count]
+        if count == 1:
+            assert read_string(stream) == "Last" and stream.read(1) == b"\0"
+        else:
+            for i in range(count):
+                assert read_string(stream) == f"late-{i}" and stream.read(1) == b"\1"
+                tip = component(stream, protocol)
+                assert plain(tip) == "r" * 1024 and tip["color"] == "gold"
+        assert not stream.read()
 
 
 def test(binary, guest):
@@ -83,7 +97,7 @@ def test(binary, guest):
                 packet = varint(a.ids["disconnect"]) + b"\x08\x00\x06Closed"
                 games.sockets[-1].sendall(varint(len(packet)) + packet)
                 a.moved()
-                assert b"You were kicked from games: Closed" in a.message()
+                assert plain(component(io.BytesIO(a.message()), a.protocol)) == "You were kicked from games: Closed"
                 assert a.where() == "lobby"
 
                 start = time.monotonic()

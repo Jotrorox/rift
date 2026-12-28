@@ -1391,6 +1391,8 @@ static inline bool rift_server_download(const char *template_name, rift_string_t
   return rift__server_call(rift_plugin_servers_download, "servers.download", template_name, out, err);
 }
 
+// Requires servers.control. Listing nodes from a console or HTTP callback
+// also requires the operator's servers permission.
 static inline bool rift_server_control(const char *operation, const char *payload_json,
                                        rift_string_t *out, rift_string_t *err) {
   rift_string_t op = rift_str(operation), payload = rift_str(payload_json ? payload_json : "{}"), failure = {NULL, 0};
@@ -1401,6 +1403,7 @@ static inline bool rift_server_control(const char *operation, const char *payloa
 
 // ---------------------------------------------------------------------------
 // Binary bus requests and retained publications. The payload is borrowed.
+// Requests accept 1 through 60000 ms, subject to the hook or job deadline.
 // On failure err receives an owned string, or NULL logs the failure.
 
 static inline bool rift_bus_request(const char *subject, const void *payload, size_t len, uint32_t timeout_ms,

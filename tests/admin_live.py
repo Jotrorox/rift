@@ -10,6 +10,7 @@ import tempfile
 
 from admin_gyr import ADMIN, OBSERVER, WEB, configuration, digest, run
 from managed_gyr import await_condition, command as child_command, free_range
+from minecraft import concurrent_action
 from proxy import Player
 
 
@@ -98,11 +99,13 @@ def scopes(binary, root):
         for missing in ("lobby", "unknown", "red-2"):
             p.http("/api/config/validate", method="POST", body=source.replace('groups={"red"}', 'groups={"'+missing+'"}'), expected=400)
         p.http("/api/config/validate", method="POST", body=source.replace(allowed, '"config"'), expected=400)
-        for endpoint in ("status", "servers", "groups", "metrics.json", "metrics", "backups"):
+        for endpoint in ("status", "servers", "groups", "templates", "metrics.json", "metrics", "backups"):
             text = json.dumps(read(endpoint))
             assert "blue" not in text and "lobby" not in text, (endpoint, text)
         state = read("status")
         assert not state["routes"] and state["listeners"][0]["default_backend"] is None
+        assert not {"fallbacks", "hubs", "initial"} & state.keys()
+        assert p.command("templates", OBSERVER) == read("templates") == {"sources": [], "software": [], "templates": []}
         assert {s["name"] for s in state["backends"]} == {"red", "red-2"}
         assert {s["name"] for s in read("servers")["groups"]} == {"red"}
         assert p.command("drain red-2 on", OBSERVER)["ok"]
@@ -110,21 +113,23 @@ def scopes(binary, root):
         for line in ("stop blue", "start lobby", "drain blue on", "console blue op somebody",
                      "group stop blue", "group mode blue dev", "create blue", "remove blue", "logs blue",
                      "backup blue", "backups forget blue all", "restore blue", "backups blue", "move blue peer",
-                     "node drain peer", "broadcast hello", "nodes", "warm", "templates", "directory", "plugins"):
+                     "node drain peer", "broadcast hello", "nodes", "warm", "download missing", "directory", "plugins"):
             p.command(line, OBSERVER, expected=403)
-        for endpoint in ("templates", "nodes", "directory", "directory/X", "plugins", "backups/blue",
+        for endpoint in ("nodes", "directory", "directory/X", "plugins", "backups/blue",
                          "files/servers/blue/", "files/templates/"):
             p.http("/api/" + endpoint, OBSERVER, expected=403)
         with closing(Player(p.ports["listening"], "OperatorTest", 769)) as player:
             assert player.where() == "red"
             assert read("players")["players"][0]["name"] == "OperatorTest"
             p.command("transfer OperatorTest blue", OBSERVER, expected=403)
-            assert p.command("transfer OperatorTest red-2", OBSERVER)["ok"]
-            player.moved()
+            with concurrent_action(p.command, "transfer OperatorTest red-2", OBSERVER) as response:
+                player.moved()
+            assert response.result()["ok"]
             assert player.where() == "red-2"
             await_condition(lambda: read("players")["players"][0]["server"] == "red-2")
-            assert p.command("transfer OperatorTest blue")["ok"]
-            player.moved()
+            with concurrent_action(p.command, "transfer OperatorTest blue") as response:
+                player.moved()
+            assert response.result()["ok"]
             assert player.where() == "blue"
             await_condition(lambda: not read("players")["players"])
             p.command("transfer OperatorTest red", OBSERVER, expected=403)

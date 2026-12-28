@@ -22,6 +22,7 @@ fn caves(t: &mut State, source: i32, to: i32, down: bool, phase: u8, id: i32, pa
 
     if down && (kind == 19 || kind == 38 || kind == 46 || kind == 61) || !down && kind == 9 {
         t.saved.clear()
+        standin_clear(t)
     }
 
     // Most packets need at most a new discriminator.

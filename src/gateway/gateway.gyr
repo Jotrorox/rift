@@ -31,6 +31,18 @@ fn busy(sock: &tcp.TcpStream, which: usize, id: u64) {
     logger.rejected(&t, "admission", "capacity_exhausted", "The connection limit was reached.")
 }
 
+fn start_player(sock: tcp.TcpStream, which: usize, id: u64) {
+    stats.ACTIVE += 1
+    let b = match spawn session.run(sock, which, id) { Ok(_) => return, Err(v) => v.sock }
+    let c = match spawn session.overflow(b, which, id) { Ok(_) => return, Err(v) => v.sock }
+    let d = match spawn session.run_c(c, which, id) { Ok(_) => return, Err(v) => v.sock }
+    if let Err(full) = spawn session.run_d(d, which, id) {
+        stats.ACTIVE -= 1
+        busy(&full.sock, which, id)
+        full.sock.close()
+    }
+}
+
 #[pool(dynamic, stack = listeners)]
 async fn accept(var l: socket.TcpListener, which: usize, http: bool) {
     if http { await admin.serve(l, which); return }
@@ -54,17 +66,7 @@ async fn accept(var l: socket.TcpListener, which: usize, http: bool) {
                     s.close()
                     continue
                 }
-                stats.ACTIVE += 1
-                match spawn session.run(s, which, id) {
-                    Ok(_) => {}
-                    Err(unused) => {
-                        if let Err(full) = spawn session.overflow(unused.sock, which, id) {
-                            stats.ACTIVE -= 1
-                            busy(&full.sock, which, id)
-                            full.sock.close()
-                        }
-                    }
-                }
+                start_player(s, which, id)
             }
             Some(Err(e)) => {
                 logger.warn(fmt.text(n = 1024, "accept failed: {}", os.strerror(e)).bytes())
@@ -91,12 +93,14 @@ pub async fn bind() -> bool {
     for i in 0..config.NLISTENERS {
         let l = match await listen(config.LISTENERS[i].addr) { Some(l) => l, None => return false }
         let on = socket.local_addr(&l).unwrap()
-        control.BOUND[i] = Some(on)
+        config.BOUND[i] = Some(on)
         let r = config.LISTENERS[i].route
         if r == config.NONE {
             logger.info(fmt.text(n = 1024, "listening on {} -> by hostname", on).bytes())
+        } else if config.target_generation(r) != 0 {
+            logger.info(fmt.text(n = 1024, "listening on {} -> {}", on, &config.FIRST_NAMES[config.target_slot(r)]).bytes())
         } else {
-            logger.info(fmt.text(n = 1024, "listening on {} -> {}", on, config.BACKENDS[r].addr).bytes())
+            logger.info(fmt.text(n = 1024, "listening on {} -> {}", on, &config.backend_label(r)).bytes())
         }
         match spawn accept(l, i, false) {
             Ok(_) => control.listening(),

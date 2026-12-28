@@ -145,13 +145,14 @@ endpoint accepts the same lines.
 | `cluster`, `cluster status` | Membership, connection counters, player count, Raft leader, term, applied index and queue status |
 | `cluster members` | Ordered permanent IDs, names, routes, current and initial voter status, witness flags and removals. The leader also reports matched log indices and lag |
 | `cluster add NAME HOST:PORT [--witness]` | Allocate a learner slot, optionally reserved for a witness |
-| `cluster promote NAME`, `cluster demote NAME` | Change one member's vote through joint consensus |
+| `cluster promote NAME`, `cluster demote NAME [--force]` | Change one member's vote through joint consensus |
 | `cluster transfer-leader [NAME]` | Ask the named serving voter to campaign, or pick a caught-up serving voter |
 | `cluster remove NAME [--force]` | Retire a learner. Force requires a fenced, disconnected machine |
 | `cluster leave PEER` | Drain and stop the named proxy for a rolling restart. Keep its membership |
-| `cluster leave` | Demote and permanently retire this drained follower |
+| `cluster leave [--force]` | Demote and permanently retire this drained follower |
 | `cluster backup FILE` | Fetch a committed snapshot on this peer and write a new portable archive |
-| `cluster replace OLD NEW --fenced` | Replace a fenced learner at the same address, with a new ID and name |
+| `cluster replace OLD NEW --fenced` | Allocate a fresh ID at a fenced learner's address. The name may stay the same |
+| `cluster verify` | On the leader, schedule a comparison of live replicas at one committed index |
 | `cluster configuration` | Inspect the committed and locally installed Lua revisions |
 | `cluster players [OFFSET [LIMIT]]` | One page of remote players with name, UUID, proxy and backend |
 | `cluster message TARGET TEXT` | Send a message to a remote name or dashed UUID. `ALL` broadcasts to remote peers |
@@ -270,8 +271,9 @@ While a majority leader still answers over that connection, the returning
 voter gives its incoming heartbeat time to arrive before starting an election.
 It still waits for the committed log and quorum before admitting players.
 
-Snapshots above 4 MiB use a manifest of 1 MiB blocks. Each peer
-writes and verifies the blocks before publishing the new checkpoint, with
+Snapshots above 4 MiB and snapshots with [external payloads](shared-data.md#snapshots-and-disk-space)
+use a manifest of blocks up to 1 MiB each. Every peer writes and
+verifies the blocks before publishing the new checkpoint, with
 heartbeats and later log entries continuing between blocks. Keep all
 `raft.blob.*` files alongside the checkpoint when copying a stopped peer's
 state directory. A portable backup includes the data from those blocks.
@@ -283,7 +285,7 @@ committed value or permission revision before relying on it. Lua uses
 returns `nil`. Setting an empty value deletes the key. Keys use the same
 character set as peer names. The map holds 128 custom entries, each with
 a UTF-8 value of up to 1,024 bytes. Rift reserves the `control.` prefix
-and separate space for maintenance and drains across all 512 backend slots.
+and separate space for maintenance and drains across all 1,024 backend slots.
 Reloading Lua reapplies committed shared controls. Reads reflect the
 serving proxy's applied index and can lag another member. Keep secrets out of the map.
 
@@ -350,8 +352,9 @@ roster and subsequent changes arrive through Raft.
 A roster can contain **255 active members** and has a lifetime limit of
 **255 allocations**, including learners and witnesses. In
 `cluster members`, `id` and `slot` both give the permanent one-based ID.
-Removing a member retires its name and ID forever. A replacement gets a
-fresh ID and starts as a learner. If you have allocated all 255 IDs,
+Removing a member permanently retires its ID and reserves the name.
+An explicit replacement can keep the name, always gets a fresh ID and
+starts as a learner. If you have allocated all 255 IDs,
 move to a fresh group using a [portable backup](#portable-backups)
 before adding any more members.
 
@@ -372,6 +375,14 @@ write and can campaign. This pause lasts at most half a second. If the
 target cannot catch up, check its lag before retrying. Confirm the new
 leader in `cluster` before proceeding.
 
+Rift rejects a demotion or permanent departure that would shrink the
+voter set below three. Promote another caught-up learner first, or
+explicitly accept the loss of fault tolerance with
+`cluster demote NAME --force` or `cluster leave --force`. These commands
+still require both majorities and at least one serving voter. Leaving
+also requires a drained follower. A group can grow from one or two
+voters without an override.
+
 To retire a voter, move leadership if needed,
 demote the member, drain its players and stop it, then remove the learner.
 For example, to retire `alpha` run each command after the previous change
@@ -379,7 +390,7 @@ has committed.
 
 ```sh
 rift admin cluster transfer-leader bravo
-rift admin --address 10.0.0.12:9091 cluster demote alpha
+rift admin --address 10.0.0.12:9091 cluster demote alpha --force
 rift admin shutdown
 rift admin --address 10.0.0.12:9091 cluster remove alpha
 ```
@@ -410,6 +421,73 @@ only founder and `bravo` was the first addition, configure `delta` with
 `join = { "bravo", "delta" }`. Check catch-up and promote as usual. The
 old store cannot authenticate as the new member. If you also need a new
 address, retire the old learner and add the replacement separately.
+
+To keep both the address and the name, use
+`rift admin cluster replace bravo bravo --fenced` once the group has
+enabled same-name replacements. In the example above, the new `bravo`
+uses an empty store and the following seed entries.
+
+```lua
+peers = { alpha = "10.0.0.11:7444" },
+join = { "bravo", { name = "bravo", replaces = 2 } },
+```
+
+The original slot 2 stays visible as removed. The new `bravo` owns slot
+3. If `bravo` was a founder, omit the first string in `join` and use the
+founder's original ID in `replaces`. Each subsequent joining member
+retains this allocation order, with one route for the newest occupant
+of each name. The old ID cannot reconnect using the replacement's name.
+
+### Rolling upgrades
+
+Take a [portable backup](#portable-backups) before upgrading. Keep the
+original launch settings while you replace one proxy at a time. Drain it
+with `rift admin cluster leave PEER`, replace its binary, start it with
+its existing store and wait for both routes and zero lag before
+proceeding. Keep a voting majority online.
+
+Protocol 7 accepts peers on the previous Gyr network-limits protocol
+(6). `cluster` and `cluster members` show each connected peer's
+`release`, `protocol` and `supported_features`. A protocol 6 peer reports
+as `legacy`. The leader commits a larger `state.features` mask only when
+every allocated peer, including learners and witnesses, advertises
+support. An offline allocation delays activation. The low four bits
+enable queue layout updates (1), extended streams (2), same-name
+replacement (4) and replica verification (8). Bit 64 enables external
+payload blocks and bit 128 activates expanded permission formats.
+Bit 512 enables [longer partition grace](#failure-detection-and-fencing).
+During a rolling upgrade the existing grace cap stays in effect until
+all members support bit 512 and the group commits the new limits.
+Each connection separately negotiates confirmed player transfers (16),
+configuration reports (32) and [world metadata](managed-peers.md#move-a-game)
+(256). These three flags do not change the stored state.
+
+While a protocol 6 member is allocated, each proxy using shared queues or
+player claims admits at most 32,768 players. The advertised player limit
+rises automatically to its configured value when the group activates
+the queue layout update. No restart is required.
+
+The committed mask survives checkpoints and restarts. A binary missing
+an active feature cannot rejoin. To return to an earlier format, restore
+a backup taken before activation. Builds predating the network-limits
+protocol require the coordinated upgrade described below.
+
+### Replica verification and repair
+
+Once enabled, the leader schedules a check every 10,000 log entries or
+one minute, whichever comes first. Run `rift admin cluster verify` on
+the leader for an immediate check. Each replica captures its committed
+state at the same index and compares its digest with the leader's. The
+command confirms that the check was queued. Watch `state.checking` and
+`state.verified_index` on each member for completion.
+
+On a mismatch the affected replica stops serving quorum operations and
+campaigning, keeps its log durable and requests a fresh snapshot from
+the current leader. It resumes only after installing a verified snapshot
+past its committed index. The leader can append a barrier to advance
+an idle group. Without a leader or quorum the replica remains unavailable.
+Monitor `state.diverged_at`, `state.repairs`,
+`rift_cluster_checksum_mismatches_total` and `rift_cluster_repairs_total`.
 
 ### Login identities
 
@@ -470,8 +548,8 @@ with its **original** limits and timeouts. Wait for quorum and a nonzero
 `limits_index` before editing the settings. Keep the new `raft.limits` file
 with `raft.lock`, `raft.state` and the snapshot blocks. It preserves the
 original values needed to verify each disk and replay older entries.
-The new peer protocol and snapshots require the same build throughout
-the group.
+Subsequent compatible Gyr releases can use the
+[rolling upgrade procedure](#rolling-upgrades).
 
 ### Failure detection and fencing
 
@@ -489,20 +567,27 @@ partition_message = "This proxy lost contact with the network. Please reconnect.
   A lost quorum closes admissions promptly. Even if the peer can still
   receive heartbeats, it needs a successful renewal round trip within half
   this timeout to admit players.
-* `partition_grace_ms` allows existing sessions to remain after that half
-  timeout. It accepts 0–86,400,000 ms and defaults to 60,000. Rift caps
-  the effective grace at one quarter of `peer_timeout_ms` to allow time
-  for disconnection before another proxy can acquire those claims.
-* The majority leader waits a full timeout before committing expiry. It
-  starts a fresh interval after every election. Expiry frees the matching
+* `partition_grace_ms` adds 0–86,400,000 ms for existing sessions after
+  that half timeout. Set it to zero to disconnect them when admissions
+  close. If omitted, the grace remains the smaller of 60 seconds and a
+  quarter of `peer_timeout_ms`. To request the full 60 seconds, explicitly
+  set `partition_grace_ms = 60000` on every member.
+* The majority leader waits at least one peer timeout before reclaiming
+  an owner's claims. For a longer grace, it waits three quarters of the
+  timeout plus the requested grace, rounded up to a millisecond. With a
+  10-second timeout and an explicit 60-second grace, the isolated proxy
+  disconnects players after 65 seconds and the majority waits at least
+  67.5 seconds. This also delays recovery after a crash. Check
+  `effective_partition_grace_ms` and `owner_expiry_ms` in `rift admin cluster`.
+* Each election starts a fresh interval. Expiry frees the matching
   process's login claims, backend reservations and queue tickets together.
   A late expiry cannot affect a restarted owner. A returning member discards
   old requests, catches up and registers again automatically.
 * A successful renewal adopts the latest timeout and grace. A change cannot
-  extend a lease granted before a partition. When the timeout shrinks, the
-  leader protects earlier grants until their owners confirm renewal under
-  the new settings or the previous timeout elapses. An election can restart
-  that protection interval.
+  extend a lease granted before a partition. When the timeout or grace
+  shrinks, the leader protects earlier grants until their owners confirm
+  renewal under the new settings or the previous expiry interval elapses.
+  An election can restart that protection interval.
 * Use the same timeouts on every member. A custom `partition_message`
   accepts 1–1,024 bytes. It overrides the `cluster.partition_message`
   translation for rejected logins and disconnected sessions.
@@ -512,22 +597,39 @@ partition_message = "This proxy lost contact with the network. Please reconnect.
 
 ### Queue reservations
 
-When `queues = true`, configure identical backend names, order, group
-assignments, capacities and `queue.max_waiting` on all peers. These settings
-form part of the durable identity. Rift rejects a reload that would change
-the numeric assignment of backend slots on restart. Backend addresses may
-differ.
+When `queues = true`, start the founding members with the same backend
+order, names, group assignments, capacities and `queue.max_waiting`. On an
+upgrade, keep the original layout until every member has upgraded and
+`queue_index` in `rift admin cluster` is nonzero. Keep `raft.queues` with
+the rest of each member's Raft directory. It records the initial layout
+for verifying the disk and replaying older commands.
 
-The shared admission table holds up to 8,355,840 distinct sessions across
-255 members with 32,768 slots each, including login claims and waiting
+You can then add, remove or reorder backends and change capacities and
+`queue.max_waiting` without migrating the group. Rift tracks destinations
+by their configured names. A [shared configuration](cluster-configuration.md)
+deployment commits the new layout with the Lua revision. With separate
+files, reload or restart members in any order. The old policy applies
+until all voters agree on the new one. Check `queue_pending` and
+`queue_index` on each member to confirm agreement. A learner follows the
+committed policy.
+
+Lower limits preserve current players and existing tickets. Removing a
+destination cancels its waiting tickets and stops new admissions. Players
+already there can stay or transfer out. Reordering the remaining names
+preserves reservations and queue positions.
+
+The shared admission table holds up to 16,711,425 distinct sessions across
+255 members with 65,535 slots each, including login claims and waiting
 players. A session can hold its current backend and one pending destination
 while switching.
 
 A limited backend requires a committed reservation before Rift opens the
 connection. Simultaneous requests are checked in Raft order. Joined and
 pending sessions consume capacity. Transfers release the old slot after
-success. A failed transfer returns its destination slot. Unrestricted
-backends skip reservation. The `rift.queue.bypass` permission can intentionally
+success. A failed transfer returns its destination slot. The log also
+tracks unlimited backends so a newly added cap counts existing players.
+Transfers between members of one [service group](queues.md#limits-and-groups)
+keep their group seat. The `rift.queue.bypass` permission can intentionally
 exceed normal capacity and priority limits.
 
 Waiting players remain in their current world. The highest priority goes
@@ -613,11 +715,20 @@ or returning member fetches missing records from a serving peer after a
 checkpoint. For a complete backup, check `GET /api/perms/audit?limit=1`
 on the exporting member first. If it reports `"history_pending": true`,
 wait for catch-up or select a member with complete history.
-Backups with archived changes use version 3. Rift still reads
-version 2 backups. The application image can occupy up to 2 GiB and the
-combined image and permission history must fit below 4 GiB. If a portable
-export exceeds this size, preserve the member's complete storage directory
-while it is stopped.
+Backups with external payloads use version 4. Each distinct block appears
+once in the file. The archive checksum covers the metadata, permission
+history and the ordered block lengths and SHA-256 digests. Restore also
+verifies the contents of every block before publishing the new directory.
+Backups with only inline data retain version 3 with history or version 2
+without it. Rift reads all three formats.
+
+The application image can occupy up to 2 GiB. Its combined size with
+permission history and the block directory must fit below 4 GiB.
+External block contents can extend the archive beyond that limit.
+The admin CLI waits up to an hour for a cluster backup. If it times out,
+check whether the proxy finished writing before retrying. For data that
+exceeds the metadata budget, preserve a stopped member's complete
+storage directory.
 
 To restore, fence any old group that could serve the same traffic. Set up a
 new peer with fresh credentials, a new group name, `peers = {}` and
@@ -712,10 +823,10 @@ recovery. Run it from the repository root.
 ```
 
 The [admission capacity test](../tests/cluster_admission_capacity.py)
-fills all 8,355,840 session slots in a temporary build, restores the claim
+fills all 16,711,425 session slots in a temporary build, restores the claim
 checkpoint and releases the final owner. It also checks 254 busy replication
-routes, queue ranks after removal and recovery, a private roster of 32,768
-players, and the final page of an 8,323,072-player remote directory. It fills
+routes, queue ranks after removal and recovery, a private roster of 65,535
+players, and the final page of an 16,645,890-player remote directory. It fills
 all 4,194,304 player history slots, restores the directory and checks which
 account is evicted next. This exercises the storage and lookup code in one
 process without opening client sockets. Allow 4 GiB for the test process.

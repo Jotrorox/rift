@@ -16,10 +16,16 @@ pub fn end_call(slot: usize, stream: bool) {
 
 fn component_publisher(subject: &[u8]) -> Principal {
     var p = ANONYMOUS
-    var grant: [u8; ..SUBJECT] = []
-    grant.extend(subject)
-    p.publish.push(grant)
+    let _ = add_grant(&mut p.publish, subject)
     p
+}
+
+// Workers register during validation, before the broker's first commit.
+// Reject an oversized filter at registration instead of accepting a handle
+// the broker cannot activate.
+pub fn component_subscription(subject: &[u8], group: &[u8]) -> bool {
+    let limit = if INITIALIZED { LIVE.subjects } else { NEXT.subjects }
+    subject.len() <= limit && valid_subject(subject, true) && valid_queue(group)
 }
 
 pub async fn component_request(subject: &[u8], data: &[u8], ms: usize, limit: usize, out: &mut [u8; ..65535], caller: &[u8] = "") -> Result<(), &[u8]> {
@@ -86,7 +92,6 @@ fn stored_sequence(out: &[u8]) -> Result<u64, &[u8]> {
 
 pub async fn component_append(name: &[u8], subject: &[u8], data: &[u8], ms: usize) -> Result<u64, &[u8]> {
     if subject.len() > LIVE.subjects || !valid_subject(subject, false) || builtin(subject) { return Err("invalid stream subject") }
-    if FAILED[0] { return Err("stream storage unavailable") }
     // The WIT supplies only a subject. Picking the first matching stream
     // would make routing depend on the order of the Lua table.
     var at = STORES
@@ -96,6 +101,7 @@ pub async fn component_append(name: &[u8], subject: &[u8], data: &[u8], ms: usiz
         at = i
     }
     if at == STORES { return Err("no stream matches this subject") }
+    if storage_failed(at) { return Err("stream storage unavailable") }
     if data.len() > LIVE.retained[at].payload { return Err("payload exceeds stream limit") }
     if !valid_name(name) || name.len() > NAME - 10 { return Err("invalid component name") }
     var p = component_publisher(subject)
@@ -115,9 +121,9 @@ pub async fn component_append(name: &[u8], subject: &[u8], data: &[u8], ms: usiz
     args.extend(data)
     {
         var local: [u8; >..] = []
-        let code = stream_command(&p, 10, &args, &args, clock.realtime_ns() / 1000, LIVE.replicated, &mut local)
+        let code = stream_command(&p, 10, &args, &args, clock.realtime_ns() / 1000, routed(at), &mut local)
         if code != ResultCode.Done { return Err(append_error(code)) }
-        if !LIVE.replicated { return stored_sequence(&local) }
+        if !routed(at) { return stored_sequence(&local) }
     }
     let id = match await replicated_reply(&p, 10, &args, LIVE.io_ms.min(ms)) {
         Ok(v) => v,

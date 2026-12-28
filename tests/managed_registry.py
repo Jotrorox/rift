@@ -18,6 +18,7 @@ from managed_fleet import hosts, moved, schedule
 from managed_groups import configs, group, operation, wait_count, wait_for_slots
 from managed_gyr import Proxy, await_condition, command, free_range, wait_job
 from managed_peers import online, server, service, state, until
+from minecraft import concurrent_action
 from proxy import Backend
 
 
@@ -268,8 +269,8 @@ end})
             three.command("visit arena-2")
             assert three.message() and three.where() == "lobby"
             proxy.request("transfer Three arena-2", success=False)
-            proxy.request("transfer Three arena")
-            three.moved()
+            with concurrent_action(proxy.request, "transfer Three arena"):
+                three.moved()
             assert three.where() == "arena-4"
             expected += "before:Three:lobby:arena-4|after:Three:lobby:arena-4:true|"
             assert proxy.request("plugins run events")["message"] == expected
@@ -281,15 +282,17 @@ end})
             # The first member occupies the alias's routing slot. Both
             # operator paths must still allow balancing to the second game.
             assert "already" in proxy.request("transfer One arena-3", success=False)["error"]
-            proxy.request("transfer One arena")
-            one.moved()
+            with concurrent_action(proxy.request, "transfer One arena"):
+                one.moved()
             assert one.where() == "arena-4"
-            assert web_transfer("arena-3")["online"]
-            one.moved()
+            with concurrent_action(web_transfer, "arena-3") as response:
+                one.moved()
+            assert response.result()["online"]
             assert one.where() == "arena-3"
             assert "already" in web_transfer("arena-3", 409)["error"]
-            assert web_transfer("arena")["online"]
-            one.moved()
+            with concurrent_action(web_transfer, "arena") as response:
+                one.moved()
+            assert response.result()["online"]
             assert one.where() == "arena-4"
             # Two is now alone on the least populated member. The group
             # still needs a different destination for a transfer.
@@ -303,8 +306,8 @@ end})
             assert metrics["waiting"] == {"lobby": 0, "arena": 0}
             with closing(proxy.player("Four")) as four:
                 proxy.request("transfer Four arena-3", success=False)
-                proxy.request("transfer Four arena")
-                four.moved()
+                with concurrent_action(proxy.request, "transfer Four arena"):
+                    four.moved()
                 assert four.where() == "arena-4"
     print("ok explicit transfer selects the current game while the group alias balances across slots", flush=True)
 
@@ -396,6 +399,9 @@ rift.command("events", {console=true,run=function() return events end})
                 observer(second, "release")
                 assert player.message() and player.where() == "lobby"
                 check(expected + "lobby>arena-3:false|")
+                events = [json.loads(line) for line in proxy.log.read_text().splitlines() if line.startswith("{")]
+                failures = [e for e in events if e.get("event") == "backend_switch_failed"]
+                assert failures and failures[-1]["backend"] == "arena-3", failures
     print("ok transfer observers retain the original game names across managed slot reuse", flush=True)
 
 

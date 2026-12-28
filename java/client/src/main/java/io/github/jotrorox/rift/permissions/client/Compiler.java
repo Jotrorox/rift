@@ -26,7 +26,7 @@ import java.util.UUID;
  */
 public final class Compiler {
     /** Default cap on all entries of a compiled subject. */
-    public static final int MAX_ENTRIES = 4096;
+    public static final int MAX_ENTRIES = 65_536;
 
     /**
      * A user as the resolver sees it.

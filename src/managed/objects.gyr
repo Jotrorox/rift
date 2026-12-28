@@ -2,9 +2,11 @@
 // reference sets before removing anything. A damaged or incomplete catalog
 // cannot authorize deleting an object used by a surviving snapshot.
 use crypto.sha256
+use config
 use hal.host.Errno
 use hal.timer
 use mem
+use os.dir
 use os.file
 use os.sys
 use s3
@@ -12,18 +14,26 @@ use str
 
 const REF_ROWS: usize = 4096
 
-fn ref_row(digest: &[u8; 32]) -> usize { digest[0] as usize * 16 + (digest[1] >> 4) as usize }
+// A private and a shared copy of the same digest can coexist when the
+// operator changes deduplication. Keep the two reference sets separate.
+fn ref_row(digest: &[u8; 32], pooled: bool) -> usize {
+    let base = if pooled { REF_ROWS } else { 0 }
+    base + digest[0] as usize * 16 + (digest[1] >> 4) as usize
+}
 
-fn referenced(index: &mem.Rows<[u8; 32]>, digest: &[u8; 32]) -> bool {
-    for existing in mem.row(index, ref_row(digest)) {
+fn referenced(index: &mem.Rows<[u8; 32]>, digest: &[u8; 32], pooled: bool) -> bool {
+    let row = ref_row(digest, pooled)
+    if row >= mem.count(index) { return false }
+    for existing in mem.row(index, row) {
         if str.eq(&existing, digest) { return true }
     }
     false
 }
 
-fn reference(index: &mut mem.Rows<[u8; 32]>, digest: [u8; 32]) -> Result<(), Errno> {
-    if referenced(index, &digest) { return Ok(()) }
-    let id = ref_row(&digest)
+fn reference(index: &mut mem.Rows<[u8; 32]>, digest: [u8; 32], pooled: bool) -> Result<(), Errno> {
+    if referenced(index, &digest, pooled) { return Ok(()) }
+    let id = ref_row(&digest, pooled)
+    while mem.count(index) <= id { mem.add_row(index)? }
     var row = mem.empty<[u8; 32]>()
     mem.swap_row(index, id, &mut row)
     let result = mem.try_push(&mut row, digest)
@@ -32,34 +42,143 @@ fn reference(index: &mut mem.Rows<[u8; 32]>, digest: [u8; 32]) -> Result<(), Err
     result
 }
 
-async fn read_references(i: usize, id: u64, archive: &mut file.File, index: &mut mem.Rows<[u8; 32]>) -> Result<(), Errno> {
+async fn read_references(game: &[u8], id: u64, archive: &mut file.File, index: &mut mem.Rows<[u8; 32]>,
+    candidates: Option<&mem.Rows<[u8; 32]>>) -> Result<(), Errno> {
     var hash = sha256.new()
-    let meta = begin_manifest(i, id, archive, &mut hash)?
+    let meta = begin_manifest(game, id, archive, &mut hash)?
     var remaining = meta
     for j in 0..meta.entries as usize {
         let item = read_entry(archive, &mut hash, &mut remaining)?
-        if item.kind != 1 { reference(index, item.digest)? }
+        if item.kind != 1 {
+            // Other games can only protect pooled deletion candidates.
+            // Keep memory proportional to this game, not every world.
+            if let Some(drop) = candidates {
+                if meta.pooled && referenced(drop, &item.digest, true) { reference(index, item.digest, true)? }
+            } else { reference(index, item.digest, meta.pooled)? }
+        }
         if j % 128 == 127 { await timer.after(1.ms()) }
         if CLOSING { return Err(STOPPED) }
     }
     end_manifest(archive, &mut hash, &meta, &remaining)
 }
 
-async fn index_objects(i: usize, id: u64, remote: bool, index: &mut mem.Rows<[u8; 32]>) -> Result<(), Errno> {
+async fn index_objects(i: usize, game: &[u8], id: u64, remote: bool, index: &mut mem.Rows<[u8; 32]>,
+    candidates: Option<&mem.Rows<[u8; 32]>> = None) -> Result<(), Errno> {
     if remote {
         let _ = repository(i, true)?
         var tmp: [u8; ..1024] = []
         var archive = make_archive(i, &mut tmp)?
-        var result = await download_archive(i, id, &mut archive)
-        if result.is_ok() { result = await read_references(i, id, &mut archive, index) }
+        var result = await download_named(i, game, id, &mut archive)
+        if result.is_ok() { result = await read_references(game, id, &mut archive, index, candidates) }
         let _ = file.close(archive)
         let _ = file.remove(&tmp)
         return result
     }
-    var archive = regular(&archive_path(i, id), sys.O_RDONLY)?
-    let result = await read_references(i, id, &mut archive, index)
+    var archive = regular(&manifest_path(&game_path(game), id), sys.O_RDONLY)?
+    let result = await read_references(game, id, &mut archive, index, candidates)
     let _ = file.close(archive)
     result
+}
+
+async fn local_references(i: usize, game: &[u8], keep: &mut mem.Rows<[u8; 32]>, drop: &mem.Rows<[u8; 32]>) -> Result<(), Errno> {
+    let path = game_path(game)
+    let kind = file.lstat(&path)?.kind
+    if kind == file.Kind.File { return Ok(()) }
+    if kind != file.Kind.Dir { return Err(INVALID) }
+    var folder = dir.open(&path)?
+    var name: [u8; 256] = [0; 256]
+    var result: Result<(), Errno> = Ok(())
+    var inspected: usize = 0
+    loop {
+        let entry = match dir.next(&mut folder, &mut name) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        inspected += 1
+        if inspected > 8192 { result = Err(TOO_LARGE); break }
+        if let Some(id) = manifest_id(&name[0..entry.len]) {
+            result = await index_objects(i, game, id, false, keep, Some(drop))
+            if result.is_err() { break }
+        }
+        if inspected % 64 == 0 { await timer.after(1.ms()) }
+    }
+    dir.close(folder)?
+    result
+}
+
+// The active instance registry and the public catalog both omit data
+// needed here, including retired names and snapshots beyond a reduced keep.
+async fn local_pools(i: usize, keep: &mut mem.Rows<[u8; 32]>, drop: &mem.Rows<[u8; 32]>) -> Result<(), Errno> {
+    var folder = dir.open(&BACKUP.directory)?
+    var name: [u8; 256] = [0; 256]
+    var result: Result<(), Errno> = Ok(())
+    var inspected: usize = 0
+    loop {
+        let entry = match dir.next(&mut folder, &mut name) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        inspected += 1
+        if inspected > 8192 { result = Err(TOO_LARGE); break }
+        let game = &name[0..entry.len]
+        if !valid_name(game) || str.eq(game, backup_name(i)) { continue }
+        result = await local_references(i, game, keep, drop)
+        if result.is_err() { break }
+        if inspected % 16 == 0 { await timer.after(1.ms()) }
+    }
+    dir.close(folder)?
+    result
+}
+
+fn listed_game(folder: &[u8]) -> Option<&[u8]> {
+    let (game, tag) = match str.split_once(folder, b'/') { Some(v) => v, None => return None }
+    if !valid_name(game) || !str.eq(tag, &hex_digest(&game_identity(game))) { return None }
+    Some(game)
+}
+
+// A stale provider response can be well-formed yet omit a game seen
+// earlier. Require all previously known live references in a pooled scan.
+fn known_manifests(i: usize, rows: &mem.Buffer<s3.Manifest>) -> bool {
+    let start = S3.prefix.len() + 10
+    if BACKUP.s3_only {
+        for item in PRIMARY {
+            if str.eq(&item.game, backup_name(i)) { continue }
+            let prefix = object_prefix(&item.game)
+            if !s3.listed(rows, &prefix[start..prefix.len() - 1], item.snapshot.id) { return false }
+        }
+    } else {
+        for j in 0..config.NBACKENDS {
+            if i == j || !REFRESHED[j] { continue }
+            let prefix = object_prefix(backup_name(j))
+            for entry in REMOTE_CATALOG[j].objects {
+                if !s3.listed(rows, &prefix[start..prefix.len() - 1], entry.id) { return false }
+            }
+        }
+    }
+    true
+}
+
+async fn remote_pools(i: usize, ids: &[u64], rows: &mut mem.Buffer<s3.Manifest>,
+    keep: &mut mem.Rows<[u8; 32]>, drop: &mem.Rows<[u8; 32]>) -> Result<(), Errno> {
+    if let Err(e) = await s3.manifests(&S3, rows) { return Err(cloud_error(i, "S3 repository listing failed", e)) }
+    if !known_manifests(i, rows) { return Err(DAMAGED) }
+    var matched: usize = 0
+    for j in 0..mem.len(rows) {
+        let entry = mem.values(rows)[j]
+        let game = match listed_game(&entry.folder[0..entry.len]) { Some(v) => v, None => continue }
+        if str.eq(game, backup_name(i)) {
+            var known = false
+            for id in ids { if id == entry.object.id { known = true; break } }
+            if !known { return Err(DAMAGED) }
+            matched += 1
+        } else {
+            (await index_objects(i, game, entry.object.id, true, keep, Some(drop)))?
+        }
+    }
+    if matched != ids.len() { return Err(DAMAGED) }
+    Ok(())
 }
 
 fn expired(pos: usize, id: u64, forget: bool, which: u64) -> bool {
@@ -67,34 +186,47 @@ fn expired(pos: usize, id: u64, forget: bool, which: u64) -> bool {
     pos >= BACKUP.keep
 }
 
-async fn delete_expired(i: usize, ids: &[u64], remote: bool, forget: bool, which: u64,
+async fn mark_expired(i: usize, ids: &[u64], remote: bool, forget: bool, which: u64,
     keep: &mut mem.Rows<[u8; 32]>, drop: &mut mem.Rows<[u8; 32]>) -> Result<(), Errno> {
-    for _ in 0..REF_ROWS { mem.add_row(keep)?; mem.add_row(drop)? }
     for j, id in ids {
         if expired(j, id, forget, which) {
-            (await index_objects(i, id, remote, drop))?
+            (await index_objects(i, backup_name(i), id, remote, drop))?
         } else {
-            (await index_objects(i, id, remote, keep))?
+            (await index_objects(i, backup_name(i), id, remote, keep))?
         }
     }
+    if mem.count(drop) > REF_ROWS {
+        if remote {
+            var rows = mem.empty<s3.Manifest>()
+            let result = await remote_pools(i, ids, &mut rows, keep, drop)
+            let _ = mem.release(rows)
+            result?
+        } else { (await local_pools(i, keep, drop))? }
+    }
+    Ok(())
+}
+
+async fn delete_expired(i: usize, ids: &[u64], remote: bool, forget: bool, which: u64,
+    keep: &mem.Rows<[u8; 32]>, drop: &mem.Rows<[u8; 32]>) -> Result<(), Errno> {
     for j, id in ids {
         if !expired(j, id, forget, which) { continue }
         if CLOSING { return Err(STOPPED) }
         if remote {
-            let key = s3.key_of(&object_prefix(i), id)
+            let key = s3.key_of(&object_prefix(backup_name(i)), id)
             if let Err(e) = await s3.remove(&S3, &key) { return Err(cloud_error(i, "S3 manifest deletion failed", e)) }
         } else { file.remove(&archive_path(i, id))? }
     }
-    for j in 0..REF_ROWS {
+    for j in 0..mem.count(drop) {
+        let pooled = j >= REF_ROWS
         for k in 0..mem.row(drop, j).len() {
             if CLOSING { return Err(STOPPED) }
             let digest = mem.row(drop, j)[k]
-            if referenced(keep, &digest) { continue }
+            if referenced(keep, &digest, pooled) { continue }
             if remote {
-                let key = cloud_object(i, &digest)
+                let key = cloud_object(i, &digest, pooled)
                 if let Err(e) = await s3.remove(&S3, &key) { return Err(cloud_error(i, "S3 object deletion failed", e)) }
             } else {
-                let target = object_name(i, &digest)?
+                let target = object_name(i, &digest, pooled)?
                 if !absent(&target) && file.lstat(&target)?.kind == file.Kind.File { file.remove(&target)? }
             }
         }
@@ -111,7 +243,8 @@ async fn collect_objects(i: usize, ids: &[u64], remote: bool, forget: bool, whic
     if !removing { return Ok(false) }
     var keep = mem.rows<[u8; 32]>()
     var drop = mem.rows<[u8; 32]>()
-    let changed = await delete_expired(i, ids, remote, forget, which, &mut keep, &mut drop)
+    var changed = await mark_expired(i, ids, remote, forget, which, &mut keep, &mut drop)
+    if changed.is_ok() { changed = await delete_expired(i, ids, remote, forget, which, &keep, &drop) }
     let _ = mem.release_rows(drop)
     let _ = mem.release_rows(keep)
     changed?

@@ -20,10 +20,12 @@ windows=scripts/gyr-raft-windows.patch
 poll=scripts/gyr-quic-poll.patch
 parser=src/proxyproto/address.gyr
 wasi=scripts/gyr-wasi-host.patch
+memory=scripts/gyr-wasm-memory.patch
 # A different toolchain location must also refresh the sibling lib path.
 stamp=$(
     printf '%s\n' "$std" "$lib"
-    cksum "$lib/wasm/src/wasi/context.gyr" "$delta" "$wake" "$std/os/wake/wake.gyr" "$std/os/uring/uring.gyr" "$std/os/iocp/iocp.gyr" "$parser" "$0" "$std/tls/tls.gyr" "$std/tls/x509.gyr"
+    cksum "$lib/wasm/src/wasi/context.gyr" "$delta" "$wake" "$std/os/epoll/epoll.gyr" "$std/os/wake/wake.gyr" "$std/os/uring/uring.gyr" "$std/os/iocp/iocp.gyr" "$parser" "$0" "$std/tls/tls.gyr" "$std/tls/x509.gyr"
+    cksum "$memory" "$lib/wasm/src/wasm.gyr" "$lib/wasm/src/memory.gyr"
     cksum "$wasi" components/support/wasi_*.gyr "$lib/wasm/src/wasi/"p2_*.gyr
     cksum "$signals" "$std/hal/hosts/"*/manifest.gyr "$std/os/socket/tcp/tcp.gyr"
     cksum "$windows" "$std/os/sys/sys.windows.gyr"
@@ -58,6 +60,7 @@ patch -s -f -F 0 -d "$work/lib/quic" -p1 < "$poll"
 mkdir "$work/lib/wasm"
 cp "$lib/wasm/gyr.toml" "$work/lib/wasm/"
 cp -RL "$lib/wasm/src" "$work/lib/wasm/src"
+patch -s -f -F 0 -d "$work/lib/wasm" -p1 < "$memory"
 for support in components/support/wasi_*.gyr; do
     cp "$support" "$work/lib/wasm/src/wasi/rift_${support##*/wasi_}"
 done

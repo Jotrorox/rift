@@ -10,7 +10,14 @@ use os.socket
 use str
 
 fn managed_config(source: &[u8]) -> bool {
+    // Match script.backends for a single static lobby. On reload, reserve
+    // committed group slots until managed.configure reclaims each one.
     config.NBACKENDS = 1
+    while managed.group_slot(config.NBACKENDS) {
+        config.BACKENDS[config.NBACKENDS].retired = true
+        config.NBACKENDS += 1
+    }
+    config.FIRST_NAMES = [[]; config.MAX_BACKENDS]
     config.BACKENDS[0].name = []
     config.BACKENDS[0].name.extend("lobby")
     config.BACKENDS[0].addr = socket.localhost(28666)
@@ -52,10 +59,37 @@ fn managed_checks_commands_without_starting_them() {
 }
 
 #[test]
+fn managed_allowlists_are_distinct_and_bound_to_the_launch() {
+    let source = "return {managed_servers={lobby={directory='game',command={'x'},inherit_env={'PATH','REGION'}}}}"
+    assert(!managed_config("return {managed_servers={lobby={directory='game',command={'x'},inherit_env={'PATH','PATH'}}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='game',command={'x'},inherit_env={[2]='PATH'}}}}"))
+    assert(managed_config(source))
+    assert(managed.check_inheritance().is_ok())
+    managed.commit()
+    assert(managed_config("return {managed_servers={lobby={directory='game',command={'x'},inherit_env={'REGION','PATH'}}}}"))
+    assert(!managed_config("return {managed_servers={lobby={directory='game',command={'x'},inherit_env={'PATH'}}}}"))
+    assert(managed_config(source))
+    var secret: [u8; 1] = [0; 1]
+    let _ = config.credential("region", &mut secret)
+    assert(managed.check_inheritance().is_err())
+}
+
+#[test]
 fn managed_checks_limits_after_expansion() {
-    // The second member's "-2" counts toward its 32-byte name limit.
+    // Preserve the full name when the suffix fits. Longer group names
+    // keep the suffix and use a discriminator to separate matching stems.
     assert(managed_config("return {service_groups={abcdefghijklmnopqrstuvwxyz1234={command={'x'},port_range={30000,30001}}}}"))
-    assert(!managed_config("return {service_groups={abcdefghijklmnopqrstuvwxyz12345={command={'x'},port_range={30000,30001}}}}"))
+    assert(config.backend("abcdefghijklmnopqrstuvwxyz1234-1") == Some(1))
+    assert(config.backend("abcdefghijklmnopqrstuvwxyz1234-2") == Some(2))
+    assert(managed_config("return {service_groups={abcdefghijklmnopqrstuvwxyz12345={command={'x'},port_range={30000,30001}},abcdefghijklmnopqrstuvwxyz123456={command={'x'},port_range={30002,30003}}}}"))
+    let bases: [usize; 2] = [1, 3]
+    for i in bases {
+        let alias = &config.FIRST_NAMES[i]
+        let second = &config.BACKENDS[i + 1].name
+        assert(alias.len() == 32 && str.ends_with(alias, "-1") && config.backend(alias) == Some(i))
+        assert(second.len() == 32 && str.ends_with(second, "-2") && config.backend(second) == Some(i + 1))
+    }
+    assert(!managed_config("return {service_groups={abcdefghijklmnopqrstuvwxyz1234567={command={'x'},port_range={30000,30001}}}}"))
     // Include each NUL terminator and the environment's key and equals sign.
     assert(managed_config("return {managed_servers={lobby={directory='world',command={'x',string.rep('x',16373)..'{name}'},env={K='{group}'}}}}"))
     assert(!managed_config("return {managed_servers={lobby={directory='world',command={'x',string.rep('x',16373)..'{name}'},env={K='v'}}}}"))
@@ -114,6 +148,19 @@ fn managed_validates_group_bounds_and_process_isolation() {
 }
 
 #[test]
+fn managed_console_limits_and_log_cursor() {
+    var line: [u8; 4097] = [b'x'; 4097]
+    assert(managed.console_line(&line[0..4096]))
+    assert(!managed.console_line(&line))
+    line[0] = 255
+    assert(!managed.console_line(&line[0..1]))
+    assert(!managed.console_line("") && !managed.console_line(" \u{3000} "))
+    assert(!managed.console_line("say\nstop") && !managed.console_line("say \u{0085}"))
+    assert(managed.log_cursor("") && managed.log_cursor("0") && managed.log_cursor("18446744073709551615"))
+    assert(!managed.log_cursor("18446744073709551616") && !managed.log_cursor("-1") && !managed.log_cursor("1 2"))
+}
+
+#[test]
 fn managed_manual_stops_and_group_actions() {
     assert(managed_config("return {service_groups={games={command={'x'},port_range={28710,28711},instances=1}}}"))
     managed.commit()
@@ -122,7 +169,8 @@ fn managed_manual_stops_and_group_actions() {
     assert(!managed.command("create games", &mut reply) && !managed.registered(2))
     assert(str.contains(&reply, "starting"))
     reply.clear()
-    assert(!managed.owner_console(1, false, "", &mut reply) && str.contains(&reply, "starting"))
+    var page = managed.EMPTY_LOG
+    assert(!managed.owner_console(1, false, "", &mut reply, &mut page) && str.contains(&reply, "starting"))
     reply.clear()
     control.READY = true
     assert(managed.command("create games", &mut reply))
@@ -156,7 +204,6 @@ fn managed_distinguishes_stopped_from_start_on_connect() {
 
 #[test]
 fn managed_checks_destructive_storage_boundaries() {
-    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30511}}}}"))
     assert(!managed_config("return {managed_state='servers/g/state.json',service_groups={g={command={'x'},port_range={30000,30000}}}}"))
     assert(!managed_config("return {managed_servers={lobby={directory='./servers/../servers/g',command={'x'}}}, service_groups={g={command={'x'},port_range={30000,30000}}}}"))
     assert(!managed_config("return {templates={t={server_jar='servers/g/my.jar'}},service_groups={g={template='t',storage='disposable',port_range={30000,30000}}}}"))
@@ -176,12 +223,59 @@ fn managed_group_order_and_environment_are_stable_across_reload() {
 }
 
 #[test]
-fn managed_supports_all_backend_slots() {
-    assert(managed_config("return {templates={base={configs={'seed','overrides'},server_jar='game.jar',plugins={'p.jar'}}},service_groups={g={template='base',port_range={30000,30510},env={PORT='{port}',GAME='{name}'},scaling={min_instances=0,capacity_per_instance=10}}}}"))
+fn managed_resize_preserves_high_slots_and_later_groups() {
+    let one = "return {service_groups={g={command={'x'},port_range={30000,30002},scaling={min_instances=0,max_instances=1,capacity_per_instance=10}},z={command={'y'},port_range={30003,30003}}}}"
+    let two = "return {service_groups={g={command={'x'},port_range={30000,30002},scaling={min_instances=0,max_instances=2,capacity_per_instance=10}},z={command={'y'},port_range={30003,30003}}}}"
+    assert(managed_config(one))
     managed.commit()
-    assert(config.NBACKENDS == config.MAX_BACKENDS && config.backend("g-511") == Some(511))
+    control.READY = true
+    // The limit counts games, so the sole game may occupy the last port.
+    control.CORDON[1] = true
+    control.CORDON[2] = true
+    assert(managed.choose(1) == Some(3) && managed.instance_id(3) == 3)
+    control.CORDON[1] = false
+    control.CORDON[2] = false
+    var reply: [u8; >..] = []
+    assert(!managed.command("create g", &mut reply))
+    assert(managed_config(two))
+    managed.commit()
+    assert(config.backend("z") == Some(4) && config.BACKENDS[3].addr.port == 30002)
+    assert(managed.command("create g", &mut reply) && managed.registered(1))
+    // A changed physical range still requires a restart. The live
+    // supervisor's occupied-seat check is exercised by managed_resize.py.
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,30001},scaling={min_instances=0,max_instances=2,capacity_per_instance=10}},z={command={'y'},port_range={30003,30003}}}}"))
+    assert(managed_config(two))
+    managed.commit()
+    assert(managed.registered(1) && managed.registered(3) && managed.instance_id(3) == 3)
+    assert(managed.command("remove g-1", &mut reply))
+    assert(managed_config(one))
+    managed.commit()
+    assert(managed.choose(1) == Some(3) && config.backend("z") == Some(4))
+    assert(!managed.command("create g", &mut reply))
+}
+
+#[test]
+fn managed_supports_all_backend_slots() {
+    // The static lobby takes one of the 1024 slots.
+    assert(!managed_config("return {service_groups={g={command={'x'},port_range={30000,31023}}}}"))
+    let source = "return {templates={base={configs={'seed','overrides'},server_jar='game.jar',plugins={'p.jar'}}},service_groups={g={template='base',port_range={30000,31022},env={PORT='{port}',GAME='{name}'},scaling={min_instances=0,capacity_per_instance=10}}}}"
+    assert(managed_config(source))
+    managed.commit()
+    assert(config.NBACKENDS == config.MAX_BACKENDS && config.backend("g-1023") == Some(1023))
+    assert(config.BACKENDS[1023].addr.port == 31022 && managed.group_base(1023) == 1)
+    assert(config.target("g") == Some(1))
+    let first = config.target("g-1").unwrap()
+    assert(config.target_slot(first) == 1 && config.target_generation(first) == 1)
     assert(!managed.registered(1))
     assert(managed.choose(1).unwrap() == 1 && managed.registered(1))
+    control.READY = true
+    for i in 1..1023 { control.CORDON[i] = true }
+    var reply: [u8; >..] = []
+    assert(managed.command("create g", &mut reply))
+    assert(managed.registered(1023) && managed.choose(1) == Some(1023))
+    assert(managed_config(source))
+    managed.commit()
+    assert(config.backend_count() == config.MAX_BACKENDS && managed.choose(1) == Some(1023))
 }
 
 #[test]

@@ -1,0 +1,107 @@
+// One installation owns a single audit log and revision history even
+// when both the loopback API and the web interface are enabled.
+use config
+use logger
+use lua
+use lua.HostValue
+use os.path
+use os.sys
+use str
+use str.utf8
+
+const RECORD_DIR: usize = 4096
+const RECORD_PATH: usize = RECORD_DIR + 70
+struct Destination { directory: [u8; ..RECORD_DIR], memory: bool }
+const AUTOMATIC: Destination = Destination { directory: [], memory: false }
+
+fn record_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let v = lua.get_field(m, t, "records_directory")?
+    if unset(v) { return Ok(true) }
+    var choice = AUTOMATIC
+    match v {
+        HostValue.Bool(false) => { choice.memory = true }
+        _ => {
+            if !str.eq(lua.value_type(m, v)?, "string") { return Ok(invalid("records_directory must be a path or false")) }
+            let name = lua.value_bytes(m, v)?
+            if str.trim(name).len() == 0 || !utf8.valid(name) { return Ok(invalid("invalid records_directory path")) }
+            for b in name { if b < 32 || b == 127 { return Ok(invalid("invalid records_directory path")) } }
+            var directory: [u8; >..] = []
+            path.join(&mut directory, &config.BASE_DIR, name)
+            if directory.len() > RECORD_DIR { return Ok(invalid("records_directory path too long")) }
+            choice.directory.extend(&directory)
+        }
+    }
+    if explicit(&NEXT.records) && !same_directory(&NEXT.records, &choice) {
+        return Ok(invalid("admin and web must use the same records_directory"))
+    }
+    NEXT.records = choice
+    Ok(true)
+}
+
+fn same_directory(a: &Destination, b: &Destination) -> bool {
+    a.memory == b.memory && str.eq(&a.directory, &b.directory)
+}
+
+fn explicit(d: &Destination) -> bool { d.memory || d.directory.len() != 0 }
+
+pub fn memory_records() -> bool { NEXT.records.memory }
+pub fn automatic_records() -> bool { !explicit(&NEXT.records) }
+
+fn record_directory(source: &[u8]) -> [u8; ..RECORD_DIR] {
+    let d = if RUNNING { &LIVE.records } else { &NEXT.records }
+    if d.directory.len() > 0 { return d.directory }
+    var p: [u8; ..RECORD_DIR] = []
+    p.extend(source)
+    p.extend(".records")
+    p
+}
+
+// Only the automatically chosen directory may fail over to RAM. Explicit
+// destinations, malformed trees and other I/O failures remain errors.
+fn unavailable(code: i32) -> bool {
+    if !automatic_records() || (code != sys.EROFS && code != sys.EACCES && code != sys.EPERM) { return false }
+    logger.warn("operator records are in memory. Configure records_directory on a writable volume to retain them.")
+    VOLATILE = true
+    STORE.clear()
+    true
+}
+
+static var VOLATILE: bool = false
+fn has_records() -> bool { VOLATILE || STORE.len() != 0 }
+
+// One spare slot is available during validation. No active revision can
+// be evicted until a replacement has actually been installed.
+static var SOURCES: [[u8; ..MAX_SOURCE]; KEEP + 1] = [[]; KEEP + 1]
+
+fn keep_in_memory(rev: Revision, data: &[u8]) {
+    var used: [bool; KEEP + 1] = [false; KEEP + 1]
+    for prior in HISTORY { used[prior.slot] = true }
+    var slot: usize = 0
+    while used[slot] { slot += 1 }
+    SOURCES[slot].clear()
+    SOURCES[slot].extend(data)
+    var pending = rev
+    pending.slot = slot
+    PREPARED_REVISION = Some(pending)
+}
+
+// Hold the same tail that /api/audit serves from disk. Trim on a record
+// boundary so a wrap cannot yield a fragment of an actor's audit line.
+static var RECENT: [u8; AUDIT_TAIL] = [0; AUDIT_TAIL]
+static var HEAD: usize = 0
+static var USED: usize = 0
+
+fn remember_audit(line: &[u8]) {
+    while USED + line.len() > AUDIT_TAIL {
+        while USED > 0 {
+            let at = HEAD
+            HEAD = (HEAD + 1) % AUDIT_TAIL
+            USED -= 1
+            if RECENT[at] == b'\n' { break }
+        }
+    }
+    for c in line {
+        RECENT[(HEAD + USED) % AUDIT_TAIL] = c
+        USED += 1
+    }
+}

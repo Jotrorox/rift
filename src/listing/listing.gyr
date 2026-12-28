@@ -8,6 +8,7 @@ use exec.full.with_timeout
 use link
 use link.Link
 use logger
+use managed
 use mem
 use os.clock
 use players
@@ -133,7 +134,7 @@ async fn fetch(q: &Query, c: &mut Link, body: &mut mem.Buffer<u8>) -> bool {
     if let Some(sent) = cached(q, c) { return sent }
     if policy.CURRENT.cache_ms > 0 { stats.MISSES += 1 }
     let revision = config.REVISION
-    let dest = config.BACKENDS[q.backend]
+    let dest = match await config.resolve_backend(q.backend) { Some(d) => d, None => return false }
     let sock = match await config.dial(&dest) { Ok(s) => s, Err(_) => return false }
     var b = link.of(sock)
     let ok = request(q, &mut b) && (await link.flush(&mut b)).is_ok() && (await link.next(&mut b, body, 131078)).is_ok()
@@ -143,9 +144,9 @@ async fn fetch(q: &Query, c: &mut Link, body: &mut mem.Buffer<u8>) -> bool {
 
 // Use the login selection order but do not wake managed servers for a ping.
 // A missing hostname route still has no default, even with fallback enabled.
-async fn upstream(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed: bool, trace: &mut logger.Trace) -> bool {
+async fn upstream(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed: bool, trace: &mut logger.Trace, generation: u64) -> bool {
     if q.backend >= config.NBACKENDS { return false }
-    let options = policy.order(q.backend, policy.first_choice(routed))
+    let options = policy.order(q.backend, policy.first_choice(routed), generation)
     let revision = config.REVISION
     let ms = policy.CURRENT.connect_ms as u64
     // Reserve time for the response and pong within the 15 s exchange
@@ -154,8 +155,10 @@ async fn upstream(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed
     for i in 0..options.len() {
         let now = clock.monotonic_us() / 1000
         if revision != config.REVISION || now >= deadline { return false }
-        q.backend = options[i]
-        trace.backend = q.backend
+        q.backend = policy.target_slot(options[i])
+        let id = policy.target_generation(options[i])
+        if id != 0 && !managed.routable(q.backend, id) { continue }
+        logger.backend(trace, q.backend)
         match await with_timeout(ms.min(deadline - now).ms(), fetch(q, c, body)) {
             Ok(true) => return true,
             Ok(false) => logger.attempt(trace, "status", "status_error", "Unavailable", "The backend did not return a valid status."),
@@ -165,7 +168,7 @@ async fn upstream(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed
     false
 }
 
-pub async fn serve(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed: bool, trace: &mut logger.Trace) {
+pub async fn serve(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed: bool, trace: &mut logger.Trace, generation: u64 = 0) {
     if (await link.next(c, body, 1)).is_err() || !wire.equal(mem.values(body), &[0]) {
         logger.failed(trace, "status", "status_error", "InvalidData", "Invalid status request.")
         return
@@ -185,7 +188,7 @@ pub async fn serve(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, route
         if !local_status(q, c, StatusKind.UnknownHost) { return }
     } else if control.MAINTENANCE || presentation.has_status() || (config.PATH.len() == 0 && !config.DIRECT_BACKEND_STATUS) {
         if !local_status(q, c, StatusKind.Routed) { return }
-    } else if !await upstream(q, c, body, routed, trace) {
+    } else if !await upstream(q, c, body, routed, trace, generation) {
         if !local_status(q, c, StatusKind.Unavailable) { return }
     }
     if (await link.flush(c)).is_err() || (await link.next(c, body, 9)).is_err() { return }

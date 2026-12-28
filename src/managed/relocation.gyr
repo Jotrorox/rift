@@ -179,6 +179,7 @@ pub fn install_placement(i: usize, who: &[u8], port: u16, route: usize, version:
     }
     if owns(i) && route != 0 { withdraw_identity(i); request_stop(i, true) }
     bus.drop_remote_login(i)
+    forget_offer(i)
     EXPORTED[i] = route == 0
     REMOTE[i] = LOCAL
     REMOTE[i].route = route

@@ -3,6 +3,7 @@
 // The Git marker is regenerated with the receiving peer's absolute path.
 use bus
 use bytes
+use cluster
 use config
 use hal.host.Errno
 use hal.timer
@@ -10,9 +11,15 @@ use os.dir
 use os.file
 use mem
 use os.path
+use os.sys
 use str
 
+// The limit applies to encoded metadata and references once the group
+// has enabled external payloads. File bytes do not occupy this budget.
 pub const TREE_LIMIT: usize = 128 * 1024 * 1024
+pub const TREE_PART: usize = 512 * 1024
+const TREE_REFERENCE: usize = 36
+const BLOCK_FILE: u32 = 0xffffffff
 const REPLICA_DIRECTORY: u8 = 1
 const REPLICA_FILE: u8 = 2
 const REPLICA_DELETE: u8 = 3
@@ -28,37 +35,75 @@ fn tree_string(image: &mut mem.Buffer<u8>, value: &[u8]) -> Result<(), Errno> {
     mem.try_extend(image, value)
 }
 
-fn capture_item(full: &[u8], name: &[u8], image: &mut mem.Buffer<u8>) -> Result<(), Errno> {
-    let st = file.lstat(full)?
-    if st.kind != file.Kind.File && st.kind != file.Kind.Dir || !file_relative(name) { return Err(INVALID) }
-    if mem.len(image) + name.len() + 7 > TREE_LIMIT { return Err(TOO_LARGE) }
-    mem.try_push(image, if st.kind == file.Kind.File { REPLICA_FILE } else { REPLICA_DIRECTORY })?
-    tree_string(image, name)?
-    var length: [u8; 4] = [0; 4]
-    if st.kind == file.Kind.Dir { mem.try_extend(image, &length)?; return Ok(()) }
-    if st.size > FILE_LIMIT as u64 || st.size as usize + mem.len(image) + 4 > TREE_LIMIT { return Err(TOO_LARGE) }
-    let n = st.size as usize
-    bytes.set_u32be(&mut length, 0, n as u32)
-    mem.try_extend(image, &length)?
-    let start = mem.len(image)
-    mem.try_extend_zeroed(image, n)?
-    let stream = file.open(full)?
-    let read = file.read_exact_at(&stream, &mut mem.values_mut(image)[start..start + n], 0)
-    file.close(stream)?
-    read?
-    let after = file.lstat(full)?
-    if st.mtime != after.mtime || st.size != after.size { return Err(CONFLICT) }
+// A single sender owns this buffer until capture_template returns. Pack
+// adjacent files into the same chunk to avoid a Raft round trip per file.
+static var TREE_PART_BUFFER: [u8; TREE_PART] = [0; TREE_PART]
+struct TreeWriter { token: u64, external: bool, filled: usize }
+
+async fn flush_tree(w: &mut TreeWriter, refs: &mut mem.Buffer<u8>) -> Result<(), Errno> {
+    if w.filled == 0 { return Ok(()) }
+    if mem.len(refs) > TREE_LIMIT - TREE_REFERENCE { return Err(TOO_LARGE) }
+    if !await cluster.send_template_chunk(w.token, &TREE_PART_BUFFER[0..w.filled], refs) { return Err(CONFLICT) }
+    w.filled = 0
     Ok(())
 }
 
-pub async fn capture_template(source: &[u8], image: &mut mem.Buffer<u8>) -> Result<(), Errno> {
+async fn capture_body(w: &mut TreeWriter, refs: &mut mem.Buffer<u8>, f: &file.File, size: u64) -> Result<(), Errno> {
+    var pos: u64 = 0
+    while pos < size {
+        let n = (size - pos).min((TREE_PART - w.filled) as u64) as usize
+        file.read_exact_at(f, &mut TREE_PART_BUFFER[w.filled..w.filled + n], pos)?
+        pos += n as u64
+        w.filled += n
+        if w.filled == TREE_PART { await flush_tree(w, refs)? }
+    }
+    Ok(())
+}
+
+async fn capture_item(full: &[u8], name: &[u8], image: &mut mem.Buffer<u8>, w: &mut TreeWriter,
+    refs: &mut mem.Buffer<u8>) -> Result<(), Errno> {
+    let st = file.lstat(full)?
+    if st.kind != file.Kind.File && st.kind != file.Kind.Dir || !file_relative(name) { return Err(INVALID) }
+    if mem.len(image) + mem.len(refs) + name.len() + 15 > TREE_LIMIT { return Err(TOO_LARGE) }
+    mem.try_push(image, if st.kind == file.Kind.File { REPLICA_FILE } else { REPLICA_DIRECTORY })?
+    tree_string(image, name)?
+    var length: [u8; 12] = [0; 12]
+    if st.kind == file.Kind.Dir || st.size == 0 { return mem.try_extend(image, &length[0..4]) }
+    if w.external {
+        // Empty files and directories keep their old zero-length encoding.
+        bytes.set_u32be(&mut length, 0, BLOCK_FILE)
+        bytes.set_u64be(&mut length, 4, st.size)
+        mem.try_extend(image, &length)?
+        let f = regular(full, sys.O_RDONLY)?
+        let result = await capture_body(w, refs, &f, st.size)
+        file.close(f)?
+        result?
+    } else {
+        if st.size > FILE_LIMIT as u64 || st.size as usize + mem.len(image) + 4 > TREE_LIMIT { return Err(TOO_LARGE) }
+        let n = st.size as usize
+        bytes.set_u32be(&mut length, 0, n as u32)
+        mem.try_extend(image, &length[0..4])?
+        let start = mem.len(image)
+        mem.try_extend_zeroed(image, n)?
+        let stream = regular(full, sys.O_RDONLY)?
+        let read = file.read_exact_at(&stream, &mut mem.values_mut(image)[start..start + n], 0)
+        file.close(stream)?
+        read?
+    }
+    let after = file.lstat(full)?
+    if st.mtime != after.mtime || st.size != after.size || after.kind != file.Kind.File { return Err(CONFLICT) }
+    Ok(())
+}
+
+async fn capture_entries(source: &[u8], image: &mut mem.Buffer<u8>, w: &mut TreeWriter,
+    refs: &mut mem.Buffer<u8>) -> Result<(), Errno> {
     let name = path.basename(source)
     let root = files_root(config.NONE, false)?
     if !valid_template_name(name) || !str.eq(&file_path(&root, name)?, source) { return Err(INVALID) }
     if absent(source) { mem.try_push(image, REPLICA_DELETE)?; return Ok(()) }
     if file.lstat(source)?.kind == file.Kind.File {
         mem.try_push(image, REPLICA_FILE)?
-        return capture_item(source, "", image)
+        return await capture_item(source, "", image, w, refs)
     }
     if file.lstat(source)?.kind != file.Kind.Dir { return Err(INVALID) }
     mem.try_push(image, REPLICA_DIRECTORY)?
@@ -86,7 +131,7 @@ pub async fn capture_template(source: &[u8], image: &mut mem.Buffer<u8>) -> Resu
         if entry.kind != dir.Kind.File && entry.kind != dir.Kind.Dir { result = Err(INVALID); break }
         count += 1
         if count > 20000 { result = Err(TOO_LARGE); break }
-        result = capture_item(full, relative, image)
+        result = await capture_item(full, relative, image, w, refs)
         if result.is_err() { break }
         if count % 32 == 0 { await timer.after(1.ms()) }
     }
@@ -94,12 +139,35 @@ pub async fn capture_template(source: &[u8], image: &mut mem.Buffer<u8>) -> Resu
     result
 }
 
+// The descriptor starts with references in file order. Its suffix contains
+// only the checked names, entry kinds and lengths, or a legacy inline tree.
+pub async fn capture_template(source: &[u8], image: &mut mem.Buffer<u8>, token: u64 = 0) -> Result<usize, Errno> {
+    var w = TreeWriter { token: token, external: cluster.external_payloads(), filled: 0 }
+    var entries = mem.empty<u8>()
+    var result = await capture_entries(source, &mut entries, &mut w, image)
+    if result.is_ok() { result = await flush_tree(&mut w, image) }
+    let prefix = mem.len(image)
+    if result.is_ok() {
+        if prefix + mem.len(&entries) > TREE_LIMIT { result = Err(TOO_LARGE) } else { result = mem.try_extend(image, mem.values(&entries)) }
+    }
+    let _ = mem.release(entries)
+    result?
+    Ok(prefix)
+}
+
 // Parse independently of local files and configured paths. Every voter,
 // including a witness, must make exactly the same decision on application.
-pub fn check_template(data: &[u8]) -> Result<(), bytes.Error> {
-    var r = bytes.reader(data)
+pub fn check_template(data: &[u8], prefix: usize) -> Result<(), bytes.Error> {
+    if prefix >= data.len() || prefix % TREE_REFERENCE != 0 { return Err(bytes.Error.Length) }
+    var available: u64 = 0
+    for i in 0..prefix / TREE_REFERENCE {
+        let size = bytes.get_u32be(data, i * TREE_REFERENCE) as usize
+        if size == 0 || size > TREE_PART || size < TREE_PART && (i + 1) * TREE_REFERENCE != prefix { return Err(bytes.Error.Length) }
+        available += size as u64
+    }
+    var r = bytes.reader(&data[prefix..data.len()])
     let kind = r.read_u8()?
-    if kind == REPLICA_DELETE && r.is_done() { return Ok(()) }
+    if kind == REPLICA_DELETE && prefix == 0 && r.is_done() { return Ok(()) }
     if kind == REPLICA_DIRECTORY {
         let key = bus.read_string(&mut r)?
         let rev = bus.read_string(&mut r)?
@@ -111,19 +179,55 @@ pub fn check_template(data: &[u8]) -> Result<(), bytes.Error> {
     while !r.is_done() {
         let entry = r.read_u8()?
         let relative = bus.read_string(&mut r)?
-        let size = r.read_u32be()? as usize
+        let size = r.read_u32be()?
         if entry != REPLICA_FILE && entry != REPLICA_DIRECTORY || entry == REPLICA_DIRECTORY && size != 0 ||
-            size > FILE_LIMIT || !file_relative(relative) || count == 20000 { return Err(bytes.Error.Tag) }
-        let _ = r.read_bytes(size)?
+            !file_relative(relative) || count == 20000 { return Err(bytes.Error.Tag) }
+        if prefix == 0 {
+            if size as usize > FILE_LIMIT { return Err(bytes.Error.Length) }
+            let _ = r.read_bytes(size as usize)?
+        } else if size == BLOCK_FILE {
+            let length = r.read_u64be()?
+            if length == 0 || length > available { return Err(bytes.Error.Length) }
+            available -= length
+        } else if size != 0 { return Err(bytes.Error.Tag) }
         if kind == REPLICA_FILE && (!r.is_done() || entry != REPLICA_FILE || relative.len() != 0) ||
             kind == REPLICA_DIRECTORY && relative.len() == 0 { return Err(bytes.Error.Tag) }
         count += 1
     }
+    if available != 0 { return Err(bytes.Error.Length) }
     Ok(())
 }
 
-async fn extract_replica(name: &[u8], target: &[u8], data: &[u8]) -> Result<(), Errno> {
-    // The complete image passed check_template before entering the image.
+// The installer has its own cursor. A file can start or end in the middle
+// of a block. Files are created exclusively under a private staging tree.
+struct TreeReader { next: usize, pos: usize, block: [u8; >..<] }
+
+async fn extract_file(f: &file.File, refs: &[u8], cursor: &mut TreeReader, size: u64) -> Result<(), Errno> {
+    var offset: u64 = 0
+    while offset < size {
+        if cursor.pos == cursor.block.len() {
+            let at = cursor.next
+            let end = at + TREE_REFERENCE
+            if end > refs.len() { return Err(DAMAGED) }
+            let key = &refs[at..end]
+            if at == 0 || !str.eq(key, &refs[at - TREE_REFERENCE..at]) {
+                cursor.block.clear()
+                if !cluster.read_payload_block(key, &mut cursor.block) { return Err(DAMAGED) }
+            }
+            cursor.pos = 0
+            cursor.next = end
+        }
+        let count = (size - offset).min((cursor.block.len() - cursor.pos) as u64) as usize
+        await file.write_async(f, &cursor.block[cursor.pos..cursor.pos + count], offset)?
+        cursor.pos += count
+        offset += count as u64
+        if offset < size { await timer.after(1.ms()) }
+    }
+    await file.sync_async(f)
+}
+
+async fn extract_replica(name: &[u8], target: &[u8], data: &[u8], refs: &[u8]) -> Result<(), Errno> {
+    var cursor = TreeReader { next: 0, pos: 0, block: [] }
     var r = bytes.reader(data)
     let kind = r.read_u8().unwrap()
     if kind == REPLICA_DELETE { return Ok(()) }
@@ -143,13 +247,20 @@ async fn extract_replica(name: &[u8], target: &[u8], data: &[u8]) -> Result<(), 
     while !r.is_done() {
         let entry = r.read_u8().unwrap()
         let relative = bus.read_string(&mut r).unwrap()
-        let size = r.read_u32be().unwrap() as usize
-        let value = r.read_bytes(size).unwrap()
+        let size = r.read_u32be().unwrap()
         let child = if relative.len() == 0 { file_path(path.dirname(target), path.basename(target))? } else { file_path(target, relative)? }
         if entry == REPLICA_DIRECTORY { dir.create_all(&child)? } else {
             dir.create_all(path.dirname(&child))?
             if !absent(&child) { return Err(INVALID) }
-            file.write_atomic_mode(&child, value, 0x180)?
+            if size == BLOCK_FILE {
+                let length = r.read_u64be().unwrap()
+                let f = file.open_with(&child, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, 0x180)?
+                let result = await extract_file(&f, refs, &mut cursor, length)
+                file.close(f)?
+                result?
+            } else {
+                file.write_atomic_mode(&child, r.read_bytes(size as usize).unwrap(), 0x180)?
+            }
         }
         count += 1
         if count % 32 == 0 { await timer.after(1.ms()) }
@@ -157,9 +268,9 @@ async fn extract_replica(name: &[u8], target: &[u8], data: &[u8]) -> Result<(), 
     Ok(())
 }
 
-async fn install_replica(root: &[u8], stage: &[u8], name: &[u8], data: &[u8]) -> Result<(), Errno> {
+async fn install_replica(root: &[u8], stage: &[u8], name: &[u8], data: &[u8], refs: &[u8]) -> Result<(), Errno> {
     let tree = file_path(stage, "new")?
-    await extract_replica(name, &tree, data)?
+    await extract_replica(name, &tree, data, refs)?
     let current = files_root(config.NONE, true)?
     if EDIT.token != 0 || !str.eq(&current, root) { return Err(CONFLICT) }
     let target = target_file(root, name, false)?
@@ -177,12 +288,12 @@ async fn install_replica(root: &[u8], stage: &[u8], name: &[u8], data: &[u8]) ->
     Ok(())
 }
 
-pub async fn install_template(name: &[u8], data: &[u8]) -> bool {
-    if EDIT.token != 0 || !valid_template_name(name) || check_template(data).is_err() { return false }
+pub async fn install_template(name: &[u8], data: &[u8], prefix: usize) -> bool {
+    if EDIT.token != 0 || !valid_template_name(name) || check_template(data, prefix).is_err() { return false }
     let root = match files_root(config.NONE, true) { Ok(p) => p, Err(_) => return false }
     if file.lstat(&root).is_err() || file.is_link(&root) { return false }
     let stage = match private_stage(&root, ".rift-replicate-") { Ok(p) => p, Err(_) => return false }
-    let result = await install_replica(&root, &stage, name, data)
+    let result = await install_replica(&root, &stage, name, &data[prefix..data.len()], &data[0..prefix])
     // Keep an old tree if restoring it failed. A later successful commit
     // can still materialize the authoritative version from the Raft image.
     if result.is_ok() || absent(&file_path(&stage, "old").unwrap()) {

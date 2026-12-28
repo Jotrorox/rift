@@ -138,8 +138,9 @@ pub trait Plugin: Default + 'static {
     }
 
     /// Complete an argument of a command registered with
-    /// [`SuggestKind::Dynamic`]. Return up to 32 single words of 1 to 64
+    /// [`SuggestKind::Dynamic`]. Return up to 1024 entries of 1 to 256
     /// UTF-8 bytes, each with an optional [`Suggestion::tooltip`].
+    /// Rift sends the first 100 distinct prefix matches.
     fn suggest(&mut self, ctx: Context) -> Vec<Suggestion> {
         Vec::new()
     }
@@ -214,7 +215,8 @@ pub trait Plugin: Default + 'static {
     fn job_done(&mut self, handle: u64, outcome: Result<Vec<u8>, String>) {}
 
     /// Background workers only: called once per worker before its first
-    /// job, with the plugin's configuration as JSON.
+    /// job, with the plugin's configuration as JSON. Hot reloads update the
+    /// primary. Workers retain these settings until they restart.
     ///
     /// A worker is a separate instance of the component. `self` is a fresh
     /// [`Default`] value that only `work_init` and [`Plugin::work`] ever
@@ -462,8 +464,7 @@ impl Suggestion {
         }
     }
 
-    /// Attach player text as a tooltip. Use at most 1024 encoded bytes
-    /// for each tooltip and 2048 across the response.
+    /// Attach up to 256 bytes of literal text or 32 KiB of component JSON.
     pub fn tooltip(mut self, tooltip: impl Into<Text>) -> Self {
         self.tooltip = Some(tooltip.into());
         self
@@ -668,10 +669,10 @@ pub mod permissions {
 
 /// The message bus. Subscriptions deliver to [`Plugin::message`].
 /// Grant `bus.request` and `bus.stream-publish` explicitly when used.
-/// Both calls wait at most 400 ms on the primary and share the remaining
-/// hook budget. Rift reserves 100 ms to return and finish guest work.
-/// Give `request` a positive timeout in milliseconds and use a separate
-/// responder.
+/// Both calls share the remaining hook or job budget. Rift reserves at
+/// least 100 ms to return and finish guest work. Give `request` a timeout
+/// of 1 through 60000 ms and use a separate responder on the primary.
+/// Each plugin can hold up to 256 subscriptions.
 pub mod bus {
     use crate::BusMessage;
     pub use crate::bindings::rift::plugin::bus::{
@@ -689,8 +690,10 @@ pub mod bus {
 }
 
 /// Managed server operations and template downloads. With an explicit
-/// `servers.control` grant, pass `"{}"` to read the `servers`, `groups`
-/// or `templates` inventory. Mutations require the action's own grant.
+/// `servers.control` grant, pass `"{}"` for `status`, `nodes`, `servers`,
+/// `groups` or `templates`. The control payload accepts up to 8 KiB of JSON.
+/// Console and HTTP operators need the `servers` permission to list nodes.
+/// Mutations require the action's own grant.
 pub mod servers {
     pub use crate::bindings::rift::plugin::servers::{
         control, create, download, remove, start, stop,

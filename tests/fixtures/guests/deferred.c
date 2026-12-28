@@ -1,6 +1,7 @@
 // Defer real admission, moderation and transfer decisions. Return a
 // deliberately conflicting immediate result so accidental use is visible.
 #include "rift.h"
+#include <stdio.h>
 
 static struct {
     uint64_t timer, ticket;
@@ -43,6 +44,12 @@ bool exports_rift_plugin_handler_init(rift_string_t *config, rift_registration_t
     }
     rift_registration_init(reg);
     rift_registration_add_command(reg, "deferred", NULL, RIFT_PLUGIN_TYPES_SUGGEST_KIND_DYNAMIC);
+    // The full fixed list exceeds the 16-bit control frame even though it
+    // normalizes to two entries after registration.
+    const char *fixed[1024];
+    for (size_t i = 0; i < 1023; ++i) fixed[i] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    fixed[1023] = "Last";
+    rift_registration_add_command_fixed(reg, "choices", NULL, fixed, 1024);
     rift_hook_t hooks[] = {
         RIFT_PLUGIN_TYPES_HOOK_LOGIN, RIFT_PLUGIN_TYPES_HOOK_INITIAL_SERVER, RIFT_PLUGIN_TYPES_HOOK_SUGGEST,
         RIFT_PLUGIN_TYPES_HOOK_COMMAND, RIFT_PLUGIN_TYPES_HOOK_TIMER,
@@ -141,11 +148,28 @@ void exports_rift_plugin_handler_command(rift_context_t *ctx, rift_decision_t *r
 void exports_rift_plugin_handler_suggest(rift_context_t *ctx, rift_suggestion_list_t *ret) {
     if (!rejected()) abort();
     *ret = (rift_suggestion_list_t){0};
+    if (rift_string_eq(&ctx->word, "L")) {
+        // The last 101 suggestions match. Their typed tooltips exceed the
+        // size of a control frame and must survive the worker round trip.
+        char title[1025], json[1100], word[32];
+        memset(title, 'r', sizeof title - 1);
+        title[sizeof title - 1] = 0;
+        snprintf(json, sizeof json, "{\"text\":\"%s\",\"color\":\"gold\"}", title);
+        rift_text_t tip = rift_text_json(json);
+        for (size_t i = 0; i < 923; ++i) rift_suggestions_add(ret, "skip", NULL);
+        for (size_t i = 0; i < 101; ++i) {
+            snprintf(word, sizeof word, "late-%zu", i);
+            rift_suggestions_add(ret, word, &tip);
+        }
+        rift_context_free(ctx);
+        return;
+    }
     rift_text_t skip = rift_text_plain("Filtered out");
     rift_text_t colored = rift_text_json("{\"text\":\"Answer now\",\"color\":\"green\"}");
     rift_text_t literal = rift_text_plain("mini:<red>Literal");
     rift_suggestions_add(ret, "skip", &skip);
     rift_suggestions_add(ret, "now", &colored);
+    rift_suggestions_add(ret, "now", NULL);
     rift_suggestions_add(ret, "next", NULL);
     rift_suggestions_add(ret, "never", &literal);
     rift_context_free(ctx);

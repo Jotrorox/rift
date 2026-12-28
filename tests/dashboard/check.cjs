@@ -40,7 +40,9 @@ async function visit(port, script, run) {
     w.fetch = (url, opts = {}) => {
       const target = new URL(url, origin);
       assert.equal(target.origin, origin);
-      for (const token of [config.operator, config.viewer, config.logs]) if (token) assert.ok(!target.href.includes(token));
+      for (const token of [config.operator, config.viewer, config.logs, config.shell, config.fleet]) {
+        if (token) assert.ok(!target.href.includes(token));
+      }
       return fetch(target, opts);
     };
     const scripts = [...w.document.querySelectorAll("script[src]")].map(node => node.src);
@@ -318,6 +320,7 @@ async function consoleTest(w, $) {
       await rendered(name);
       await $("#refresh").onclick();
       await rendered(name);
+      if (name === "overview") assert.match($("#view").textContent, /Checks disabled/);
       if (name === "files") await fileTest(w, $);
       if (name === "perms") await permissionTest(w, $);
       if (name === "definitions") await definitionTest(w, $);
@@ -449,17 +452,136 @@ async function connectedTest(w, $) {
     await ready(id);
     assert.equal(w.location.hash, "#" + id);
   };
-  $("#token").value = config.operator;
-  await $("#login").onsubmit({preventDefault() {}});
-  assert.equal($("#login-error").textContent, "");
-  if (config.suite === "access") {
-    const signIn = async token => {
-      await $("#leave").onclick();
-      $("#token").value = token;
-      await $("#login").onsubmit({preventDefault() {}});
-      assert.equal($("#login-error").textContent, "");
-      await ready("new operator");
+  const signIn = async token => {
+    if ($("#gate").hidden) await $("#leave").onclick();
+    $("#token").value = token;
+    await $("#login").onsubmit({preventDefault() {}});
+    assert.equal($("#login-error").textContent, "");
+    await ready("new operator");
+  };
+  await signIn(config.operator);
+  if (config.suite === "selectors") {
+    const {change, click, find} = workbench(w, $);
+    assert.match(view(), /Fallback routes/);
+    assert.match(view(), /Initial login/);
+    assert.match(view(), /Recovery hubsgames → lobby/);
+    assert.match(view(), /arena → games/);
+    assert.match(view(), /arena-1/);
+    await navigate("players");
+    const transfer = async () => {
+      find("Transfer").click();
+      await until(() => $("dialog").open, "transfer destination");
+      assert.match($("#dialog-fields").textContent, /35 seconds/);
+      $("dialog select").value = "games";
+      assert.equal($("dialog select").value, "games");
+      $("#confirm").click();
+      await until(() => $("#failure").textContent, "transfer did not complete");
+      assert.equal($("#notice").textContent, "");
     };
+    // Games is configured but its port is closed. An accepted command
+    // must not show a successful transfer before the world is entered.
+    await transfer();
+    assert.match($("#failure").textContent, /Transfer failed/);
+    const live = w.fetch;
+    let pending = "", offline = false;
+    w.fetch = (url, opts) => {
+      if (opts?.body?.startsWith("transfer ")) {
+        pending = $("#notice").textContent;
+        if (offline) throw Error("offline");
+        return Response.json({error: "The owning peer could not confirm the transfer."}, {status: 503});
+      }
+      return live(url, opts);
+    };
+    await transfer();
+    assert.match(pending, /enter the destination world/);
+    assert.match($("#failure").textContent, /could not confirm the transfer/);
+    offline = true;
+    await transfer();
+    assert.match($("#failure").textContent, /outcome is unknown/);
+    w.fetch = live;
+    await navigate("definitions");
+    await click("Service groups");
+    const preview = () => $(".client-versions [role=status]").textContent;
+    const mode = $('[name="translation"]');
+    assert.equal(mode.value, "inherit");
+    assert.match(preview(), /Following the proxy setting.*protocol 769.*1\.21\.4–/);
+    change(mode, "none");
+    assert.match(preview(), /1 release passes.*1\.21\.4\.$/);
+    change(mode, "custom");
+    $('[aria-label="All 1.20 releases"]').click();
+    const ranges = $('[aria-label="Versions and ranges"]');
+    change(ranges, "1.21-1.20");
+    assert.match(preview(), /older version first/);
+    assert.ok(!mode.checkValidity());
+    change(ranges, "1.21.10");
+    assert.match(preview(), /1\.21\.9–1\.21\.10/);
+    change(ranges, "1.19.1, 770");
+    assert.match(preview(), /1\.19\.1–1\.19\.2, 1\.20–1\.20\.6, 1\.21\.4–1\.21\.5/);
+    assert.ok(mode.checkValidity());
+    await click("Validate");
+    await click("Save definition", true);
+    assert.ok($('[aria-label="All 1.20 releases"]').checked);
+    assert.equal($('[aria-label="Versions and ranges"]').value, "1.19.1, 770");
+    await click("Templates");
+    const template = $('[aria-label="Selected template"]');
+    assert.equal(template.value, "another");
+    template.value = "atlas";
+    await template.onchange();
+    const provider = $('[name="software.type"]');
+    assert.deepEqual([...provider.options].map(o => o.value), ["", "paper", "folia", "purpur", "vanilla", "fabric", "url"]);
+    assert.equal(provider.value, "paper");
+    await until(() => $("#software-versions").options.length === 4, "provider catalog");
+    assert.deepEqual([...$("#software-versions").options].map(o => o.value), ["latest", "1.21.10", "1.21.9", "1.20.21"]);
+    provider.value = "url";
+    provider.dispatchEvent(new w.Event("change", {bubbles: true}));
+    assert.ok($('[name="software.url"]').required && $('[name="software.sha256"]').required);
+    assert.ok(!$(".definition-form").checkValidity());
+    provider.value = "paper";
+    provider.dispatchEvent(new w.Event("change", {bubbles: true}));
+    change($('[name="software.version"]'), "latest");
+    await click("Validate");
+    await click("Save definition", true);
+    assert.equal($('[name="software.version"]').value, "latest");
+    await signIn(config.reader);
+    assert.doesNotMatch(view(), /Fallback routes/);
+    await navigate("servers");
+    assert.match(view(), /atlas/);
+    assert.doesNotMatch(view(), /private_copy|hidden|private_repo|local_only/);
+    assert.ok(!find("Sync") && !find("Download"));
+    await signIn(config.viewer);
+    await navigate("servers");
+    assert.equal(buttons("Download").length, 1);
+    assert.ok(!find("Sync"));
+    find("Remove").click();
+    await until(() => $("dialog").open, "remove disposable game");
+    assert.match($("#dialog-fields").textContent, /permanently deletes its world.*cannot be undone/);
+    $("#cancel").click();
+    await click("Download");
+    await refreshUntil(() => !!find("Refresh"), "scoped template cache");
+    console.log("PASS fallback chains, transfer outcomes, version previews, scoped downloads and deletion warnings");
+  } else if (config.suite === "membership") {
+    await navigate("cluster");
+    await action("Verify replicas");
+    await refreshUntil(() => view().includes("Verified"), "replica verification");
+    const peerAction = label => buttons(label).find(b => b.closest("tr").textContent.startsWith(config.old));
+    peerAction("Demote").click();
+    await until(() => $("dialog").open, "force demotion");
+    assert.match($("#dialog-title").textContent, /--force/);
+    assert.match($("#dialog-fields").textContent, /fewer than three voters/);
+    $("dialog input").value = config.old;
+    $("#confirm").click();
+    await refreshUntil(() => peerAction("Replace"), "disconnected learner");
+    peerAction("Replace").click();
+    await until(() => $("dialog").open, "replacement identity");
+    assert.equal($("dialog input").value, config.old);
+    assert.match($("#dialog-fields").textContent, /Fence the old machine first/);
+    $("#confirm").click();
+    await until(() => $("dialog").open && $("#dialog-title").textContent === "Confirm fencing", "fencing");
+    assert.match($("#dialog-fields").textContent, /Permanently retire ID/);
+    $("#confirm").click();
+    await refreshUntil(() => view().includes("Retired") && view().includes("ID 4"), "replacement learner");
+    console.log("PASS explicit quorum override, replica verification and fenced replacement");
+  } else if (config.suite === "access") {
     const pages = () => [...w.document.querySelectorAll("nav a")].map(a => a.hash.slice(1));
     await navigate("plugins");
     await action("Details");
@@ -467,8 +589,38 @@ async function connectedTest(w, $) {
     await action("Logs");
     assert.match(view(), /guard · Log tail/);
     await action("Restart", 0, /reject requests/);
+    await signIn(config.fleet);
+    assert.ok(!pages().includes("console"));
+    await navigate("servers");
+    assert.equal(buttons("Console").length, 0);
+    await signIn(config.shell);
+    assert.deepEqual(pages(), ["players", "console"]);
+    await navigate("console");
+    assert.equal(buttons("Read logs").length, 0);
+    assert.equal($('[aria-label="Follow logs"]'), null);
+    assert.equal($("pre.logs"), null);
+    const target = () => $('[aria-label="Managed server"]');
+    assert.equal(target().tagName, "INPUT");
+    target().value = "red";
+    target().oninput();
+    const line = $('[aria-label="Console command"]');
+    line.value = "say scoped command";
+    await line.closest("form").onsubmit({preventDefault() {}});
+    assert.equal($("#failure").textContent, "");
     await signIn(config.logs);
     assert.deepEqual(pages(), ["console", "plugins"]);
+    await navigate("console");
+    assert.equal(target().tagName, "INPUT");
+    assert.equal(target().value, "");
+    assert.equal($('[aria-label="Console command"]'), null);
+    assert.ok($('[aria-label="Follow logs"]'));
+    target().value = "red";
+    target().oninput();
+    await action("Read logs");
+    if (!view().includes("received say scoped command")) {
+      $('[aria-label="Follow logs"]').click();
+      await until(() => view().includes("received say scoped command"), "log-only read");
+    }
     await navigate("plugins");
     assert.ok(!view().includes("guard"));
     const plugin = $('[aria-label="Plugin name"]');
@@ -486,6 +638,10 @@ async function connectedTest(w, $) {
         assert.deepEqual([...$('[aria-label="File location"]').options].map(o => o.text), ["red", "red-2"]);
       }
       if (name === "servers") assert.match(view(), /red-2/);
+      if (name === "console") {
+        assert.deepEqual([...target().options].map(option => option.value), ["red", "red-2"]);
+        assert.ok($('[aria-label="Console command"]') && $('[aria-label="Follow logs"]'));
+      }
       if (name === "players") {
         assert.match(view(), /GuestOne/);
         assert.doesNotMatch(view(), /GuestTwo/);
@@ -497,7 +653,7 @@ async function connectedTest(w, $) {
         assert.match(view(), /GuestOne/);
       }
     }
-    console.log("PASS worker status, restart, log-only and scoped operator access");
+    console.log("PASS worker status, restart, console-only, log-only, server-only and scoped operator access");
   } else if (config.suite === "cluster") {
     await navigate("cluster");
     for (const name of ["alpha", "bravo", "charlie", "Membership", "Shared configuration"]) {
@@ -574,18 +730,43 @@ async function connectedTest(w, $) {
     await input.closest("form").onsubmit({preventDefault() {}});
     assert.equal($("#failure").textContent, "");
     await refreshUntil(() => view().includes("received say hello from the controller"), "remote console");
+    const {appendFileSync, writeFileSync} = require("node:fs");
+    const output = $("pre.logs");
+    const follow = $('[aria-label="Follow logs"]');
+    const first = "a".repeat(65536), second = "é".repeat(32768), last = "z".repeat(65536);
+    appendFileSync(config.gameLog, first + second);
+    await action("Read logs");
+    await until(() => output.textContent === first + second, "two 64 KiB console pages");
+    appendFileSync(config.gameLog, last);
+    follow.click();
+    await until(() => output.textContent === second + last, "128 KiB follow window");
+    writeFileSync(config.gameLog, "new generation\n");
+    await until(() => output.textContent === "new generation\n", "truncated log reset");
+    follow.click();
+    const command = $('[aria-label="Console command"]');
+    command.value = "é".repeat(2049);
+    await command.closest("form").onsubmit({preventDefault() {}});
+    assert.match($("#failure").textContent, /4096 UTF-8 bytes/);
+    console.log("PASS remote cursor pagination, 128 KiB log follow and truncation");
     console.log("PASS host telemetry, move preview, remote creation and console, Git sync and download");
   } else if (config.suite === "backups") {
     await navigate("backups");
-    assert.match(view(), /Local snapshots/);
     assert.match(view(), /S3 snapshots/);
-    assert.equal(buttons("Restore").length, 2);
-    await action("Upload", 0, /remote snapshots/);
-    await refreshUntil(() => buttons("Refresh list").length, "upload");
+    const copies = config.s3Only ? 1 : 2;
+    assert.equal(buttons("Restore").length, copies);
+    if (config.s3Only) {
+      assert.doesNotMatch(view(), /Local snapshots/);
+      assert.equal(buttons("Upload").length, 0);
+    } else {
+      assert.match(view(), /Local snapshots/);
+      await action("Upload", 0, /remote snapshots/);
+      await refreshUntil(() => buttons("Refresh list").length, "upload");
+    }
     await action("Refresh list");
-    await refreshUntil(() => buttons("Restore").length === 2, "S3 listing");
-    await action("Restore", 1, /S3 snapshot/);
-    console.log("PASS local and remote catalogs, upload, refresh and S3 restore request");
+    await refreshUntil(() => buttons("Restore").length === copies, "S3 listing");
+    await action("Restore", copies - 1, /S3 snapshot/);
+    console.log(config.s3Only ? "PASS S3-only catalog, refresh and restore" :
+      "PASS local and remote catalogs, upload, refresh and S3 restore request");
   } else {
     throw Error("Unknown scenario");
   }
@@ -704,6 +885,7 @@ async function brandedStatus(w, $) {
   assert.equal($("#servers").hidden, false);
   assert.equal($("#server-list strong").firstChild.textContent, "Survival <1>");
   assert.equal($("#server-list strong small").textContent, "Minecraft 1.21.11");
+  assert.equal($("#server-list .pill").textContent, "Unknown");
   assert.equal($("#server-list").children.length, 1);
   assert.ok($("#metrics").hidden && $("#listeners").hidden && $("#prometheus").hidden);
   assert.equal($("#incident").children.length, 0);
@@ -725,9 +907,9 @@ async function extensionOnly(w, $) {
 
 async function statusTest(w, $) {
   await until(() => $("#checked").textContent.length > 0, "public status");
-  assert.equal($("#health").textContent, "Online");
+  assert.equal($("#health").textContent, "Proxy running");
   assert.equal($("#players").textContent, "0");
-  assert.equal($("#available").textContent, "2 / 2");
+  assert.equal($("#available").textContent, "Unmonitored");
   const live = w.fetch;
   w.fetch = async () => { throw Error("offline"); };
   w.document.dispatchEvent(new w.Event("visibilitychange"));
@@ -735,8 +917,8 @@ async function statusTest(w, $) {
   assert.equal($("#players").textContent, "—");
   w.fetch = live;
   w.document.dispatchEvent(new w.Event("visibilitychange"));
-  await until(() => $("#health").textContent === "Online", "status recovery");
-  assert.equal($("#available").textContent, "2 / 2");
+  await until(() => $("#health").textContent === "Proxy running", "status recovery");
+  assert.equal($("#available").textContent, "Unmonitored");
   console.log("PASS public status, simulated network loss and live refresh");
 }
 

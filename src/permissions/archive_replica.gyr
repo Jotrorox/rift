@@ -122,7 +122,7 @@ pub fn restore_history(source: &[u8], offset: usize, cursor: AuditCursor, hash: 
 pub fn copy_archive(stage: &[u8], recovery: bool) -> bool {
     if !STATES[LIVE].replicated || (!recovery && !config.SEEDING && PORTABLE_OFFSET == 0) { return true }
     let source = &mut STATES[1 - LIVE]
-    fresh(source)
+    fresh(source, STORE_POOL + 1 - LIVE)
     if recovery {
         if !load_peer_cursor() || PEER_ARCHIVE.revision > revision() { return false }
         source.replicated = true

@@ -1,5 +1,5 @@
 // One backup or restore job at a time. The public listing is a synchronous
-// view of the last complete on-disk catalogs and current operation.
+// view of the last complete repository catalogs and current operation.
 use config
 use fmt
 use logger
@@ -17,9 +17,11 @@ use str
 use s3
 use wire
 
-enum Job { Idle, Backup, Restore, Download, Upload, Refresh, Forget, Moving, Copy }
+enum Job { Idle, Backup, Restore, Download, Upload, Refresh, Forget, Moving, Copy, Export }
 struct BackupPolicy {
     directory: [u8; ..1024],
+    s3_only: bool,
+    deduplicate: bool,
     keep: usize,
     interval: usize,
     bytes: u64,
@@ -28,7 +30,8 @@ struct BackupPolicy {
     flush_ms: usize,
     scheduled: [bool; MAX],
 }
-const NO_BACKUPS: BackupPolicy = BackupPolicy { directory: [], keep: 7, interval: 0, bytes: 0, files: 0, save_commands: true, flush_ms: 60000, scheduled: [true; MAX] }
+const NO_BACKUPS: BackupPolicy = BackupPolicy { directory: [], s3_only: false, deduplicate: false,
+    keep: 7, interval: 0, bytes: 0, files: 0, save_commands: true, flush_ms: 60000, scheduled: [true; MAX] }
 const KEEP_MAX: usize = 1000
 static var BACKUP: BackupPolicy = NO_BACKUPS
 static var NEXT_BACKUP: BackupPolicy = NO_BACKUPS
@@ -44,7 +47,7 @@ static var HALT_BACKUPS: bool = false
 static var DUE: [u64; MAX] = [0; MAX]
 
 struct Snapshot {
-    id: u64, size: u64, files: u32, entries: u32, live: bool, flushed: bool,
+    id: u64, size: u64, files: u32, entries: u32, live: bool, flushed: bool, pooled: bool, attributes: bool,
     changed: u64, objects: u32, skipped: u32, owner: [u8; ..64],
 }
 static var CATALOG: [[Snapshot; ..KEEP_MAX]; MAX + 1] = [[]; MAX + 1]
@@ -76,8 +79,18 @@ fn check_backups(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
     NEXT_S3 = s3.NONE
     let d = &mut NEXT_BACKUP
     if !missing(t) {
-        fields(m, t, "directory keep interval_ms max_bytes max_files s3 groups save_commands flush_timeout_ms")?
+        fields(m, t, "repository directory deduplicate keep interval_ms max_bytes max_files s3 groups save_commands flush_timeout_ms")?
         s3_settings(m, lua.get_field(m, t, "s3")?)?
+        let remote = NEXT_S3.name.len() != 0
+        let storage = value(m, t, "repository", if remote { "mirror" } else { "local" })?
+        d.s3_only = str.eq(&storage, "s3")
+        if !d.s3_only && !str.eq(&storage, "mirror") && !str.eq(&storage, "local") {
+            return Err(invalid("backups.repository must be local, mirror or s3", ""))
+        }
+        if remote == str.eq(&storage, "local") {
+            return Err(invalid("backups.s3 is required for mirror and s3 repositories and cannot be used with local", ""))
+        }
+        d.deduplicate = flag(m, t, "deduplicate", false)?
         d.directory = resolved(&value(m, t, "directory", "backups")?)?
         if d.directory.len() > 900 { return Err(invalid("backup path exceeds 900 bytes", "")) }
         d.keep = count(m, t, "keep", 7, 1, KEEP_MAX)?
@@ -116,6 +129,7 @@ fn check_backups(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
         }
     }
     if CONFIGURED && (!s3.same(&NEXT_S3, &S3) || !config.equal(&d.directory, &BACKUP.directory) || d.keep != BACKUP.keep || d.interval != BACKUP.interval ||
+        d.s3_only != BACKUP.s3_only || d.deduplicate != BACKUP.deduplicate ||
         d.bytes != BACKUP.bytes || d.files != BACKUP.files || d.flush_ms != BACKUP.flush_ms || d.save_commands != BACKUP.save_commands) && !config.require_restart(config.RESTART_MANAGED) {
         return Err(invalid("changing backups requires a restart", ""))
     }
@@ -123,6 +137,7 @@ fn check_backups(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
 }
 
 fn job_name(i: usize) -> &[u8] {
+    if DISCOVERING { return "refresh" }
     if OWNER != i { return "idle" }
     match JOB {
         Job.Idle => "idle",
@@ -133,12 +148,12 @@ fn job_name(i: usize) -> &[u8] {
         Job.Refresh => "refresh",
         Job.Forget => "forget",
         Job.Moving => "moving",
-        Job.Copy => "copy",
+        Job.Copy | Job.Export => "copy",
     }
 }
 
 fn backup_blocks(i: usize) -> bool {
-    OWNER == i && !(JOB == Job.Backup && running(i)) && JOB != Job.Refresh && JOB != Job.Upload && JOB != Job.Forget && JOB != Job.Copy
+    OWNER == i && !(JOB == Job.Backup && running(i)) && JOB != Job.Refresh && JOB != Job.Upload && JOB != Job.Forget && JOB != Job.Copy && JOB != Job.Export
 }
 
 fn backup_eligible(i: usize) -> bool {
@@ -161,7 +176,8 @@ fn backup_row(i: usize, out: &mut [u8; >..]) {
         wire.put_escaped(out, &SKIPPED[i][j])
         out.push(b'"')
     }
-    out.extend("],\"snapshots\":[")
+    let repository = if BACKUP.s3_only { "s3" } else if cloud_enabled() { "mirror" } else { "local" }
+    fmt.push(out, "],\"repository\":\"{}\",\"deduplicate\":{},\"snapshots\":[", repository, BACKUP.deduplicate)
     for j, entry in CATALOG[i] {
         if j != 0 { out.push(b',') }
         fmt.push(out, "{{\"id\":\"{}\",\"created\":{},\"bytes\":{},\"files\":{},", entry.id, entry.id / 1000, entry.size, entry.files)
@@ -178,8 +194,7 @@ fn archived_slot(name: &[u8]) -> usize {
     if let Some(i) = resolve_instance(name) {
         if owns(i) || distributed(i) || delegated(i) || LIVE[i].name.len() != 0 { return i }
     }
-    if BACKUP.directory.len() == 0 || name.len() == 0 || name.len() > 32 || !str.is_alnum(name[0]) { return config.NONE }
-    for c in name { if !str.is_alnum(c) && c != b'_' && c != b'-' && c != b'.' { return config.NONE } }
+    if BACKUP.directory.len() == 0 || !valid_name(name) { return config.NONE }
     if !safe_relative(name) { return config.NONE }
     if config.equal(name, &ORPHAN_NAME) { return MAX }
     if JOB != Job.Idle { return config.NONE }
@@ -189,6 +204,7 @@ fn archived_slot(name: &[u8]) -> usize {
     LAST_ATTEMPT[MAX] = 0
     REFRESHED[MAX] = false
     REMOTE_CATALOG[MAX].objects.clear()
+    if BACKUP.s3_only { cached_primary(MAX); return MAX }
     if scan_snapshots(MAX).is_err() || !cloud_enabled() && CATALOG[MAX].len() == 0 { ORPHAN_NAME = []; return config.NONE }
     MAX
 }
@@ -205,6 +221,16 @@ fn append_retired_row(comma: bool, out: &mut mem.Buffer<u8>) -> bool {
 // a managed process slot for every name ever seen in the repository.
 pub async fn append_retired(var comma: bool, out: &mut mem.Buffer<u8>) -> bool {
     if STARTUP != 1 || BACKUP.directory.len() == 0 || CLOSING { return true }
+    if BACKUP.s3_only {
+        for j in 0..PRIMARY.len() {
+            let game = &PRIMARY[j].game
+            if j != 0 && str.eq(game, &PRIMARY[j - 1].game) { continue }
+            if archived_slot(game) != MAX || CATALOG[MAX].len() == 0 { continue }
+            if !append_retired_row(comma, out) { return false }
+            comma = true
+        }
+        return true
+    }
     var folder = match dir.open(&BACKUP.directory) { Ok(d) => d, Err(_) => return false }
     var name: [u8; 256] = [0; 256]
     var scanned: usize = 0
@@ -282,6 +308,7 @@ fn backup_request(i: usize, restore: bool, which: &[u8], out: &mut [u8; >..]) ->
     if !running(i) && !port_free(i) { return reject(out, "The server port is occupied.") }
     let (verb, arg) = str.split_once(which, b' ').unwrap_or((which, ""))
     if restore && config.equal(verb, "s3") { return remote_request(i, Job.Download, arg, out) }
+    if restore && BACKUP.s3_only { return remote_request(i, Job.Download, which, out) }
     if !restore && config.equal(verb, "upload") { return remote_request(i, Job.Upload, arg, out) }
     if !restore && config.equal(which, "refresh") { return remote_request(i, Job.Refresh, "", out) }
     if restore {
@@ -341,12 +368,13 @@ fn backup_lock() -> Result<file.File, Errno> {
 fn load_backups() -> bool {
     for i in 0..config.NBACKENDS {
         if (!owns(i) && !distributed(i) && !delegated(i)) || LIVE[i].policy.storage != Storage.Persistent { continue }
-        if owns(i) && !recover_restore(i) || scan_snapshots(i).is_err() {
+        if owns(i) && !recover_restore(i) || !BACKUP.s3_only && scan_snapshots(i).is_err() {
             backup_error(i, "cannot safely open backups or recover a previous restore")
             return false
         }
         if CATALOG[i].len() > 0 { DUE[i] = CATALOG[i][0].id + BACKUP.interval as u64 }
     }
+    if BACKUP.s3_only { DISCOVERING = true; JOB = Job.Refresh; OWNER = MAX }
     true
 }
 
@@ -365,8 +393,11 @@ fn schedule_backup(now: u64) {
 
 async fn backup_worker() {
     var scan_at: u64 = 0
+    if BACKUP.s3_only { await open_primary() }
     while !CLOSING {
         let now = clock.realtime_ns() / 1000000
+        if JOB == Job.Export { await finish_export(OWNER); continue }
+        if EXPORT_REQUEST.until != 0 && (now_ms() >= EXPORT_REQUEST.until || JOB != Job.Idle) { release_export() }
         if JOB == Job.Idle && now >= scan_at {
             schedule_backup(now)
             scan_at = now + 60000
@@ -374,14 +405,18 @@ async fn backup_worker() {
         if JOB == Job.Idle || JOB == Job.Moving || JOB == Job.Copy { await timer.after(50.ms()); continue }
         let i = OWNER
         LAST_ATTEMPT[i] = now
-        let result = match JOB {
+        var result = match JOB {
             Job.Backup => await take_snapshot(i, REQUESTED),
             Job.Restore => await recover_game(i, REQUESTED, false),
             Job.Upload => await mirror(i, REQUESTED, true),
             Job.Refresh => await refresh_cloud(i, 0),
             Job.Download => await recover_game(i, REQUESTED, true),
             Job.Forget => await forget_snapshots(i, REQUESTED),
-            Job.Idle | Job.Moving | Job.Copy => Err(INVALID),
+            Job.Idle | Job.Moving | Job.Copy | Job.Export => Err(INVALID),
+        }
+        if BACKUP.s3_only && (await clear_spool()).is_err() {
+            backup_error(i, "cannot clear S3 staging directory")
+            result = Err(DAMAGED)
         }
         if let Err(e) = result {
             let reason = if e.code == sys.E2BIG { "configured size or entry limit exceeded" } else if e.code == sys.ENOSPC {
@@ -399,6 +434,7 @@ async fn backup_worker() {
         OWNER = config.NONE
         JOB = Job.Idle
     }
+    release_export()
     WORKERS -= 1
 }
 

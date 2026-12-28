@@ -213,10 +213,10 @@ return {{
         assert (result.returncode == 0) == expected, (source, result.stderr)
         assert self.env["RIFT_TEST_BUS"].encode() not in result.stderr
 
-    def start(self, source):
+    def start(self, source, *mode):
         self.config.write_text(source)
         with self.log.open("ab") as log:
-            self.process = subprocess.Popen([self.binary, "--config", self.config], cwd=self.root,
+            self.process = subprocess.Popen([self.binary, *mode, "--config", self.config], cwd=self.root,
                                             env=self.env, stdout=log, stderr=log)
         end = time.monotonic() + 10
         while self.process.poll() is None and time.monotonic() < end:
@@ -287,7 +287,7 @@ return {{
             response = client.getresponse()
             assert response.status == 200
             return {key: float(count) if "." in count else int(count) for key, count in (line.rsplit(" ", 1) for line in
-                    response.read().decode().splitlines() if line.startswith(("rift_bus_", "rift_cluster_")))}
+                    response.read().decode().splitlines() if line.startswith(("rift_bus_", "rift_cluster_", "rift_player_limit ")))}
         finally:
             client.close()
 
@@ -450,17 +450,17 @@ def store(subject, data, name="jobs"):
     return frame(10, string(name), string(subject), string(""), data)
 
 
-def consumer(name="worker", pattern="game.job", start=0, wait=60000, pending=2):
-    return frame(12, string("jobs"), string(name), string(pattern), struct.pack(">QII", start, wait, pending))
+def consumer(name="worker", pattern="game.job", start=0, wait=60000, pending=2, stream="jobs"):
+    return frame(12, string(stream), string(name), string(pattern), struct.pack(">QII", start, wait, pending))
 
 
-def ack(sequence, name="worker"):
-    return frame(15, string("jobs"), string(name), struct.pack(">Q", sequence))
+def ack(sequence, name="worker", stream="jobs"):
+    return frame(15, string(stream), string(name), struct.pack(">Q", sequence))
 
 
-async def fetch(client, name="worker", limit=32):
+async def fetch(client, name="worker", limit=32, stream="jobs"):
     reader, writer = await client.create_stream()
-    writer.write(frame(13, string("jobs"), string(name), struct.pack(">I", limit)))
+    writer.write(frame(13, string(stream), string(name), struct.pack(">I", limit)))
     writer.write_eof()
     result = []
     while True:
@@ -481,8 +481,8 @@ async def retained(node, contender):
     source = node.source(extra=extra)
     path = node.root / "bus.bin"
     node.check(source, True)
-    node.check(source.replace("max_messages = 3", "max_messages = 100000"), True)
-    node.check(source.replace("max_messages = 3", "max_messages = 100001"), False)
+    node.check(source.replace("max_messages = 3", "max_messages = 10000000"), True)
+    node.check(source.replace("max_messages = 3", "max_messages = 10000001"), False)
     node.check(source.replace("max_consumers = 8", "max_consumers = -1"), False)
     node.check(source.replace("max_bytes = 1048656", "max_bytes=32, max_payload_bytes=33"), False)
     assert not path.exists()
@@ -499,7 +499,7 @@ async def retained(node, contender):
         failure(await send_one(viewer, store("game.job", b"")), 1)
         failure(await send_one(viewer, consumer(pattern="game.>")), 1)
         failure(await send_one(client, consumer(wait=0)), 2)
-        failure(await send_one(client, consumer(pending=65)), 2)
+        failure(await send_one(client, consumer(pending=65537)), 2)
         assert await send_one(client, consumer()) == OK
         assert await send_one(client, consumer()) == OK
         failure(await send_one(client, consumer(wait=999)), 2)
@@ -561,6 +561,126 @@ async def retained(node, contender):
     node.check(source, False)
     path.write_bytes(valid)
     node.check(source, True)
+    await independent_journals(node, contender)
+
+
+async def independent_journals(node, contender):
+    extra = """
+    storage_path = 'common.bin', sync_on_write = false,
+    streams = {
+      jobs = {}, urgent = {sync_on_write = true}, temp = {storage_path = false},
+      separate = {storage_path = 'independent.bin'},
+    },"""
+    source = node.source(extra=extra)
+    for conflict in ("common.bin", "./common.bin", "common.bin.lock", "./common.bin.lock"):
+        node.check(source.replace("independent.bin", conflict), False)
+    node.start(source)
+    # A contender only requests the separate file. Owning the common file
+    # must not be required to notice a conflicting per-stream writer.
+    contender.config.write_text(contender.source(extra="streams = {separate = {storage_path = 'independent.bin'}},"))
+    rejected = subprocess.run([contender.binary, "--config", contender.config], cwd=node.root,
+                              env=contender.env, timeout=5, capture_output=True)
+    assert rejected.returncode != 0 and b"cannot lock" in rejected.stderr, rejected.stderr
+    current = {s["name"]: s for s in node.command("bus streams")}
+    assert current["jobs"]["persistent"] and not current["jobs"]["sync_on_write"]
+    assert current["urgent"]["persistent"] and current["urgent"]["sync_on_write"]
+    assert current["separate"]["persistent"] and not current["separate"]["sync_on_write"]
+    assert not current["temp"]["persistent"]
+    path = node.root / "independent.bin"
+    saved = node.root / "saved.bin"
+    async with node.client() as client:
+        for name in ("jobs", "urgent", "temp", "separate"):
+            assert (await send_one(client, store("game.job", name.encode(), name)))[0] == 11
+        path.rename(saved)
+        path.mkdir()
+        failure(await send_one(client, store("game.job", b"failure", "separate")), 2)
+        assert node.metrics()["rift_bus_storage_failed"] == 1
+        current = {s["name"]: s for s in node.command("bus streams")}
+        assert current["separate"]["unavailable"] and not current["jobs"]["unavailable"]
+        assert (await send_one(client, store("game.job", b"healthy")))[0] == 11
+        path.rmdir()
+        saved.rename(path)
+    node.stop()
+    node.start(source)
+    async with node.client() as client:
+        for name in ("jobs", "urgent", "temp", "separate"):
+            assert await send_one(client, consumer(stream=name)) == OK
+            expected = [] if name == "temp" else [(1, 1, name.encode())]
+            if name == "jobs":
+                expected.append((2, 1, b"healthy"))
+            assert await fetch(client, stream=name) == expected
+    assert not node.metrics()["rift_bus_storage_failed"]
+    node.stop()
+
+
+async def stream_limits(node):
+    # Exercise the largest configuration without preallocating all records,
+    # consumers, delivery windows or ACL strings.
+    controls = """local grants, users, scripts = {}, {}, {}
+for i=1,1024 do
+  grants[i] = 'test.' .. i
+  users[i] = {name='user' .. i, token_env='RIFT_PRINCIPAL_' .. i}
+  scripts[i] = {subject='test.' .. i}
+end
+grants[1024] = "game.>"
+users[1024].publish, users[1024].subscribe = grants, grants
+"""
+    node.env.update({f"RIFT_PRINCIPAL_{i}": secrets.token_hex(16) for i in range(1, 1026)})
+    source = node.source(extra="""streams = {
+      jobs = {subjects = grants, storage_path = 'jobs.bin', sync_on_write = false,
+              max_consumers = 65536, max_messages = 10000000, max_bytes = 17179869184},
+      temp = {storage_path = false}, archive = {storage_path = 'extra.bin'},
+      large = {storage_path = 'large.bin', sync_on_write = false},
+    }""")
+    source = controls + source[:source.index("principals = ")] + "principals = users, subscriptions = scripts," + source[source.index("streams = "):]
+    node.check(source, True)
+    for old, new in (("10000000", "10000001"), ("17179869184", "17179869185"), ("65536", "65537"),
+                     ("'extra.bin'", "'jobs.bin'"), ("'extra.bin'", "'./jobs.bin.lock'"),
+                     ("sync_on_write = false", "sync_on_write = 0")):
+        node.check(source.replace(old, new), False)
+    for extra in ("scripts[1025] = {subject='test.overflow'}", "grants[1025] = 'test.overflow'",
+                  "users[1025] = {name='extra', token_env='RIFT_PRINCIPAL_1025'}"):
+        node.check(source.replace("return {", extra + "\nreturn {"), False)
+    node.start(source)
+    async with node.client("RIFT_PRINCIPAL_1024") as client:
+        for i in range(257):
+            result = await send_one(client, store("game.job", struct.pack(">H", i)))
+            assert result[0] == 11 and int.from_bytes(result[1:9], "big") == i + 1
+        assert await send_one(client, consumer(pending=65536)) == OK
+        failure(await send_one(client, frame(13, string("jobs"), string("worker"), struct.pack(">I", 257))), 2)
+        assert [x[0] for x in await fetch(client, limit=256)] == list(range(1, 257))
+        assert await fetch(client, limit=256) == [(257, 1, struct.pack(">H", 256))]
+        assert await send_one(client, ack(129)) == OK
+        assert (await send_one(client, store("game.job", b"temporary", "temp")))[0] == 11
+        assert (await send_one(client, store("game.job", b"second journal", "archive")))[0] == 11
+        # The checkpoint crosses the segmented-journal threshold on restart.
+        for _ in range(17):
+            assert (await send_one(client, store("game.job", BIG * 2, "large")))[0] == 11
+    node.stop()
+    assert {item.name for item in node.root.glob("*.bin")} >= {"jobs.bin", "extra.bin", "large.bin"}
+    node.start(source)
+    async with node.client("RIFT_PRINCIPAL_1024") as client:
+        assert await send_one(client, consumer(pending=65536)) == OK
+        expected = [(i, 2, struct.pack(">H", i - 1)) for i in range(1, 258) if i != 129]
+        assert await fetch(client, limit=256) == expected
+        for stream, records in (("temp", []), ("archive", [(1, 1, b"second journal")])):
+            assert await send_one(client, consumer(stream=stream)) == OK
+            assert await fetch(client, stream=stream) == records
+    node.stop()
+    large = node.root / "large.bin"
+    with large.open("rb") as f:
+        assert f.read(4) == b"\xff" * 4
+    node.start(source)
+    async with node.client("RIFT_PRINCIPAL_1024") as client:
+        assert await send_one(client, consumer(stream="large", start=17)) == OK
+        assert await fetch(client, stream="large") == [(17, 1, BIG * 2)]
+    node.stop()
+    with large.open("r+b") as f:
+        f.seek(1048576)
+        value = f.read(1)[0]
+        f.seek(1048576)
+        f.write(bytes([value ^ 1]))
+    node.check(source, False)
 
 
 async def directory(node):
@@ -867,6 +987,8 @@ def main():
         asyncio.run(asyncio.wait_for(player_services(nodes[0]), 40))
     with network(binary, ["solo", "second"]) as nodes:
         asyncio.run(asyncio.wait_for(retained(*nodes), 45))
+    with network(binary, ["limits"]) as nodes:
+        asyncio.run(asyncio.wait_for(stream_limits(nodes[0]), 90))
     with network(binary, ["gateway", "worker"]) as nodes:
         asyncio.run(asyncio.wait_for(last_routes(nodes), 70))
     print("ok broker TLS, ACLs, groups, binary payloads, Lua and QUIC requests, control, reload and retained streams")

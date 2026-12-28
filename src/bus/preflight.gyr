@@ -4,6 +4,8 @@ use os.socket
 
 pub fn check_listener() -> Option<socket.SocketAddr> { config.address(&NEXT.listen) }
 pub fn check_storage() -> &[u8] { &NEXT.storage }
+pub fn check_stream_count() -> usize { NEXT.retained.len() }
+pub fn check_stream_path(index: usize) -> &[u8] { &NEXT.retained[index].file }
 pub fn check_changes() -> &[u8] { &NEXT.changes }
 
 // A new value in an unchanged token_env still changes the live ACL.

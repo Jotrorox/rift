@@ -1,0 +1,1 @@
+fn resident_memory() -> Option<u64> { None }

@@ -17,9 +17,9 @@ use rift_permissions::{
     context::{GROUP, SERVER},
     unix_now,
     wire::{
-        self, ApplyRequest, CommandReply, CommandRequest, ContextReport, ErrorCode, ErrorReply,
-        GroupInfo, GroupsGetRequest, GroupsReply, HelloReply, HelloRequest, RegisteredPermission,
-        Reply, ResyncRequest, SubjectBatchRequest,
+        self, ApplyRequest, CommandArgsReply, CommandArgsRequest, CommandReply, CommandRequest,
+        ContextReport, ErrorCode, ErrorReply, GroupInfo, GroupsGetRequest, GroupsReply, HelloReply,
+        HelloRequest, RegisteredPermission, Reply, ResyncRequest, SubjectBatchRequest,
     },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -30,18 +30,13 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::{BoxFuture, Config, Error, Listener, Listeners, RiftPermissions, offline::Offline};
+use crate::{
+    BoxFuture, Config, Error, Listener, Listeners, RiftPermissions,
+    offline::Offline,
+    prelogin::{self, PreLogin, Version},
+};
 
 const VERSION: &str = concat!("rift-permissions-client/", env!("CARGO_PKG_VERSION"));
-
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
-struct Version {
-    revision: u64,
-    expires: u64,
-    started: u64,
-    #[serde(default)]
-    resync: u64,
-}
 
 struct Player {
     serial: u64,
@@ -54,6 +49,7 @@ struct Player {
 struct State {
     closed: bool,
     players: HashMap<Uuid, Player>,
+    pre_login: PreLogin,
     serial: u64,
     version: Option<Version>,
     fresh_until: Option<Instant>,
@@ -200,6 +196,7 @@ impl Client {
             state: RwLock::new(State {
                 closed: false,
                 players: HashMap::new(),
+                pre_login: PreLogin::default(),
                 serial: 0,
                 version: None,
                 fresh_until: None,
@@ -321,6 +318,7 @@ impl Client {
 
     pub fn leave(&self, id: Uuid) {
         let mut state = self.shared.write();
+        state.pre_login.take(id);
         state.players.remove(&id);
         self.replica().remove(id);
         self.shared.updated.send_replace(());
@@ -351,11 +349,31 @@ impl Client {
         actor: Option<Uuid>,
         line: impl Into<String>,
     ) -> Result<CommandReply, Error> {
-        let cmd = CommandRequest {
-            actor,
-            line: line.into(),
-        };
-        let reply: CommandReply = self.shared.call(wire::COMMAND, cmd).await?;
+        let reply = self
+            .forward_command(CommandRequest {
+                actor,
+                line: line.into(),
+            })
+            .await?;
+        Ok(CommandReply {
+            accepted: reply.accepted,
+            revision: reply.revision,
+            text: reply.text,
+        })
+    }
+
+    /// Forward tokenized arguments without the command name. The reply includes Adventure JSON.
+    pub async fn command_args(
+        &self,
+        actor: Option<Uuid>,
+        args: Vec<String>,
+    ) -> Result<CommandArgsReply, Error> {
+        self.forward_command(CommandArgsRequest { actor, args })
+            .await
+    }
+
+    async fn forward_command(&self, cmd: impl Serialize) -> Result<CommandArgsReply, Error> {
+        let reply: CommandArgsReply = self.shared.call(wire::COMMAND, cmd).await?;
         if reply.accepted {
             self.shared.changed.notify_one();
         }
@@ -452,6 +470,7 @@ impl Client {
                 bus.close();
             }
             state.players.clear();
+            state.pre_login = PreLogin::default();
             self.shared.updated.send_replace(());
         }
         self.shared.persist().map_err(Error::Transport)
@@ -661,7 +680,9 @@ impl Shared {
 
     fn expire_pending(&self) {
         let now = Instant::now();
-        self.write().players.retain(|id, player| {
+        let mut state = self.write();
+        state.pre_login.prune(now);
+        state.players.retain(|id, player| {
             let keep = player.prelogin_deadline.is_none_or(|end| end > now);
             if !keep {
                 self.replica.remove(*id);
@@ -701,6 +722,7 @@ impl Shared {
         let ids = {
             let mut state = self.write();
             state.fresh_until = None;
+            state.pre_login = PreLogin::default();
             if let Some(bus) = state.bus.take() {
                 bus.close();
             }
@@ -828,6 +850,11 @@ impl Shared {
                     let message = push?;
                     if message.subject.as_ref() == wire::RESYNC {
                         let _ = request::<HelloReply>(bus, wire::HELLO, self.hello(), wait).await;
+                    } else if let Some(id) = wire::parse_update_subject(&message.subject) {
+                        let mut state = self.write();
+                        if !state.closed && !state.players.contains_key(&id) {
+                            state.pre_login.offer(id, message, Instant::now());
+                        }
                     }
                 }
             }
@@ -843,7 +870,7 @@ impl Shared {
             if state.closed {
                 return Ok(());
             }
-            let changed = state.version != Some(version);
+            let changed = state.version.as_ref() != Some(&version);
             let refresh = changed || state.bus.is_none();
             if refresh {
                 let invalidate = changed && state.version.is_some();
@@ -860,14 +887,17 @@ impl Shared {
                 offline, players, ..
             } = &mut *state;
             offline.prune(Instant::now(), |uuid| players.contains_key(uuid));
-            state.version = Some(version);
+            state.version = Some(version.clone());
             state.bus = Some(bus.clone());
             state.fresh_until = Some(Instant::now() + wait + Duration::from_secs(2));
-            let work = state
-                .players
+            let State {
+                players, pre_login, ..
+            } = &mut *state;
+            pre_login.prune(Instant::now());
+            let work = players
                 .iter()
                 .filter(|(_, p)| !p.ready && !p.refused)
-                .map(|(id, p)| (*id, p.serial))
+                .map(|(id, p)| (*id, p.serial, pre_login.take(*id)))
                 .collect::<Vec<_>>();
             (refresh, work)
         };
@@ -882,11 +912,26 @@ impl Shared {
             }
             self.updated.send_replace(());
         }
+        let mut reused = false;
+        work.retain_mut(|(id, serial, push)| {
+            if let Some(subject) = push
+                .take()
+                .and_then(|message| prelogin::decode(*id, message, &version))
+            {
+                self.install(*serial, subject);
+                reused = true;
+                return false;
+            }
+            true
+        });
+        if reused {
+            self.updated.send_replace(());
+        }
         let mut size = 16;
         while !work.is_empty() {
             let batch = &work[work.len().saturating_sub(size)..];
             let body = SubjectBatchRequest {
-                uuids: batch.iter().map(|(id, _)| *id).collect(),
+                uuids: batch.iter().map(|(id, ..)| *id).collect(),
             };
             let subjects: Vec<CompiledSubject> =
                 match request(bus, wire::SUBJECT_GET, body, wait).await {
@@ -896,7 +941,7 @@ impl Shared {
                         continue;
                     }
                     Err(Error::Rejected(error)) => {
-                        let (id, serial) = batch[0];
+                        let (id, serial, _) = batch[0];
                         let mut state = self.write();
                         if let Some(player) = state.players.get_mut(&id)
                             && player.serial == serial
@@ -913,7 +958,10 @@ impl Shared {
                     Err(error) => return Err(error),
                 };
             if subjects.len() != batch.len()
-                || subjects.iter().zip(batch).any(|(s, (id, _))| s.uuid != *id)
+                || subjects
+                    .iter()
+                    .zip(batch)
+                    .any(|(s, (id, ..))| s.uuid != *id)
             {
                 return Err(invalid("unexpected permission batch"));
             }
@@ -924,21 +972,8 @@ impl Shared {
                 self.changed.notify_one();
                 return Ok(());
             }
-            for (subject, (id, serial)) in subjects.into_iter().zip(batch) {
-                let mut state = self.write();
-                if let Some(player) = state.players.get_mut(id)
-                    && player.serial == *serial
-                {
-                    player.ready = true;
-                    player.local_until = None;
-                    let subject = Arc::new(subject);
-                    state.offline.remember(subject.clone());
-                    // Fallback or a forced refresh can have the same revision.
-                    self.replica.remove(*id);
-                    self.replica.insert(subject.clone());
-                    drop(state);
-                    self.snapshots.emit(&subject);
-                }
+            for (subject, (_, serial, _)) in subjects.into_iter().zip(batch) {
+                self.install(*serial, subject);
             }
             self.updated.send_replace(());
             work.truncate(work.len() - batch.len());
@@ -947,5 +982,24 @@ impl Shared {
             let _ = request::<HelloReply>(bus, wire::HELLO, self.hello(), wait).await;
         }
         Ok(())
+    }
+
+    fn install(&self, serial: u64, subject: CompiledSubject) {
+        let mut state = self.write();
+        let id = subject.uuid;
+        if state.available()
+            && let Some(player) = state.players.get_mut(&id)
+            && player.serial == serial
+        {
+            player.ready = true;
+            player.local_until = None;
+            let subject = Arc::new(subject);
+            state.offline.remember(subject.clone());
+            // Fallback or a forced refresh can have the same revision.
+            self.replica.remove(id);
+            self.replica.insert(subject.clone());
+            drop(state);
+            self.snapshots.emit(&subject);
+        }
     }
 }

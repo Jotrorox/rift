@@ -136,7 +136,7 @@ python3 tests/stress.py --binary ./rift --players 32768 --waves 1 --rounds 3 --s
 The test defaults to 1,024 players in two waves. Each process needs a
 file descriptor limit of at least twice the player count plus room for
 listeners and metrics. The driver and the proxy also use local source
-ports. The full-capacity example binds the driver's IPv4 connections starting
+ports. The 32,768-player example binds the driver's IPv4 connections starting
 at port 1024, skipping occupied ports. It needs at least 32,768 free ports
 and over 131,072 open files system-wide. Use a smaller count on a host
 where either limit is too low.
@@ -148,6 +148,23 @@ zero active sessions, closed connections in `TIME_WAIT` can still occupy
 local ports. Let these clear between large runs, especially when the driver,
 proxy and fixture share a host. Run this workload on an isolated test machine.
 The server fixture uses offline login and small echo packets.
+
+### Check session pool capacity
+
+On a dedicated Linux test host with several GiB of spare memory, set a
+per-process open-file limit of at least 70,000 and run the following check.
+The driver spreads outgoing sockets over eight loopback addresses. The
+proxy and driver each hold 65,535 sockets at once.
+
+```sh
+python3 tests/connection_capacity.py --binary ./rift
+```
+
+This checks admission, overflow rejection, responses across the session
+pools and reuse after closing connections. It holds the sessions at
+handshake. Use the play workload above to measure the cost of logged-in
+players. Allow space for both sockets per session, message buffers and
+translation state when sizing a production proxy.
 
 ## Concurrent broker connections
 

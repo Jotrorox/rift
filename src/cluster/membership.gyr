@@ -32,10 +32,13 @@ fn fresh(id: usize) -> bool {
     LINKS[i].inbound && LINKS[i].outbound && HEARD[i] != 0 && clock.monotonic_us() - HEARD[i] < LEASE_US
 }
 
-fn caught_up(id: usize) -> bool { fresh(id) && MATCHED[id] == LAST_LOG }
+fn caught_up(id: usize) -> bool {
+    fresh(id) && MATCHED[id] == LAST_LOG && (id == LIVE.id || REPAIR_FROM[route_index(id)] == 0)
+}
 
 fn pass_leadership(id: usize) -> bool {
-    if id == LIVE.id || !allocated(id) || !voter(id) || witness(id) || !fresh(id) { return false }
+    if id == LIVE.id || !allocated(id) || !voter(id) || witness(id) || !fresh(id) ||
+        REPAIR_FROM[route_index(id)] != 0 { return false }
     if SUCCESSOR.target != 0 { return SUCCESSOR.target == id }
     SUCCESSOR = Succession {
         target: id, term: TERM, until: clock.monotonic_us() + LEASE_US, sealed: false, sent: false,
@@ -111,15 +114,18 @@ fn forward_membership(line: &[u8]) -> bool {
     bus.send_action(route_index(LEADER), "membership", &term, line)
 }
 
-fn change_membership(line: &[u8], actor: usize) -> bool {
+fn change_membership(line: &[u8], actor: usize, reason: &mut [u8; >..]) -> bool {
     if line.len() > 354 || !writable_roster() { return false }
     if equal_bytes(line, "transfer-leader") {
         return if LIVE.id == LEADER { choose_successor() } else { forward_membership(line) }
     }
     let (op, args) = str.split_once(line, b' ').unwrap_or((line, ""))
     let leave = equal_bytes(op, "leave")
-    if leave && (args.len() != 0 || actor == LEADER || (actor == LIVE.id && players.RESERVED != 0)) { return false }
+    if leave && ((args.len() != 0 && !equal_bytes(args, "--force")) ||
+        actor == LEADER || (actor == LIVE.id && players.RESERVED != 0)) { return false }
     let (target, value) = str.split_once(args, b' ').unwrap_or((args, ""))
+    let force_shrink = (leave && equal_bytes(args, "--force")) ||
+        (equal_bytes(op, "demote") && equal_bytes(value, "--force"))
     let name = if leave { label(actor) } else { target }
     if !membership_action(op) || !bus.valid_name(name) { return false }
     let id = slot_id(name)
@@ -148,12 +154,14 @@ fn change_membership(line: &[u8], actor: usize) -> bool {
         entry.push(id as u8)
         if replace {
             let (new_name, flag) = match str.split_once(value, b' ') { Some(pair) => pair, None => return false }
-            if !equal_bytes(flag, "--fenced") || ALLOCATED == SLOTS ||
-                !bus.valid_name(new_name) || slot_id(new_name) != 0 { return false }
+            if !equal_bytes(flag, "--fenced") || ALLOCATED == SLOTS || !bus.valid_name(new_name) { return false }
+            if equal_bytes(name, new_name) {
+                if !feature(REPLACE_FEATURE) { return false }
+            } else if slot_id(new_name) != 0 { return false }
             write_peer(&mut entry, new_name, address_for(id), witness(id))
         }
     } else {
-        if !allocated(id) || value.len() > 0 { return false }
+        if !allocated(id) || (value.len() > 0 && !force_shrink) { return false }
         if equal_bytes(op, "transfer-leader") {
             if id == LEADER || !voter(id) || witness(id) { return false }
             if LEADER == LIVE.id { return pass_leadership(id) }
@@ -166,6 +174,12 @@ fn change_membership(line: &[u8], actor: usize) -> bool {
         // begin if both the old and new majorities are available.
         if raft.subset(next, WITNESSES) { return false }
         if LEADER == LIVE.id && (!has_majority(next) || (!voter(id) && !caught_up(id))) { return false }
+        // The override only waives the three-voter recommendation.
+        // It cannot retire a live owner or waive joint consensus.
+        if voter(id) && raft.count(next) < 3 && !force_shrink {
+            reason.extend("This leaves fewer than three voters. Promote a learner first or add --force to accept the reduced fault tolerance.")
+            return false
+        }
     }
     if LEADER != LIVE.id { return forward_membership(line) }
     EDIT.term = TERM
@@ -176,8 +190,9 @@ fn change_membership(line: &[u8], actor: usize) -> bool {
 }
 
 fn receive_membership(peer: usize, key: &[u8], line: &[u8]) -> bool {
+    var reason: [u8; >..] = []
     allocated(LIVE.members[peer].id) && active_leader() && key.len() == 8 &&
-        bytes.get_u64be(key, 0) == TERM && change_membership(line, LIVE.members[peer].id)
+        bytes.get_u64be(key, 0) == TERM && change_membership(line, LIVE.members[peer].id, &mut reason)
 }
 
 fn submit_membership(node: &mut raft.Node) {

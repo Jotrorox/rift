@@ -38,6 +38,12 @@ pub struct State {
     extra_entities: usize,
     standins: usize,
     projected_slots: [u64; 4],
+    // Player inventory views distinguish creative copies from ambiguous
+    // substitutes. Only an issued record can restore the original stack.
+    player_views: [u32; PLAYER_SLOTS],
+    creative_source: u8,
+    lifted_slot: u8,
+    last_packet: i32,
     full_carried: bool,
     forward_carried: bool,
     classes: [u8; 256],
@@ -58,7 +64,7 @@ pub struct State {
 }
 
 const EMPTY_STATE: State = State { client: 0, origin: 0, backend: 0, storage: NO_PAGES, shared_registry: 0, cached: 0, responses: NO_PAGES, serial: 0, pending: [0; 16], slots: [0; 16], selected: 0, window: 0,
-    saved: [], books: [0; 8], player: 0, clock: 0, yaw: 0.0, pitch: 0.0, debug_ticks: 0, sneaking: false, registries: 0, registry_indices: [0; 31], tracked: [], extra_entities: 0, standins: 0, projected_slots: [0; 4], full_carried: false, forward_carried: false, classes: [0; 256], no_slash: [], sky: false, immediate: false, respawn: false,
+    saved: [], books: [0; 8], player: 0, clock: 0, yaw: 0.0, pitch: 0.0, debug_ticks: 0, sneaking: false, registries: 0, registry_indices: [0; 31], tracked: [], extra_entities: 0, standins: 0, projected_slots: [0; 4], player_views: [0; PLAYER_SLOTS], creative_source: 0, lifted_slot: 0, last_packet: 0, full_carried: false, forward_carried: false, classes: [0; 256], no_slash: [], sky: false, immediate: false, respawn: false,
     teleport: false, deferred: [], brew: 0, send_brew: false, mining: 0, face: 0, hit_delay: 0, mode: 0, biome_tags: [0; 20] }
 
 pub fn new(client: i32, backend: i32) -> State {
@@ -86,6 +92,7 @@ pub fn batch(t: &mut State, packet: &[u8], clientbound: bool, phase: u8, out: &m
     var data: [u8; >..] = []
     data.extend(packet)
     t.projected_slots = [0; 4]
+    t.creative_source = 0
     edit(t, &mut data, clientbound, phase, out, cuts)
 }
 
@@ -103,7 +110,12 @@ fn edit(t: &mut State, packet: &mut [u8], clientbound: bool, phase: u8, out: &mu
     var r = wire.reader()
     let id = wire.varint(packet, &mut r)
     if id < 0 || r.bad { return Err(Fault.Invalid) }
-    if t.standins != 0 && (phase != PLAY || inventory_reset(source, id, clientbound)) { standin_clear(t) }
+    if t.lifted_slot != 0 && (clientbound || phase != PLAY || id != t.last_packet) { discard_lifted(t) }
+    t.last_packet = id
+    // Caves releases handle resets by stable packet kind in caves().
+    if t.client < t.backend && !caves_pair(source, to) && (phase != PLAY || inventory_reset(source, id, clientbound)) {
+        standin_clear(t)
+    }
     let body = &mut packet[r.at..packet.len()]
     let lo = source.min(to)
     let hi = source.max(to)

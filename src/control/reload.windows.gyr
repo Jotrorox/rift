@@ -1,0 +1,6 @@
+use exec.event
+
+// The Windows host delivers console Ctrl+Break as SIGBREAK. Keep Ctrl+C
+// and console close on the ordinary graceful shutdown path.
+#[isr(SIGBREAK)]
+fn reload_console() { RELOAD.store(true); event.wake() }

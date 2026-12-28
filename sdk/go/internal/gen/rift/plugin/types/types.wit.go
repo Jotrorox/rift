@@ -429,8 +429,9 @@ func (v Decision) String() string {
 
 // Suggestion represents the record "rift:plugin/types@0.3.0#suggestion".
 //
-// At most 32 single-word suggestions, each 1 to 64 UTF-8 bytes.
-// Tooltips are limited to 1024 encoded bytes each, 2048 per response.
+// Return up to 1024 suggestions of 1 to 256 UTF-8 bytes each.
+// Rift sends the first 100 distinct prefix matches. Each tooltip can
+// contain up to 256 bytes of literal text or 32 KiB of component JSON.
 //
 //	record suggestion {
 //		text: string,

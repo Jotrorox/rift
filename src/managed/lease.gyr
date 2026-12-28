@@ -25,7 +25,7 @@ const ENDING: u8 = 3
 const CLEAN: u8 = 4
 const FAILED: u8 = 5
 const PREFIX: usize = 41
-const FRAME: usize = PREFIX + MAX_LINE + storage.OVERHEAD
+const FRAME: usize = PREFIX + CONSOLE_LIMIT + 1 + storage.OVERHEAD
 const RECORD: usize = 74
 
 static var SECRET: [u8; 32] = [0; 32]
@@ -53,7 +53,8 @@ fn apply_command(op: u8, data: &[u8]) -> bool {
         if op == FORCE { FORCE_CHILD = true }
         return true
     }
-    if op != CONSOLE || phase() != READY || data.len() < 2 || data.len() > MAX_LINE || data[data.len() - 1] != 10 { return false }
+    if op != CONSOLE || phase() != READY || data.len() < 2 || data.len() > CONSOLE_LIMIT + 1 ||
+        data[data.len() - 1] != 10 || !console_line(&data[0..data.len() - 1]) { return false }
     let queue = &mut SERVERS[0].console
     if data.len() + queue.len() > MAX_QUEUE { return false }
     queue.extend(data)

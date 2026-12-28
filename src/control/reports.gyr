@@ -72,7 +72,7 @@ fn changed(i: usize) {
 
 pub fn cordon(i: usize, on: bool, local: bool = true, first_member: bool = false) {
     if first_member {
-        if local { FIRST_OVERRIDE[i] = on }
+        if local { FIRST_OVERRIDE[i] = Some(on) }
         FIRST_MEMBER[i] = on
     } else {
         if local { DRAIN_OVERRIDES[i] = Some(on) }

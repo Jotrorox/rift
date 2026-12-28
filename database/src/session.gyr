@@ -10,6 +10,7 @@ use os.clock
 use os.socket.tcp
 use os.stdio
 use postgres
+use str
 use stream.Stream
 use tls
 
@@ -18,7 +19,7 @@ struct Remote {
     job: Job, input: [u8; >..<],
 }
 
-enum Attempt { Stopped, Failed, Interrupted, Offline }
+enum Attempt { Stopped, Failed, Interrupted, Offline, NextHost }
 
 fn read_request(state: &mut Remote, readonly: bool) {
     state.job = next_job(readonly)
@@ -119,26 +120,40 @@ async fn session<T: Stream>(start: &Start, c: &mut Drivers, s: &mut T, state: &m
     }
 }
 
-async fn connect(start: &Start, a: &Login, roots: usize, state: &mut Remote) -> Attempt {
+// This check runs before taking a lock or writing anything on a candidate.
+// A read-only replica can have the correct database, schema and token.
+async fn selected<T: Stream>(start: &Start, a: &Login, c: &mut Drivers, s: &mut T, state: &mut Remote) -> Attempt {
+    if a.read_write {
+        var mode: [u8; >..] = []
+        let wait = (start.settings.timeout_ms as u64).ms()
+        match await with_timeout(wait, pg_statement(&mut c.pg, s, &mut c.scratch,
+            "SHOW transaction_read_only", "", &mut mode, None, false)) {
+            Ok(Ok(_)) => if !str.eq(&mode, "off") { return Attempt.NextHost },
+            _ => return Attempt.NextHost,
+        }
+    }
+    await session(start, c, s, state)
+}
+
+async fn connect_one(start: &Start, a: &Login, target: &Endpoint, roots: usize, state: &mut Remote) -> Attempt {
     let cfg = &start.settings
     let wait = (cfg.timeout_ms as u64).ms()
     let pg = cfg.backend == Backend.Postgres
-    var raw = match await with_timeout(wait, tcp.connect_host(&a.host, a.port)) {
+    var raw = match await with_timeout(wait, dial(target, pg)) {
         Ok(Ok(sock)) => sock,
-        Ok(Err(_)) => return Attempt.Offline,
-        Err(_) => return Attempt.Offline,
+        Ok(Err(_)) => return Attempt.NextHost,
+        Err(_) => return Attempt.NextHost,
     }
-    let _ = tcp.set_nodelay(&raw, true)
     var c = Drivers { pg: postgres.new(), maria: mysql.new(), scratch: [], disconnected: false }
     let page: [u8; 4096] = [0; 4096]
     for _i in 0..MAX / 4096 + 1 { c.scratch.extend(&page) }
-    if a.secure {
-        let trust = tls.ClientConfig { host: &a.host, anchors: &ROOTS[0..roots], verify: true }
+    if target.secure {
+        let trust = tls.ClientConfig { host: &target.host, anchors: &ROOTS[0..roots], verify: true }
         var hello: [u8; 16384] = [0; 16384]
         match await with_timeout(wait, login_secure(pg, a, &mut c, raw, &trust, &mut hello)) {
             Ok(Ok(t)) => {
                 var socket = t
-                let result = await session(start, &mut c, &mut socket, state)
+                let result = await selected(start, a, &mut c, &mut socket, state)
                 socket.close()
                 return result
             }
@@ -147,13 +162,24 @@ async fn connect(start: &Start, a: &Login, roots: usize, state: &mut Remote) -> 
         }
     } else {
         if (await with_timeout(wait, login_plain(pg, a, &mut c, &mut raw))).unwrap_or(false) {
-            let result = await session(start, &mut c, &mut raw, state)
+            let result = await selected(start, a, &mut c, &mut raw, state)
             tcp.close(raw)
             return result
         }
         tcp.close(raw)
     }
-    if !state.ready && !state.waiting { fmt.eprintln("rift: instance database authentication or TLS handshake failed") }
+    Attempt.NextHost
+}
+
+async fn connect(start: &Start, a: &Login, roots: usize, state: &mut Remote) -> Attempt {
+    for i in 0..a.endpoints.len() {
+        match await connect_one(start, a, &a.endpoints[i], roots, state) {
+            Attempt.NextHost => {}
+            // A live session, denied owner or interrupted write must
+            // always go through the ordinary fencing and recovery path.
+            result => return result,
+        }
+    }
     Attempt.Offline
 }
 
@@ -164,7 +190,9 @@ async fn run_remote(start: &Start) {
         None => { fmt.eprintln("rift: invalid database connection URL"); boot(Boot.Failed); return }
     }
     var roots: usize = 0
-    if a.secure {
+    var tls_needed = false
+    for i in 0..a.endpoints.len() { if a.endpoints[i].secure { tls_needed = true } }
+    if tls_needed {
         roots = if cfg.ca.len() > 0 { tls.load_pem(&cfg.ca, &mut ROOTS).unwrap_or(0) } else { tls.system_roots(&mut ROOTS).unwrap_or(0) }
         if roots == 0 {
             fmt.eprintln("rift: cannot load database certificate authorities")
@@ -187,9 +215,9 @@ async fn run_remote(start: &Start) {
                 if stdio.write_out(&ipc.RECONNECTING).is_err() { return }
                 deadline = clock.monotonic_us() + cfg.timeout_ms as u64 * 1000
             }
-            Attempt.Offline => {
+            Attempt.Offline | Attempt.NextHost => {
                 if !state.ready {
-                    if !state.waiting { fmt.eprintln("rift: cannot connect to instance database"); break }
+                    if !state.waiting { fmt.eprintln("rift: cannot connect to instance database (connection, authentication, TLS handshake or target session attributes)"); break }
                     boot(Boot.Busy)
                     await timer.after(1.s())
                     continue

@@ -22,7 +22,7 @@ use wire
 // path (960 bytes before escaping) and the bounded registration fields.
 const MAX_STATE: usize = MAX * 2560
 static var STATE_BYTES: [u8; MAX_STATE + 1] = [0; MAX_STATE + 1]
-static var STATE_NODES: [json.Node; MAX * 36 + 16] = [json.NODE; MAX * 36 + 16]
+static var STATE_NODES: [json.Node; MAX * 40 + 16] = [json.NODE; MAX * 40 + 16]
 static var STATE: [u8; ..1024] = []
 static var STATE_REVISION: u64 = 0
 static var NEXT_STATE: [u8; ..1024] = []
@@ -35,6 +35,7 @@ const UNSET: Registration = Registration { known: false, active: false, disabled
 static var SAVED: [Registration; MAX] = [UNSET; MAX]
 static var SAVED_PLACEMENT: [u64; MAX] = [0; MAX]
 static var SAVED_SERIALS: [u64; MAX] = [0; MAX]
+static var LEGACY_HOSTS: [bool; MAX] = [false; MAX]
 static var SAVED_ENDPOINT: [bool; MAX] = [false; MAX]
 
 enum Change { Current, Start, Stop, Resume, Pause, Dev, Active, Add, Remove, Purge }
@@ -87,8 +88,13 @@ fn persist(target: usize, change: Change, advance: bool = true, placement: bool 
         let r = change_at(i, target, change)
         if r.dev { out.extend("{\"dev\":true,") } else { out.push(b'{') }
         let group = group_name(i)
-        fmt.push(&mut out, "\"name\":\"{}\",\"group\":\"{}\",\"port\":{},", &d.name, &group, config.BACKENDS[i].addr.port)
+        let label = if SERIALS[i] == 0 { config.BACKENDS[i].name } else { d.name }
+        fmt.push(&mut out, "\"name\":\"{}\",\"group\":\"{}\",\"port\":{},", &label, &group, config.BACKENDS[i].addr.port)
         fmt.push(&mut out, "\"slot\":\"{}\",\"instance_id\":{},", &config.BACKENDS[i].name, SERIALS[i])
+        if distributed(i) && d.group.slots > 0 {
+            fmt.push(&mut out, "\"stride\":{},", d.group.slots)
+            if RECOVERED_THROUGH[d.group.first] >= EXPANDED_BASE { out.extend("\"expanded\":true,") }
+        }
         fmt.push(&mut out, "\"active\":{},\"disabled\":{},\"paused\":{},\"removing\":{}", r.active, r.disabled, r.paused, r.removing)
         if distributed(i) { fmt.push(&mut out, ",\"owner\":\"{}\",\"placement\":{}", &LIVE[i].place.owner, PLACEMENT_REVISION[i]) }
         if r.removing {
@@ -129,6 +135,15 @@ fn read_record(v: json.Value) -> bool {
     let expected = match projected_name(i, g, serial) { Some(v) => v, None => return false }
     if !str.eq(&expected, label) { return false }
     SAVED_SERIALS[i] = serial
+    if g.slots > 0 && NEXT[i].place.owner.len() > 0 {
+        let stride = json.get(v, "stride")
+        let expanded = json.get(v, "expanded")
+        if stride.exists() && (stride.as_u64().unwrap_or(0) == 0 || stride.as_u64().unwrap_or(0) > MAX as u64) ||
+            expanded.exists() && expanded.as_bool().is_none() { return false }
+        if expanded.as_bool().unwrap_or(false) || g.scale && stride.as_u64() != Some(g.slots as u64) {
+            LEGACY_HOSTS[g.first] = true
+        }
+    }
     let version = json.get(v, "placement")
     let owner = json.get(v, "owner")
     if version.exists() && version.as_u64().is_none() || owner.exists() && !owner.is_string() { return false }
@@ -176,6 +191,7 @@ fn load_state(name: &[u8]) -> bool {
     STATE_REVISION = 0
     SAVED = [UNSET; MAX]
     SAVED_SERIALS = [0; MAX]
+    LEGACY_HOSTS = [false; MAX]
     SAVED_PLACEMENT = [0; MAX]
     SAVED_ENDPOINT = [false; MAX]
     if database.enabled() {
@@ -212,7 +228,19 @@ fn parse_state(data: &[u8]) -> bool {
     for i in 0..config.NBACKENDS {
         if (SAVED[i].paused || SAVED[i].dev) && !valid_pause_slot(i, NEXT[i].group) { return false }
     }
-    obj.get("slot_count").as_u32() == Some(count)
+    obj.get("slot_count").as_u32() == Some(count) && distinct_serials()
+}
+
+// Old layouts can use a different stride, but they can never assign a
+// generation to two ports. Check both file/SQL and Raft recovery images.
+fn distinct_serials() -> bool {
+    for i in 0..config.NBACKENDS {
+        if !SAVED[i].known || SAVED_SERIALS[i] == 0 { continue }
+        for j in NEXT[i].group.first..i {
+            if SAVED[j].known && SAVED_SERIALS[j] == SAVED_SERIALS[i] { return false }
+        }
+    }
+    true
 }
 
 // Stage file or SQL settings before validating managed directories. Opening
@@ -258,12 +286,31 @@ fn recover() -> bool {
         return false
     }
     let local_revision = STATE_REVISION
-    if !recover_registry() {
+    RECOVERED_THROUGH = [0; MAX]
+    if !recover_registry() || !distinct_serials() {
         fmt.eprintln("rift: cannot restore managed_state from cluster")
+        return false
+    }
+    if excess_group() != config.NONE {
+        fmt.eprintln("rift: saved registrations exceed scaling.max_instances")
         return false
     }
     var changed = STATE_REVISION == 0
     for i in 0..config.NBACKENDS {
+        let g = LIVE[i].group
+        if g.slots == 0 { continue }
+        if !cluster.persistent() && LEGACY_HOSTS[g.first] {
+            RECOVERED_THROUGH[g.first] = RECOVERED_THROUGH[g.first].max(EXPANDED_BASE)
+        }
+        // The registry has already supplied the last observed generation
+        // of a remote owner, even when that owner has not restarted yet.
+        let id = if owns(i) && SAVED[i].known { SAVED_SERIALS[i] } else { SERIALS[i] }
+        RECOVERED_THROUGH[g.first] = RECOVERED_THROUGH[g.first].max(id)
+    }
+    // A former stride can only move a name to a higher-numbered slot.
+    // Restore in reverse so a dormant placeholder never shadows its owner.
+    for offset in 0..config.NBACKENDS {
+        let i = config.NBACKENDS - 1 - offset
         let r = SAVED[i]
         let expected = owns(i) && (LIVE[i].group.slots != 0 || cluster.persistent())
         if r.known != expected || r.known && SAVED_PLACEMENT[i] != PLACEMENT_REVISION[i] { changed = true }

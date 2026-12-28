@@ -49,18 +49,20 @@ fn sql(settings: &Settings, op: Statement, item: Component, row: i64, data: &[u8
             if pg { out.extend("TEXT NOT NULL)") } else { out.extend("LONGTEXT CHARACTER SET utf8mb4 NOT NULL) ENGINE=InnoDB") }
         }
         Statement.Validate => {
-            fmt.push(out, "SELECT COUNT(*) FROM {} WHERE slot IS NULL OR slot < 1 OR slot > 2147483647 OR format IS NULL OR (slot < 4 AND format <> 1) OR (slot >= 4 AND slot < {} AND format <> 2) OR (slot >= {} AND format <> 3) OR payload IS NULL OR LENGTH(payload) = 0", name, AUDIT_BASE, AUDIT_BASE)
+            fmt.push(out, "SELECT COUNT(*) FROM {} WHERE slot IS NULL OR slot < -2147483647 OR slot = 0 OR slot > 2147483647 OR format IS NULL OR (slot < 0 AND format <> 4) OR (slot > 0 AND slot < 4 AND format <> 1) OR (slot >= 4 AND slot < {} AND format <> 2) OR (slot >= {} AND format <> 3) OR payload IS NULL OR LENGTH(payload) = 0", name, AUDIT_BASE, AUDIT_BASE)
         }
         Statement.Get => {
-            if item == Component.History {
+            if item == Component.NextExtension {
+                fmt.push(out, "SELECT COALESCE(-MAX(slot),0) FROM {} WHERE slot<={} AND format=4", name, row)
+            } else if item == Component.History {
                 fmt.push(out, "SELECT payload,slot FROM {} WHERE slot>={} AND format=2 ORDER BY slot LIMIT {}", name, row, HISTORY_PAGE)
             } else {
-                let version: i64 = if item == Component.Audit { 3 } else { 1 }
+                let version: i64 = if item == Component.Audit { 3 } else if item == Component.Extension { 4 } else { 1 }
                 fmt.push(out, "SELECT payload FROM {} WHERE slot={} AND format={}", name, row, version)
             }
         }
         Statement.Put => {
-            let version: i64 = if item == Component.History { 2 } else if item == Component.Audit { 3 } else { 1 }
+            let version: i64 = if item == Component.History { 2 } else if item == Component.Audit { 3 } else if item == Component.Extension { 4 } else { 1 }
             fmt.push(out, "INSERT INTO {}(slot,format,payload) VALUES({},{},", name, row, version)
             if pg { out.extend("$1) ON CONFLICT(slot) DO UPDATE SET payload=EXCLUDED.payload") } else { out.extend("?) ON DUPLICATE KEY UPDATE payload=VALUES(payload)") }
         }
@@ -160,7 +162,7 @@ async fn statement<T: Stream>(cfg: &Settings, c: &mut Drivers, s: &mut T, op: St
     let cursor = if op == Statement.Get && item == Component.History {
         match page_start(data) { Some(i) => Some(i), None => return false }
     } else { None }
-    let row = if op == Statement.Put || op == Statement.Get && item == Component.Audit { key(item, data).unwrap_or(0) } else { slot(item) + cursor.unwrap_or(0) as i64 }
+    let row = if op == Statement.Put || op == Statement.Get && (item == Component.Audit || item == Component.Extension || item == Component.NextExtension) { key(item, data).unwrap_or(0) } else { slot(item) + cursor.unwrap_or(0) as i64 }
     let param = if op == Statement.Put { data } else { "" }
     if row == 0 { return false }
     sql(cfg, op, item, row, data, previous, &mut text)

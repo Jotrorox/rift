@@ -481,8 +481,8 @@ impl Client {
     /// Create/reopen a durable consumer owned by the authenticated identity.
     pub async fn consumer(&self, stream: &str, name: &str, config: ConsumerConfig) -> Result<()> {
         validate_pattern(&config.filter_subject)?;
-        if !(1..=MAX_FETCH).contains(&config.max_ack_pending) {
-            return Err(invalid("ack pending must be 1..64"));
+        if !(1..=MAX_ACK_PENDING).contains(&config.max_ack_pending) {
+            return Err(invalid("ack pending must be 1..65536"));
         }
         if !(1..=3_600_000).contains(&config.ack_wait.as_millis())
             || !config.ack_wait.subsec_nanos().is_multiple_of(1_000_000)
@@ -509,7 +509,7 @@ impl Client {
 
     pub async fn fetch(&self, stream: &str, name: &str, limit: usize) -> Result<Vec<Delivery>> {
         if limit == 0 || limit > MAX_FETCH {
-            return Err(invalid("fetch limit must be 1..64"));
+            return Err(invalid("fetch limit must be 1..256"));
         }
         let mut frame = BytesMut::new();
         frame.put_u8(CONSUMER_FETCH);

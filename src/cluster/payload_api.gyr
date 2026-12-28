@@ -1,0 +1,149 @@
+// The application encodes references as (u32 length, SHA-256). A capture
+// additionally keeps the references in section order for transport and
+// garbage collection. Only the synchronous encoder owns this accumulator.
+// A compaction or export takes its own copy before yielding.
+use bytes
+use crypto.sha256
+use mem
+use os.file
+use os.mmap
+
+const REFERENCE: usize = 36
+static var CAPTURING: bool = false
+static var CAPTURE_REFS: Option<mem.Buffer<u8>> = None
+static var CAPTURE_FAILED: bool = false
+// Offline init and archive restore write content directly into the
+// unpublished destination. Recovery reads the stopped survivor instead.
+static var PREPARED: [u8; ..4096] = []
+
+pub fn external_payloads() -> bool { persistent() && feature(PAYLOAD_FEATURE) }
+
+fn payload_root() -> &[u8] {
+    if PREPARED.len() != 0 { return &PREPARED }
+    &LIVE.store
+}
+
+fn reference_size(reference: &[u8]) -> usize {
+    if reference.len() != REFERENCE { return 0 }
+    let size = bytes.get_u32be(reference, 0) as usize
+    if size > BLOCK { 0 } else { size }
+}
+
+fn block_reference(size: usize, hash: &[u8]) -> [u8; REFERENCE] {
+    var reference: [u8; REFERENCE] = [0; REFERENCE]
+    bytes.set_u32be(&mut reference, 0, size as u32)
+    for i in 0..32 { reference[4 + i] = hash[i] }
+    reference
+}
+
+fn save_payload(root: &[u8], part: &[u8], hash: &[u8]) -> bool {
+    if root.len() == 0 || root.len() > 4096 || part.len() == 0 || part.len() > BLOCK { return false }
+    let path = block_path(root, hash)
+    verified_block(&path, part.len(), hash, part) || file.write_atomic_mode(&path, part, 0x180).is_ok()
+}
+
+fn load_payload(root: &[u8], reference: &[u8], part: &mut [u8; >..]) -> bool {
+    let n = reference_size(reference)
+    if n == 0 || root.len() == 0 || root.len() > 4096 || !part.try_reserve(n) { return false }
+    let hash = &reference[4..REFERENCE]
+    let path = block_path(root, hash)
+    if !regular_block(&path, n) { return false }
+    let f = match file.open(&path) { Ok(f) => f, Err(_) => return false }
+    let mapped = mmap.map(&f)
+    let _ = file.close(f)
+    let block = match mapped { Ok(m) => m, Err(_) => return false }
+    let data = mmap.bytes(&block)
+    let valid = data.len() == n && equal_bytes(&sha256.digest_of(data), hash)
+    if valid { part.extend(data) }
+    mmap.unmap(block).is_ok() && valid
+}
+
+fn take_capture() -> mem.Buffer<u8> {
+    let owned = CAPTURE_REFS
+    CAPTURE_REFS = None
+    match owned { Some(b) => b, None => mem.empty<u8>() }
+}
+
+fn begin_capture() {
+    CAPTURING = true
+    CAPTURE_FAILED = false
+}
+
+pub fn reuse_payload_blocks(refs: &[u8]) -> bool {
+    var dir = take_capture()
+    let at = mem.len(&dir)
+    if !CAPTURING || refs.len() % REFERENCE != 0 ||
+        at + refs.len() > (MAX_REFERENCES - IMAGE_BLOCKS) * REFERENCE ||
+        mem.try_extend_zeroed(&mut dir, refs.len()).is_err() { CAPTURE_FAILED = true } else {
+        let data = mem.values_mut(&mut dir)
+        for i in 0..refs.len() { data[at + i] = refs[i] }
+    }
+    CAPTURE_REFS = Some(dir)
+    !CAPTURE_FAILED
+}
+
+fn end_capture(refs: &mut [u8; >..]) -> bool {
+    let dir = take_capture()
+    CAPTURING = false
+    let ok = !CAPTURE_FAILED && refs.try_reserve(mem.len(&dir))
+    if ok { refs.extend(mem.values(&dir)) }
+    let _ = mem.release(dir)
+    ok
+}
+
+fn capture_checkpoint(image: &mut [u8; >..], refs: &mut [u8; >..]) -> bool {
+    begin_capture()
+    checkpoint(image)
+    end_capture(refs)
+}
+
+pub fn store_payload_block(part: &[u8], refs: &mut [u8; >..]) -> bool {
+    if !CAPTURING || CAPTURE_FAILED || part.len() == 0 || part.len() > BLOCK || !refs.try_reserve(REFERENCE) {
+        CAPTURE_FAILED = true
+        return false
+    }
+    let hash = sha256.digest_of(part)
+    let reference = block_reference(part.len(), &hash)
+    if !save_payload(payload_root(), part, &hash) || !reuse_payload_blocks(&reference) {
+        CAPTURE_FAILED = true
+        return false
+    }
+    refs.extend(&reference)
+    true
+}
+
+struct ReadDirectory { count: usize, hash: sha256.Soft, transferred: bool }
+static var READING: Option<ReadDirectory> = None
+
+pub fn read_payload_block(reference: &[u8], part: &mut [u8; >..]) -> bool {
+    if part.len() != 0 { return false }
+    if READING.is_some() && PREPARED.len() != 0 {
+        // A fenced survivor is a read-only source. Replay all later log
+        // entries into the unpublished directory, including integrity marks.
+        if !load_payload(&LIVE.store, reference, part) ||
+            !save_payload(&PREPARED, part, &reference[4..REFERENCE]) { return false }
+    } else if !load_payload(payload_root(), reference, part) { return false }
+    note_reference(reference)
+    true
+}
+
+fn note_reference(reference: &[u8]) {
+    if let Some(state) = READING {
+        var next = state
+        next.count += 1
+        sha256.update(&mut next.hash, reference)
+        READING = Some(next)
+    }
+}
+
+// Require exact agreement between the application's references and the
+// independent transport directory. A missing reference would otherwise
+// escape both transfer verification and the reachability scan.
+fn restore_application(data: &[u8], refs: &[u8], transferred: bool = false) -> bool {
+    READING = Some(ReadDirectory { count: 0, hash: sha256.new(), transferred: transferred })
+    let ok = restore_checkpoint(data).is_ok()
+    var actual = READING.unwrap()
+    READING = None
+    ok && actual.count == refs.len() / REFERENCE &&
+        equal_bytes(&sha256.finish(&mut actual.hash), &sha256.digest_of(refs))
+}

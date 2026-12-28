@@ -127,8 +127,10 @@ item stacks in its inventory. The server sees a 1.21.8 connection.
 When a client lacks an inventory item, Rift labels its substitute with
 the original item's name. Server-supplied names take precedence. For
 example, a 26.2 client sees a yellow bed named Straw Bed on a 26.3 server.
-Returning that stack unchanged in the same creative inventory slot
-restores the straw bed. A click can also restore the item when it returns
+Returning the exact stack in creative mode restores the straw bed. A
+player can copy it to a different inventory slot when Rift can identify
+one source. Moves can also clear the source immediately before placing
+the stack in another slot. A click can restore the item when it returns
 the full stack for the same window and slot. For a 1.21.4 or earlier
 client on a newer backend, Rift restores the carried item before computing
 the component hashes the backend expects. Clients from 1.21.5 onward
@@ -136,8 +138,11 @@ send item IDs, counts and component hashes during clicks. Without the
 full components, the backend may need to correct those predictions.
 
 Rift checks each return against the stack it sent and consumes the record
-once. A different count, tag, component or slot follows the ordinary
-mapping for the visible item. Clicking another slot leaves the record
+once. A different count, tag or component follows the ordinary mapping
+for the visible item. So does an ambiguous copy, for example when two
+harnesses share the same custom name and both appear as the same saddle.
+Only the player inventory supplies creative copies. A container snapshot
+cannot restore an item in the hotbar. Clicking another slot leaves the record
 intact unless the operation can also change the saved slot. A stage
 that needs these records uses up to 4 KiB from the shared pool.
 The [Caves & Cliffs stages](translation-caves.md)
@@ -276,7 +281,10 @@ python3 tests/translate_matrix.py --binary ./rift
 
 The [wire tests](../tests/translate_wire.py) use local scripted clients and
 backends to exercise compressed traffic, switching, probing, client selectors,
-fallbacks, status replies and rejected connections. The [transfer tests](../tests/network_gyr.py)
+fallbacks, status replies and rejected connections. The [item tests](../tests/translate_standins.py)
+exercise creative copies and moves across registry changes, including a
+stack of four custom-named straw beds sent to every older client.
+The [transfer tests](../tests/network_gyr.py)
 switch players between native and translated backends for selected version
 families. The [full matrix](../tests/translate_matrix.py) checks every
 directed pair with captured registry data. Use `--smoke` for a shorter run,

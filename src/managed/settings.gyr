@@ -8,6 +8,7 @@ use lua.HostValue
 use os.env
 use os.path
 use os.socket
+use os.sys
 use players
 use str
 use str.utf8
@@ -217,6 +218,68 @@ fn push_arg(d: &mut Spec, s: &[u8]) -> Result<(), lua.Error> {
     Ok(())
 }
 
+fn variable_name(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 256 || str.is_digit(name[0]) { return false }
+    for c in name { if !str.is_alnum(c) && c != b'_' { return false } }
+    true
+}
+
+// Bare names precede KEY=VALUE pairs in the launch binding. Sort the
+// allowlist so a reorder does not invalidate a running keeper's identity.
+// The host values themselves never enter the binding or a remote spec.
+fn read_inheritance(m: &mut lua.VM, t: HostValue, d: &mut Spec) -> Result<(), lua.Error> {
+    let names = lua.get_field(m, t, "inherit_env")?
+    match names {
+        HostValue.Nil => { d.policy.inherit = true; return Ok(()) }
+        HostValue.Bool(b) => { d.policy.inherit = b; return Ok(()) }
+        _ => {}
+    }
+    if !str.eq(lua.value_type(m, names)?, "table") {
+        return Err(invalid("inherit_env expects a boolean or list of names", &d.name))
+    }
+    d.policy.inherit = false
+    let n = count_array(m, names, 128, "inherit_env")?
+    var sorted: [HostValue; ..128] = []
+    for j in 0..n {
+        let item = lua.table_get(m, names, HostValue.Integer(j as i64 + 1))?
+        let key = match lua.value_bytes(m, item) {
+            Ok(k) => k,
+            Err(_) => return Err(invalid("inherit_env expects variable names", &d.name)),
+        }
+        if !variable_name(key) { return Err(invalid("invalid inherit_env variable name", &d.name)) }
+        var index = sorted.len()
+        sorted.push(item)
+        for k in 0..index {
+            let other = lua.value_bytes(m, sorted[k])?
+            if str.eq(key, other) || sys.ENV_FOLD && str.eq_ignore_case(key, other) {
+                return Err(invalid("duplicate inherit_env variable name", key))
+            }
+        }
+        while index > 0 && str.less(key, lua.value_bytes(m, sorted[index - 1])?) {
+            sorted[index] = sorted[index - 1]
+            index -= 1
+        }
+        sorted[index] = item
+    }
+    for item in &sorted { push_arg(d, lua.value_bytes(m, item)?)? }
+    Ok(())
+}
+
+// Run after the other configuration sections have registered their
+// credentials. Launch also filters the live registry after later reloads.
+pub fn check_inheritance() -> Result<(), lua.Error> {
+    for i in 0..config.NBACKENDS {
+        let d = &NEXT[i]
+        if d.policy.inherit || d.env_start == d.argv.len() { continue }
+        var vars = str.split(&d.argv[d.env_start..d.argv.len()], 0)
+        while let Some(key) = vars.next() {
+            if key.len() == 0 || str.find(key, b'=').is_some() { break }
+            if config.protected_variable(key) { return Err(invalid("inherit_env includes a Rift credential", key)) }
+        }
+    }
+    Ok(())
+}
+
 fn read_command(m: &mut lua.VM, t: HostValue, d: &mut Spec, i: usize) -> Result<(), lua.Error> {
     let argv = lua.get_field(m, t, "command")?
     // push_arg copies each expansion after checking the shared 16 KiB limit.
@@ -247,16 +310,14 @@ fn read_command(m: &mut lua.VM, t: HostValue, d: &mut Spec, i: usize) -> Result<
         }
     }
     d.env_start = d.argv.len()
+    read_inheritance(m, t, d)?
     let vars = lua.get_field(m, t, "env")?
     if missing(vars) { return Ok(()) }
     let keys = sorted_keys(m, vars, 112, "env")?
     for key in &keys {
         let val = lua.table_get(m, vars, key)?
         let name = lua.value_bytes(m, key)?
-        if name.len() == 0 || name.len() > 255 || str.is_digit(name[0]) { return Err(invalid("invalid environment variable name", &d.name)) }
-        for c in name {
-            if !str.is_alnum(c) && c != b'_' { return Err(invalid("invalid environment variable name", &d.name)) }
-        }
+        if !variable_name(name) { return Err(invalid("invalid environment variable name", &d.name)) }
         entry.clear()
         entry.extend(name)
         entry.push(b'=')
@@ -335,6 +396,10 @@ fn check_remote_spec(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usiz
     if g.slots == 0 && NEXT[i].place.mobile && remote.policy.storage != Storage.Persistent {
         return Err(invalid("mobile named games need persistent storage", &remote.name))
     }
+    // Keep only the template reference and file lifetime for scoped
+    // inventory and removal warnings on the ingress proxy.
+    NEXT[i].recipe.name = remote.recipe.name
+    NEXT[i].policy.storage = remote.policy.storage
     Ok(())
 }
 
@@ -351,7 +416,6 @@ fn read_launch(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usize, g: 
     d.group = g
     d.policy.autostart = flag(m, t, "autostart", false)?
     d.policy.wake = flag(m, t, "start_on_connect", true)?
-    d.policy.inherit = flag(m, t, "inherit_env", true)?
     d.policy.idle_ms = count(m, t, "idle_timeout_ms", 0, 0, DAY)?
     d.policy.start_ms = count(m, t, "start_timeout_ms", 120000, 1, DAY)?
     d.policy.stop_ms = count(m, t, "stop_timeout_ms", 30000, 1, DAY)?
@@ -406,20 +470,54 @@ fn read_launch(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usize, g: 
     read_command(m, t, d, i)
 }
 
-fn add_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostValue, name: [u8; ..32]) -> Result<(), lua.Error> {
+// Reserve the group's port range independently of the current admission
+// ceiling. If several oversized ranges share the backend table, guarantee
+// all requested limits first and distribute the remaining ports evenly.
+fn group_layout(m: &mut lua.VM, groups: HostValue, keys: &[HostValue]) -> Result<[usize; MAX], lua.Error> {
+    var sizes: [usize; MAX] = [0; MAX]
+    if CONFIGURED { return Ok(sizes) }
+    var ports: [usize; MAX] = [0; MAX]
+    var room = MAX - config.NBACKENDS
+    for k in 0..keys.len() {
+        let t = lua.table_get(m, groups, keys[k])?
+        let name = checked_name(m, keys[k])?
+        var hosts: [HostRange; ..config.CLUSTER_MEMBERS] = []
+        let n = read_hosts(m, t, &name, &mut hosts)?
+        let scaling = lua.get_field(m, t, "scaling")?
+        let limit = if missing(scaling) { n } else { count(m, scaling, "max_instances", n, 1, n)? }
+        ports[k] = n
+        sizes[k] = limit.max(hosts.len())
+        if sizes[k] > room { return Err(invalid("group exceeds available backend slots", &name)) }
+        room -= sizes[k]
+    }
+    while room > 0 {
+        let before = room
+        for k in 0..keys.len() {
+            if room == 0 { break }
+            if sizes[k] < ports[k] { sizes[k] += 1; room -= 1 }
+        }
+        if room == before { break }
+    }
+    Ok(sizes)
+}
+
+fn add_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostValue, name: [u8; ..32], reserved: usize) -> Result<(), lua.Error> {
     var hosts: [HostRange; ..config.CLUSTER_MEMBERS] = []
     let slots = read_hosts(m, t, &name, &mut hosts)?
     var g = SOLO
     g.first = config.NBACKENDS
+    g.slots = reserved
+    g.limit = slots
     // A group keeps its contiguous range even if new static backends
     // have since been appended after the group's last member.
     for i in 0..config.NBACKENDS {
         if group_slot(i) && group_base(i) == i && config.equal(&config.BACKENDS[i].name, &name) {
             g.first = i
+            g.slots = LIVE[i].group.slots
             break
         }
     }
-    g.slots = slots
+    if g.slots == 0 || g.slots > slots || g.slots < hosts.len() { return Err(invalid("changing group port layout requires a restart", &name)) }
     let mode = value(m, t, "balance", "least_players")?
     g.fill = str.eq(&mode, "fill")
     if !g.fill && !str.eq(&mode, "least_players") { return Err(invalid("unknown balance policy", &name)) }
@@ -443,9 +541,9 @@ fn add_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostValue
         if !missing(lua.get_field(m, t, "instances")?) { return Err(invalid("cannot set both scaling and instances", &name)) }
         fields(m, scaling, "min_instances max_instances spare_instances capacity_per_instance target_occupancy_percent cooldown_ms queue_threshold")?
         g.scale = true
-        g.slots = count(m, scaling, "max_instances", slots, 1, slots)?
-        g.minimum = count(m, scaling, "min_instances", 1, 0, g.slots)?
-        g.spare = count(m, scaling, "spare_instances", 0, 0, g.slots)?
+        g.limit = count(m, scaling, "max_instances", slots, 1, slots)?
+        g.minimum = count(m, scaling, "min_instances", 1, 0, g.limit)?
+        g.spare = count(m, scaling, "spare_instances", 0, 0, g.limit)?
         g.capacity = number(lua.get_field(m, scaling, "capacity_per_instance")?, 1, 100000, "capacity_per_instance")?
         g.percent = count(m, scaling, "target_occupancy_percent", 80, 1, 100)?
         g.queue_threshold = count(m, scaling, "queue_threshold", 1, 1, config.CLUSTER_MEMBERS * players.MAX)?
@@ -454,7 +552,7 @@ fn add_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostValue
     } else {
         g.initial = count(m, t, "instances", 1, 0, slots)?
     }
-    if g.slots > MAX - g.first { return Err(invalid("group exceeds available backend slots", &name)) }
+    if g.limit > g.slots || g.slots > MAX - g.first { return Err(invalid("group exceeds available backend slots", &name)) }
     place_group(m, t, root, templates, &name, &hosts, g)
 }
 
@@ -465,14 +563,14 @@ fn same_policy(a: Policy, b: Policy) -> bool {
 }
 
 fn same_group(a: Group, b: Group) -> bool {
-    a.first == b.first && a.slots == b.slots && a.initial == b.initial && a.scale == b.scale &&
+    a.first == b.first && a.slots == b.slots && a.limit == b.limit && a.initial == b.initial && a.scale == b.scale &&
         a.minimum == b.minimum && a.spare == b.spare && a.capacity == b.capacity && a.percent == b.percent &&
         a.cooldown_ms == b.cooldown_ms && a.queue_threshold == b.queue_threshold && a.fill == b.fill && a.placement == b.placement
 }
 
-fn same(a: &Spec, b: &Spec) -> bool {
+fn same(a: &Spec, b: &Spec, include_group: bool = true) -> bool {
     a.reservation_mb == b.reservation_mb && same_place(&a.place, &b.place) && same_limits(&a.limits, &b.limits) &&
-        same_policy(a.policy, b.policy) && same_group(a.group, b.group) && a.env_start == b.env_start && a.recipe.eula == b.recipe.eula &&
+        same_policy(a.policy, b.policy) && (!include_group || same_group(a.group, b.group)) && a.env_start == b.env_start && a.recipe.eula == b.recipe.eula &&
         str.eq(&a.name, &b.name) && str.eq(&a.address, &b.address) && str.eq(&a.directory, &b.directory) && str.eq(&a.pattern, &b.pattern) &&
         str.eq(&a.argv, &b.argv) && str.eq(&a.stop, &b.stop) && str.eq(&a.recipe.name, &b.recipe.name) &&
         str.eq(&a.recipe.jar, &b.recipe.jar) && str.eq(&a.recipe.layers, &b.recipe.layers) &&
@@ -484,8 +582,13 @@ fn same(a: &Spec, b: &Spec) -> bool {
 // In particular no running game's directory is rewritten by a reload.
 fn compatible(i: usize, a: &Spec, b: &Spec) -> bool {
     if same(a, b) { return true }
-    if SERVERS[i].state == State.Starting || SERVERS[i].state == State.Stopping ||
-        SERVERS[i].removing || OWNER == i || COPYING[i] { return false }
+    if SERVERS[i].removing || OWNER == i || COPYING[i] { return false }
+    if SERVERS[i].state == State.Starting || SERVERS[i].state == State.Stopping {
+        // Scaling policy is read on the next decision. A ceiling change
+        // alone cannot alter an in-flight child launch or shutdown.
+        return a.group.scale && b.group.scale && a.group.first == b.group.first &&
+            a.group.slots == b.group.slots && same(a, b, false)
+    }
     if !str.eq(&a.name, &b.name) || !str.eq(&a.address, &b.address) || !str.eq(&a.directory, &b.directory) || !str.eq(&a.pattern, &b.pattern) ||
         !str.eq(&a.place.owner, &b.place.owner) || a.place.mobile != b.place.mobile || !same_limits(&a.limits, &b.limits) || a.reservation_mb != b.reservation_mb ||
         a.policy.storage != b.policy.storage || a.policy.keep_ms != b.policy.keep_ms ||
@@ -614,10 +717,12 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     let groups = lua.get_field(m, t, "service_groups")?
     if !missing(groups) {
         let keys = sorted_keys(m, groups, MAX, "service_groups")?
-        for key in &keys {
+        let sizes = group_layout(m, groups, &keys)?
+        for k in 0..keys.len() {
+            let key = keys[k]
             let item = lua.table_get(m, groups, key)?
             let name = checked_name(m, key)?
-            add_group(m, item, t, templates, name)?
+            add_group(m, item, t, templates, name, sizes[k])?
         }
     }
     check_state(m, t)?

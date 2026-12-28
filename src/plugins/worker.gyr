@@ -224,15 +224,29 @@ fn exchange_actor(i: usize) -> Option<[u8; ..128]> {
 
 async fn exchange(i: usize, feed: &file.File, capture: &mut file.File, boot: bool, payload: &[u8], incoming: &mut mem.Buffer<u8>, web_serial: u64) -> bool {
     let actor = match exchange_actor(i) { Some(name) => name, None => return fail(i, "invalid operator identity") }
+    let active = if !boot && i < MAX && tx(i).data[2] == ipc.CALL && tx(i).data[3] == ipc.SUGGEST as u8 { BOXES[i].active } else { 0 }
+    let serial = if active > 0 { REQUESTS[active - 1].serial } else { 0 }
     var first = true
+    var store_bytes = false
     loop {
         if !await send(i, feed) || (first && !await send_bytes(feed, payload)) ||
+            (store_bytes && !await send_bytes(feed, mem.values(incoming))) ||
             !await receive(i, capture, &mut RX[i]) { return fail(i, "worker pipe closed") }
         first = false
+        store_bytes = false
         var r = ipc.reader()
         let op = ipc.byte(&RX[i], &mut r)
         if op == ipc.FAIL { return fail(i, ipc.read(&RX[i], &mut r)) }
         if op == ipc.SERVICE {
+            if RX[i].end > 3 && RX[i].data[3] == ipc.STORE_CALL {
+                if !await store_call(i, &RX[i], capture, incoming) { return fail(i, "invalid private store request") }
+                store_bytes = mem.len(incoming) != 0
+                continue
+            }
+            if RX[i].end > 3 && RX[i].data[3] == ipc.MENU_DATA {
+                if !await accept_menu(i, capture, incoming) { return fail(i, "invalid menu data") }
+                continue
+            }
             if RX[i].end > 3 && RX[i].data[3] == ipc.SUBMIT_JOB {
                 if !await accept_job(i, capture, incoming) { return fail(i, "invalid job submission") }
                 continue
@@ -241,18 +255,41 @@ async fn exchange(i: usize, feed: &file.File, capture: &mut file.File, boot: boo
             continue
         }
         if boot {
-            if op != ipc.READY { return fail(i, "expected registration") }
+            if op != ipc.READY && op != ipc.READY_LISTS { return fail(i, "expected registration") }
+            mem.clear(incoming)
+            if op == ipc.READY_LISTS {
+                let size = ipc.read_number(&RX[i], &mut r) as usize
+                if r.bad || !await read_payload(capture, incoming, size, ipc.FIXED_LIMIT) { return fail(i, "invalid fixed suggestion lists") }
+            }
             let hooks = ipc.read_number(&RX[i], &mut r)
             if PUBLISHED[i] && hooks != WORKERS[i].hooks { return invalid(i, "component hook registration changed") }
             WORKERS[i].hooks = hooks
             if LIVE[i].http && !requested(i, ipc.HTTP) { return invalid(i, "http=true requires an explicit HTTP hook") }
             due(i, ipc.read_number(&RX[i], &mut r))
-            if !read_commands(i, &RX[i], &mut r) { return invalid(i, "invalid or duplicate command registration") }
+            if !read_commands(i, &RX[i], &mut r, mem.values(incoming), op == ipc.READY_LISTS) {
+                return invalid(i, "invalid or duplicate command registration")
+            }
         } else {
             if op != ipc.RESULT { return fail(i, "expected a hook result") }
             due(i, ipc.read_number(&RX[i], &mut r))
             if web_serial != 0 && r.at < RX[i].end && RX[i].data[r.at] == ipc.RESPONSE {
                 return await web_reply(i, capture, &mut r, incoming, web_serial)
+            }
+            if serial != 0 && r.at < RX[i].end && RX[i].data[r.at] == ipc.STREAMED_CHOICES {
+                r.at += 1
+                let size = ipc.read_number(&RX[i], &mut r) as usize
+                if !ipc.done(&RX[i], &r) || size == 0 || !await read_payload(capture, incoming, size, ipc.CHOICE_LIMIT) {
+                    return fail(i, "invalid suggestion reply")
+                }
+                // Drain the pipe even if the caller timed out. A reused
+                // mailbox slot belongs to a different invocation.
+                let k = active - 1
+                if REQUESTS[k].serial == serial && REQUESTS[k].state == Status.Active {
+                    if !swap_mail(k, incoming) { return fail(i, "cannot store suggestion reply") }
+                    REQUESTS[k].overflow = true
+                }
+                ANSWERS[i] = Decision { action: ipc.STREAMED_CHOICES, value: [] }
+                return true
             }
             if !decision(i, &mut r) { return fail(i, "invalid hook decision") }
         }
@@ -265,7 +302,9 @@ fn worker_limit(i: usize) -> u32 {
 }
 
 async fn call(i: usize, feed: &file.File, capture: &mut file.File, boot: bool, payload: &[u8] = "", web_serial: u64 = 0) -> bool {
-    let limit = (exchange_limit(i, boot) as u64).ms()
+    let ms = exchange_limit(i, boot)
+    begin_services(i, ms)
+    let limit = (ms as u64).ms()
     var incoming = mem.empty<u8>()
     let answer = await with_timeout(limit, exchange(i, feed, capture, boot, payload, &mut incoming, web_serial))
     let _ = mem.release(incoming)
@@ -273,6 +312,24 @@ async fn call(i: usize, feed: &file.File, capture: &mut file.File, boot: bool, p
         Ok(ok) => ok,
         Err(_) => { WORKERS[i].timed_out = true; fail(i, "worker deadline exceeded") }
     }
+}
+
+// The queue holds only the staged index. Snapshot the bytes before the
+// first suspension so a timed out reload cannot race the next candidate.
+async fn apply_settings(i: usize, feed: &file.File, capture: &mut file.File) -> bool {
+    let n = tx(i).data[3] as usize
+    if n != MAX && (n >= PLAN.len() || PLAN[n] != i) { return fail(i, "invalid staged configuration") }
+    var payload = mem.empty<u8>()
+    let value = if n == MAX { &LIVE[i].settings } else { &DESIRED[n].settings }
+    if mem.try_extend(&mut payload, value).is_err() {
+        let _ = mem.release(payload)
+        return fail(i, "unable to copy staged configuration")
+    }
+    ipc.start(tx(i), ipc.RELOAD)
+    ipc.number(tx(i), mem.len(&payload) as u32)
+    let ok = await call(i, feed, capture, false, mem.values(&payload))
+    let _ = mem.release(payload)
+    ok
 }
 
 fn transition(i: usize, state: State) {
@@ -316,9 +373,9 @@ fn boot(n: usize) {
     ipc.bytes(tx(n), if spec.luajit { "" } else { &CONTRACT })
     ipc.bytes(tx(n), str.trim(&RELEASE))
     ipc.bytes(tx(n), &spec.name)
-    ipc.bytes(tx(n), &spec.settings)
+    ipc.number(tx(n), spec.settings.len() as u32)
     ipc.bytes(tx(n), &spec.root)
-    ipc.bytes(tx(n), &spec.allow)
+    ipc.bytes(tx(n), &linked_imports(spec))
     ipc.bytes(tx(n), &spec.routes)
     ipc.number(tx(n), if background { runner_limit(i).max(budget(i, WORK)) } else { runner_limit(i) })
     if spec.luajit {
@@ -330,6 +387,7 @@ fn boot(n: usize) {
         ipc.bytes(tx(n), &spec.version)
         ipc.bytes(tx(n), &spec.entry)
     } else {
+        ipc.number(tx(n), spec.memory_mb)
         ipc.put(tx(n), if spec.unrestricted { 1 } else { 0 })
         ipc.put(tx(n), if spec.direct_data { 1 } else { 0 })
         ipc.bytes(tx(n), &spec.mounts)
@@ -360,7 +418,7 @@ async fn supervise(i: usize, child: &mut process.Child, feed: &file.File, captur
     if !reset_store(i) { return fail(i, "cannot read the private component store") }
     if !await bridge(i, feed) { return fail(i, "cannot start LuaJIT bridge") }
     boot(i)
-    if !await call(i, feed, capture, true) { return false }
+    if !await call(i, feed, capture, true, &LIVE[i].settings) { return false }
     if !await start_jobs(i) { return false }
     transition(i, State.Prepared)
     while !WORKERS[i].activate && !stopping(i) { await event.pending() }
@@ -397,7 +455,7 @@ async fn supervise(i: usize, child: &mut process.Child, feed: &file.File, captur
             copy(i, slot)
             let ok = match web_slot(slot) {
                 Some(j) => await web_call(i, j, serial, feed, capture),
-                None => await call(i, feed, capture, false),
+                None => if tx(i).data[2] == ipc.RELOAD { await apply_settings(i, feed, capture) } else { await call(i, feed, capture, false) },
             }
             config.CALLBACKS += 1
             config.COMPONENTS[i].callbacks += 1
@@ -425,7 +483,6 @@ async fn attempt(i: usize) -> bool {
     WORKERS[i].invalid = false
     WORKERS[i].timed_out = false
     if PUBLISHED[i] {
-        for k in 0..MAX_SUBS { if SUBS[k].owner == i { RENEW[k] = false } }
         if !unchanged(i) { return invalid(i, "component file changed, reload the configuration") }
     }
     if !directories(i) { return invalid(i, "invalid component data or config directory") }
@@ -436,6 +493,8 @@ async fn attempt(i: usize) -> bool {
     var child = process_
     var capture = read
     let ok = await supervise(i, &mut child, &feed, &mut capture)
+    discard_store(i)
+    forget_large_menu(i)
     WORKERS[i].screen = 0
     if WORKERS[i].state == State.Running { presentation.retire_owner(i + 1) }
     transition(i, State.Stopped)
@@ -463,6 +522,7 @@ async fn reap(i: usize, var child: process.Child, feed: file.File, var capture: 
         await timer.after(2.ms())
     }
     let _ = process.wait(child)
+    forget_permission_pages(i)
 }
 
 // Only an operator ticket can satisfy a waiting restart request. Automated

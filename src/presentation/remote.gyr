@@ -22,7 +22,7 @@ static var RETIRED_BEFORE: [[u64; OWNERS]; bus.PEERS] = [[0; OWNERS]; bus.PEERS]
 
 const TOKEN: usize = 17
 const HEADER: usize = TOKEN + 10
-const DRAW_LIMIT: usize = HEADER + 2 * 65535
+const DRAW_LIMIT: usize = HEADER + 2 + BODY_LIMIT + 65535
 struct Draw { slot: usize, session: u64, origin: Origin }
 static var DRAWS: [Draw; MAX_EVENTS] = [Draw { slot: 0, session: 0, origin: LOCAL_ORIGIN }; MAX_EVENTS]
 static var DRAW_HEAD: usize = 0
@@ -53,12 +53,12 @@ fn same_origin(a: &Origin, b: &Origin) -> bool {
 }
 
 fn screen_event(s: &Screen, menu: bool, data: &[u8], closing: bool = false) -> bool {
-    if s.origin.peer == bus.LOCAL { return enqueue(s.plugin, menu, data, closing) }
-    if data.len() > MAX_EVENT_BYTES || cluster.player_epoch(s.origin.peer) != s.origin.epoch { return false }
+    if s.info.origin.peer == bus.LOCAL { return enqueue(s.info.plugin, menu, data, closing) }
+    if data.len() > MAX_EVENT_BYTES || cluster.player_epoch(s.info.origin.peer) != s.info.origin.epoch { return false }
     var payload: [u8; >..] = []
     payload.push(if menu { 1 } else { 0 })
     payload.extend(data)
-    bus.send_action(s.origin.peer, "ui.event", &ticket(&s.origin), &payload)
+    bus.send_action(s.info.origin.peer, "ui.event", &ticket(&s.info.origin), &payload)
 }
 
 pub fn remote_event(peer: usize, key: &[u8], data: &[u8]) -> bool {
@@ -84,10 +84,9 @@ fn retire_remote(owner: usize) {
 
 fn close_remote(peer: usize, owner: usize) {
     if NSCREENS == 0 { return }
-    for i in 0..MAX_SCREENS {
-        let s = &SCREENS[i]
+    for slot in 0..players.limit() {
+        let s = &OPEN[slot]
         if s.owner == 0 || s.origin.peer != peer || owner < OWNERS && s.origin.owner != owner { continue }
-        let slot = s.owner - 1
         if !end_screen(slot, "") { discard_screen(slot, "") }
     }
 }
@@ -122,18 +121,26 @@ fn supported(protocol: i32, op: u8) -> bool {
 }
 
 fn send_draw(row: &bus.Online, owner: usize, op: u8, count: usize, data: &[u8], extra: &[u8], times: &[i32; 3]) -> bool {
-    if owner >= OWNERS || row.peer >= bus.PEERS || !supported(row.protocol, op) ||
-        data.len() > 65535 || extra.len() > 65535 { return false }
+    if owner >= OWNERS || row.peer >= bus.PEERS || !supported(row.protocol, op) || data.len() > BODY_LIMIT || extra.len() > BODY_LIMIT ||
+        data.len() + extra.len() > BODY_LIMIT + 65535 { return false }
+    let wide = data.len() > 65535
+    if wide && op != ipc.SHOW_MENU && op != 211 { return false }
+    if extra.len() > 65535 && op != ipc.PATCH_MENU && op != 218 { return false }
     var payload: [u8; >..] = []
     payload.extend(&ticket(&local_origin(owner)))
     payload.push(op)
-    payload.push(count as u8)
+    // Ordinary requests retain the two-byte length. Older peers reject
+    // the reserved flag instead of misinterpreting a larger definition.
+    payload.push(count as u8 | (if wide { 128 } else { 0 }))
     for t in times {
         if t < 0 || t > 60000 { return false }
         payload.push((t >> 8) as u8)
         payload.push(t as u8)
     }
-    bus.put_string(&mut payload, data)
+    if wide {
+        be32(&mut payload, data.len() as u32)
+        payload.extend(data)
+    } else { bus.put_string(&mut payload, data) }
     payload.extend(extra)
     if !cluster.action_at(row.index, "player.ui", &payload) { return false }
     if op == 211 || op == 212 || op == ipc.SHOW_MENU || op == ipc.SHOW_DIALOG {
@@ -143,15 +150,35 @@ fn send_draw(row: &bus.Online, owner: usize, op: u8, count: usize, data: &[u8], 
 }
 
 pub fn remote_component(row: &bus.Online, owner: usize, op: u8, data: &[u8], extra: &[u8], times: &[i32; 3]) -> bool {
-    owner > 0 && op < 210 && send_draw(row, owner, op, 0, data, extra, times)
+    if owner == 0 || op >= 210 { return false }
+    let remote = match cluster.remote(row.index) { Some(p) => p, None => return false }
+    let lang = cluster.details(&remote).language
+    var a: [u8; >..] = []
+    var b: [u8; >..] = []
+    if op == ipc.SHOW_MENU || op == ipc.SHOW_DIALOG {
+        return export_document(data, &lang, &mut a) && send_draw(row, owner, op, 0, &a, extra, times)
+    }
+    if op == ipc.PATCH_MENU || op == ipc.BOSS_BAR {
+        return export_document(extra, &lang, &mut b) && send_draw(row, owner, op, 0, data, &b, times)
+    }
+    if op == ipc.TAB_LIST || op == ipc.TITLE || op == ipc.ACTION_BAR {
+        return export_text(data, &lang, &mut a) && export_text(extra, &lang, &mut b) &&
+            send_draw(row, owner, op, 0, &a, &b, times)
+    }
+    send_draw(row, owner, op, 0, data, extra, times)
 }
 
 fn remote_lua(m: &mut lua.VM, row: &bus.Online, op: u32, count: usize, second: HostValue, third: HostValue) -> Result<bool, lua.Error> {
     if op < 210 || op > 218 || count > 3 { return Ok(false) }
     var a: [u8; >..] = []
     var b: [u8; >..] = []
-    if !record_json(m, second, &mut a, 65535)? || !record_json(m, third, &mut b, 65535)? { return Ok(false) }
-    Ok(send_draw(row, 0, op as u8, count, &a, &b, &[0; 3]))
+    if !record_json(m, second, &mut a, BODY_LIMIT)? || !record_json(m, third, &mut b, BODY_LIMIT)? { return Ok(false) }
+    let remote = match cluster.remote(row.index) { Some(p) => p, None => return Ok(false) }
+    let lang = cluster.details(&remote).language
+    var first: [u8; >..] = []
+    var last: [u8; >..] = []
+    Ok(export_document(&a, &lang, &mut first) && export_document(&b, &lang, &mut last) &&
+        send_draw(row, 0, op as u8, count, &first, &last, &[0; 3]))
 }
 
 // A network callback cannot enter the interpreter. Transfer an owned copy
@@ -166,9 +193,13 @@ pub fn accept_draw(peer: usize, slot: usize, body: &[u8]) -> bool {
     if OWNER == 0 || DRAW_COUNT == MAX_EVENTS || body.len() < HEADER || body.len() > DRAW_LIMIT { return false }
     let o = match read_origin(peer, &body[0..TOKEN]) { Some(o) => o, None => return false }
     let op = body[TOKEN]
+    let wide = body[TOKEN + 1] & 128 != 0
     if !supported(players.SLOTS[slot].protocol, op) || (o.owner == 0) != (op >= 210) ||
-        RETIRED_BEFORE[peer][o.owner] > o.generation || body[TOKEN + 1] > 3 ||
-        bytes.get_u16be(body, TOKEN + 8) as usize > body.len() - HEADER { return false }
+        RETIRED_BEFORE[peer][o.owner] > o.generation || body[TOKEN + 1] & 127 > 3 ||
+        wide && (body.len() < HEADER + 2 || op != 211 && op != ipc.SHOW_MENU) { return false }
+    let (a, b) = draw_parts(body)
+    if b > body.len() || b - a > BODY_LIMIT || body.len() - b > BODY_LIMIT ||
+        body.len() - b > 65535 && op != 218 && op != ipc.PATCH_MENU { return false }
     let at = (DRAW_HEAD + DRAW_COUNT) % MAX_EVENTS
     var rows = take_draws()
     while mem.count(&rows) <= at {
@@ -193,16 +224,21 @@ fn decode_value(m: &mut lua.VM, raw: &[u8]) -> Option<HostValue> {
     match as_lua(m, root, 0) { Ok(value) => Some(value), Err(_) => None }
 }
 
+fn draw_parts(body: &[u8]) -> (usize, usize) {
+    if body[TOKEN + 1] & 128 == 0 { return (HEADER, HEADER + bytes.get_u16be(body, TOKEN + 8) as usize) }
+    (HEADER + 2, HEADER + 2 + bytes.get_u32be(body, TOKEN + 8) as usize)
+}
+
 fn draw_remote(m: &mut lua.VM, task: &Draw, body: &[u8]) -> bool {
     let slot = task.slot
     let op = body[TOKEN]
-    let end = HEADER + bytes.get_u16be(body, TOKEN + 8) as usize
-    let data = &body[HEADER..end]
+    let (start, end) = draw_parts(body)
+    let data = &body[start..end]
     let extra = &body[end..body.len()]
-    let own = owns_screen(slot) && same_origin(&SCREENS[OPEN[slot] - 1].origin, &task.origin)
+    let own = owns_screen(slot) && same_origin(&OPEN[slot].origin, &task.origin)
     let ok = match op {
-        ipc.SHOW_MENU => menu(m, slot, data),
-        ipc.SHOW_DIALOG => dialog(m, slot, data),
+        ipc.SHOW_MENU => from_json(m, slot, data, true, task.origin),
+        ipc.SHOW_DIALOG => from_json(m, slot, data, false, task.origin),
         ipc.PATCH_MENU => own && update_menu(m, slot, data, extra),
         ipc.BOSS_BAR => boss_bar(m, slot, data, extra),
         ipc.ACTION_BAR => action_bar(slot, data),
@@ -220,13 +256,8 @@ fn draw_remote(m: &mut lua.VM, task: &Draw, body: &[u8]) -> bool {
         _ => {
             let second = match decode_value(m, data) { Some(v) => v, None => return false }
             let third = match decode_value(m, extra) { Some(v) => v, None => return false }
-            lua_draw(m, slot, op as u32, body[TOKEN + 1] as usize, second, third, own).unwrap_or(false)
+            lua_draw(m, slot, op as u32, (body[TOKEN + 1] & 127) as usize, second, third, own, task.origin).unwrap_or(false)
         }
-    }
-    if ok && (op == 211 || op == 212 || op == ipc.SHOW_MENU || op == ipc.SHOW_DIALOG) {
-        let s = &mut SCREENS[OPEN[slot] - 1]
-        s.plugin = config.NONE
-        s.origin = task.origin
     }
     ok
 }

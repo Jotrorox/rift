@@ -35,16 +35,25 @@ import org.bukkit.plugin.Plugin;
 final class RiftPermissible extends PermissibleBase {
     private final Player player;
     private final RiftPermissions permissions;
+    private final PermissibleBase previous;
     private final List<PermissionAttachment> attachments = new CopyOnWriteArrayList<>();
     private volatile Map<String, AttachedValue> attached = Map.of();
 
     private record AttachedValue(boolean value, PermissionAttachment attachment) {}
 
     RiftPermissible(Player player, RiftPermissions permissions) {
+        this(player, permissions, null);
+    }
+
+    RiftPermissible(Player player, RiftPermissions permissions, PermissibleBase previous) {
         super(player);
         this.player = player;
         this.permissions = permissions;
+        this.previous = previous;
     }
+
+    boolean belongsTo(RiftPermissions client) { return permissions == client; }
+    PermissibleBase previous() { return previous; }
 
     private static String normalize(String name) {
         return name.toLowerCase(Locale.ROOT);

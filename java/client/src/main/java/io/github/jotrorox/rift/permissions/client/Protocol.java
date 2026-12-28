@@ -121,7 +121,8 @@ public final class Protocol {
             int groups, int groupNodes, int userNodes, int parents, int contexts, int tracks, int compiledEntries,
             int batch) {
         /** The proxy's defaults, used for absent fields. */
-        public static final Limits DEFAULT = new Limits(1024, 256, 512, 16, 32, 64, 4096, 16);
+        public static final Limits DEFAULT =
+                new Limits(65_536, 65_536, 65_536, 65_536, 256, 4096, Compiler.MAX_ENTRIES, 16);
     }
 
     /**
@@ -242,6 +243,11 @@ public final class Protocol {
     /** Forward one command line without the leading /perms. */
     public record CommandRequest(UUID actor, String line) {
         public CommandRequest { Objects.requireNonNull(line, "line"); }
+    }
+
+    /** Forward the backend's arguments without the command name and request a formatted reply. */
+    public record CommandArgsRequest(UUID actor, List<String> args) {
+        public CommandArgsRequest { args = List.copyOf(args); }
     }
 
     /**

@@ -188,9 +188,12 @@ and reports that the directory lives in memory.
 
 A listener port of `0` requests an available port. Rift prints its bound
 address. Backend ports must be nonzero. IPv6 literals need brackets,
-for example `[::1]:25566`. Backend DNS names resolve at configuration load
-and reload. Rift tries up to 16 addresses in resolver order within the
-connection deadline.
+for example `[::1]:25566`. Rift resolves ordinary backend DNS names on each new
+connection or health probe. An unused hostname can be offline at startup.
+Rift tries up to 16 addresses in resolver order within the connection
+deadline and rejects addresses that would loop back to its listeners.
+Delegated game endpoints are checked and pinned when loading the cluster
+configuration so the owner can verify the route.
 
 ## Check a deployment
 
@@ -273,6 +276,10 @@ backend and optional hostname rules.
   'creative.localhost=127.0.0.1:25567' '*.games.localhost=127.0.0.1:25568' \
   --metrics 127.0.0.1:9090 --max-connections 256 --translation auto
 ```
+
+To accept only named hosts, omit the default backend. For example,
+`./rift 127.0.0.1:25565 play.localhost=127.0.0.1:25566` rejects logins
+for every other hostname.
 
 Direct routing uses offline identities and answers multiplayer menu pings
 locally. Add `--backend-status` to forward those pings to the selected backend.

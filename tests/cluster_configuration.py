@@ -7,12 +7,14 @@ import secrets
 import shutil
 import socket
 import subprocess
+import threading
+import time
 from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
 
 from bus_gyr import HOST, binary_argument, network
-from cluster_gyr import active_claims, eventually, ready
+from cluster_gyr import active_claims, eventually, queues_ready, ready
 from cluster_membership import config as local_source
 from cluster_membership import crash, marker, wait_value
 from proxy import Backend, Player
@@ -103,6 +105,14 @@ async def effective(nodes, maximum, timeout, grace):
     return states
 
 
+async def queue_layout(nodes, limit):
+    states = await eventually(lambda: [n.command("cluster") for n in nodes], lambda states: all(
+        s["state"]["ready"] and s["queues"]["ready"] and s["queue_index"] > 0 and
+        not s["queue_pending"] and s["max_waiting"] == limit for s in states))
+    assert len({s["queue_index"] for s in states}) == 1
+    return states[0]["queue_index"]
+
+
 async def readiness(node, reason):
     status = await eventually(lambda: node.command("status"), lambda s: s["admission"] == reason)
     expected = reason == "open"
@@ -112,6 +122,191 @@ async def readiness(node, reason):
         response = client.getresponse()
         assert response.status == (200 if expected else 503)
         assert json.loads(response.read()) == {"ready": expected}
+
+
+async def live_queue_edits(nodes):
+    with closing(Backend("lobby")) as lobby, closing(Backend("games")) as games:
+        rooms = f'lobby = "{HOST}:{lobby.port}", games = "{HOST}:{games.port}"'
+        original = source(nodes, 123).replace(f'lobby = "{HOST}:25566"', rooms)
+        original = original.replace("configuration = true,", "configuration = true, queues = true,")
+        original = original.replace("return {", "return { fallback = false, queue = {capacity = {games = 1}, max_waiting = 2},", 1)
+        start(nodes, original)
+        leader = await queues_ready(nodes)
+        writer, stale = (n for n in nodes if n is not leader)
+        initial = await queue_layout(nodes, 2)
+        mismatch = original.replace("games = 1", "games = rift.peer == 'alpha' and 2 or 1")
+        assert "queue" in str(edit(writer, mismatch, 400))
+        assert await queue_layout(nodes, 2) == initial
+        with closing(Player(leader.game, "Holder", 767)) as holder, closing(Player(writer.game, "First", 767)) as first, \
+                closing(Player(leader.game, "Second", 767)) as second:
+            holder.command("server games")
+            holder.moved()
+            first.command("queue games")
+            assert b"position 1" in first.message()
+            await queues_ready(nodes, 1, 1)
+            second.command("queue games")
+            assert b"position 2" in second.message()
+            await queues_ready(nodes, 1, 2)
+
+            # The line is exactly full. Cancelling and immediately joining
+            # again in the same TCP write must forfeit the old position.
+            def position(player):
+                player.command("queue")
+                return player.message()
+
+            for head, next_up in ((first, second), (second, first)):
+                head.client.send_batch([(head.ids["command"], head.command_body(cmd))
+                                        for cmd in ("queue leave", "queue games")])
+                assert b"left the queue" in head.message()
+                assert b"position 2" in head.message()
+                await eventually(lambda: position(next_up), lambda text: b"position 1" in text)
+                await eventually(lambda: position(head), lambda text: b"position 2" in text)
+                await queues_ready(nodes, 1, 2)
+
+            # A limit below the current queue size stops new tickets. It
+            # never evicts either waiter, even across a compacted replay.
+            stale.stop()
+            live = [leader, writer]
+            for n in live:
+                await eventually(lambda n=n: n.command("cluster"), lambda s: s["state"]["ready"] and
+                                 not next(p for p in s["peers"] if p["name"] == stale.name)["connected"])
+            await queues_ready(live, 1, 2)
+            edited = original.replace(rooms, f'spare = "{HOST}:25579", ' + ", ".join(reversed(rooms.split(", "))))
+            edited = edited.replace("max_waiting = 2", "max_waiting = 1")
+            assert edit(writer, edited)["applied"]
+            await applied(live, edited, 123)
+            index = await queue_layout(live, 1)
+            with closing(Player(writer.game, "TooLate", 767)) as extra:
+                assert extra.kicked is None
+                extra.command("queue games")
+                assert b"full" in extra.message()
+            await queues_ready(live, 1, 2)
+            for i in range(72):
+                marker(writer, f"queue-{i}")
+                if i % 8 == 7:
+                    await wait_value(live, f"queue-{i}")
+            await eventually(lambda: writer.metrics(), lambda m: m["rift_cluster_raft_compacted"] >= index)
+            stale.start(original)
+            await applied(nodes, edited, 123)
+            await queues_ready(nodes, 1, 2)
+            second.command("queue")
+            assert b"position 2" in second.message()
+
+            expanded = edited.replace("games = 1", "games = 2")
+            assert edit(stale, expanded)["applied"]
+            await applied(nodes, expanded, 123)
+            first.moved()
+            assert first.where() == holder.where() == "games"
+            await queues_ready(nodes, 2, 1)
+
+            # Removing a live destination cancels its line. Re-adding
+            # that name must still count both of its existing players.
+            removed = expanded.replace(f'games = "{HOST}:{games.port}", ', "").replace("games = 2", "")
+            assert edit(writer, removed)["applied"]
+            await applied(nodes, removed, 123)
+            notice = second.message()
+            assert b"expired" in notice or b"could not accept" in notice
+            await queues_ready(nodes)
+            holder.echo(b"retired backend")
+            first.echo(b"also connected")
+            assert edit(writer, expanded)["applied"]
+            await applied(nodes, expanded, 123)
+            await queues_ready(nodes, 2, 0)
+            second.command("server games")
+            assert b"full" in second.message()
+            second.command("queue games")
+            assert b"position 1" in second.message()
+            await queues_ready(nodes, 2, 1)
+            first.close()
+            second.moved()
+            assert second.where() == "games"
+        await queues_ready(nodes)
+        print("ok: admissions, ranked tickets and retired names survive shared queue edits and compaction")
+
+
+async def overlapping_moves(nodes):
+    """A pending login for another destination does not consume a ticket or gain priority."""
+    started, release = threading.Event(), threading.Event()
+
+    class Delayed(Backend):
+        def session(self, sock):
+            started.set()
+            release.wait(15)
+            super().session(sock)
+
+    with closing(Backend("lobby")) as lobby, closing(Backend("games")) as games, closing(Delayed("other")) as other:
+        other.refuse = "Try later"
+        rooms = f'lobby = "{HOST}:{lobby.port}", games = "{HOST}:{games.port}", other = "{HOST}:{other.port}"'
+        cfg = source(nodes, 123).replace(f'lobby = "{HOST}:25566"', rooms)
+        cfg = cfg.replace("configuration = true,", "configuration = true, queues = true,")
+        cfg = cfg.replace("limits = {", "limits = {connect_timeout_ms = 20000,")
+        cfg = cfg.replace("return {", "return { fallback = false, queue = {capacity = {other = 1, games = 1}, max_waiting = 3},", 1)
+        start(nodes, cfg)
+        leader = await queues_ready(nodes)
+        writer, waiting = (n for n in nodes if n is not leader)
+        initial = await queue_layout(nodes, 3)
+        with closing(Player(leader.game, "Holder", 767)) as holder, closing(Player(writer.game, "First", 767)) as first, \
+                closing(Player(waiting.game, "Second", 767)) as second:
+            holder.command("server games")
+            holder.moved()
+            first.command("queue games")
+            assert b"position 1" in first.message()
+            await queues_ready(nodes, 1, 1)
+            second.command("server other")
+            try:
+                assert started.wait(4)
+                second.command("queue games")
+                assert b"position 2" in second.message()
+                await queues_ready(nodes, 2, 2)
+                # Exercise the in-flight reservation across a live layout
+                # change. Only reservations for games can hold its head.
+                edited = cfg.replace("max_waiting = 3", "max_waiting = 4")
+                assert edit(writer, edited)["applied"]
+                await applied(nodes, edited, 123)
+                assert await queue_layout(nodes, 4) > initial
+                for rank, player in enumerate((first, second), 1):
+                    player.command("queue")
+                    assert f"position {rank}".encode() in player.message()
+            finally:
+                release.set()
+            assert b"Try later" in second.message()
+            await queues_ready(nodes, 1, 2)
+            holder.close()
+            first.moved()
+            assert first.where() == "games"
+            first.close()
+            second.moved()
+            assert second.where() == "games"
+
+            # Removing the capacity while a queued login is outstanding
+            # also closes the replicated line. Releasing that reservation
+            # must not recreate a ticket that the player cannot cancel.
+            started.clear()
+            release.clear()
+            second.command("queue other")
+            assert b"position 1" in second.message()
+            try:
+                assert started.wait(4)
+                await queues_ready(nodes, 2, 1)
+                unlimited = edited.replace("other = 1, games = 1", "games = 1")
+                assert edit(writer, unlimited)["applied"]
+                await applied(nodes, unlimited, 123)
+                notice = second.message()
+                assert b"expired" in notice or b"could not accept" in notice
+                second.command("queue")
+                assert b"Use /queue" in second.message()
+            finally:
+                release.set()
+            other.refuse = None
+            assert edit(writer, edited)["applied"]
+            await applied(nodes, edited, 123)
+            await queues_ready(nodes, 1, 0)
+            with closing(Player(writer.game, "Next", 767)) as next_player:
+                next_player.command("server other")
+                next_player.moved()
+                assert next_player.where() == "other"
+        await queues_ready(nodes)
+        print("ok: pending logins preserve shared arrival order and release withdrawn tickets across live changes")
 
 
 async def network_limits(nodes):
@@ -129,21 +324,44 @@ async def network_limits(nodes):
         marker(writer, "unchanged")
         await wait_value(nodes, "unchanged")
         anchors = [(n.root / f"state-{n.name}" / "raft.limits").read_bytes() for n in nodes]
+        layouts = [(n.root / f"state-{n.name}" / "raft.queues").read_bytes() for n in nodes]
 
         # These values stay shared even though they no longer distinguish
         # peer connections. A change to the claims schema is still invalid.
         bad = original.replace("max_players = 2,", 'max_players = rift.peer == "alpha" and 3 or 2,')
         assert "cluster" in str(edit(writer, bad, 400))
         edit(writer, original.replace("claims = true, max_players = 2,", "claims = false,"), 400)
-        # A zero-capacity backend still occupies a numeric queue slot.
-        # Retaining its name in a retired slot would mask the removal.
-        edit(writer, original.replace(entries[0], ""), 400)
-        # A reload can preserve in-memory slots even when a fresh
-        # process would enumerate the backend table in a different order.
-        edit(writer, original.replace(spares, "".join(reversed(entries))), 400)
+        # A retired local slot can disappear on restart. The committed
+        # dictionary is independent of every peer's in-memory slot order.
+        initial = await queue_layout(nodes, 1024)
+        removed = original.replace(entries[0], "")
+        assert edit(writer, removed)["applied"]
+        await applied(nodes, removed, 123)
+        assert await queue_layout(nodes, 1024) > initial
+        reordered = original.replace(spares, "".join(reversed(entries)))
+        assert edit(leader, reordered)["applied"]
+        await applied(nodes, reordered, 123)
+        readded = await queue_layout(nodes, 1024)
+        stale.stop()
+        stale.start(reordered)
+        await applied(nodes, reordered, 123)
+        assert edit(writer, original)["applied"]
         await applied(nodes, original, 123)
+        assert await queue_layout(nodes, 1024) == readded
         with closing(Player(leader.game, "First", 767)) as first, closing(Player(writer.game, "Second", 767)) as second:
             await active_claims(nodes, 2)
+            # Both players arrived before the backend had a queue limit.
+            # Lowering the cap must count those existing seats immediately.
+            capped = original.replace("max_players = 2,", "max_players = 4,").replace(
+                "return {", "return { fallback = false, queue = {capacity = {lobby = 1}, max_waiting = 7},", 1)
+            assert edit(writer, capped)["applied"]
+            await applied(nodes, capped, 123)
+            assert await queue_layout(nodes, 7) > readded
+            with closing(Player(stale.game, "Excess", 767)) as denied:
+                assert denied.kicked and b"full" in denied.kicked
+            await active_claims(nodes, 2)
+            first.echo(b"old unmetered session")
+            second.echo(b"still registered")
             lower = original.replace("max_players = 2,", "max_players = 1,")
             assert edit(writer, lower)["applied"]
             await applied(nodes, lower, 123)
@@ -225,6 +443,7 @@ async def network_limits(nodes):
                 await active_claims(nodes, 0)
         await wait_value(nodes, "unchanged")
         assert anchors == [(n.root / f"state-{n.name}" / "raft.limits").read_bytes() for n in nodes]
+        assert layouts == [(n.root / f"state-{n.name}" / "raft.queues").read_bytes() for n in nodes]
         print("ok: live network limits, protected old leases, snapshot catch-up and rolling restarts")
 
         # Portable recovery has a fresh policy and no live owner epochs.
@@ -309,8 +528,15 @@ async def independent_limits(nodes):
         for keep in (False, True):
             source = candidate(node, False, 1).replace("max_players = 1,", "claims = true," if keep else "")
             node.config.write_text(source)
-            result = await asyncio.to_thread(subprocess.run, [node.binary, "check", "--strict", node.config],
-                                             env=node.env, cwd=node.root, check=False, capture_output=True, timeout=10)
+            # Voters agree on limits before the restarted peers have redialed
+            # every link, which a strict check rightly reports.
+            end = time.monotonic() + 15
+            while True:
+                result = await asyncio.to_thread(subprocess.run, [node.binary, "check", "--strict", node.config],
+                                                 env=node.env, cwd=node.root, check=False, capture_output=True, timeout=10)
+                if not keep or b"is unreachable" not in result.stderr or time.monotonic() >= end:
+                    break
+                await asyncio.sleep(0.2)
             if keep:
                 assert result.returncode == 0, (result.stdout, result.stderr)
             else:
@@ -324,15 +550,41 @@ async def independent_limits(nodes):
             n.command("reload")
         await effective(nodes, 2, 6000, 200)
         await wait_value(nodes, "separate")
+        before = await queue_layout(nodes, 1024)
+        # A restart with one changed file is a proposal. A quorum alone
+        # cannot switch the policy while another voter still disagrees.
+        def reduced(n):
+            return candidate(n, False, 2).replace("lobby = 4", "lobby = 1").replace(
+                "queue = {", "queue = {max_waiting = 3, ")
+
         node.stop()
-        good = candidate(node, False, 2)
-        # A changed queue capacity or numeric backend map must still be
-        # refused before any stored entry is applied.
-        for wrong in (good.replace("lobby = 4", "lobby = 3"), good.replace("lobby", "other")):
-            node.check(wrong, True)
+        node.start(reduced(node))
+        await active_claims(nodes, 0)
+        assert node.command("cluster")["queue_pending"]
+        assert node.command("cluster")["queue_index"] == before
+        with closing(Player(node.game, "First", 767)) as first, closing(Player(nodes[1].game, "Next", 767)) as second:
+            assert not first.kicked and not second.kicked
+        await active_claims(nodes, 0)
+        for n in nodes[1:]:
+            n.config.write_text(reduced(n))
+            n.command("reload")
+        assert await queue_layout(nodes, 3) > before
+        with closing(Player(nodes[1].game, "First", 767)) as first, closing(Player(node.game, "Next", 767)) as second:
+            assert not first.kicked and second.kicked and b"full" in second.kicked
+        await active_claims(nodes, 0)
+        node.stop()
+        good = reduced(node)
+        queue_anchor = node.root / f"state-{node.name}" / "raft.queues"
+        initial = queue_anchor.read_bytes()
+        try:
+            queue_anchor.write_bytes(initial[:-1])
+            node.check(good, False)
+            queue_anchor.write_bytes(initial[:-1] + bytes([initial[-1] ^ 1]))
             result = await asyncio.to_thread(subprocess.run, [node.binary, "--config", node.config], env=node.env,
                                              cwd=node.root, check=False, capture_output=True, timeout=10)
             assert result.returncode != 0 and b"cannot start state storage" in result.stderr, result.stderr
+        finally:
+            queue_anchor.write_bytes(initial)
         # A truncated anchor is malformed. A valid but altered one must
         # fail the original Raft identity check before any log replay.
         anchor = node.root / f"state-{node.name}" / "raft.limits"
@@ -367,6 +619,10 @@ async def run(nodes):
     first = source(nodes, 321)
     assert edit(left, first)["applied"]
     await applied(nodes, first, 321)
+    for observer in nodes:
+        expected = {f'rift_cluster_config_{key}{{peer="{peer.name}"}}': value for peer in nodes
+                    for key, value in (("in_sync", 1), ("shared_mismatch", 0), ("reload_failed", 0))}
+        await eventually(observer.metrics, lambda m: expected.items() <= m.items())
     edit(leader, original, 412, revision=fingerprint(original))
     for n in nodes:
         assert n.command("history")["revisions"][0]["revision"] == fingerprint(original)
@@ -532,7 +788,8 @@ return {
 
 if __name__ == "__main__":
     binary = binary_argument()
-    for case in (run, partial_mesh, component_catchup, network_limits, initial_limits, independent_limits):
+    for case in (run, partial_mesh, component_catchup, network_limits, live_queue_edits, overlapping_moves,
+                 initial_limits, independent_limits):
         with network(binary, ["alpha", "bravo", "charlie"]) as proxies:
             try:
                 asyncio.run(case(proxies))

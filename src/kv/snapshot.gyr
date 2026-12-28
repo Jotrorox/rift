@@ -1,0 +1,71 @@
+// The high bit of the former length marks a sequence of content-addressed
+// 1 MiB blocks. Keep small images inline and keep old snapshots readable.
+// The marker travels with each section, including portable backups.
+use bytes
+use cluster
+use mem
+
+const CHUNK: usize = 1024 * 1024
+const REF: usize = 36
+const BLOCKS: u32 = 0x80000000
+
+// A published image owns its descriptors until the next successful
+// change. This avoids rereading and hashing the same blocks at every
+// integrity check, even for stores whose quota is close to 1 GiB.
+pub fn snapshot_image(out: &mut [u8; >..], s: &mut Image, wide: bool = false) {
+    if mem.len(&s.pages) == 0 { seal(s) }
+    snapshot_pages(out, mem.values(&s.data), &mut s.pages, wide)
+}
+
+pub fn snapshot_pages(out: &mut [u8; >..], raw: &[u8], pages: &mut mem.Buffer<u8>, wide: bool = false) {
+    // Compact private frames are emitted by the caller. All remaining
+    // private images need the extended archive version, even if a single
+    // 4,097-byte value is the only reason they need the new format.
+    let paged = (wide || raw.len() > 65537) && cluster.external_payloads()
+    var length: [u8; 4] = [0; 4]
+    if wide { out.extend(&length) }
+    bytes.set_u32be(&mut length, 0, (if paged { BLOCKS } else { 0 }) | raw.len() as u32)
+    out.extend(&length)
+    if !paged { out.extend(raw); return }
+    let start = out.len()
+    let count = (raw.len() + CHUNK - 1) / CHUNK
+    var cached = mem.len(pages) / REF
+    if cached != 0 {
+        // An initializer may have appended to an unfinished final block.
+        let old = mem.values(pages)
+        let size = bytes.get_u32be(old, (cached - 1) * REF) as usize
+        if size < CHUNK && raw.len() != (cached - 1) * CHUNK + size { cached -= 1 }
+        let prefix = &old[0..cached * REF]
+        if !cluster.reuse_payload_blocks(prefix) { return }
+        out.extend(prefix)
+    }
+    if cached == count { return }
+    for i in cached..count {
+        if !cluster.store_payload_block(&raw[i * CHUNK..((i + 1) * CHUNK).min(raw.len())], out) { return }
+    }
+    mem.clear(pages)
+    let _ = append_owned(pages, &out[start..out.len()])
+}
+
+fn read_chunk(reference: &[u8], n: usize, out: &mut mem.Buffer<u8>) -> bool {
+    var part: [u8; >..] = []
+    bytes.get_u32be(reference, 0) as usize == n && cluster.read_payload_block(reference, &mut part) &&
+        part.len() == n && append_owned(out, &part)
+}
+
+pub fn restore(r: &mut bytes.Reader, out: &mut mem.Buffer<u8>, wide: bool = false) -> Result<(), bytes.Error> {
+    if wide && r.read_u32be()? != 0 { return Err(bytes.Error.Length) }
+    let length = r.read_u32be()?
+    let n = (length & ~BLOCKS) as usize
+    if n > MAX_IMAGE { return Err(bytes.Error.Length) }
+    mem.clear(out)
+    if length & BLOCKS == 0 {
+        if !append_owned(out, r.read_bytes(n)?) { return Err(bytes.Error.Length) }
+    } else {
+        if !cluster.external_payloads() || n < 8 || (!wide && n <= 65537) { return Err(bytes.Error.Tag) }
+        for i in 0..(n + CHUNK - 1) / CHUNK {
+            if !read_chunk(r.read_bytes(REF)?, CHUNK.min(n - i * CHUNK), out) { return Err(bytes.Error.Tag) }
+        }
+    }
+    Ok(())
+}

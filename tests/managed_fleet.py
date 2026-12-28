@@ -172,7 +172,7 @@ def launch(node, host, name):
     online(node, "running", name)
 
 
-def cluster_setup(nodes, first, lobby, *, backups=False, slow_stop=False, keep=False):
+def cluster_setup(nodes, first, lobby, *, backups=False, slow_stop=False, keep=False, local_env=False):
     cfg = configs(nodes, first, lobby, shared=True,
                   budgets={"bravo": "max_instances=2,memory_mb=2048", "charlie": "max_instances=2,memory_mb=2048"})
     for n in nodes:
@@ -183,6 +183,9 @@ def cluster_setup(nodes, first, lobby, *, backups=False, slow_stop=False, keep=F
             cfg[n] = cfg[n].replace("template='game',", "template='game',keep_running=true,keep_timeout_ms=30000,")
         if backups or keep:
             cfg[n] = high_slots(cfg[n])
+        if local_env:
+            n.env["LOBBY_REGION"] = n.name
+            cfg[n] = cfg[n].replace(command(), "inherit_env={'PATH','SystemRoot','LOBBY_REGION'}," + command("inherit-owner"))
         if slow_stop:
             cfg[n] = cfg[n].replace(command(), command("stubborn").replace("stop_timeout_ms=400", "stop_timeout_ms=1900"))
         n.start(cfg[n])
@@ -191,9 +194,23 @@ def cluster_setup(nodes, first, lobby, *, backups=False, slow_stop=False, keep=F
     return {n: cfg[n].replace("bootstrap=true,", "") for n in nodes}
 
 
+def stamp(path, mode, nanoseconds):
+    if os.name == "posix":
+        path.chmod(mode)
+    os.utime(path, ns=(nanoseconds, nanoseconds))
+    return path.stat().st_mtime_ns
+
+
+def verify_stamp(path, mode, modified):
+    info = path.stat()
+    if os.name == "posix":
+        assert info.st_mode & 0o7777 == mode, (path, oct(info.st_mode))
+    assert info.st_mtime_ns == modified, (path, info.st_mtime_ns, modified)
+
+
 def relocation(nodes, first, lobby):
     alpha, bravo, charlie = nodes
-    cfg = cluster_setup(nodes, first, lobby)
+    cfg = cluster_setup(nodes, first, lobby, local_env=True)
     launch(alpha, "bravo", "arena")
     launch(alpha, "bravo", "arena-3")
     plan = alpha.command("node plan --spread 0")
@@ -213,6 +230,24 @@ def relocation(nodes, first, lobby):
     (source / "world").mkdir()
     data = os.urandom(1408000)
     (source / "world/data").write_bytes(data)
+    (source / "world/empty").touch()
+    (source / "start.sh").write_bytes(b"fixture")
+    (source / "world/nested").mkdir()
+    (source / "world/nested/start.sh").write_bytes(b"fixture")
+    # Identical bytes use the chunk cache, but their metadata is independent.
+    # Stamp directories last so the child's creation cannot reset their time.
+    attributes = {
+        "start.sh": 0o750,
+        "world/nested/start.sh": 0o640,
+        "world/empty": 0o400,
+        "world/data": 0o600,
+        "world/nested": 0o711,
+        "world": 0o750,
+    }
+    times = {path: stamp(source / path, mode, 1_000_000_000_123_456_700 + index * 1900)
+             for index, (path, mode) in enumerate(attributes.items())}
+    if os.name == "posix":
+        (source / "start.sh").chmod(0o6750)
     alpha.command("move arena-3 charlie --keep-source --no-copy", ok=False)
     alpha.command("restore arena-3 unknown --node charlie", ok=False)
     schedule(alpha, "charlie", "cordon", "cordoned")
@@ -230,6 +265,11 @@ def relocation(nodes, first, lobby):
     assert result["address"] == f"{HOST}:{result['port']}"
     assert online(alpha, "running", "arena-3")["owner"] == "charlie"
     assert (target / "world/data").read_bytes() == data
+    for path, mode in attributes.items():
+        if os.name == "posix" or (target / path).is_file():
+            verify_stamp(target / path, mode, times[path])
+    assert (target / "world/empty").read_bytes() == b""
+    assert (target / "world/nested/start.sh").read_bytes() == (target / "start.sh").read_bytes() == b"fixture"
     assert f"server-port={result['port']}" in (target / "server.properties").read_text()
     until(lambda: alpha.command("nodes")["migration"], lambda m: m["source_cleanup"] == "removed")
     assert not source.exists()
@@ -242,7 +282,7 @@ def relocation(nodes, first, lobby):
         n.start(cfg[n])
     assert online(alpha, "sleeping", "arena-3")["owner"] == "charlie"
     assert (target / "world/data").read_bytes() == data
-    print("ok planning, occupied move refusal, verified cross-peer migration, endpoint rebind and restart", flush=True)
+    print("ok planning, occupied move refusal, verified cross-peer migration, modes, mtimes, endpoint rebind and restart", flush=True)
 
 
 def lost_host(nodes, first, lobby):
@@ -354,10 +394,12 @@ def resumed(nodes, first, lobby):
     online(alpha, "running", "arena")
     online(alpha, "inactive", "arena-2")
     assert (original / "level.dat").read_bytes() == data
+    modified = stamp(original / "level.dat", 0o640, 1_050_000_000_000_000_000)
     alpha.command("move arena charlie")
     status = moved(alpha, "arena", "charlie")
     assert status["reused_bytes"] > 0, status
     assert (target / "level.dat").read_bytes() == data
+    verify_stamp(target / "level.dat", 0o640, modified)
     print("ok cancelled transfer resumed with verified cached data", flush=True)
 
 

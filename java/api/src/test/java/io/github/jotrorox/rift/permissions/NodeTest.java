@@ -58,6 +58,17 @@ class NodeTest {
     }
 
     @Test
+    void metadataHasSeparateKeyAndValueByteLimits() {
+        String key = "É".repeat(128);
+        String value = "é".repeat(512);
+        assertEquals(key, Node.meta(key, value).payload().storageKey());
+        assertThrows(IllegalArgumentException.class, () -> Node.meta(key + "x", value));
+        assertThrows(IllegalArgumentException.class, () -> Node.meta(key, value + "x"));
+        assertThrows(IllegalArgumentException.class, () -> Node.meta("two words", value));
+        assertThrows(IllegalArgumentException.class, () -> ContextSet.of("x".repeat(65), "ok"));
+    }
+
+    @Test
     void storageKeys() {
         assertEquals("100", Node.prefix(100, "x").payload().storageKey());
         assertEquals("weight", Node.weight(3).payload().storageKey());

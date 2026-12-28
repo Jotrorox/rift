@@ -10,6 +10,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 MOCK_SESSION = {"login", "proxy", "session_gyr", "player_network"}
+CLUSTER_FIXTURE = {"cluster_integrity", "cluster_grace"}
 WIRE = [
     ("protocol_wire",),
     ("proxy",),
@@ -35,11 +36,17 @@ WIRE = [
     ("script_gyr",),
     ("script_gyr_components",),
     ("plugins_persistent",),
+    ("plugin_controls",),
+    ("plugin_limits",),
+    ("private_stores",),
     ("presentation_gyr",),
     ("permissions_gyr",),
+    ("permissions_capacity",),
     ("permissions_history",),
     ("permissions_lua",),
     ("admin_gyr",),
+    ("console_reload",),
+    ("operator_records",),
     ("runtime_parity",),
     ("admin_parity",),
     ("admin_live",),
@@ -47,6 +54,7 @@ WIRE = [
     ("managed_gyr",),
     ("managed_files",),
     ("managed_recovery",),
+    ("managed_resize",),
     ("database_gyr",),
     ("host_services",),
     ("s3_gyr",),
@@ -62,6 +70,7 @@ QUIC = [
     ("permissions_replicated",),
     ("network_gyr_cluster",),
     ("managed_peers",),
+    ("node_agent",),
     ("managed_files", "--quic"),
     ("managed_recovery", "--quic"),
     ("cluster_configuration",),
@@ -69,7 +78,11 @@ QUIC = [
     ("cluster_bootstrap",),
     ("cluster_directory",),
     ("cluster_replication",),
+    ("private_stores", "--quic"),
     ("cluster_membership",),
+    ("cluster_integrity",),
+    ("cluster_grace",),
+    ("cluster_payloads",),
     ("cluster_operations",),
     ("cluster_streams",),
     ("managed_groups",),
@@ -103,7 +116,7 @@ def main():
             parser.error("unknown suite: " + ", ".join(sorted(unknown)))
         suites = [suite for suite in suites if suite[0] in args.only]
     fixture = args.session_binary or binary.with_name("rift-session-test" + binary.suffix)
-    if any(name in MOCK_SESSION for name, *_ in suites) and not fixture.is_file():
+    if any(name in MOCK_SESSION or name in CLUSTER_FIXTURE for name, *_ in suites) and not fixture.is_file():
         parser.error("run make session-test or pass --session-binary for the mock online-login suites")
     # Run each case in a fresh interpreter, with no inherited proxy settings.
     env = {k: v for k, v in os.environ.items() if not k.startswith("RIFT_")}
@@ -120,6 +133,8 @@ def main():
             script = ROOT / "tests" / (name + ".py")
             exe = fixture.resolve() if name in MOCK_SESSION else binary
             command = [sys.executable, "-u", script, "--binary", exe, *flags]
+            if name in CLUSTER_FIXTURE:
+                command.extend(["--fixture", str(fixture.resolve())])
         result = subprocess.run(command, cwd=ROOT, env=env)
         if result.returncode:
             failed.append(label)

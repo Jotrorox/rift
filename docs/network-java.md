@@ -176,6 +176,8 @@ snapshot. A valid snapshot with no matching rule returns
 `load(uuid)` fetches an offline player's snapshot asynchronously.
 `fetchGroup(name)` requests a compiled group including inheritance.
 `groups()` returns cached weights if the group directory is enabled.
+`onGroups` runs after the new directory is installed, so its callback
+can read updated weights. Schedule any Bukkit changes on the player thread.
 
 ```java
 var id = player.getUniqueId();
@@ -184,6 +186,7 @@ var explanation = permissions.trace(id, "build.place", active);
 var title = permissions.meta(id, active).value("title").orElse("");
 
 var updates = permissions.onUpdate(uuid -> logger.fine("Refreshed " + uuid));
+var groupUpdates = permissions.onGroups(() -> logger.fine("Groups loaded " + permissions.groups().size()));
 var regions = permissions.contexts().register(
         (org.bukkit.entity.Player who, io.github.jotrorox.rift.permissions.ContextSet.Builder out) -> {
             String region = cachedRegions.get(who.getUniqueId());
@@ -200,9 +203,13 @@ Standalone clients can call `client.reportContexts(id, active, Set.of("region"))
 on a `PermissionsClient`. Recompute `active` before each renewal.
 
 `permissions.command(id, "check Builder build.place")` forwards a player
-command. It requires the literal `rift.perms.command` publish grant.
+command. Pass `List.of("check", "Builder", "build.place")` in place of
+the string to request an Adventure JSON reply through `component()`.
+Use `text()` when the component is absent. Both forms require the literal
+`rift.perms.command` publish grant.
 See [command authorization](permissions-backends.md#restrict-the-grants)
 before enabling it. An accepted edit may still be awaiting replication.
+A timeout leaves the outcome uncertain. Check the audit log before retrying.
 
 ### Typed permission edits
 

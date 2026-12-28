@@ -51,8 +51,9 @@ end)
 
 Use a connected player's name or UUID. The three player functions return a
 boolean. A missing player, unsupported client, invalid definition, mismatched
-ID or exhausted display capacity returns false. Definitions and patches
-accept Lua tables or JSON strings. A rejected request leaves any existing
+ID or allocation failure returns false. Definitions and patches
+accept Lua tables or JSON strings. A definition, patch and the merged
+result must each fit in 256 KiB of JSON. A rejected request leaves any existing
 menu intact. The same calls are available directly under `rift`.
 
 ## Definition
@@ -80,7 +81,7 @@ of the layout.
 
 `state` is an optional JSON-compatible value of up to 16 KiB returned with
 each event. Button `payload` values have a 4 KiB limit each. The combined
-private storage for a screen, including names, is 24 KiB. Rift keeps this
+private storage for a screen, including names, is 256 KiB. Rift keeps this
 data on the proxy. The client never supplies the destination in the server
 selector example.
 
@@ -88,7 +89,7 @@ selector example.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `item` | Required | Minecraft item name, optionally prefixed by `minecraft:`. Older clients see a barrier for an unavailable modern item |
+| `item` | Required | Minecraft item name, optionally prefixed by `minecraft:`. Rift uses the inventory translator's substitute for items absent on older clients |
 | `count` | 1 | From 1 to 99. Clients before 1.20.5 get at most 64 |
 | `name`, `lore` | Original name and no lines | Formatted text and up to 32 lines of formatted text |
 | `glint` | Item default | Add a glint or, from 1.20.5, suppress it with `false` |
@@ -141,9 +142,16 @@ local function mark_ready(player)
 end
 ```
 
-On Minecraft 1.17.1 and later, ordinary updates keep the window open and
-advance the state ID. Older clients get a fresh window. Changing the title
-or anvil field also opens a fresh window. A patch sends no close event.
+Calling `menu` again from the same owner with the same ID, type and size
+also updates the open window. Rift sends changed slots and keeps the
+window ID, even when a title change requires resending the full contents.
+These updates send no close event.
+
+Minecraft 1.17.1 and later include a state ID in each click. A click
+already in flight still works after a label, lore or icon changes. Rift
+rejects an older click if the button's action, payload, allowed clicks,
+close behavior or shared menu state changed. The window ID rotates before
+the state counter wraps. Older clients send no state ID.
 
 ## Anvil prompts
 

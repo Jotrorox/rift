@@ -20,7 +20,7 @@ import threading
 from contextlib import closing, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from database_gyr import controller, copy, process, wait_ready, wait_standby
 from managed_gyr import await_condition, free_range
@@ -29,16 +29,26 @@ from managed_gyr import await_condition, free_range
 class Relay:
     """Forward a single controller's SQL connection and inject transport loss."""
 
-    def __init__(self, backend, url):
+    def __init__(self, backend, url, directory=None):
         parts = urlsplit(url)
         assert parts.hostname in ("localhost", "127.0.0.1"), "use an isolated loopback database"
         self.pg = backend == "postgres"
         self.plain = parts.query == ("sslmode=disable" if self.pg else "require_ssl=false")
         self.target = ("127.0.0.1", parts.port or (5432 if self.pg else 3306))
-        self.listener = socket.create_server(("127.0.0.1", 0))
-        self.listener.settimeout(.1)
         authority = parts.netloc.rsplit("@", 1)[0]
-        self.url = parts._replace(netloc=f"{authority}@{parts.hostname}:{self.listener.getsockname()[1]}").geturl()
+        if directory is not None:
+            assert self.plain
+            address = directory / (f".s.PGSQL.{self.target[1]}" if self.pg else "maria.sock")
+            self.listener = socket.socket(socket.AF_UNIX)
+            self.listener.bind(str(address))
+            self.listener.listen()
+            path = quote(str(directory if self.pg else address), safe="")
+            query = f"host={path}&port={self.target[1]}&target_session_attrs=read-write" if self.pg else f"socket={path}"
+            self.url = parts._replace(netloc=f"{authority}@", query=query).geturl()
+        else:
+            self.listener = socket.create_server(("127.0.0.1", 0))
+            self.url = parts._replace(netloc=f"{authority}@{parts.hostname}:{self.listener.getsockname()[1]}").geturl()
+        self.listener.settimeout(.1)
         self.stopped = threading.Event()
         self.offline = threading.Event()
         self.fault = None
@@ -146,7 +156,29 @@ def settings(backend):
 def run(binary, backend, root, url):
     base = free_range(8)
     config = settings(backend)
+    # Exercise SQL over a real local-domain socket before the TCP tests.
+    # A transport close must also reacquire and fence a local connection.
+    if os.name == "posix" and urlsplit(url).query in ("sslmode=disable", "require_ssl=false"):
+        with TemporaryDirectory(prefix="rift-sql-", dir="/tmp") as work, closing(Relay(backend, url, Path(work))) as local:
+            proxy = controller(binary, root / "socket", base, base + 6, config, {"DB_URL": local.url})
+            proxy.check()
+            with proxy.running():
+                before = local.connections
+                local.offline.set()
+                await_condition(lambda: paused(proxy))
+                local.offline.clear()
+                await_condition(lambda: local.connections > before and not paused(proxy))
+                assert not proxy.request()["servers"]
+        print(f"ok: {backend} Unix socket check, startup and reconnect")
+
     with closing(Relay(backend, url)) as relay:
+        if relay.pg:
+            # Try an unavailable endpoint before the primary, including
+            # after an interruption. Keep TLS hostname verification active.
+            parts = urlsplit(relay.url)
+            auth, host = parts.netloc.rsplit("@", 1)
+            query = (parts.query + "&" if parts.query else "") + "target_session_attrs=read-write"
+            relay.url = parts._replace(netloc=f"{auth}@127.0.0.1:{free_range(1)},{host}", query=query).geturl()
         first = controller(binary, root / "first", base, base + 6, config, {"DB_URL": relay.url})
         second = controller(binary, root / "second", base + 2, base + 6, config, {"DB_URL": url})
         spare = controller(binary, root / "spare", base + 4, base + 6,

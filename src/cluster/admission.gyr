@@ -3,24 +3,27 @@
 // or the owner cancels. A partition cannot free another proxy's live seats.
 use bus
 use bytes
-use config
 use mem
 use players
 
 const OWNERS: usize = bus.PEERS + 2
-const TARGETS: usize = config.MAX_BACKENDS + 1
+const TARGETS: usize = QUEUE_TARGETS
 const BATCH: usize = 64
 const REGISTER: u8 = 1
 const CHANGES: u8 = 2
+const NAMED_CHANGES: u8 = 3
+const SETTLED: u8 = 4
 const HEADER: usize = 18
+const NAMED_HEADER: usize = HEADER + 8
 const ITEM: usize = 49
-const BATCH_MAX: usize = HEADER + BATCH * ITEM
+const NAMED_ITEM: usize = ITEM + 2
+const BATCH_MAX: usize = NAMED_HEADER + BATCH * NAMED_ITEM
 
 // A seat number is stable across inserts, queue changes and owner resets.
-// One page holds 256 consecutive slots on one proxy. Only pages with a
-// live seat are mapped. One-based u32 links cover all 255 * 32768 slots.
+// Pages span contiguous seat numbers, including a partial final page.
+// Adjacent owners can share one page. Only pages with live seats are mapped.
 const PAGE: usize = 256
-const PAGES: usize = SEATS / PAGE
+const PAGES: usize = (SEATS + PAGE - 1) / PAGE
 struct Seat {
     id: u64, order: u64, identity: Identity, priority: i32,
     name_next: u32, uuid_next: u32,
@@ -34,6 +37,7 @@ static var PAGE_USE: [u16; PAGES] = [0; PAGES]
 static var OWNER_USE: [u16; OWNERS] = [0; OWNERS]
 static var USED_SEATS: usize = 0
 static var OCCUPIED: [usize; TARGETS] = [0; TARGETS]
+static var POOLED: [usize; TARGETS] = [0; TARGETS]
 static var WAITING: [usize; TARGETS] = [0; TARGETS]
 static var HEAD: [usize; TARGETS] = [0; TARGETS]
 static var ROOTS: [u32; TARGETS] = [0; TARGETS]
@@ -95,11 +99,70 @@ fn free_page(k: usize) {
     SEAT_PAGES = Some(rows)
 }
 
+fn adjust_pools(s: &Seat, add: bool) {
+    let active = DESTINATIONS[s.active as usize].group as usize
+    let pending = DESTINATIONS[s.pending as usize].group as usize
+    if active != 0 {
+        if add { POOLED[active] += 1 } else { POOLED[active] -= 1 }
+    }
+    if pending != 0 && pending != active {
+        if add { POOLED[pending] += 1 } else { POOLED[pending] -= 1 }
+    }
+}
+
+fn recount_pools() {
+    for i in 1..LAST_CODE + 1 { POOLED[i] = 0 }
+    var pending: [u32; >..] = []
+    let rows = take_pages()
+    for k in 0..mem.count(&rows) {
+        if PAGE_USE[k] == 0 { continue }
+        for j, s in mem.row(&rows, k) {
+            if s.id == 0 { continue }
+            adjust_pools(&s, true)
+            if s.pending != 0 && s.ticket != 0 { pending.push((k * PAGE + j) as u32) }
+        }
+    }
+    SEAT_PAGES = Some(rows)
+    // A changed group can make an in-flight reservation unrelated to
+    // the player's ticket. Only these tickets can have changed sort keys.
+    for i in pending { remove_ticket(i as usize, &seat_at(i as usize)) }
+    for i in pending {
+        var s = seat_at(i as usize)
+        s.left = 0
+        s.right = 0
+        insert_ticket(i as usize, s)
+    }
+}
+
+// Keep a retired player's claim and current backend. Drop the waiting
+// line in the same log entry, even if its owner cannot send a cancellation.
+fn close_line(group: usize) {
+    while HEAD[group] != 0 {
+        let i = HEAD[group] - 1
+        var s = seat_at(i)
+        if !LIVE.claims && s.active == 0 && s.pending == 0 {
+            remove_seat(i, &s)
+            if PAGE_USE[i / PAGE] == 0 { free_page(i / PAGE) }
+            continue
+        }
+        remove_ticket(i, &s)
+        s.ticket = 0
+        s.order = 0
+        s.parent = 0
+        s.left = 0
+        s.right = 0
+        s.size = 0
+        s.height = 0
+        write_seat(i, s)
+    }
+}
+
 fn remove_seat(i: usize, old: &Seat) {
     erase_claim(i, old)
     if old.ticket != 0 { remove_ticket(i, old) }
     if old.active != 0 { OCCUPIED[old.active as usize] -= 1 }
     if old.pending != 0 { OCCUPIED[old.pending as usize] -= 1 }
+    adjust_pools(old, false)
     write_seat(i, VACANT)
     PAGE_USE[i / PAGE] -= 1
     OWNER_USE[old.owner as usize] -= 1
@@ -118,6 +181,7 @@ fn add_seat(s: Seat) -> bool {
     if LIVE.claims { insert_claim(i, &mut entry) }
     if s.active != 0 { OCCUPIED[s.active as usize] += 1 }
     if s.pending != 0 { OCCUPIED[s.pending as usize] += 1 }
+    adjust_pools(&s, true)
     PAGE_USE[i / PAGE] += 1
     OWNER_USE[s.owner as usize] += 1
     USED_SEATS += 1
@@ -127,40 +191,66 @@ fn add_seat(s: Seat) -> bool {
 
 fn begin_owner(owner: usize, epoch: u64) {
     if owner_has_seats(owner) {
-        let start = seat_number(owner, 0) / PAGE
-        for k in start..start + players.MAX / PAGE {
+        let start = seat_number(owner, 0)
+        let end = start + players.MAX
+        for k in start / PAGE..(end + PAGE - 1) / PAGE {
             if PAGE_USE[k] == 0 { continue }
-            for j in 0..PAGE {
-                let i = k * PAGE + j
+            for i in start.max(k * PAGE)..end.min((k + 1) * PAGE) {
                 let s = seat_at(i)
                 if s.id != 0 { remove_seat(i, &s) }
             }
-            free_page(k)
+            if PAGE_USE[k] == 0 { free_page(k) }
         }
     }
     owner_changed(owner)
     EPOCHS[owner] = epoch
+    TRACKING[owner] = false
     BATCHES[owner] = 0
 }
 
-fn valid_target(code: u16) -> bool { code == 0 || (LIVE.queues && code as usize <= config.NBACKENDS) }
+fn valid_target(code: u16) -> bool { code == 0 || (LIVE.queues && DESTINATIONS[code as usize].name.len() != 0) }
+
+fn current_batch(data: &[u8]) -> bool {
+    if data[0] == REGISTER { return true }
+    if data[0] == CHANGES { return QUEUE_INDEX == 0 }
+    data.len() >= NAMED_HEADER && bytes.get_u64be(data, HEADER) == QUEUE_INDEX
+}
 
 fn valid_batch(owner: usize, data: &[u8]) -> bool {
     if data.len() < HEADER || data.len() > BATCH_MAX || data[1] as usize != owner ||
         owner == 0 || owner >= OWNERS || bytes.get_u64be(data, 10) == 0 { return false }
     if data[0] == REGISTER { return data.len() == HEADER && bytes.get_u64be(data, 2) != bytes.get_u64be(data, 10) }
-    if data[0] != CHANGES || bytes.get_u64be(data, 2) == 0 || data.len() == HEADER || (data.len() - HEADER) % ITEM != 0 { return false }
-    var at = HEADER
+    if bytes.get_u64be(data, 2) == 0 { return false }
+    if data[0] != CHANGES {
+        if !LIVE.queues || !feature(QUEUE_FEATURE) { return false }
+        if data[0] == SETTLED { return data.len() == NAMED_HEADER }
+        if data[0] != NAMED_CHANGES { return false }
+    }
+    var at = if data[0] == CHANGES { HEADER } else { NAMED_HEADER }
+    let stride = if data[0] == CHANGES { ITEM } else { NAMED_ITEM }
+    if data.len() <= at || data.len() - at > BATCH * stride || (data.len() - at) % stride != 0 { return false }
+    if !current_batch(data) { return true }
     while at < data.len() {
         if bytes.get_u16be(data, at) as usize >= players.MAX || bytes.get_u64be(data, at + 2) == 0 ||
             !valid_target(bytes.get_u16be(data, at + 10)) || !valid_target(bytes.get_u16be(data, at + 12)) ||
             !valid_target(bytes.get_u16be(data, at + 14)) || data[at + 20] > 3 { return false }
         if !valid_packed(&data[at + 21..at + 33]) || (!LIVE.claims && data[at + 21] != 0) { return false }
-        let ticket = bytes.get_u16be(data, at + 14) as usize
-        if ticket != 0 && LIVE.groups[ticket - 1] as usize != ticket { return false }
-        at += ITEM
+        at += stride
     }
     true
+}
+
+fn retains_group(active: u16, group: usize) -> bool {
+    group != 0 && DESTINATIONS[group].pooled != 0 && DESTINATIONS[active as usize].group as usize == group
+}
+
+fn has_room(target: usize, active: u16, members: usize) -> bool {
+    let t = &DESTINATIONS[target]
+    let group = t.group as usize
+    if group == 0 || (t.direct != 0 && OCCUPIED[target] >= t.direct) { return false }
+    let g = &DESTINATIONS[group]
+    g.pooled == 0 || retains_group(active, group) ||
+        (t.direct != 0 || OCCUPIED[target] < g.pooled) && POOLED[group] < g.members.min(members) * g.pooled
 }
 
 fn change_seat(owner: usize, data: &[u8], index: usize) -> bool {
@@ -175,10 +265,11 @@ fn change_seat(owner: usize, data: &[u8], index: usize) -> bool {
     let target = bytes.get_u16be(data, 12) as usize
     let ticket = bytes.get_u16be(data, 14) as usize
     let current = seat_at(index)
+    let group = DESTINATIONS[target].group as usize
     var prev = VACANT
     var turn = true
     if target != 0 {
-        let head = HEAD[LIVE.groups[target - 1] as usize]
+        let head = HEAD[group]
         turn = head == 0 || (head == index + 1 && current.id == s.id)
     }
     if current.id != 0 {
@@ -192,9 +283,12 @@ fn change_seat(owner: usize, data: &[u8], index: usize) -> bool {
             if LIVE.max_players != 0 && seat_count() >= LIVE.max_players && data[20] & 2 == 0 { return true }
         }
     }
-    // Joining can promote an already granted reservation, never invent one.
+    // Apart from reconciling legacy unlimited sessions, joining can
+    // promote an already granted reservation, never invent one.
     if active == prev.active || active == prev.pending { s.active = active }
-    if ticket != 0 && (prev.ticket as usize == ticket || WAITING[ticket] < LIVE.queue_limit) {
+    if active != 0 && TRACKING[owner] && DESTINATIONS[active as usize].direct == 0 { s.active = active }
+    if open_line(ticket) &&
+        (prev.ticket as usize == ticket || WAITING[ticket] < QUEUE_LIMIT) {
         s.ticket = ticket as u16
         if prev.ticket == s.ticket {
             s.order = prev.order
@@ -203,8 +297,11 @@ fn change_seat(owner: usize, data: &[u8], index: usize) -> bool {
             s.order = ORDER
         }
     }
-    if target != 0 && target != s.active as usize && LIVE.limits[target - 1] != 0 {
-        if data[20] & 1 != 0 || prev.pending as usize == target || (turn && OCCUPIED[target] < LIVE.limits[target - 1]) {
+    if target != 0 && target != s.active as usize {
+        let open = group != 0 && (DESTINATIONS[target].direct != 0 || feature(QUEUE_FEATURE))
+        let members = if data.len() == NAMED_ITEM { bytes.get_u16be(data, ITEM) as usize } else { 0 }
+        if prev.pending as usize == target || open && (data[20] & 1 != 0 ||
+            (turn || retains_group(s.active, group)) && has_room(target, s.active, members)) {
             s.pending = target as u16
         }
     }
@@ -224,6 +321,7 @@ fn apply_admission(data: &[u8], _index: u64) -> Result<(), bytes.Error> {
     if !coordinated() || data.len() < HEADER { return Err(bytes.Error.Tag) }
     let owner = data[1] as usize
     if !valid_batch(owner, data) { return Err(bytes.Error.Tag) }
+    if !current_batch(data) { return Ok(()) }
     if retired(owner) { return Ok(()) }
     if !allocated(owner) || witness(owner) { return Err(bytes.Error.Tag) }
     if bytes.get_u64be(data, 2) != EPOCHS[owner] { return Ok(()) }
@@ -232,10 +330,12 @@ fn apply_admission(data: &[u8], _index: u64) -> Result<(), bytes.Error> {
         begin_owner(owner, sequence)
         peer_event("peer_joined", owner, sequence)
     } else if sequence == BATCHES[owner] + 1 {
-        var at = HEADER
+        if data[0] == SETTLED { TRACKING[owner] = false }
+        var at = if data[0] == CHANGES { HEADER } else { NAMED_HEADER }
+        let stride = if data[0] == CHANGES { ITEM } else { NAMED_ITEM }
         while at < data.len() {
-            if !apply_seat(owner, &data[at..at + ITEM]) { return Err(bytes.Error.Length) }
-            at += ITEM
+            if !apply_seat(owner, &data[at..at + stride]) { return Err(bytes.Error.Length) }
+            at += stride
         }
         BATCHES[owner] = sequence
     }
@@ -288,12 +388,13 @@ fn restore_admission(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
     OWNER_USE = [0; OWNERS]
     ROOTS = [0; TARGETS]
     OCCUPIED = [0; TARGETS]
+    POOLED = [0; TARGETS]
     WAITING = [0; TARGETS]
     HEAD = [0; TARGETS]
     for i in 1..OWNERS {
         EPOCHS[i] = r.read_u64be()?
         BATCHES[i] = r.read_u64be()?
-        if (EPOCHS[i] == 0 && BATCHES[i] != 0) || (EPOCHS[i] != 0 && (!allocated(i) || witness(i))) {
+        if (EPOCHS[i] == 0 && (BATCHES[i] != 0 || TRACKING[i])) || (EPOCHS[i] != 0 && (!allocated(i) || witness(i))) {
             return Err(bytes.Error.Tag)
         }
         owner_changed(i)
@@ -321,10 +422,12 @@ fn restore_admission(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
             s.id == 0 || seat_at(seat_number(owner, s.slot as usize)).id != 0 || !valid_target(s.active) || !valid_target(s.pending) ||
             !valid_target(s.ticket) || s.order > ORDER || (s.ticket == 0) != (s.order == 0) ||
             (!LIVE.claims && s.active == 0 && s.pending == 0 && s.ticket == 0) { return Err(bytes.Error.Tag) }
-        if s.ticket != 0 && (LIVE.groups[s.ticket as usize - 1] != s.ticket || WAITING[s.ticket as usize] >= LIVE.queue_limit) {
+        if s.ticket != 0 && (DESTINATIONS[s.ticket as usize].group != s.ticket ||
+            QUEUE_INDEX == 0 && WAITING[s.ticket as usize] >= QUEUE_LIMIT) {
             return Err(bytes.Error.Tag)
         }
         if !add_seat(s) { return Err(bytes.Error.Length) }
     }
+    refresh_intents()
     Ok(())
 }

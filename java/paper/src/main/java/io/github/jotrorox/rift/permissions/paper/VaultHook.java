@@ -213,14 +213,14 @@ final class VaultHook {
             return groupView(world, group).flatMap(meta -> meta.value(key.toLowerCase(java.util.Locale.ROOT)));
         }
 
-        // Vault owns a single configurable priority. Clearing it preserves unrelated
-        // decorations and inherited values. Repeated changes replace the same entry.
+        // The proxy computes the winning priority and replaces Vault's previous entry
+        // together, so even back-to-back setters never race a stale local snapshot.
         private void decorate(String world, String kind, String subject, String field, String text) {
             String priority = Integer.toString(lookups.decorationPriority());
             if (text == null || text.isEmpty()) {
-                lookups.apply(world, kind, subject, "meta", "remove" + field, priority);
+                lookups.apply(world, kind, subject, "meta", "remove" + field, priority, "--vault");
             } else {
-                lookups.apply(world, kind, subject, "meta", "set" + field, priority, text);
+                lookups.apply(world, kind, subject, "meta", "set" + field, priority, text, "--vault");
             }
         }
 

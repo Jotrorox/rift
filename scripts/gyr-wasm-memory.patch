@@ -1,0 +1,49 @@
+--- a/src/wasm.gyr
++++ b/src/wasm.gyr
+@@ -19,7 +19,10 @@
+ // Fuel resets per invocation. Stack bounds the slots of all frames.
+ pub struct Limits { pub pages: usize, pub fuel: u64, pub calls: usize, pub stack: usize }
+ pub const DEFAULT_LIMITS: Limits = Limits { pages: 256, fuel: 1000000, calls: 256, stack: 65536 }
+-pub const MAX_LIMITS: Limits = Limits { pages: 1024, fuel: 18446744073709551615, calls: 65536, stack: 1048576 }
++// Rift's 64-bit hosts can address a complete wasm32 memory. This ceiling
++// does not reserve pages. Each VM still checks its own limit at creation,
++// while linking memories and for every memory.grow.
++pub const MAX_LIMITS: Limits = Limits { pages: 65536, fuel: 18446744073709551615, calls: 65536, stack: 1048576 }
+ 
+ pub enum Error {
+     Invalid, Unsupported, Limit, MissingImport, MissingExport, Signature, State,
+--- a/src/memory.gyr
++++ b/src/memory.gyr
+@@ -261,6 +261,14 @@
+     if region.shared_flag != 0 { layout.shared_bytes += n }
+ }
+ 
++// New pages are bulk zeroed. Charge one unit per 64-byte block so
++// the five-million-unit invocation budget admits the default 256 MiB
++// but never more than 320,000,000 new bytes per invocation. Keep the
++// existing byte-for-byte charge for relocating adjacent memories.
++fn growth_cost(n: usize, used: usize, region: Region) -> u64 {
++    (n / 64 + (used - region.start - region.size)) as u64
++}
++
+ fn grow_memory(m: &mut VM, index: usize, pages: usize) -> Result<bool, Error> {
+     if pages == 0 { return Ok(true) }
+     if pages > m.limits.pages { return Ok(false) }
+@@ -273,7 +281,7 @@
+         let region = team[0].layout.regions[i]
+         if region.size / PAGE_SIZE + pages > region.maximum || team[0].layout.used + n > budget { return Ok(false) }
+         if region.shared_flag != 0 && team[0].private_peak + team[0].layout.shared_bytes + n > budget { return Ok(false) }
+-        charge(m, (n + team[0].layout.used - region.start - region.size) as u64)?
++        charge(m, growth_cost(n, team[0].layout.used, region))?
+         var base = team[0].base
+         let bytes = host.view_mut(&mut base, base, budget)
+         insert_pages(&mut team[0].layout, bytes, i, n)
+@@ -281,7 +289,7 @@
+         let region = m.layout.regions[i]
+         if region.size / PAGE_SIZE + pages > region.maximum || m.layout.used + n > budget { return Ok(false) }
+         if m.team != 0 && !reserve_private(m, m.layout.used + n) { return Ok(false) }
+-        charge(m, (n + m.layout.used - region.start - region.size) as u64)?
++        charge(m, growth_cost(n, m.layout.used, region))?
+         grow(m, pages)
+         insert_pages(&mut m.layout, &mut m.memory, i, n)
+     }

@@ -320,10 +320,9 @@ func Reply(msg BusMessage, payload []byte) (bool, error) {
 	return n > 0, err
 }
 
-// Request waits in the primary instance for the first reply. Use a
-// positive timeout in milliseconds and a separate responder. Rift limits
-// the wait to 400 ms and the remaining hook budget, reserving 100 ms
-// for the return and subsequent guest work.
+// Request waits for the first reply. Use a timeout of 1 through 60000 ms
+// and a separate responder on the primary. Rift reserves at least 100 ms
+// of the remaining callback or job budget for subsequent guest work.
 func Request(subject string, payload []byte, timeoutMS uint32) ([]byte, error) {
 	reply, err := unwrap(bus.Request(subject, cm.ToList(payload), timeoutMS))
 	if err != nil {
@@ -334,7 +333,7 @@ func Request(subject string, payload []byte, timeoutMS uint32) ([]byte, error) {
 
 // Subscribe in OnInit to deliver messages to OnMessage with the
 // returned handle. A non-empty queueGroup load-balances between subscribers
-// of the same group.
+// of the same group. Each plugin can hold up to 256 subscriptions.
 func Subscribe(subject, queueGroup string) (uint64, error) {
 	return unwrap(bus.Subscribe(subject, optional(queueGroup)))
 }
@@ -343,7 +342,7 @@ func Subscribe(subject, queueGroup string) (uint64, error) {
 func Unsubscribe(handle uint64) bool { return bus.Unsubscribe(handle) }
 
 // StreamPublish appends to the single stream matching subject and returns
-// its retained sequence number. The same 400 ms and remaining hook budget
+// its retained sequence number. The same remaining callback or job budget
 // limits as Request apply when waiting for an acknowledgement.
 func StreamPublish(subject string, payload []byte) (uint64, error) {
 	return unwrap(bus.StreamPublish(subject, cm.ToList(payload)))
@@ -365,7 +364,8 @@ func ServerStop(name string) (string, error) { return unwrap(servers.Stop(name))
 func TemplateDownload(template string) (string, error) { return unwrap(servers.Download(template)) }
 
 // Control sends a management operation with a JSON object of at most
-// 2048 bytes. The servers, groups and templates inventories take "{}".
+// 8192 bytes. Pass "{}" for status, nodes, servers, groups or templates.
+// Console and HTTP operators need the servers permission to list nodes.
 // Mutations also require explicit grants for their underlying actions.
 func Control(operation, payloadJSON string) (string, error) {
 	return unwrap(servers.Control(operation, payloadJSON))

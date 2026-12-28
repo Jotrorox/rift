@@ -29,8 +29,8 @@ struct CopySource { game: usize, generation: u64, peer: usize, id: u64, name: [u
 async fn fetch_backup(source: &CopySource, kind: u8, hash: &[u8; 32], pos: u64, reply: &mut mem.Buffer<u8>) -> u16 {
     let i = source.game
     if source.generation != managed.instance_id(i) { return 409 }
-    if !file_peer(source.peer) || !managed.can_control(i) || managed.moving(i) || service_role(i) != (source.peer + 1) as u8 ||
-        !equal_bytes(&source.name, &LIVE.members[source.peer].name) { return 503 }
+    if !file_peer(source.peer) || !managed.can_control(i) || managed.moving(i) || service_role(i) != (source.peer + 1) as u16 ||
+        !equal_bytes(&source.name, host_name(source.peer)) { return 503 }
     var header: [u8; COPY_HEADER] = [0; COPY_HEADER]
     header[0] = kind
     for j, b in managed.service_contract(i) { header[2 + j] = b }
@@ -55,8 +55,8 @@ async fn fetch_content(source: &mut CopySource, kind: u8, item: &managed.BackupC
     let deadline = clock.monotonic_us() + 3600000000
     loop {
         let status = await fetch_backup(source, kind, &item.digest, pos, reply)
-        if status == 425 && kind == managed.COPY_MANIFEST && pos == 0 && clock.monotonic_us() < deadline {
-            await timer.after(120.ms())
+        if status == 425 && clock.monotonic_us() < deadline {
+            await timer.after(25.ms())
             continue
         }
         if status != 200 { return false }
@@ -115,7 +115,7 @@ static var NEXT_COPY: Option<CopySource> = None
 
 fn copy_new(i: usize, peer: usize, id: u64) {
     if NEXT_COPY.is_none() && managed.copy_begin(i, id) {
-        NEXT_COPY = Some(CopySource { game: i, generation: managed.instance_id(i), peer: peer, id: id, name: LIVE.members[peer].name, cloud: false })
+        NEXT_COPY = Some(CopySource { game: i, generation: managed.instance_id(i), peer: peer, id: id, name: service_name(peer), cloud: false })
     }
 }
 
@@ -130,7 +130,7 @@ async fn poll_backups() {
             NEXT_COPY = None
             var source = job
             let copied = !control.DRAINING && await receive_backup(&mut source, &mut reply)
-            managed.copy_done(source.game, copied)
+            await managed.copy_done(source.game, copied)
             continue
         }
         if control.DRAINING { break }
@@ -145,7 +145,7 @@ async fn poll_backups() {
             let role = service_role(i)
             if role == 0 || role == EXPORT { continue }
             let peer = role as usize - 1
-            let source = CopySource { game: i, generation: managed.instance_id(i), peer: peer, id: 0, name: LIVE.members[peer].name, cloud: false }
+            let source = CopySource { game: i, generation: managed.instance_id(i), peer: peer, id: 0, name: service_name(peer), cloud: false }
             if await fetch_backup(&source, managed.COPY_CATALOG, &[0; 32], 0, &mut reply) != 200 { continue }
             var at = FILE_RESULT
             while at + 8 <= mem.len(&reply) {

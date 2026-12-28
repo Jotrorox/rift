@@ -1,0 +1,154 @@
+// The active configuration and its candidate each own an index and two
+// variable-size columns. Each language has its own entry budget. Lookup
+// visits only one hash chain and copies a single template before rendering.
+use encoding.json
+use mem
+use str
+
+const MESSAGE_BUCKETS: usize = 8192
+const MAX_LANGUAGES: usize = 64
+struct Message {
+    key: Part, lang: Part, text: Part, declarations: Part, plugin: u8, next: u32,
+}
+static var TEMPLATES: Option<mem.Rows<u8>> = None
+static var MESSAGES: Option<mem.Rows<Message>> = None
+
+fn take_templates() -> mem.Rows<u8> {
+    let owned = TEMPLATES
+    TEMPLATES = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
+
+fn take_messages() -> mem.Rows<Message> {
+    let owned = MESSAGES
+    MESSAGES = None
+    match owned { Some(rows) => rows, None => mem.rows<Message>() }
+}
+
+fn reset_messages(cfg: &mut Settings, index: usize) {
+    var bytes = take_templates()
+    erase_row(&mut bytes, index)
+    TEMPLATES = Some(bytes)
+    var rows = take_messages()
+    erase_row(&mut rows, index)
+    MESSAGES = Some(rows)
+    cfg.index = index
+    cfg.heads = [0; MESSAGE_BUCKETS]
+}
+
+fn append_text(bytes: &mut mem.Buffer<u8>, value: &[u8]) -> Part {
+    let at = mem.len(bytes)
+    mem.try_extend(bytes, value).unwrap()
+    Part { start: at, to: mem.len(bytes) }
+}
+
+fn insert_message(cfg: &mut Settings, key: &[u8], lang: &[u8], template: &[u8], plugin: u8, declarations: &[u8]) -> bool {
+    let b = str.hash(key) as usize & (MESSAGE_BUCKETS - 1)
+    var templates = take_templates()
+    var entries = take_messages()
+    var bytes = mem.empty<u8>()
+    var rows = mem.empty<Message>()
+    let ready = reserve_row(&mut templates, cfg.index) && reserve_row(&mut entries, cfg.index)
+    var ok = false
+    if ready {
+        mem.swap_row(&mut templates, cfg.index, &mut bytes)
+        mem.swap_row(&mut entries, cfg.index, &mut rows)
+        var id = cfg.heads[b]
+        while id != 0 {
+            let item = mem.values(&rows)[id as usize - 1]
+            let src = mem.values(&bytes)
+            if item.plugin == plugin && equal(key, &src[item.key.start..item.key.to]) &&
+                equal(lang, &src[item.lang.start..item.lang.to]) { break }
+            id = item.next
+        }
+        let size = key.len() + lang.len() + template.len() + declarations.len()
+        if id == 0 && mem.try_reserve(&mut bytes, size).is_ok() && mem.try_reserve(&mut rows, 1).is_ok() {
+            let entry = Message {
+                key: append_text(&mut bytes, key), lang: append_text(&mut bytes, lang),
+                text: append_text(&mut bytes, template), declarations: append_text(&mut bytes, declarations),
+                plugin: plugin, next: cfg.heads[b],
+            }
+            mem.try_push(&mut rows, entry).unwrap()
+            cfg.heads[b] = mem.len(&rows) as u32
+            ok = true
+        }
+        mem.swap_row(&mut templates, cfg.index, &mut bytes)
+        mem.swap_row(&mut entries, cfg.index, &mut rows)
+    }
+    let _ = mem.release(bytes)
+    let _ = mem.release(rows)
+    TEMPLATES = Some(templates)
+    MESSAGES = Some(entries)
+    ok
+}
+
+// At a given locale the operator wins over the adjacent messages.toml.
+// The plugin's default still supplies the argument contract when the
+// operator replaces a template.
+fn lookup(cfg: &Settings, key: &[u8], lang: &[u8], text: &mut [u8; >..], params: &mut [u8; >..], plugin_only: bool = false) -> bool {
+    var id = cfg.heads[str.hash(key) as usize & (MESSAGE_BUCKETS - 1)]
+    if id == 0 { return false }
+    let want = locale(lang)
+    let generic = &want[0..str.find(&want, 95).unwrap_or(want.len())]
+    let fallback = view(cfg, cfg.default_lang)
+    let templates = take_templates()
+    let entries = take_messages()
+    let bytes = mem.row(&templates, cfg.index)
+    let rows = mem.row(&entries, cfg.index)
+    var rank: u8 = 0
+    var best = BLANK
+    while id != 0 {
+        let item = rows[id as usize - 1]
+        id = item.next
+        if plugin_only && item.plugin == 0 || !equal(key, &bytes[item.key.start..item.key.to]) { continue }
+        let tag = &bytes[item.lang.start..item.lang.to]
+        if item.plugin != 0 && tag.len() == 0 {
+            params.extend(&bytes[item.declarations.start..item.declarations.to])
+        }
+        let score: u8 = if want.len() > 0 && equal(tag, &want) { 8 } else if generic.len() > 0 && equal(tag, generic) { 6 } else if equal(tag, fallback) { 4 } else if tag.len() == 0 { 2 } else { 0 }
+        if score > item.plugin && score - item.plugin > rank {
+            rank = score - item.plugin
+            best = item.text
+        }
+    }
+    if rank != 0 { text.extend(&bytes[best.start..best.to]) }
+    MESSAGES = Some(entries)
+    TEMPLATES = Some(templates)
+    rank != 0
+}
+
+fn has_template(cfg: &Settings, key: &[u8]) -> bool {
+    var text: [u8; >..] = []
+    var params: [u8; >..] = []
+    lookup(cfg, key, "", &mut text, &mut params)
+}
+
+// A plugin declaration starts with a sentinel even when it takes no
+// arguments. Its remaining pairs double as sample arguments at load time.
+fn bindings(params: &[u8], args: &[u8]) -> bool {
+    if params.len() == 0 { return true }
+    let sample = &params[1..params.len()]
+    var k: usize = 0
+    var count: usize = 0
+    while k < sample.len() {
+        let sep = str.find_from(sample, 0, k).unwrap_or(sample.len())
+        if sep == sample.len() { return false }
+        let style = sample[k] == b'@'
+        let start = if style { k + 1 } else { k }
+        let (typed, part) = match argument(args, &sample[start..sep]) { Some(a) => a, None => return false }
+        if typed {
+            let doc = match json.parse(&args[part.start..part.to], &mut NODES) { Ok(d) => d, Err(_) => return false }
+            if doc.has("style") != style { return false }
+        } else if style { return false }
+        k = str.find_from(sample, 0, sep + 1).unwrap_or(sample.len()) + 1
+        count += 1
+    }
+    var n: usize = 0
+    k = 0
+    while k < args.len() {
+        let sep = match str.find_from(args, 0, k) { Some(j) => j, None => return false }
+        k = str.find_from(args, 0, sep + 1).unwrap_or(args.len()) + 1
+        n += 1
+    }
+    count == n
+}
