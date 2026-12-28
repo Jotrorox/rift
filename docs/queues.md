@@ -77,8 +77,9 @@ and a pending reservation at the destination until the new login succeeds.
 ## Multiple proxies
 
 Enable `cluster.queues` and configure storage on every member for a
-coordinated queue. Keep backend names and capacities consistent across
-members. The shared maximum counts 32,768 session slots on each of 255
+coordinated queue. Keep backend names, slot order and capacities consistent
+across members. These are part of the [stored queue layout](clustering.md#queue-reservations).
+To take a server out of rotation, drain it and leave its slot in place. The shared maximum counts 32,768 session slots on each of 255
 members. A smaller network or a lower login limit reduces the number of
 players who can actually join. The leader records reservations and order through Raft.
 During a loss of quorum, new coordinated reservations wait or fail.

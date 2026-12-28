@@ -1,0 +1,180 @@
+// Use the same ID maps as the packet codecs. A reversible rename or a
+// legacy data variant keeps its native appearance.
+use link
+use presentation.catalog
+use wire
+
+fn inventory_item_id(r: &Reader, id: i32) -> i32 {
+    let lo = r.source.min(r.target)
+    if lo == 404 { return flatten_map(r.source, FLATTEN_ITEM, id) }
+    if lo >= 758 && lo <= 762 { return wild_id(r.source, r.target, WILD_ITEM, id) }
+    if lo == 764 || lo == 765 { return armored_map(r, ArmoredSet.Item, id) }
+    remap(r, Registry.Item, id)
+}
+
+fn standin_name(r: &mut Reader) -> &[u8] {
+    if r.source <= r.target || r.bad { return "" }
+    let start = r.at
+    let id = if r.source < 404 { int16(r) as i32 } else if r.source < 766 {
+        if flag(r) { vint(r) } else { -1 }
+    } else if vint(r) > 0 { vint(r) } else { -1 }
+    r.at = start
+    if r.bad || id < 0 || id == 65535 { return "" }
+    if r.target == 340 {
+        let (base, data) = flatten_data(id)
+        if base < 0 || flatten_variant(base, data) == id { return "" }
+        if base == 383 {
+            let (egg, _) = flatten_egg(id, "")
+            if egg >= 0 { return "" }
+        }
+    } else {
+        let standin = inventory_item_id(r, id)
+        if standin < 0 { return "" }
+        let source = r.source
+        r.source = r.target
+        r.target = source
+        let restored = inventory_item_id(r, standin)
+        r.target = r.source
+        r.source = source
+        if restored == id { return "" }
+    }
+    catalog.item_name(r.source, id).unwrap_or("")
+}
+
+fn inventory_item(r: &mut Reader, creative: bool = false) {
+    let lo = r.source.min(r.target)
+    if lo == 340 || lo == 404 { flatten_stack(r) } else if lo < 758 { slot(r) } else if lo <= 762 {
+        wild_stack(r)
+    } else if lo == 764 || lo == 765 { armored_stack(r) } else { stack(r, creative, 0) }
+}
+
+fn standin_text(version: i32, name: &[u8]) -> [u8; ..192] {
+    var text: [u8; ..192] = []
+    let json = version > 340 && version < 766
+    if json { text.extend("{\"text\":\"") }
+    var upper = true
+    for b in name {
+        if b == b'_' { text.push(b' '); upper = true } else {
+            text.push(if upper && b >= b'a' && b <= b'z' { b - 32 } else { b })
+            upper = false
+        }
+    }
+    if json { text.extend("\",\"italic\":false}") }
+    text
+}
+
+fn standin_component(r: &mut Reader, kind: i32, added: bool) {
+    if kind == 6 || added && kind == 5 { r.named_item = true }
+    if kind == 1 || added && kind == 2 { r.stack_limit = true }
+}
+
+// Insert an item_name component before the existing additions, or a
+// display.Name tag inside the existing NBT compound. Leave explicit
+// names, lore, component removals and all unrelated server data intact.
+fn label_standin(raw: &mut [u8], version: i32, name: &[u8], named: bool, limit: bool, out: &mut [u8; >..]) {
+    if name.len() == 0 || name.len() > 150 { out.extend(raw); return }
+    let text = standin_text(version, name)
+    var p = reader(raw, version, version, out)
+    if version >= 766 {
+        // A stack of straw beds can be represented by yellow beds, but
+        // their default limit is one. Preserve explicit limits and avoid
+        // adding a stack limit to an explicitly damageable item.
+        let quantity = vint(&mut p)
+        let stackable = quantity > 1 && quantity <= 99 && !limit
+        if named && !stackable { out.extend(raw); return }
+        let _ = vint(&mut p)
+        let head = p.at
+        let added = count(&mut p)
+        let removed = p.at
+        let _ = count(&mut p)
+        let n = added + (if named { 0 } else { 1 }) + (if stackable { 1 } else { 0 })
+        if p.bad || n > 256 { out.extend(raw); return }
+        out.extend(&raw[0..head])
+        wire.put_varint(out, n as i32)
+        // The removed count is a VarInt. Preserve its original encoding.
+        out.extend(&raw[removed..p.at])
+        if stackable { out.extend(&[1, if quantity > 64 { 99 } else { 64 }]) }
+        if !named {
+            out.push(if version >= 774 { 9 } else { 6 })
+            out.push(8)
+            put_nbt_string(out, &text)
+        }
+        out.extend(&raw[p.at..raw.len()])
+        return
+    }
+    if version < 404 { skip(&mut p, 2) } else { skip(&mut p, 1); let _ = vint(&mut p) }
+    skip(&mut p, if version == 340 { 3 } else { 1 })
+    let start = p.at
+    let tag = byte(&mut p)
+    if tag == 0 && !p.bad {
+        out.extend(&raw[0..start])
+        out.push(10)
+        if version < 764 { out.extend(&[0, 0]) }
+        caves_new_display(out, &text)
+        out.push(0)
+        return
+    }
+    if tag != 10 { out.extend(raw); return }
+    if version < 764 { let _ = nbt_string(&mut p) }
+    let root = Field { kind: 10, start: start, value: p.at, stop: p.end }
+    let display = flatten_child(&mut p, root, "display")
+    let existing = flatten_child(&mut p, display, "Name")
+    if p.bad || existing.kind != 0 || display.kind != 0 && display.kind != 10 { out.extend(raw); return }
+    let insert = (if display.kind == 10 { display.stop } else { root.stop }) - 1
+    out.extend(&raw[0..insert])
+    if display.kind == 10 { name_field(out, "Name", &text) } else { caves_new_display(out, &text) }
+    out.extend(&raw[insert..raw.len()])
+}
+
+// A later stage already chose a stand-in for this slot. Preserve the
+// exact input where older formats change JSON names, lore or component
+// order. A lone item_name passes unchanged across component revisions.
+fn preserve_projection(t: &State, r: &mut Reader, index: usize) -> bool {
+    if t.projected_slots[index / 64] & ((1 as u64) << ((index % 64) as u64)) == 0 { return false }
+    if r.target == 340 || r.target == 404 || r.source == 766 && r.target == 765 { return true }
+    if r.source < 766 { return false }
+    let start = r.at
+    var projected = false
+    if vint(r) > 0 {
+        let _ = vint(r)
+        let added = vint(r)
+        let removed = vint(r)
+        projected = added > 1 || removed > 0
+    }
+    r.at = start
+    projected
+}
+
+fn observe_item(t: &mut State, r: &mut Reader, window: i32, index: usize) {
+    let save = window >= 0 && window < 254 && index < 256
+    if save { standin_forget(t, window, index) }
+    let name = standin_name(r)
+    if name.len() == 0 && (!save || !preserve_projection(t, r, index)) { inventory_item(r); return }
+
+    // Some converters edit equal-width fields in place. Save the original
+    // bytes before such edits, limited to what a record can retain.
+    let start = r.at
+    var source: [u8; >..] = []
+    if save { source.extend(&r.bytes[start..(start + PAGE_SIZE - STANDIN_HEADER).min(r.end)]) }
+    flush_to(r, start)
+    var converted: [u8; >..] = []
+    var item = reader(&mut r.bytes[start..r.end], r.source, r.target, &mut converted)
+    item.enchantments = r.enchantments
+    inventory_item(&mut item)
+    flush_to(&mut item, item.at)
+    if item.bad { r.bad = true; return }
+    r.at += item.at
+    r.mark = r.at
+    var visible: [u8; >..] = []
+    label_standin(&mut converted, r.target, name, item.named_item, item.stack_limit, &mut visible)
+    if visible.len() > link.MAX_PACKET || r.out.len() > link.MAX_PACKET - visible.len() { r.bad = true; return }
+    r.out.extend(&visible)
+    let size = r.at - start
+    if !save || size > source.len() || visible.len() > 65535 { return }
+    var original: [u8; >..] = []
+    var expected: [u8; >..] = []
+    if standin_wire(&mut source[0..size], r.source, r.target, &mut original) &&
+        standin_wire(&mut visible, r.target, r.source, &mut expected) {
+        standin_save(t, window, index, &expected, &original)
+    }
+}

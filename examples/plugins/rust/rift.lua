@@ -11,6 +11,7 @@ return {
     components = {
         welcome = {
             path = "welcome.wasm",
+            hot_reload = true,
             config_json = '{"blocked_name":"Blocked"}',
             allow = {
                 "players.menu", "players.message", "players.get",

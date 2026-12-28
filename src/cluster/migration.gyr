@@ -334,8 +334,6 @@ fn apply_assignments() {
         }
         if route != 0 { managed.delegate(i, host, LIVE.services.wait_ms) }
     }
-    if !managed.save_placements() { fatal("cannot save committed game registrations") }
-    MAP_CHANGED = false
 }
 
 fn release_move(aborted: bool) {
@@ -388,6 +386,10 @@ fn relocation_tick() {
         }
         apply_assignments()
     }
+    // Both live checkpoints and moves install committed placements. A
+    // deferred SQL write must never rerun retirement or installation.
+    if !managed.save_placements(MAP_CHANGED) { fatal("cannot save committed game registrations") }
+    MAP_CHANGED = false
     if job.ticket == 0 { return }
     if FINISHED_MOVE == job.ticket { finish_move_report(i); return }
     if !in_progress() {

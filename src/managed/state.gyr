@@ -28,6 +28,7 @@ static var STATE_REVISION: u64 = 0
 static var NEXT_STATE: [u8; ..1024] = []
 static var STARTUP: u8 = 0
 static var DONE: bool = false
+static var PLACEMENTS_DIRTY: bool = false
 
 struct Registration { known: bool, active: bool, disabled: bool, paused: bool, dev: bool, removing: bool }
 const UNSET: Registration = Registration { known: false, active: false, disabled: false, paused: false, dev: false, removing: false }
@@ -70,7 +71,7 @@ fn change_at(i: usize, target: usize, change: Change) -> Registration {
     r
 }
 
-fn persist(target: usize, change: Change, advance: bool = true) -> bool {
+fn persist(target: usize, change: Change, advance: bool = true, placement: bool = false) -> bool {
     if advance && STATE_REVISION >= 0xfffffffffffffffe { return false }
     let revision = if advance { STATE_REVISION + 1 } else { STATE_REVISION }
     if STATE.len() == 0 && !database.enabled() { STATE_REVISION = revision; return true }
@@ -100,7 +101,14 @@ fn persist(target: usize, change: Change, advance: bool = true) -> bool {
     fmt.push(&mut out, "],\"slot_count\":{},\"schedule\":{},\"revision\":{}}}\n", count, SCHEDULE, revision)
     if out.len() > MAX_STATE { return false }
     if database.enabled() {
-        if !database.write(database.Component.Managed, &out) { return false }
+        // Only a placement already committed through Raft can advance
+        // without a local SQL commit. Any later full image includes it.
+        if database.write(database.Component.Managed, &out) {
+            PLACEMENTS_DIRTY = false
+        } else {
+            if !placement || !database.recovering() { return false }
+            PLACEMENTS_DIRTY = true
+        }
     } else if let Err(e) = file.write_atomic_mode(&STATE, &out, 0x180) {
         logger.error(fmt.text(n = 1024, "cannot save managed_state: {}", os.strerror(e)).bytes())
         return false

@@ -6,6 +6,7 @@ use math.crc32c
 use os.file
 use os.path as paths
 use os.sys
+use raft.disk
 use str
 
 const MAX_DISK: usize = 2 * MAX_CHECKPOINT + 4 * PAYLOAD
@@ -45,9 +46,7 @@ fn compact_journal(changes: bool) -> bool {
     FILE_SIZE[if changes { 1 } else { 0 }] = buf.len()
     let parent = paths.dirname(path)
     let name: &[u8] = if parent.len() == 0 { "." } else { parent }
-    let dir = match file.open_with(name, sys.O_RDONLY | sys.O_DIRECTORY, 0) { Ok(d) => d, Err(_) => return false }
-    let flushed = file.sync(&dir).is_ok()
-    file.close(dir).is_ok() && flushed
+    disk.sync_directory(name).is_ok()
 }
 
 fn live_size(changes: bool) -> usize {
@@ -91,8 +90,11 @@ fn persist(index: usize, opcode: u8, owner: &[u8], args: &[u8]) -> bool {
     let crc = crc32c.of(&frame[4..frame.len()])
     word(&mut frame, crc)
     bytes.set_u32be(&mut frame, 0, (frame.len() - 4) as u32)
-    var f = match regular_file(path, sys.O_WRONLY | sys.O_APPEND) { Some(v) => v, None => return false }
-    let ok = file.size(&f).unwrap_or(0) == previous as u64 && file.write(&mut f, &frame).is_ok() && file.sync_data(&f).is_ok()
+    // The journal lock excludes other writers. Windows requires full
+    // write access to flush a handle, so seek to the verified end.
+    var f = match regular_file(path, sys.O_WRONLY) { Some(v) => v, None => return false }
+    let ok = file.seek(&mut f, file.Seek.End(0)).ok() == Some(previous as u64) &&
+        file.write(&mut f, &frame).is_ok() && file.sync_data(&f).is_ok()
     if file.close(f).is_err() || !ok { return false }
     FILE_SIZE[lane(index)] += frame.len()
     true

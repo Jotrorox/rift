@@ -51,6 +51,9 @@ pub fn check_health(out: &mut [u8; >..]) -> bool {
             out.extend("rift: error: cluster configuration is pending installation or restart\n")
             ok = false
         }
+        if limits_pending() {
+            out.extend("rift: warning: cluster network limits are waiting for voter agreement or application\n")
+        }
         if !templates_ready() {
             out.extend("rift: error: cluster template synchronization is incomplete\n")
             ok = false

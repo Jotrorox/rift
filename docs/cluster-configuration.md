@@ -53,7 +53,9 @@ If the standalone Lua store used `storage.path`, remove that field from the
 new configuration and pass its previous path on the command line. Do the
 same for a separate permission store. Omit the corresponding option for
 data already in the configured instance database. File arguments are
-relative to the current working directory.
+relative to the current working directory. Keep a permission file's
+`.audit` archive alongside it. Init verifies and copies its committed
+history, including any archived pages stored in a source database.
 
 ```sh
 export RIFT_PEER=alpha
@@ -76,8 +78,10 @@ working files and worlds backed up separately.
 Once a revision has committed and validated, the host keeps a private
 checksummed copy beside the main file, for example `alpha.lua.deployed`.
 A normal start with a missing main file uses this copy, validates its Lua
-and its match to the original Raft disk, and restores the working file with
-owner-only access. The peer then catches up with the cluster. A damaged
+and its match to the original Raft disk, and restores the working file.
+Linux and macOS use owner-only access. On Windows, restrict the configuration
+directory because new files inherit its permissions.
+The peer then catches up with the cluster. A damaged
 copy or missing Raft disk stops this recovery. If a crash leaves the main
 file at a previous deployment, Rift recognizes the exact bytes of the last
 64 revisions and restores the current one before opening game listeners.
@@ -195,7 +199,7 @@ a deployment. A reload of the committed source refreshes the local Lua VM.
 
 ## Roll out a change that needs a restart
 
-A change to game listeners, removing a backend, a change to messaging or
+A change to game listeners, messaging or
 Lua storage settings and some cluster, authentication and managed server
 changes require a restart. Identity changes that would invalidate the Raft
 disk, such as a different group or storage path, cannot be deployed. A
@@ -206,9 +210,16 @@ members, update the existing credential on every host and restart the
 group together. Never bootstrap replacement voters to work around an
 authentication failure.
 
-If any validating peer needs a restart, the cluster stages the entire
-revision. Each host writes the file and keeps its previous interpreter,
-listeners and settings until restart. A save, rollback or
+The [network admission limits](clustering.md#change-network-limits)
+`cluster.max_players`, `cluster.peer_timeout_ms` and
+`cluster.partition_grace_ms` take effect in Raft order. Changing just
+these settings allows a live reload. If a revision also changes a
+restart-only setting, the log still applies the network limits immediately
+so all replicas make the same decisions during the rollout.
+
+If any validating peer needs a restart, each host writes the new file and
+keeps its previous interpreter, listeners and other local settings until
+restart. A save, rollback or
 `POST /api/reload` returns HTTP 202. The response sets
 `pending_restart = true` and names the affected sections. A save or
 rollback also reports `applied = false`. Use `rift admin reload` to

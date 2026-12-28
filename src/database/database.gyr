@@ -2,7 +2,7 @@
 // the database commit before publishing the corresponding in-memory state.
 use control
 pub use database_io.{Component, Backend, Settings, DEFAULT, identifier, CAPACITY, HISTORY_PAGE, IMPORT_ROWS}
-use database_io.{BLOCK, Boot, Job, Op, Reply, valid_payload}
+use database_io.{BLOCK, Boot, Job, Op, valid_payload}
 use fmt
 use logger
 use os
@@ -12,18 +12,22 @@ use thread
 pub static var CHECK_ONLY: bool = false
 pub static var STRICT: bool = false
 
-struct Health { ok: bool }
+struct Health { outcome: Outcome, pending: bool }
+enum Outcome { Success, Unavailable, Failed }
+struct Completion { outcome: Outcome, size: usize }
 struct Block { bytes: [u8; ..BLOCK] }
 
 static var CURRENT: Settings = DEFAULT
 static var CONFIGURED: bool = false
 static var OWNER: Option<thread.Thread> = None
 static var LOST: bool = false
+static var PAUSED: bool = false
 
 pub fn enabled() -> bool { CURRENT.backend != Backend.Disabled }
 pub fn permissions() -> bool { enabled() && CURRENT.permissions }
 pub fn track_players() -> bool { CURRENT.players }
 pub fn failed() -> bool { LOST }
+pub fn recovering() -> bool { PAUSED }
 
 fn same(a: &Settings, b: &Settings) -> bool {
     a.backend == b.backend && a.standby == b.standby && a.timeout_ms == b.timeout_ms &&
@@ -53,10 +57,10 @@ fn receive(size: usize, out: &mut [u8; >..]) {
 
 // Read and write are synchronous, so at most one exchange has a payload in
 // flight. The timer's independent reply queue cannot consume normal results.
-fn reply(job: Job, ok: bool, data: &[u8]) {
-    if job.op == Op.Ping { thread.qput(Health { ok: ok }); return }
-    let body = ok && (job.op == Op.Get || job.op == Op.Count)
-    thread.qput(Reply { ok: ok, size: if body { data.len() } else { 0 } })
+fn reply(job: Job, result: Outcome, data: &[u8]) {
+    if job.op == Op.Ping { thread.qput(Health { outcome: result, pending: false }); return }
+    let body = result == Outcome.Success && (job.op == Op.Get || job.op == Op.Count)
+    thread.qput(Completion { outcome: result, size: if body { data.len() } else { 0 } })
     if body { send(data) }
 }
 
@@ -69,12 +73,16 @@ fn lost() {
 }
 
 fn exchange(op: Op, item: Component, input: &[u8]) -> Option<usize> {
-    if OWNER.is_none() || LOST { return None }
+    if OWNER.is_none() || LOST || recovering() { return None }
     thread.qput(Job { op: op, slot: item, size: input.len() })
     send(input)
-    let result = thread.qget<Reply>()
-    if result.ok { return Some(result.size) }
-    if !CHECK_ONLY { lost() }
+    let result = thread.qget<Completion>()
+    // A queued ping always completed before this synchronous result.
+    // Drain it first so a delayed success cannot clear a newer pause.
+    poll_health()
+    PAUSED = result.outcome == Outcome.Unavailable
+    if result.outcome == Outcome.Success { return Some(result.size) }
+    if !CHECK_ONLY && result.outcome == Outcome.Failed { lost() }
     None
 }
 
@@ -151,19 +159,25 @@ pub fn open(settings: Settings) -> bool {
     }
 }
 
-// The main executor stays responsive while the database thread checks the
-// session. A lost session never reconnects under an old in-memory snapshot.
+// Pings continue during a server outage. Only the worker can resume service
+// after reclaiming the session lock and verifying the durable owner token.
 static var NEXT_PING: u64 = 0
 static var PENDING: bool = false
 
+fn poll_health() {
+    while PENDING {
+        var status = Health { outcome: Outcome.Failed, pending: false }
+        if !thread.qpoll(&mut status) { return }
+        PENDING = status.pending
+        if status.outcome == Outcome.Failed { lost(); return }
+        PAUSED = status.outcome == Outcome.Unavailable
+    }
+}
+
 pub fn tick(now_ms: u64) {
     if !enabled() || OWNER.is_none() || LOST { return }
-    if PENDING {
-        var status = Health { ok: false }
-        if !thread.qpoll(&mut status) { return }
-        PENDING = false
-        if !status.ok { lost(); return }
-    }
+    poll_health()
+    if PENDING || LOST { return }
     if now_ms >= NEXT_PING {
         NEXT_PING = now_ms + 1000
         thread.qput(Job { op: Op.Ping, slot: Component.Managed, size: 0 })

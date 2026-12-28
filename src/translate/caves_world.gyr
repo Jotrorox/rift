@@ -178,6 +178,6 @@ fn caves_world(t: &mut State, r: &mut Reader, login: bool) {
             t.serial = 0
             t.window = 0
         }
-        t.tracked.clear()
+        clear_tracking(t)
     }
 }

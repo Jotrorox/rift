@@ -491,6 +491,38 @@ def check(binary):
                     reason = client.until("disconnect")
                     assert text in reason, (destination, reason)
                 assert len(lobby.connections) == before, "explicit restriction bypassed by fallback"
+        # A manual return stages the whole hub list. Explicit /server
+        # requests remain pinned, even when aimed at its first entry.
+        with network(binary, targets, hubs=("failed", "offline", "survival", "backup"),
+                     access="survival={allow={}}") as port:
+            for command in ("hub", "lobby"):
+                with NetworkClient(port, command) as client:
+                    client.joined("lobby")
+                    blocked, before = len(survival.connections), len(backup.connections)
+                    client.command("server failed")
+                    client.until("message")
+                    client.probe("lobby")
+                    assert len(survival.connections) == blocked and len(backup.connections) == before
+                    client.command(command)
+                    client.joined("backup")
+                    client.probe("backup")
+                    assert client.transitions == 1
+                    assert len(survival.connections) == blocked and len(backup.connections) == before + 1
+                    attempts = len(failed.connections)
+                    client.command(command)
+                    client.until("message", b"already")
+                    client.probe("backup")
+                    assert len(failed.connections) == attempts
+        for hubs, reason in ((("failed", "offline"), b"cannot be reached"),
+                             (("failed", "banned", "backup"), b"Explicit login ban")):
+            with network(binary, targets, hubs=hubs) as port, NetworkClient(port) as client:
+                client.joined("lobby")
+                before = len(backup.connections)
+                client.command("hub")
+                client.until("message", reason)
+                client.probe("lobby")
+                assert client.transitions == 0 and len(backup.connections) == before
+        print("PASS: ordered /hub and /lobby, direct targets and terminal preflight refusal")
         with network(binary, targets, hubs=("offline", "backup", "lobby"),
                      access="backup={allow={}}") as port:
             with NetworkClient(port) as client:

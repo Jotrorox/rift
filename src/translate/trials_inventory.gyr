@@ -24,6 +24,7 @@ fn trials_slot(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]) 
         return
     }
     if id == 90 || id == 102 {
+        var index: usize = 256
         if r.target < 768 {
             r.out.push(21)
             if id == 90 {
@@ -32,15 +33,16 @@ fn trials_slot(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]) 
                 r.out.extend(&[255, 255])
             } else {
                 let slot = vint(r)
+                index = caves_player_slot(slot as usize)
                 if slot < -32768 || slot > 32767 { r.bad = true }
                 r.out.extend(&[254, 0, (slot >> 8) as u8, slot as u8])
                 r.mark = r.at
             }
         } else {
             r.out.push(id as u8)
-            if id == 102 { let _ = vint(r) }
+            if id == 102 { index = caves_player_slot(vint(r) as usize) }
         }
-        trials_stack(r, 0)
+        observe_item(t, r, 0, index)
         return
     }
     r.out.push(id as u8)
@@ -48,10 +50,12 @@ fn trials_slot(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]) 
     let state = vint(r)
     if container == 0 || r.target == 767 && r.source == 768 { t.window = state }
     if id == 19 {
-        for _i in 0..count(r) {
-            trials_stack(r, 0)
+        standin_forget(t, container)
+        for i in 0..count(r) {
+            observe_item(t, r, container, i)
             if r.bad { return }
         }
+        observe_item(t, r, -1, 0)
     } else {
         let slot = int16(r)
         if r.target == 767 && r.source == 768 && container == 0 && slot >= 5 && slot <= 8 && t.slots[0] != 0 && t.slots[5] != 0 {
@@ -59,7 +63,7 @@ fn trials_slot(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]) 
             // armour changes. Mirror this change as player equipment.
             flush_to(r, r.at)
             let first = r.out.len()
-            trials_stack(r, 0)
+            observe_item(t, r, container, slot as usize)
             flush_to(r, r.at)
             if !done(r) { return }
             let last = r.out.len()
@@ -70,21 +74,10 @@ fn trials_slot(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]) 
             for i in first..last { r.out.push(r.out[i]) }
             return
         }
+        if container == -2 { observe_item(t, r, 0, caves_player_slot(slot as usize)) } else {
+            observe_item(t, r, container, slot as usize)
+        }
     }
-    trials_stack(r, 0)
-}
-
-fn trials_click(r: &mut Reader) {
-    let _ = trials_window(r)
-    let _ = vint(r)
-    skip(r, 3)
-    let _ = vint(r)
-    for _i in 0..count(r, 128) {
-        skip(r, 2)
-        trials_stack(r, 0)
-        if r.bad { return }
-    }
-    trials_stack(r, 0)
 }
 
 fn trials_merchant(r: &mut Reader) {

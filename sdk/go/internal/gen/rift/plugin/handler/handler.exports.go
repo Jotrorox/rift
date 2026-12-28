@@ -17,7 +17,8 @@ var Exports struct {
 
 	// Reload represents the caller-defined, exported function "reload".
 	//
-	// Reserved. A Lua reload preserves existing component instances.
+	// Apply new config_json on the running instance when hot_reload is true.
+	// Return an error to reject the change and keep the previous settings.
 	//
 	//	reload: func(config-json: string) -> result<_, string>
 	Reload func(configJSON string) (result cm.Result[string, struct{}, string])

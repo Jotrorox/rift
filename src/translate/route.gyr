@@ -45,6 +45,7 @@ fn recycle(steps: &mem.Buffer<u8>) {
     for i in 0..count {
         var t = read_step(steps, i)
         discard(&mut t)
+        clear_tracking(&mut t)
         release_pages(&mut t.responses)
     }
     ALLOCATED -= count
@@ -135,6 +136,8 @@ fn traverse(r: &mut Route, begin: usize, end: usize, down: bool, phase: u8, pack
     var ends: [usize; >..<] = []
     if count == 0 { out.extend(packet); return Ok(()) }
     data.extend(packet)
+    var carried = false
+    var projected: [u64; 4] = [0; 4]
     for i in 0..count {
         let slot = if down { end - i - 1 } else { begin + i }
         if i != 0 {
@@ -147,7 +150,18 @@ fn traverse(r: &mut Route, begin: usize, end: usize, down: bool, phase: u8, pack
             cuts.clear()
         }
         var t = read_step(&r.steps, slot)
+        // When an old client supplies a complete carried stack, keep it
+        // inside the route until every stage can inspect it. Only the last
+        // stage sends hashes. These flags are never read from the wire.
+        t.full_carried = carried
+        carried = !down && i + 1 < count && (carried || t.client == 769 && t.backend == 770)
+        t.forward_carried = carried
+        // Track the affected slot numbers through this packet only.
+        // Another stage may project a substitute's name or components
+        // through a format that cannot be rebuilt byte for byte.
+        t.projected_slots = projected
         let result = pass_stage(&mut t, down, phase, &mut data, &ends, out, cuts)
+        projected = t.projected_slots
         // Keep ownership of any pages acquired before an invalid packet.
         write_step(&mut r.steps, slot, t)
         result?

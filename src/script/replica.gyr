@@ -41,9 +41,13 @@ pub fn restore_store(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
 }
 
 pub fn project_store() {
-    if !STORE_PROJECTION || database.CHECK_ONLY || cluster.is_witness() { return }
+    if !STORE_PROJECTION || database.CHECK_ONLY || cluster.is_witness() || database.recovering() { return }
     STORE_PROJECTION = false
-    if STORAGE.sql && !save_store(&IMAGES[ACTIVE_IMAGE]) { logger.error("cannot mirror the committed Lua store to SQL") }
+    if STORAGE.sql && !save_store(&IMAGES[ACTIVE_IMAGE]) {
+        // Retry the latest committed image, never the counter operation.
+        STORE_PROJECTION = database.recovering()
+        logger.error("cannot mirror the committed Lua store to SQL")
+    }
 }
 
 pub fn apply_store(r: &mut bytes.Reader) -> Result<cluster.Outcome, bytes.Error> {

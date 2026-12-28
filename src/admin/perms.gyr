@@ -27,7 +27,7 @@ fn permission_read(req: &http.MessageHead) -> bool {
 }
 
 fn permission_limit(req: &http.MessageHead) -> usize {
-    if req.method == http.Post && config.equal(req.path, "/api/perms/import") { return 16 * 1024 * 1024 }
+    if req.method == http.Post && config.equal(req.path, "/api/perms/import") { return permissions.IMPORT_UPLOAD_LIMIT }
     1024 * 1024
 }
 

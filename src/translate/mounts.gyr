@@ -27,7 +27,7 @@ fn mounts(t: &mut State, source: i32, to: i32, down: bool, phase: u8, id: i32, p
         return Ok(())
     }
     wire.put_varint(out, id)
-    if !down { server_packet(&mut r, id) } else {
+    if !down { server_packet(t, &mut r, id) } else {
         match id {
             1 => mount_spawn(t, &mut r),
             36 => explosion(&mut r),

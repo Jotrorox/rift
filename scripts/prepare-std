@@ -16,6 +16,7 @@ delta=scripts/gyr-tls-ip.patch
 wake=scripts/gyr-io-capacity.patch
 signals=scripts/gyr-sighup.patch
 members=scripts/gyr-raft-members.patch
+windows=scripts/gyr-raft-windows.patch
 poll=scripts/gyr-quic-poll.patch
 parser=src/proxyproto/address.gyr
 wasi=scripts/gyr-wasi-host.patch
@@ -25,6 +26,7 @@ stamp=$(
     cksum "$lib/wasm/src/wasi/context.gyr" "$delta" "$wake" "$std/os/wake/wake.gyr" "$std/os/uring/uring.gyr" "$std/os/iocp/iocp.gyr" "$parser" "$0" "$std/tls/tls.gyr" "$std/tls/x509.gyr"
     cksum "$wasi" components/support/wasi_*.gyr "$lib/wasm/src/wasi/"p2_*.gyr
     cksum "$signals" "$std/hal/hosts/"*/manifest.gyr "$std/os/socket/tcp/tcp.gyr"
+    cksum "$windows" "$std/os/sys/sys.windows.gyr"
     cksum "$members" "$lib/raft/gyr.toml" "$lib/raft/src"/*.gyr "$lib/raft/src"/*/*.gyr "$lib/raft/quic/gyr.toml" "$lib/raft/quic/src"/*.gyr
     cksum "$poll" "$lib/quic/gyr.toml" "$lib/quic/src"/*.gyr "$lib/quic/src"/*/*.gyr
 )
@@ -48,6 +50,7 @@ cp -RL "$lib/raft/src" "$work/lib/raft/src"
 cp "$lib/raft/quic/gyr.toml" "$work/lib/raft/quic/"
 cp -RL "$lib/raft/quic/src" "$work/lib/raft/quic/src"
 patch -s -f -F 0 -d "$work/lib/raft" -p1 < "$members"
+patch -s -f -F 0 -d "$work" -p1 < "$windows"
 mkdir "$work/lib/quic"
 cp "$lib/quic/gyr.toml" "$work/lib/quic/"
 cp -RL "$lib/quic/src" "$work/lib/quic/src"

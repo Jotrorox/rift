@@ -233,6 +233,13 @@ def sessions(binary, root, lobby, games):
             client.joined("games")
             expected += "before:lobby:games:command|after:lobby:games:command:true|"
             eventually(output, lambda s: s == expected)
+            # A manual denial stops the command before any reservation.
+            # Recovery below may skip that same hub and use the next one.
+            client.command("hub")
+            client.until("message", b"No access to this hub.")
+            client.probe("games")
+            expected += "before:games:blocked:command|"
+            assert output() == expected
             proxy.command("transfer Tester lobby")
             client.joined("lobby")
             expected += "before:games:lobby:admin|after:games:lobby:admin:true|"

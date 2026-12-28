@@ -62,7 +62,7 @@ fn modern_input(t: &mut State, source: i32, to: i32, sent: i32, body: &mut [u8],
         return Ok(())
     }
     var r = reader(body, source, to, out)
-    server_packet(&mut r, id)
+    server_packet(t, &mut r, id)
     if !done(&r) { return Err(Fault.Invalid) }
     flush_to(&mut r, r.at)
     Ok(())

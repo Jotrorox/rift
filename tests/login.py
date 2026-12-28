@@ -38,9 +38,15 @@ def extensions(binary):
     observed = {}
 
     def pending(peer, name):
+        if name == "CookieOnly":
+            peer.send(5, cookie)
+            observed[name] = [peer.receive()]
+            raise EOFError
         peer.send(4, plugin)
         row = observed[name] = []
         row.append(peer.receive())
+        if name == "PluginOnly":
+            raise EOFError
         if name == "Repeated":
             peer.send(4, plugin)
             return
@@ -73,7 +79,7 @@ def extensions(binary):
     with servers("lobby", "games") as ((lobby, games), ports), ExitStack() as stack:
         lobby.login_queries = pending
         games.login_queries = staged
-        port, _ = stack.enter_context(proxy(binary, config(ports)))
+        port, _ = stack.enter_context(proxy(binary, config(ports, "fallbacks={lobby={'games'}}")))
         client = start(port, "Reader", stack)
         client.send(2, reply)
         assert client.receive() == (5, cookie)
@@ -89,6 +95,22 @@ def extensions(binary):
         player.moved()
         assert player.where() == "games"
         assert observed["staged"] == [(2, varint(377) + b"\0"), (4, cookie + b"\0")]
+        # A client has already answered a backend-specific request. EOF
+        # must not silently restart that exchange on a different server.
+        attempts = len(games.login_starts)
+        for name, request, response in (
+            ("PluginOnly", (4, plugin), (2, reply)),
+            ("CookieOnly", (5, cookie), (4, cookie + b"\0")),
+        ):
+            with Client(port, 2, 774) as interrupted:
+                interrupted.send(0, login_start(name, offline(name), 774))
+                kind, data = interrupted.receive()
+                assert kind == 3
+                interrupted.threshold = read_varint(io.BytesIO(data))
+                assert interrupted.receive() == request
+                interrupted.send(*response)
+                assert interrupted.receive()[0] == 0
+                assert observed[name] == [response] and len(games.login_starts) == attempts
         # A mismatched reply or duplicate query does not reach the backend.
         wrong = start(port, "Wrong", stack)
         wrong.send(2, varint(378) + b"\0")

@@ -6,6 +6,7 @@ use bus
 use cluster
 use history
 use config
+use control
 use plugins
 use fmt
 use lua
@@ -13,13 +14,16 @@ use lua.HostValue
 use managed
 use os.socket
 use permissions
+use players
+use queue
+use stats
 use policy
 use presentation
 use str
 
 const NOWHERE: socket.SocketAddr = socket.SocketAddr { ip: socket.IpAddr.V4([0; 4]), port: 0 }
 static var OLD_LISTENERS: [config.Listener; config.MAX_LISTENERS] = [config.Listener { name: [], addr: NOWHERE, route: config.NONE, by_host: false }; config.MAX_LISTENERS]
-static var OLD_BACKENDS: [config.Backend; config.MAX_BACKENDS] = [config.Backend { name: [], addr: NOWHERE, more: [] }; config.MAX_BACKENDS]
+static var OLD_BACKENDS: [config.Backend; config.MAX_BACKENDS] = [config.Backend { name: [], addr: NOWHERE, more: [], retired: false }; config.MAX_BACKENDS]
 static var OLD_DNS: [[u8; ..255]; config.MAX_BACKENDS] = [[]; config.MAX_BACKENDS]
 static var OLD_HOSTS: [config.Host; config.MAX_HOSTS] = [config.Host { listener: 0, name: [], backend: 0 }; config.MAX_HOSTS]
 static var OLD_NLISTENERS: usize = 0
@@ -29,7 +33,6 @@ static var OLD_METRICS: Option<socket.SocketAddr> = None
 static var OLD_ONLINE: bool = false
 static var OLD_FALLBACK: bool = false
 static var OLD_SECRET: [u8; ..1024] = []
-static var DECLARED: usize = 0 // static backends before managed servers
 
 fn begin() {
     OLD_LISTENERS = config.LISTENERS
@@ -66,7 +69,14 @@ fn revert() {
 }
 
 fn commit(rt: &Runtime) {
-    DECLARED = rt.declared
+    for i in 0..OLD_NBACKENDS {
+        if OLD_BACKENDS[i].retired != config.BACKENDS[i].retired ||
+            !config.equal(&OLD_BACKENDS[i].name, &config.BACKENDS[i].name) {
+            control.retire_drain(i, false, false)
+            control.clear_report(i)
+            control.HEALTHY[i] = true
+        }
+    }
     config.COMMANDS = rt.names
     config.COMMAND_INFO = DETAILS
     config.HTTP = rt.http_ids
@@ -167,59 +177,102 @@ fn listeners(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     Ok(true)
 }
 
+// A login, status ping or transfer can hold a list of numeric destinations
+// across an await. Retire a name at once, but only recycle its slot once
+// pending work and established players have stopped referring to it.
+fn backend_pins() -> [bool; config.MAX_BACKENDS] {
+    if players.SWITCHING > 0 || stats.ACTIVE > players.count(config.NONE) as u64 {
+        return [true; config.MAX_BACKENDS]
+    }
+    var pinned = players.backend_references()
+    for i in 0..OLD_NBACKENDS { if queue.in_use(i) { pinned[i] = true } }
+    pinned
+}
+
+fn slots_still_free() -> bool {
+    var checked = false
+    var pinned: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+    for i in 0..OLD_NBACKENDS {
+        if config.equal(&OLD_BACKENDS[i].name, &config.BACKENDS[i].name) { continue }
+        if !checked { pinned = backend_pins(); checked = true }
+        if pinned[i] { return false }
+    }
+    true
+}
+
 fn backends(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     let list = lua.get_field(m, t, "backends")?
     if !is_table(m, list) { return Ok(bad("backends must map names to addresses or tables")) }
-    var at = HostValue.Nil
-    while let Some((key, value)) = lua.table_next(m, list, at)? {
-        at = key
-        let address = if is_table(m, value) { lua.get_field(m, value, "address")? } else { value }
-        let name = lua.value_bytes(m, key)?
-        if !valid_name(name) { return Ok(problem("invalid backend name", name)) }
-        if config.NBACKENDS == config.MAX_BACKENDS { return Ok(bad("too many backends")) }
-        let s = match lua.value_bytes(m, address) {
-            Ok(s) => s,
-            Err(_) => return Ok(problem("missing address for backend", name)),
+    config.NBACKENDS = OLD_NBACKENDS
+    config.COLD_LAYOUT = true
+    for i in 0..OLD_NBACKENDS { config.BACKENDS[i].retired = true }
+    // Reserve all retained names before choosing holes for additions.
+    // Lua's traversal order must not affect a connected player's backend.
+    var pinned: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+    var additions = OLD_NBACKENDS == 0
+    var hole: usize = 0
+    for pass in 0..2 {
+        if pass == 0 && OLD_NBACKENDS == 0 { continue }
+        if pass == 1 {
+            if !additions { break }
+            if OLD_NBACKENDS > 0 { pinned = backend_pins() }
         }
-        let addr = match config.addresses(s, &mut config.BACKENDS[config.NBACKENDS].more) {
-            Some(a) => a,
-            None => return Ok(problem("expected HOST:PORT for backend", name)),
+        var at = HostValue.Nil
+        var position: usize = 0
+        while let Some((key, value)) = lua.table_next(m, list, at)? {
+            at = key
+            let name = lua.value_bytes(m, key)?
+            if !valid_name(name) { return Ok(problem("invalid backend name", name)) }
+            var n = config.NONE
+            for i in 0..OLD_NBACKENDS {
+                if !managed.group_slot(i) && config.equal(&OLD_BACKENDS[i].name, name) { n = i; break }
+            }
+            if pass == 0 && n != position { config.COLD_LAYOUT = false }
+            position += 1
+            if pass == 0 && n == config.NONE { additions = true; continue }
+            if pass == 1 && n != config.NONE { continue }
+            if n == config.NONE {
+                while hole < OLD_NBACKENDS && (managed.group_slot(hole) || pinned[hole] || !config.BACKENDS[hole].retired) { hole += 1 }
+                if hole < OLD_NBACKENDS { n = hole } else {
+                    if config.NBACKENDS == config.MAX_BACKENDS { return Ok(bad("too many backends or removed backends still in use")) }
+                    n = config.NBACKENDS
+                    config.NBACKENDS += 1
+                }
+            }
+            let address = if is_table(m, value) { lua.get_field(m, value, "address")? } else { value }
+            let s = match lua.value_bytes(m, address) {
+                Ok(s) => s,
+                Err(_) => return Ok(problem("missing address for backend", name)),
+            }
+            let addr = match config.addresses(s, &mut config.BACKENDS[n].more) {
+                Some(a) => a,
+                None => return Ok(problem("expected HOST:PORT for backend", name)),
+            }
+            if addr.port == 0 { return Ok(problem("port zero is not a backend port for", name)) }
+            config.BACKENDS[n].retired = false
+            config.BACKENDS[n].addr = addr
+            config.BACKENDS[n].name.clear()
+            config.BACKENDS[n].name.extend(name)
+            if let Some(host) = config.host_part(s) { config.BACKEND_HOSTS[n].extend(host) }
         }
-        if addr.port == 0 { return Ok(problem("port zero is not a backend port for", name)) }
-        let n = config.NBACKENDS
-        config.BACKENDS[n].addr = addr
-        config.BACKENDS[n].name.clear()
-        config.BACKENDS[n].name.extend(name)
-        if let Some(host) = config.host_part(s) { config.BACKEND_HOSTS[n].extend(host) }
-        config.NBACKENDS += 1
-    }
-    // Preserve all live indices independently of Lua table iteration order.
-    // New backends may be appended, removals require draining and restarting.
-    for i in 0..DECLARED {
-        let j = config.backend(&OLD_BACKENDS[i].name).unwrap_or(config.NONE)
-        if j == config.NONE { return Ok(config.require_restart(config.RESTART_BACKENDS) || problem("removing this backend needs a restart", &OLD_BACKENDS[i].name)) }
-        let tmp = config.BACKENDS[i]
-        config.BACKENDS[i] = config.BACKENDS[j]
-        config.BACKENDS[j] = tmp
-        let dns = config.BACKEND_HOSTS[i]
-        config.BACKEND_HOSTS[i] = config.BACKEND_HOSTS[j]
-        config.BACKEND_HOSTS[j] = dns
     }
     Ok(true)
 }
 
 fn targets() -> bool {
-    if config.NBACKENDS == 0 { return bad("at least one backend or managed target is required") }
+    if config.backend_count() == 0 { return bad("at least one backend or managed target is required") }
     for i in 0..OLD_NBACKENDS {
-        if i >= config.NBACKENDS || !config.equal(&OLD_BACKENDS[i].name, &config.BACKENDS[i].name) {
+        if !managed.group_slot(i) { continue }
+        if !config.present(i) || !config.equal(&OLD_BACKENDS[i].name, &config.BACKENDS[i].name) {
             if config.require_restart(config.RESTART_BACKENDS) { break }
             return bad("reordering or removing managed targets needs a restart")
         }
     }
     for i in 0..config.NBACKENDS {
+        if !config.present(i) { continue }
         let b = &config.BACKENDS[i]
         for j in 0..i {
-            if str.eq_ignore_case(&b.name, &config.BACKENDS[j].name) {
+            if config.present(j) && str.eq_ignore_case(&b.name, &config.BACKENDS[j].name) {
                 return problem("backend names must be distinct ignoring case", &b.name)
             }
         }
@@ -331,7 +384,6 @@ fn read_config(m: &mut lua.VM, rt: &mut Runtime, registrations: [u8; 32]) -> Res
     let allowed = "players jobs storage integrations listeners backends routes metrics authentication forwarding fallback fallbacks translation health health_check proxy_protocol limits rate_limit login_rate_limit maintenance maintenance_permission shutdown shutdown_timeout_ms status_cache_ms status_cache draining network queue backups database managed_state managed_servers service_groups templates template_sources template_storage software_cache permissions admin web status messaging cluster server_list tab_list text on_http on_status on_route on_handshake on_login on_initial_server on_join on_leave on_disconnect on_transfer on_before_transfer on_switch on_after_transfer on_kick on_chat on_command on_message on_menu on_dialog on_event on_permission_change context_providers extensions commands plugins components"
     if !keys(m, t, allowed, "unknown setting")? { return Ok(false) }
     if !register_web(m, rt, t)? || !register_hooks(m, rt)? || !listeners(m, t)? || !backends(m, t)? { return Ok(false) }
-    rt.declared = config.NBACKENDS
     if !directory_settings(m, t)? { return Ok(false) }
     if !managed.configure(m, t)? { return Ok(bad("invalid managed server configuration")) }
     let dynamic = rt.counts[ROUTE] > 0 || rt.counts[HANDSHAKE] > 0 || rt.counts[LOGIN] > 0 || rt.counts[INITIAL] > 0

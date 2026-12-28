@@ -49,7 +49,7 @@ fn armored_join(t: &mut State, r: &mut Reader, login: bool, cuts: &mut [usize; >
         for _i in 0..3 { let _ = vint(r) }
         for _i in 0..3 { let _ = flag(r) }
     }
-    t.tracked.clear()
+    clear_tracking(t)
     armored_dimension(t, r)?
     let _ = string(r)
     skip(r, 8)

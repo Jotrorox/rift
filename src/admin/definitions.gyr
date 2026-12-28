@@ -36,6 +36,9 @@ fn capture_records(m: &mut lua.VM, t: HostValue) {
 }
 
 pub fn publish_records(source: &[u8]) {
+    finish_history(true)
+    ACTIVE_SOURCE.clear()
+    ACTIVE_SOURCE.extend(source)
     CURRENT_RECORDS.clear()
     CURRENT_RECORDS.extend(&NEXT_RECORDS)
     RECORD_ID = hash(source)

@@ -19,8 +19,9 @@ const CHANGE: usize = VALUE + 69
 const ASSIGN: u8 = 1
 const ACCESS: u8 = 2
 const ADMISSION: u8 = 3
-const VERSION: [u8] = "RCSA"
+const VERSION: [u8] = "RCSB"
 static var COMPACT_NOW: bool = false
+static var LEGACY_ADMISSION: u64 = 0
 struct Entry { key: [u8; ..64], value: [u8; ..VALUE] }
 // The committed vectors are reconstructed together on snapshot install.
 // Keep them separate from speculative requests and per-connection state.
@@ -192,9 +193,19 @@ fn apply_change(data: &[u8], index: u64) -> Result<(), bytes.Error> {
         }
         ACCESS => return apply_permission(&mut r),
         DEPLOY => return apply_deployment(r.rest(), index),
+        NETWORK_LIMITS => return apply_limits(r.rest(), index),
         BACKUP_BARRIER => return apply_barrier(r.rest(), index),
         EXPIRE_OWNER => return apply_expiry(&mut r),
-        ADMISSION => return apply_admission(r.rest(), index),
+        ADMISSION => {
+            if LIMITS_INDEX == 0 {
+                // A legacy prefix predates explicit log entries for the
+                // player cap. Give new learners the decided seats instead
+                // of replaying this prefix against their own disk anchor.
+                LEGACY_ADMISSION = index
+                COMPACT_NOW = true
+            }
+            return apply_admission(r.rest(), index)
+        }
         SHARED => return apply_shared(&mut r),
         BATCHED => return apply_batch(&mut r),
         RELOCATE => return apply_relocation(&mut r),
@@ -208,7 +219,12 @@ fn apply_change(data: &[u8], index: u64) -> Result<(), bytes.Error> {
 
 fn restore_checkpoint(data: &[u8]) -> Result<(), bytes.Error> {
     var r = bytes.reader(data)
-    if !equal_bytes(r.read_bytes(4)?, &VERSION) { return Err(bytes.Error.Tag) }
+    let version = r.read_bytes(4)?
+    if equal_bytes(version, &VERSION) {
+        restore_limits(&mut r)?
+    } else if equal_bytes(version, "RCSA") && LIMITS_INDEX == 0 {
+        use_limits(LIVE.anchor)
+    } else { return Err(bytes.Error.Tag) }
     restore_membership(&mut r)?
     read_payload(&mut r, false)
 }
@@ -245,6 +261,7 @@ fn read_payload(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error>
 
 fn checkpoint(buf: &mut [u8; >..]) {
     buf.extend(&VERSION)
+    write_limits(buf)
     membership_image(buf)
     write_payload(buf, false)
     // Bound the dirty log without hashing hundreds of MiB for every

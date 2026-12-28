@@ -2,6 +2,7 @@
 // A staged receiver has no launch authority until its placement commits.
 use bus
 use config
+use database
 use fmt
 use lua
 use os.file
@@ -200,7 +201,12 @@ pub fn install_placement(i: usize, who: &[u8], port: u16, route: usize, version:
     true
 }
 
-pub fn save_placements() -> bool { STARTUP == 0 || persist(config.NONE, Change.Current) }
+pub fn save_placements(changed: bool) -> bool {
+    if STARTUP == 0 || !changed && (!PLACEMENTS_DIRTY || database.recovering()) { return true }
+    // Each new placement advances the replicated registry once. Flushing
+    // the latest local image later preserves that same revision.
+    persist(config.NONE, Change.Current, changed, true)
+}
 
 // A reload always parses home addresses first. Overlay the committed
 // assignments only after checking that all configured homes are intact.

@@ -411,6 +411,14 @@ fn add_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostValue
     let slots = read_hosts(m, t, &name, &mut hosts)?
     var g = SOLO
     g.first = config.NBACKENDS
+    // A group keeps its contiguous range even if new static backends
+    // have since been appended after the group's last member.
+    for i in 0..config.NBACKENDS {
+        if group_slot(i) && group_base(i) == i && config.equal(&config.BACKENDS[i].name, &name) {
+            g.first = i
+            break
+        }
+    }
     g.slots = slots
     let mode = value(m, t, "balance", "least_players")?
     g.fill = str.eq(&mode, "fill")
@@ -446,7 +454,7 @@ fn add_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostValue
     } else {
         g.initial = count(m, t, "instances", 1, 0, slots)?
     }
-    if g.slots > MAX - config.NBACKENDS { return Err(invalid("group exceeds available backend slots", &name)) }
+    if g.slots > MAX - g.first { return Err(invalid("group exceeds available backend slots", &name)) }
     place_group(m, t, root, templates, &name, &hosts, g)
 }
 
@@ -541,6 +549,7 @@ fn distinct(i: usize) -> Result<(), lua.Error> {
         if contains(&d.directory, &script) { return Err(invalid("configuration is inside a disposable directory", &d.name)) }
     }
     for j in 0..config.NBACKENDS {
+        if !config.present(j) { continue }
         if disposable && uses_assets(&d.directory, &NEXT[j].recipe) {
             return Err(invalid("template source is inside a disposable directory", &d.name))
         }

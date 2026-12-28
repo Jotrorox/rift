@@ -109,7 +109,8 @@ fn translation_nether_items() {
             packet.extend(&[1, 0])
             expected.push(1)
             wire.put_varint(&mut expected, dest)
-            expected.extend(&[1, 0])
+            expected.push(1)
+            expected_label(&mut expected, source, target, id)
         }
         check_translation(&mut state, true, &packet, &expected)
     }

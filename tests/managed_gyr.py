@@ -21,7 +21,7 @@ import sys
 import tempfile
 import time
 
-from minecraft import Client, login_start
+from minecraft import Client, login_start, string
 from proxy import Backend, Player, offline
 
 
@@ -40,12 +40,29 @@ def child(mode, delay, literal):
     time.sleep(delay)
     if mode == "fail":
         return 7
+    if mode == "fail-" + name:
+        return 9
     if mode == "timeout":
         time.sleep(20)
         return 8
     if mode == "gate":
         await_condition(Path("open").exists, timeout=10)
-    server = Backend(name, threshold=32, port=port)
+    status_json = None
+    if mode == "mixed":
+        protocol = 773 if name == "games" else 774
+        status_json = json.dumps({"description": name, "version": {"protocol": protocol}})
+    server = Backend(name, threshold=32, port=port, status_json=status_json)
+    if mode == "failover":
+        def during_login(peer, player):
+            # Drop after Set Compression, before Login Success. An explicit
+            # rejection at the same point must remain final.
+            if name == "games" and player == "Banned":
+                peer.send(0, string('{"text":"Banned here"}'))
+                raise EOFError
+            if player == "Unavailable" or (name, player) in (("games", "Retry"), ("games-2", "Direct")):
+                raise EOFError
+
+        server.login_queries = during_login
     if mode == "closed":
         os.close(0)
         time.sleep(20)
@@ -460,6 +477,91 @@ def check_group_capacity(binary, root):
     print("ok: fixed group fill respects shared queue capacity and releases seats")
 
 
+def check_group_failover(binary, root):
+    first = free_range(4)
+    opts = f"""authentication={{allow_offline_hooks=true}}, fallbacks={{games={{'lobby'}}}},
+        service_groups={{games={{instances=2,port_range={{{first + 2},{first + 3}}},{command('failover')} }}}}"""
+    hooks = """
+local events = ""
+rift.on("before_transfer", function(p)
+    if p.name == "Retry" then events = events .. p.reason .. ":" .. p.target .. "|" end
+end)
+rift.on("after_transfer", function(p)
+    if p.name == "Retry" then events = events .. p.target .. ":" .. tostring(p.success) .. "|" end
+end)
+rift.command("events", {console=true,run=function() return events end})
+"""
+    with closing(Backend("lobby")) as lobby:
+        proxy = Proxy(binary, root, first, f"lobby='127.0.0.1:{lobby.port}'", "games", opts)
+        proxy.path.write_text(hooks + proxy.source)
+        with proxy.running():
+            with closing(proxy.player("Retry")) as player:
+                assert player.where() == "games-2" and player.client.threshold == 32
+                assert proxy.state("games")["reservations"] == 0
+                player.command("server lobby")
+                player.moved()
+                player.command("server games")
+                player.moved()
+                assert player.where() == "games-2"
+                events = proxy.request("plugins run events")["message"]
+                assert events == ("command:lobby|lobby:true|command:games|games:false|"
+                                  "command:games-2|games-2:true|"), events
+                player.command("server games")
+                assert b"closed the connection" in player.message()
+                assert player.where() == "games-2"
+            with closing(proxy.player("Ada")) as one, closing(proxy.player("Bert")) as two:
+                assert one.where() == "games" and two.where() == "games-2"
+                for player in (two, one):
+                    player.client.send(0x7D)
+                    player.moved()
+                    assert player.where() == "lobby"
+            with closing(Player(first, "Banned", 774)) as blocked:
+                assert blocked.kicked and b"Banned here" in blocked.kicked
+            with closing(proxy.player("Unavailable")) as player:
+                assert player.where() == "lobby"
+            # A direct route to the second game inherits the same fallback.
+            proxy.path.write_text(hooks + proxy.source.replace("public='games'", "public='games-2'"))
+            proxy.request("reload")
+            with closing(proxy.player("Direct")) as player:
+                assert player.where() == "lobby"
+            for name in ("games", "games-2"):
+                assert proxy.state(name)["reservations"] == 0
+    print("ok: group fallback on both members, transport retries, terminal ban and transfer events")
+
+
+def check_group_start_failure(binary, root):
+    with closing(Backend("lobby")) as lobby:
+        for action in ("initial", "hub", "lobby", "server games", "server games-2"):
+            # Start each case cold. Once a game has failed it is no longer
+            # a candidate, so a second request could conceal a missed retry.
+            case = root / action
+            case.mkdir()
+            first = free_range(4)
+            pinned = action == "server games-2"
+            failed, ready = ("games-2", "games") if pinned else ("games", "games-2")
+            opts = f"""network={{hubs={{'games'}}}}, service_groups={{games={{
+                instances=2,port_range={{{first + 2},{first + 3}}},restart_retries=0,
+                {command("fail-" + failed)}
+            }}}}"""
+            route = "games" if action == "initial" else "lobby"
+            proxy = Proxy(binary, case, first, f"lobby='127.0.0.1:{lobby.port}'", route, opts)
+            with proxy.running():
+                proxy.request("start " + ready)
+                proxy.wait(ready, "running")
+                assert proxy.state(failed)["state"] == "stopped"
+                with closing(proxy.player("Boot")) as player:
+                    if action != "initial":
+                        player.command(action)
+                        if pinned:
+                            assert b"cannot be reached" in player.message()
+                        else:
+                            player.moved()
+                    assert player.where() == ("lobby" if pinned else ready), action
+                    assert proxy.wait(failed, "failed")["reservations"] == 0
+                    assert proxy.state(ready)["reservations"] == (0 if pinned else 1)
+    print("ok: a failed cold launch retries a registered sibling on login and transfers, preserving pinned targets")
+
+
 def check_group_versions(binary, root):
     first = free_range(4)
     opts = f"""translation={{clients='all'}}, queue={{capacity={{games=1}}}},
@@ -475,6 +577,7 @@ def check_group_versions(binary, root):
     with proxy.running():
         with closing(Player(first, "Older", 773)) as blocked:
             assert blocked.kicked and b"unsupported" in blocked.kicked, blocked.kicked
+        assert proxy.state("games-2")["state"] == "stopped"
         with closing(proxy.player("Native")) as one:
             assert one.where() == "games"
             with closing(Player(first, "Other", 773)) as blocked:
@@ -491,6 +594,33 @@ def check_group_versions(binary, root):
                 assert two.kicked is None and two.where() == "games-2"
             assert one.where() == "games"
     print("ok: every group member enforces version rules, including after reload")
+
+
+def check_group_discovery(binary, root):
+    first = free_range(4)
+    opts = f"""network={{hubs={{'games'}}}}, service_groups={{games={{
+        instances=2,balance='fill',port_range={{{first + 2},{first + 3}}},
+        translation='older',{command('mixed')}
+    }}}}"""
+    with closing(Backend("lobby")) as lobby:
+        proxy = Proxy(binary, root, first, f"lobby='127.0.0.1:{lobby.port}'", "games", opts)
+        with proxy.running():
+            # Only the second member supports this player's protocol. Both
+            # have free seats, so each request tries the first member first.
+            with closing(proxy.player("Native")) as player:
+                assert player.where() == "games-2"
+                assert proxy.state("games")["reservations"] == 0
+            await_condition(lambda: proxy.state("games-2")["reservations"] == 0)
+            proxy.path.write_text(proxy.source.replace("public='games'", "public='lobby'"))
+            proxy.request("reload")
+            with closing(proxy.player("Transfer")) as player:
+                player.command("hub")
+                player.moved()
+                assert player.where() == "games-2"
+                assert proxy.state("games")["reservations"] == 0
+            events = (json.loads(line) for line in proxy.log.read_text().splitlines() if line.startswith("{"))
+            assert [e["backend"] for e in events if e.get("failure") == "protocol_mismatch"] == ["games", "games"]
+    print("ok: per-member version discovery retries a compatible game on login and hub transfer")
 
 
 def check_storage(binary, root):
@@ -1028,7 +1158,9 @@ def main():
         parser.error("assertions must be enabled")
     if args.child:
         return child(args.child, args.delay, args.literal)
-    for check in (check_named, check_abandoned_login, check_failure, check_scaling, check_group_capacity, check_group_versions, check_storage, check_recovery,
+    for check in (check_named, check_abandoned_login, check_failure, check_scaling, check_group_capacity,
+                  check_group_failover, check_group_start_failure, check_group_versions, check_group_discovery,
+                  check_storage, check_recovery,
                   check_backups, check_live_backups, check_backup_space, check_scheduled_backup, check_kept, check_keeper_expiry):
         with tempfile.TemporaryDirectory(prefix="rift-managed-") as work:
             check(args.binary.resolve(), Path(work))

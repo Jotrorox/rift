@@ -167,6 +167,7 @@ pub fn install_replica(image: &[u8]) -> bool {
     let s = &mut STATES[1 - LIVE]
     if !unpack_image(s, image) || s.revision < live.revision ||
         (s.revision == live.revision && live.loaded) || !bind_online(s) { return false }
+    if !peer_archive(live, s) { return false }
     s.loaded = true
     s.backing = digest
     activate(false)
@@ -196,6 +197,7 @@ pub fn seed_replica(path: &[u8], image: &mut [u8; >..]) -> bool {
     let s = &mut STATES[1 - LIVE]
     fresh(s)
     if !read_state(s, doc) || !portable_users(s) || !overlay(s, live) { return false }
+    SEED_ARCHIVE = s.audit
     s.revision = s.revision.max(1)
     pack_image(s, image)
 }

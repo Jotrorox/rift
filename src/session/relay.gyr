@@ -23,7 +23,7 @@ use str.utf8
 use translate
 use wire
 
-enum Flow { Continue, Close, Lost, Kicked, Reconfigure, Reattach, Move(usize, bool, players.Cause, u64) }
+enum Flow { Continue, Close, Lost, Kicked, Reconfigure, Reattach, Move(Destination, bool, players.Cause) }
 
 // Bound uninterrupted CPU time even when every socket operation succeeds
 // immediately. A single packet is always translated and queued atomically.
@@ -142,7 +142,7 @@ async fn upstream(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.
         match decision {
             Command.Handled => return Ok(Flow.Continue),
             Command.Reattach => return Ok(Flow.Reattach),
-            Command.Move(to, generation) => return Ok(Flow.Move(to, false, players.Cause.Command, generation)),
+            Command.Move(destination) => return Ok(Flow.Move(destination, false, players.Cause.Command)),
             Command.Pass => {}
         }
     }
@@ -446,7 +446,7 @@ async fn relay(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Rou
             if mem.len(&b.tx) >= 65536 || mem.len(&c.tx) >= 65536 || players.pending(p.slot) && in_play(p) && !t.configuring { break }
         }
         if processed > 0 { work_us += clock.monotonic_us() - started }
-        if let Flow.Move(_, _, cause, _) = result {
+        if let Flow.Move(_, _, cause) = result {
             // The configuration acknowledgement only changes packet IDs.
             // Keep the pending attempt until its world arrives or fails.
             if !p.playing || moving(p.slot) {

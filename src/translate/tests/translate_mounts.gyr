@@ -47,7 +47,7 @@ fn translation_mount_items() {
             packet.extend(&[0, 0])
             expected.push(1)
             wire.put_varint(&mut expected, dest)
-            expected.extend(&[0, 0])
+            expected_label(&mut expected, source, target, id)
         }
         packet.push(0)
         expected.push(0)
@@ -68,7 +68,10 @@ fn translation_mount_weapons() {
     for _i in 0..8 { raw.push(0) }
     raw.extend(&[0, 0, 40, 1, 5, 94, 0, 3, 97, 98, 99])
     raw.extend(&[18, 0, 3, 5, 78, 94, 56, 88, 10, 0, 78, 109, 3, 39, 103])
-    check_translation(&mut down, true, &raw, &[94, 1, 168, 7, 3, 2, 15, 0, 1, 71, 49, 124, 10, 0, 71, 201, 11, 3, 95])
+    var sword: [u8; >..] = [94, 1, 168, 7, 4, 2, 6, 8]
+    nbt_s(&mut sword, "Diamond Spear")
+    sword.extend(&[15, 0, 1, 71, 49, 124, 10, 0, 71, 201, 11, 3, 95])
+    check_translation(&mut down, true, &raw, &sword)
     check_translation(&mut up, true, &[94, 1, 1, 4, 0, 5, 10, 0, 71, 1, 86, 1, 2, 87, 1], &[94, 1, 1, 4, 0, 6, 10, 0, 78, 1, 93, 1, 2, 95, 1])
     // Container clicks use component hashes, creative entries have lengths.
     check_translation(&mut up, false, &[17, 0, 1, 0, 2, 0, 0, 0, 1, 149, 10, 1, 2, 5, 3, 3, 3, 3, 3, 5, 5, 5, 5, 2, 5, 6],

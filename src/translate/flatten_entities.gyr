@@ -52,7 +52,7 @@ fn flatten_spawn(t: &mut State, r: &mut Reader, id: u8, entity: i32, start: usiz
     skip(r, 16)
     if id == 4 { flatten_painting(r); return }
     if id == 5 {
-        let _ = flatten_remember(t, entity, FLATTEN_PLAYER)
+        let _ = flatten_remember(t, r, entity, FLATTEN_PLAYER)
         flatten_add_pos(t, r, entity)
         skip(r, 2)
         flatten_metadata(r, entity, FLATTEN_PLAYER, false, start, cuts)
@@ -83,7 +83,7 @@ fn flatten_spawn(t: &mut State, r: &mut Reader, id: u8, entity: i32, start: usiz
     let hook = old_object && kind == 90
     if hook { mapped = 93; class = FLATTEN_UNKNOWN }
     if mapped < 0 || mapped >= 253 { r.bad = true; return }
-    let _ = flatten_remember(t, entity, class)
+    let _ = flatten_remember(t, r, entity, class)
     let object = if hook { 90 } else { flatten_object(r.target, mapped as u8) }
     let mob = if r.target == 477 { id == 3 || kind == 78 } else { object < 0 }
     if class == (if r.source == 477 { 25 } else if r.source == 340 { 21 } else { 24 }) {
@@ -112,12 +112,13 @@ fn flatten_spawn(t: &mut State, r: &mut Reader, id: u8, entity: i32, start: usiz
 }
 
 fn flatten_sleep(t: &mut State, r: &mut Reader, entity: i32, start: usize, cuts: &mut [usize; >..], sleeping: bool) {
-    var index = id_index(&t.tracked, entity)
+    var index = flatten_index(t, entity)
     let pos = r.at
     if sleeping {
         flatten_pos(r)
         if r.bad { return }
-        if index == t.tracked.len() { index = flatten_remember(t, entity, FLATTEN_PLAYER) }
+        if index == t.tracked.len() { index = flatten_remember(t, r, entity, FLATTEN_PLAYER) }
+        if r.bad { return }
         r.out[start] = 67
     } else {
         let action = byte(r)

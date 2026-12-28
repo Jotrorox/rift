@@ -20,7 +20,7 @@ fn caves(t: &mut State, source: i32, to: i32, down: bool, phase: u8, id: i32, pa
     let kind = (entry >> 8) - 1
     let dest = (entry & 255) - 1
 
-    if down && (kind == 19 || kind == 38 || kind == 46 || kind == 61) || !down && (kind == 9 || kind == 40) {
+    if down && (kind == 19 || kind == 38 || kind == 46 || kind == 61) || !down && kind == 9 {
         t.saved.clear()
     }
 
@@ -69,7 +69,7 @@ fn caves(t: &mut State, source: i32, to: i32, down: bool, phase: u8, id: i32, pa
         match kind {
             5 => caves_settings(&mut r),
             8 => caves_click(t, &mut r),
-            40 => { skip(&mut r, 2); slot(&mut r) }
+            40 => caves_creative(t, &mut r),
             _ => { r.bad = true }
         }
     }

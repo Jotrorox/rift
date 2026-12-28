@@ -356,7 +356,10 @@ local repeating = rift.every("peer", 100, {scope = "peer"}, function(t)
     assert(t.scope == "peer")
     print("peer timer")
 end)
-rift.after(250, function() assert(rift.cancel(repeating)) end)
+rift.after(250, function()
+    assert(rift.cancel(repeating))
+    print("timers stopped at boot " .. boot)
+end)
 rift.on("shutdown", function() print("shutting down demo") end)
 '''
 
@@ -434,6 +437,9 @@ def luajit(binary):
         eventually(lambda: extension(admin, "demo", "/ctx"), lambda v: v["messages"] == 1)
         assert console(admin, "greet unsubscribe") == "unsubscribed"
         eventually(lambda: console(admin, "greet publish"), lambda value: value == "0")
+        # A timer from the replacement worker could otherwise evict another
+        # entry between writing the 202 messages and reading the log.
+        wait("timers stopped at boot 2")
         assert console(admin, "greet logs") == "logged"
         logs = operator(admin, "/api/command", "plugins logs demo")["lines"]
         assert len(logs) == 200 and logs[0].endswith("entry 3") and logs[-1].endswith("entry 202"), logs[:2]

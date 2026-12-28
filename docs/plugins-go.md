@@ -99,6 +99,23 @@ check links and initializes the component and verifies its registration.
 An error returned by `OnInit` fails validation. Use `ConfigString` for a
 single string setting and `DecodeConfig` for structured JSON.
 
+## Reload settings in place
+
+Set `hot_reload = true` on a component without background workers.
+Register a `func(configJSON string) error` with `rift.OnReload`. When only
+`config_json` changes, Rift calls this handler on the running instance
+with the full new JSON. Share a settings function between `OnInit` and
+`OnReload` as in the [policy guest](../examples/plugins/go/policy/main.go).
+Validate the new values before assigning them. Keep one-time work such as
+subscribing to the bus in `OnInit`. An error rejects the edit. The SDK
+returns `rift.ErrNoReload` when no handler is installed. Rebuild and deploy
+the Wasm file after adding the handler.
+
+To try this with the greeting example, replace `background = true` with
+`hot_reload = true` before starting Rift. Edit `greeting` and reload
+`rift.lua`. The next `/hello` uses the new greeting. Removing the key
+restores `Hello`. The banner command needs the background worker.
+
 ## Choose hooks and host services
 
 Leave `Registration.Hooks` nil to register all installed handlers. Set it
@@ -231,8 +248,8 @@ directly.
 
 The integration test supplies a temporary backend, two Minecraft clients
 and an authenticated operator. It checks the import allowlist, configuration
-errors, aliases, deferred replies, worker errors and persistent counters
-across component and proxy restarts.
+errors, aliases, deferred replies, worker errors, settings reloads and
+persistent counters across component and proxy restarts.
 
 ```sh
 make -C sdk/go test check-bindings

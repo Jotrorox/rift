@@ -149,6 +149,11 @@ permission node, for example `"rift.command.server"`. With no node these
 forms are available to everyone. Access to the destination itself is
 checked separately. This setting leaves `/hub` and `/queue` unchanged.
 
+`/hub` and `/lobby` try the eligible destinations in `network.hubs` in
+order. A player already on a hub stays there. If a candidate refuses
+login or none completes login, Rift keeps the original connection open.
+Without configured hubs these commands use the listener's route.
+
 `/server <name> <player>` requires `rift.command.server.others`
 independently of the caller's own command gate. It can move a visible
 local or cluster player, including the caller, to a destination outside

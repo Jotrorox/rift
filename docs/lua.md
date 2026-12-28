@@ -455,8 +455,12 @@ Successful edits replace the Lua state and timers together. Rift closes
 screens owned by the retired Lua VM and discards its pending screen events.
 See [worker reload](plugins.md) for the lifetime of component screens.
 Rift can rebind admin, web, status and metrics listeners, replace workers and
-update compatible [launch definitions](managed-servers.md). Changing gameplay
-listeners or removing a backend requires a process restart.
-Existing backend names keep their slot numbers
-when the table is reordered. Subsystems that require a restart reject a
-reload with a diagnostic.
+update compatible [launch definitions](managed-servers.md). A gameplay
+listener change requires a process restart.
+
+Remove a static backend and its route, fallback and policy references in the
+same edit. Reload takes it out of destination lists immediately. Players
+already there keep their connections and can transfer out. Rift reserves
+their slot until it is no longer referenced, even if the table is reordered.
+Fixed managed launch identities and replicated queue layouts still have
+their own compatibility checks.

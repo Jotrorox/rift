@@ -92,8 +92,8 @@ fn translation_sulfur_items() {
         check_translation(&mut state, true, &packet, &expected)
     }
     var old = translate.new(775, 776)
-    check_copper_item(&mut old, "sulfur", "sandstone")
-    check_copper_item(&mut old, "sulfur_cube_spawn_egg", "slime_spawn_egg")
+    check_copper_item(&mut old, "sulfur", "sandstone", "Sulfur")
+    check_copper_item(&mut old, "sulfur_cube_spawn_egg", "slime_spawn_egg", "Sulfur Cube Spawn Egg")
     // Omit swallowed content even when the discarded template contains
     // a nested bundle, and keep the following component intact.
     check_translation(&mut old, true, &[96, 1, 1, 2, 0, 78, 26, 1, 1, 0, 50, 1, 26, 1, 0, 0, 82, 1], &[96, 1, 1, 1, 0, 81, 1])

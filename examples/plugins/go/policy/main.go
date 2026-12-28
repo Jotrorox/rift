@@ -9,16 +9,23 @@ import (
 
 func init() {
 	var blocked string
-	rift.OnInit(func(settings string) (rift.Registration, error) {
+	configure := func(settings string) error {
 		name, ok, err := rift.ConfigString(settings, "blocked_name")
 		if err != nil {
-			return rift.Registration{}, err
+			return err
 		}
 		if !ok || name == "" {
-			return rift.Registration{}, errors.New("set blocked_name to a test player")
+			return errors.New("set blocked_name to a test player")
 		}
 		blocked = name
-		_, err = rift.Subscribe("policy.login", "policy")
+		return nil
+	}
+	rift.OnReload(configure)
+	rift.OnInit(func(settings string) (rift.Registration, error) {
+		if err := configure(settings); err != nil {
+			return rift.Registration{}, err
+		}
+		_, err := rift.Subscribe("policy.login", "policy")
 		return rift.Registration{}, err
 	})
 	rift.OnMessage(func(msg rift.BusMessage) {

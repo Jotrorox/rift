@@ -4,6 +4,7 @@ use bus
 use cluster
 use config
 use control
+use database
 use fmt
 use managed
 use mem
@@ -60,9 +61,12 @@ fn available(i: usize) -> bool {
 fn paused_by(accepting: usize) -> &[u8] {
     if control.DRAINING { return "shutdown" }
     if !control.READY { return "startup" }
+    if database.recovering() { return "database" }
     if control.MAINTENANCE { return "maintenance" }
     if !cluster.access_ready() { return "permission_sync" }
     if players.RESERVED >= policy.maximum() { return "player_limit" }
+    let pause = cluster.admission_pause()
+    if pause.len() > 0 { return pause }
     if stats.ACTIVE >= policy.CURRENT.max_connections as u64 { return "connection_limit" }
     if accepting == 0 { return "no_backend" }
     ""

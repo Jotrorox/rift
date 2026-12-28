@@ -69,8 +69,8 @@ respawn follows the repeated Join Game to reset the world.
 * A newer client receives one chunk per batch from an older server.
   For an older client, Rift acknowledges batches at 64 chunks per tick.
   The older protocol also needs separate player spawn, head rotation
-  and velocity packets. Rift tracks up to 512 display entities per
-  connection and omits their interpolation duration on older clients.
+  and velocity packets. Rift [tracks display entities](translation.md#what-players-get)
+  and omits their interpolation duration on older clients.
 * A recipe with an unknown serializer cannot be skipped safely because
   this protocol carries no length for an individual recipe. The connection
   fails if Rift cannot decode that recipe. A 1.20.2 advancement can use

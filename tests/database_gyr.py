@@ -14,6 +14,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import socket
 import sqlite3
@@ -104,6 +105,28 @@ def restored(proxy):
     assert proxy.request("perms check Alice first")["message"].endswith(" = true")
 
 
+def archive_permissions(proxy):
+    # Force multiple numbered audit pages in every SQL backend. The live
+    # notification for this import holds only a small subset of the edit.
+    rng = random.Random(427)
+    keys = [f"audit.{rng.randbytes(64).hex()}" for _ in range(3500)]
+    data = {"groups": {"audit": {"nodes": [{"key": key} for key in keys]}}}
+    (proxy.root / "audit.json").write_text(json.dumps(data))
+    proxy.request("perms import audit.json")
+    event, = proxy.request(endpoint="/api/perms/audit?limit=1")["events"]
+    assert not event.get("ops_truncated")
+    assert {op["after"]["key"] for op in event["ops"] if op["op"] == "node"} == set(keys)
+    return event
+
+
+def verify_archive_rows(image, other):
+    assert [(i, f) for i, f, _ in image[:len(other)]] == other
+    pages = image[len(other):]
+    assert len(pages) >= 2
+    for page, (slot, version, data) in enumerate(pages):
+        assert slot == 4194308 + page and version == 3 and data.startswith(f"{page}\n")
+
+
 def check_directory(owner, root, backend):
     # Exercise the actual Join Game hook. A fresh registration should be
     # immediately visible to Lua, and changing its preferred language should
@@ -161,7 +184,7 @@ def check_directory(owner, root, backend):
                 assert owner.request("players")["players"][0]["language"] == "de-DE"
         image = root / "directory.db"
         copy(owner, "--to", image)
-        assert [(i, f) for i, f, _ in rows(image)] == [(1, 1), (2, 1), (4, 2), (5, 2)]
+        verify_archive_rows(rows(image), [(1, 1), (2, 1), (4, 2), (5, 2)])
         start = config.index("database={")
         end = config.index("}, service_groups", start)
         cloned = config[:start] + f"database={{backend='sqlite',file={json.dumps(str(image))}" + config[end:]
@@ -361,18 +384,20 @@ def exercise(binary, root, backend, count):
             # Ensure state is loaded after acquiring the lock, not when
             # standby first connects. A hard crash tests pipe EOF cleanup.
             owner.request("perms user Alice permission set latest")
+            event = archive_permissions(owner)
             active.kill()
             assert active.wait(timeout=5) != 0
             wait_ready(standby, waiting)
             restored(standby)
             assert standby.request("perms check Alice latest")["message"].endswith(" = true")
+            assert standby.request(endpoint="/api/perms/audit?limit=1")["events"] == [event]
             standby.request("shutdown")
             assert waiting.wait(timeout=8) == 0, standby.log.read_text()
     with owner.running():
         restored(owner)
     copy(owner, "--to", snapshot)
     image = rows(snapshot)
-    assert [(i, f) for i, f, _ in image] == [(1, 1), (2, 1)], image
+    verify_archive_rows(image, [(1, 1), (2, 1)])
     assert json.loads(image[0][2])["slots"][0]["name"] == "arena"
     if backend == "sqlite":
         assert image == rows(db)
@@ -388,6 +413,7 @@ def exercise(binary, root, backend, count):
     assert rows(target) == image
     with restored_db.running():
         restored(restored_db)
+        assert restored_db.request(endpoint="/api/perms/audit?limit=1")["events"] == [event]
         restored_db.request("perms user Bob permission set unrelated")
     old = rows(target)
     assert old != image
@@ -404,7 +430,7 @@ def exercise(binary, root, backend, count):
         sql.commit()
     copy(restored_db, "--from", snapshot, replace=True)
     assert rows(target) == image
-    print(f"ok: {backend} durability, ownership, standby takeover and transactional copies")
+    print(f"ok: {backend} durability, ownership, multi-page permission audit, standby takeover and transactional copies")
     check_directory(owner, root, backend)
     paged_directory(owner, root, backend, count, make)
 

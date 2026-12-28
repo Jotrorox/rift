@@ -139,11 +139,13 @@ fn place_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostVal
         selector_contract(g.first, hosts.len(), &mut contract)
     }
     var offset: usize = 0
-    while config.NBACKENDS < g.first + g.slots {
+    var next = g.first
+    while next < g.first + g.slots {
         for h in 0..hosts.len() {
             let host = &hosts[h]
-            if offset >= host.count || config.NBACKENDS == g.first + g.slots { continue }
-            let i = config.NBACKENDS
+            if offset >= host.count || next == g.first + g.slots { continue }
+            let i = next
+            if config.present(i) { return Err(invalid("group overlaps an existing backend", name)) }
             var label: [u8; ..56] = []
             label.extend(name)
             if i != g.first {
@@ -152,19 +154,22 @@ fn place_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostVal
             }
             if label.len() > 32 || config.backend(&label).is_some() { return Err(invalid("duplicate or overlong group member name", &label)) }
             let addr = socket.SocketAddr { ip: host.ip, port: (host.first + offset) as u16 }
-            for j in 0..i {
+            for j in 0..config.NBACKENDS {
+                if !config.present(j) { continue }
                 let b = &config.BACKENDS[j]
                 for k in 0..b.more.len() + 1 {
                     if config.same(config.endpoint(b, k), addr) { return Err(invalid("duplicate group endpoint", &label)) }
                 }
             }
+            config.BACKENDS[i].retired = false
             config.BACKENDS[i].name = []
             config.BACKENDS[i].name.extend(&label)
             config.BACKENDS[i].addr = addr
             config.BACKENDS[i].more = []
             config.BACKEND_HOSTS[i] = []
             config.BACKEND_HOSTS[i].extend(&proxyproto.display(host.ip))
-            config.NBACKENDS += 1
+            next += 1
+            if next > config.NBACKENDS { config.NBACKENDS = next }
             if distributed {
                 NEXT[i].place.owner = host.peer
                 NEXT[i].place.mobile = true

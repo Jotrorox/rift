@@ -1,6 +1,7 @@
 // 1.20.5 replaced an item's NBT tag with additions and removals over
 // the item's built-in components. Keep byte ranges into the source while
 // reading. A merchant cost is the same map without removals or empty slots.
+use presentation.catalog
 use wire
 
 const ARMORED_EMPTY: Field = Field { kind: 0, start: 0, value: 0, stop: 0 }
@@ -110,7 +111,9 @@ fn armored_restore_patch(r: &mut Reader, old: i32, data: Field, values: &mut Arm
     r.at = at
     r.end = end
     r.bad = false
-    if valid { return id }
+    // A client tag may preserve data for the ordinary mapped type, but
+    // only a matching server-issued slot can restore a substituted ID.
+    if valid && (!r.untrusted_item || armored_map(r, ArmoredSet.Item, old) == id) { return id }
     for i in 0..values.len() { values[i] = ARMORED_EMPTY }
     -1
 }
@@ -210,6 +213,15 @@ fn armored_upgrade_compound(r: &mut Reader, old: i32, amount: u8, mapped: i32, c
         var remove = armored_job(2, depth)
         remove.mask = removed
         jobs.push(remove)
+    }
+    // Trusted backend data may contain the legacy projection made by an
+    // earlier translator. Do not turn its generated display label into a
+    // custom name on the restored item.
+    if id >= 0 && id != mapped && depth == 0 {
+        let display = field(r, tag, "display")
+        let name = flatten_child(r, display, "Name")
+        let label = standin_text(765, catalog.item_name(766, id).unwrap_or(""))
+        if name.kind == 8 && armored_equal(field_text(r, name), &label) { b.used |= 32 }
     }
     if depth < 8 { armored_containers_up(r, old, tag, &mut b, depth, jobs) }
     if r.bad { return }

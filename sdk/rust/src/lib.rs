@@ -31,8 +31,9 @@
 //! Each instance owns a [`Default`] value of your type. Rift serializes
 //! callbacks and passes that value to each hook as `&mut self`. Your
 //! [`Plugin::init`] can validate settings with [`config()`], register
-//! commands, create timers and subscribe to the bus. A background instance
-//! starts with [`Plugin::work_init`] and has its own state.
+//! commands, create timers and subscribe to the bus. With `hot_reload = true`,
+//! [`Plugin::reload`] receives new settings on the same instance. A background
+//! instance starts with [`Plugin::work_init`] and has its own state.
 //!
 //! # Hooks
 //!
@@ -93,6 +94,13 @@ pub trait Plugin: Default + 'static {
     /// (`{}` without one). Create timers and bus subscriptions here.
     fn init(&mut self, config: &str) -> Result<Registration, String> {
         Ok(Registration::new())
+    }
+
+    /// Apply a change to `config_json` on this instance with `hot_reload = true`.
+    /// Validate the complete new settings before changing state. Returning
+    /// `Err` rejects the configuration. The default rejects hot reloads.
+    fn reload(&mut self, config: &str) -> Result<(), String> {
+        Err("hot reload requires an implementation of Plugin::reload".into())
     }
 
     /// The instance is about to be dropped.
@@ -241,7 +249,7 @@ macro_rules! export {
     };
 }
 
-/// Decodes the JSON configuration `init` and `work_init` receive.
+/// Decodes the JSON configuration `init`, `reload` and `work_init` receive.
 ///
 /// The host passes `{}` when the plugin has no configuration, so mark
 /// optional fields with `#[serde(default)]`.
@@ -1301,9 +1309,8 @@ pub mod __private {
             with(|p: &mut P| p.init(&config_json))
         }
 
-        // Reserved by WIT. Rift keeps the instance on a Lua reload.
-        fn reload(_: String) -> Result<(), String> {
-            Ok(())
+        fn reload(config_json: String) -> Result<(), String> {
+            with(|p: &mut P| p.reload(&config_json))
         }
 
         fn shutdown(reason: String) {
@@ -1402,6 +1409,49 @@ pub mod __private {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reload_dispatches_to_the_live_plugin_and_propagates_errors() {
+        use crate::bindings::exports::rift::plugin::handler::Guest;
+
+        #[derive(Default)]
+        struct Example(String);
+
+        impl Plugin for Example {
+            fn init(&mut self, settings: &str) -> Result<Registration, String> {
+                self.0 = settings.into();
+                Ok(Registration::new())
+            }
+
+            fn reload(&mut self, settings: &str) -> Result<(), String> {
+                if settings == "{}" {
+                    return Err("missing name".into());
+                }
+                assert_eq!(self.0, r#"{"name":"old"}"#);
+                self.0 = settings.into();
+                Ok(())
+            }
+
+            fn shutdown(&mut self, _: &str) {
+                assert_eq!(self.0, r#"{"name":"new"}"#);
+            }
+        }
+
+        type Adapter = crate::__private::Adapter<Example>;
+        Adapter::init(r#"{"name":"old"}"#.into()).unwrap();
+        Adapter::reload(r#"{"name":"new"}"#.into()).unwrap();
+        assert_eq!(Adapter::reload("{}".into()).unwrap_err(), "missing name");
+        Adapter::shutdown("stop".into());
+    }
+
+    #[test]
+    fn default_reload_rejects_settings_changes() {
+        #[derive(Default)]
+        struct Example;
+        impl Plugin for Example {}
+
+        assert!(Example.reload("{}").unwrap_err().contains("Plugin::reload"));
+    }
 
     #[test]
     fn adapter_owns_a_fresh_instance_per_lifecycle() {

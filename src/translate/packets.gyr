@@ -1,23 +1,13 @@
 use wire
 // Packet fields carrying registry IDs. Reuse component, metadata and
 // particle codecs wherever the same layout appears inside other packets.
-fn server_packet(r: &mut Reader, id: i32) {
+fn server_packet(t: &mut State, r: &mut Reader, id: i32) {
     if id == 55 {
         // Creative inventory. Each supplied component has its own length.
-        skip(r, 2)
-        stack(r, true, 0)
+        inventory_creative(t, r)
         return
     }
-    // Container click, including the cursor and all changed slots.
-    let _ = vint(r)
-    let _ = vint(r)
-    skip(r, 3)
-    let _ = vint(r)
-    for _i in 0..count(r, 128) {
-        skip(r, 2)
-        hashed_stack(r)
-    }
-    hashed_stack(r)
+    inventory_click(t, r)
 }
 
 fn client_packet(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]) {
@@ -41,7 +31,7 @@ fn client_packet(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]
         43 | 75 => {
             if id == 43 { t.player = int32(r) }
             t.sneaking = false
-            t.tracked.clear()
+            clear_tracking(t)
             r.at = r.end
         }
         70 => {
@@ -74,17 +64,7 @@ fn client_packet(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]
                 if r.bad { return }
             }
         }
-        18 | 20 => {
-            let _ = vint(r) // container
-            let _ = vint(r) // state
-            if id == 18 {
-                for _i in 0..count(r) {
-                    stack(r, false, 0)
-                    if r.bad { return }
-                }
-            } else { skip(r, 2) }
-            stack(r, false, 0)
-        }
+        18 | 20 => inventory_entries(t, r, id == 18),
         32 => {
             skip(r, 24) // explosion center and optional knockback
             if flag(r) { skip(r, 24) }
@@ -133,15 +113,15 @@ fn client_packet(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]
             }
             let _ = flag(r)
         }
-        89 => stack(r, false, 0),
+        89 => observe_item(t, r, -1, 0),
         92 => metadata(t, r),
         95 => {
             let _ = vint(r)
             equipment(r)
         }
         101 => {
-            let _ = vint(r)
-            stack(r, false, 0)
+            let index = caves_player_slot(vint(r) as usize)
+            observe_item(t, r, 0, index)
         }
         109 | 110 => {
             sound_event(r)

@@ -366,7 +366,7 @@ fn read_clients(m: &mut lua.VM, spec: HostValue, inherited: u64) -> Result<u64, 
     Ok(clients)
 }
 
-fn versions(m: &mut lua.VM, t: HostValue, groups: &[usize], seats: usize) -> Result<bool, lua.Error> {
+fn backend_options(m: &mut lua.VM, t: HostValue, groups: &[usize], seats: usize) -> Result<bool, lua.Error> {
     let spec = lua.get_field(m, t, "translation")?
     var defaults = translate.ALL_CLIENTS
     if !nil(spec) {
@@ -408,6 +408,14 @@ fn versions(m: &mut lua.VM, t: HostValue, groups: &[usize], seats: usize) -> Res
         for j in i..i + slots {
             NEXT.versions[j] = protocol
             NEXT.clients[j] = clients
+            // A member's own fallbacks take precedence over its group's.
+            // Merge once per revision for both login and play recovery.
+            if j != i {
+                for k in 0..NEXT.fallbacks[i].len() {
+                    let target = NEXT.fallbacks[i][k]
+                    if target != j { add(&mut NEXT.fallbacks[j], target) }
+                }
+            }
         }
         i += slots
     }
@@ -423,7 +431,7 @@ pub fn configure(m: &mut lua.VM, t: HostValue, groups: &[usize] = &[]) -> Result
     let group = lua.get_field(m, t, "cluster")?
     let coordinated = table(m, group) && flag(m, group, "queues", false)?
     let seats = if coordinated { players.MAX * config.CLUSTER_MEMBERS } else { players.MAX }
-    if !network(m, t)? || !versions(m, t, groups, seats)? || !queues(m, t, seats)? { return Ok(false) }
+    if !network(m, t)? || !backend_options(m, t, groups, seats)? || !queues(m, t, seats)? { return Ok(false) }
     // Downstream validators inspect the candidate forwarding settings. The
     // script owner restores its snapshot on any later validation failure.
     config.ONLINE = NEXT.online

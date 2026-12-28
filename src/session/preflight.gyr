@@ -2,6 +2,7 @@
 // run on this player's task. Only the original relay owns the client socket.
 // A close or a kick cancels the destination without interrupting a write to
 // the client, even when the candidate is still waiting for a managed server.
+use config
 use exec.event
 use exec.full.join
 use hal.timer
@@ -49,8 +50,22 @@ fn snapshot(p: &Player) -> Player {
 }
 
 async fn prepare(p: &mut Player, t: &mut translate.Route,
-    body: &mut mem.Buffer<u8>, to: usize, generation: u64) -> Result<(Link, Reservation), Failure> {
+    body: &mut mem.Buffer<u8>, destination: Destination) -> Result<(Link, Reservation), Failure> {
     let slot = p.slot
+    // Keep an ordered snapshot across awaits. A direct command names
+    // exactly one destination even when it happens to be the first hub.
+    var choices: [usize; ..config.MAX_BACKENDS] = []
+    var generation: u64 = 0
+    match destination {
+        Destination.Server(to, id, name) => {
+            if config.present(to) && config.equal(&name, &config.BACKENDS[to].name) {
+                choices.push(to)
+                generation = id
+            }
+        }
+        Destination.Hubs => { choices = policy.CURRENT.hubs }
+    }
+    if choices.len() > 0 { p.trace.backend = choices[0] }
     // During a mass transfer keep the old worlds usable as the candidate
     // budget fills. A cancelled client must not hold or wait for a permit.
     while IN_FLIGHT >= policy.STAGING {
@@ -58,7 +73,6 @@ async fn prepare(p: &mut Player, t: &mut translate.Route,
         await timer.after(10.ms())
     }
     IN_FLIGHT += 1
-    let choices = [to]
     let result: Result<(Link, Reservation), Failure> = select {
         _ = cancelled(slot) => Err(Failure.Gone),
         attempt = change(p, t, body, &choices, false, generation) => attempt,
@@ -130,14 +144,13 @@ async fn replacement(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut transla
     fresh: &mut translate.Route, body: &mut mem.Buffer<u8>, flow: Flow) -> Result<Link, Failure> {
     if let Flow.Reconfigure = flow { return Err(Failure.Reconfigure) }
     var end = flow
-    if let Flow.Move(to, forced, cause, generation) = flow {
+    if let Flow.Move(destination, forced, cause) = flow {
         var staged = mem.empty<u8>()
         var candidate = snapshot(p)
         candidate.forced = forced
         candidate.cause = cause
-        candidate.trace.backend = to
         STAGE[p.slot] = Progress.Pending
-        let (old, prepared) = await join(current(p, c, b, t, body), prepare(&mut candidate, fresh, &mut staged, to, generation))
+        let (old, prepared) = await join(current(p, c, b, t, body), prepare(&mut candidate, fresh, &mut staged, destination))
         STAGE[p.slot] = Progress.Idle
         let result = await finish_transfer(p, c, fresh, body, &staged, &candidate, old, prepared)
         let _ = mem.release(staged)

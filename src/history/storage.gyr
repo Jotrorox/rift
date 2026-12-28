@@ -38,7 +38,19 @@ fn store(i: usize, r: &Record) -> bool {
     }
     var encoded: [u8; 344] = [0; 344]
     let n = encode_row(i, r, &mut encoded)
-    database.write(database.Component.History, &encoded[0..n])
+    if database.write(database.Component.History, &encoded[0..n]) { return true }
+    // Raft already committed this record. Include the missed slot in the
+    // next projection, even when it precedes an unfinished snapshot batch.
+    if REPLICATED && database.recovering() {
+        if MIRROR < THROUGH {
+            MIRROR = MIRROR.min(i)
+        } else {
+            // A completed batch can end far beyond the single dirty row.
+            MIRROR = i
+            THROUGH = i + 1
+        }
+    }
+    false
 }
 
 fn unpack(value: &[u8]) -> Result<Record, bytes.Error> {

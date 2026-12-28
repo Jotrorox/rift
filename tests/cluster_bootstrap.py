@@ -331,9 +331,16 @@ async def initialize(nodes):
     principals = {{{{name = "plugin", token_env = "RIFT_TEST_BUS", publish = {{"game.>"}}}}}},
   }},
   listeners ="""
+    # Replacing a regular destination is live even with a replicated
+    # source. The transport and storage changes still require a restart.
+    renamed = target.replace("lobby", "spawn")
+    assert edit(node, renamed)["applied"]
+    await applied(nodes, renamed, 97)
+    assert [b["name"] for b in node.command("status")["backends"]] == ["spawn"]
     replacement = target.replace("  listeners =", extra).replace("lobby", "arena")
     staged = edit(node, replacement, 202)
-    assert all(name in staged["message"] for name in ("messaging", "storage", "backends")), staged
+    assert all(name in staged["message"] for name in ("messaging", "storage")), staged
+    assert "backends" not in staged["message"], staged
     assert node.command("plugins run counter increment") == "count/3"
     node.stop()
     launch(node)

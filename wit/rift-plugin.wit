@@ -527,7 +527,8 @@ interface handler {
 
     /// Called once per instance with components.NAME.config_json or {}.
     init: func(config-json: string) -> result<registration, string>;
-    /// Reserved. A Lua reload preserves existing component instances.
+    /// Apply new config_json on the running instance when hot_reload is true.
+    /// Return an error to reject the change and keep the previous settings.
     reload: func(config-json: string) -> result<_, string>;
     shutdown: func(reason: string);
 

@@ -42,11 +42,12 @@ async fn wait_for(i: usize) {
     while !SUBS[i].slow && SUBS[i].messages.size == 0 { await event.pending() }
 }
 
-async fn deliveries(s: &mut quic.Stream, i: usize, limit_ms: u32) -> ResultCode {
+async fn deliveries(s: &mut quic.Stream, i: usize, limit_ms: u32, t: Ticket) -> ResultCode {
     let end = clock.monotonic_us() + limit_ms as u64 * 1000
     var probe: [u8; 1] = [0]
     loop {
         if SUBS[i].slow { return ResultCode.Slow }
+        if !await ticket_current(t) { return ResultCode.Done }
         if let Some(id) = pop(&mut SUBS[i].messages) {
             let sent = await send_message(s, id)
             release(id)
@@ -110,7 +111,8 @@ fn inbox() -> [u8; ..SUBJECT] {
     result
 }
 
-async fn request(s: &mut quic.Stream, principal: usize, prefix: &[u8], data: &[u8]) -> ResultCode {
+async fn request(s: &mut quic.Stream, t: Ticket, prefix: &[u8], data: &[u8]) -> ResultCode {
+    let principal = t.index
     var r = bytes.reader(prefix)
     let timeout = r.read_u32be().unwrap_or(0)
     if timeout == 0 || timeout > 120000 { return ResultCode.Invalid }
@@ -145,13 +147,14 @@ async fn request(s: &mut quic.Stream, principal: usize, prefix: &[u8], data: &[u
     let result = match publish_as(subject, &data[r.position()..data.len()], &filter.subject, &p.name) {
         None => ResultCode.Full,
         Some(0) => ResultCode.Empty,
-        Some(_) => await deliveries(s, i, timeout),
+        Some(_) => await deliveries(s, i, timeout, t),
     }
     unsubscribe(i)
     result
 }
 
-async fn execute(s: &mut quic.Stream, principal: usize, data: &[u8]) -> ResultCode {
+async fn execute(s: &mut quic.Stream, t: Ticket, data: &[u8]) -> ResultCode {
+    let principal = t.index
     let args = &data[1..data.len()]
     // Only the subject fields need ordinary RAM. A large payload stays in
     // the mapped receive buffer until the broker accepts it.
@@ -184,7 +187,7 @@ async fn execute(s: &mut quic.Stream, principal: usize, data: &[u8]) -> ResultCo
         }
         6 => return if args.len() > prefix.len() { ResultCode.Invalid } else { subscription(principal, &prefix) },
         8 => if args.len() != 0 { return ResultCode.Invalid },
-        9 => return await request(s, principal, &prefix, args),
+        9 => return await request(s, t, &prefix, args),
         10 | 12 | 13 | 15 | 16 => return await stream_operation(s, principal, data[0], &prefix, args),
         _ => return ResultCode.Invalid,
     }

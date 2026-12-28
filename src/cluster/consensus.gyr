@@ -141,6 +141,14 @@ fn queue_requests(node: &mut raft.Node) {
         let id = LIVE.members[i].id
         if slot.active || slot.answered || slot.len != 0 || !allocated(id) || !outbound_ready(i) { continue }
         if let Some(frame) = raft.poll_peer(node, id) {
+            // Existing voters already have the original policy bound to
+            // their disks. A new learner can start with a different cap.
+            // Wait for the legacy prefix to commit and compact first.
+            if !quorum_route(id) && frame.kind == raft.Kind.Command && frame.data.len() != 0 &&
+                frame.data[0] == ADMISSION && (LIMITS_INDEX == 0 || frame.index < LEGACY_ADMISSION) {
+                raft.retry_peer(node, id)
+                continue
+            }
             let blocks = frame.kind == raft.Kind.Snapshot && external_image(frame.data)
             if frame.data.len() > CONTROL_FRAME - PAYLOAD {
                 if blocks { fatal("invalid snapshot manifest") }
@@ -247,7 +255,9 @@ fn replay_log(node: &raft.Node, work: &mut Compaction) {
                 // This new committed image supersedes the older prefix
                 // even if we were still compacting it. Reuse its buffer.
                 clear_compaction(work)
-                if !restore_snapshot(&LIVE.store, e.data, &mut work.image) { fatal("invalid state snapshot") }
+                if !restore_snapshot(&LIVE.store, e.data, &mut work.image) || LIMITS_INDEX > e.index {
+                    fatal("invalid state snapshot")
+                }
                 work.image.clear()
                 APPLIED = e.index
                 committed_roles(e.config)
@@ -358,11 +368,12 @@ fn transition(store: &mut disk.Store, node: &mut raft.Node, work: &mut Compactio
     submit_membership(node)
     if raft.leader(node) != LIVE.id || raft.term(node) != TERM { REQUESTS.clear() }
     if !JOINT && !raft.changing(node) && !SUCCESSOR.sealed {
+        submit_limits(node)
         submit_deployment(node)
         submit_access(node)
         submit_streams(node)
         submit_shared(node)
-        if coordinated() { submit_admission(node) }
+        if coordinated() && LIMITS_INDEX != 0 { submit_admission(node) }
         submit_requests(node)
     } else if coordinated() {
         check_owner()
@@ -403,9 +414,9 @@ async fn consensus(listener: &mut quic.Listener) {
     } else {
         disk.start(&mut store, &mut node, bytes.get_u64be(&seed, 0), false)
     }
-    if opened.is_err() {
+    if opened.is_err() || !keep_limits_anchor(&LIVE.store) {
         let _ = disk.close(store)
-        fatal("cannot start state storage, check membership, bootstrap and checkpoint files")
+        fatal("cannot start state storage, check membership, bootstrap, raft.limits and checkpoint files")
     }
     script.initialize_store()
     var work = Compaction { index: 0, next: 0, image: [], descriptor: [] }

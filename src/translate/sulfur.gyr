@@ -150,7 +150,7 @@ fn sulfur_world(t: &mut State, r: &mut Reader, login: bool) {
             replace(r, p, &[if config.ONLINE || secure { 1 } else { 0 }, if secure { 1 } else { 0 }])
         } else if r.target == 775 && r.source >= 776 { replace(r, p, &[if secure { 1 } else { 0 }]) }
     } else { skip(r, 1) }
-    t.tracked.clear()
+    clear_tracking(t)
 }
 
 // Team display, prefix and suffix are anonymous text tags. 26.2 groups

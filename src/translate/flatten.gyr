@@ -123,7 +123,8 @@ fn flatten_client(t: &mut State, r: &mut Reader, id: u8, start: usize, cuts: &mu
         13 => flatten_difficulty(t, r),
         17 => flatten_commands(r),
         20 | 86 => flatten_screen(r, id, start),
-        21 | 23 | 66 | 81 => flatten_inventory(r, id),
+        21 | 23 => inventory_entries(t, r, id == 21),
+        66 | 81 => flatten_inventory(r, id),
         24 => {
             let _ = flatten_id(r, FLATTEN_ITEM)
             let _ = vint(r)
@@ -162,17 +163,13 @@ fn flatten_server(t: &mut State, r: &mut Reader, id: u8, start: usize, cuts: &mu
             flatten_pos(r)
             if id == 24 { skip(r, 1) }
         }
-        8 | 11 | 36 => {
-            if id == 8 {
-                skip(r, 6)
-                let _ = vint(r)
-            } else if id == 36 { skip(r, 2) }
+        8 => inventory_click(t, r),
+        36 => inventory_creative(t, r),
+        11 => {
             flatten_stack(r)
-            if id == 11 {
-                let _ = flag(r)
-                let hand = vint(r)
-                if hand < 0 || hand > 1 { r.bad = true }
-            }
+            let _ = flag(r)
+            let hand = vint(r)
+            if hand < 0 || hand > 1 { r.bad = true }
         }
         10 => { r.at = r.end }
         16 | 17 | 19 => flatten_moved(t, r, id)?,

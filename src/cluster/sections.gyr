@@ -28,7 +28,15 @@ static var HASHES: Fingerprints = Fingerprints {
 }
 
 fn local_key(section: &[u8], key: &[u8]) -> bool {
-    if equal_bytes(section, "local_cluster") { return equal_bytes(key, "bootstrap") }
+    if equal_bytes(section, "local_cluster") {
+        // The local restart check still hashes the transport identity
+        // including effective claims (also enabled by max_players) and
+        // queue layout. The shared vote below still compares these keys.
+        match key {
+            "bootstrap" | "claims" | "max_players" | "peer_timeout_ms" | "partition_grace_ms" => return true,
+            _ => return false,
+        }
+    }
     if equal_bytes(section, "database") { return equal_bytes(key, "file") }
     if equal_bytes(section, "messaging") || equal_bytes(section, "cluster") {
         match key {

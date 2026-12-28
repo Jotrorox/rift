@@ -50,9 +50,10 @@ Nether stages. No runtime mapping download is required.
 
 * Items missing on an older client use a substitute with the original
   item's name, unless the server supplied a custom name. For example, a
-  1.15.2 client sees a diamond sword labelled Netherite Sword. A click
-  can recover the original ID only for a matching stack in the same
-  server-issued window and slot. The snapshot is consumed once. Rift
+  1.15.2 client sees a diamond sword labelled Netherite Sword. Clicks
+  and creative updates recover the original ID only for a matching stack
+  in the same server-issued window and slot. Creative slots always refer
+  to the player inventory. The snapshot is consumed once. Rift
   checks the count and the generated name or a digest of the complete
   custom stack. Creative input cannot select an ID through a private tag.
   Each stage keeps up to 512 bytes of these records, enough for 102

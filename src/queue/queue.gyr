@@ -28,6 +28,8 @@ static var WAITING: [usize; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
 
 fn group(i: usize) -> usize { managed.group_base(i) }
 
+pub fn in_use(backend: usize) -> bool { WAITING[backend] > 0 || PENDING[backend] > 0 }
+
 pub fn waiting(backend: usize) -> usize {
     if backend >= config.NBACKENDS { return 0 }
     let base = group(backend)
@@ -109,7 +111,7 @@ fn remove(slot: usize) -> bool {
 }
 
 pub fn enter(slot: usize, backend: usize) -> usize {
-    if slot >= players.MAX || !players.SLOTS[slot].joined || backend >= config.NBACKENDS { return 0 }
+    if slot >= players.MAX || !players.SLOTS[slot].joined || !config.present(backend) { return 0 }
     let target = group(backend)
     if managed.admission_limit(backend) == 0 || group(players.SLOTS[slot].backend) == target { return 0 }
     if TICKETS[slot].serial > 0 && TICKETS[slot].backend == target { return position(slot) }
@@ -129,7 +131,7 @@ pub fn enter(slot: usize, backend: usize) -> usize {
 }
 
 pub async fn reserve(slot: usize, to: usize) -> bool {
-    if to >= config.NBACKENDS { return false }
+    if !config.present(to) { return false }
     let target = group(to)
     if cluster.queues_enabled() {
         let admitted = await cluster.reserve(slot, to, target, managed.admission_limit(to), bypass(slot, to))
@@ -159,7 +161,7 @@ fn dispatch() {
     for i in 0..players.limit() {
         let t = &TICKETS[i]
         if t.serial == 0 { continue }
-        if !t.dispatched && (now >= t.expires || managed.admission_limit(t.backend) == 0) {
+        if !config.present(t.backend) || !t.dispatched && (now >= t.expires || managed.admission_limit(t.backend) == 0) {
             let _ = leave(i)
             EXPIRED += 1
             let _ = players.send(i, "Your queue ticket expired.")

@@ -310,6 +310,10 @@ pub fn take_update(out: &mut [u8; >..]) -> Option<u64> {
 fn event_actor(a: &Change, filter: &[u8]) -> bool {
     if filter.len() == 0 || str.eq_ignore_case(filter, &a.actor) { return true }
     let event = match json.parse(&a.event, &mut TAPE) { Ok(v) => v, Err(_) => return false }
+    matches_actor(event, filter)
+}
+
+fn matches_actor(event: json.Value, filter: &[u8]) -> bool {
     let actor = event.get("actor").as_str().unwrap_or("")
     if str.eq_ignore_case(filter, actor) { return true }
     if !str.starts_with(actor, "uuid:") { return false }
@@ -320,6 +324,10 @@ fn event_actor(a: &Change, filter: &[u8]) -> bool {
 fn event_subject(a: &Change, filter: &[u8]) -> bool {
     if filter.len() == 0 { return true }
     let event = match json.parse(&a.event, &mut TAPE) { Ok(v) => v, Err(_) => return false }
+    matches_subject(event, filter)
+}
+
+fn matches_subject(event: json.Value, filter: &[u8]) -> bool {
     let (kind, name) = str.split_once(filter, b':').unwrap_or(("", filter))
     if equal(kind, "track") {
         var ops = json.iter(event.get("ops"))

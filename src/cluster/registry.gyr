@@ -18,6 +18,7 @@ static var HOST_STATE: [HostImage; HOST_IMAGES] = [EMPTY_HOST; HOST_IMAGES]
 static var REGISTRY_COUNT: usize = 0
 static var OWN_APPLIED: u64 = 0
 static var NEXT_OFFER: u64 = 0
+pub static var REGISTRY_EPOCH: u64 = 1
 
 fn host_image(owner: &[u8]) -> usize {
     for i in 0..REGISTRY_COUNT { if equal_bytes(&HOST_STATE[i].owner, owner) { return i } }
@@ -28,6 +29,13 @@ pub fn local_registry() -> &[u8] {
     let i = host_image(&LIVE.name)
     if i == REGISTRY_COUNT { return &HOST_STATE[0].data[0..0] }
     &HOST_STATE[i].data
+}
+
+// A committed stop, replacement or removal can arrive even if the owner
+// vanished before its final service reply. Check the actual owner image.
+pub fn registered_login(peer: usize, i: usize) -> bool {
+    let host = host_image(&LIVE.members[peer].name)
+    host < REGISTRY_COUNT && managed.registered_login(i, &HOST_STATE[host].data)
 }
 
 // An ingress or standby can restart while the owner is offline. Recover
@@ -57,6 +65,7 @@ fn store_registry(owner: &[u8], data: &[u8]) -> bool {
     } else if version <= bytes.get_u64be(&HOST_STATE[i].data, 0) { return true }
     HOST_STATE[i].data.clear()
     HOST_STATE[i].data.extend(data)
+    REGISTRY_EPOCH += 1
     if equal_bytes(owner, &LIVE.name) { OWN_APPLIED = version }
     true
 }
@@ -109,6 +118,7 @@ fn registry_image(out: &mut [u8; >..]) {
 }
 
 fn restore_registry(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
+    REGISTRY_EPOCH += 1
     REGISTRY_COUNT = 0
     OWN_APPLIED = 0
     let count = r.read_u16be()? as usize

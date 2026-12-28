@@ -13,17 +13,6 @@ fn flatten_stack(r: &mut Reader) {
 }
 
 fn flatten_inventory(r: &mut Reader, id: u8) {
-    if id == 21 {
-        skip(r, 1)
-        let n = int16(r)
-        if n > 32767 { r.bad = true; return }
-        for _i in 0..n {
-            flatten_stack(r)
-            if r.bad { return }
-        }
-        return
-    }
-    if id == 23 { skip(r, 3); flatten_stack(r); return }
     if id == 66 {
         let _ = vint(r)
         let _ = vint(r)

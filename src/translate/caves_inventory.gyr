@@ -46,6 +46,7 @@ fn caves_observe_slot(t: &mut State, r: &mut Reader, window: u8, index: usize) {
     let record = caves_stack(r, 0)
     if record == 0 || r.bad { return }
     flush_to(r, r.at)
+    note_standin(t, index)
     let custom = record & CAVES_TAGLESS == 0
     let size: usize = if custom { 21 } else { 5 }
     while t.saved.len() + size > 512 { caves_drop_record(t, 0) }
@@ -135,4 +136,15 @@ fn caves_click(t: &mut State, r: &mut Reader) {
     if mode == 2 && button <= 8 { caves_forget_slot(t, 0, 36 + button as usize) }
     if mode == 2 && button == 40 { caves_forget_slot(t, 0, 45) }
     if mode == 5 || mode == 6 { caves_clear_window(t, window) }
+}
+
+fn caves_creative(t: &mut State, r: &mut Reader) {
+    let index = int16(r) as usize
+    // Creative updates always address the player inventory, even with
+    // another menu open. A menu snapshot cannot authorize such a write.
+    caves_pick_slot(t, r, 0, index, index < 46)
+    var pos: usize = 0
+    while pos < t.saved.len() {
+        if t.saved[pos] != 0 { caves_drop_record(t, pos) } else { pos += caves_record_size(t, pos) }
+    }
 }

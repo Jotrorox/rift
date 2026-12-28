@@ -14,10 +14,13 @@ struct Reader {
     source: i32,
     target: i32,
     enchantments: &[u8],
+    named_item: bool,
+    stack_limit: bool,
+    untrusted_item: bool,
 }
 
 fn reader(body: &mut [u8], source: i32, target: i32, out: &mut [u8; >..]) -> Reader {
-    Reader { out: out, mark: 0, bytes: body, at: 0, end: body.len(), bad: false, suppress: false, source: source, target: target, enchantments: &body[0..0] }
+    Reader { out: out, mark: 0, bytes: body, at: 0, end: body.len(), bad: false, suppress: false, source: source, target: target, named_item: false, stack_limit: false, untrusted_item: false, enchantments: &body[0..0] }
 }
 
 fn done(r: &Reader) -> bool { !r.bad && r.at == r.end }

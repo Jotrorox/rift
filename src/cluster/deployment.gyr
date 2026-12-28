@@ -18,7 +18,10 @@ use str.utf8
 
 const DEPLOY: u8 = 6
 const HISTORY: usize = 64
-const PROPOSAL_BYTES: usize = config.MAX_SOURCE + 50
+// The high bit of the restart flags distinguishes the new header from
+// legacy deployments, which used the fixed policy bound to their disk.
+const HAS_LIMITS: u8 = 128
+const PROPOSAL_BYTES: usize = config.MAX_SOURCE + 50 + LIMIT_BYTES
 const PROBE_WINDOW: u64 = 4000000
 // Every probe owns a complete source in the bus queue until the route
 // sends it. Keep room for votes and other traffic even at MAX_SOURCE.
@@ -85,7 +88,9 @@ pub fn restart_message() -> [u8; ..160] {
     msg
 }
 
-pub fn shared_valid() -> bool { equal_bytes(&HASHES.candidate, &HASHES.committed) }
+pub fn shared_valid() -> bool {
+    equal_bytes(&HASHES.candidate, &HASHES.committed) && same_limits(network_limits(&NEXT), network_limits(&LIVE))
+}
 
 pub fn staged() {
     managed.deployed_capacity(true)
@@ -264,14 +269,19 @@ fn restore_deployment(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
 }
 
 fn apply_deployment(data: &[u8], index: u64) -> Result<(), bytes.Error> {
-    if !LIVE.configuration || data.len() < 50 || data.len() > config.MAX_SOURCE + 49 { return Err(bytes.Error.Length) }
+    if !LIVE.configuration || data.len() < 50 || data.len() >= PROPOSAL_BYTES { return Err(bytes.Error.Length) }
     let base = bytes.get_u64be(data, 0)
     // Two validated changes may race. Only the first command for this
     // base revision can win, even across a change of leader.
     if base != REVISION { return Ok(()) }
-    if data[48] > 127 { return Err(bytes.Error.Tag) }
-    let source = &data[49..data.len()]
+    let updated = data[48] & HAS_LIMITS != 0
+    let offset: usize = if updated { 49 + LIMIT_BYTES } else { 49 }
+    if data.len() <= offset || data.len() - offset > config.MAX_SOURCE { return Err(bytes.Error.Length) }
+    let source = &data[offset..data.len()]
     if !utf8.valid(source) { return Err(bytes.Error.Tag) }
+    if updated {
+        install_limits(decode_limits(&data[49..offset], LIVE.claims)?, index)
+    } else if LIMITS_INDEX != 0 { return Err(bytes.Error.Tag) }
     if REVISION != 0 {
         if SOURCES.previous.len() == HISTORY {
             for j in 1..HISTORY { SOURCES.previous[j - 1] = SOURCES.previous[j] }
@@ -287,18 +297,21 @@ fn apply_deployment(data: &[u8], index: u64) -> Result<(), bytes.Error> {
     SOURCES.deployed.clear()
     SOURCES.deployed.extend(source)
     for i in 0..32 { HASHES.committed[i] = data[16 + i] }
-    DEPLOYED_RESTART = data[48]
+    DEPLOYED_RESTART = data[48] & 127
     DEPLOYED_HASH = sha256.digest_of(source)
     REVISION = index
     Ok(())
 }
 
-fn stage_deployment(base: u64, source: &[u8], ticket: &[u8], approvals: raft.Members, fingerprint: &[u8], restart: u8) -> bool {
+fn stage_deployment(base: u64, source: &[u8], ticket: &[u8], approvals: raft.Members, fingerprint: &[u8], restart: u8,
+    limits: NetworkLimits) -> bool {
     if !LIVE.configuration || REVISION != base || LEADER != LIVE.id || !recent_quorum() ||
         SUBMITTED != 0 || SOURCES.candidate.len() != 0 || source.len() == 0 ||
         source.len() > config.MAX_SOURCE || !utf8.valid(source) { return false }
     if base != 0 {
         if ticket.len() != TICKET_SIZE || !covers_validators(approvals) { return false }
+        if ticket[24] as usize != LIVE.id && !is_witness() && (!equal_bytes(ticket, &POLICY_VOTE) ||
+            !same_limits(limits, VALIDATED_LIMITS) || !equal_bytes(fingerprint, &VALIDATED_HASH)) { return false }
         if LIVE.permissions {
             // A transfer can already have entries in Raft without its
             // final image being visible. Give it precedence. Otherwise
@@ -321,7 +334,8 @@ fn stage_deployment(base: u64, source: &[u8], ticket: &[u8], approvals: raft.Mem
     bytes.set_u64be(&mut header, 9, clock.realtime_ns() / 1000000000)
     SOURCES.candidate.extend(&header)
     SOURCES.candidate.extend(fingerprint)
-    SOURCES.candidate.push(restart)
+    SOURCES.candidate.push(restart | HAS_LIMITS)
+    SOURCES.candidate.extend(&encode_limits(limits))
     SOURCES.candidate.extend(source)
     true
 }
@@ -332,7 +346,7 @@ fn submit_deployment(node: &mut raft.Node) {
         SUBMITTED = 0
     }
     if REVISION == 0 && SOURCES.initial.len() > 0 && LEADER == LIVE.id && SUBMITTED == 0 {
-        let _ = stage_deployment(0, &SOURCES.initial, "", raft.EMPTY_MEMBERS, &HASHES.active, 0)
+        let _ = stage_deployment(0, &SOURCES.initial, "", raft.EMPTY_MEMBERS, &HASHES.active, 0, REQUESTED_LIMITS)
     }
     if SOURCES.candidate.len() == 0 { return }
     if LIVE.id == raft.leader(node) && CANDIDATE_TERM == raft.term(node) &&
@@ -354,7 +368,7 @@ fn next_deployment() {
     if ATTEMPTED == REVISION || config.PENDING { return }
     if STAGED_AT == 0 && equal_bytes(&FILE_HASH, &DEPLOYED_HASH) {
         ATTEMPTED = REVISION
-        if !equal_bytes(&HASHES.active, &HASHES.committed) {
+        if !equal_bytes(&HASHES.active, &HASHES.committed) || !same_limits(REQUESTED_LIMITS, network_limits(&LIVE)) {
             let _ = reject_deployment("Startup shared configuration differs from the committed deployment on peer ", &LIVE.name)
             RELOAD_ERROR.clear()
             RELOAD_ERROR.extend(&config.LAST_ERROR)
@@ -383,6 +397,8 @@ static var PROBE: [u8; TICKET_SIZE] = [0; TICKET_SIZE]
 static var PROBE_OWNER: usize = 0
 static var POLICY_VOTE: [u8; TICKET_SIZE] = [0; TICKET_SIZE]
 static var POLICY_REVISION: u64 = 0
+static var VALIDATED_LIMITS: NetworkLimits = DEFAULT_LIMITS
+static var VALIDATED_HASH: [u8; 32] = [0; 32]
 static var TICKET: [u8; TICKET_SIZE] = [0; TICKET_SIZE]
 static var RESPONSES: [u8; bus.PEERS] = [0; bus.PEERS]
 static var REQUIRED: raft.Members = raft.EMPTY_MEMBERS
@@ -423,9 +439,11 @@ fn send_vote(peer: usize, ticket: &[u8], accept: bool) -> bool {
 
 pub fn validated_probe(ok: bool) {
     let accept = ok && bytes.get_u64be(&PROBE, 0) == REVISION && bytes.get_u64be(&PROBE, 16) == TERM && recent_quorum()
-    if accept && LIVE.permissions && LEADER == LIVE.id {
+    if accept && LEADER == LIVE.id {
         POLICY_VOTE = PROBE
-        POLICY_REVISION = permissions.validated_revision()
+        VALIDATED_LIMITS = network_limits(&NEXT)
+        VALIDATED_HASH = HASHES.candidate
+        if LIVE.permissions { POLICY_REVISION = permissions.validated_revision() }
     }
     let _ = send_vote(PROBE_OWNER, &PROBE, accept)
 }
@@ -476,9 +494,12 @@ fn deployment_action(peer: usize, verb: &[u8], key: &[u8], data: &[u8]) -> bool 
     if equal_bytes(verb, "config.declined") { return sender == LEADER && origin == LIVE.id && decline(ticket) }
     if equal_bytes(verb, "config.commit") {
         let offset = TICKET_SIZE + raft.MEMBERS_BYTES
-        if key.len() != offset + 33 || key[offset] > 127 || sender != origin || !active_leader() { return false }
+        if key.len() != offset + 33 + LIMIT_BYTES || key[offset] > 127 || sender != origin || !active_leader() { return false }
         let approvals = match raft.decode_members(&key[TICKET_SIZE..offset]) { Some(v) => v, None => return false }
-        return stage_deployment(base, data, ticket, approvals, &key[offset + 1..key.len()], key[offset]) || decline(ticket)
+        let limits = match decode_limits(&key[offset + 33..key.len()], LIVE.claims) {
+            Ok(v) => v, Err(_) => return decline(ticket),
+        }
+        return stage_deployment(base, data, ticket, approvals, &key[offset + 1..offset + 33], key[offset], limits) || decline(ticket)
     }
     if equal_bytes(verb, "config.relay") {
         if key.len() != TICKET_SIZE + 1 || sender != origin || !active_leader() { return false }
@@ -559,12 +580,16 @@ pub async fn deploy() -> bool {
         await timer.after(10.ms())
     }
     if !config.unchanged() { return reject_deployment("The local configuration file changed during validation.", "") }
-    let sent = if LEADER == LIVE.id { stage_deployment(base, &config.SOURCE, &TICKET, approvals, &HASHES.candidate, WILL_RESTART) } else {
-        var key: [u8; ..TICKET_SIZE + raft.MEMBERS_BYTES + 33] = []
+    let limits = network_limits(&NEXT)
+    let sent = if LEADER == LIVE.id {
+        stage_deployment(base, &config.SOURCE, &TICKET, approvals, &HASHES.candidate, WILL_RESTART, limits)
+    } else {
+        var key: [u8; ..TICKET_SIZE + raft.MEMBERS_BYTES + 33 + LIMIT_BYTES] = []
         key.extend(&TICKET)
         key.extend(&raft.encode_members(approvals))
         key.push(WILL_RESTART)
         key.extend(&HASHES.candidate)
+        key.extend(&encode_limits(limits))
         bus.send_action(route_index(LEADER), "config.commit", &key, &config.SOURCE)
     }
     if !sent { return reject_deployment("Cannot queue the configuration change.", "") }

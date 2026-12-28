@@ -1,0 +1,104 @@
+// Merge the committed archive prefix with the newer notification tail.
+// A request with since walks forwards. A latest-page request walks
+// backwards and reverses the selected events only, preserving wire order.
+use encoding.json
+use fmt
+use str
+
+struct Page {
+    command: bool,
+    reverse: bool,
+    ends: [usize; ..1000],
+}
+
+fn page_complete(p: &Page, o: &Options) -> bool {
+    p.ends.len() >= o.limit || (p.ends.len() > 0 && p.ends[p.ends.len() - 1] >= MAX_FILE)
+}
+
+fn selected(p: &mut Page, a: &Change, event: &[u8], out: &mut [u8; >..]) {
+    if p.command {
+        if p.ends.len() != 0 { out.push(10) }
+        fmt.push(out, "#{} {} {} {}", a.revision, a.time, &a.actor, &a.line)
+    } else if event.len() > 0 { out.extend(event) } else { event_json(a, out) }
+    p.ends.push(out.len())
+}
+
+fn log_tail(s: &State, o: &Options, p: &mut Page, out: &mut [u8; >..]) {
+    let after = o.since.unwrap_or(0).max(s.audit.revision)
+    for i in 0..s.log.len() {
+        if page_complete(p, o) { break }
+        let a = &s.log[if p.reverse { s.log.len() - i - 1 } else { i }]
+        if a.revision <= after || !event_actor(a, &o.actor) || !event_subject(a, &o.subject) { continue }
+        selected(p, a, &a.event, out)
+    }
+}
+
+fn archived_row(row: &[u8], o: &Options, p: &mut Page, out: &mut [u8; >..]) -> bool {
+    let (meta, data) = match str.split_once(row, 9) { Some(v) => v, None => return false }
+    let (index, event) = match str.split_once(data, 9) { Some(v) => v, None => return false }
+    let raw = match json.parse(meta, &mut TAPE) { Ok(v) => v, Err(_) => return false }
+    let a = match read_change(raw) { Some(v) => v, None => return false }
+    if a.revision <= o.since.unwrap_or(0) { return true }
+    let filter = if index.len() > 0 { index } else { event }
+    let item = match json.parse(filter, &mut TAPE) { Ok(v) => v, Err(_) => return false }
+    if item.get("revision").as_u64() != Some(a.revision) || !json.is_array(item.get("ops")) { return false }
+    if o.actor.len() > 0 && !str.eq_ignore_case(&o.actor, &a.actor) && !matches_actor(item, &o.actor) { return true }
+    if o.subject.len() > 0 && !matches_subject(item, &o.subject) { return true }
+    selected(p, &a, event, out)
+    true
+}
+
+fn read_frame(s: &State, f: &Frame, o: &Options, p: &mut Page, out: &mut [u8; >..]) -> bool {
+    var rows: [u8; >..] = []
+    if !archive_rows(s, f, &mut rows) { return false }
+    var start: usize = 0
+    var end = rows.len()
+    while start < end && !page_complete(p, o) {
+        if p.reverse {
+            let line_start = match str.rfind(&rows[0..end - 1], 10) { Some(i) => i + 1, None => 0 }
+            if !archived_row(&rows[line_start..end - 1], o, p, out) { return false }
+            end = line_start
+        } else {
+            let to = match str.find_from(&rows, 10, start) { Some(i) => i, None => return false }
+            if !archived_row(&rows[start..to], o, p, out) { return false }
+            start = to + 1
+        }
+    }
+    true
+}
+
+fn read_audit(s: &State, o: &Options, p: &mut Page, out: &mut [u8; >..]) -> bool {
+    PAGE_USED = 0
+    if p.reverse { log_tail(s, o, p, out) }
+    if s.audit.revision > o.since.unwrap_or(0) {
+        var at: u64 = if p.reverse { s.audit.end } else { 0 }
+        let done: u64 = if p.reverse { 0 } else { s.audit.end }
+        while at != done && !page_complete(p, o) {
+            let f = match archive_frame(s, at, p.reverse) { Some(v) => v, None => return false }
+            if f.revision > o.since.unwrap_or(0) {
+                if !read_frame(s, &f, o, p, out) { return false }
+            } else if p.reverse { break }
+            at = if p.reverse { f.start } else { f.end }
+        }
+    }
+    if !p.reverse { log_tail(s, o, p, out) }
+    true
+}
+
+fn audit_events(o: &Options, out: &mut [u8; >..]) -> u16 {
+    let s = current()
+    var p = Page { command: false, reverse: o.since.is_none(), ends: [] }
+    var data: [u8; >..] = []
+    if !read_audit(s, o, &mut p, &mut data) { out.extend("Permission audit archive is unavailable."); return 503 }
+    fmt.push(out, "{{\"revision\":{}", s.revision)
+    if history_pending() { out.extend(",\"history_pending\":true") }
+    out.extend(",\"events\":[")
+    for i in 0..p.ends.len() {
+        if i > 0 { out.push(b',') }
+        let j = if p.reverse { p.ends.len() - i - 1 } else { i }
+        let start = if j > 0 { p.ends[j - 1] } else { 0 }
+        out.extend(&data[start..p.ends[j]])
+    }
+    out.extend("]}")
+    200
+}

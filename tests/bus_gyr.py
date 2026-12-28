@@ -230,7 +230,8 @@ return {{
     def stop(self):
         if self.process is None:
             return
-        if self.process.poll() is None:
+        terminate = self.process.poll() is None
+        if terminate:
             self.process.terminate()
             try:
                 # A pending directory write alone can take five seconds.
@@ -241,12 +242,13 @@ return {{
                 self.process.wait()
         code = self.process.returncode
         self.process = None
-        assert code in (0, -15), (code, self.log.read_text())
+        # Windows terminate() uses TerminateProcess with exit code 1.
+        assert code in (0, -15) or (terminate and os.name == "nt" and code == 1), (code, self.log.read_text())
 
-    def admin_client(self):
+    def admin_client(self, *, timeout=5):
         # macOS occasionally runs out of loopback source ports while several
         # suites poll concurrently. Only retry before submitting a request.
-        client = http.client.HTTPConnection(HOST, self.admin, timeout=5)
+        client = http.client.HTTPConnection(HOST, self.admin, timeout=timeout)
         end = time.monotonic() + 2
         while True:
             try:

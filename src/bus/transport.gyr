@@ -67,6 +67,18 @@ fn authorized_token(frame: &[u8]) -> Option<usize> {
 
 struct Ticket { index: usize, generation: u64 }
 
+async fn ticket_current(t: Ticket) -> bool {
+    loop {
+        // Existing connections may wait out an election while fresh.
+        // Refuse new logins and pause delivery until quorum returns.
+        match session_access(t.index, t.generation) {
+            Access.Granted => return true,
+            Access.Withdrawn => return false,
+            Access.Paused => await timer.after(10.ms()),
+        }
+    }
+}
+
 async fn login(s: &mut quic.Stream, timeout: Duration) -> Option<Ticket> {
     if quic.id(s) != 0 { return None }
     var frame: [u8; 1031] = [0; 1031]
@@ -103,7 +115,7 @@ async fn session(c: &quic.Connection, slot: usize) {
     // progressively space out idle polls as the listener fills.
     var idle: u64 = 1
     loop {
-        if epoch(t.index) != t.generation {
+        if !await ticket_current(t) {
             let _ = quic.disconnect(c, "login withdrawn")
             break
         }
@@ -123,11 +135,15 @@ async fn session(c: &quic.Connection, slot: usize) {
     PER_PRINCIPAL[t.index] -= 1
 }
 
+// A broker connection or a single outbound liveness check per kept login.
+// Outbound checks share the task pool but never consume client admission.
 #[pool(dynamic, stack = messaging)]
-async fn connection(conn: quic.Connection, slot: usize) {
-    await session(&conn, slot)
-    quic.close(conn)
-    departed(slot)
+async fn connection(incoming: Option<quic.Connection>, slot: usize) {
+    if let Some(conn) = incoming {
+        await session(&conn, slot)
+        quic.close(conn)
+        departed(slot)
+    } else { await check_keeper(slot) }
 }
 
 async fn serve(listener: &mut quic.Listener) {
@@ -153,8 +169,8 @@ async fn serve(listener: &mut quic.Listener) {
         }
         match quic.accept(listener) {
             Ok(c) => match admit(quic.remote(&c)) {
-                Some(slot) => if let Err(busy) = spawn connection(c, slot) {
-                    quic.close(busy.conn)
+                Some(slot) => if let Err(busy) = spawn connection(Some(c), slot) {
+                    if let Some(unused) = busy.incoming { quic.close(unused) }
                     departed(slot)
                 },
                 None => quic.close(c),
@@ -265,13 +281,13 @@ async fn execute_frame(s: &mut quic.Stream, t: Ticket, n: usize, end: u64) -> Re
     // for every unfinished ping or subscription can dwarf the byte budget.
     if n <= 256 {
         var short: [u8; 256] = [0; 256]
-        if !await read_exact(s, &mut short[0..n], end) || epoch(t.index) != t.generation { return ResultCode.Done }
-        return await execute(s, t.index, &short[0..n])
+        if !await read_exact(s, &mut short[0..n], end) || !await ticket_current(t) { return ResultCode.Done }
+        return await execute(s, t, &short[0..n])
     }
     var body = mem.empty<u8>()
     if mem.try_extend_zeroed(&mut body, n).is_err() { let _ = mem.release(body); return ResultCode.Full }
-    let result = if await read_exact(s, mem.values_mut(&mut body), end) && epoch(t.index) == t.generation {
-        await execute(s, t.index, mem.values(&body))
+    let result = if await read_exact(s, mem.values_mut(&mut body), end) && await ticket_current(t) {
+        await execute(s, t, mem.values(&body))
     } else { ResultCode.Done }
     let _ = mem.release(body)
     result
@@ -326,7 +342,7 @@ async fn operation(var stream: quic.Stream, t: Ticket) {
         ResultCode.Subscribed(i) => {
             SUBSCRIBER_WAKERS |= event.me()
             if await send(&mut stream, &OK, deadline()) {
-                if let ResultCode.Slow = await deliveries(&mut stream, i, 0) {
+                if let ResultCode.Slow = await deliveries(&mut stream, i, 0, t) {
                     await error_frame(&mut stream, 2, "slow consumer")
                 }
             }

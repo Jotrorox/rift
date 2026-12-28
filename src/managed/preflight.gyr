@@ -1,3 +1,4 @@
+use collections.vec
 use config
 use crypto.sha256
 use fmt
@@ -18,14 +19,20 @@ pub fn launch_digest() -> [u8; 32] {
     var buf: [u8; >..<] = []
     fmt.push(&mut buf, "{} {} ", NEXT_HOST.instance_limit, NEXT_HOST.memory_limit_mb)
     sha256.update(&mut state, &buf)
-    for i in 0..config.NBACKENDS {
+    // A strict check starts with a compact table. Removing a preceding
+    // static backend may change the numeric slots of all managed games.
+    var slots: [usize; ..config.MAX_BACKENDS] = []
+    for i in 0..config.NBACKENDS { if NEXT[i].name.len() != 0 { slots.push(i) } }
+    vec.sort(&mut slots[0..slots.len()], fn(a: usize, b: usize) -> bool {
+        str.less(&config.BACKENDS[a].name, &config.BACKENDS[b].name)
+    })
+    for i in slots {
         let d = &NEXT[i]
-        if d.name.len() == 0 { continue }
         let p = d.policy
         let l = &d.limits
         buf.clear()
-        fmt.push(&mut buf, "{} {} {} {} {} {} {} {} {} {} {} ", i, d.place.mobile, d.reservation_mb,
-            p.storage == Storage.Ephemeral, p.storage == Storage.Disposable, p.keep_ms, d.group.first, d.group.slots,
+        fmt.push(&mut buf, "{} {} {} {} {} {} {} {} {} {} ", d.place.mobile, d.reservation_mb,
+            p.storage == Storage.Ephemeral, p.storage == Storage.Disposable, p.keep_ms, if d.group.slots > 0 { i - d.group.first } else { 0 }, d.group.slots,
             l.isolate, l.memory_mb, l.pids)
         // A group's live instance may have a new generation name and
         // directory. Compare the configured slot and directory pattern.

@@ -100,7 +100,7 @@ fn read_route(p: &Resource, query: &[u8], o: &Options, out: &mut [u8; >..]) -> u
         "backends" => backend_directory(out),
         "registered" => registered(out),
         "search" => search_json(o, out),
-        "audit" => audit_events(o, out),
+        "audit" => return audit_events(o, out),
         "export" => return download(o.flag, out),
         "import" | "apply" | "sync" | "bulk" | "trace" => return 405,
         _ => return 404,

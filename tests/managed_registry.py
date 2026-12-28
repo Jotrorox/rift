@@ -422,6 +422,7 @@ def reserved_names(binary):
         for i, principal in enumerate(("plugin", "viewer", "service"), 2):
             source = source.replace(f'name="{principal}"', f'name="server.arena-{i}"')
         node.start(source)
+        until(lambda: node.command("status"), lambda row: row["admission"] != "startup")
         node.command("remove arena")
         node.command("create arena")
         assert server(node, "arena-5")["instance_id"] == 5

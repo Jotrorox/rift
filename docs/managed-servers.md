@@ -90,6 +90,8 @@ This setting leaves startup on demand unless you also set `autostart = true`. Ea
 
 Rift reserves a private sibling directory such as `servers/survival.rift-keeper/`. Keep its parent under the proxy account's control. The directory contains exclusive controller and owner locks and a temporary session credential. Leave it outside templates, game directories and backups. Never copy or edit it while a process is active. The keeper accepts authenticated loopback messages. A replacement proxy checks the launch definition and a fresh challenge before using the world. The PID is for display only. An occupied port or a stale credential cannot establish ownership.
 
+For [broker failover](bus-logins.md#failover-brokers) in a Raft cluster, the keeper also answers authenticated liveness checks on an ephemeral UDP port on the game's private or loopback IP. Only the local controller can send commands or renew the keeper timeout.
+
 If a second controller is active, a live keeper has different launch settings, or its files have unsafe permissions, startup fails. Stop the previous proxy or restore the original settings. If no proxy can reconnect, wait for the configured timeout or stop the game through its own console. Without an explicit timeout the keeper continues supervising it. Verify that the keeper and game have exited before investigating damaged control files. Configure any service manager to let the keeper and game survive a proxy-only restart. A host restart stops all three processes.
 
 Linux also requests that the kernel terminate the game on unexpected keeper death. On macOS, forcibly killing the keeper itself can leave a game running if it ignores closed input. Stop that game through its own console or service manager before restarting it. Rift will refuse to launch over an occupied port.
@@ -171,6 +173,14 @@ The port range is inclusive. The default group directory is `servers/{name}`. A 
 - The default `least_players` policy chooses the least occupied available instance. `fill` prefers the busiest member with room. Both count pending connections and skip manually stopped or draining members.
 - `capacity_per_instance` is required for scaling. The proxy uses it for admission unless you set an explicit queue capacity. The scaler targets 80 percent occupancy by default, rounded up to whole places. For 20 places at 80 percent, 17 reservations call for two instances.
 - `queue_threshold` defaults to one and accepts up to 8,355,840 for a shared queue. Once that many players are waiting, their queue also counts towards demand. The scaler adds `spare_instances` to the required count and clamps the result between the minimum and maximum. It changes one member per cooldown, default 5000 ms, and retires only an idle member. A paused group stops scaling.
+
+### Recover from a failed game
+
+A scaled group lets a failed game use its `restart_retries` first. Once those retries run out, the scaler can retire an idle `disposable` or `ephemeral` game. If the group needs a replacement, Rift uses a spare slot first when one is available. If the group is full, it frees the failed slot so the next game can start with a new name and a fresh template. With both `min_instances` and `spare_instances` set to zero, an empty group can wait for its next player.
+
+The owner waits for players and pending connections to leave, including reservations from other proxies. Manual stops and development mode still take precedence. A persistent world stays registered for an operator to repair and `start`. If a disposable directory has lost its ownership marker, Rift leaves the registration and files in place for inspection.
+
+If replacements keep failing, the delay between retirement and the next automatic launch doubles from the group cooldown, with a minimum of 100 ms and a maximum of five minutes or the configured cooldown, whichever is longer. Check the proxy log for the original failure. A disposable game's own log is deleted with its directory.
 
 ## Registration storage
 

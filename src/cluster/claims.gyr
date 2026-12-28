@@ -80,9 +80,20 @@ pub fn admission_conflict(name: &[u8], uuid: &[u8]) -> bool {
     !LIVE.claims && (has(name) || has(uuid))
 }
 
+fn claim_ready() -> bool {
+    (LIVE.store.len() == 0 || (recent_quorum() && configuration_ready())) && (!coordinated() || owner_ready())
+}
+
+// Readiness describes an ordinary login. A bypass grant is checked after
+// authentication, and the log still decides concurrent claims in order.
+pub fn admission_pause() -> &[u8] {
+    if !claim_ready() { return "cluster_sync" }
+    if LIVE.max_players != 0 && seat_count() >= LIVE.max_players { return "cluster_player_limit" }
+    ""
+}
+
 pub async fn claim(slot: usize) -> Claim {
-    if LIVE.store.len() != 0 && (!recent_quorum() || !configuration_ready()) { return Claim.Unavailable }
-    if coordinated() && !owner_ready() { return Claim.Unavailable }
+    if !claim_ready() { return Claim.Unavailable }
     if !LIVE.claims { return Claim.Accepted }
     if slot >= players.MAX || !players.SLOTS[slot].active { return Claim.Unavailable }
     let id = players.SLOTS[slot].id

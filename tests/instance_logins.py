@@ -4,14 +4,16 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import sys
 import time
 
 from bus_gyr import (HOST, OK, binary_argument, failure, frame, high_slot_members, network, publish, read_frame,
                      request, send_one, service, string, subscribe, unpack_message)
+from cluster_streams import converge
 from managed_gyr import free_range
-from managed_peers import membership, online, until
+from managed_peers import crash, membership, online, state, until
 
 
 def game(path):
@@ -247,6 +249,104 @@ async def failover(nodes):
     print("ok: final owner slot, broker failover, matching grants, report relay and remote revocation")
 
 
+async def kept_failover(nodes):
+    """Keep a launch alive across an election without extending service authority."""
+    owner, alternate, third = nodes
+    for node in nodes:
+        (node.root / f"state-{node.name}").mkdir()
+
+    def cluster(node, services):
+        return membership(node, nodes, services, f"storage_path='state-{node.name}',bootstrap=true,")
+
+    port = free_range(1)
+    (owner.root / "shared").mkdir()
+    spec = f"directory='shared',keep_running=true,keep_timeout_ms=20000,{launch(owner)}"
+    addresses = ",".join(f"'{HOST}:{n.bus}'" for n in nodes[1:])
+    config = owner.source(
+        callback=f"managed_servers={{lobby={{{spec}}}}},", backend=port,
+        cluster=cluster(owner, "exports={'lobby'}"), extra=f"ca='ca.pem',failover={{{addresses}}},")
+    grants = "{preset='backend',publish={'game.login'},subscribe={'game.login'}}"
+    for node in nodes[1:]:
+        acl = grants if node is alternate else grants.replace("game.login", "game.>")
+        node.start(node.source(cluster=cluster(node, "owners={lobby='owner'}"), backend=port,
+                               extra=f"delegated={{lobby={acl}}},"))
+    owner.start(config)
+    leader = await converge(nodes)
+    if leader is not owner:
+        leader.command("cluster transfer-leader owner")
+        until(lambda: owner.command("cluster")["state"], lambda s: s["ready"] and s["leader"] == "owner")
+        await converge(nodes)
+    first = await identity(owner, "lobby", alternates=nodes[1:])
+    for node in nodes[1:]:
+        online(node, "running", "lobby")
+    alternate.env["INSTANCE"] = first["RIFT_BUS_TOKEN"]
+    async with alternate.client("INSTANCE", idle_timeout=20) as client:
+        messages, _hold = await subscribe(client, "game.login")
+        crash(owner)
+        await converge(nodes[1:])
+        online(alternate, "unreachable", "lobby")
+        # Exceed the original owner reply's entire lifetime. Only the
+        # detached keeper can confirm that this is still the same launch.
+        await asyncio.sleep(3.2)
+        await publish(client, "game.login", b"existing")
+        assert unpack_message(await read_frame(messages))[2] == b"existing"
+        await refused(third, first)
+        async with alternate.client("INSTANCE") as fresh:
+            await publish(fresh, "game.login", b"reconnected")
+            assert isinstance(await service(fresh, "rift.perms.revision"), int)
+            await service(fresh, "rift.server.state", {"state": "idle"}, ok=False)
+            failure(await request(fresh, "rift.control.status", b"{}"), 1)
+            failure(await request(fresh, "game.other", b"{}"), 1)
+            assert unpack_message(await read_frame(messages))[2] == b"reconnected"
+        owner.start(config.replace("bootstrap=true", "bootstrap=false"))
+        await converge(nodes)
+        assert first == await identity(owner, "lobby", reattached=True, alternates=nodes[1:])
+        online(alternate, "running", "lobby")
+        await publish(client, "game.login", b"reattached")
+        assert unpack_message(await read_frame(messages))[2] == b"reattached"
+        owner.command("stop lobby")
+        await asyncio.wait_for(client.wait_closed(), 5)
+    await refused(alternate, first)
+    state(owner, "stopped", "lobby")
+    owner.command("start lobby")
+    second = await identity(owner, "lobby", before=first, alternates=nodes[1:])
+    online(alternate, "running", "lobby")
+    await refused(alternate, first)
+    alternate.env["INSTANCE"] = second["RIFT_BUS_TOKEN"]
+    async with alternate.client("INSTANCE", idle_timeout=20) as client:
+        owner.stop()
+        await converge(nodes[1:])
+        online(alternate, "unreachable", "lobby")
+        await publish(client, "game.login", b"still running")
+        os.kill(second["pid"], signal.SIGTERM)
+        until(lambda: (owner.root / "shared.rift-keeper/session").exists(), lambda present: not present)
+        # A different listener on the old game port cannot vouch for it.
+        with socket.create_server((HOST, port)):
+            await asyncio.wait_for(client.wait_closed(), 6)
+            await refused(alternate, second)
+    owner.start(config.replace("bootstrap=true", "bootstrap=false"))
+    await converge(nodes)
+    last = await identity(owner, "lobby", before=second, alternates=nodes[1:])
+    online(alternate, "running", "lobby")
+    alternate.env["INSTANCE"] = last["RIFT_BUS_TOKEN"]
+    async with alternate.client("INSTANCE", idle_timeout=20) as client:
+        crash(owner)
+        await converge(nodes[1:])
+        online(alternate, "unreachable", "lobby")
+        crash(third)
+        until(lambda: alternate.command("cluster")["state"], lambda s: not s["ready"])
+        await refused(alternate, last)
+        await asyncio.wait_for(client.wait_closed(), 6)
+        with socket.create_connection((HOST, port), timeout=2):
+            await refused(alternate, last)
+    owner.start(config.replace("bootstrap=true", "bootstrap=false"))
+    await converge([owner, alternate])
+    assert last == await identity(owner, "lobby", reattached=True, alternates=nodes[1:])
+    owner.command("shutdown all")
+    assert owner.process.wait(timeout=8) == 0
+    print("ok: kept broker login survives owner loss, election and reattachment, expires on death or partition")
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--game-child":
         game(sys.argv[2])
@@ -257,3 +357,6 @@ if __name__ == "__main__":
             asyncio.run(kept(node))
         with network(binary, ["owner", "alternate", "mismatched"]) as nodes:
             asyncio.run(failover(nodes))
+        if sys.platform in ("darwin", "linux"):
+            with network(binary, ["owner", "alternate", "third"]) as nodes:
+                asyncio.run(kept_failover(nodes))

@@ -124,6 +124,26 @@ item stacks in its inventory. The server sees a 1.21.8 connection.
 
 ## What players get
 
+When a client lacks an inventory item, Rift labels its substitute with
+the original item's name. Server-supplied names take precedence. For
+example, a 26.2 client sees a yellow bed named Straw Bed on a 26.3 server.
+Returning that stack unchanged in the same creative inventory slot
+restores the straw bed. A click can also restore the item when it returns
+the full stack for the same window and slot. For a 1.21.4 or earlier
+client on a newer backend, Rift restores the carried item before computing
+the component hashes the backend expects. Clients from 1.21.5 onward
+send item IDs, counts and component hashes during clicks. Without the
+full components, the backend may need to correct those predictions.
+
+Rift checks each return against the stack it sent and consumes the record
+once. A different count, tag, component or slot follows the ordinary
+mapping for the visible item. Clicking another slot leaves the record
+intact unless the operation can also change the saved slot. A stage
+that needs these records uses up to 4 KiB from the shared pool.
+The [Caves & Cliffs stages](translation-caves.md)
+use a smaller inline cache. Oversized or evicted stacks still display
+their names and follow the ordinary mapping on return.
+
 * A 1.12 client and a 1.12.1 or 1.12.2 backend use incompatible recipe-book
   placement actions. Across that boundary, players craft manually. The proxy
   tracks up to 16 simultaneous 64-bit keep-alive requests for older clients.
@@ -209,9 +229,13 @@ item stacks in its inventory. The server sees a 1.21.8 connection.
   component as a single speed and use their built-in randomization.
   In the other direction Rift repeats the single speed on all three axes
   and selects the default randomization.
-* Each conversion stage can track 512 entities requiring type-specific
-  metadata changes. The translator rejects a packet that would exceed this bound.
-  Nested item data is limited to 32 levels.
+* Each conversion stage tracks the first 512 entities requiring
+  type-specific metadata changes inline. Crowded worlds can use up to 96
+  additional 4 KiB pages per stage from the shared 128 MiB pool, for a
+  total of 65,984 tracked entities. Rift frees empty pages on removal and
+  releases all remaining pages on a world change or disconnect. A spawn
+  that requires more tracking space than remains available fails the
+  conversion. Nested item data is limited to 32 levels.
 * Registry conversions target vanilla Java Edition. Rift translates channel
   names, registration lists and vanilla payloads such as trader lists at
   the 1.13 boundary. The proxy forwards custom plugin data without
@@ -245,6 +269,7 @@ Run the Gyr tests and the local TCP checks from the project root.
 make unit SUITES=src/translate
 make build
 python3 tests/translate_wire.py --binary ./rift
+python3 tests/translate_standins.py --binary ./rift
 python3 tests/network_gyr.py --binary ./rift --translated
 python3 tests/translate_matrix.py --binary ./rift
 ```

@@ -144,6 +144,7 @@ pub fn stage_rules() {
 }
 
 fn startup_rules() {
+    start_peer_archive()
     SOURCE_HASH = NEXT_RULES
     // A rolling deployment may have committed the Lua file but still
     // carry the older permission layer in its last Raft checkpoint.

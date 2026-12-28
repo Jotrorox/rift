@@ -168,7 +168,7 @@ fn copper_world(t: &mut State, r: &mut Reader, login: bool) {
         if name.len() <= 512 { t.saved.extend(name) } else if store_registry(t, name).is_err() { r.bad = true; return }
     }
     t.sneaking = false
-    t.tracked.clear()
+    clear_tracking(t)
     r.at = r.end
 }
 

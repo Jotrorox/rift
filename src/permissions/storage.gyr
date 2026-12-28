@@ -20,7 +20,7 @@ pub fn changes_path(out: &mut [u8; >..]) { append_changes_path(&STATES[LIVE], ou
 
 pub fn changes_candidate_path(out: &mut [u8; >..]) { append_changes_path(&STATES[1 - LIVE], out) }
 
-fn read_limited(name: &[u8], out: &mut [u8; >..]) -> bool {
+fn read_limited(name: &[u8], out: &mut [u8; >..], limit: usize = MAX_FILE) -> bool {
     if !file.is_file(name) { return false }
     var f = match file.open(name) { Ok(f) => f, Err(_) => return false }
     var buf: [u8; 8192] = [0; 8192]
@@ -29,7 +29,7 @@ fn read_limited(name: &[u8], out: &mut [u8; >..]) -> bool {
         match file.read(&mut f, &mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if out.len() + n > MAX_FILE { ok = false; break }
+                if out.len() + n > limit { ok = false; break }
                 out.extend(&buf[0..n])
             }
             Err(_) => { ok = false; break }
@@ -179,6 +179,29 @@ fn read_track(s: &mut State, name: &[u8], groups: json.Value, source: u8) -> boo
     true
 }
 
+fn read_change(item: json.Value) -> Option<Change> {
+    var a = NO_CHANGE
+    a.revision = json.as_u64(json.get(item, "revision")).unwrap_or(0)
+    a.time = match json.as_u64(json.get(item, "time")) { Some(v) => v, None => return None }
+    let actor = match json_text(json.get(item, "actor")) { Some(t) => t, None => return None }
+    if actor.len() > MAX_NAME { return None }
+    a.actor.extend(&actor)
+    var buf: [u8; 1024] = [0; 1024]
+    let line = match json.text(json.get(item, "command"), &mut buf) { Some(t) => t, None => return None }
+    if line.len() > 1024 { return None }
+    a.line.extend(line)
+    if json.has(item, "reason") {
+        a.reason = match json_text(item.get("reason")) { Some(v) => v, None => return None }
+    }
+    let event = item.get("event")
+    if json.exists(event) {
+        if !event.is_object() || event.get("revision").as_u64().unwrap_or(0) != a.revision ||
+            !json.is_array(event.get("ops")) || event.raw().len() > EVENT_BYTES { return None }
+        a.event.extend(event.raw())
+    }
+    Some(a)
+}
+
 fn read_state(s: &mut State, doc: json.Value) -> bool {
     if json.as_u32(json.get(doc, "version")).unwrap_or(0) != 1 { return false }
     s.revision = match json.as_u64(json.get(doc, "revision")) { Some(v) => v, None => return false }
@@ -195,32 +218,21 @@ fn read_state(s: &mut State, doc: json.Value) -> bool {
         if track(s, &label) != NO || !read_track(s, &label, json.get(item, "groups"), source) { return false }
     }
     let log = json.get(doc, "changes")
-    if !json.is_array(log) || json.len(log) > 128 { return false }
+    if !json.is_array(log) || json.len(log) > TAIL { return false }
     var li = json.iter(log)
     var last: u64 = 0
     while let Some(item) = json.next(&mut li) {
-        var a = NO_CHANGE
-        a.revision = json.as_u64(json.get(item, "revision")).unwrap_or(0)
+        let a = match read_change(item) { Some(entry) => entry, None => return false }
         if a.revision <= last || a.revision > s.revision { return false }
         last = a.revision
-        a.time = match json.as_u64(json.get(item, "time")) { Some(v) => v, None => return false }
-        let actor = match json_text(json.get(item, "actor")) { Some(t) => t, None => return false }
-        if actor.len() > MAX_NAME { return false }
-        a.actor.extend(&actor)
-        var buf: [u8; 1024] = [0; 1024]
-        let line = match json.text(json.get(item, "command"), &mut buf) { Some(t) => t, None => return false }
-        if line.len() > 1024 { return false }
-        a.line.extend(line)
-        if json.has(item, "reason") {
-            a.reason = match json_text(item.get("reason")) { Some(v) => v, None => return false }
-        }
-        let event = item.get("event")
-        if json.exists(event) {
-            if !event.is_object() || event.get("revision").as_u64().unwrap_or(0) != a.revision ||
-                !json.is_array(event.get("ops")) || event.raw().len() > EVENT_BYTES { return false }
-            a.event.extend(event.raw())
-        }
         s.log.push(a)
+    }
+    if json.has(doc, "audit_bytes") || json.has(doc, "audit_revision") {
+        if s.replicated { return false }
+        s.audit.end = doc.get("audit_bytes").as_u64().unwrap_or(0)
+        s.audit.revision = doc.get("audit_revision").as_u64().unwrap_or(0)
+        if s.audit.end < FRAME_MIN as u64 || s.audit.end > 9223372036854775807 ||
+            s.audit.revision == 0 || s.audit.revision > s.revision { return false }
     }
     true
 }
@@ -244,12 +256,12 @@ fn restore(s: &mut State) -> bool {
     }
     s.loaded = true
     let doc = match json.parse(&raw, &mut TAPE) { Ok(v) => v, Err(_) => return false }
-    read_state(s, doc)
+    read_state(s, doc) && verify_archive(s)
 }
 
 enum Save { Done, Busy, Changed, Failed }
 
-fn replace_file(s: &mut State, data: &[u8]) -> Save {
+fn replace_file(s: &mut State, data: &[u8], suffix: &[u8]) -> Save {
     match file.lstat(&s.path) {
         Err(e) => {
             if e.code != sys.ENOENT { return Save.Failed }
@@ -263,14 +275,18 @@ fn replace_file(s: &mut State, data: &[u8]) -> Save {
             if !equal(&sha256.digest_of(&old), &s.backing) { return Save.Changed }
         }
     }
-    if file.write_atomic_mode(&s.path, data, 0x180).is_err() { return Save.Failed }
+    if !append_archive(s, suffix) || file.write_atomic_mode(&s.path, data, 0x180).is_err() { return Save.Failed }
     s.loaded = true
     s.backing = sha256.digest_of(data)
     Save.Done
 }
 
 fn save(s: &mut State) -> Save {
-    if s.path.len() == 0 && !database.permissions() { return Save.Done }
+    var suffix: [u8; >..] = []
+    if !prepare_archive(s, &mut suffix) { return Save.Failed }
+    if s.path.len() == 0 && !database.permissions() {
+        return if append_archive(s, &suffix) { Save.Done } else { Save.Failed }
+    }
     var data: [u8; >..] = []
     index_nodes(s)
     write_state(s, true, false, &mut data)
@@ -278,7 +294,7 @@ fn save(s: &mut State) -> Save {
     // Never install a file larger than we can load on the next boot.
     if data.len() > MAX_FILE || json.parse(&data, &mut TAPE).is_err() { return Save.Failed }
     if database.permissions() {
-        if !database.write(database.Component.Permissions, &data) { return Save.Failed }
+        if !append_archive(s, &suffix) || !database.write(database.Component.Permissions, &data) { return Save.Failed }
         s.loaded = true
         return Save.Done
     }
@@ -292,7 +308,7 @@ fn save(s: &mut State) -> Save {
         Ok(f) => f,
         Err(_) => return Save.Failed,
     }
-    let result = if file.try_lock(&lock).unwrap_or(false) { replace_file(s, &data) } else { Save.Busy }
+    let result = if file.try_lock(&lock).unwrap_or(false) { replace_file(s, &data, &suffix) } else { Save.Busy }
     let _ = file.close(lock)
     result
 }

@@ -98,7 +98,7 @@ fn component_keys(r: &mut Reader, hashed: bool) {
 // removed keys. Costs and predicates only have the first list. Reserve
 // counts only when the target protocol cannot represent every component.
 #[recursive(max_depth = 144)]
-fn components(r: &mut Reader, patch: bool, untrusted: bool, depth: usize) {
+fn components(r: &mut Reader, patch: bool, untrusted: bool, depth: usize, capture: bool = false) {
     let first = r.at
     let added = count(r)
     let trim = r.source == 774 || r.source < 773 && r.target >= 773 || r.source >= 775
@@ -106,11 +106,13 @@ fn components(r: &mut Reader, patch: bool, untrusted: bool, depth: usize) {
     let second = r.at
     let removed = if patch { count(r) } else { 0 }
     let del_pos = if trim && patch { reserve(r, second) } else { 0 }
+    if capture { r.out.extend(&r.bytes[0..r.at]) }
     var adds: usize = 0
     var dels: usize = 0
     for _i in 0..added {
         let p = r.at
         var kind = component_id(r)
+        if depth == 0 { standin_component(r, kind, true) }
         let payload = r.at
         if clocks_pair(r.source, r.target) { kind = clocks_omitted(r, kind, untrusted) }
         if r.source >= 775 && r.target >= 775 && kind == 51 {
@@ -159,10 +161,17 @@ fn components(r: &mut Reader, patch: bool, untrusted: bool, depth: usize) {
             }
         }
         if r.bad { return }
+        if capture {
+            r.out.extend(&r.bytes[p..payload])
+            wire.put_varint(r.out, (r.at - payload) as i32)
+            r.out.extend(&r.bytes[payload..r.at])
+        }
     }
+    let tail = r.at
     for _i in 0..removed {
         let p = r.at
         let kind = component_id(r)
+        if depth == 0 { standin_component(r, kind, false) }
         if r.bad { return }
         if kind < 0 { replace(r, p, &[]) } else { dels += 1 }
         if !r.suppress && r.target == 777 && kind == 140 {
@@ -171,6 +180,7 @@ fn components(r: &mut Reader, patch: bool, untrusted: bool, depth: usize) {
             dels += 1
         }
     }
+    if capture { r.out.extend(&r.bytes[tail..r.at]) }
     if trim {
         if patch { finish_count(r, del_pos, dels) }
         finish_count(r, add_pos, adds)

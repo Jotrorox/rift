@@ -185,6 +185,11 @@ async fn prepare(m: &mut lua.VM, rt: &mut Runtime, check_only: bool) -> bool {
         await between_callbacks()
         swap_addresses()
         if !valid { revert(); return false }
+        if !verify && !permissions.refresh_candidate(m, rt.root) {
+            revert()
+            await plugins.cancel_stage()
+            return false
+        }
     }
     let ok = finish_candidate(rt, stage, changing, &CANDIDATE_FILE, CANDIDATE_STAMP)
     if !ok && changing && !verify { await plugins.cancel_stage() }
@@ -193,6 +198,10 @@ async fn prepare(m: &mut lua.VM, rt: &mut Runtime, check_only: bool) -> bool {
 
 fn finish_candidate(rt: &Runtime, stage: bool, changing: bool, source: &[u8], var stamp: file.Stamp) -> bool {
     // Plugin staging may have yielded while the host accepted a new game.
+    if changing && !slots_still_free() {
+        revert()
+        return bad("a removed backend came into use while reloading, retry the change")
+    }
     if changing && !managed.capacity_still_fits() {
         revert()
         return bad("managed registrations exceed the proposed cluster.services.capacity")
@@ -233,24 +242,44 @@ fn finish_candidate(rt: &Runtime, stage: bool, changing: bool, source: &[u8], va
         }
         stamp = file.stamp(&config.PATH).unwrap_or(file.Stamp { mtime: 0, size: 0 })
     }
-    if config.REQUEST == config.Request.Write && (!config.unchanged() || file.write_atomic_mode(&config.PATH, source, 0x180).is_err()) {
+    if changing && !admin.stage_history(source) {
         revert()
-        return bad("could not save the validated configuration")
+        return bad("could not archive the validated configuration")
     }
+    var previous: [u8; >..] = []
     if config.REQUEST == config.Request.Write {
+        if read_source(&config.PATH, &mut previous).is_none() || !config.unchanged() ||
+            file.write_atomic_mode(&config.PATH, source, 0x180).is_err() {
+            revert()
+            return bad("could not save the validated configuration")
+        }
         stamp = file.stamp(&config.PATH).unwrap_or(file.Stamp { mtime: 0, size: 0 })
     }
     if config.INTERPRETER == Interpreter.Starting && cluster.using_deployment() {
         if !cluster.publish_start() { revert(); return false }
         stamp = file.stamp(&config.PATH).unwrap_or(file.Stamp { mtime: 0, size: 0 })
     }
-    config.PUBLISHED_STAMP = stamp
     if config.REQUEST == config.Request.Install && cluster.restart_required() {
+        config.PUBLISHED_STAMP = stamp
         revert()
         cluster.staged()
         logger.info("configuration deployed, restart required")
         return true
     }
+    if changing && !permissions.persist_reload() {
+        // The configuration write and the permission database have separate
+        // durability boundaries. Undo only our own replacement on failure.
+        if config.REQUEST == config.Request.Write {
+            var disk: [u8; >..] = []
+            if read_source(&config.PATH, &mut disk).is_none() || !config.equal(source, &disk) ||
+                file.write_atomic_mode(&config.PATH, &previous, 0x180).is_err() {
+                logger.error("could not restore the configuration file after a permission store failure")
+            }
+        }
+        revert()
+        return false
+    }
+    config.PUBLISHED_STAMP = stamp
     admin.publish_records(source)
     commit(rt)
     if changing { plugins.publish() }

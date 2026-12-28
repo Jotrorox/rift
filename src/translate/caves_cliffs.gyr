@@ -142,7 +142,7 @@ fn caves_cliffs(t: &mut State, r: &mut Reader, down: bool, id: i32, kind: i32, d
             5 => caves_settings(r),
             8 => caves_click(t, r),
             11 => { slot(r); let _ = flag(r); let _ = vint(r) }
-            40 => { skip(r, 2); slot(r) }
+            40 => caves_creative(t, r),
             _ => { r.at = r.end }
         }
         return caves_finish(r)

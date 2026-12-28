@@ -14,7 +14,8 @@ import sys
 import time
 
 import instance_logins
-from bus_gyr import binary_argument, HOST, network, service as bus_service
+from bus_gyr import binary_argument, HOST, network, publish, service as bus_service
+from cluster_streams import converge
 from managed_groups import configs, group, operation, run, wait_count, wait_for_slots
 from managed_gyr import command, free_range
 from managed_peers import crash, high_slots, login, membership, online, rejected, server, service, state, until
@@ -451,11 +452,15 @@ async def migrate_login(nodes, cfg):
     for node in nodes:
         await instance_logins.refused(node, old)
     alpha.env["INSTANCE"] = new["RIFT_BUS_TOKEN"]
-    async with alpha.client("INSTANCE") as client:
+    async with alpha.client("INSTANCE", idle_timeout=20) as client:
         assert (await bus_service(client, "rift.server.state", {"state": "idle"}))["state"] == "idle"
         charlie.stop()
-        await asyncio.wait_for(client.wait_closed(), 7)
-    await instance_logins.refused(alpha, new)
+        await converge([alpha, bravo])
+        online(alpha, "unreachable", "arena")
+        await publish(client, "game.login", b"kept")
+    await instance_logins.refused(alpha, old)
+    async with alpha.client("INSTANCE") as fresh:
+        await publish(fresh, "game.login", b"reconnected")
     charlie.start(cfg[charlie].replace("bootstrap=true,", ""))
     assert online(alpha, "running", "arena")["owner"] == "charlie"
     same = await instance_logins.identity(charlie, "arena", "arena", alternates=(alpha,), reattached=True)
@@ -471,6 +476,22 @@ async def migrate_login(nodes, cfg):
             permission = {"node": "arena.build", "default": "op", "plugin": "sample"}
             reply = await bus_service(client, "rift.perms.register", {"permissions": [permission]})
             assert reply["registered"] == 1 and "arena.build" in node.command("perms registered")
+    # Retire the reattached game. Its replacement keeps the same owner,
+    # configuration slot and endpoint but has a different login and name.
+    async with alpha.client("INSTANCE", idle_timeout=20) as client:
+        charlie.command("remove arena")
+        await asyncio.wait_for(client.wait_closed(), 6)
+    await instance_logins.refused(alpha, new)
+    online(alpha, "inactive", "arena")
+    until(lambda: (charlie.root / "charlie/arena.rift-keeper/session").exists(), lambda live: not live)
+    charlie.command("create arena charlie")
+    replacement = await instance_logins.identity(charlie, "arena-5", "arena", before=same, alternates=(alpha,))
+    online(alpha, "running", "arena")
+    assert server(alpha, "arena-5")["instance_id"] == 5
+    await instance_logins.refused(alpha, new)
+    alpha.env["INSTANCE"] = replacement["RIFT_BUS_TOKEN"]
+    async with alpha.client("INSTANCE") as client:
+        await publish(client, "game.login", b"generation five")
     charlie.command("shutdown all")
     assert charlie.process.wait(timeout=8) == 0
 

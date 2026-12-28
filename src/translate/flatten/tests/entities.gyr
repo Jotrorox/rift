@@ -90,3 +90,23 @@ fn village_particles_and_maps() {
     converted(&mut up, true, &[38, 2, 3, 1, 1, 3, 1, 2, 3, 0, 0], &[38, 2, 3, 1, 0, 1, 3, 1, 2, 3, 0, 0])
     converted(&mut down, true, &[38, 2, 3, 1, 1, 1, 3, 1, 2, 3, 0, 0], &[38, 2, 3, 1, 1, 3, 1, 2, 3, 0, 0])
 }
+
+#[test]
+fn village_sleep_after_512_tracked_entities() {
+    let before = translate.retained_bytes()
+    var up = translate.new(477, 404)
+    for i in 0..512 {
+        var player: [u8; >..] = [5]
+        wire.put_varint(&mut player, i + 100)
+        for _j in 0..42 { player.push(0) }
+        player.push(255)
+        converted(&mut up, true, &player, &player)
+    }
+    let bed: &[u8] = &[51, 42, 255, 255, 252, 3, 255, 255, 255, 159]
+    converted(&mut up, true, bed, &[67, 42, 6, 18, 2, 12, 10, 1, 255, 255, 252, 63, 255, 249, 240, 255, 255])
+    assert(translate.retained_bytes() == before + 4096)
+    pair(&mut up, true, &[6, 42, 2], &[6, 42, 2], &[67, 42, 6, 18, 0, 12, 10, 0, 255])
+    converted(&mut up, true, &[6, 42, 2], &[6, 42, 2])
+    converted(&mut up, true, &[53, 1, 42], &[55, 1, 42])
+    assert(translate.retained_bytes() == before)
+}

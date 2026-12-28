@@ -16,6 +16,10 @@ selection, discovery and backend switches.
 The backend remains authoritative for inventory, recipes and movement.
 An older client can see a substitute for an item, mob or window introduced
 after its release. It cannot provide all the interactions of a newer UI.
+For example, 1.12.2 shows a trident as an iron sword named Trident.
+Returning the exact stack in a click or creative update for the same
+slot restores the trident. Rift checks the slot it sent before restoring
+the original ID.
 Newer crafting stations with no corresponding recipe kind on the client
 are omitted from the recipe list.
 
@@ -78,8 +82,9 @@ without an older equivalent it uses the English template from the server
 language file. Message arguments remain components, preserving styles
 and nested translations. Unknown plugin keys pass through unchanged.
 
-Each step tracks the classes of up to 512 spawned entities to translate
-metadata. The 1.14 step also keeps twelve recent sound sources. If a
+Each step tracks entity classes and sleeping poses, acquiring additional
+[tracking space](translation.md#what-players-get) after 512 entities.
+The 1.14 step also keeps twelve recent sound sources. If a
 server sends a moving sound for an entity with no known position, the
 older client skips that sound. A respawn clears world-specific state.
 

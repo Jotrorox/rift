@@ -1,0 +1,83 @@
+// The keeper's control socket remains loopback-only. A detached game can
+// separately prove that the *same launch* is still running to a broker.
+// This socket cannot issue commands, change a lease or expose the session
+// key. Only the authenticated controller can enable it or rotate its key.
+use bus
+use cluster
+use config
+use control
+use crypto.hkdf
+use crypto.storage
+use exec.full.{join, with_timeout}
+use hal.timer
+use os.socket
+use os.socket.udp
+
+pub const LOGIN_ASK: &[u8] = "rift/keeper/live/request/v1"
+pub const LOGIN_REPLY: &[u8] = "rift/keeper/live/reply/v1"
+pub const LOGIN_FRAME: usize = 32 + storage.OVERHEAD
+const NO_KEY: [u8; 32] = [0; 32]
+static var PROOF_KEY: [u8; 32] = [0; 32]
+static var PROOF_PORT: u16 = 0
+
+async fn answer_login_probes(channel: &mut udp.Udp) {
+    var packet: [u8; LOGIN_FRAME + 1] = [0; LOGIN_FRAME + 1]
+    while PROOF_PORT != 0 {
+        let d = match await with_timeout(100.ms(), udp.recv_from(channel, &mut packet)) {
+            Ok(Ok(d)) => d,
+            Ok(Err(_)) => { await timer.after(50.ms()); continue }
+            Err(_) => continue,
+        }
+        if d.len == LOGIN_FRAME && (local_address(d.peer) || private_game(d.peer)) &&
+            phase() == READY && !SERVERS[0].stopping && now_ms() < LEASE_UNTIL &&
+            control.SIGNALS.load() == 0 && !hkdf.ct_eq(&PROOF_KEY, &NO_KEY) &&
+            storage.open_in_place(&PROOF_KEY, LOGIN_ASK, &mut packet[0..d.len]).unwrap_or(0) == 32 {
+            if let Ok(n) = storage.seal(&PROOF_KEY, LOGIN_REPLY, &packet[0..32], &mut packet) {
+                let _ = await with_timeout(20.ms(), udp.send_to(channel, &packet[0..n], d.peer))
+            }
+        }
+        // Even a continuously readable socket must yield to child supervision.
+        await timer.after(1.ms())
+    }
+}
+
+fn set_login_proof(key: &[u8]) -> bool {
+    if key.len() == 0 { PROOF_KEY = NO_KEY; return true }
+    if key.len() != 32 || KEEPER_ENDPOINTS.len() == 0 { return false }
+    for j in 0..32 { PROOF_KEY[j] = key[j] }
+    true
+}
+
+async fn run_proven_child(controller: &mut udp.Udp) -> bool {
+    let clean = await run_child(0, Some(controller))
+    PROOF_PORT = 0
+    clean
+}
+
+async fn run_kept_game(controller: &mut udp.Udp) -> bool {
+    if hkdf.ct_eq(&PROOF_KEY, &NO_KEY) { return await run_child(0, Some(controller)) }
+    let bind = socket.SocketAddr { ip: config.BACKENDS[0].addr.ip, port: 0 }
+    // A listener failure leaves ordinary owner-backed logins available.
+    var channel = match udp.bind(bind) { Ok(u) => u, Err(_) => return await run_child(0, Some(controller)) }
+    if let Ok(addr) = udp.local_addr(&channel) { PROOF_PORT = addr.port }
+    let (clean, _) = await join(run_proven_child(controller), answer_login_probes(&mut channel))
+    udp.close(channel)
+    clean
+}
+
+// Derive a separate key per launch and effective grant set. The game has
+// its own token but never gets this key, even via its launch environment.
+fn login_key(i: usize, seed: &[u8]) -> [u8; 32] {
+    if !cluster.persistent() || !EXPORTED[i] || !bus.instance_enabled(i) { return NO_KEY }
+    let verifier = bus.exported_login(i)
+    if hkdf.ct_eq(verifier, &NO_KEY) { return NO_KEY }
+    hkdf.hmac_sha256_2(seed, "rift/keeper/live/v1/", verifier)
+}
+
+// Reattachment starts after the controller lock has been claimed. Until
+// the keeper answers it, don't advertise a provisional negative login.
+pub fn login_pending(i: usize) -> bool {
+    let s = &SERVERS[i]
+    LIVE[i].policy.keep_ms != 0 && bus.instance_enabled(i) && s.active && !s.stopping &&
+        !s.removing && !s.disabled && !paused(i) && (s.start || s.state == State.Starting || CLOSING && !STOP_KEPT)
+}

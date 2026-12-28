@@ -14,7 +14,10 @@ pub const HELLO: usize = 12288
 pub const CAPACITY: usize = 4194304
 pub const HISTORY_PAGE: usize = 4096
 pub const IMPORT_ROWS: usize = 256
-pub enum Component { Managed, Permissions, Lua, History }
+// Slots 4..CAPACITY+3 belong to the directory. Permission audit pages
+// occupy the rest of the signed SQL INTEGER range, in append order.
+pub const AUDIT_BASE: i64 = 4194308
+pub enum Component { Managed, Permissions, Lua, History, Audit }
 pub enum Backend { Disabled, SQLite, Postgres, MariaDB }
 pub struct Settings {
     pub backend: Backend,
@@ -40,7 +43,10 @@ pub struct Job { pub op: Op, pub slot: Component, pub size: usize }
 pub struct Reply { pub ok: bool, pub size: usize }
 
 pub fn slot(item: Component) -> i64 {
-    match item { Component.Managed => 1, Component.Permissions => 2, Component.Lua => 3, Component.History => 4 }
+    match item {
+        Component.Managed => 1, Component.Permissions => 2, Component.Lua => 3,
+        Component.History => 4, Component.Audit => AUDIT_BASE,
+    }
 }
 
 // Player rows are independently committed. Their bounded key is part of
@@ -53,6 +59,16 @@ pub fn record_index(data: &[u8]) -> Option<usize> {
 }
 
 pub fn key(item: Component, data: &[u8]) -> Option<i64> {
+    if item == Component.Audit {
+        // A read supplies the page index. A write prefixes the page
+        // with that same index and a newline so copies preserve its key.
+        let end = str.find(data, 10).unwrap_or(data.len())
+        let index = if data.len() == 0 { 0 } else {
+            match str.parse_u32(&data[0..end]) { Some(v) => v, None => return None }
+        }
+        let row = AUDIT_BASE + index as i64
+        return if row <= 2147483647 { Some(row) } else { None }
+    }
     if item != Component.History { return Some(slot(item)) }
     if let Some(i) = record_index(data) { return Some(slot(item) + i as i64) }
     None
@@ -142,7 +158,7 @@ pub fn request(job: Job) -> [u8; 6] {
         Op.Get => 1, Op.Put => 2, Op.Ping => 3, Op.Stop => 4, Op.Count => 5,
         Op.Begin => 6, Op.Clear => 7, Op.Commit => 8, Op.Rollback => 9, Op.Import => 10, Op.Mirror => 11, Op.Copy => 0,
     }
-    b[1] = slot(job.slot) as u8
+    b[1] = if job.slot == Component.Audit { 5 } else { slot(job.slot) as u8 }
     bytes.set_u32be(&mut b, 2, job.size as u32)
     b
 }
@@ -154,12 +170,13 @@ pub fn decode(b: &[u8; 6], readonly: bool) -> Option<Job> {
     }
     if readonly && op != Op.Get && op != Op.Ping && op != Op.Stop && op != Op.Count { return None }
     let item = match b[1] {
-        1 => Component.Managed, 2 => Component.Permissions, 3 => Component.Lua, 4 => Component.History, _ => return None,
+        1 => Component.Managed, 2 => Component.Permissions, 3 => Component.Lua, 4 => Component.History,
+        5 => Component.Audit, _ => return None,
     }
     let size = bytes.get_u32be(b, 2) as usize
     if op == Op.Import || op == Op.Mirror {
         if item != Component.History || size == 0 || size >= IMPORT_ROWS * 345 { return None }
-    } else if op == Op.Get && item == Component.History {
+    } else if op == Op.Get && (item == Component.History || item == Component.Audit) {
         if size > 10 { return None }
     } else if size > MAX || (size != 0) != (op == Op.Put) { return None }
     Some(Job { op: op, slot: item, size: size })

@@ -153,13 +153,19 @@ fn store_overlap(a: &[u8], b: &[u8], sqlite: bool) -> bool {
 }
 
 fn stores() -> bool {
-    let names: [&[u8]; 5] = [
+    var archive: [u8; ..1030] = []
+    if permissions.check_store_file().len() > 0 {
+        archive.extend(permissions.check_store_file())
+        archive.extend(".audit")
+    }
+    let names: [&[u8]; 6] = [
         managed.check_state_file(), permissions.check_store_file(), script.check_store_file(),
-        bus.check_storage(), bus.check_changes(),
+        bus.check_storage(), bus.check_changes(), &archive,
     ]
-    let labels: [&[u8]; 5] = [
+    let labels: [&[u8]; 6] = [
         if database.enabled() { "SQLite database" } else { "managed_state" },
         "permissions.file", "storage.path", "messaging.storage_path", "permission changes journal",
+        "permission audit archive",
     ]
     var ok = true
     for i in 0..names.len() {
@@ -172,7 +178,13 @@ fn stores() -> bool {
             }
         }
         let busy_ok = admin.has_owner() || (i == 0 && managed.check_standby())
-        if !check_file(labels[i], name, i == 0, busy_ok) { ok = false }
+        if i == 5 {
+            // The archive uses the permission store's existing lock.
+            if !writable_file(name, false, false) {
+                fmt.eprintln("rift: error: cannot write permission audit archive {}", name)
+                ok = false
+            }
+        } else if !check_file(labels[i], name, i == 0, busy_ok) { ok = false }
     }
     if database.enabled() && names[0].len() == 0 { fmt.println("rift: instance database connection and records checked") }
     if database.permissions() { fmt.println("rift: permission database records checked") }

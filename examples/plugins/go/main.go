@@ -11,17 +11,25 @@ import (
 )
 
 func init() {
-	greeting := "Hello"
+	var greeting string
+	configure := func(settings string) error {
+		value, ok, err := rift.ConfigString(settings, "greeting")
+		if err != nil {
+			return err
+		}
+		if !ok {
+			value = "Hello"
+		}
+		greeting = value
+		return nil
+	}
+	rift.OnReload(configure)
 	// Rift serializes calls to this instance. Job completions arrive after
 	// the command callback, even when the worker finishes immediately.
 	tickets := make(map[uint64]uint64)
 	rift.OnInit(func(settings string) (rift.Registration, error) {
-		value, ok, err := rift.ConfigString(settings, "greeting")
-		if err != nil {
+		if err := configure(settings); err != nil {
 			return rift.Registration{}, err
-		}
-		if ok {
-			greeting = value
 		}
 		return rift.Registration{
 			Commands: []rift.CommandSpec{{

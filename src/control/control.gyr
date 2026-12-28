@@ -32,7 +32,7 @@ pub static var HEALTHY: [bool; config.MAX_BACKENDS] = [true; config.MAX_BACKENDS
 // Route admission precedes member selection. The supervisor checks the
 // chosen member's own drain separately, including for an exact transfer.
 pub fn available(backend: usize) -> bool {
-    backend < config.NBACKENDS && !CORDON[backend] && !REPORTS[backend].draining && HEALTHY[backend]
+    config.present(backend) && !CORDON[backend] && !REPORTS[backend].draining && HEALTHY[backend]
 }
 
 pub fn maintenance(on: bool) {

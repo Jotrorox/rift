@@ -9,7 +9,7 @@ use lua
 use os.socket
 
 pub const SERVICE_LEASE_MS: u64 = 6000
-const FRESH_MS: u64 = 3000
+pub const FRESH_MS: u64 = 3000
 const UNREACHABLE: u8 = 0
 pub const UNEXPORTED: u8 = 1
 const BLOCKED: u8 = 2
@@ -142,7 +142,7 @@ pub fn current_owner(i: usize, peer: usize) -> bool {
 }
 
 pub fn service_lost(i: usize) {
-    bus.drop_remote_login(i)
+    bus.owner_lost(i)
     REMOTE[i].fresh_until = 0
     abandon_operation(i)
 }

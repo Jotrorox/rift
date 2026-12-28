@@ -1,6 +1,7 @@
 // Public entry points for login, routing, Lua and the admin API.
 // No await can interrupt a check, store swap or command.
 use config
+use database
 use managed
 use players
 use str
@@ -10,22 +11,47 @@ fn current() -> &State {
     &STATES[LIVE]
 }
 
-// Publish a fully validated candidate. Only called after every module
-// accepted the new configuration, or after an operator write was saved.
-pub fn commit() {
+fn policy_options(s: &State, out: &mut [u8; >..]) {
+    write_access(s, out)
+    write_names(&s.report_contexts, out)
+    write_limits(&s.limits, out)
+    str.push_u64(out, s.limits.sweep_ms as u64)
+}
+
+// This is the last fallible step of configuration publication. A stale
+// file or failed database write must leave the live policy unchanged.
+pub fn persist_reload() -> bool {
     let active = &STATES[LIVE]
     let next = &mut STATES[1 - LIVE]
-    if active.replicated { commit_rules(); return }
-    if next.replicated { startup_rules() }
-    // A validated configuration can replace grants without a command. Keep
-    // it observable, but never synthesize an edit on startup, for a Raft
-    // install, or for an identical reload.
-    if active.groups.len() > 0 && !next.replicated && next.revision > active.revision &&
-        (next.log.len() == 0 || next.log[next.log.len() - 1].revision <= active.revision) {
-        collect_effects(active, next)
-        if EFFECTS.len() > 0 { record_change(next, "system:config", "reload", "") }
-        activate(true)
-    } else { activate(false) }
+    if active.groups.len() == 0 || active.replicated || next.replicated || database.CHECK_ONLY { return true }
+    // A newer store loaded from disk already has its writer's audit entry.
+    if next.revision > active.revision && next.log.len() > 0 &&
+        next.log[next.log.len() - 1].revision == next.revision { return true }
+    collect_effects(active, next)
+    if EFFECTS.len() == 0 {
+        var old: [u8; >..] = []
+        var new: [u8; >..] = []
+        policy_options(active, &mut old)
+        policy_options(next, &mut new)
+        if equal(&old, &new) { return true }
+    }
+    if next.revision == 18446744073709551615 { return bad("revision exhausted") }
+    next.revision += 1
+    record_change(next, "system:config", "reload", "configuration")
+    let result = save(next)
+    index_nodes(active)
+    if result != Save.Done {
+        SAVE_FAILURES +%= 1
+        return bad("cannot save the reloaded permission policy and audit record")
+    }
+    if next.path.len() != 0 || database.permissions() { SAVES +%= 1 }
+    true
+}
+
+pub fn commit() {
+    if STATES[LIVE].replicated { commit_rules(); return }
+    if STATES[1 - LIVE].replicated { startup_rules() }
+    activate(false)
 }
 
 fn activate(prepared: bool) {

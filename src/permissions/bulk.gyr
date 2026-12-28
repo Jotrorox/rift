@@ -186,7 +186,7 @@ fn bulk_edit(s: &mut State, actor: &[u8], f: &Selection, patch: &Patch) -> Edit 
 }
 
 // Reject misspelled filters instead of broadening a destructive operation.
-fn json_fields(v: json.Value, allowed: &[u8]) -> bool {
+fn json_fields(v: json.Value, allowed: &[u8], allow_unknown: bool = false) -> bool {
     if !json.is_object(v) { return false }
     var it = json.iter(v)
     var seen: u64 = 0
@@ -204,7 +204,7 @@ fn json_fields(v: json.Value, allowed: &[u8]) -> bool {
             }
             bit <<= 1
         }
-        if !found { return false }
+        if !found && !allow_unknown { return false }
     }
     true
 }

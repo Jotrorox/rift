@@ -99,6 +99,7 @@ struct Server {
     empty_since: u64,
     attempts: usize,
     retry_at: u64,
+    prior_delay: u64,      // replacement delay inherited by this registration
     error: [u8; ..192],
     console: [u8; ..MAX_QUEUE],
     workdir: [u8; ..1024],
@@ -109,14 +110,15 @@ struct Server {
     dev: bool,
     // Scaling deadlines and queue depth live at the routing name.
     scale_at: u64,
+    failure_delay: u64,    // survives retirement and registration of a replacement
     waiting: usize,
     remote_waiting: usize,
 }
 
 const DOWN: Server = Server {
     state: State.Stopped, active: false, disabled: false, stopping: false, start: false, deadline: 0, pid: 0,
-    reservations: 0, players: 0, empty_since: 0, attempts: 0, retry_at: 0, error: [], console: [], workdir: [], temporary: false, limited: false, removing: false,
-    paused: false, dev: false, scale_at: 0, waiting: 0, remote_waiting: 0,
+    reservations: 0, players: 0, empty_since: 0, attempts: 0, retry_at: 0, prior_delay: 0, error: [], console: [], workdir: [], temporary: false, limited: false, removing: false,
+    paused: false, dev: false, scale_at: 0, failure_delay: 0, waiting: 0, remote_waiting: 0,
 }
 
 static var SERVERS: [Server; MAX] = [DOWN; MAX]
@@ -171,7 +173,7 @@ pub fn commit() {
 pub fn owns(i: usize) -> bool { local_launch(i) && (!distributed(i) || EXPORTED[i]) }
 
 pub fn registered(i: usize) -> bool {
-    if i >= config.NBACKENDS { return false }
+    if !config.present(i) { return false }
     // Keep the pool's routing name visible at zero instances or when
     // the owner of the first slot has gone away.
     if distributed(i) { return group_base(i) == i || slot_active(i) }
@@ -207,7 +209,7 @@ fn exhausted(i: usize) -> bool { SERVERS[i].state == State.Failed && SERVERS[i].
 // health check could not possibly connect to it yet.
 pub fn eligible(i: usize) -> bool {
     if moving(i) { return false }
-    if CLOSING || i >= config.NBACKENDS || control.drained(i) || backup_blocks(i) || owns(i) && evacuating(i) { return false }
+    if CLOSING || !config.present(i) || control.drained(i) || backup_blocks(i) || owns(i) && evacuating(i) { return false }
     if delegated(i) { return remote_status(i) >= SLEEPING }
     if !owns(i) { return !distributed(i) }
     if distributed(i) && !SERVERS[i].active { return vacancy(i) == VACANT }
@@ -383,8 +385,10 @@ pub fn group_name(i: usize) -> [u8; ..32] {
 
 pub fn capacity(i: usize) -> usize { if i < MAX { LIVE[i].group.capacity } else { 0 } }
 
+pub fn group_slot(i: usize) -> bool { i < MAX && LIVE[i].group.slots > 0 }
+
 pub fn group_base(i: usize) -> usize {
-    if i < MAX && LIVE[i].group.slots > 0 { LIVE[i].group.first } else { i }
+    if group_slot(i) { LIVE[i].group.first } else { i }
 }
 
 // Configuration consumers can calculate a group/queue identity before

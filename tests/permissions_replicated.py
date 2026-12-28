@@ -13,6 +13,8 @@ from bus_gyr import addresses, binary_argument, network, service
 from cluster_bootstrap import invoke, launch
 from cluster_configuration import applied, edit, fingerprint, source as deployment_source, start
 from cluster_gyr import eventually, ready
+from cluster_membership import converge, recover
+from cluster_storage import restore, shutdown, source as history_source
 from permissions_gyr_bus import ID, RULES, config, console, elect
 from permissions_parity import api, node_change
 from proxy import Backend, Player
@@ -114,11 +116,16 @@ async def large_image(nodes, leader, backend):
     assert len(gzip.compress(document, compresslevel=1)) > 1024 * 1024
     writer = next(n for n in nodes if n is not leader)
     revision = api(writer, "revision")["revision"] + 1
-    result = api(writer, "import", document)
+    # Allow for compression, forwarding, and several durable commits before
+    # the follower can acknowledge this multi-megabyte import.
+    result = api(writer, "import", document, timeout=30)
     assert result["revision"] == revision and not result["queued"], result
     assert result["users"] == len(grants) + 1 and result["nodes"] == len(grants), result
     assert result["groups"] == 1024, result
     await at_revision(nodes, revision)
+    event, = api(writer, f"audit?since={revision - 1}")["events"]
+    assert len(event["ops"]) == result["ops"] and not event.get("ops_truncated")
+    assert set(grants) <= set(event["changed"]) and not event.get("subjects_truncated")
     writer.command("perms group overflow create", ok=False)
     assert api(writer, "revision")["revision"] == revision
     # Recover the multi-entry image from a durable checkpoint and confirm
@@ -127,12 +134,15 @@ async def large_image(nodes, leader, backend):
     writer.start(source(writer, nodes, backend, False))
     await ready(writer)
     await at_revision(nodes, revision)
+    assert api(writer, f"audit?since={revision - 1}")["events"] == [event]
     for node in nodes:
         for uid in (next(iter(grants)), next(reversed(grants))):
             assert node.command(f"perms check {uid} {grants[uid]}").endswith(" = true")
         assert node.command(f"perms check {ID} built.bot").endswith(" = true")
     # Reconciliation must also fit multiple chunks and leave the large
     # runtime layer intact, even if encoding takes longer than one lease.
+    # Reading the complete audit can itself take a lease on a busy host.
+    await at_revision([writer], revision)
     writer.config.write_text(writer.config.read_text().replace("chat.read", "chat.rebased"))
     writer.command("reload")
     await at_revision(nodes, revision + 1)
@@ -140,6 +150,91 @@ async def large_image(nodes, leader, backend):
     for node in nodes:
         assert node.command(f"perms check {ID} chat.rebased").endswith(" = true")
         assert node.command(f"perms check {sample} {grants[sample]}").endswith(" = true")
+
+
+async def history_catchup(nodes, backend):
+    *voters, late = nodes
+    live = {n.name: "voter" for n in voters}
+
+    def member(node, bootstrap):
+        return history_source(node, nodes, backend, learners=[late], bootstrap=bootstrap)
+
+    def history(node):
+        return api(node, "audit?since=0&limit=1000")
+
+    for node in voters:
+        node.start(member(node, True))
+    leader = await converge(voters, live)
+    first, other = (n for n in voters if n is not leader)
+    leader.command("perms group spare create")
+    changes = [node_change(f"earlier.{i}", subject={"group": "spare"}) for i in range(50)]
+    api(leader, "apply", {"change": {"op": "batch", "changes": changes}})
+    await at_revision(voters, 3)
+    earlier = history(first)
+    assert len(earlier["events"][-1]["ops"]) == len(changes)
+    first.stop()
+    # Hold the staging path with an unrelated file. A failed transfer must
+    # preserve the valid prefix and the later commits, even across a restart.
+    blocked = first.root / f"state-{first.name}" / "permissions.audit.1"
+    blocked.write_bytes(b"occupied")
+    for weight in range(1, 134):
+        assert f"revision {weight + 3}." in leader.command(f"perms group spare setweight {weight}")
+    rng = random.Random(27329)
+    imported = {"groups": {f"g{n}": {"nodes": [
+        {"key": "history." + rng.randbytes(102).hex()} for _ in range(1750)]} for n in range(2)}}
+    before_import = leader.metrics()["rift_cluster_raft_applied"]
+    reply = api(leader, "import", imported, timeout=30)
+    await at_revision([leader, other], 137)
+    await eventually(leader.metrics, lambda m: m["rift_cluster_raft_compacted"] > before_import)
+    original = history(leader)
+    assert len(original["events"][-1]["ops"]) == reply["ops"] == 3502
+    assert len(original["events"]) == 136 and original["events"][:2] == earlier["events"]
+    archive = leader.root / f"state-{leader.name}" / "permissions.audit"
+    assert archive.stat().st_size > 2 * 128 * 1024
+    # Both the returning voter and an empty learner install a checkpoint.
+    # The compressed audit spans several pulls outside the Raft image.
+    first.start(member(first, False))
+    late.start(member(late, True))
+    await at_revision([first, late], 137)
+    partial = history(first)
+    assert partial["history_pending"] and partial["events"][:2] == earlier["events"]
+    changes = [node_change(f"new.{i}", subject={"group": "spare"}) for i in range(80)]
+    api(leader, "apply", {"change": {"op": "batch", "changes": changes}})
+    await at_revision(nodes, 138)
+    complete = history(leader)
+    assert complete["events"][:-1] == original["events"]
+    first.stop()
+    first.start(member(first, False))
+    await at_revision([first], 138)
+    partial = history(first)
+    assert partial["history_pending"] and partial["events"][-1] == complete["events"][-1]
+    assert blocked.read_bytes() == b"occupied"
+    blocked.unlink()
+    for node in (first, late):
+        await eventually(lambda n=node: history(n) == complete, bool, timeout=30, interval=.25)
+        node.stop()
+        node.start(member(node, False))
+        await at_revision([node], 138)
+        assert history(node) == complete
+    backup = first.root / "caught-up.rift"
+    assert first.command("cluster backup caught-up.rift")["bytes"] == backup.stat().st_size
+    for node in nodes:
+        shutdown(node)
+    # Both offline recovery and a portable backup must select the
+    # published generation, even when the previous file still exists.
+    recover(first, "recovered", "recovered", True)
+    for group in ("recovered", "restored"):
+        first.env["RIFT_CLUSTER_TOKEN"] = secrets.token_hex(24)
+        fresh = history_source(first, [first], backend, storage="temporary", group=group, bootstrap=False)
+        fresh = fresh.replace('storage_path = "temporary"', f'storage_path = "{group}"')
+        first.config.write_text(fresh)
+        if group == "restored":
+            restore(first, backup, group, True)
+        first.start(fresh)
+        await converge([first], {first.name: "voter"})
+        assert history(first) == complete
+        shutdown(first)
+    print("Passed checkpoint permission history, late learner, interrupted transfer, restarts and backup recovery.")
 
 
 async def run(nodes, backend):
@@ -307,6 +402,10 @@ async def seed(nodes, sql):
     node.start(before)
     node.command(f"perms user {ID} permission set seed.runtime")
     node.command("perms group spare create")
+    changes = [node_change(f"seed.batch.{i}", subject={"group": "spare"}) for i in range(150)]
+    api(node, "apply", {"change": {"op": "batch", "changes": changes}})
+    history = api(node, "audit?since=0&limit=1000")
+    assert len(history["events"][-1]["ops"]) == len(changes)
     expected = node.command("perms")
     node.stop()
     node.config.write_text(target)
@@ -332,6 +431,12 @@ async def seed(nodes, sql):
         invoke(node, *args, bad, success=False)
         assert not destination.exists()
         args.append(old)
+        archive = node.root / "standalone.json.audit"
+        original = archive.read_bytes()
+        archive.write_bytes(original[:-1])
+        invoke(node, *args, success=False)
+        assert not destination.exists()
+        archive.write_bytes(original)
     invoke(node, *args)
     assert (destination / "raft.state").stat().st_size
     if sql:
@@ -340,18 +445,27 @@ async def seed(nodes, sql):
     else:
         assert old.read_bytes() == data
         old.unlink()
+        archive.unlink()
     launch(node)
     await ready(node)
     await applied(nodes, target, 97)
     actual = node.command("perms")
     for field in ("revision", "changes", "groups", "tracks", "access", "users"):
         assert actual[field] == expected[field], (field, actual[field], expected[field])
+    assert api(node, "audit?since=0&limit=1000") == history
     assert node.command(f"perms check {ID} seed.runtime").endswith(" = true")
     assert node.command(f"perms check {ID} chat.read").endswith(" = true")
     node.command(f"perms user {ID} permission set after.seed")
+    if not sql:
+        for weight in range(1, 134):
+            node.command(f"perms group spare setweight {weight}")
+    extended = api(node, "audit?since=0&limit=1000")
+    assert extended["events"][:len(history["events"])] == history["events"]
+    assert len(extended["events"]) == len(history["events"]) + (1 if sql else 134)
     node.stop()
     launch(node)
     await ready(node)
+    assert api(node, "audit?since=0&limit=1000") == extended
     assert node.command(f"perms check {ID} after.seed").endswith(" = true")
     print(f"Passed {'SQLite' if sql else 'file'} permission migration, validation and restart.")
 
@@ -362,6 +476,8 @@ def main():
     try:
         with network(binary, ["alpha", "bravo", "charlie"]) as nodes:
             asyncio.run(asyncio.wait_for(run(nodes, backend), 120))
+        with network(binary, ["alpha", "bravo", "charlie", "delta"]) as nodes:
+            asyncio.run(asyncio.wait_for(history_catchup(nodes, backend), 120))
     finally:
         backend.close()
     with network(binary, ["alpha", "bravo"]) as nodes:

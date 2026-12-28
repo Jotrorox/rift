@@ -214,6 +214,7 @@ async fn process(peer: usize, gen: u64, c: &quic.Connection, s: &mut quic.Stream
     if kind == CONSENSUS || kind == BLOCK_RPC {
         return await receive_request(peer, s, packet, kind == BLOCK_RPC)
     }
+    if kind == HISTORY_RPC { return await serve_history(peer, s, packet) }
     if kind == FILE_RPC || kind == WORLD_RPC || kind == BACKUP_RPC || kind == COPY_RPC || kind == CONSOLE_RPC { return await receive_files(peer, kind, s, packet) }
     var status: [u8; ..SERVICE_REPLY] = []
     if kind == ROSTER_PART || kind == INTEREST_PART || (kind == ROSTER || kind == INTEREST) && mem.len(pieces) > 0 {
@@ -510,6 +511,7 @@ async fn cycle(peer: usize, route: &mut peers.Route, buf: &mut mem.Buffer<u8>, s
             return false
         }
     }
+    if OUT[peer].len == 0 { await pull_history(peer, route) }
     true
 }
 

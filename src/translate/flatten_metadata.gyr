@@ -7,10 +7,15 @@ const FLATTEN_PLAYER: u8 = 253
 const FLATTEN_UNKNOWN: u8 = 254
 
 fn flatten_sleeping(t: &State, i: usize) -> bool {
+    if i >= PAGE_SIZE { return ARENA[i / PAGE_SIZE - 1].bytes[i % PAGE_SIZE + 5] != 0 }
     t.classes[i / 8] & (1 << (i % 8) as u8) != 0
 }
 
 fn flatten_sleep_flag(t: &mut State, i: usize, active: bool) {
+    if i >= PAGE_SIZE {
+        ARENA[i / PAGE_SIZE - 1].bytes[i % PAGE_SIZE + 5] = if active { 1 } else { 0 }
+        return
+    }
     let mask: u8 = 1 << (i % 8) as u8
     if active { t.classes[i / 8] |= mask } else { t.classes[i / 8] &= ~mask }
 }
@@ -19,7 +24,7 @@ fn flatten_remove(t: &mut State, entity: i32) {
     let pos = flatten_sound_pos(t, entity)
     if pos != 0 { t.slots[12] &= ~(1 << ((pos - 64) / 16)) }
     let i = id_index(&t.tracked, entity)
-    if i == t.tracked.len() { return }
+    if i == t.tracked.len() { untrack_extra(t, entity); return }
     let last = t.tracked.len() - 1
     t.tracked[i] = t.tracked[last]
     t.saved[i] = t.saved[last]
@@ -28,11 +33,18 @@ fn flatten_remove(t: &mut State, entity: i32) {
     let _ = t.saved.pop()
 }
 
-fn flatten_remember(t: &mut State, entity: i32, kind: u8) -> usize {
+fn flatten_index(t: &State, entity: i32) -> usize {
+    let i = id_index(&t.tracked, entity)
+    if i != t.tracked.len() { return i }
+    let pos = find_extra(t, entity)
+    if pos == 0 { i } else { pos }
+}
+
+fn flatten_remember(t: &mut State, r: &mut Reader, entity: i32, kind: u8) -> usize {
     if t.tracked.len() == 512 {
-        let i = t.slots[6] as usize
-        t.slots[6] = (t.slots[6] + 1) % 512
-        flatten_remove(t, t.tracked[i])
+        let pos = track_extra(t, entity, kind)
+        if pos == 0 { r.bad = true }
+        return pos
     }
     let i = t.tracked.len()
     t.tracked.push(entity)
@@ -43,7 +55,8 @@ fn flatten_remember(t: &mut State, entity: i32, kind: u8) -> usize {
 
 fn flatten_class(t: &State, entity: i32) -> u8 {
     if entity == t.player { return FLATTEN_PLAYER }
-    let index = id_index(&t.tracked, entity)
+    let index = flatten_index(t, entity)
+    if index >= PAGE_SIZE { return extra_class(index) }
     if index == t.tracked.len() { FLATTEN_UNKNOWN } else { t.saved[index] }
 }
 

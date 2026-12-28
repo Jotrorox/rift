@@ -298,7 +298,7 @@ fn owner_tick() {
             REGISTERED = true
             FLIGHT.clear()
         }
-        if LEADER == LIVE.id { RENEWED = now }
+        if LEADER == LIVE.id { renew(now) }
         if !leased() { return }
         if FLIGHT.len() == 0 && CHANGED != 0 { batch() }
     }

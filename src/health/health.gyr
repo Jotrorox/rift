@@ -60,7 +60,7 @@ async fn monitor(lane: usize) {
         if policy.CURRENT.health_ms > 0 && now >= next {
             for i in 0..config.NBACKENDS {
                 if revision != config.REVISION || control.DRAINING { break }
-                if i % 8 == lane && !managed.owns(i) && !managed.delegated(i) { await probe(i, revision) }
+                if i % 8 == lane && config.present(i) && !managed.owns(i) && !managed.delegated(i) { await probe(i, revision) }
             }
             next = now + policy.CURRENT.health_ms as u64
         }

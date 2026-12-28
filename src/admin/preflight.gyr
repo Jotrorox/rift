@@ -84,9 +84,9 @@ fn encode_record(out: &mut [u8; >..]) {
     out.extend(MAGIC)
     for digest in PUBLISHED_ID { out.extend(&digest) }
     var buf: [u8; 2] = [0; 2]
-    bytes.set_u16be(&mut buf, 0, config.NBACKENDS as u16)
+    bytes.set_u16be(&mut buf, 0, config.backend_count() as u16)
     out.extend(&buf)
-    for i in 0..config.NBACKENDS { out.extend(&sha256.digest_of(&config.BACKENDS[i].name)) }
+    for i in 0..config.NBACKENDS { if config.present(i) { out.extend(&sha256.digest_of(&config.BACKENDS[i].name)) } }
     let at = out.len()
     out.push(0)
     if !cluster.is_witness() {
@@ -158,9 +158,15 @@ fn begin_monitor() -> bool {
 }
 
 pub fn track_deployment() {
-    if config.PATH.len() > 0 && !begin_monitor() {
-        logger.warn("cannot track this deployment for strict checks")
-    }
+    if config.PATH.len() == 0 { return }
+    if !begin_monitor() { logger.warn("cannot track this deployment for strict checks") }
+    // Binding gameplay listeners and starting managed games may still fail
+    // after Lua has published. Archive the startup version only when ready.
+    // With no operator listeners, keep history if the host allows writes.
+    if cluster.distributed() || !TRACKING && STORE.len() == 0 { return }
+    if STORE.len() == 0 && !init_records(&config.PATH) { return }
+    if !stage_history(&ACTIVE_SOURCE) { logger.warn("cannot archive the active configuration") }
+    finish_history(true)
 }
 
 fn incompatible(setting: &[u8], running: bool) {
@@ -180,16 +186,9 @@ fn compare(data: &[u8], running: bool) -> Result<bool, bytes.Error> {
     }
     let n = r.read_u16be()? as usize
     if n > config.MAX_BACKENDS { return Ok(false) }
-    var names: [[u8; 32]; ..config.MAX_BACKENDS] = []
-    for i in 0..config.NBACKENDS { names.push(sha256.digest_of(&config.BACKENDS[i].name)) }
-    var removed = false
-    for _ in 0..n {
-        let prior = r.read_bytes(32)?
-        var found = false
-        for name in names { if str.eq(prior, &name) { found = true; break } }
-        if !found { removed = true }
-    }
-    if removed { incompatible("the backend list by removing a backend", running) }
+    // A static backend can retire without invalidating existing sessions.
+    // The managed launch and replicated queue digests guard fixed layouts.
+    let _ = r.read_bytes(n * 32)?
     let count = r.read_u8()? as usize
     if count > BINDS { return Ok(false) }
     for _ in 0..count {

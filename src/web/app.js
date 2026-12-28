@@ -328,6 +328,9 @@
       open: "Proxy online", startup: "Starting up", maintenance: "Maintenance", shutdown: "Shutting down",
       no_backend: "No servers available", player_limit: "Player limit reached", connection_limit: "Connection limit reached",
       permission_sync: "Waiting for permission sync",
+      database: "Reconnecting to database",
+      cluster_sync: "Waiting for cluster sync",
+      cluster_player_limit: "Network player limit reached",
     })[status.admission] || "Logins paused";
     const detail = number(status.backends_available) + " of " + number(status.backends_total) + " backends available";
     const summary = el("div", "summary", el("div", "", el("h2", "", state), el("p", "", detail)), image);
@@ -1196,12 +1199,16 @@
     }
     const [active, history] = await Promise.all([request("config"), request("history")]);
     const shared = active.cluster?.enabled;
+    const changedFile = Boolean(active.disk_revision);
+    const missingFile = active.disk_revision === null;
+    const expected = active.disk_revision || active.revision;
     const editor = el("textarea");
     Object.assign(editor, {spellcheck: false, value: active.source, wrap: "off", autocapitalize: "off"});
     editor.setAttribute("aria-label", "Lua source");
     const version = el("span", "mono", active.revision.slice(0, 12));
     version.title = active.revision;
-    const result = el("p", "muted", "Editing the source on disk.");
+    const label = shared ? "Editing the source on disk." : "Editing the running configuration.";
+    const result = el("p", "muted", label);
     const preview = el("div", "stack");
     const validate = button("Validate", async () => {
       const source = editor.value;
@@ -1211,22 +1218,23 @@
     const submit = shared ? "Publish to cluster" : "Save and reload";
     const save = button(submit, async () => {
       const detail = shared ? "Rift will validate on connected serving peers and commit the source for every member." :
+        changedFile ? "Saving will replace the different file on disk. Keep a copy of any host edits you need first." :
         "Rift will validate the source, retain the previous version and reload.";
       if (!await ask("Apply this configuration?", detail, submit)) return;
       editor.readOnly = true;
       try {
-        const saved = await request("config", "PUT", editor.value, active.revision);
+        const saved = await request("config", "PUT", editor.value, expected);
         dirty = false;
         notify(saved.pending_restart ? saved.message : shared ? "Configuration committed and applied locally." : "Configuration saved and reloaded.");
         await refreshAccess();
       } finally { editor.readOnly = false; }
     }, "primary");
-    save.disabled = true;
+    save.disabled = !changedFile;
     const original = editor.value;
     editor.oninput = () => {
       dirty = editor.value !== original;
-      save.disabled = !dirty;
-      result.textContent = dirty ? "Unsaved changes" : "Editing the source on disk.";
+      save.disabled = missingFile || (!dirty && !changedFile);
+      result.textContent = dirty ? "Unsaved changes" : label;
     };
     const rows = history.revisions.map(item => {
       const id = item.revision, short = id.slice(0, 12);
@@ -1239,16 +1247,19 @@
       const restore = button("Restore", async () => {
         if (!await ask("Restore " + short + "?", shared ?
           "Publish this revision to every peer and discard unsaved edits." :
+          changedFile ? "Replace the different file on disk and discard unsaved editor changes. Keep a copy of any host edits you need first." :
           "Replace the current configuration and any unsaved edits with this version.", "Restore", null, true)) return;
-        const saved = await request("config/rollback", "POST", id, active.revision);
+        const saved = await request("config/rollback", "POST", id, expected);
         dirty = false;
         notify(saved.pending_restart ? saved.message : "Revision restored.");
         await refreshAccess();
       }, "danger");
-      return [el("code", "", short), date(item.time), bytes(item.bytes), id === active.revision ? "Current" : group(review, has("deploy") && restore)];
+      return [el("code", "", short), date(item.time), bytes(item.bytes), id === active.revision ? "Current" : group(review, has("deploy") && !missingFile && restore)];
     });
     return [
       ...(shared ? [deployment(active.cluster, active.revision)] : []),
+      ...(changedFile ? [el("p", "warning", "The file on disk differs from the running configuration shown here. Saving or restoring will replace it.")] : []),
+      ...(missingFile ? [el("p", "warning", "Rift cannot read the file on disk. Restore file access and refresh before saving.")] : []),
       el("section", "stack", el("div", "revision", el("h2", "", "Lua source"), version), editor,
         el("div", "revision", result, group(validate, save))),
       block("Revision history", table(["Revision", "Archived", "Size", ""], rows, "Saving a change will retain the previous version here.")),

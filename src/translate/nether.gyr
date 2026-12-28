@@ -34,7 +34,7 @@ fn nether(t: &mut State, source: i32, to: i32, down: bool, raw: i32, body: &mut 
     var r = reader(body, source, to, out)
     if down && id == 15 { nether_changes(&mut r, cuts) } else if !down && id == 30 { recipe_input(t, &mut r, raw, cuts) } else {
         wire.put_varint(out, mapped)
-        if down { nether_packet(t, &mut r, id, cuts) } else if id == 12 { edit_book(t, &mut r) } else { honey_input(&mut r, if id == 39 { 38 } else { id }) }
+        if down { nether_packet(t, &mut r, id, cuts) } else if id == 12 { edit_book(t, &mut r) } else { honey_input(t, &mut r, if id == 39 { 38 } else { id }) }
     }
     if !done(&r) { return Err(Fault.Invalid) }
     flush_to(&mut r, r.at)
@@ -52,19 +52,7 @@ fn nether_packet(t: &mut State, r: &mut Reader, id: i32, cuts: &mut [usize; >..]
             let _ = flag(r)
         }
         11 => client_packet(t, r, 8, cuts),
-        20 => {
-            skip(r, 1)
-            let n = int16(r)
-            if n > 32767 { r.bad = true }
-            for _i in 0..n {
-                slot(r)
-                if r.bad { return }
-            }
-        }
-        22 => {
-            skip(r, 3)
-            slot(r)
-        }
+        20 | 22 => inventory_entries(t, r, id == 20),
         23 => {
             item_id(r)
             let _ = vint(r)

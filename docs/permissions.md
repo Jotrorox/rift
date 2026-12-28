@@ -87,10 +87,14 @@ A permission uses `key` and a boolean `value`. An inheritance edge uses
 which defaults to the group's weight or zero for a user.
 
 Names and permission keys are case-insensitive. UUIDs accept either 32 hex
-digits or the usual dashed form. In a local store, a name-only grant binds to the
-player's UUID. A later name change follows that UUID. If the UUID and the
-unbound name already have conflicting grants, login fails until an operator
-resolves the conflict.
+digits or the usual dashed form. A standalone file or database remembers
+the name and UUID seen at login, even for a player with no direct grants.
+After a restart, grants to a known offline name still target that UUID.
+A grant to an unknown name binds on first login. A later name change follows
+that UUID. If the UUID and the unbound name already have conflicting grants,
+login fails until an operator resolves the conflict.
+Lua entries under a known name and its UUID can coexist when their node
+slots are disjoint and at most one entry sets a primary group.
 
 ### Resolution
 
@@ -286,8 +290,21 @@ configuration reloads and disappear on restart.
 
 Lua definitions own their configured entries. Commands can add new grants
 to configured subjects. Remove a configured entry in Lua before modifying
-that entry with commands. Keep backups of both the Lua config and the store.
-The last 128 changes include the revision, time, actor and command.
+that entry with commands. Removing a Lua group definition clears its Lua
+rules. A stored membership, primary group, track entry or direct grant keeps
+the group itself available. Reloading a changed policy records a system
+edit before publication. An identical reload or restart keeps the revision.
+
+The snapshot carries the latest 128 changes for quick inspection and live
+delivery. `perms log` and `GET /api/perms/audit` also read the archive.
+Rift archives full before and after values for large edits and moves older
+records into compressed pages as history grows. The database copy command
+includes those pages. With `permissions.file = "permissions.json"`, back up
+`permissions.json.audit` alongside `permissions.json` and the Lua config.
+The archive appears when first needed. Keep enough free space for growing
+history. Upgrades preserve the entries available in an older store, including
+any pre-existing truncation flags.
+
 `doctor` reports expired nodes, missing groups, groups with no active
 memberships or track entries, and extension commands whose permissions
 are neither registered nor covered by active positive grants.
@@ -317,10 +334,23 @@ beside the configuration and use plain filenames.
 ```
 
 Import expands alternative contexts and shorthand such as `kit.{a,b}`.
-It skips expired entries and rejects unsupported patterns such as regular
-expressions. `--replace` first removes the prior imported layer. Exports
-require a new file, report skipped users without UUIDs and reject custom
-multi-value requirements that LuckPerms cannot represent faithfully.
+Rift skips expired entries, regex grants (`regex_permission` or `R=…`),
+users with invalid UUIDs, groups and tracks with invalid names, and
+group-only weights and display names on users. Standalone stores remember
+valid usernames even for users without direct nodes. A bad username leaves
+the user's grants attached to the UUID. The command reports the skip count
+and up to 20 examples. The HTTP response includes a `skipped` array with
+`subject`, `key` and `reason` for each entry. An empty key means the whole
+subject was skipped. If the diagnostics reach 16 MiB, `skipped_truncated`
+is true and `skipped_count` gives the total.
+
+An import applies in one revision. Repeating an unchanged import keeps
+the current revision. `--replace` removes prior imports in the same edit.
+Malformed documents, active regex denials, conflicts with Lua-owned rules
+and store limits reject the entire edit. Rift also refuses a replacement
+that skips unsupported entries and supplies no usable nodes or tracks.
+Exports require a new file, report skipped users without UUIDs and reject
+custom multi-value requirements that LuckPerms cannot represent faithfully.
 
 ## Replicate permissions with Raft
 
@@ -366,7 +396,21 @@ A proposal carries the permission data, access rules, limits and audit tail.
 The encoded image and its uncompressed JSON must each fit below 16 MiB.
 Large images travel in chunks and become visible together. A peer restores
 the last complete image from its Raft log or checkpoint. Peers use absolute
-expiry times, so keep their clocks synchronized.
+expiry times, so keep their clocks synchronized. Each member archives its
+committed edits under `cluster.storage_path`. Keep the whole directory
+when backing up a stopped member. The cursor in `permissions.audit.cursor`
+selects `permissions.audit` or `permissions.audit.1`. Cluster initialization,
+offline recovery and portable backups preserve the source's archived changes.
+
+A new or returning voter or learner may install a checkpoint that skips
+older revisions or includes only part of a large edit. It requests the
+complete archive from a serving member over the authenticated cluster
+connection. It checks the committed permission image, copies the archive
+in 128 KiB blocks and verifies the revisions before switching files.
+Edits can continue during the transfer. Allow disk space for both files.
+If the source disconnects, the peer retries. History that no surviving
+member retained cannot be reconstructed from current grants.
+
 After losing contact with a current majority, the proxy refuses new logins,
 permission checks and edits until it is synchronized again. Operators can
 still inspect the local snapshot, revision, log and diagnostics.
@@ -421,9 +465,10 @@ slot per possible local connection to bind logins after every install.
 Each selector list holds 32 entries.
 A context set holds 32 pairs in 384 bytes. Keys and text fit 256 bytes.
 Commands fit 1,024 bytes and 64 arguments. Compilation allows 2,048 paths
-and 4,096 entries per subject. Oversized subjects fail closed. Store and
-import files are limited to 16 MiB and the JSON parser's 1,572,864-node budget.
-A single imported node can expand to at most 256 combinations.
+and 4,096 entries per subject. Oversized subjects fail closed. Store files
+are limited to 16 MiB. LuckPerms imports allow 32 MiB for HTTP uploads
+and 256 MiB for local files and decompressed JSON. The JSON parser allows
+1,572,864 nodes. A single imported node can expand to at most 256 combinations.
 
 Set positive integer limits in `permissions.limits` to bound individual
 subjects or the whole store. For example, `limits = {user_nodes = 128,
@@ -471,8 +516,20 @@ with a default of 100.
 | `trace` | POST with `user`, `node` and optional `contexts` to see the decision, winner and rejected candidates |
 | `apply`, `bulk` | POST a [typed change](#typed-changes) or a bulk filter and patch |
 | `sync` | POST `{}` to request a cache refresh |
-| `import` | POST LuckPerms JSON or gzip up to 16 MiB. Add `?replace=true` to replace previous imports |
+| `import` | POST LuckPerms JSON or gzip up to 32 MiB (256 MiB decompressed). Add `?replace=true` to replace previous imports |
 | `export` | GET LuckPerms JSON, optionally with `?gzip=true` |
+
+Audit results are in revision order. With no `since`, the API returns the
+latest matching page. To read all changes from the start, request
+`GET /api/perms/audit?since=0&limit=1000`, then use the last returned event's
+revision as `since` until the events array is empty. A page may end early
+after a large event. The API keeps all operations in that event together.
+If the response includes `"history_pending": true`, this peer has a gap
+after a checkpoint. Available events may omit earlier edits or detail.
+Wait for the flag to disappear or use a peer with complete history before
+advancing a saved `since` revision.
+The command `perms log --since 0 --limit 1000` supports the same forward
+pagination for command summaries. Without `--since` it lists newest first.
 
 ### Typed changes
 
@@ -581,8 +638,9 @@ keeps its own change journal. Use `messaging.changes_path` to choose the
 file or set it to `false` for memory only. A change includes `revision`,
 `at`, `actor`, optional `reason`, affected `groups` and `changed` users,
 and `ops` with `before` and `after` values. A large change can set
-`ops_truncated` or `subjects_truncated`. Refetch the relevant store views
-when detail is incomplete. `rift.perms.update.UUID` carries the refreshed
+`ops_truncated` or `subjects_truncated`. Request the complete edit from
+`GET /api/perms/audit` or refetch the current store views when detail is
+incomplete. `rift.perms.update.UUID` carries the refreshed
 compiled subject for a changed undashed UUID and primes listening clients
 before the proxy forwards a backend login. `rift.perms.update.resync`
 announces a forced refresh with the current revision and resync counter.

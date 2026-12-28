@@ -37,6 +37,7 @@ fn projected_name(i: usize, g: Group, id: u64) -> Option<[u8; ..32]> {
     }
     label.extend(suffix.bytes())
     for j in 0..config.NBACKENDS {
+        if !config.present(j) { continue }
         if str.eq_ignore_case(&label, &config.BACKENDS[j].name) ||
             j != i && str.eq_ignore_case(&label, &config.INSTANCE_NAMES[j]) { return None }
     }
@@ -64,6 +65,7 @@ pub fn destination(name: &[u8], fold: bool = false) -> Option<usize> {
     }
     if fold {
         for i in 0..config.NBACKENDS {
+            if !config.present(i) { continue }
             if str.eq_ignore_case(name, instance_name(i)) ||
                 group_base(i) == i && str.eq_ignore_case(name, &config.BACKENDS[i].name) { return Some(i) }
         }
@@ -206,6 +208,7 @@ fn bind_instance(i: usize, id: u64, registering: bool) -> bool {
         REATTACHED[i] = false
     }
     if old_serial != id {
+        bus.drop_remote_login(i)
         registration_drain(i, false)
         if slot_active(i) { registration_drain(i, true) }
     }

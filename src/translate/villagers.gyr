@@ -5,7 +5,7 @@ use wire
 
 fn villagers(t: &mut State, source: i32, to: i32, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..]) -> Result<(), Fault> {
     if id == 37 || id == 58 {
-        t.tracked.clear()
+        clear_tracking(t)
         out.extend(packet)
         return Ok(())
     }
@@ -29,7 +29,7 @@ fn villagers(t: &mut State, source: i32, to: i32, id: i32, packet: &[u8], body: 
                 if !track(t, entity, 1) { return Err(Fault.Invalid) }
             }
         }
-        let tracked = id_index(&t.tracked, entity) < t.tracked.len()
+        let tracked = metadata_class(t, entity) != 0
         if tracked { classic_metadata(&mut r, true) } else { r.at = r.end }
     }
     if !done(&r) { return Err(Fault.Invalid) }

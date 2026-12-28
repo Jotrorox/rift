@@ -68,12 +68,7 @@ fn thirteen(t: &mut State, source: i32, to: i32, down: bool, id: i32, packet: &[
     wire.put_varint(out, id)
     var r = reader(body, source, to, out)
     if !down && id == 5 { suggestion(t, &mut r, false) } else if !down {
-        if id == 8 {
-            skip(&mut r, 6)
-            let _ = vint(&mut r)
-        }
-        if id == 36 { skip(&mut r, 2) }
-        flat_item(&mut r)
+        if id == 8 { inventory_click(t, &mut r) } else { inventory_creative(t, &mut r) }
     } else {
         match id {
             0 => coral_object(t, &mut r),
@@ -106,7 +101,7 @@ fn thirteen(t: &mut State, source: i32, to: i32, down: bool, id: i32, packet: &[
             37 | 56 => {
                 if id == 37 { skip(&mut r, 5) }
                 t.sky = int32(&mut r) == 0
-                t.tracked.clear()
+                clear_tracking(t)
                 r.at = r.end
             }
             53 => {
@@ -128,19 +123,7 @@ fn thirteen(t: &mut State, source: i32, to: i32, down: bool, id: i32, packet: &[
                 let class = metadata_class(t, entity)
                 classic_metadata(&mut r, false, class == 1, class == 2)
             }
-            21 => {
-                skip(&mut r, 1)
-                let n = int16(&mut r)
-                if n > 32767 { return Err(Fault.Invalid) }
-                for _i in 0..n {
-                    flat_item(&mut r)
-                    if r.bad { return Err(Fault.Invalid) }
-                }
-            }
-            23 => {
-                skip(&mut r, 3)
-                flat_item(&mut r)
-            }
+            21 | 23 => inventory_entries(t, &mut r, id == 21),
             25 => trader_list(&mut r),
             36 => {
                 let kind = int32(&mut r)

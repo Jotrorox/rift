@@ -5,6 +5,7 @@ use auth
 use cluster
 use encoding.json
 use fmt
+use history
 use players
 use str
 
@@ -22,9 +23,31 @@ fn may(w: &Writer, prefix: &[u8], verb: &[u8]) -> bool {
 // Resolve a visible login on this proxy or its authenticated peer. Pin the
 // UUID in the staged bank. Replication strips these ephemeral name aliases.
 fn valid_target(s: &mut State, target: &[u8]) -> bool {
-    if uuid(target).is_some() { return true }
-    if !valid_username(target) { return false }
-    if !s.replicated || players.find(target).is_some() { return true }
+    let by_id = uuid(target).is_some()
+    if !by_id && !valid_username(target) { return false }
+    if players.find(target).is_some() { return true }
+    if !s.replicated {
+        // Older standalone stores omitted identities without grants.
+        // Resolve either spelling, but never let a stale directory name
+        // displace its newer owner in the directory or permission store.
+        let existing = user(s, target)
+        if existing != NO {
+            let u = &s.users[existing - GROUPS]
+            if u.name.len() != 0 && u.uuid.len() != 0 { return true }
+        }
+        let index = match history.lookup(target) { Some(i) => i, None => return true }
+        let record = history.record_at(index)
+        if by_id && history.lookup(&record.name) != Some(index) { return true }
+        let id = uuid(&auth.dashed(&record.uuid)).unwrap()
+        let owner = user(s, &id)
+        let alias = user(s, &record.name)
+        if alias != NO && s.users[alias - GROUPS].uuid.len() != 0 { return by_id }
+        if owner != NO && s.users[owner - GROUPS].name.len() != 0 { return false }
+        if !bind_identity(s, &record.name, id, owner, alias) { return false }
+        s.rebound = true
+        return true
+    }
+    if by_id { return true }
     let row = match cluster.find_remote(target) { Some(p) => p, None => return false }
     if !cluster.serving_peer(row.peer) { return false }
     let id = uuid(&auth.dashed(&row.uuid)).unwrap()
@@ -305,6 +328,9 @@ fn typed_commit(s: &mut State, audit: &[u8], label: &[u8], why: &[u8], bulk: boo
     if EFFECTS.len() != 0 {
         var msg: [u8; >..] = []
         if !publish_change(s, audit, label, why, &mut msg) { out.extend(&msg); return 409 }
+    } else if s.rebound && !publish_identities(s) {
+        out.extend("Cannot save the player identity. Nothing was changed.")
+        return 409
     }
     apply_result(&STATES[previous], s, bulk, limit, out)
     200

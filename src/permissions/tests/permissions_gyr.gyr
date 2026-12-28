@@ -43,7 +43,7 @@ fn perms_load(source: &[u8]) -> bool {
     lua.init(&mut vm, &lua.DEFAULT_LIMITS).unwrap()
     let _ = lua.exec_values(&mut vm, source, &mut output).unwrap()
     let t = lua.result_value(&mut vm, 0).unwrap()
-    let ok = permissions.configure(&mut vm, t).unwrap_or(false)
+    let ok = permissions.configure(&mut vm, t).unwrap_or(false) && permissions.persist_reload()
     if ok { permissions.commit() }
     lua.close(&mut vm, &mut output).unwrap()
     ok
@@ -52,6 +52,28 @@ fn perms_load(source: &[u8]) -> bool {
 fn perms_run(line: &[u8]) -> bool {
     var out: [u8; >..] = []
     permissions.command("", "", line, &mut out)
+}
+
+#[test]
+fn reload_preserves_edits_while_plugins_are_staging() {
+    assert(perms_load("return {permissions={}}"))
+    let before = permissions.revision()
+    var vm = lua.create()
+    var output: [u8; >..] = []
+    lua.init(&mut vm, &lua.DEFAULT_LIMITS).unwrap()
+    let _ = lua.exec_values(&mut vm, "return {permissions={users={Alice={permissions={configured=true}}}}}", &mut output).unwrap()
+    let t = lua.result_value(&mut vm, 0).unwrap()
+    assert(permissions.configure(&mut vm, t).unwrap())
+    assert(perms_run("user Bob permission set intervening"))
+    assert(!perms_run("group default delete"))
+    assert(!permissions.has("Alice", "configured", ""))
+    assert(permissions.refresh_candidate(&mut vm, t))
+    assert(permissions.persist_reload())
+    permissions.commit()
+    lua.close(&mut vm, &mut output).unwrap()
+    assert(permissions.revision() == before + 2)
+    assert(permissions.has("Alice", "configured", ""))
+    assert(permissions.has("Bob", "intervening", ""))
 }
 
 fn perms_batch(lines: &[&[u8]], ok: bool) {

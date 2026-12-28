@@ -16,6 +16,8 @@ const PRESENCE: u8 = 7
 const EXPIRE_OWNER: u8 = 12
 const PING_US: u64 = 200000
 static var RENEWED: u64 = 0
+static var RENEWED_INDEX: u64 = 0
+static var RENEWED_LIMITS: NetworkLimits = DEFAULT_LIMITS
 static var LEADER_CONTACT: u64 = 0
 static var CONTACT_ID: usize = 0
 static var FENCED: bool = false
@@ -40,7 +42,16 @@ pub fn admission_partitioned() -> bool {
 
 fn leased() -> bool {
     !FENCED && REGISTERED && EPOCHS[LIVE.id] == BOOT && RENEWED != 0 &&
-        clock.monotonic_us() - RENEWED < LIVE.timeout / 2
+        clock.monotonic_us() - RENEWED < RENEWED_LIMITS.timeout / 2
+}
+
+// Changing policy cannot retroactively extend (or shorten) the lease
+// granted by a previous leader. A fresh round trip adopts the new policy.
+fn renew(now: u64) {
+    RENEWED = now
+    RENEWED_INDEX = LIMITS_INDEX
+    RENEWED_LIMITS = network_limits(&LIVE)
+    PROTECTED_UNTIL[LIVE.id] = 0
 }
 
 pub fn partitioned() -> bool {
@@ -48,7 +59,7 @@ pub fn partitioned() -> bool {
     if FENCED || EPOCHS[LIVE.id] != BOOT { return true }
     // Leave at least a quarter of the timeout between disconnecting local
     // sessions and releasing their claims anywhere else in the group.
-    let deadline = LIVE.timeout / 2 + LIVE.grace.min(LIVE.timeout / 4)
+    let deadline = RENEWED_LIMITS.timeout / 2 + RENEWED_LIMITS.grace.min(RENEWED_LIMITS.timeout / 4)
     RENEWED != 0 && clock.monotonic_us() - RENEWED >= deadline
 }
 
@@ -62,6 +73,7 @@ fn reset_owner() {
     for i in 0..players.MAX { DESIRED[i] = EMPTY_INTENT }
     BOOT = 0
     RENEWED = 0
+    RENEWED_INDEX = 0
     FENCED = false
     REGISTERED = false
 }
@@ -89,6 +101,7 @@ fn check_owner() {
 
 fn owner_changed(id: usize) {
     SEEN[id] = clock.monotonic_us()
+    PROTECTED_UNTIL[id] = 0
     EXPIRING[id] = 0
     STAGED[id] = NO_PROPOSAL
 }
@@ -101,10 +114,11 @@ fn submit_expiry(node: &mut raft.Node) {
         // renewal interval, including owners that have yet to reconnect.
         LEASE_TERM = TERM
         for id in 1..OWNERS { SEEN[id] = now; EXPIRING[id] = 0 }
+        protect_owners(now)
     }
     for id in 1..OWNERS {
         if id == LIVE.id || !allocated(id) || EPOCHS[id] == 0 || EXPIRING[id] != 0 ||
-            now - SEEN[id] < LIVE.timeout { continue }
+            now < PROTECTED_UNTIL[id] || now - SEEN[id] < LIVE.timeout { continue }
         var packet: [u8; 10] = [0; 10]
         packet[0] = EXPIRE_OWNER
         packet[1] = id as u8
@@ -144,14 +158,31 @@ fn admits_players() -> bool {
 
 // The response advertises a public Minecraft endpoint only while that
 // peer accepts joins. Witnesses participate in owner renewal as leaders.
+fn presence_size() -> usize {
+    if LIVE.store.len() == 0 { 16 } else { 32 + LIMIT_BYTES }
+}
+
 fn presence_reply(peer: usize, request: &[u8], reply: &mut [u8; ..SERVICE_REPLY]) -> bool {
-    if request.len() != 16 { return false }
+    if request.len() != presence_size() { return false }
     let id = LIVE.members[peer].id
     let epoch = bytes.get_u64be(request, 8)
     let leading = active_leader()
-    let grant = epoch != 0 && EPOCHS[id] == epoch && allocated(id) && leading &&
-        bytes.get_u64be(request, 0) == TERM && EXPIRING[id] == 0 && id != EDIT.retiring
-    if grant { SEEN[id] = clock.monotonic_us() }
+    let current = LIVE.store.len() != 0 && leading && allocated(id) && bytes.get_u64be(request, 0) == TERM &&
+        bytes.get_u64be(request, 16) == LIMITS_INDEX
+    if current && !LIVE.configuration && voter(id) {
+        let limits = match decode_limits(&request[32..request.len()], LIVE.claims) {
+            Ok(v) => v, Err(_) => return false,
+        }
+        LIMIT_VOTES[id] = LimitVote { term: TERM, base: LIMITS_INDEX, at: clock.monotonic_us(), limits: limits }
+    }
+    let grant = current && LIMITS_INDEX != 0 && epoch != 0 && EPOCHS[id] == epoch &&
+        EXPIRING[id] == 0 && id != EDIT.retiring
+    if grant {
+        SEEN[id] = clock.monotonic_us()
+        // The owner confirms *receipt* of a prior successful renewal.
+        // Sending an unacknowledged reply cannot shorten its old lease.
+        if bytes.get_u64be(request, 24) == LIMITS_INDEX { PROTECTED_UNTIL[id] = 0 }
+    }
     // A rejoining voter can reach us before the reverse QUIC route has
     // redialled. Bit 1 only asks it to give our heartbeat time to arrive.
     // It does not confer a lease, a vote or permission to serve reads.
@@ -187,20 +218,25 @@ async fn check_presence(peer: usize, route: &mut peers.Route) -> bool {
     let remote_name = LIVE.members[peer].name
     let term = TERM
     let epoch = BOOT
-    var request: [u8; 16] = [0; 16]
+    let limits = LIMITS_INDEX
+    var request: [u8; 32 + LIMIT_BYTES] = [0; 32 + LIMIT_BYTES]
     bytes.set_u64be(&mut request, 0, term)
     bytes.set_u64be(&mut request, 8, epoch)
+    bytes.set_u64be(&mut request, 16, limits)
+    bytes.set_u64be(&mut request, 24, RENEWED_INDEX)
+    let desired = encode_limits(REQUESTED_LIMITS)
+    for i in 0..LIMIT_BYTES { request[32 + i] = desired[i] }
     let kind = peers.Kind { code: PRESENCE, class: peers.Class.Control }
     var buf: [u8; 265] = [0; 265]
-    let n = (await peers.call(route, kind, &request, &mut buf, 1.s())).unwrap_or(0)
+    let n = (await peers.call(route, kind, &request[0..presence_size()], &mut buf, 1.s())).unwrap_or(0)
     if n < 2 || buf[1] > 3 || !equal_bytes(&remote_name, &LIVE.members[peer].name) || retired(remote_id) { return false }
     if buf[1] & 2 != 0 && voter(remote_id) {
         LEADER_CONTACT = now
         CONTACT_ID = remote_id
     }
     if buf[1] & 1 != 0 && term == TERM && remote_id == LEADER && epoch != 0 && epoch == BOOT &&
-        EPOCHS[LIVE.id] == epoch && !partitioned() && clock.monotonic_us() - now < LIVE.timeout / 2 {
-        RENEWED = now
+        EPOCHS[LIVE.id] == epoch && limits == LIMITS_INDEX && !partitioned() && clock.monotonic_us() - now < LIVE.timeout / 2 {
+        renew(now)
     }
     ENDPOINTS[peer].address.clear()
     if n > 2 {

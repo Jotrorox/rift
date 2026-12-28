@@ -122,6 +122,13 @@ jobs:
           python tests/protocol_wire.py --binary "build/$($archive.BaseName)/rift.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/script_gyr_components.py --binary "build/$($archive.BaseName)/rift.exe" --smoke
+      - name: Test durable Raft across three Windows processes
+        shell: pwsh
+        run: |
+          python -m pip install -r tests/requirements-quic.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = Get-ChildItem dist/*-windows-x86_64.zip
+          python tests/cluster_storage.py --binary "build/$($archive.BaseName)/rift.exe"
 
   minecraft:
     name: Two real Pumpkin servers

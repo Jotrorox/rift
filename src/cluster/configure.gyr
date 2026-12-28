@@ -21,6 +21,7 @@ use str
 struct Peer { name: [u8; ..64], address: [u8; ..255], id: usize }
 struct Settings {
     services: ServicePlan, configuration: bool,
+    anchor: NetworkLimits,
     max_players: usize, timeout: u64, grace: u64, partition_message: [u8; ..1024],
     public_address: [u8; ..263],
     portable: [u8; 32],
@@ -34,6 +35,7 @@ struct Settings {
 }
 const DEFAULT: Settings = Settings {
     services: NO_SERVICES, configuration: false,
+    anchor: DEFAULT_LIMITS,
     max_players: 0, timeout: 10000000, grace: 60000000, partition_message: [], public_address: [],
     portable: [0; 32],
     founders: 0, voters: raft.EMPTY_MEMBERS, witnesses: raft.EMPTY_MEMBERS, omitted: raft.EMPTY_MEMBERS,
@@ -115,9 +117,12 @@ fn roster() {
     buf.push(if NEXT.permissions { 1 } else { 0 })
     // The mutable permission policy travels in its own committed image.
     NEXT.portable = sha256.digest_of(&buf[start..buf.len()])
-    put_number(&mut buf, NEXT.max_players as u64)
-    put_number(&mut buf, NEXT.timeout)
-    put_number(&mut buf, NEXT.grace)
+    // Keep the original three numbers in the *disk* digest. Existing
+    // stores and private launch copies retain their exact identities.
+    let limits_at = buf.len()
+    put_number(&mut buf, NEXT.anchor.maximum as u64)
+    put_number(&mut buf, NEXT.anchor.timeout)
+    put_number(&mut buf, NEXT.anchor.grace)
     buf.push(if NEXT.claims { 1 } else { 0 })
     buf.push(if NEXT.queues { 1 } else { 0 })
     if NEXT.queues {
@@ -142,6 +147,12 @@ fn roster() {
     bus.put_string(&mut disk_id, &NEXT.name)
     disk_id.extend(&raft.encode_members(NEXT.witnesses))
     NEXT.group_id = bytes.get_u64be(&sha256.digest_of(&disk_id), 0).max(1)
+    if NEXT.store.len() != 0 {
+        // The wire identity still covers claims, queues and every other
+        // schema input. Separate peers that cannot replay limits entries.
+        for i in 0..24 { buf[limits_at + i] = 0 }
+        buf.extend("network-limits-v1")
+    }
     buf.push(if NEXT.store.len() != 0 { 1 } else { 0 })
     buf.push(if config.ONLINE { 1 } else { 0 })
     bus.put_string(&mut buf, &config.SECRET)
@@ -235,6 +246,17 @@ fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         HostValue.Bool(b) => { NEXT.queues = b }
         _ => return Ok(bad("queues must be a boolean")),
     }
+    if NEXT.queues {
+        // A live reload retains numeric slots. Reject any file that
+        // would assign a different order the next time it starts.
+        if !config.COLD_LAYOUT { return Ok(bad("replicated queues require a stable backend order")) }
+        // A retired slot may keep its old name and zero capacity until
+        // the last user leaves. That would hash like the original layout
+        // here, but disappear when the same file is parsed on restart.
+        for i in 0..config.NBACKENDS {
+            if !config.present(i) { return Ok(bad("replicated queues require a stable backend layout")) }
+        }
+    }
     match lua.get_field(m, t, "claims")? {
         HostValue.Nil => {}
         HostValue.Bool(b) => { NEXT.claims = b }
@@ -257,12 +279,13 @@ fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     if NEXT.permissions && !permissions.replicated_config(&mut NEXT.baseline) {
         return Ok(bad("incompatible replicated permission configuration"))
     }
-    if !founders(m, t)? || !read_services(m, t)? { return Ok(false) }
+    if !founders(m, t)? || !read_services(m, t)? || !read_limits_anchor() { return Ok(false) }
     roster()
     Ok(true)
 }
 
 fn same(a: &Settings, b: &Settings) -> bool {
+    if a.group_id != b.group_id { return false }
     if !equal_bytes(&a.services.roles, &b.services.roles) || a.services.wait_ms != b.services.wait_ms { return false }
     for i in 0..GAMES {
         if !raft.equal(a.services.controllers[i], b.services.controllers[i]) { return false }
@@ -317,9 +340,13 @@ pub fn configure(m: &mut lua.VM, t: HostValue, registrations: [u8; 32]) -> Resul
 }
 
 pub fn commit() {
+    REQUESTED_LIMITS = network_limits(&NEXT)
     if !INITIALIZED {
         ORIGINAL = NEXT
         LIVE = NEXT
+        // Historical commands before the first explicit limits entry
+        // must replay against the policy that created this disk.
+        use_limits(LIVE.anchor)
         initial_membership()
         if !is_witness() { start_services() }
         INITIALIZED = true

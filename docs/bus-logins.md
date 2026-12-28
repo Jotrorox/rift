@@ -145,13 +145,29 @@ Grant names and order must agree. Each entry requires a remote service
 owner. A peer with a launch definition for the game sets its grants in
 that definition, even when another host currently runs the game.
 
-An alternate accepts the login only while it has a fresh authenticated
-connection to the owner, the owner advertises the current launch verifier
-and the grants match. Verifiers are transient. Revocation, a launch change
-or loss of the owner link invalidates the corresponding sessions. Self
-reports submitted through an alternate are relayed to the owner. Never
-configure an independent permanent token with the same principal name to
-simulate failover.
+The owner supplies a verifier for the current launch over the authenticated
+peer link. An alternate must have received that verifier and have matching
+grants. A broker restart clears its in-memory verifiers. A stopped or
+replaced game loses its sessions and its old token stops working.
+
+With `cluster.storage_path` and [`keep_running = true`](managed-servers.md),
+an alternate can keep an existing connection and accept a reconnect while
+the owner's proxy is down. The surviving peers need a Raft majority and
+the same active registration. If they lose quorum during the outage, the
+alternate pauses delivery and refuses new logins until quorum returns.
+After three seconds without a fresh confirmation, the alternate closes
+the sessions and needs the owner to supply the verifier again. Other
+launches and clusters without Raft still require a live link to the owner.
+
+Allow private UDP traffic from the alternate to the game host for this
+check. The keeper binds a separate ephemeral port on the configured game
+IP and answers authenticated challenges only while the same child is
+running. A challenge cannot control the game or extend `keep_timeout_ms`.
+The keeper's control socket remains on loopback. Games still running
+under an older keeper gain this protection at their next launch.
+Player admission, operations and self reports still require a service
+link to the owner. Never configure a permanent token with the same
+principal name to simulate failover.
 
 Broker failover gives clients another connection endpoint. A
 [local retained consumer](messaging-storage.md#consumer-state), including a

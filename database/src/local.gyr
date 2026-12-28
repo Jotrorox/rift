@@ -1,7 +1,7 @@
 // SQLite and the server adapters use the same numbered, versioned snapshots.
 // The sidecar lock is held for the lifetime of the controller, including
 // startup and shutdown. Individual statements keep SQLite's normal locks.
-use database_io.{Start, Boot, Job, Op, Component, slot, valid_payload, key, append_row, page_start, HISTORY_PAGE, CAPACITY}
+use database_io.{Start, Boot, Job, Op, Component, slot, valid_payload, key, append_row, page_start, HISTORY_PAGE, CAPACITY, AUDIT_BASE}
 use fmt
 use os.clock
 use os.dir
@@ -74,8 +74,8 @@ fn validate_page(q: &mut sqlite.Statement, first: i64) -> Result<Option<i64>, sq
 fn validate_history(db: &mut sqlite.Database) -> Result<bool, sqlite.Error> {
     var first = slot(Component.History)
     while first > 0 {
-        let args = [sqlite.Value.Integer(first), sqlite.Value.Integer((HISTORY_PAGE + 1) as i64)]
-        var q = sqlite.query(db, "SELECT slot,format,payload FROM rift_state WHERE slot>=? ORDER BY slot LIMIT ?", &args)?
+        let args = [sqlite.Value.Integer(first), sqlite.Value.Integer(AUDIT_BASE), sqlite.Value.Integer((HISTORY_PAGE + 1) as i64)]
+        var q = sqlite.query(db, "SELECT slot,format,payload FROM rift_state WHERE slot>=? AND slot<? ORDER BY slot LIMIT ?", &args)?
         let result = validate_page(&mut q, first)
         sqlite.finalize(q)?
         first = match result? { Some(v) => v, None => return Ok(false) }
@@ -101,8 +101,8 @@ fn setup_local(db: &mut sqlite.Database, check: bool, strict: bool) -> Result<bo
         sqlite.execute(db, CREATE_LOCAL)?
     }
     // Keep constant-size component checks separate from the directory.
-    let high = fmt.text(n = 128, "SELECT COUNT(*) FROM rift_state WHERE slot > {}", CAPACITY + 3)
-    if count_local(db, high.bytes())? != 0 ||
+    let high = "SELECT COUNT(*) FROM rift_state WHERE slot>=? AND (slot>2147483647 OR format IS NOT 3 OR payload IS NULL OR length(payload)=0)"
+    if count_local(db, high, &[sqlite.Value.Integer(AUDIT_BASE)])? != 0 ||
         count_local(db, "SELECT COUNT(*) FROM rift_state WHERE slot IS NULL")? != 0 ||
         count_local(db, "SELECT COUNT(*) FROM rift_state WHERE slot < 4 AND (slot < 1 OR format IS NOT 1 OR payload IS NULL OR length(payload) = 0)")? != 0 ||
         !validate_history(db)? {
@@ -133,6 +133,14 @@ fn records(q: &mut sqlite.Statement, out: &mut [u8; >..], first: usize) -> Resul
 }
 
 fn read_local(db: &mut sqlite.Database, item: Component, out: &mut [u8; >..<]) -> Result<(), sqlite.Error> {
+    if item == Component.Audit {
+        let row = match key(item, out) { Some(i) => i, None => return Err(sqlite.Error.InvalidInput) }
+        out.clear()
+        var q = sqlite.query(db, "SELECT payload FROM rift_state WHERE slot=? AND format=3", &[sqlite.Value.Integer(row)])?
+        let result = read_text(&mut q, out)
+        sqlite.finalize(q)?
+        return result
+    }
     if item == Component.History {
         let first = match page_start(out) { Some(i) => i, None => return Err(sqlite.Error.InvalidInput) }
         out.clear()
@@ -151,7 +159,7 @@ fn read_local(db: &mut sqlite.Database, item: Component, out: &mut [u8; >..<]) -
 
 fn write_local(db: &mut sqlite.Database, item: Component, data: &[u8]) -> Result<(), sqlite.Error> {
     let row = match key(item, data) { Some(k) => k, None => return Err(sqlite.Error.InvalidInput) }
-    let version: i64 = if item == Component.History { 2 } else { 1 }
+    let version: i64 = if item == Component.History { 2 } else if item == Component.Audit { 3 } else { 1 }
     let args = [sqlite.Value.Integer(row), sqlite.Value.Integer(version), sqlite.Value.Text(data)]
     sqlite.execute(db, "INSERT OR REPLACE INTO rift_state(slot,format,payload) VALUES(?,?,?)", &args)
 }

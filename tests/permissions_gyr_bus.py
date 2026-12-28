@@ -174,13 +174,18 @@ async def raft(nodes, backend):
         # A LuckPerms input is available only at proposal time. Peers must
         # receive the parsed grants rather than rerunning the import.
         lp = leader.root / "grant.json"
-        lp.write_text(json.dumps({"users": {ID: {"nodes": [{"key": "play.team"}]}}}))
+        lp.write_text(json.dumps({"users": {
+            ID: {"nodes": [{"key": "play.team"}, {"key": "R=unsupported.*"}, {"key": "old.reward", "expiry": 1}]},
+            "not-a-uuid": {},
+        }}))
         result = followers[1].command("perms import grant.json")
-        assert "Updated permissions at revision 4" in result, result
+        assert "Updated permissions at revision 4" in result and "Skipped 3" in result, result
+        assert "No changes." in followers[1].command("perms import grant.json")
         lp.unlink()
         await committed(nodes, 4)
         for node in nodes:
             assert node.command(f"perms check {ID} play.team").endswith(" = true")
+            assert node.command(f"perms check {ID} old.reward").endswith(" = undefined")
     finally:
         player.close()
     original = leader.config.read_text()

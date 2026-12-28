@@ -183,7 +183,7 @@ fn set_value(m: &lua.VM, v: HostValue, n: &mut Node) -> bool {
     true
 }
 
-fn configured_node(s: &mut State, owner: usize, kind: u8, key: &[u8], m: &mut lua.VM, v: HostValue) -> Result<bool, lua.Error> {
+fn configured_node(s: &mut State, owner: usize, start: usize, kind: u8, key: &[u8], m: &mut lua.VM, v: HostValue) -> Result<bool, lua.Error> {
     var n = node(owner, kind, CONFIG)
     let decoration = kind == PREFIX || kind == SUFFIX
     if decoration {
@@ -213,7 +213,7 @@ fn configured_node(s: &mut State, owner: usize, kind: u8, key: &[u8], m: &mut lu
     if SLOTS[bucket] != 0 {
         let old = SLOTS[bucket] as usize - 1
         // Never delete a persisted grant by shadowing it in a reload.
-        if s.nodes[old].source != CONFIG { return Ok(false) }
+        if old < start || s.nodes[old].source != CONFIG { return Ok(false) }
         if kind != PARENT || n.allow == s.nodes[old].allow { return Ok(false) }
         // A block wins over the positive edge with identical contexts.
         n.allow = false
@@ -226,28 +226,29 @@ fn configured_node(s: &mut State, owner: usize, kind: u8, key: &[u8], m: &mut lu
     Ok(true)
 }
 
-fn read_mapping(s: &mut State, owner: usize, kind: u8, m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+fn read_mapping(s: &mut State, owner: usize, start: usize, kind: u8, m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     if nil(t) { return Ok(true) }
     var rules: [RuleField; >..<] = []
     let limit = if kind == PARENT { NODES * 2 } else { NODES }
     if !ordered_rules(m, t, limit, &mut rules, kind == PARENT)? { return Ok(false) }
     for rule in &rules {
-        if !configured_node(s, owner, kind, &rule.name, m, rule.value)? { return Ok(false) }
+        if !configured_node(s, owner, start, kind, &rule.name, m, rule.value)? { return Ok(false) }
     }
     Ok(true)
 }
 
 fn config_nodes(s: &mut State, owner: usize, m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let start = s.nodes.len()
     let permissions = lua.get_field(m, t, "permissions")?
-    if !read_mapping(s, owner, PERM, m, permissions)? { return Ok(false) }
+    if !read_mapping(s, owner, start, PERM, m, permissions)? { return Ok(false) }
     let inherits = lua.get_field(m, t, "inherits")?
-    if !read_mapping(s, owner, PARENT, m, inherits)? { return Ok(false) }
+    if !read_mapping(s, owner, start, PARENT, m, inherits)? { return Ok(false) }
     let meta = lua.get_field(m, t, "meta")?
-    if !read_mapping(s, owner, META, m, meta)? { return Ok(false) }
+    if !read_mapping(s, owner, start, META, m, meta)? { return Ok(false) }
     for i in 0..2 {
         let kind = if i == 0 { PREFIX } else { SUFFIX }
         let decoration = lua.get_field(m, t, kind_name(kind))?
-        if !nil(decoration) && !configured_node(s, owner, kind, "", m, decoration)? { return Ok(false) }
+        if !nil(decoration) && !configured_node(s, owner, start, kind, "", m, decoration)? { return Ok(false) }
     }
     let nodes = lua.get_field(m, t, "nodes")?
     if nil(nodes) { return Ok(true) }
@@ -264,7 +265,7 @@ fn config_nodes(s: &mut State, owner: usize, m: &mut lua.VM, t: HostValue) -> Re
             let key = lua.get_field(m, v, if kind == PARENT { "group" } else { "key" })?
             label = match string_value(m, key) { Some(k) => k, None => return Ok(false) }
         }
-        if !configured_node(s, owner, kind, &label, m, v)? { return Ok(false) }
+        if !configured_node(s, owner, start, kind, &label, m, v)? { return Ok(false) }
     }
     Ok(true)
 }
@@ -273,7 +274,7 @@ fn subjects(s: &mut State, m: &mut lua.VM, t: HostValue, groups: bool) -> Result
     if nil(t) { return Ok(true) }
     var rules: [RuleField; >..<] = []
     if !ordered_rules(m, t, if groups { GROUPS } else { USERS }, &mut rules)? { return Ok(false) }
-    var seen: [bool; USERS] = [false; USERS]
+    var seen: [u8; USERS] = [0; USERS]
     for rule in &rules {
         let label = rule.name
         let value = rule.value
@@ -302,8 +303,12 @@ fn subjects(s: &mut State, m: &mut lua.VM, t: HostValue, groups: bool) -> Result
             }
         }
         let row = if groups { owner } else { owner - GROUPS }
-        if seen[row] { return Ok(false) }
-        seen[row] = true
+        // A stored binding can join two disjoint Lua entries which were
+        // separate before first login. Accept one of each spelling type.
+        // Repeated UUIDs, names, node slots or primary groups still fail.
+        let form: u8 = if !groups && uuid(&label).is_some() { 2 } else { 1 }
+        if seen[row] & form != 0 { return Ok(false) }
+        seen[row] |= form
         if !config_nodes(s, owner, m, value)? {
             fmt.eprintln("rift: error: invalid or duplicate permission node on '{}'", &label)
             return Ok(false)
@@ -364,11 +369,8 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         if !restore(s) { return Ok(bad("permission store cannot be read or is invalid")) }
         if !active.replicated {
             if same_path && active.loaded && !s.loaded { return Ok(bad("permission store disappeared on disk")) }
-            // A reload does not write the file. Preserve in-memory audit
-            // entries for prior reloads while the file remains unchanged.
-            if same_path && active.loaded && s.loaded && equal(&s.backing, &active.backing) && s.revision <= active.revision {
-                s.log.clear()
-                for i in 0..active.log.len() { s.log.push(active.log[i]) }
+            if same_path && active.loaded && !preserve_config_groups(s, active) {
+                return Ok(bad("cannot retain stored references to configured groups"))
             }
             s.revision = s.revision.max(active.revision)
         }
@@ -413,6 +415,22 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     if !active.replicated && !bind_online(s) { return Ok(bad("cannot bind online players to this permission store")) }
     if !within_limits(s) { return Ok(bad("store exceeds the configured permission limits")) }
     if s.revision == 18446744073709551615 { return Ok(bad("revision exhausted")) }
-    s.revision += 1
+    // Revision one is the initial policy. Only a committed edit advances
+    // it. Reading the same store again must preserve conditional writes.
+    s.revision = s.revision.max(1)
+    CONFIGURED_BANK = true
     Ok(true)
+}
+
+// Plugin staging can yield to a login or command. Even a failed edit
+// reuses the inactive bank. Rebuild only if it was touched and keep any
+// intervening committed edits in the candidate. Raft has its own rebase.
+pub fn refresh_candidate(m: &mut lua.VM, t: HostValue) -> bool {
+    if CONFIGURED_BANK || STATES[LIVE].replicated { return true }
+    let mark = lua.value_mark(m)
+    let valid = configure(m, t).unwrap_or(false)
+    if lua.release_values(m, mark).is_err() || !valid {
+        return bad("permission changes during reload conflict with the new configuration")
+    }
+    true
 }

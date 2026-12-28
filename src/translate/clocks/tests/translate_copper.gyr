@@ -3,16 +3,19 @@ use str
 use translate
 use wire
 
-fn copper_stack(version: i32, name: &[u8]) -> [u8; >..] {
+fn copper_stack(version: i32, name: &[u8], label: &[u8] = "") -> [u8; >..] {
     var packet: [u8; >..] = [18, 0, 0, 0, 1]
     wire.put_varint(&mut packet, catalog.item_id(version, name).unwrap())
-    packet.extend(&[0, 0])
+    if label.len() == 0 { packet.extend(&[0, 0]) } else {
+        packet.extend(&[1, 0, if version >= 774 { 9 } else { 6 }, 8, 0, label.len() as u8])
+        packet.extend(label)
+    }
     packet
 }
 
-fn check_copper_item(t: &mut translate.State, source: &[u8], target: &[u8]) {
+fn check_copper_item(t: &mut translate.State, source: &[u8], target: &[u8], label: &[u8] = "") {
     var packet = copper_stack(t.backend, source)
-    var expected = copper_stack(t.client, target)
+    var expected = copper_stack(t.client, target, label)
     check_translation(t, true, &packet, &expected)
 }
 
@@ -51,8 +54,8 @@ fn translation_copper_items() {
         }
     }
     var old = translate.new(770, 774)
-    check_copper_item(&mut old, "waxed_copper_chest", "chest")
-    check_copper_item(&mut old, "copper_spear", "stone_sword")
+    check_copper_item(&mut old, "waxed_copper_chest", "chest", "Waxed Copper Chest")
+    check_copper_item(&mut old, "copper_spear", "stone_sword", "Copper Spear")
     check_copper_item(&mut old, "iron_chain", "chain")
 }
 

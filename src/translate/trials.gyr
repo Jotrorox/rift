@@ -178,7 +178,7 @@ fn trials_client(t: &mut State, r: &mut Reader, key: i32, target: i32, cuts: &mu
         42 => trials_particles(r),
         44 | 76 => {
             if key == 44 { t.player = int32(r) }
-            t.tracked.clear()
+            clear_tracking(t)
             t.slots[13] = 0
             t.slots[0] = 0
             t.slots[5] = 0
@@ -223,7 +223,7 @@ fn trials_server(t: &mut State, r: &mut Reader, key: i32, target: i32, cuts: &mu
     }
     wire.put_varint(r.out, target)
     match key {
-        16 => trials_click(r),
+        16 => inventory_click(t, r),
         17 => {
             let _ = trials_window(r)
             t.slots[0] = 0
@@ -239,10 +239,7 @@ fn trials_server(t: &mut State, r: &mut Reader, key: i32, target: i32, cuts: &mu
         }
         34 => { let _ = vint(r) }
         49 => { t.selected = int16(r) as i16 as i32 }
-        52 => {
-            skip(r, 2)
-            trials_stack(r, 0)
-        }
+        52 => inventory_creative(t, r),
         _ => { r.bad = true }
     }
 }

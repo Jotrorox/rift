@@ -57,6 +57,7 @@ fn trials_components(r: &mut Reader, patch: bool, item: i32, depth: usize) {
         let id = trials_key(r, raw)
         if r.bad { return }
         let kind = trials_kind(r, raw)
+        if depth == 0 { standin_component(r, kind, true) }
         if r.source == 768 && r.target == 767 && kind >= 21 && kind <= 23 {
             // The three patches may arrive in any order. Coalesce them
             // after reading the rest of the map.
@@ -97,6 +98,7 @@ fn trials_components(r: &mut Reader, patch: bool, item: i32, depth: usize) {
         let raw = vint(r)
         let id = trials_key(r, raw)
         if r.bad { return }
+        if depth == 0 { standin_component(r, id, false) }
         if id < 0 { replace(r, start, &[]) } else {
             if id != raw { replace_id(r, start, id) }
             deleted += 1

@@ -76,6 +76,30 @@ func TestRegistrationAndCallbacks(t *testing.T) {
 	}
 }
 
+func TestReload(t *testing.T) {
+	oldReload := onReload
+	t.Cleanup(func() { onReload = oldReload })
+
+	if result := handler.Exports.Reload("{}"); result.Err() == nil || *result.Err() != ErrNoReload.Error() {
+		t.Fatalf("reload without a handler: %v", result)
+	}
+	var current string
+	OnReload(func(configJSON string) error {
+		if configJSON == "{}" {
+			return errors.New("missing name")
+		}
+		current = configJSON
+		return nil
+	})
+	const settings = `{"name":"new"}`
+	if result := handler.Exports.Reload(settings); result.Err() != nil || current != settings {
+		t.Fatalf("reload: %v, settings: %q", result, current)
+	}
+	if result := handler.Exports.Reload("{}"); result.Err() == nil || *result.Err() != "missing name" {
+		t.Fatalf("rejected reload: %v", result)
+	}
+}
+
 func TestBackgroundCallbacks(t *testing.T) {
 	oldInit, oldWork, oldDone := onWorkInit, onWork, onJobDone
 	t.Cleanup(func() { onWorkInit, onWork, onJobDone = oldInit, oldWork, oldDone })

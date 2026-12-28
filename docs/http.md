@@ -139,18 +139,25 @@ seconds unless the field is a duration.
 | `/api/cluster` | `cluster` or unscoped web `read` | Peer status, combined `players`, `remote_players` and replicated state summary |
 | `/api/cluster/players?offset=0&limit=100` | `cluster` | [Remote player array](clustering.md#inspect-and-operate). Both parameters are optional. Offset starts at zero and the limit ranges from 1 to 4,096, default 4,096 |
 | `/api/audit` | `audit` | Recent operator events |
-| `/api/config` | `config` | Current file as `source`, its SHA-256 `revision` and optional `cluster` deployment state |
+| `/api/config` | `config` | Running standalone `source` and SHA-256 `revision`, or the local file and `cluster` state for distributed configuration |
 | `/api/definitions` | `config` | Active service groups, templates, server list and tab list with their [revision for edits](admin.md) |
 | `/api/history` | `config` or web `deploy` | Archived revisions with timestamps and byte sizes |
 | `/api/history/REVISION` | `config` | Verified archived source and revision |
 
 In `/api/status`, `admission` is `open` when `ready` is true. Otherwise it
 identifies the first reason the proxy is unavailable. The values are
-`startup`, `shutdown`, `maintenance`, `permission_sync`, `player_limit`,
-`connection_limit` and `no_backend`. Compare `players_reserved` to
-`max_players` and `active` to `connection_limit`. Each backend includes its
-own `draining` flag, the parent group's `group_draining` flag, and
-`capacity`. A zero capacity means no per-destination limit.
+`startup`, `shutdown`, `database`, `maintenance`, `permission_sync`,
+`player_limit`, `cluster_sync`, `cluster_player_limit`, `connection_limit`
+and `no_backend`. Compare `players_reserved` to the local `max_players`
+and `active` to `connection_limit`. Each backend includes its own
+`draining` flag, the parent group's `group_draining` flag, and `capacity`.
+A zero capacity means no per-destination limit.
+
+`cluster_sync` means the proxy is waiting for quorum, a configuration
+deployment or a valid lease for shared claims or queues.
+`cluster_player_limit` means the network has reached its
+[shared player cap](clustering.md#change-network-limits). Check
+`claims.active` and `max_players` in `/api/cluster`.
 
 Both `GET /api/metrics.json` and `rift admin metrics json` return an object
 with a Unix timestamp in `time` and a `samples` array. Each sample has a
@@ -376,7 +383,10 @@ generic error without exposing handler diagnostics to the client.
 
 Send Lua source as raw UTF-8 bytes with `Content-Length`. For save or
 restore, copy `revision` from the last GET of `/api/config` into a quoted
-`If-Match` header. For example, with `revision` set to the current digest
+`If-Match` header. If a standalone response also contains `disk_revision`,
+the host file differs from the running source. Review the file before
+using that digest to replace it. A null value means the file is unreadable.
+For example, with `revision` set to the current digest
 in your shell, run the following.
 
 ```sh
@@ -491,8 +501,9 @@ disabled. The policy never applies to administrative endpoints.
 
 For a load balancer, GET `/ready`. Rift returns HTTP 200 and
 `{"ready":true}` when startup has completed, login admission is open,
-cluster permissions are synchronized, the connection and player limits have
-room, and at least one backend is available. Otherwise it returns HTTP 503
+cluster permissions are synchronized, the connection limit and both local
+and network player limits have room, and at least one backend is available.
+Otherwise it returns HTTP 503
 and `{"ready":false}`. Idle managed servers that can start on demand count
 as available. A particular player or hostname may still have more restrictive
 access rules.

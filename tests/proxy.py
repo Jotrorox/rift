@@ -41,9 +41,10 @@ def offline(name):
 class Backend:
     """A server that logs players in and answers in play; one thread per client."""
 
-    def __init__(self, name, threshold=256, forwarding=False, port=0, *, session_seconds=60):
+    def __init__(self, name, threshold=256, forwarding=False, port=0, *, session_seconds=60, status_json=None):
         self.name, self.threshold, self.forwarding = name, threshold, forwarding
         self.session_seconds = session_seconds
+        self.status_json = status_json
         self.players, self.settings, self.forwarded, self.handshakes = [], [], [], []
         self.protocols, self.login_starts = [], []
         self.refuse = None
@@ -89,7 +90,8 @@ class Backend:
         body.read(2)
         if read_varint(body) == 1:
             peer.receive()
-            peer.send(0, string('{"description":"%s"}' % self.name))
+            status_json = self.status_json if self.status_json is not None else f'{{"description":"{self.name}"}}'
+            peer.send(0, string(status_json))
             peer.send(*peer.receive())
             return
         _, body = peer.receive()

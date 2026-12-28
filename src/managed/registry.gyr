@@ -59,16 +59,18 @@ pub fn write_registry(out: &mut [u8; >..], seed: bool) {
     bytes.set_u16be(out, offset, count as u16)
 }
 
+struct RegistryInfo { portable: bool, active_login: bool }
+
 // Syntax is checked by every replica. Only the recovering controller can
 // check the local topology. Placement is separately committed by Raft and
 // always wins over a stale row from the old host.
-fn decode_registry(data: &[u8], install: bool, peer: &[u8]) -> Result<bool, bytes.Error> {
+fn decode_registry(data: &[u8], install: bool, peer: &[u8], login: usize = config.NONE) -> Result<RegistryInfo, bytes.Error> {
     var r = bytes.reader(data)
     let revision = r.read_u64be()?
     let schedule_ = r.read_u8()?
     let count = r.read_u16be()? as usize
     if revision == 0 || revision == 0xffffffffffffffff || schedule_ > EVACUATING || count > MAX { return Err(bytes.Error.Tag) }
-    var portable = true
+    var info = RegistryInfo { portable: true, active_login: false }
     if install {
         SAVED = [UNSET; MAX]
         SCHEDULE = schedule_
@@ -85,11 +87,16 @@ fn decode_registry(data: &[u8], install: bool, peer: &[u8]) -> Result<bool, byte
         let disabled = flags & ROW_DISABLED != 0
         let removing = flags & ROW_REMOVING != 0
         let hosted = flags & ROW_HOSTED != 0
-        if hosted { portable = false }
+        if hosted { info.portable = false }
         if !valid_name(slot) || group.len() != 0 && !valid_name(group) || port == 0 || flags >= 64 ||
             !hosted && placement != 0 || removing && (active || !disabled) ||
             group.len() == 0 && (!active || id != 0 || flags & (ROW_PAUSED | ROW_DEV) != 0) ||
             group.len() != 0 && (active || removing) && id == 0 { return Err(bytes.Error.Tag) }
+        if login != config.NONE && config.equal(slot, &config.BACKENDS[login].name) {
+            info.active_login = active && !disabled && !removing && flags & ROW_PAUSED == 0 &&
+                id == SERIALS[login] && placement == PLACEMENT_REVISION[login] && hosted == distributed(login) &&
+                port == config.BACKENDS[login].addr.port && config.equal(group, &group_name(login))
+        }
         if !install && (peer.len() == 0 || !hosted || id == 0) { continue }
         let i = config.backend_slot(slot).unwrap_or(config.NONE)
         if i >= config.NBACKENDS || placement != PLACEMENT_REVISION[i] { continue }
@@ -111,10 +118,14 @@ fn decode_registry(data: &[u8], install: bool, peer: &[u8]) -> Result<bool, byte
         SAVED_PLACEMENT[i] = placement
     }
     if !r.is_done() { return Err(bytes.Error.Length) }
-    Ok(portable)
+    Ok(info)
 }
 
-pub fn inspect_registry(data: &[u8]) -> Result<bool, bytes.Error> { decode_registry(data, false, "") }
+pub fn inspect_registry(data: &[u8]) -> Result<bool, bytes.Error> { Ok(decode_registry(data, false, "")?.portable) }
+
+pub fn registered_login(i: usize, data: &[u8]) -> bool {
+    match decode_registry(data, false, "", i) { Ok(info) => info.active_login, Err(_) => false }
+}
 
 pub fn observe_registry(peer: &[u8], data: &[u8]) {
     let _ = decode_registry(data, false, peer)

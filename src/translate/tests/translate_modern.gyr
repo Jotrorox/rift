@@ -32,7 +32,7 @@ fn translation_all_vanilla_items() {
                 slots.extend(&[0, 0])
                 converted.push(1)
                 wire.put_varint(&mut converted, item_or_fallback(source, target, i))
-                converted.extend(&[0, 0])
+                expected_label(&mut converted, source, target, i)
             }
             slots.push(0)
             converted.push(0)

@@ -9,9 +9,13 @@ use serde::Deserialize;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Welcome {
+struct Settings {
     blocked_name: Option<String>,
-    #[serde(skip)]
+}
+
+#[derive(Default)]
+struct Welcome {
+    settings: Settings,
     opened: u64,
 }
 
@@ -59,7 +63,7 @@ impl Welcome {
 
 impl Plugin for Welcome {
     fn init(&mut self, config: &str) -> Result<Registration, String> {
-        *self = rift_plugin::config(config)?;
+        self.reload(config)?;
         let command = CommandSpec::new("welcome")
             .alias("salute")
             .console()
@@ -69,8 +73,13 @@ impl Plugin for Welcome {
             .hooks([Hook::Login, Hook::Command]))
     }
 
+    fn reload(&mut self, config: &str) -> Result<(), String> {
+        self.settings = rift_plugin::config(config)?;
+        Ok(())
+    }
+
     fn login(&mut self, ctx: Context) -> Action {
-        if self.blocked_name.as_deref() == Some(&ctx.name) {
+        if self.settings.blocked_name.as_deref() == Some(&ctx.name) {
             return Action::deny("Login refused by Rust");
         }
         Action::Continue

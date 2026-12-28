@@ -398,23 +398,30 @@ available to an unscoped operator. Inspect `backups lobby` before issuing
 
 ## Edit or restore a configuration
 
-For changes made directly on the host, run `./rift admin reload`. If validation
-fails the running configuration remains active. Direct file edits bypass
-operator revision history. The dashboard and CLI editor retain prior sources.
+For changes made directly on the host, run `./rift admin reload`. With
+`admin` or `web` enabled, a standalone proxy records the startup source and
+each successfully loaded change, including file watches and signal reloads.
+A rejected edit leaves both the running source and its history unchanged.
 
-1. Run `./rift admin config`. Its `source` is the current file on disk and
+1. Run `./rift admin config`. Its `source` is the running Lua source and
    `revision` is the SHA-256 digest of those exact bytes. Save a working copy
    separately from the active file.
 2. Run `./rift admin config validate draft.lua`. This evaluates the candidate
    with the proxy's loader without publishing it.
 3. Run `./rift admin config save draft.lua CURRENT_REVISION` with the full
-   64-character digest from step 1. Rift checks the current file, archives it,
-   validates the draft and applies the replacement. If another edit has won
+   64-character digest from step 1. Rift checks the current file and validates
+   the draft before publishing it. If another edit has won
    the race, fetch the current source, merge your changes and validate again.
 4. To undo a change, select a revision from `./rift admin history`, read the
    latest digest using `./rift admin config`, and run
    `./rift admin config rollback ARCHIVED_REVISION CURRENT_REVISION`.
    A restore goes through the same checks as a save.
+
+When the main file differs from the running source, `config` also returns
+`disk_revision`. Inspect the file and keep any edits you need. To replace it
+deliberately, use that digest as `CURRENT_REVISION` for the save or restore.
+An older digest fails the version check. A null `disk_revision` means Rift
+could not read the file. Restore file access before saving.
 
 Local draft files must be regular UTF-8 files of at most 256 KiB. The proxy
 process needs write access beside the configuration file. A successful save
@@ -487,11 +494,13 @@ directory is `rift.lua.records/`. A running proxy holds an advisory lock
 on `running`. The `deployment` file records settings and endpoint digests
 and a summary of cluster health for [strict checks](install.md#check-a-deployment).
 These records are optional on a read-only host with both operator services
-disabled. The lock is released when the process exits.
+disabled. On writable hosts Rift also records file reloads while those
+services are off. The lock is released when the process exits.
 
 Enabling `admin` or `web` requires access to this directory. Keep its contents
-private and include them in your backup policy. It holds up to 16 distinct
-previous Lua sources named by digest. Rift checks the digest before displaying
+private and include them in your backup policy. It holds up to 64 distinct
+Lua sources named by digest, including the active standalone version.
+Rift checks the digest before displaying
 or restoring an archived source. The archive covers the main file only. Keep
 separate backups of plugins, permission data, managed servers and certificates.
 With [distributed configuration](cluster-configuration.md), `history` also

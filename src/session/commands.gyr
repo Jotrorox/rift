@@ -101,7 +101,17 @@ fn wait_line(p: &Player, c: &mut Link, name: &[u8]) -> Result<(), Fault> {
     tell(p, c, "", line.bytes())
 }
 
-enum Command { Pass, Handled, Reattach, Move(usize, u64) }
+enum Destination { Server(usize, u64, [u8; ..32]), Hubs }
+
+// The relay may have to flush a slow client before handing the move to
+// preflight. A reload in that gap can recycle an unoccupied static slot.
+fn addressed(to: usize, generation: u64) -> Destination {
+    var name: [u8; ..32] = []
+    if config.present(to) { name = config.BACKENDS[to].name }
+    Destination.Server(to, generation, name)
+}
+
+enum Command { Pass, Handled, Reattach, Move(Destination) }
 
 struct Recipient {
     slot: usize,
@@ -171,7 +181,7 @@ fn server_command(p: &Player, c: &mut Link, args: &[u8]) -> Result<Command, Faul
     } else if let Some(player) = name {
         if words.next().is_some() { tell(p, c, "", "Use /server <server> <player>.")? } else { send_player(p, c, server, player)? }
     } else if let Some(to) = target(server) {
-        return Ok(Command.Move(to, managed.requested_id(to, server)))
+        return Ok(Command.Move(addressed(to, managed.requested_id(to, server))))
     } else { servers(p, c)? }
     Ok(Command.Handled)
 }
@@ -216,10 +226,23 @@ async fn builtin(p: &Player, c: &mut Link, s: &[u8]) -> Result<Command, Fault> {
     if str.eq_ignore_case(name, "server") {
         return server_command(p, c, args)
     } else if str.eq_ignore_case(name, "hub") || str.eq_ignore_case(name, "lobby") {
-        var to = policy.hub()
-        if to == config.NONE { to = config.route(p.listener, &p.host).unwrap_or(config.NONE) }
-        if to == config.NONE { to = 0 }
-        return Ok(Command.Move(to, 0))
+        if policy.CURRENT.hubs.len() > 0 {
+            let current = players.SLOTS[p.slot].backend
+            for hub in &policy.CURRENT.hubs {
+                if hub == current || hub == managed.group_base(current) {
+                    tell(p, c, "", "You are already on a hub.")?
+                    return Ok(Command.Handled)
+                }
+            }
+            return Ok(Command.Move(Destination.Hubs))
+        }
+        var to = config.route(p.listener, &p.host).unwrap_or(config.NONE)
+        if to == config.NONE {
+            for i in 0..config.NBACKENDS {
+                if config.present(i) { to = i; break }
+            }
+        }
+        return Ok(Command.Move(addressed(to, 0)))
     } else if str.eq_ignore_case(name, "perms") {
         (await player_permission(p, c, args))?
     } else if str.eq_ignore_case(name, "queue") {
@@ -247,7 +270,7 @@ async fn handle(p: &Player, c: &mut Link, command: bool, signed: bool, line: &[u
         return Ok(Command.Handled)
     }
     if a.text.len() > 0 { tell(p, c, "", &a.text)? }
-    if a.backend != config.NONE { return Ok(Command.Move(a.backend, a.generation)) }
+    if a.backend != config.NONE { return Ok(Command.Move(addressed(a.backend, a.generation))) }
     Ok(if a.handled || a.text.len() > 0 { Command.Handled } else { Command.Pass })
 }
 
@@ -266,11 +289,11 @@ fn actions(p: &Player, c: &mut Link, b: &mut Link, t: &mut translate.Route) -> R
             }
             players.Action.Move(to, cause) => {
                 if data.len() > 0 && managed.destination(&data) != Some(to) { continue }
-                return Ok(Flow.Move(to, false, cause, managed.requested_id(to, &data)))
+                return Ok(Flow.Move(addressed(to, managed.requested_id(to, &data)), false, cause))
             }
             players.Action.CommandTransfer(to) => {
                 if data.len() > 0 && managed.destination(&data) != Some(to) { continue }
-                return Ok(Flow.Move(to, true, players.Cause.Command, managed.requested_id(to, &data)))
+                return Ok(Flow.Move(addressed(to, managed.requested_id(to, &data)), true, players.Cause.Command))
             }
             players.Action.ToClient => link.queue(c, &data)?,
             players.Action.ToBackend(at) => {

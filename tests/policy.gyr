@@ -8,14 +8,14 @@ use policy
 use session
 use translate
 
-fn parse(source: &[u8]) -> bool {
+fn parse(source: &[u8], groups: &[usize] = &[]) -> bool {
     var m = lua.create()
     var out: [u8; >..] = []
     lua.init(&mut m, &lua.DEFAULT_LIMITS).unwrap()
     let result = lua.exec_values(&mut m, source, &mut out).unwrap()
     match result { lua.Step.Done(_) => {}, _ => assert(false) }
     let root = lua.result_value(&mut m, 0).unwrap()
-    let valid = policy.configure(&mut m, root).unwrap() && permissions.configure(&mut m, root).unwrap_or(false)
+    let valid = policy.configure(&mut m, root, groups).unwrap() && permissions.configure(&mut m, root).unwrap_or(false)
     if valid { policy.commit(); permissions.commit() }
     lua.close(&mut m, &mut out).unwrap()
     valid
@@ -55,6 +55,28 @@ fn validated_policy_keeps_order_and_rejects_bad_reload() {
     assert(!parse("return {health_check={healthy_threshold=false}}"))
     assert(policy.maximum() == 44 && policy.capacity(1) == 1)
     assert(!permissions.allowed("Eve", "three", ""))
+}
+
+#[test]
+fn group_fallbacks_follow_member_preferences_without_duplicates() {
+    config.NBACKENDS = 5
+    config.BACKENDS[0].name = []
+    config.BACKENDS[0].name.extend("games")
+    config.BACKENDS[1].name = []
+    config.BACKENDS[1].name.extend("games-2")
+    config.BACKENDS[2].name = []
+    config.BACKENDS[2].name.extend("lounge")
+    config.BACKENDS[3].name = []
+    config.BACKENDS[3].name.extend("lobby")
+    config.BACKENDS[4].name = []
+    config.BACKENDS[4].name.extend("hub")
+    assert(parse("return {network={hub='hub'}, fallbacks={games={'games-2','lobby','lounge'}, ['games-2']={'lounge'}}}", &[2]))
+    let route = policy.order(1, policy.Selection.Route)
+    assert(route.len() == 3 && route[0] == 1 && route[1] == 2 && route[2] == 3)
+    let recovery = policy.order(1, policy.Selection.Recovery)
+    assert(recovery.len() == 3 && recovery[0] == 4 && recovery[1] == 2 && recovery[2] == 3)
+    let hook = policy.order(1, policy.Selection.Hook)
+    assert(hook.len() == 1 && hook[0] == 1)
 }
 
 #[test]

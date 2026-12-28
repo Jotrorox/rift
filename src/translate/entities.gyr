@@ -26,7 +26,7 @@ fn set_class(t: &mut State, i: usize, class: u8) {
 }
 
 fn track(t: &mut State, entity: i32, class: u8) -> bool {
-    if t.tracked.len() >= 512 { return false }
+    if t.tracked.len() >= 512 { return track_extra(t, entity, class) != 0 }
     set_class(t, t.tracked.len(), class)
     t.tracked.push(entity)
     true
@@ -34,7 +34,7 @@ fn track(t: &mut State, entity: i32, class: u8) -> bool {
 
 fn untrack(t: &mut State, entity: i32) {
     let i = id_index(&t.tracked, entity)
-    if i == t.tracked.len() { return }
+    if i == t.tracked.len() { untrack_extra(t, entity); return }
     let last = t.tracked.len() - 1
     let class = class_at(t, last)
     t.tracked[i] = t.tracked[last]
@@ -44,7 +44,9 @@ fn untrack(t: &mut State, entity: i32) {
 
 fn metadata_class(t: &State, entity: i32) -> u8 {
     let i = id_index(&t.tracked, entity)
-    if i == t.tracked.len() { 0 } else { class_at(t, i) }
+    if i != t.tracked.len() { return class_at(t, i) }
+    let pos = find_extra(t, entity)
+    if pos == 0 { 0 } else { extra_class(pos) }
 }
 
 fn spawn_entity(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {

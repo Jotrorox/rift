@@ -2,6 +2,7 @@ use admin
 use cluster
 use config
 use control
+use database
 use fmt
 use logger
 use exec.event
@@ -43,6 +44,11 @@ async fn accept(var l: socket.TcpListener, which: usize, http: bool) {
             Some(Ok(s)) => {
                 stats.CONNECTIONS += 1
                 let id = cluster.connection_id(stats.CONNECTIONS)
+                if database.recovering() {
+                    stats.REJECTED += 1
+                    s.close()
+                    continue
+                }
                 if stats.ACTIVE >= policy.CURRENT.max_connections as u64 || control.DRAINING {
                     busy(&s, which, id)
                     s.close()

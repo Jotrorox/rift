@@ -36,8 +36,10 @@ Prepare a dedicated database and account. For PostgreSQL the default schema
 is `public`. If you choose a different schema, create it first and grant the
 account usage and table creation there. For MariaDB, grant access to the
 database in the connection URL or the one selected by `schema`. Rift creates
-`rift_state` on first start. The account needs to read and insert, update
-and delete rows in that table. MariaDB uses InnoDB.
+`rift_state` and `rift_session` on first start. The account needs to read,
+insert, update and delete state rows, and read, insert and update the
+single session row. Grant table creation rights when upgrading an existing
+installation. Both MariaDB tables must use InnoDB.
 
 Pass the URL through a secret environment variable in your service manager.
 Use percent encoding for reserved characters in credentials. Example URL
@@ -97,7 +99,8 @@ An unreadable or incompatible record prevents startup.
   group members, instance identifiers, group modes, disabled members,
   node schedules and pending removals.
   Omit `managed_state` when using a database.
-* By default [permissions](permissions.md) use the instance database.
+* By default [permissions](permissions.md) use the instance database,
+  including the permission audit archive and last-seen name bindings.
   Set `database.permissions = false` to use `permissions.file` or
   `cluster.permissions` instead.
 * The [player directory](#player-directory) retains account names, addresses
@@ -118,8 +121,13 @@ Rift stores versioned rows in `rift_state(slot, format, payload)`. Slots
 Slots 4 through 4,194,307 hold checksummed player records in format 2,
 with 32-bit slot indices. Older player records are incompatible. Deploy
 the proxy and database worker together and start with a new database.
-Each login, switch, departure or
-language edit updates only the affected account. Startup and database copies
+Permission audit pages use format 3 starting at slot 4,194,308. The
+permission snapshot records how many archive bytes are committed. A
+partially written suffix stays invisible after an interrupted edit.
+Database copies preserve the archive with its snapshot.
+
+Each login, switch, departure or language edit updates only the affected
+directory account. Startup and database copies
 read up to 4,096 player records per query and verify each page against the
 next expected slot. Each of the three other snapshots fits in 20 MiB.
 Size server packet limits for your largest encoded snapshot, including
@@ -177,14 +185,32 @@ uses a database and schema scoped advisory lock. MariaDB uses a named lock
 for the selected database. For SQLite, controllers on the same host use the
 adjacent lock file.
 
-Rift checks the session once a second. If a database operation fails or
-the worker dies, the controller shuts down and returns a failure status.
-Restart it to establish a new session and reload durable state. Clean
-shutdown releases the lock after managed workers finish. After a network
-failure, takeover also depends on when the database server detects the
-lost connection. Configure server keepalives and route traffic only to a
-ready controller. A database lock protects Rift writes. Arrange separate
-fencing for shared game files and any external systems.
+Rift checks the session once a second. If a PostgreSQL or MariaDB connection
+drops, Rift reconnects with the original credentials and TLS settings. During
+an outage it pauses new game connections, rejects database changes and
+continues checking for recovery. The operator status reports
+`"admission":"database"`. A waiting standby also reconnects if its session
+drops. In a persistent cluster, the SQL mirrors of the directory, Lua store
+and committed server placements catch up from Raft state after recovery.
+Clean shutdown releases the lock after managed workers finish.
+
+The original controller resumes only after taking the lock again and
+matching the token stored in `rift_session`. Every new owner replaces that
+token. If the previous session still holds the lock, Rift waits for the
+server to release it. If another controller took over, even briefly, the old
+controller exits with a failure status. Upgrade all controllers together.
+Use a single writable primary with durable commits. Route traffic only to
+a ready controller and configure server keepalives so stale sessions release
+their locks promptly. Protect shared game files and external systems
+separately.
+
+Each live SQL write changes the token in the same transaction as the data.
+If the reply to `COMMIT` is lost, Rift reads the token under the lock to
+determine whether the write committed. It retries only after confirming
+that the transaction did not commit. An unresolved commit, a lost lock,
+an incompatible database, a failed SQL statement or a dead worker still
+stops the controller. Check durable state before resubmitting an uncertain
+change. SQLite failures retain the same stop-on-error behavior.
 
 ## Copy between backends
 
@@ -202,8 +228,10 @@ Both sides require exclusive ownership. Rift validates the source against
 the configuration before opening the destination. An empty source is
 refused. The destination must be empty unless you supply `--replace`.
 Replacement deletes and rewrites the destination rows in one transaction
-and preserves IDs and revisions. A failed transfer rolls back that
-transaction. The command can create an empty destination file or table.
+and preserves IDs and revisions. Session tokens stay local to each server.
+A connection loss aborts the copy without replaying it. If the connection
+drops during `COMMIT`, verify the destination before retrying. The command
+can create an empty destination file or table.
 
 To move between PostgreSQL and MariaDB, export with the old configuration
 and import with the new one. Use the same registration definitions and

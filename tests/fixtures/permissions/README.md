@@ -69,6 +69,11 @@ with source `import` and compare with `expect` in order. With
 `server=<name>` pair naming one of them becomes `group=<name>`, the reserved
 context Rift fills with a player's service group.
 
+The mixed export in `tests/fixtures/luckperms-export.json` exercises whole-file
+imports in `tests/permissions_gyr.py`. It includes a regex grant, an invalid UUID
+and an expired reward. Valid rules must survive all three skips in one
+revision. A replacement containing only an unsupported regex still fails.
+
 ## `wire` protocol messages
 
 The Rust and Java SDK tests use these cases for permission protocol codecs.

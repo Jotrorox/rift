@@ -8,6 +8,7 @@ use fmt
 use os.clock
 use os.file
 use os.sys
+use raft.disk
 use str.utf8
 
 const CACHE_MAGIC: &[u8] = "RIFTDEP3"
@@ -234,7 +235,7 @@ pub fn using_deployment() -> bool { STARTUP.source.len() != 0 }
 pub fn startup_source(out: &mut [u8; >..]) { out.extend(&STARTUP.source) }
 
 fn save_edit(name: &[u8]) -> bool {
-    var f = match file.open_with(name, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, 0x180) {
+    var f = match file.open_with(name, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | disk.CREATE_FLAGS, 0x180) {
         Ok(f) => f,
         Err(_) => return bad("cannot create .hand-edited, move any previous backup to a safe place first"),
     }

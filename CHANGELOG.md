@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Disposable game groups reclaim failed slots after exhausting their
+  retries. Login and `/hub` try eligible members and configured fallbacks
+  when a destination is unavailable. Explicit login refusals still apply.
+- Translation preserves the original item and its custom data when a
+  client returns a matching substitute from the same slot. Cross-version
+  sessions can track more than 512 entities.
+- The [permission audit](docs/permissions.md) retains older revisions and
+  full batch operations. Offline names stay associated with their UUIDs
+  after restart. LuckPerms imports handle more export formats and report
+  skipped entries.
+- [Raft](docs/clustering.md) supports durable storage on Windows x86-64.
+  Existing groups can change player limits and peer timeouts in place.
+  An alternate broker can keep [managed game logins](docs/bus-logins.md)
+  working while a kept game's owner is offline.
+- Unmanaged backends can be removed on reload while existing players stay
+  connected. Successful file reloads appear in the rollback history.
+- Rebuild hot-reloadable plugins with [Rust](docs/plugins-rust.md)
+  `Plugin::reload` or [Go](docs/plugins-go.md) `rift.OnReload`. The SDKs
+  reject changed settings when a handler is missing.
+- After a PostgreSQL or MariaDB outage, the controller resumes once it
+  verifies database ownership and the outcome of any pending write.
+  Upgrade the [database worker](docs/database.md) with the controller.
 - On Linux and macOS, `SIGHUP` reloads the configuration. Manual maintenance
   and drain settings survive a reload. A configured permission can admit
   staff during maintenance. Use `rift check --strict` to validate host state

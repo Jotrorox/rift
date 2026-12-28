@@ -94,7 +94,7 @@ pub fn pending_projection() -> usize {
 }
 
 pub fn project() {
-    if pending_projection() == 0 { return }
+    if pending_projection() == 0 || database.recovering() { return }
     let end = (MIRROR + database.IMPORT_ROWS).min(THROUGH)
     var data: [u8; >..] = []
     var encoded: [u8; 344] = [0; 344]

@@ -48,7 +48,7 @@ def run(binary, guest):
             check(binary, path, source.replace(f'"{grant}",', ""), "linking failed")
         check(binary, path, source.replace('"Blocked"', "5"), "invalid type")
         check(binary, path, source)
-        path.write_text(source.replace("return {", """
+        live = source.replace("return {", """
             return {
                 translation = {detect = false}, server_list = false,
                 permissions = {
@@ -59,7 +59,8 @@ def run(binary, guest):
                     listen = "127.0.0.1:0", token_env = "RIFT_ADMIN_TOKEN",
                     permissions = {"read", "plugins", "execute"},
                 },
-        """, 1))
+        """, 1)
+        path.write_text(live)
         with running(binary, path) as (port, wait):
             admin = ready_operator(wait)
 
@@ -103,6 +104,20 @@ def run(binary, guest):
                 check_record(uuid, "online", "en")
                 menu(player)
                 assert console() == "Menus opened: 1"
+                path.write_text(live.replace('"Blocked"', "5"))
+                wait("invalid type")
+                with closing(Player(port, "Blocked", 774)) as refused:
+                    assert b"Login refused by Rust" in refused.kicked, refused.kicked
+                path.write_text(live.replace('"Blocked"', '"Steve"'))
+                wait("reloaded configuration, revision 2")
+                with closing(Player(port, "Steve", 774)) as refused:
+                    assert b"Login refused by Rust" in refused.kicked, refused.kicked
+                with Viewer(port, 774, name="Blocked") as accepted:
+                    accepted.command("welcome")
+                    assert plain(accepted.message()) == "Willkommen, Blocked!"
+                assert console() == "Menus opened: 1"
+                state = operator(admin, "/api/plugins")["components"][0]
+                assert state["restarts"] == 0, state
                 assert operator(admin, "/api/command", "plugins restart welcome")["ok"]
                 assert console() == "Menus opened: 0"
                 menu(player)
@@ -116,7 +131,7 @@ def run(binary, guest):
                 assert plain(player.message()) == "Willkommen, Alex!"
             check_record(uuid, "offline", "auto")
             assert not backend.forwarded and not backend.errors, (backend.forwarded, backend.errors)
-    print("ok: Rust login, localization, history, groups, version, markup, menu and restart")
+    print("ok: Rust login, localization, history, groups, version, markup, menu, hot reload and restart")
 
 
 if __name__ == "__main__":

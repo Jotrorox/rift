@@ -105,7 +105,7 @@ pub fn render_for(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) {
     bus.metrics(out)
     cluster.metrics(out)
     for i in 0..config.NBACKENDS {
-        if !visible[i] { continue }
+        if !config.present(i) || !visible[i] { continue }
         // A shared queue keeps its group name even when its first slot is empty.
         if managed.group_base(i) == i { backend(out, "rift_backend_waiting", &config.BACKENDS[i].name, queue.waiting(i) as u64) }
         if !managed.registered(i) { continue }

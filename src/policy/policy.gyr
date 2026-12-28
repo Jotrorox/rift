@@ -107,7 +107,6 @@ pub fn clients(backend: usize) -> u64 {
     if CURRENT.translation && backend < config.NBACKENDS { CURRENT.clients[backend] } else { 0 }
 }
 pub fn bungee() -> bool { CURRENT.bungeecord }
-pub fn hub() -> usize { if CURRENT.hubs.len() > 0 { CURRENT.hubs[0] } else { config.NONE } }
 pub fn capacity(backend: usize) -> usize {
     if backend < config.NBACKENDS { CURRENT.capacity[backend] } else { 0 }
 }
@@ -124,7 +123,7 @@ pub fn trusted(ip: socket.IpAddr) -> bool {
 }
 
 fn add(out: &mut [usize; ..config.MAX_BACKENDS], target: usize) {
-    if target >= config.NBACKENDS { return }
+    if !config.present(target) { return }
     for i in 0..out.len() { if out[i] == target { return } }
     out.push(target)
 }

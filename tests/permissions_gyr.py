@@ -204,6 +204,158 @@ def import_cases(binary):
     return count
 
 
+def upload(console, document, *, replace=False, status=200, declared=None):
+    endpoint = "/api/perms/import" + ("?replace=true" if replace else "")
+    headers = {"Authorization": f"Bearer {console.token}", "Content-Type": "application/octet-stream"}
+    if declared is not None:
+        headers["Content-Length"] = str(declared)
+    if not isinstance(document, bytes):
+        document = json.dumps(document).encode()
+    conn = HTTPConnection("127.0.0.1", console.port, timeout=30)
+    try:
+        conn.request("POST", endpoint, document, headers)
+        response = conn.getresponse()
+        result = json.loads(response.read())
+        assert response.status == status, (response.status, result)
+        return result
+    finally:
+        conn.close()
+
+
+def mixed_import(binary):
+    raw = (FIXTURES.parent / "luckperms-export.json").read_bytes()
+    jeb = "853c80ef-3c37-49fd-aa49-938b674adae6"
+    with TemporaryDirectory() as root:
+        path = Path(root) / "rift.lua"
+        configure(path, {"file": "permissions.json"})
+        with proxy(binary, path) as console:
+            revision = console.request()["revision"]
+            result = upload(console, gzip.compress(raw))
+            assert result["revision"] == revision + 1 and result["ops"] > 0, result
+            assert (result["groups"], result["users"], result["tracks"]) == (4, 2, 1)
+            assert result["nodes"] == 27 and result["expired"] == 1
+            skipped = result["skipped"]
+            assert [(s["subject"], s["key"]) for s in skipped] == [
+                ("group:mod", r"R=essentials\.warp\..*"),
+                ("user:not-a-uuid", ""),
+                ("user:" + jeb, "old.reward"),
+            ], skipped
+            for entry, reason in zip(skipped, ["regex", "invalid UUID", "expiry"]):
+                assert reason in entry["reason"], entry
+            for query, answer in [
+                ("Notch anything.at.all", "true"), ("Notch essentials.ban", "false"),
+                ("jeb_ essentials.fly", "undefined"), ("jeb_ essentials.fly server=survival", "true"),
+                ("jeb_ kit.vip server=creative", "true"), ("jeb_ essentials.sethome", "true"),
+                (f"{jeb} worldedit.wand world=creative_world", "true"), ("jeb_ old.reward", "undefined"),
+            ]:
+                assert console.run("check " + query).endswith(" = " + answer), query
+            again = upload(console, raw)
+            assert again["revision"] == result["revision"] and again["ops"] == 0
+            assert again["skipped"] == skipped
+            path.with_name("mixed.json").write_bytes(raw)
+            summary = console.run("import mixed.json")
+            for fragment in ("Skipped 3", "regex", "invalid UUID", "old.reward"):
+                assert fragment in summary, summary
+            assert console.request()["revision"] == result["revision"]
+
+            # A skip is never an excuse to drop a live denial, malformed
+            # document or incomplete expansion during replacement.
+            before = console.request()
+            for invalid in [
+                {"key": "r=deny.*", "value": False},
+                {"type": "regex_permission", "key": "blocked", "value": False},
+                {"type": "regex_permission", "key": "r=test", "value": "false"},
+                {"type": "regex_permission", "value": True},
+                {"key": "valid", "context": {"world": []}},
+                {"key": "valid", "context": {"region": list(map(str, range(257)))}},
+                {"key": "prefix.1.bad", "value": False},
+                {"key": "unclosed.{a,b"},
+            ]:
+                doc = {"groups": {"new": {"nodes": [{"key": "*"}, invalid]}}}
+                upload(console, doc, replace=True, status=400)
+            for invalid in [
+                b'{"groups":{"default":{"nodes":[{"key":"*","value":true,"value":false}]}}}',
+                {"users": {"invalid": {"nodes": "wrong"}}},
+                {"groups": {"empty": {"nodes": [{"key": "R=only"}]}}},
+                gzip.compress(raw)[:-4],
+            ]:
+                upload(console, invalid, replace=True, status=400)
+            assert console.request() == before
+
+            # The command and HTTP paths must make the same atomic edit.
+            console.run(f"user {jeb} permission set keep.runtime")
+            replacement = {"groups": {"bad name": {}, "default": {"nodes": [
+                {"key": "new.valid", "expiry": None}, {"key": "r=old.*"},
+                {"type": "regex_permission", "key": "typed"}, {"key": "old.zero", "expiry": 0},
+            ]}}, "users": {jeb: {"nodes": [{"key": "weight.1"}]}}, "tracks": {"bad name": {"groups": []}}}
+            result = upload(console, replacement, replace=True)
+            assert len(result["skipped"]) == 6 and result["expired"] == 1, result
+            assert console.run("check jeb_ old.zero").endswith(" = undefined")
+            assert console.run("check jeb_ keep.runtime").endswith(" = true")
+            assert console.run("check jeb_ essentials.nick").endswith(" = undefined")
+            assert console.run("check jeb_ new.valid").endswith(" = true")
+            summary = console.run("import mixed.json --replace")
+            assert "Skipped 3" in summary and "invalid UUID" in summary, summary
+        with proxy(binary, path) as console:
+            assert console.run("check jeb_ keep.runtime").endswith(" = true")
+            assert console.run("check jeb_ essentials.nick").endswith(" = true")
+            assert console.run("check jeb_ new.valid").endswith(" = undefined")
+
+
+def import_sizes(binary):
+    mib = 1024 * 1024
+    document = b'{"groups":{"default":{"nodes":[{"key":"bound.test"}]}}}'
+    with TemporaryDirectory() as root:
+        path = Path(root) / "rift.lua"
+        configure(path, {})
+        with proxy(binary, path) as console:
+            result = upload(console, document.ljust(32 * mib))
+            assert result["skipped"] == [] and result["nodes"] == 1
+            before = console.request()
+            upload(console, b"", declared=32 * mib + 1, status=413)
+            # Concatenated gzip members must share a single decompressed
+            # budget. Reuse padding to avoid allocating 256 MiB in Python.
+            padding = gzip.compress(b" " * mib)
+            packed = padding * 255 + gzip.compress(document.ljust(mib))
+            assert upload(console, packed)["ops"] == 0
+            upload(console, packed + gzip.compress(b" "), replace=True, status=413)
+            path.with_name("large.json").write_bytes(document.ljust(33 * mib))
+            console.run("import large.json")
+            path.with_name("large.json.gz").write_bytes(padding * 32 + gzip.compress(document))
+            console.run("import large.json.gz")
+            assert console.request() == before
+
+
+def import_identities(binary):
+    # A LuckPerms user can have a login name without any direct nodes.
+    by_api = "12345678-4321-1234-3210-abcdefabcdef"
+    by_file = "12345678-4321-1234-3210-000000000001"
+    with TemporaryDirectory() as root:
+        path = Path(root) / "rift.lua"
+        configure(path, {"file": "permissions.json"})
+        incoming = {"users": {by_api: {"username": "Alex", "nodes": []}}}
+        other = {"users": {by_file: {"username": "Blair"}}}
+        path.with_name("aliases.json").write_text(json.dumps(other))
+        with proxy(binary, path) as console:
+            revision = console.request()["revision"]
+            result = upload(console, incoming)
+            assert result["revision"] == revision and result["ops"] == 0
+            assert upload(console, incoming)["revision"] == revision
+            console.run("import aliases.json")
+            assert "No changes." in console.run("import aliases.json")
+            assert console.request()["revision"] == revision
+            # A stale file must also roll back a name-only import.
+            before = console.request()
+            store = path.with_name("permissions.json")
+            store.write_bytes(store.read_bytes() + b"\n")
+            upload(console, {"users": {"a" * 32: {"username": "Ignored"}}}, status=409)
+            assert console.request() == before
+        with proxy(binary, path) as console:
+            for name, uid in [("Alex", by_api), ("Blair", by_file)]:
+                console.run(f"user {name} permission set grant.{name}")
+                assert console.run(f"check {uid} grant.{name}").endswith(" = true")
+
+
 def lifecycle(binary):
     with TemporaryDirectory() as root:
         path = Path(root) / "rift.lua"
@@ -291,7 +443,8 @@ def writers(binary):
                 assert "Updated permissions" in job.result()
             reload.result()
             now = stale.request()
-            assert now["revision"] == before + 33, now["revision"]
+            # Reloading the identical policy has no permission revision.
+            assert now["revision"] == before + 32, now["revision"]
             nodes = now["users"]["Bob"]["nodes"]
             assert {n["key"] for n in nodes} == {"second"} | {f"kit.{i}" for i in range(32)}
             metrics = stale.metrics()
@@ -419,6 +572,10 @@ def main():
     imports = import_cases(binary)
     assert imports
     print(f"Passed {imports} LuckPerms fixtures and gzip export.")
+    mixed_import(binary)
+    import_sizes(binary)
+    import_identities(binary)
+    print("Passed mixed LuckPerms imports, atomic replacements, upload limits and name bindings.")
     lifecycle(binary)
     print("Passed permission commands, reload, restart, audit and I/O rollback.")
     writers(binary)

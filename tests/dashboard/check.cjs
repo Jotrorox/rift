@@ -396,6 +396,24 @@ async function consoleTest(w, $) {
   console.log("PASS sign-out clears the workspace and role changes rebuild navigation");
 }
 
+async function fileReloadTest(w, $) {
+  const {click, find} = workbench(w, $);
+  $("#token").value = config.operator;
+  await $("#login").onsubmit({preventDefault() {}});
+  $('nav a[href="#config"]').click();
+  await until(() => $("#view textarea") && !$("#refresh").disabled, "configuration after file reload");
+  assert.equal($("#view textarea").value, config.active);
+  assert.match($("#view .warning").textContent, /file on disk differs/);
+  assert.ok(!find("Save and reload").disabled);
+  await click("View");
+  assert.equal($("#view pre").textContent, config.previous);
+  await click("Restore", true);
+  assert.equal($("#view textarea").value, config.previous);
+  assert.equal($("#view .warning"), null);
+  assert.ok(find("Save and reload").disabled);
+  console.log("PASS file reload history, rejected host edit warning and restoration");
+}
+
 async function connectedTest(w, $) {
   const buttons = label => [...w.document.querySelectorAll("#view button")].filter(b => b.textContent === label);
   const view = () => $("#view").textContent;
@@ -727,6 +745,8 @@ async function statusTest(w, $) {
     if (process.env.RIFT_TEST_CHROMIUM) await layoutTest(process.env.RIFT_TEST_CHROMIUM);
     await visit(config.web, "/app.js", consoleTest);
     await visit(config.status, "/status.js", statusTest);
+  } else if (config.suite === "fileReload") {
+    await visit(config.web, "/app.js", fileReloadTest);
   } else if (config.suite === "parity") {
     await visit(config.web, "/app.js", parityTest);
     await visit(config.status, "/status.js", brandedStatus);

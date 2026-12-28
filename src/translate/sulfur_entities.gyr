@@ -43,7 +43,7 @@ fn sulfur_input(t: &mut State, source: i32, to: i32, sent: i32, body: &mut [u8],
         let start = r.at
         if vint(&mut r) == ZERO_ENTITY { replace_id(&mut r, start, 0) }
         r.at = r.end
-    } else { server_packet(&mut r, id - 1) }
+    } else { server_packet(t, &mut r, id - 1) }
     if !done(&r) { return Err(Fault.Invalid) }
     flush_to(&mut r, r.at)
     Ok(())

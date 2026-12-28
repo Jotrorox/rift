@@ -10,6 +10,7 @@ use logger
 use math.crc32c
 use os.file
 use os.sys
+use raft.disk
 use str
 
 const AUDIT_PAGE: u64 = 256
@@ -77,8 +78,10 @@ fn append_audit(line: &[u8]) -> bool {
     for i, b in line { row[i + 10] = b }
     let check = crc32c.of(&row[0..AUDIT_FRAME - 4])
     bytes.set_u32be(&mut row, AUDIT_FRAME - 4, check)
-    let create = if exists { 0 } else { sys.O_CREAT | sys.O_EXCL }
-    var f = match file.open_with(&path, sys.O_WRONLY | sys.O_APPEND | create, 0x180) {
+    let create = if exists { 0 } else { sys.O_CREAT | sys.O_EXCL | disk.CREATE_FLAGS }
+    // This member holds the store lock. Use a full write handle so
+    // Windows can extend and flush the page, then seek to the checked end.
+    var f = match file.open_with(&path, sys.O_WRONLY | create, 0x180) {
         Ok(v) => v,
         Err(_) => return false,
     }
@@ -86,7 +89,8 @@ fn append_audit(line: &[u8]) -> bool {
     // An installed snapshot may cover an acknowledged prefix of this page.
     let ready = size == offset || size < offset && AUDITED[local_allocation()] == AUDIT_TAIL &&
         file.truncate(&mut f, offset).is_ok()
-    let written = ready && file.write(&mut f, &row).is_ok() && file.sync_data(&f).is_ok()
+    let written = ready && file.seek(&mut f, file.Seek.End(0)).ok() == Some(offset) &&
+        file.write(&mut f, &row).is_ok() && file.sync_data(&f).is_ok()
     file.close(f).is_ok() && written && (exists || sync_directory(&LIVE.store))
 }
 

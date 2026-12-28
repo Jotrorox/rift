@@ -112,6 +112,7 @@ fn spring_patch(r: &mut Reader, patch: bool, creative: bool, depth: usize) {
         let first = r.at
         let raw = vint(r)
         let mapped = spring_key(r, raw)
+        if depth == 0 { standin_component(r, raw, true) }
         if r.bad { return }
         let up = r.source == 769
         let end = r.end
@@ -164,6 +165,7 @@ fn spring_patch(r: &mut Reader, patch: bool, creative: bool, depth: usize) {
         let raw = vint(r)
         let mapped = spring_key(r, raw)
         if r.bad { return }
+        if depth == 0 { standin_component(r, raw, false) }
         if mapped >= 0 {
             replace_id(r, pos, mapped)
             dels += 1

@@ -80,7 +80,7 @@ fn caves_dimension_up(t: &mut State, r: &mut Reader, join: bool, dest: i32) -> R
     r.out.push(if str.eq_ignore_case(level, "debug_all_block_states") { 1 } else { 0 })
     r.out.push(if str.eq_ignore_case(level, "flat") { 1 } else { 0 })
     if !join { r.out.push(1) }
-    t.tracked.clear()
+    clear_tracking(t)
     t.slots[4] = 0
     Ok(())
 }
@@ -150,6 +150,6 @@ fn caves_dimension_down(t: &mut State, r: &mut Reader, join: bool, dest: i32, cu
     t.slots[2] = world.len() as i32
     t.slots[4] = 0
     t.sneaking = false
-    t.tracked.clear()
+    clear_tracking(t)
     Ok(())
 }

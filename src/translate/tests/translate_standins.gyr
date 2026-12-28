@@ -1,0 +1,314 @@
+use presentation.catalog
+use str
+use translate
+use wire
+
+fn expected_label(out: &mut [u8; >..], source: i32, target: i32, id: i32) {
+    if catalog.remap_item(source, target, id).is_some() {
+        if target >= 766 { out.push(0) }
+        out.push(0)
+        return
+    }
+    var name: [u8; >..] = []
+    var words = str.split(catalog.item_name(source, id).unwrap(), b'_')
+    while let Some(word) = words.next() {
+        if name.len() != 0 { name.push(b' ') }
+        name.push(word[0] - 32)
+        name.extend(&word[1..word.len()])
+    }
+    if target >= 766 {
+        out.extend(&[1, 0, if target >= 774 { 9 } else { 6 }, 8])
+        nbt_s(out, &name)
+        return
+    }
+    out.extend(&[10, 0, 0, 10])
+    nbt_s(out, "display")
+    out.push(8)
+    nbt_s(out, "Name")
+    if target == 340 { nbt_s(out, &name) } else {
+        var json: [u8; >..] = []
+        json.extend("{\"text\":\"")
+        json.extend(&name)
+        json.extend("\",\"italic\":false}")
+        nbt_s(out, &json)
+    }
+    out.extend(&[0, 0])
+}
+
+#[test]
+fn translation_legacy_slot_standins() {
+    let before = translate.retained_bytes()
+    var t = translate.new(340, 393)
+    let original: &[u8] = &[23, 0, 0, 36, 3, 13, 1, 0]
+    var visible: [u8; >..] = [22, 0, 0, 36, 1, 11, 1, 0, 0]
+    expected_label(&mut visible, 393, 340, 781)
+    var creative: [u8; >..] = [27, 0, 36]
+    creative.extend(&visible[4..visible.len()])
+    var click: [u8; >..] = [7, 0, 0, 36, 0, 0, 1, 0]
+    click.extend(&visible[4..visible.len()])
+    check_translation(&mut t, true, original, &visible)
+    check_translation(&mut t, false, &click, &[8, 0, 0, 36, 0, 0, 1, 0, 3, 13, 1, 0])
+    check_translation(&mut t, true, original, &visible)
+    check_translation(&mut t, false, &creative, &[36, 0, 36, 3, 13, 1, 0])
+    assert(translate.retained_bytes() == before)
+    // An unsolicited label, changed count or different slot is just a
+    // named iron sword. Closing or overwriting a slot consumes its record.
+    for i in 0..6 {
+        if i > 0 { check_translation(&mut t, true, original, &visible) }
+        if i == 1 { creative[5] = 2 }
+        if i == 2 { creative[2] = 37 }
+        if i == 3 { creative[creative.len() - 3] = b's' }
+        if i == 4 { check_translation(&mut t, false, &[8, 0], &[9, 0]) }
+        if i == 5 { check_translation(&mut t, true, &[23, 0, 0, 36, 255, 255], &[22, 0, 0, 36, 255, 255]) }
+        var result: [u8; >..] = []
+        translate.rewrite(&mut t, &creative, false, translate.PLAY, &mut result).unwrap()
+        assert(result[3] == 1 && result[4] == 223)
+        creative[5] = 1
+        creative[2] = 36
+        creative[creative.len() - 3] = b't'
+    }
+    assert(translate.retained_bytes() == before)
+}
+
+fn modern_standin(client: i32, backend: i32, name: &[u8], substitute: &[u8]) {
+    let before = translate.retained_bytes()
+    var t = translate.new(client, backend)
+    let slot: u8 = if client == 766 { 21 } else { 20 }
+    let incoming: u8 = if client == 766 { 50 } else if client == 770 { 54 } else if client <= 774 { 55 } else { 56 }
+    let to: u8 = if backend == 767 { 50 } else if backend <= 774 { 55 } else if backend <= 776 { 56 } else { 57 }
+    let id = catalog.item_id(backend, name).unwrap()
+    var original: [u8; >..] = [slot, 0, 1, 0, 36, 1]
+    wire.put_varint(&mut original, id)
+    original.extend(&[0, 0])
+    var visible: [u8; >..] = [slot, 0, 1, 0, 36, 1]
+    wire.put_varint(&mut visible, catalog.item_id(client, substitute).unwrap())
+    let head = visible.len()
+    expected_label(&mut visible, backend, client, id)
+    check_translation(&mut t, true, &original, &visible)
+    assert(translate.retained_bytes() == before + 4096)
+    var creative: [u8; >..] = [incoming, 0, 36]
+    creative.extend(&visible[5..head + 3])
+    if client >= 770 { wire.put_varint(&mut creative, (visible.len() - head - 3) as i32) }
+    creative.extend(&visible[head + 3..visible.len()])
+    var expected: [u8; >..] = [to, 0, 36]
+    expected.extend(&original[5..original.len()])
+    check_translation(&mut t, false, &creative, &expected)
+    assert(translate.retained_bytes() == before)
+    var replay: [u8; >..] = []
+    translate.rewrite(&mut t, &creative, false, translate.PLAY, &mut replay).unwrap()
+    assert(!str.eq(&replay, &expected))
+}
+
+#[test]
+fn translation_modern_standin_names_and_creative_returns() {
+    modern_standin(766, 767, "music_disc_creator", "music_disc_pigstep")
+    modern_standin(770, 771, "red_harness", "saddle")
+    modern_standin(771, 772, "music_disc_lava_chicken", "music_disc_creator")
+    modern_standin(772, 773, "copper_sword", "stone_sword")
+    modern_standin(773, 774, "iron_spear", "iron_sword")
+    modern_standin(774, 775, "golden_dandelion", "dandelion")
+    modern_standin(775, 776, "sulfur", "sandstone")
+    modern_standin(776, 777, "straw_bed", "yellow_bed")
+}
+
+#[test]
+fn translation_standin_custom_components() {
+    var t = translate.new(770, 771)
+    let source: &[u8] = &[20, 0, 1, 0, 36, 1, 176, 6, 2, 1, 5, 8, 0, 3, 82, 101, 100, 3, 4, 1]
+    let visible: &[u8] = &[20, 0, 1, 0, 36, 1, 160, 6, 2, 1, 5, 8, 0, 3, 82, 101, 100, 3, 4, 1]
+    var creative: [u8; ..32] = [54, 0, 36, 1, 160, 6, 2, 1, 5, 6, 8, 0, 3, 82, 101, 100, 3, 1, 4, 1]
+    let restored: &[u8] = &[55, 0, 36, 1, 176, 6, 2, 1, 5, 6, 8, 0, 3, 82, 101, 100, 3, 1, 4, 1]
+    check_translation(&mut t, true, source, visible)
+    check_translation(&mut t, false, &creative, restored)
+    for i in 0..5 {
+        check_translation(&mut t, true, source, visible)
+        if i == 0 { creative[2] = 37 }
+        if i == 1 { creative[3] = 2 }
+        if i == 2 { creative[13] = 66 }
+        if i == 3 { creative[18] = 3 }
+        if i == 4 { check_translation(&mut t, false, &[17, 0], &[18, 0]) }
+        var result: [u8; >..] = []
+        translate.rewrite(&mut t, &creative, false, translate.PLAY, &mut result).unwrap()
+        assert(result[4] != 176)
+        creative[2] = 36
+        creative[3] = 1
+        creative[13] = 82
+        creative[18] = 4
+    }
+    check_translation(&mut t, true, source, visible)
+    creative[9] = 5
+    reject_translation(&mut t, false, &creative)
+}
+
+#[test]
+fn translation_standin_across_flattening() {
+    let before = translate.retained_bytes()
+    var route = translate.route(340)
+    assert(translate.target(&mut route, 735))
+    var visible: [u8; >..<] = []
+    translate.single(&mut route, &[22, 0, 0, 36, 1, 222, 4, 1, 0], true, translate.PLAY, &mut visible).unwrap()
+    assert(str.contains(&visible, "Netherite Sword"))
+    var creative: [u8; >..] = [27, 0, 36]
+    creative.extend(&visible[4..visible.len()])
+    var restored: [u8; >..<] = []
+    translate.single(&mut route, &creative, false, translate.PLAY, &mut restored).unwrap()
+    assert(str.eq(&restored, &[39, 0, 36, 1, 222, 4, 1, 0]))
+    translate.close(route)
+    assert(translate.retained_bytes() == before)
+}
+
+#[test]
+fn translation_standin_stack_limit() {
+    var t = translate.new(776, 777)
+    let bed: &[u8] = &[20, 0, 1, 0, 36, 64, 211, 9, 0, 0]
+    var visible: [u8; >..] = [20, 0, 1, 0, 36, 64, 223, 8, 2, 0, 1, 64, 9, 8]
+    nbt_s(&mut visible, "Straw Bed")
+    check_translation(&mut t, true, bed, &visible)
+    var creative: [u8; >..] = [56, 0, 36, 64, 223, 8, 2, 0, 1, 1, 64, 9, 12, 8]
+    nbt_s(&mut creative, "Straw Bed")
+    check_translation(&mut t, false, &creative, &[57, 0, 36, 64, 211, 9, 0, 0])
+    // Explicit max_stack_size and custom_name must each survive unchanged.
+    let limited: &[u8] = &[20, 0, 1, 0, 36, 4, 211, 9, 2, 0, 1, 8, 6, 8, 0, 1, 88]
+    let named: &[u8] = &[20, 0, 1, 0, 36, 4, 223, 8, 2, 0, 1, 8, 6, 8, 0, 1, 88]
+    check_translation(&mut t, true, limited, named)
+    check_translation(&mut t, false, &[56, 0, 36, 4, 223, 8, 2, 0, 1, 1, 8, 6, 4, 8, 0, 1, 88],
+        &[57, 0, 36, 4, 211, 9, 2, 0, 1, 1, 8, 6, 4, 8, 0, 1, 88])
+}
+
+#[test]
+fn translation_standin_full_inventory_and_click() {
+    var t = translate.new(766, 767)
+    let before = translate.retained_bytes()
+    let content: &[u8] = &[19, 3, 1, 1, 1, 148, 9, 0, 0, 0]
+    var visible: [u8; >..] = [19, 3, 1, 1, 1, 159, 9, 1, 0, 6, 8]
+    nbt_s(&mut visible, "Music Disc Creator")
+    visible.push(0)
+    check_translation(&mut t, true, content, &visible)
+    // The slot changes to empty and the player carries its previous stack.
+    var click: [u8; >..] = [14, 3, 1, 0, 0, 0, 0, 1, 0, 0, 0]
+    click.extend(&visible[4..visible.len() - 1])
+    check_translation(&mut t, false, &click, &[14, 3, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 148, 9, 0, 0])
+    assert(translate.retained_bytes() == before)
+    check_translation(&mut t, true, content, &visible)
+    check_translation(&mut t, true, &[19, 3, 2, 0, 0], &[19, 3, 2, 0, 0])
+    assert(translate.retained_bytes() == before)
+}
+
+#[test]
+fn translation_standin_bounded_storage() {
+    var t = translate.new(477, 578)
+    let before = translate.retained_bytes()
+    // Direct player slot 0 addresses hotbar slot 36 in the player menu.
+    let packet: &[u8] = &[23, 254, 0, 0, 1, 238, 6, 1, 0]
+    var visible: [u8; >..] = []
+    translate.rewrite(&mut t, packet, true, translate.PLAY, &mut visible).unwrap()
+    assert(str.contains(&visible, "Honeycomb"))
+    var creative: [u8; >..] = [38, 0, 36]
+    creative.extend(&visible[4..visible.len()])
+    check_translation(&mut t, false, &creative, &[38, 0, 36, 1, 238, 6, 1, 0])
+    assert(translate.retained_bytes() == before)
+    // Greater than one page of records evicts the oldest entry. The
+    // newest entry can still be recovered and a refresh frees the page.
+    var full: [u8; >..] = [21, 0, 0, 46]
+    var item: [u8; >..] = [1, 238, 6, 1, 10, 0, 0, 8, 0, 1, 88, 0, 96]
+    for _i in 0..96 { item.push(89) }
+    item.push(0)
+    for _i in 0..46 { full.extend(&item) }
+    var menu: [u8; >..] = []
+    translate.rewrite(&mut t, &full, true, translate.PLAY, &mut menu).unwrap()
+    assert(translate.retained_bytes() == before + 4096)
+    var returned: [u8; >..] = [38, 0, 1]
+    returned.extend(&menu[4..4 + (menu.len() - 4) / 46])
+    var evicted: [u8; >..] = []
+    translate.rewrite(&mut t, &returned, false, translate.PLAY, &mut evicted).unwrap()
+    assert(str.contains(&evicted, "Honeycomb"))
+    returned[2] = 45
+    var exact: [u8; >..] = [38, 0, 45]
+    exact.extend(&item)
+    check_translation(&mut t, false, &returned, &exact)
+    check_translation(&mut t, true, &[21, 0, 0, 0], &[20, 0, 0, 0])
+    assert(translate.retained_bytes() == before)
+    // A single oversized tag can be labelled without retaining its bytes.
+    var large: [u8; >..] = [23, 0, 0, 36, 1, 238, 6, 1, 10, 0, 0, 8, 0, 1, 88, 16, 0]
+    for _i in 0..4096 { large.push(89) }
+    large.push(0)
+    var labeled: [u8; >..] = []
+    translate.rewrite(&mut t, &large, true, translate.PLAY, &mut labeled).unwrap()
+    assert(str.contains(&labeled, "Honeycomb"))
+    assert(translate.retained_bytes() == before)
+}
+
+#[test]
+fn translation_standin_click_before_hashing() {
+    var t = translate.new(769, 770)
+    let before = translate.retained_bytes()
+    let egg: &[u8] = &[20, 0, 1, 0, 36, 1, 202, 7, 0, 0]
+    var visible: [u8; >..] = [21, 0, 1, 0, 36, 1, 192, 7, 1, 0, 6, 8]
+    nbt_s(&mut visible, "Blue Egg")
+    check_translation(&mut t, true, egg, &visible)
+    var click: [u8; >..] = [16, 0, 1, 0, 36, 0, 0, 1, 0, 36, 0]
+    click.extend(&visible[5..visible.len()])
+    let expected: &[u8] = &[16, 0, 1, 0, 36, 0, 0, 1, 0, 36, 0, 1, 202, 7, 1, 0, 0]
+    check_translation(&mut t, false, &click, expected)
+    assert(translate.retained_bytes() == before)
+    // The proxy-generated item_name must not become a prediction for the
+    // real item. A replay without an observation is an ordinary named egg.
+    check_translation(&mut t, false, &click,
+        &[16, 0, 1, 0, 36, 0, 0, 1, 0, 36, 0, 1, 201, 7, 1, 1, 6, 0, 0, 0, 0, 0])
+    // Predict the backend's original damage component and removed key.
+    let patched: &[u8] = &[20, 0, 1, 0, 36, 1, 202, 7, 1, 1, 3, 17, 1]
+    var named: [u8; >..] = []
+    translate.rewrite(&mut t, patched, true, translate.PLAY, &mut named).unwrap()
+    var next: [u8; >..] = [16, 0, 1, 0, 36, 0, 0, 1, 0, 36, 0]
+    next.extend(&named[5..named.len()])
+    check_translation(&mut t, false, &next,
+        &[16, 0, 1, 0, 36, 0, 0, 1, 0, 36, 0, 1, 202, 7, 1, 1, 3, 180, 52, 102, 33, 1, 1])
+    assert(translate.retained_bytes() == before)
+}
+
+#[test]
+fn translation_hashed_click_invalidation() {
+    var t = translate.new(770, 771)
+    let before = translate.retained_bytes()
+    let harness: &[u8] = &[20, 0, 1, 0, 36, 1, 176, 6, 0, 0]
+    var visible: [u8; >..] = []
+    translate.rewrite(&mut t, harness, true, translate.PLAY, &mut visible).unwrap()
+    let empty: &[u8] = &[16, 0, 1, 0, 37, 0, 0, 0, 0]
+    check_translation(&mut t, false, empty, &[17, 0, 1, 0, 37, 0, 0, 0, 0])
+    assert(translate.retained_bytes() == before + 4096)
+    // Include slot 36 among the changed slots of a click on slot 37.
+    check_translation(&mut t, false, &[16, 0, 1, 0, 37, 0, 0, 1, 0, 36, 0, 0],
+        &[17, 0, 1, 0, 37, 0, 0, 1, 0, 36, 0, 0])
+    assert(translate.retained_bytes() == before)
+    // A hotbar swap and drag can change slots beyond the clicked one.
+    for mode in 2..7 {
+        if mode == 3 || mode == 4 { continue }
+        check_translation(&mut t, true, harness, &visible)
+        check_translation(&mut t, false, &[16, 0, 1, 0, 37, 0, mode as u8, 0, 0],
+            &[17, 0, 1, 0, 37, 0, mode as u8, 0, 0])
+        assert(translate.retained_bytes() == before)
+    }
+}
+
+#[test]
+fn translation_standin_fractional_model() {
+    // 1.21.3 represents a single model override as an integer. Retain the
+    // original 1.25 value supplied by the backend along with the real ID.
+    let before = translate.retained_bytes()
+    var route = translate.route(768)
+    assert(translate.target(&mut route, 777))
+    let source: &[u8] = &[20, 0, 1, 0, 36, 1, 211, 9, 1, 0, 17, 1, 63, 160, 0, 0, 0, 0, 0]
+    var visible: [u8; >..<] = []
+    translate.single(&mut route, source, true, translate.PLAY, &mut visible).unwrap()
+    var expected: [u8; >..] = [21, 0, 1, 0, 36, 1, 240, 7, 2, 0, 6, 8]
+    nbt_s(&mut expected, "Straw Bed")
+    expected.extend(&[14, 1])
+    assert(str.eq(&visible, &expected))
+    var creative: [u8; >..] = [52, 0, 36]
+    creative.extend(&visible[5..visible.len()])
+    var restored: [u8; >..<] = []
+    translate.single(&mut route, &creative, false, translate.PLAY, &mut restored).unwrap()
+    assert(str.eq(&restored, &[57, 0, 36, 1, 211, 9, 1, 0, 17, 8, 1, 63, 160, 0, 0, 0, 0, 0]))
+    translate.close(route)
+    assert(translate.retained_bytes() == before)
+}

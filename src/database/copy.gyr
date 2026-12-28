@@ -1,7 +1,7 @@
 // Copies run before any listeners or server tasks start. The primary worker
 // always owns the source, so configuration checks validate the incoming
 // registrations and permissions before we even open the destination.
-use database_io.{Op, Job, Start}
+use database_io.{Op, Job, Start, key, AUDIT_BASE}
 use fmt
 use str
 
@@ -95,6 +95,17 @@ fn copy_components(src: &Session, dst: &Session, replace: bool, expected: u32,
         }
         if rows != HISTORY_PAGE { break }
         first += rows
+    }
+    // Archive pages start at zero and follow the directory in slot order.
+    // Include any uncommitted suffix left by an interrupted snapshot write.
+    var page: usize = 0
+    while copied < expected {
+        let cursor = fmt.text(n = 24, "{}", page)
+        if !op(src, Op.Get, data, Component.Audit, cursor.bytes()) || data.len() == 0 ||
+            key(Component.Audit, data) != Some(AUDIT_BASE + page as i64) ||
+            !op(dst, Op.Put, out, Component.Audit, data) { return false }
+        copied += 1
+        page += 1
     }
     copied == expected && count(dst, out) == Some(expected)
 }

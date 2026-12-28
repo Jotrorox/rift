@@ -33,7 +33,7 @@ fn trials_spawn_info(t: &mut State, r: &mut Reader, login: bool) {
     trials_ground(t)
     t.teleport = false
     t.deferred.clear()
-    t.tracked.clear()
+    clear_tracking(t)
     t.window = 0
     t.selected = 0
     t.slots[0] = 0

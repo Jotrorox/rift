@@ -48,7 +48,7 @@ fn caves_player_input(t: &mut State, r: &mut Reader, kind: i32, dest: i32) -> Re
             let _ = vint(r)
             if action == 0 || action == 1 { t.sneaking = action == 0 }
         }
-        40 => { skip(r, 2); slot(r) }
+        40 => caves_creative(t, r),
         41 => {
             skip(r, 8)
             if r.source == 735 {

@@ -12,6 +12,7 @@ import (
 // Each registered callback starts with a safe default.
 var (
 	onInit           = func(string) (Registration, error) { return Registration{}, nil }
+	onReload         = func(string) error { return ErrNoReload }
 	onShutdown       = func(string) {}
 	onRoute          = func(Connection) RouteDecision { return RouteDefault() }
 	onLogin          = func(Context) Decision { return Continue() }
@@ -36,6 +37,9 @@ var (
 	onWork           = func([]byte) ([]byte, error) { return nil, ErrNoWork }
 )
 
+// ErrNoReload rejects settings changes when no OnReload handler is installed.
+var ErrNoReload = errors.New("hot reload requires a rift.OnReload handler")
+
 // ErrNoWork is what the default work handler answers every job with.
 var ErrNoWork = errors.New("this plugin has no background work")
 
@@ -56,6 +60,12 @@ var handled [HookKick + 1]bool
 // Leave Registration.Hooks nil to register just the installed handlers.
 // Background instances receive OnWorkInit instead.
 func OnInit(f func(configJSON string) (Registration, error)) { onInit = f }
+
+// OnReload receives the full new config_json on the running instance when
+// hot_reload is true. Validate the settings before changing state. Returning
+// an error rejects the configuration. Without a handler, reloads fail with
+// ErrNoReload.
+func OnReload(f func(configJSON string) error) { onReload = f }
 
 // OnShutdown sets the handler called before the instance is dropped.
 func OnShutdown(f func(reason string)) { onShutdown = f }
@@ -215,9 +225,7 @@ func init() {
 		}
 		return cm.OK[cm.Result[handler.RegistrationShape, types.Registration, string]](reg.lower())
 	}
-	// Rift preserves components across Lua reloads. The interface still
-	// requires this export.
-	e.Reload = func(string) unitResult { return lowerUnit(nil) }
+	e.Reload = func(configJSON string) unitResult { return lowerUnit(onReload(configJSON)) }
 	e.Shutdown = func(reason string) { onShutdown(reason) }
 	e.Route = func(c types.Connection) types.RouteDecision { return onRoute(liftConnection(c)).lower() }
 	e.Login = func(c types.Context) types.Decision { return onLogin(liftContext(c)).lower() }

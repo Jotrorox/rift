@@ -1,3 +1,4 @@
+use str
 use translate
 use wire
 
@@ -156,7 +157,10 @@ fn translation_coral_and_inventory() {
     check_translation(&mut up, true, &[23, 0, 0, 5, 2, 177, 1, 0], &[23, 0, 0, 5, 1, 182, 5, 1, 0])
     check_translation(&mut down, true, &[23, 0, 0, 5, 1, 182, 5, 1, 0], &[23, 0, 0, 5, 2, 177, 1, 0])
     // Dead brain coral becomes the corresponding fan on 1.13.
-    check_translation(&mut down, true, &[23, 0, 0, 5, 1, 187, 3, 1, 0], &[23, 0, 0, 5, 1, 193, 1, 0])
+    var coral: [u8; >..] = [23, 0, 0, 5, 1, 193, 1]
+    expected_label(&mut coral, 404, 393, 443)
+    check_translation(&mut down, true, &[23, 0, 0, 5, 1, 187, 3, 1, 0], &coral)
+    check_translation(&mut down, true, &[23, 0, 0, 5, 0], &[23, 0, 0, 5, 255, 255])
     check_translation(&mut up, false, &[11, 1, 180, 5, 1, 0, 1, 0], &[11, 2, 175, 1, 0, 1])
     check_translation(&mut down, false, &[11, 2, 175, 1, 0, 1], &[11, 1, 180, 5, 1, 0, 1, 0])
     var parts: [usize; >..] = []
@@ -207,7 +211,8 @@ fn classic_object(out: &mut [u8; >..], id: i32, kind: u8) {
 }
 
 #[test]
-fn translation_classic_metadata_limit() {
+fn translation_classic_metadata_growth() {
+    let before = translate.retained_bytes()
     var t = translate.new(393, 401)
     for i in 0..512 {
         var packet: [u8; >..] = []
@@ -216,13 +221,16 @@ fn translation_classic_metadata_limit() {
     }
     var extra: [u8; >..] = []
     classic_object(&mut extra, 512, 60)
-    reject_translation(&mut t, true, &extra)
+    check_translation(&mut t, true, &extra, &extra)
+    assert(translate.retained_bytes() == before + 4096)
+    check_translation(&mut t, true, &[63, 128, 4, 7, 12, 0, 8, 1, 42, 255], &[63, 128, 4, 7, 1, 42, 255])
     check_translation(&mut t, true, &[63, 0, 7, 12, 0, 8, 1, 42, 255], &[63, 0, 7, 1, 42, 255])
     check_translation(&mut t, true, &[63, 1, 9, 1, 231, 8, 255], &[63, 1, 9, 1, 230, 8, 255])
     check_translation(&mut t, true, &[53, 1, 0], &[53, 1, 0])
     // Removing ID 0 moved minecart 511 into its table slot.
     check_translation(&mut t, true, &[63, 255, 3, 9, 1, 231, 8, 255], &[63, 255, 3, 9, 1, 230, 8, 255])
     check_translation(&mut t, true, &extra, &extra)
+    assert(translate.retained_bytes() == before)
     check_translation(&mut t, true, &[63, 128, 4, 7, 12, 0, 8, 1, 42, 255], &[63, 128, 4, 7, 1, 42, 255])
 }
 
@@ -272,4 +280,60 @@ fn translation_contiguous_chunk_bits() {
     check_translation(&mut down, true, &new, &old)
     reject_translation(&mut down, true, &new[0..new.len() - 1])
     reject_translation(&mut up, true, &old[0..old.len() - 129])
+}
+
+#[test]
+fn translation_extra_entity_pages_release_on_remove_and_reset() {
+    let before = translate.retained_bytes()
+    var t = translate.new(393, 401)
+    for i in 0..512 {
+        var packet: [u8; >..] = []
+        classic_object(&mut packet, i, 60)
+        check_translation(&mut t, true, &packet, &packet)
+    }
+    // Alternate positive and negative IDs so page inserts must move
+    // earlier entries. Removing this first page leaves a second one live.
+    var remove: [u8; >..] = [53]
+    wire.put_varint(&mut remove, 682)
+    for i in 0..682 {
+        let entity: i32 = if i % 2 == 0 { 2048 - i } else { -i }
+        var packet: [u8; >..] = []
+        classic_object(&mut packet, entity, 60)
+        check_translation(&mut t, true, &packet, &packet)
+        wire.put_varint(&mut remove, entity)
+    }
+    var latest: [u8; >..] = []
+    classic_object(&mut latest, 512, 10)
+    check_translation(&mut t, true, &latest, &latest)
+    assert(translate.retained_bytes() == before + 8192)
+    check_translation(&mut t, true, &[63, 255, 255, 255, 255, 15, 7, 12, 0, 8, 1, 42, 255],
+        &[63, 255, 255, 255, 255, 15, 7, 1, 42, 255])
+    check_translation(&mut t, true, &remove, &remove)
+    assert(translate.retained_bytes() == before + 4096)
+    check_translation(&mut t, true, &[63, 128, 4, 9, 1, 231, 8, 255], &[63, 128, 4, 9, 1, 230, 8, 255])
+    check_translation(&mut t, true, &[56, 0, 0, 0, 0], &[56, 0, 0, 0, 0])
+    assert(translate.retained_bytes() == before)
+}
+
+#[test]
+fn translation_extra_entity_pages_follow_route_ownership() {
+    let before = translate.retained_bytes()
+    var route = translate.route(393)
+    for _i in 0..2 {
+        assert(translate.target(&mut route, 401))
+        for entity in 0..513 {
+            var packet: [u8; >..] = []
+            classic_object(&mut packet, entity, 60)
+            var out: [u8; >..<] = []
+            translate.single(&mut route, &packet, true, translate.PLAY, &mut out).unwrap()
+            assert(str.eq(&packet, &out))
+        }
+        assert(translate.retained_bytes() == before + 4096)
+        if _i == 0 {
+            translate.reset(&mut route)
+            assert(translate.retained_bytes() == before)
+        }
+    }
+    translate.close(route)
+    assert(translate.retained_bytes() == before)
 }

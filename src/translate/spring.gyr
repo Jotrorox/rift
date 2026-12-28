@@ -68,9 +68,10 @@ fn spring_input(t: &mut State, source: i32, to: i32, id: i32, body: &mut [u8], o
     }
     var r = reader(body, source, to, out)
     if id == 54 {
-        skip(&mut r, 2)
-        spring_stack(&mut r, 0, true)
-    } else if id == 16 { spring_click(t, &mut r) } else { spring_checksum(&mut r, id == 6) }
+        inventory_creative(t, &mut r)
+    } else if id == 16 {
+        if source == 769 { inventory_click(t, &mut r) } else { spring_click(t, &mut r) }
+    } else { spring_checksum(&mut r, id == 6) }
     if !done(&r) { return Err(Fault.Invalid) }
     flush_to(&mut r, r.at)
     Ok(())

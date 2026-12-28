@@ -169,13 +169,75 @@ fn spring_click(t: &mut State, r: &mut Reader) {
     skip(r, 3)
     let _ = vint(r)
     var cache: [u8; >..] = []
-    if r.source == 770 && window == t.window && t.cached != 0 { restore(t, &mut cache) }
+    if window == t.window && t.cached != 0 { restore(t, &mut cache) }
     let changed = count(r, 128)
     for i in 0..(changed + 1) {
         let slot: u16 = if i < changed { int16(r) } else { 65535 }
         flush_to(r, r.at)
-        if r.source == 770 { spring_recover(r, &cache, slot) } else { spring_predict(r) }
+        spring_recover(r, &cache, slot)
         if r.bad { return }
         r.mark = r.at
     }
+}
+
+// The client sent a complete carried item. Use the same length-delimited
+// stack as creative returns between stages, so a later stand-in can still
+// be checked against its exact observation. Only hash the backend stack.
+fn full_carried_item(t: &mut State, r: &mut Reader, window: i32, index: usize, allow: bool) {
+    if t.forward_carried {
+        if !standin_return(t, r, window, index, allow) { inventory_item(r, true) }
+        return
+    }
+    flush_to(r, r.at)
+    var raw: [u8; >..] = []
+    var item = reader(&mut r.bytes[r.at..r.end], r.source, r.target, &mut raw)
+    if !standin_return(t, &mut item, window, index, allow) {
+        if r.source == 769 {
+            spring_predict(r)
+            r.mark = r.at
+            return
+        }
+        inventory_item(&mut item, true)
+        flush_to(&mut item, item.at)
+    }
+    if !done(&item) || !predict_backend_item(&mut raw, r.target, r.source, r.out) { r.bad = true; return }
+    r.at = r.end
+    r.mark = r.at
+}
+
+// The patch has already been converted to the backend's registry order.
+// Normalize keys only to select their existing HashOps implementation.
+// Unknown persistent encodings use the same zero prediction as spring_predict.
+fn predict_backend_item(raw: &mut [u8], version: i32, other: i32, out: &mut [u8; >..]) -> bool {
+    var p = reader(raw, version, if other == 769 { 771 } else { other }, out)
+    p.suppress = true
+    let amount = vint(&mut p)
+    if amount == 0 { out.push(0); return done(&p) }
+    let id = vint(&mut p)
+    let added = count(&mut p, 256)
+    let removed = count(&mut p, 256)
+    if amount < 0 || id < 0 || p.bad { return false }
+    out.push(1)
+    wire.put_varint(out, id)
+    wire.put_varint(out, amount)
+    wire.put_varint(out, added as i32)
+    for _i in 0..added {
+        let start = p.at
+        let kind = component_id(&mut p)
+        out.extend(&raw[start..p.at])
+        let size = count(&mut p)
+        let payload = p.at
+        skip(&mut p, size)
+        if p.bad { return false }
+        let end = p.end
+        p.end = p.at
+        put_bits(out, spring_hash(&mut p, kind, payload))
+        p.end = end
+        if p.bad { return false }
+    }
+    wire.put_varint(out, removed as i32)
+    let start = p.at
+    for _i in 0..removed { let _ = vint(&mut p) }
+    out.extend(&raw[start..p.at])
+    done(&p)
 }

@@ -37,9 +37,9 @@ fn armored_new(t: &mut State, r: &mut Reader, phase: u8, down: bool, id: i32, ki
             match kind {
                 4 => { r.at = r.end }
                 12 => armored_button(r),
-                13 => armored_click(r),
+                13 => inventory_click(t, r),
                 43 => { for _i in 0..2 { if flag(r) { let _ = armored_id(r, ArmoredSet.Effect) } } }
-                47 => { skip(r, 2); armored_stack(r) }
+                47 => inventory_creative(t, r),
                 _ => { r.bad = true }
             }
         }
@@ -105,7 +105,7 @@ fn armored_new(t: &mut State, r: &mut Reader, phase: u8, down: bool, id: i32, ki
             t.slots[0] = 0
             t.slots[1] = 0
             t.slots[2] = 0
-            t.tracked.clear()
+            clear_tracking(t)
         }
         113 => armored_attributes(r),
         _ => armored_shared(t, r, kind),

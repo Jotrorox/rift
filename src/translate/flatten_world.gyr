@@ -49,7 +49,7 @@ fn flatten_use(r: &mut Reader) {
 }
 
 fn flatten_forget(t: &mut State) {
-    t.tracked.clear()
+    clear_tracking(t)
     t.saved.clear()
     t.slots[2] = 0
     t.slots[4] = 0

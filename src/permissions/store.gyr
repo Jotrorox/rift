@@ -71,6 +71,7 @@ struct Access {
     deny: [Name; ..32],
 }
 const EVENT_BYTES: usize = 12288
+const TAIL: usize = 128
 struct Change {
     revision: u64,
     time: u64,
@@ -97,21 +98,27 @@ struct State {
     tracks: [Track; ..TRACKS],
     access: [Access; ..ACCESS],
     report_contexts: [Name; ..32],
-    log: [Change; ..128],
+    // The bounded tail is sent to subscribers and peers. A standalone
+    // save can hold one extra record until it archives the previous page.
+    log: [Change; ..TAIL + 1],
+    audit: AuditCursor,
+    rebound: bool,
     revision: u64,
 }
 
 const EMPTY: State = State { path: [], limits: EMPTY_LIMITS, loaded: false, backing: [0; 32], replicated: false, baseline: [0; 32],
     groups: [], users: [], names: BLANK_INDEX, ids: BLANK_INDEX,
-    nodes: [], tracks: [], access: [], report_contexts: [], log: [], revision: 0 }
+    nodes: [], tracks: [], access: [], report_contexts: [], log: [], audit: EMPTY_AUDIT, rebound: false, revision: 0 }
 static var STATES: [State; 2] = [EMPTY; 2]
 static var LIVE: usize = 0
+static var CONFIGURED_BANK: bool = false
 
 pub fn revision() -> u64 { STATES[LIVE].revision }
 
 fn now() -> u64 { clock.realtime_ns() / 1000000000 }
 
 fn fresh(s: &mut State) {
+    CONFIGURED_BANK = false
     s.path.clear()
     s.limits = DEFAULT_LIMITS
     s.loaded = false
@@ -127,6 +134,8 @@ fn fresh(s: &mut State) {
     s.access.clear()
     s.report_contexts = []
     s.log.clear()
+    s.audit = EMPTY_AUDIT
+    s.rebound = false
     s.revision = 0
     var g = Group { name: [], weight: 0, display: [], source: STORE }
     g.name.extend("default")
@@ -134,6 +143,7 @@ fn fresh(s: &mut State) {
 }
 
 fn copy_state(dst: &mut State, src: &State) {
+    CONFIGURED_BANK = false
     dst.path = src.path
     dst.limits = src.limits
     dst.loaded = src.loaded
@@ -149,6 +159,8 @@ fn copy_state(dst: &mut State, src: &State) {
     dst.access.clear()
     dst.report_contexts = src.report_contexts
     dst.log.clear()
+    dst.audit = src.audit
+    dst.rebound = false
     for i in 0..src.groups.len() { dst.groups.push(src.groups[i]) }
     for i in 0..src.users.len() { dst.users.push(src.users[i]) }
     for i in 0..src.nodes.len() { dst.nodes.push(src.nodes[i]) }
@@ -306,10 +318,51 @@ fn remove_track(s: &mut State, i: usize) {
     let _ = s.tracks.pop()
 }
 
+// Removing a Lua definition must not turn a stored membership, primary
+// group or track entry into a reference to a missing group. Keep an empty
+// store-owned group wherever an independent reference still needs it.
+fn runtime_references(s: &State, catalog: &State, needed: &mut [bool; GROUPS]) {
+    for i in 0..s.nodes.len() {
+        let n = &s.nodes[i]
+        if n.source == CONFIG || n.kind != PARENT { continue }
+        let g = group(catalog, &n.key)
+        if g != NO { needed[g] = true }
+    }
+    for i in 0..s.users.len() {
+        let u = &s.users[i]
+        if u.source == CONFIG || u.primary.len() == 0 { continue }
+        let g = group(catalog, &u.primary)
+        if g != NO { needed[g] = true }
+    }
+    for i in 0..s.tracks.len() {
+        let t = &s.tracks[i]
+        if t.source == CONFIG { continue }
+        for j in 0..t.groups.len() {
+            let g = group(catalog, &t.groups[j])
+            if g != NO { needed[g] = true }
+        }
+    }
+}
+
+// Older snapshots omitted a Lua group when its only stored references
+// were memberships, primary groups or tracks. A reload still has the old
+// Lua layer, so it can recover just those groups without reviving other
+// dangling references that doctor should continue to report.
+fn preserve_config_groups(s: &mut State, active: &State) -> bool {
+    var needed: [bool; GROUPS] = [false; GROUPS]
+    runtime_references(s, active, &mut needed)
+    for i in 0..active.groups.len() {
+        let g = &active.groups[i]
+        if needed[i] && g.source == CONFIG && ensure_group(s, &g.name, STORE) == NO { return false }
+    }
+    true
+}
+
 fn drop_source(s: &mut State, source: u8) {
     if source == CONFIG { s.access.clear() }
     var keep: usize = 0
     var needed: [bool; GROUPS] = [false; GROUPS]
+    if source == CONFIG { runtime_references(s, s, &mut needed) }
     for i in 0..s.nodes.len() {
         if s.nodes[i].source == source { continue }
         if s.nodes[i].owner < GROUPS { needed[s.nodes[i].owner] = true }

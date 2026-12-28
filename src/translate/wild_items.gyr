@@ -44,17 +44,6 @@ fn wild_merchant(r: &mut Reader) {
 
 fn wild_inventory(r: &mut Reader, kind: i32) {
     match kind {
-        18 | 20 => {
-            skip(r, 1)
-            let _ = vint(r)
-            if kind == 18 {
-                for _i in 0..count(r) {
-                    wild_stack(r)
-                    if r.bad { return }
-                }
-            } else { skip(r, 2) }
-            wild_stack(r)
-        }
         21 => {
             let _ = wild_map(r, WILD_ITEM)
             let _ = vint(r)

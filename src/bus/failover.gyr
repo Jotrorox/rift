@@ -1,6 +1,7 @@
 // An authenticated service response transfers a verifier, never a bearer
-// token. It is valid only on the current route to the owner, with identical
-// grants at both ends. Revocation invalidates already connected clients.
+// token. The owner and alternate must agree on the grants. Kept launches
+// can also prove liveness directly while the owner is disconnected.
+use cluster
 use config
 use crypto.hkdf
 use crypto.sha256
@@ -90,7 +91,10 @@ fn verifier(i: usize, digest: &[u8]) -> [u8; 32] {
 }
 
 fn update_export(i: usize) {
-    if ISSUED[i] && LIVE.alternates.len() > 0 { VERIFIERS[i] = verifier(i, &INSTANCES[i].token) }
+    if !ISSUED[i] { return }
+    let next = if LIVE.alternates.len() > 0 { verifier(i, &INSTANCES[i].token) } else { NIL_LOGIN }
+    if !hkdf.ct_eq(&next, &VERIFIERS[i]) { KEEPERS[i] = NO_KEEPER }
+    VERIFIERS[i] = next
 }
 
 pub fn exported_login(i: usize) -> &[u8] {
@@ -101,6 +105,7 @@ pub fn exported_login(i: usize) -> &[u8] {
 pub fn drop_remote_login(i: usize) {
     if ROUTES[i] == 0 { return }
     ROUTES[i] = 0
+    KEEPERS[i] = NO_KEEPER
     VERIFIERS[i] = [0; 32]
     expire_sessions(i)
 }
@@ -117,10 +122,15 @@ pub fn import_login(i: usize, peer: usize, value: &[u8]) {
     ROUTES[i] = peer + 1
 }
 
-fn remote_login(i: usize) -> bool {
-    ROUTES[i] != 0 && managed.current_owner(i, ROUTES[i] - 1)
+enum Access { Granted, Paused, Withdrawn }
+
+fn remote_login(i: usize) -> Access {
+    if direct_login(i) { return Access.Granted }
+    if live_keeper(i) { return if cluster.login_quorum() { Access.Granted } else { Access.Paused } }
+    drop_remote_login(i)
+    Access.Withdrawn
 }
 
 fn failover_token(i: usize, digest: &[u8]) -> bool {
-    remote_login(i) && hkdf.ct_eq(&verifier(i, digest), &VERIFIERS[i])
+    remote_login(i) == Access.Granted && hkdf.ct_eq(&verifier(i, digest), &VERIFIERS[i])
 }

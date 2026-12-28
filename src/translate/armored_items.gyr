@@ -2,31 +2,6 @@
 // includes both directions of a click and all embedded recipe ingredients.
 use wire
 
-fn armored_click(r: &mut Reader) {
-    skip(r, 1)
-    let _ = vint(r)
-    skip(r, 3)
-    let _ = vint(r)
-    for _i in 0..count(r, 128) {
-        skip(r, 2)
-        armored_stack(r)
-        if r.bad { return }
-    }
-    armored_stack(r)
-}
-
-fn armored_content(r: &mut Reader, single: bool) {
-    skip(r, 1)
-    let _ = vint(r)
-    if single { skip(r, 2) } else {
-        for _i in 0..count(r, 65536) {
-            armored_stack(r)
-            if r.bad { return }
-        }
-    }
-    armored_stack(r)
-}
-
 fn armored_cost(r: &mut Reader, second: bool) {
     if r.source != 766 && r.target != 766 { armored_stack(r); return }
     if second {

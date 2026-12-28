@@ -234,7 +234,7 @@ fn write_access(s: &State, out: &mut [u8; >..]) {
     out.push(b'}')
 }
 
-fn change_json(a: &Change, out: &mut [u8; >..]) {
+fn change_json(a: &Change, out: &mut [u8; >..], event: bool = true) {
     out.extend("{\"revision\":")
     str.push_u64(out, a.revision)
     out.extend(",\"time\":")
@@ -244,7 +244,7 @@ fn change_json(a: &Change, out: &mut [u8; >..]) {
     out.extend(",\"command\":")
     quote(out, &a.line)
     if a.reason.len() > 0 { out.extend(",\"reason\":"); quote(out, &a.reason) }
-    if a.event.len() > 0 { out.extend(",\"event\":"); out.extend(&a.event) }
+    if event && a.event.len() > 0 { out.extend(",\"event\":"); out.extend(&a.event) }
     out.push(b'}')
 }
 
@@ -263,10 +263,12 @@ fn write_state(s: &State, runtime: bool, replica: bool, out: &mut [u8; >..]) {
     str.push_u64(out, s.revision)
     out.extend(",\"groups\":{")
     var comma = false
+    var needed: [bool; GROUPS] = [false; GROUPS]
+    if runtime { runtime_references(s, s, &mut needed) }
     for i in 0..s.groups.len() {
         let g = &s.groups[i]
         let stripped = runtime && g.source == CONFIG
-        if stripped && i != 0 && !has_runtime(s, i) { continue }
+        if stripped && i != 0 && !needed[i] && !has_runtime(s, i) { continue }
         if comma { out.push(b',') }
         comma = true
         write_group_header(g, stripped, out)
@@ -277,7 +279,8 @@ fn write_state(s: &State, runtime: bool, replica: bool, out: &mut [u8; >..]) {
     for i in 0..s.users.len() {
         let u = &s.users[i]
         let stripped = runtime && u.source == CONFIG
-        if runtime && (stripped || u.primary.len() == 0) && !has_runtime(s, GROUPS + i) { continue }
+        let bound = u.uuid.len() != 0 && u.name.len() != 0
+        if runtime && !bound && (stripped || u.primary.len() == 0) && !has_runtime(s, GROUPS + i) { continue }
         if u.name.len() + u.uuid.len() == 0 { continue }
         if replica && u.primary.len() == 0 && first(GROUPS + i) == 0 { continue }
         if comma { out.push(b',') }
@@ -311,6 +314,12 @@ fn write_state(s: &State, runtime: bool, replica: bool, out: &mut [u8; >..]) {
         change_json(&s.log[i], out)
     }
     out.push(b']')
+    if runtime && s.audit.end != 0 {
+        out.extend(",\"audit_bytes\":")
+        str.push_u64(out, s.audit.end)
+        out.extend(",\"audit_revision\":")
+        str.push_u64(out, s.audit.revision)
+    }
     if replica {
         out.extend(",\"access\":")
         write_access(s, out)

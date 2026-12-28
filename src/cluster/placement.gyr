@@ -77,7 +77,7 @@ fn destination(i: usize, host: usize, usage: managed.HostUsage, locked: &[bool; 
         !managed.matches_node(i, host_name(host), &m.labels) || !managed.room_on_host(usage, slot.mb) { return None }
     if managed.group_name(i).len() == 0 {
         for j in 0..config.NBACKENDS {
-            if j != i && config.BACKENDS[j].addr.port == config.BACKENDS[i].addr.port &&
+            if j != i && config.present(j) && config.BACKENDS[j].addr.port == config.BACKENDS[i].addr.port &&
                 equal_bytes(managed.service_owner(j), host_name(host)) { return None }
         }
         return Some(i)

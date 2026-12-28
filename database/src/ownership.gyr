@@ -1,0 +1,112 @@
+// The session lock excludes concurrent owners. A durable, random token also
+// detects an intervening owner that already released its lock by the time
+// this controller reconnects. A live write rotates the token in the same
+// transaction as its payload, so even a lost COMMIT reply is unambiguous.
+use database_io.{Settings, Backend, Component}
+use encoding.hex
+use fmt
+use hal.timer
+use os.sys
+use stream.Stream
+use str
+
+struct Owner { current: [u8; 32], next: [u8; 32], committing: bool, session: u32 }
+
+fn generate_token(out: &mut [u8; 32]) -> bool {
+    var random: [u8; 16] = [0; 16]
+    sys.try_random(&mut random).is_ok() && hex.encode(&random, out).is_ok()
+}
+
+fn owner_sql(cfg: &Settings, op: Statement, token: &[u8], previous: &[u8], out: &mut [u8; >..]) {
+    let pg = cfg.backend == Backend.Postgres
+    let table = fmt.text(n = 96, "\"{}\".rift_session", &cfg.schema)
+    let name = if pg { table.bytes() } else { "rift_session" }
+    if op == Statement.OwnerCreate {
+        fmt.push(out, "CREATE TABLE {}(id INTEGER PRIMARY KEY, token VARCHAR(32) NOT NULL)", name)
+        if !pg { out.extend(" ENGINE=InnoDB") }
+        return
+    }
+    // The only dynamic values are worker-generated hex tokens and a parsed
+    // integer session ID. No server-supplied SQL text or user data enters here.
+    if op == Statement.Claim {
+        fmt.push(out, "INSERT INTO {}(id,token) VALUES(1,'{}')", name, token)
+        if pg { out.extend(" ON CONFLICT(id) DO UPDATE SET token=EXCLUDED.token") } else { out.extend(" ON DUPLICATE KEY UPDATE token=VALUES(token)") }
+        return
+    }
+    let id = if pg { "pg_catalog.pg_backend_pid()" } else { "CONNECTION_ID()" }
+    if op == Statement.Rotate {
+        fmt.push(out, "UPDATE {} SET token='{}' WHERE id=1 AND token='{}' AND ", name, token, previous)
+    } else if op == Statement.Previous {
+        fmt.push(out, "SELECT token FROM {} WHERE id=1 AND ", name)
+    } else { fmt.push(out, "SELECT CONCAT(token,':',{}) FROM {} WHERE id=1 AND ", id, name) }
+    let holder = if op == Statement.Previous { token } else { id }
+    // Testing a PostgreSQL lock by acquiring it again would increase its
+    // recursion count. Only the two-integer advisory lock has objsubid=2.
+    if pg {
+        fmt.push(out, "EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE locktype='advisory' AND pid={} AND classid=1380533844 AND objid=pg_catalog.hashtext('{}')::oid AND objsubid=2 AND granted)", holder, &cfg.schema)
+    } else { fmt.push(out, "IS_USED_LOCK(CONCAT('rift:', SHA2(LOWER(DATABASE()),256))) = {}", holder) }
+}
+
+async fn claim<T: Stream>(cfg: &Settings, c: &mut Drivers, s: &mut T, owner: &mut Owner) -> bool {
+    var present: [u8; >..] = []
+    if !await statement(cfg, c, s, Statement.OwnerPresent, Component.Managed, "", &mut present) { return false }
+    var out: [u8; >..] = []
+    if scalar(&present, b'0') {
+        if !await statement(cfg, c, s, Statement.OwnerCreate, Component.Managed, "", &mut out) { return false }
+    } else if !scalar(&present, b'1') {
+        fmt.eprintln("rift: incompatible rift_session table, MariaDB requires InnoDB")
+        return false
+    }
+    if !generate_token(&mut owner.current) { return false }
+    if !await statement(cfg, c, s, Statement.Claim, Component.Managed, &owner.current, &mut out) { return false }
+    await verify_owner(cfg, c, s, owner)
+}
+
+async fn verify_owner<T: Stream>(cfg: &Settings, c: &mut Drivers, s: &mut T, owner: &mut Owner) -> bool {
+    let result = await receipt(cfg, c, s, owner)
+    result == Receipt.Current
+}
+
+enum Receipt { Current, Committed, Waiting, Failed }
+
+async fn receipt<T: Stream>(cfg: &Settings, c: &mut Drivers, s: &mut T, owner: &mut Owner) -> Receipt {
+    var status: [u8; >..] = []
+    if !await statement(cfg, c, s, Statement.Token, Component.Managed, "", &mut status) { return Receipt.Failed }
+    let (token, id) = str.split_once(&status, b':').unwrap_or(("", ""))
+    owner.session = str.parse_u32(id).unwrap_or(0)
+    if owner.session == 0 { fmt.eprintln("rift: database session lock lost"); return Receipt.Failed }
+    if owner.committing && str.eq(token, &owner.next) {
+        owner.current = owner.next
+        owner.committing = false
+        return Receipt.Committed
+    }
+    if !str.eq(token, &owner.current) {
+        fmt.eprintln("rift: database ownership changed, refusing stale state")
+        return Receipt.Failed
+    }
+    owner.committing = false
+    Receipt.Current
+}
+
+async fn reclaim<T: Stream>(cfg: &Settings, c: &mut Drivers, s: &mut T, owner: &mut Owner) -> Receipt {
+    // Allow brief overlap while the old connection closes. A half-open
+    // session can survive longer. Wait only for our own ID and token,
+    // never evict it or enter standby behind a different controller.
+    var token: [u8; >..] = []
+    for attempt in 0..2 {
+        var lock: [u8; >..] = []
+        if !await statement(cfg, c, s, Statement.Own, Component.Managed, "", &mut lock) { return Receipt.Failed }
+        if scalar(&lock, b't') || scalar(&lock, b'1') { return await receipt(cfg, c, s, owner) }
+        if !scalar(&lock, b'f') && !scalar(&lock, b'0') { return Receipt.Failed }
+        if attempt == 0 {
+            await timer.after(100.ms())
+            // The old connection may disappear during this query. Try
+            // taking the lock again before treating an empty row as a rival.
+            let id = fmt.text(n = 16, "{}", owner.session)
+            if !await statement(cfg, c, s, Statement.Previous, Component.Managed, id.bytes(), &mut token) { return Receipt.Failed }
+        }
+    }
+    if str.eq(&token, &owner.current) || owner.committing && str.eq(&token, &owner.next) { return Receipt.Waiting }
+    fmt.eprintln("rift: another session owns the instance database, refusing takeover")
+    Receipt.Failed
+}

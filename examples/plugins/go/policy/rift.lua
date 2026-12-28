@@ -10,6 +10,7 @@ return {
     components = {
         policy = {
             path = "policy.wasm",
+            hot_reload = true,
             config_json = '{"blocked_name":"Blocked"}',
             allow = { "bus.subscribe", "bus.publish" },
         },

@@ -29,13 +29,14 @@ def test(binary, guest):
         check(binary, path, source)
         assert not list(root.glob(".rift-*.store"))
 
-        path.write_text(source.replace("return {", """
+        live = source.replace("return {", """
             return {
                 admin = {
                     listen = "127.0.0.1:0", token_env = "RIFT_ADMIN_TOKEN",
                     permissions = {"read", "plugins", "execute"},
                 },
-        """, 1))
+        """, 1)
+        path.write_text(live)
         with running(binary, path) as (port, wait):
             admin = ready_operator(wait)
             reply = operator(admin, "/api/command", "plugins run hi")
@@ -68,6 +69,28 @@ def test(binary, guest):
             with closing(Player(port, "Steve", 774)) as steve:
                 steve.command("hello")
                 assert b"Welcome, Steve! #2" in steve.message()
+        # Settings-only reloads require a primary without a background worker.
+        hot = live.replace("background = true", "hot_reload = true")
+        path.write_text(hot)
+        with running(binary, path) as (port, wait):
+            admin = ready_operator(wait)
+            with closing(Player(port, "Alex", 774)) as alex:
+                path.write_text(hot.replace('"Welcome"', "42"))
+                wait("`greeting` must be a string")
+                alex.command("hello")
+                assert b"Welcome, Alex! #34" in alex.message()
+                path.write_text(hot.replace('"Welcome"', '"Howdy"'))
+                wait("reloaded configuration, revision 2")
+                reply = operator(admin, "/api/command", "plugins run hi")
+                assert reply["message"] == "Howdy from hello", reply
+                alex.command("hi")
+                assert b"Howdy, Alex! #35" in alex.message()
+                path.write_text(hot.replace('{"greeting":"Welcome"}', '{}'))
+                wait("reloaded configuration, revision 3")
+                alex.command("hello")
+                assert b"Hello, Alex! #36" in alex.message()
+                state = operator(admin, "/api/plugins")["components"][0]
+                assert state["restarts"] == 0, state
         # A failed job still resolves its ticket. A missing worker returns
         # immediately and leaves the next player command free to run.
         for config, reason in (
@@ -80,7 +103,7 @@ def test(binary, guest):
                 assert reason in alex.message()
                 assert alex.where() == "lobby"
         assert not backend.errors, backend.errors
-    print("ok: Go validation, player and console commands, deferred banners and persistent store")
+    print("ok: Go validation, hot reload, player and console commands, deferred banners and persistent store")
 
 
 def policy(binary, guest):
@@ -94,10 +117,16 @@ def policy(binary, guest):
         check(binary, path, source.replace('"bus.subscribe", ', ""), "linking failed")
         check(binary, path, source.replace('"Blocked"', '""'), "set blocked_name")
         check(binary, path, source)
-        with running(binary, path) as (port, _):
+        with running(binary, path) as (port, wait):
             with closing(Player(port, "Blocked", 774)) as refused:
                 assert b"Login refused by Go" in refused.kicked, refused.kicked
             with closing(Player(port, "Alex", 774)) as accepted:
+                assert accepted.where() == "lobby"
+            path.write_text(source.replace('"Blocked"', '"Alex"'))
+            wait("reloaded configuration, revision 2")
+            with closing(Player(port, "Alex", 774)) as refused:
+                assert b"Login refused by Go" in refused.kicked, refused.kicked
+            with closing(Player(port, "Blocked", 774)) as accepted:
                 assert accepted.where() == "lobby"
         # Local components do not have an authenticated QUIC principal.
         path.write_text(source.replace('subject = "policy.login"', 'subject = "policy.login", '

@@ -1,5 +1,6 @@
 use auth
 use cluster
+use database
 use fmt
 use logger
 use players
@@ -164,9 +165,26 @@ fn durable_user(s: &State, owner: usize) -> bool {
     (u.source != CONFIG && u.primary.len() != 0) || has_runtime(s, owner)
 }
 
+// Directory repairs and imported name bindings can change a snapshot
+// without changing the grants. Persist the binding before publishing it,
+// keeping both the policy revision and the change stream untouched.
+fn publish_identities(s: &mut State) -> bool {
+    if s.replicated || !within_limits(s) { return false }
+    if s.path.len() != 0 || database.permissions() {
+        if save(s) != Save.Done {
+            SAVE_FAILURES +%= 1
+            index_nodes(&STATES[LIVE])
+            return false
+        }
+        SAVES +%= 1
+    }
+    activate(false)
+    true
+}
+
 // A player's authoritative UUID follows name changes. Never transfer an
-// old UUID's grants to a new owner of the same username. Ordinary players
-// with no saved grants only need an in-memory cache entry.
+// old UUID's grants to a new owner of the same username. A name binding
+// alone is durable but does not constitute a permission policy edit.
 pub fn remember(name: &[u8], id: &[u8]) -> bool {
     if !ready() || !valid_username(name) { return false }
     let normal = match uuid(id) { Some(u) => u, None => return false }
@@ -181,15 +199,18 @@ pub fn remember(name: &[u8], id: &[u8]) -> bool {
         return bind_identity(&mut STATES[LIVE], name, normal, owner, by_name)
     }
     let merge = owner != NO && by_name != NO && live.users[by_name - GROUPS].uuid.len() == 0
-    if merge || durable_user(live, owner) || durable_user(live, by_name) {
+    let grants = merge || durable_user(live, owner) || durable_user(live, by_name)
+    if grants || live.path.len() != 0 || database.permissions() {
         let candidate = &mut STATES[1 - LIVE]
         copy_state(candidate, live)
         if !bind_identity(candidate, name, normal, owner, by_name) { return false }
+        if !grants { return publish_identities(candidate) }
         let line = fmt.text(n = 64, "bind {} {}", name, &normal)
         var out: [u8; >..] = []
         return publish(candidate, "system:login", line.bytes(), &mut out)
     }
     CACHED = false
+    CONFIGURED_BANK = false
     bind_identity(&mut STATES[LIVE], name, normal, owner, by_name)
 }
 

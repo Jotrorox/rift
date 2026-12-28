@@ -192,7 +192,7 @@ fn biome_numbers(t: &mut State, r: &mut Reader, list: Field) {
 
 fn nether_world(t: &mut State, r: &mut Reader, join: bool) {
     let up = r.source < 751
-    t.tracked.clear()
+    clear_tracking(t)
     if join {
         discard(t)
         t.saved.clear()

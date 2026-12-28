@@ -58,7 +58,7 @@ fn server(name: &[u8]) -> Option<usize> {
 }
 
 fn sorted_servers(list: &mut [usize; >..]) {
-    for i in 0..config.NBACKENDS { list.push(i) }
+    for i in 0..config.NBACKENDS { if config.present(i) { list.push(i) } }
     vec.sort(list, fn(a: usize, b: usize) -> bool { str.less(config.instance(a), config.instance(b)) })
 }
 

@@ -229,8 +229,12 @@ disconnect, query status for the current snapshot.
 
 ## Enable durable state
 
-Raft storage supports Linux and macOS. Create an empty private directory per member, then
-add the following fields inside `cluster` on **every** proxy. Use a different
+Raft storage supports Linux, macOS and Windows x86-64. Create an empty,
+private directory on local storage for each member. On Windows, use NTFS and
+restrict the directory's inherited permissions to the Rift service account
+and administrators. Keep the directory in place while Rift is running.
+
+Add the following fields inside `cluster` on **every** proxy. Use a different
 directory for each proxy. The optional switches can be enabled independently.
 
 ```lua
@@ -432,6 +436,43 @@ limits remain independent. Check `max_players` and `claims.active` in
 Use the [message key](text.md) `cluster.max_players` to customize the
 network-wide rejection separately from the local `login.full` message.
 
+### Change network limits
+
+You can change `cluster.max_players`, `cluster.peer_timeout_ms` and
+`cluster.partition_grace_ms` on an existing Raft group. The log orders
+the new values alongside player admissions. Lowering the cap lets current
+players stay. New logins need space under the new cap or the bypass grant.
+To remove the cap, keep `claims = true` and omit `max_players`. Enabling
+or disabling claims changes the stored identity format and still requires
+a different group.
+
+* With [shared Lua configuration](cluster-configuration.md), deploy the
+  edit on one serving peer. All replicas use the new values at the same
+  log position, even when another setting in the file needs a restart.
+* With separate Lua files, update and reload or restart one member at a
+  time. The previous policy remains active until every voter, including
+  any voting witness, reports the same new settings to the leader.
+  Learners follow the committed policy. Update their files too, so they
+  match before promotion.
+
+Check `max_players`, `peer_timeout_ms`, `partition_grace_ms` and
+`limits_index` in `rift admin cluster` on each member. The index identifies
+the committed change. With separate files, `limits_pending` means the local
+settings are still waiting for agreement or application. On first boot a
+matching voter majority can establish the initial policy, even if the
+leader's own file differs. Any dissenting voter adopts that policy and
+reports `limits_pending` until its file agrees. A proxy needs an established
+policy before registering for claims or queues.
+
+For the first upgrade from a build that bound these values to the Raft
+identity, stop the old group and start every member on the new build
+with its **original** limits and timeouts. Wait for quorum and a nonzero
+`limits_index` before editing the settings. Keep the new `raft.limits` file
+with `raft.lock`, `raft.state` and the snapshot blocks. It preserves the
+original values needed to verify each disk and replay older entries.
+The new peer protocol and snapshots require the same build throughout
+the group.
+
 ### Failure detection and fencing
 
 With shared claims or queues, every owner periodically renews its process
@@ -457,6 +498,11 @@ partition_message = "This proxy lost contact with the network. Please reconnect.
   process's login claims, backend reservations and queue tickets together.
   A late expiry cannot affect a restarted owner. A returning member discards
   old requests, catches up and registers again automatically.
+* A successful renewal adopts the latest timeout and grace. A change cannot
+  extend a lease granted before a partition. When the timeout shrinks, the
+  leader protects earlier grants until their owners confirm renewal under
+  the new settings or the previous timeout elapses. An election can restart
+  that protection interval.
 * Use the same timeouts on every member. A custom `partition_message`
   accepts 1–1,024 bytes. It overrides the `cluster.partition_message`
   translation for rejected logins and disconnected sessions.
@@ -468,10 +514,14 @@ partition_message = "This proxy lost contact with the network. Please reconnect.
 
 When `queues = true`, configure identical backend names, order, group
 assignments, capacities and `queue.max_waiting` on all peers. These settings
-form part of the durable identity. Backend addresses may differ. The shared
-admission table holds up to 8,355,840 distinct sessions across 255 members
-with 32,768 slots each, including login claims and waiting players. A session can
-hold its current backend and one pending destination while switching.
+form part of the durable identity. Rift rejects a reload that would change
+the numeric assignment of backend slots on restart. Backend addresses may
+differ.
+
+The shared admission table holds up to 8,355,840 distinct sessions across
+255 members with 32,768 slots each, including login claims and waiting
+players. A session can hold its current backend and one pending destination
+while switching.
 
 A limited backend requires a committed reservation before Rift opens the
 connection. Simultaneous requests are checked in Raft order. Joined and
@@ -541,9 +591,10 @@ With the `cluster` grant, export a running group from any member.
 ./rift admin cluster backup /var/backups/rift/production.rift
 ```
 
-The CLI resolves relative paths locally. The selected proxy writes the
-file on its own host with mode 0600. The destination must be new. The
-exporter checks the latest registration revision on connected game hosts,
+The CLI resolves relative paths locally. The selected proxy writes a new
+file on its own host. Linux and macOS use mode `0600`. Windows inherits
+permissions from the backup directory, so restrict access before exporting.
+The exporter checks the latest registration revision on connected game hosts,
 then waits for those updates and a fresh Raft marker to commit and apply.
 For an offline host it includes the last majority-committed revision.
 
@@ -555,6 +606,18 @@ modes, disabled games, pending removals and node schedules.
 It is a single checksummed file independent of Raft storage and snapshot
 blocks. Protect it like the running service. Back up persistent world files,
 local configuration, certificates and secrets separately.
+
+For [replicated permissions](permissions.md#replicate-permissions-with-raft),
+the backup includes the exporting member's committed audit archive. A new
+or returning member fetches missing records from a serving peer after a
+checkpoint. For a complete backup, check `GET /api/perms/audit?limit=1`
+on the exporting member first. If it reports `"history_pending": true`,
+wait for catch-up or select a member with complete history.
+Backups with archived changes use version 3. Rift still reads
+version 2 backups. The application image can occupy up to 2 GiB and the
+combined image and permission history must fit below 4 GiB. If a portable
+export exceeds this size, preserve the member's complete storage directory
+while it is stopped.
 
 To restore, fence any old group that could serve the same traffic. Set up a
 new peer with fresh credentials, a new group name, `peers = {}` and

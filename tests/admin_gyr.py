@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -319,7 +320,8 @@ def edits(p):
                                           'status = { listen = "127.0.0.1:%s"' % blocked.getsockname()[1]),
                           rev, expected=400)
         assert "cannot listen for status" in rejected["error"], rejected
-    assert p.path.read_text() == p.source and not p.http("/api/history")["revisions"]
+    assert p.path.read_text() == p.source
+    assert [row["revision"] for row in p.http("/api/history")["revisions"]] == [rev]
     p.http("/api/config", method="PUT", body=changed, expected=412)
     p.http("/api/config/validate", method="POST", body=p.source.ljust(262144))
     p.http("/api/config/validate", method="POST", body=p.source.ljust(262145), expected=413)
@@ -330,7 +332,7 @@ def edits(p):
     assert status == {"revision": digest(changed), "generation": 2, "applied": True}
     assert p.path.read_text() == changed and p.command("maintenance on", OBSERVER)["ok"]
     p.save("return false", rev, expected=412)
-    assert p.http("/api/history")["revisions"][0]["revision"] == rev
+    assert [row["revision"] for row in p.http("/api/history")["revisions"]] == [digest(changed), rev]
     assert p.http("/api/history/" + rev) == active
     p.http("/api/history/../../rift.lua", expected=404)
     assert p.cli("config", "rollback", rev, digest(changed))["applied"]
@@ -381,14 +383,14 @@ def records(binary, root):
                headers={"If-Match": f'"{digest(source)}"'}, expected=409)
         assert p.path.read_text() == source
         archive.write_text(initial)
-        revisions = []
-        for i in range(19):
-            revisions.append(digest(source))
+        revisions = [digest(source)]
+        for i in range(66):
             source = initial + f"-- archive test {i}\n"
             assert p.save(source, revisions[-1])["applied"]
+            revisions.append(digest(source))
         rows = p.http("/api/history")["revisions"]
-        assert [row["revision"] for row in rows] == revisions[-16:][::-1]
-        assert {file.stem for file in store.glob("*.lua")} == set(revisions[-16:])
+        assert [row["revision"] for row in rows] == revisions[-64:][::-1]
+        assert {file.stem for file in store.glob("*.lua")} == set(revisions[-64:])
         if os.name == "posix":
             assert store.stat().st_mode & 0o077 == 0
             assert all(f.stat().st_mode & 0o077 == 0 for f in store.glob("*"))
@@ -398,8 +400,89 @@ def records(binary, root):
         assert (store / "audit.previous.jsonl").stat().st_size >= 1048576
         assert [e["action"] for e in p.http("/api/audit")["events"]] == ["maintenance"]
     with run(binary, root, source) as p:
-        assert {row["revision"] for row in p.cli("history")["revisions"]} == set(revisions[-16:])
-        assert p.cli("config", "rollback", revisions[-1], digest(source))["applied"]
+        assert {row["revision"] for row in p.cli("history")["revisions"]} == set(revisions[-64:])
+        assert p.cli("config", "rollback", revisions[-2], digest(source))["applied"]
+
+
+def host_edits(binary, root):
+    root.mkdir()
+    initial = configuration()
+    second = initial + "-- deployed by file\n"
+    bad = "return { broken ="
+    first_id, second_id = digest(initial), digest(second)
+    with run(binary, root, initial) as p:
+        # A missing archive can be reconstructed from the running source
+        # even though the file on disk has already been replaced.
+        archive = root / "rift.lua.records" / (first_id + ".lua")
+        assert archive.read_text() == initial
+        archive.unlink()
+        p.path.write_text(second)
+        assert p.http("/api/config") == {"source": initial, "revision": first_id, "disk_revision": second_id}
+        p.save(initial, first_id, expected=412)
+        assert p.path.read_text() == second
+        assert p.command("reload")["ok"]
+        assert archive.read_text() == initial
+        assert p.command("reload")["ok"]
+        assert p.cli("config") == {"source": second, "revision": second_id}
+        assert [row["revision"] for row in p.cli("history")["revisions"]] == [second_id, first_id]
+        assert p.http("/api/history/" + first_id)["source"] == initial
+    with run(binary, root, second) as p:
+        p.path.write_text(bad)
+        p.cli("reload", success=False)
+        rejected = p.http("/api/config")
+        assert rejected == {"source": second, "revision": second_id, "disk_revision": digest(bad)}
+        p.http("/api/history/" + digest(bad), expected=404)
+        p.save(initial, second_id, expected=412)
+        assert p.path.read_text() == bad
+        assert p.cli("config", "rollback", first_id, rejected["disk_revision"])["applied"]
+        assert p.path.read_text() == initial and p.cli("config")["source"] == initial
+        assert [row["revision"] for row in p.cli("history")["revisions"]] == [first_id, second_id]
+        p.path.unlink()
+        assert p.cli("config") == {"source": initial, "revision": first_id, "disk_revision": None}
+        p.save(second, first_id, expected=503)
+    print("ok: file reload history, conflict detection, active source and rollback after restart")
+
+
+def watch_history(binary, root):
+    # No operator listeners until the third deployment. Earlier file-based
+    # updates must still be available after the dashboard is enabled.
+    from managed_gyr import await_condition
+
+    root.mkdir()
+    path = root / "rift.lua"
+    store = root / "rift.lua.records"
+    initial = configuration().split("  admin =")[0] + "}\n"
+    changed = initial + "-- watched file\n"
+    enabled = configuration()
+    path.write_text(initial)
+    with (root / "log").open("wb") as stream:
+        process = subprocess.Popen([binary, "--config", path, "--watch"], cwd=root,
+                                   env=os.environ | VARIABLES, stdout=stream, stderr=stream)
+        try:
+            def saved(source):
+                assert process.poll() is None, (root / "log").read_text()
+                return (store / (digest(source) + ".lua")).is_file()
+
+            await_condition(lambda: saved(initial))
+            path.write_text(changed)
+            await_condition(lambda: saved(changed))
+            path.write_text(enabled)
+            if os.name == "posix":
+                process.send_signal(signal.SIGHUP)
+            await_condition(lambda: saved(enabled))
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+    assert process.returncode == 0, (root / "log").read_text()
+    with run(binary, root, enabled) as p:
+        assert [row["revision"] for row in p.cli("history")["revisions"]] == [
+            digest(enabled), digest(changed), digest(initial)]
+        assert p.http("/api/history/" + digest(changed))["source"] == changed
+    print("ok: watch and signal reloads preserved before enabling operator listeners")
 
 
 def alternatives(binary, root):
@@ -611,6 +694,142 @@ def readiness(binary, root):
             await_condition(lambda: p.http("/api/status")["ready"])
 
 
+def retire_backends(binary, root):
+    from proxy import Backend, Player
+
+    root.mkdir()
+    lobby, games = Backend("lobby"), Backend("games")
+    try:
+        initial = configuration(lobby.port, games.port)
+        spare = initial.replace('backends = {', 'backends = { spare = "127.0.0.1:1",')
+        dangling = initial.replace(f'lobby = "127.0.0.1:{lobby.port}", ', "")
+        retired = dangling.replace('public = "lobby"', 'public = "games"')
+        with run(binary, root, spare) as p:
+            port = p.ports["listening"]
+            with contextlib.closing(Player(port, "Alice", 769)) as alice:
+                assert alice.where() == "lobby"
+                assert p.command("drain lobby on")["ok"]
+                p.path.write_text(initial)
+                assert p.command("reload")["ok"]
+                p.command("drain spare on", expected=404)
+                p.save(dangling, digest(initial), expected=400)
+                assert p.path.read_text() == initial and alice.where() == "lobby"
+                assert p.save(retired, digest(initial))["applied"]
+                state = p.http("/api/status")
+                assert state["backends_total"] == 1
+                assert [b["name"] for b in state["backends"]] == ["games"]
+                assert state["players"][0]["server"] == "lobby"
+                assert not p.metrics(backend="lobby")
+                p.command("drain lobby off", expected=404)
+                alice.echo(b"still connected")
+                alice.command("server")
+                listing = alice.message()
+                assert b"games" in listing and b"lobby" not in listing, listing
+                with contextlib.closing(Player(port, "Bob", 769)) as bob:
+                    assert bob.where() == "games"
+                    # A different backend may be added while Alice still
+                    # holds her old slot, then she can transfer out of it.
+                    added = retired.replace("backends = {", f'backends = {{ new = "127.0.0.1:{lobby.port}",')
+                    assert p.save(added, digest(retired))["applied"]
+                    assert next(row for row in p.http("/api/players")["players"]
+                                if row["name"] == "Alice")["server"] == "lobby"
+                    assert p.command("transfer Alice games")["ok"]
+                    alice.moved()
+                    assert alice.where() == bob.where() == "games"
+                    assert p.cli("config", "rollback", digest(initial), digest(added))["applied"]
+                    assert p.metrics(backend="lobby")["rift_backend_draining"] == 0
+                    assert p.command("transfer Alice lobby")["ok"]
+                    alice.moved()
+                    assert alice.where() == "lobby"
+                    assert bob.where() == "games"
+                # Churn more distinct destinations than fit in the table
+                # while a long-lived connection holds a different slot.
+                source = initial
+                for batch in range(3):
+                    entries = "".join(f's{batch}_{i} = "127.0.0.1:{26000+i}",' for i in range(185))
+                    replacement = initial.replace("backends = {", "backends = {" + entries)
+                    assert p.save(replacement, digest(source))["applied"]
+                    assert p.http("/api/status")["backends_total"] == 187
+                    assert alice.where() == "lobby"
+                    source = replacement
+                assert p.save(initial, digest(source))["applied"]
+    finally:
+        lobby.close()
+        games.close()
+    print("ok: remove, drain and reuse static backends with live players")
+
+
+def retire_queue(binary, root):
+    from proxy import Backend, Player
+
+    root.mkdir()
+    with contextlib.ExitStack() as stack:
+        lobby = stack.enter_context(contextlib.closing(Backend("lobby")))
+        games = stack.enter_context(contextlib.closing(Backend("games")))
+        base = configuration(lobby.port, games.port)
+        initial = base.replace('routes =', 'queue = { capacity = { games = 1 } }, routes =')
+        retired = base.replace(f', games = "127.0.0.1:{games.port}"', "")
+        p = stack.enter_context(run(binary, root, initial))
+        port = p.ports["listening"]
+        alice = stack.enter_context(contextlib.closing(Player(port, "Alice", 769)))
+        bob = stack.enter_context(contextlib.closing(Player(port, "Bob", 769)))
+        bob.command("server games")
+        bob.moved()
+        assert bob.where() == "games"
+        alice.command("queue games")
+        assert b"position 1" in alice.message()
+        assert p.save(retired, digest(initial))["applied"]
+        assert b"expired" in alice.message()
+        assert p.metrics()["rift_players_queued"] == 0
+        assert alice.where() == "lobby" and bob.where() == "games"
+        bob.command("hub")
+        bob.moved()
+        assert bob.where() == "lobby"
+        assert p.save(initial, digest(retired))["applied"]
+        alice.command("server games")
+        alice.moved()
+        assert alice.where() == "games"
+    print("ok: retired queue clears pending tickets and allows reactivation")
+
+
+def retire_mixed(binary, root):
+    from managed_gyr import command, free_range
+    from proxy import Backend, Player
+
+    root.mkdir()
+    with contextlib.ExitStack() as stack:
+        worlds = {key: stack.enter_context(contextlib.closing(Backend(key))) for key in ("lobby", "games")}
+        port = free_range(2)
+        group = f"service_groups = {{pool={{instances=0,port_range={{{port},{port + 1}}},{command()} }}}},"
+        initial = configuration(worlds["lobby"].port, worlds["games"].port).replace("routes =", group + " routes =")
+        p = stack.enter_context(run(binary, root, initial))
+        # Use the first slot whatever order Lua assigned to the two keys.
+        first, second = [row["name"] for row in p.http("/api/status")["backends"]]
+        dynamic = initial.replace('routes = { public = "lobby" },',
+                                  'routes = {}, on_initial_server=function(p) return "' + first + '" end,')
+        assert p.save(dynamic, digest(initial))["applied"]
+        player = stack.enter_context(contextlib.closing(Player(p.ports["listening"], "Alice", 769)))
+        assert player.where() == first
+        removed = re.sub(rf'{first} = "127\.0\.0\.1:{worlds[first].port}"(, )?', "", dynamic)
+        removed = removed.replace(f'return "{first}"', f'return "{second}"')
+        assert p.save(removed, digest(dynamic))["applied"]
+        # The remaining destination precedes a fixed range of managed
+        # slots. A new backend must be appended without moving that range.
+        added = removed.replace("backends = {", f'backends = {{ new = "127.0.0.1:{worlds[first].port}", ')
+        assert p.save(added, digest(removed))["applied"]
+        assert player.where() == first
+        player.command("hub")
+        player.moved()
+        assert player.where() == second
+        player.command("server new")
+        player.moved()
+        assert player.where() == first
+        assert p.http("/api/players")["players"][0]["server"] == "new"
+        assert p.command("reload")["ok"]
+        assert player.where() == first
+    print("ok: dynamic hub and static backend replacements beside managed groups")
+
+
 def players(binary, root):
     from minecraft import status
     from proxy import Backend, Player
@@ -750,10 +969,15 @@ def main():
             assert p.http("/api/audit")["events"]
         alternatives(binary, root / "named")
         records(binary, root / "records")
+        host_edits(binary, root / "host-edits")
+        watch_history(binary, root / "watch-history")
         readiness(binary, root / "health")
         extensions(binary, root / "extensions")
         secure = tls(binary, root)
         if not args.skip_players:
+            retire_backends(binary, root / "retire")
+            retire_queue(binary, root / "retire-queue")
+            retire_mixed(binary, root / "retire-mixed")
             players(binary, root)
             backup_control(binary, root / "managed")
     print("Admin CLI, dashboard API, access, status, reload, history, audit and plugin extensions passed."

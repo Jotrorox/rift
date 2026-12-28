@@ -124,3 +124,32 @@ fn caves_standins_invalidate_changed_slots() {
     translate.rewrite(&mut t, &click, false, translate.PLAY, &mut invalid_button).unwrap()
     assert(str.contains(&invalid_button, "Netherite Sword"))
 }
+
+#[test]
+fn caves_creative_standins_once_per_player_slot() {
+    var t = translate.new(578, 735)
+    for i in 36..38 {
+        var packet: [u8; >..] = []
+        standin_slot(&mut packet, 735, 606, i == 37)
+        packet[1] = 0
+        packet[3] = i as u8
+        var visible: [u8; >..] = []
+        translate.rewrite(&mut t, &packet, true, translate.PLAY, &mut visible).unwrap()
+        assert(str.contains(&visible, if i == 37 { "Dawn" } else { "Netherite Sword" }))
+    }
+    for i in 36..38 {
+        var packet: [u8; >..] = []
+        standin_slot(&mut packet, 735, 606, i == 37)
+        var copy = translate.new(578, 735)
+        var visible: [u8; >..] = []
+        translate.rewrite(&mut copy, &packet, true, translate.PLAY, &mut visible).unwrap()
+        var creative: [u8; >..] = [38, 0, i as u8]
+        creative.extend(&visible[4..visible.len()])
+        var expected: [u8; >..] = [39, 0, i as u8]
+        expected.extend(&packet[4..packet.len()])
+        check(&mut t, false, &creative, &expected)
+        var replay: [u8; >..] = []
+        translate.rewrite(&mut t, &creative, false, translate.PLAY, &mut replay).unwrap()
+        assert(replay[4] == 211 && replay[5] == 4)
+    }
+}

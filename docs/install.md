@@ -104,6 +104,7 @@ server names on those connections. It uses the proxy's [address parser](../src/p
 The private copy includes the [I/O capacity patch](../scripts/gyr-io-capacity.patch),
 [POSIX reload support](../scripts/gyr-sighup.patch),
 [255-member Raft support](../scripts/gyr-raft-members.patch),
+[Windows Raft storage and write-through renames](../scripts/gyr-raft-windows.patch),
 the worker's [WASI file support](../components/support/wasi_files.gyr)
 and a [QUIC receive buffer patch](../scripts/gyr-quic-poll.patch).
 Each UDP socket reuses a 64 KiB buffer across polls. This avoids clearing
@@ -218,7 +219,7 @@ reserves a port for a future start.
 After a successful start, Rift keeps a [deployment record](admin.md#records-on-disk)
 beside the configuration. The strict check recognizes this controller's
 live sockets and still probes newly requested addresses. It reports changes
-that need a restart, including gameplay listeners, removed backends, database
+that need a restart, including gameplay listeners, database
 settings, broker identities and persistent storage. Those changes fail the
 check while the controller runs and produce a warning after shutdown.
 A running peer also reports quorum, connectivity, replication lag and pending

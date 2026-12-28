@@ -100,7 +100,7 @@ fn wild_dimension(t: &State, r: &mut Reader) {
 }
 
 fn wild_world(t: &mut State, r: &mut Reader, join: bool) {
-    t.tracked.clear()
+    clear_tracking(t)
     if r.source == 761 && r.target == 762 { discard(t) }
     if r.source == 763 || r.target == 763 { t.immediate = false }
     if join {

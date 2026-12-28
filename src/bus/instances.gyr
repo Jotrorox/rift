@@ -107,11 +107,15 @@ fn commit_instances() {
         let p = &mut INSTANCES[i]
         let q = &PROPOSED[i]
         if p.name.len() == 0 && q.name.len() == 0 { continue }
-        if !str.eq(&p.name, &q.name) { revoke_login(i) } else if !same_grants(&p.publish, &q.publish) || !same_grants(&p.subscribe, &q.subscribe) { expire_sessions(i) }
+        if !str.eq(&p.name, &q.name) {
+            revoke_login(i)
+            drop_remote_login(i)
+        } else if !same_grants(&p.publish, &q.publish) || !same_grants(&p.subscribe, &q.subscribe) {
+            expire_sessions(i)
+        }
         let token = p.token
         INSTANCES[i] = PROPOSED[i]
         INSTANCES[i].token = token
-        if q.name.len() == 0 { drop_remote_login(i) }
         update_export(i)
     }
 }
@@ -132,11 +136,22 @@ fn instance_token(token: &[u8], digest: &[u8]) -> Option<usize> {
     None
 }
 
+// Capture the generation without side effects. An expiry racing a login
+// must never issue a ticket for the generation after revocation.
 fn epoch(id: usize) -> u64 {
-    if id < IDENTITIES { return 0 }
+    if id < IDENTITIES { 0 } else { EPOCHS[id - IDENTITIES] }
+}
+
+fn session_access(id: usize, generation: u64) -> Access {
+    if id < IDENTITIES { return Access.Granted }
     let i = id - IDENTITIES
-    if ROUTES[i] != 0 && !remote_login(i) { drop_remote_login(i) }
-    EPOCHS[i]
+    if EPOCHS[i] != generation { return Access.Withdrawn }
+    if ISSUED[i] { return if managed.owns(i) { Access.Granted } else { Access.Withdrawn } }
+    remote_login(i)
+}
+
+fn valid_epoch(id: usize, generation: u64) -> bool {
+    session_access(id, generation) == Access.Granted
 }
 
 fn expire_sessions(i: usize) {
@@ -147,6 +162,7 @@ fn expire_sessions(i: usize) {
 pub fn revoke_login(i: usize) {
     if !ISSUED[i] { return }
     ISSUED[i] = false
+    KEEPERS[i] = NO_KEEPER
     VERIFIERS[i] = [0; 32]
     INSTANCES[i].token = [0; 32]
     expire_sessions(i)

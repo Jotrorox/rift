@@ -52,6 +52,7 @@ pub struct Backend {
     pub name: [u8; ..32],
     pub addr: socket.SocketAddr,
     pub more: [socket.IpAddr; ..15],
+    pub retired: bool,
 }
 pub struct Host { pub listener: usize, pub name: [u8; ..255], pub backend: usize }
 
@@ -59,9 +60,12 @@ const NOWHERE: socket.SocketAddr = socket.SocketAddr { ip: socket.IpAddr.V4([0; 
 
 pub static var LISTENERS: [Listener; MAX_LISTENERS] = [Listener { name: [], addr: NOWHERE, route: NONE, by_host: false }; MAX_LISTENERS]
 pub static var NLISTENERS: usize = 0
-pub static var BACKENDS: [Backend; MAX_BACKENDS] = [Backend { name: [], addr: NOWHERE, more: [] }; MAX_BACKENDS]
+pub static var BACKENDS: [Backend; MAX_BACKENDS] = [Backend { name: [], addr: NOWHERE, more: [], retired: false }; MAX_BACKENDS]
 pub static var BACKEND_HOSTS: [[u8; ..255]; MAX_BACKENDS] = [[]; MAX_BACKENDS]
 pub static var NBACKENDS: usize = 0
+// Candidate validation only. A replicated queue stores backend numbers,
+// so the file must assign the same slots when read on a fresh process.
+pub static var COLD_LAYOUT: bool = true
 pub static var HOSTS: [Host; MAX_HOSTS] = [Host { listener: 0, name: [], backend: 0 }; MAX_HOSTS]
 pub static var NHOSTS: usize = 0
 pub static var COMMANDS: [[u8; ..32]; MAX_COMMANDS] = [[]; MAX_COMMANDS]
@@ -189,15 +193,25 @@ pub fn instance_label(i: usize) -> [u8; ..32] {
     if INSTANCE_NAMES[i].len() > 0 { INSTANCE_NAMES[i] } else { BACKENDS[i].name }
 }
 
+// Slot numbers stay stable for connected players after a reload. Only
+// present slots are destinations for new connections and transfers.
+pub fn present(i: usize) -> bool { i < NBACKENDS && !BACKENDS[i].retired }
+
+pub fn backend_count() -> usize {
+    var count: usize = 0
+    for i in 0..NBACKENDS { if present(i) { count += 1 } }
+    count
+}
+
 pub fn backend_slot(name: &[u8]) -> Option<usize> {
-    for i in 0..NBACKENDS { if equal(&BACKENDS[i].name, name) { return Some(i) } }
+    for i in 0..NBACKENDS { if present(i) && equal(&BACKENDS[i].name, name) { return Some(i) } }
     None
 }
 
 pub fn backend(name: &[u8]) -> Option<usize> {
     if let Some(i) = backend_slot(name) { return Some(i) }
     if name.len() == 0 { return None }
-    for i in 0..NBACKENDS { if equal(&INSTANCE_NAMES[i], name) { return Some(i) } }
+    for i in 0..NBACKENDS { if present(i) && equal(&INSTANCE_NAMES[i], name) { return Some(i) } }
     None
 }
 

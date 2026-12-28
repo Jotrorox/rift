@@ -240,7 +240,7 @@ def reloads(binary, root):
         path.write_text(initial.replace(":25566", ":25568"))
         strict()
         path.write_text(source(front, services, False))
-        assert "restart" in strict(False)
+        strict()
         path.write_text(source(changed, services))
         assert "listeners" in strict(False)
         path.write_text(initial)
@@ -258,10 +258,14 @@ def reloads(binary, root):
         current = record.read_bytes()
         assert current != original
         strict()
-        path.write_text(initial)
-        assert "removing a backend" in strict(False)
+        path.write_text(initial.replace('public="lobby"', 'public="land"'))
+        strict(False)
         invoke(binary, root, "admin", "--address", f"{HOST}:{admin}", "reload", env=env, ok=False)
         assert record.read_bytes() == current
+        path.write_text(initial)
+        strict()
+        invoke(binary, root, "admin", "--address", f"{HOST}:{admin}", "reload", env=env)
+        assert record.read_bytes() == original
         path.write_text(source(changed, services))
     assert "warning" in strict() and "restart" in strict()
     record.write_bytes(b"corrupt")
@@ -295,28 +299,28 @@ def cluster(binary):
 
     # An offline preflight validates a saved checkpoint and leaves a new
     # directory untouched. A corrupt one must never be treated as a new group.
-    if os.name == "posix":
-        with network(binary, ["solo"]) as nodes:
-            node = nodes[0]
-            store = node.root / "state"
-            store.mkdir()
-            config = node.source(cluster=membership(node, nodes, "", 'storage_path="state",bootstrap=true,'))
-            node.config.write_text(config)
-            strict(node)
-            assert not list(store.iterdir())
-            with socket.socket(type=socket.SOCK_DGRAM) as sock:
-                sock.bind((HOST, node.peer))
-                assert "cluster.listen cannot bind UDP" in strict(node, False)
-            for token in ("z" * 1025, "x" * 40 + "\n"):
-                assert token not in strict(node, False, RIFT_CLUSTER_TOKEN=token)
-            node.start(config)
-            node.stop()
-            node.config.write_text(config.replace("bootstrap=true", "bootstrap=false"))
-            assert "checkpoint validated" in strict(node)
-            state = store / "raft.state"
-            state.write_bytes(b"damaged")
-            assert "incompatible Raft checkpoint" in strict(node, False)
-            assert state.read_bytes() == b"damaged"
+    with network(binary, ["solo"]) as nodes:
+        node = nodes[0]
+        store = node.root / "state"
+        store.mkdir()
+        config = node.source(cluster=membership(node, nodes, "", 'storage_path="state",bootstrap=true,'))
+        node.config.write_text(config)
+        strict(node)
+        assert not list(store.iterdir())
+        with socket.socket(type=socket.SOCK_DGRAM) as sock:
+            sock.bind((HOST, node.peer))
+            assert "cluster.listen cannot bind UDP" in strict(node, False)
+        for token in ("z" * 1025, "x" * 40 + "\n"):
+            assert token not in strict(node, False, RIFT_CLUSTER_TOKEN=token)
+        node.start(config)
+        state = store / "raft.state"
+        wait_for(node.process, node.log, lambda _: state.is_file())
+        node.stop()
+        node.config.write_text(config.replace("bootstrap=true", "bootstrap=false"))
+        assert "checkpoint validated" in strict(node)
+        state.write_bytes(b"damaged")
+        assert "incompatible Raft checkpoint" in strict(node, False)
+        assert state.read_bytes() == b"damaged"
 
     with network(binary, ["alpha", "bravo"]) as nodes:
         left, right = nodes

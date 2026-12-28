@@ -115,14 +115,15 @@ draining = { "games" },
 Use **Configuration** in the dashboard or the
 [CLI configuration editor](admin.md#edit-or-restore-a-configuration) to
 validate a draft against the running process, retain the previous source
-and detect conflicting edits. In the CLI, `rift admin config` returns the
-file on disk. Its SHA-256 `revision` identifies the bytes in that file.
+and detect conflicting edits. On a standalone proxy, `rift admin config`
+returns the running source and its SHA-256 `revision`. When the file
+differs, check `disk_revision` before [replacing it](admin.md#edit-or-restore-a-configuration).
 The numeric `generation` from `rift admin status` identifies the current
 live configuration in this process.
 
 If another deployment tool manages the file, keep a separate copy of the
-previous version. Direct file edits bypass the editor's archive. Validate
-the candidate in its destination directory with the same environment and
+previous version. The operator archive includes successful file reloads.
+Validate the candidate in its destination directory with the same environment and
 file access as the service. In this example the live file is `rift.lua`.
 
 ```sh
@@ -153,12 +154,18 @@ or certificate file.
 
 | Change | How it takes effect |
 | --- | --- |
-| Routes, unmanaged backend addresses, access settings, limits, Lua hooks and plugins | Reload. Existing sockets stay connected. A route change alone does not move players. |
+| Routes, unmanaged backend addresses and removals, access settings, limits, Lua hooks and plugins | Reload. Existing sockets stay connected. A route change alone does not move players. |
 | Web grants, operator token variable names and renewed TLS files | Reload. The running process must already have the new variables. |
 | Admin, web, public status or metrics addresses and web TLS | Reload. A bind failure leaves the existing services in place. |
 | Component code, worker settings, template recipes and compatible group changes | Reload. Check [plugin](plugins.md) and [game](managed-servers.md) lifecycle rules before changing a running service. |
-| Gameplay listeners, online authentication mode, removing a backend, incompatible launch settings, managed state, database or backup policy | Restart. |
-| Broker transport or cluster settings, replicated admission and permission settings | Plan a coordinated restart of affected processes. Individual managed login grants can change on reload. |
+| Gameplay listeners, online authentication mode, incompatible launch settings, managed state, database or backup policy | Restart. |
+| [Network player limit and peer timeouts](clustering.md#change-network-limits) | Deploy a shared edit or reload each voting member with the same values. |
+| Broker transport and other cluster settings | Check the [cluster rollout rules](cluster-configuration.md#roll-out-a-change-that-needs-a-restart). Some settings are fixed for the lifetime of a Raft group. |
+
+Remove references to a retired backend from routes, fallbacks and policies
+in the same edit. Players there can finish or transfer out. With replicated
+queues, the stored slot layout must remain stable. Drain the backend to
+stop new joins without changing that layout.
 
 ## Recover from a backend failure
 
@@ -171,11 +178,20 @@ network = { hubs = { "lobby" } },
 fallbacks = { games = { "lobby" } },
 ```
 
-During play, Rift tries the configured hubs, then fallbacks for the old
-server. The current server is skipped. Draining and access rules still
-apply. A backend policy refusal can end the attempt. If no replacement
-succeeds after a kick, Rift preserves the original disconnect message.
-Set `network.on_kick = "disconnect"` to disable automatic kick recovery.
+When a route names a service group, Rift can try the next eligible
+registered member if a game fails to start, reports an incompatible
+version during discovery, or loses its connection before Login Success.
+A configured group version applies to every member. A numbered destination
+selects only that game. An explicit login refusal stops retries. Once
+the client receives a login plugin or cookie request, a connection
+failure ends that login.
+
+Each member inherits its group's fallbacks after its own, with duplicates
+skipped. During play, Rift tries the configured hubs before these fallbacks.
+It skips the current server and still checks draining and access rules.
+If no replacement succeeds after a kick, Rift preserves the original
+disconnect message. Set `network.on_kick = "disconnect"` to disable
+automatic kick recovery.
 A configured kick hook can supply a specific destination or message.
 Check [monitoring](monitoring.md) for backend failures, switches and
 successful recoveries.

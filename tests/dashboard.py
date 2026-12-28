@@ -47,6 +47,15 @@ def basic(binary):
         assert proxy.cli("status")["generation"] == 9
         assert proxy.cli("config")["source"] == proxy.source
         print("PASS restored configuration on disk and in the running proxy")
+        first = proxy.source + "-- first host edit\n"
+        second = proxy.source + "-- second host edit\n"
+        for source_text in (first, second):
+            proxy.path.write_text(source_text)
+            assert proxy.cli("reload")["ok"]
+        proxy.path.write_text("invalid edit on disk")
+        assert proxy.cli("reload", success=False)
+        exercise("fileReload", proxy.ports["web"], active=second, previous=first)
+        assert proxy.path.read_text() == proxy.cli("config")["source"] == first
 
 
 def cluster(binary):

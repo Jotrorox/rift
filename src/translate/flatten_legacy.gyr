@@ -52,7 +52,7 @@ fn flatten_legacy_world(t: &mut State, r: &mut Reader, joined: bool, cuts: &mut 
         t.slots[11] = 0
     } else {
         if r.source == 340 && t.cached != 0 { discard(t) }
-        t.tracked.clear()
+        clear_tracking(t)
         t.saved.clear()
         t.slots[2] = 0
     }

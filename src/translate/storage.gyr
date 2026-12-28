@@ -34,17 +34,30 @@ fn has_room(list: &Pages, n: usize) -> bool {
     n <= tail + FREE_PAGES * PAGE_SIZE
 }
 
+// Single-page caches and contiguous byte lists share the same global bound.
+// The caller checks FREE_PAGES or has_room before claiming a page.
+fn acquire_page() -> usize {
+    var id = RETURNED
+    if id == 0 { USED += 1; id = USED } else { RETURNED = ARENA[id - 1].next }
+    FREE_PAGES -= 1
+    ARENA[id - 1].bytes.clear()
+    ARENA[id - 1].next = 0
+    id
+}
+
+fn release_page(id: usize) {
+    ARENA[id - 1].next = RETURNED
+    RETURNED = id
+    FREE_PAGES += 1
+}
+
 fn append_pages(list: &mut Pages, data: &[u8]) {
     var pos: usize = 0
     while pos < data.len() {
         if list.last == 0 || ARENA[list.last - 1].bytes.len() == PAGE_SIZE {
-            var id = RETURNED
-            if id == 0 { USED += 1; id = USED } else { RETURNED = ARENA[id - 1].next }
-            FREE_PAGES -= 1
+            let id = acquire_page()
             if list.first == 0 { list.first = id } else { ARENA[list.last - 1].next = id }
             list.last = id
-            ARENA[id - 1].bytes.clear()
-            ARENA[id - 1].next = 0
         }
         let tail = &mut ARENA[list.last - 1]
         let end = (pos + PAGE_SIZE - tail.bytes.len()).min(data.len())

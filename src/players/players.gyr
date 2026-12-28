@@ -141,6 +141,31 @@ static var UNUSED: usize = 0
 static var FREE: usize = 0
 static var AVAILABLE: usize = PAGES
 
+// During a transfer the socket task may already have taken a destination
+// out of its mailbox, and may hold a fallback list across an await.
+pub static var SWITCHING: usize = 0
+
+pub fn backend_references() -> [bool; config.MAX_BACKENDS] {
+    var used: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+    for i in 0..LIMIT {
+        let p = &SLOTS[i]
+        if p.active && p.backend < config.MAX_BACKENDS { used[p.backend] = true }
+        var link = p.first
+        while link != 0 {
+            let block = &BLOCKS[link - 1]
+            let target = match block.action {
+                Action.Move(to, _) => to,
+                Action.CommandTransfer(to) => to,
+                Action.ToBackend(to) => to,
+                _ => config.NONE,
+            }
+            if target < config.MAX_BACKENDS { used[target] = true }
+            link = block.next
+        }
+    }
+    used
+}
+
 fn discard(slot: usize) {
     let p = &mut SLOTS[slot]
     if p.last > 0 {
@@ -259,14 +284,14 @@ pub fn transfer_from(slot: usize, backend: usize, reason: &[u8], destination: &[
         "command" => Cause.Command,
         _ => return false,
     }
-    slot < LIMIT && SLOTS[slot].joined && backend < config.NBACKENDS &&
+    slot < LIMIT && SLOTS[slot].joined && config.present(backend) &&
         post(slot, Action.Move(backend, cause), destination, false)
 }
 
 // Only the two-argument /server command and its authenticated peer
 // delivery pass a privileged transfer to the player's socket owner.
 pub fn command_transfer(slot: usize, backend: usize, destination: &[u8] = "") -> bool {
-    slot < LIMIT && SLOTS[slot].joined && backend < config.NBACKENDS &&
+    slot < LIMIT && SLOTS[slot].joined && config.present(backend) &&
         post(slot, Action.CommandTransfer(backend), destination, false)
 }
 

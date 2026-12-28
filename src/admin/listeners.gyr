@@ -109,12 +109,16 @@ pub fn prepare_listeners(verify: bool) -> bool {
         }
         if verify { listener.close() } else if !opening(i, listener, addr) { return false }
     }
-    if !verify && STORE.len() == 0 && (NEXT.services[ADMIN].addr.is_some() || NEXT.services[WEB].addr.is_some()) &&
-        !init_records(&config.PATH) { return invalid("cannot initialize operator records beside the configuration file") }
+    if !verify && STORE.len() == 0 && (NEXT.services[ADMIN].addr.is_some() || NEXT.services[WEB].addr.is_some()) {
+        if !init_records(&config.PATH) { return invalid("cannot initialize operator records beside the configuration file") }
+        if !stage_history(&ACTIVE_SOURCE) { return invalid("cannot archive the active configuration") }
+        finish_history(true)
+    }
     true
 }
 
 pub fn cancel_listeners() {
+    finish_history(false)
     if !RUNNING { return }
     for i in 0..4 {
         if PREPARED[i].id != ACTIVE[i].id {

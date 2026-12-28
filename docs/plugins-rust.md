@@ -125,6 +125,17 @@ configuration, add `serde` with the `derive` feature and use
 `Err` from `init` rejects the component. Each hook receives `&mut self`.
 The SDK drops the instance after `shutdown`.
 
+With `hot_reload = true`, a change to `config_json` alone calls
+`Plugin::reload(&mut self, config: &str) -> Result<(), String>` on the
+running instance with the full new JSON. Returning `Err` rejects the edit,
+as does the default implementation. Validate settings before changing
+state. The [welcome guest](../examples/plugins/rust/src/lib.rs) uses
+`self.settings = rift_plugin::config(config)?` in `reload` and calls it
+from `init`. Try changing `blocked_name` in the sample configuration and
+reloading `rift.lua`. The login rule changes and the menu count stays
+intact. Rebuild and deploy the Wasm file after adding the handler.
+Components with background workers cannot enable hot reload.
+
 Register only the hooks you need with `hook` or `hooks`. An empty list
 enables ordinary hooks. Chat, kick, HTTP and generic events require explicit
 registration. Menu clicks, dialog responses and job completions return
@@ -229,7 +240,7 @@ The [integration test](../tests/sdk_rust.py) runs the compiled guest on
 the paired executables. It checks acknowledgments on a live Minecraft
 connection, operator commands, permission to import each history function,
 localization across reconnects, inherited groups, markup previews,
-the running version and menu state after a component restart.
+the running version and menu state across settings reloads and restarts.
 
 ```sh
 make -C sdk/rust test docs

@@ -21,8 +21,7 @@ fn room(i: usize) -> bool {
     limit == 0 || total_demand(i).reservations < limit
 }
 
-// Retry a lost seat or a lost owner, but avoid starting a whole pool
-// for one failed game launch, protocol mismatch or connection timeout.
+// Retry a lost seat or a lost owner separately from game startup failures.
 pub fn missed_admission(i: usize) -> bool {
     if !distributed(i) { return false }
     // Another allocation can exhaust this host while the admission
@@ -52,10 +51,10 @@ pub fn routable(i: usize, generation: u64 = 0) -> bool {
     false
 }
 
-// Owner status is a snapshot. A different proxy can win the last seat
-// between selection and a fresh reservation. Retry only other members
-// of this same group, never the explicitly addressed numbered endpoint.
-pub fn choose_except(i: usize, tried: &[bool; MAX], generation: u64 = 0, current: usize = config.NONE) -> Option<usize> {
+// A lost seat or connection can be retried on another group member.
+// A numbered endpoint still names exactly one game.
+pub fn choose_except(i: usize, tried: &[bool; MAX], generation: u64 = 0, current: usize = config.NONE,
+    existing_only: bool = false) -> Option<usize> {
     if i >= config.NBACKENDS || CLOSING { return None }
     if generation != 0 {
         if tried[i] || instance_id(i) != generation || !slot_active(i) || !eligible(i) { return None }
@@ -63,19 +62,21 @@ pub fn choose_except(i: usize, tried: &[bool; MAX], generation: u64 = 0, current
     }
     let g = LIVE[i].group
     let across = distributed(i)
-    if !across || i != g.first {
-        for used in tried { if used { return None } }
-    }
     if g.slots == 0 || i != g.first {
-        if across && !slot_active(i) { return None }
+        if tried[i] || across && !slot_active(i) { return None }
         return if eligible(i) { Some(i) } else { None }
     }
     if !across && paused(i) || across && control.CORDON[i] { return None }
     var selected = config.NONE
+    var expand = !existing_only
     for j in g.first..g.first + g.slots {
-        if tried[j] || !eligible(j) || control.drained(j) { continue }
+        if tried[j] {
+            if !across { expand = false }
+            continue
+        }
+        if !eligible(j) || control.drained(j) { continue }
         // Use the capacity already available before waking another host.
-        if across && !slot_active(j) && total_demand(j).reservations == 0 { continue }
+        if across && !slot_active(j) && (existing_only || total_demand(j).reservations == 0) { continue }
         // A transfer can only enter a different game. Keep the current
         // member as a fallback solely to report a same-server request.
         if selected == config.NONE || selected == current {
@@ -93,7 +94,8 @@ pub fn choose_except(i: usize, tried: &[bool; MAX], generation: u64 = 0, current
             selected = j
         }
     }
-    if dev_mode(i) {
+    // Failed launches and connections must not register a whole pool of games.
+    if !expand || dev_mode(i) {
         return if selected == config.NONE { None } else { Some(selected) }
     }
     if across {
@@ -102,8 +104,7 @@ pub fn choose_except(i: usize, tried: &[bool; MAX], generation: u64 = 0, current
         if g.scale && (selected == config.NONE || !room(selected)) {
             if let Some(j) = choose_open(g, tried, false) { return Some(j) }
         }
-    } else if g.scale && LIVE[i].policy.wake && (selected == config.NONE || !room(selected)) &&
-        (now_ms() >= SERVERS[i].scale_at || members(g) == 0) {
+    } else if g.scale && LIVE[i].policy.wake && (selected == config.NONE || !room(selected)) && can_wake(g) {
         // A group with zero minimum can still wake its first instance on demand.
         if let Some(j) = free_member(g) {
             if !register(j, true) { return None }
@@ -139,8 +140,18 @@ fn register(i: usize, start: bool) -> bool {
     activate(i, start)
     instance_event(i, "created")
     let g = LIVE[i].group
+    // Simultaneous losses each incur the normal cooldown. Only a
+    // replacement that itself keeps crashing inherits a longer delay.
+    SERVERS[i].prior_delay = SERVERS[g.first].failure_delay
     SERVERS[g.first].scale_at = now_ms() + g.cooldown_ms as u64
     true
+}
+
+// A new player may wake an empty pool immediately after ordinary scale-down.
+// Losing the last game to a crash must not bypass the replacement backoff.
+fn can_wake(g: Group) -> bool {
+    let s = &SERVERS[g.first]
+    now_ms() >= s.scale_at || s.failure_delay == 0 && members(g) == 0
 }
 
 // An owner's final synchronous check closes the race between proxies.
@@ -153,7 +164,7 @@ fn admit_local(i: usize, increase: usize) -> bool {
     let g = LIVE[i].group
     // Reserve the place during a cooldown. The scaler gives pending
     // reservations priority and starts only if demand is still present.
-    if now_ms() < SERVERS[g.first].scale_at && members(g) > 0 { return true }
+    if !can_wake(g) { return true }
     register(i, true)
 }
 
@@ -184,8 +195,14 @@ fn desired(g: Group, load: usize) -> usize {
     need.max(g.minimum).min(g.slots)
 }
 
-// Scale by one member per cooldown. A manual stop stays in effect. Retire
-// the last idle member first to keep the group's first slot stable.
+// Back off across generations, even when removing the only failed member
+// leaves the pool empty. Never shorten a configured cooldown over five minutes.
+fn failure_delay(cooldown: u64, previous: u64) -> u64 {
+    (previous * 2).min(300000).max(cooldown).max(100)
+}
+
+// Scale by one member per cooldown. Retire failed disposable games ahead
+// of healthy ones, then prefer the last idle member to keep slot one stable.
 fn scale(g: Group, now: u64) {
     if dev_mode(g.first) || moving_group(g.first) { return }
     if OWNER >= g.first && OWNER < g.first + g.slots { return }
@@ -194,13 +211,17 @@ fn scale(g: Group, now: u64) {
     let waiting = SERVERS[g.first].waiting + SERVERS[g.first].remote_waiting
     var load: usize = if waiting >= g.queue_threshold { waiting } else { 0 }
     var live: usize = 0
+    var stable: usize = 0
     var uncertain = false
     var last = config.NONE
+    var failed = config.NONE
+    var failures: usize = 0
     for j in g.first..g.first + g.slots {
         let s = &SERVERS[j]
         if delegated(j) && remote_status(j) <= UNEXPORTED { uncertain = true }
         if owns(j) && evacuating(j) { continue }
-        let reservations = total_demand(j).reservations
+        let demand_ = total_demand(j)
+        let reservations = demand_.reservations.max(demand_.players)
         if !slot_active(j) {
             if across && reservations > 0 {
                 if owns(j) && vacancy(j) == VACANT {
@@ -216,24 +237,56 @@ fn scale(g: Group, now: u64) {
         if delegated(j) {
             if remote_status(j) < SLEEPING { continue }
         } else {
-            if s.disabled || exhausted(j) || across && (s.stopping || control.drained(j)) { continue }
+            if s.disabled || across && (s.stopping || control.drained(j)) { continue }
+            if exhausted(j) {
+                // A keeper can report failure before its child is reaped.
+                // Wait for the worker to finish and for any leases to expire.
+                if owns(j) && !persistent(j) && reservations == 0 && now >= RECOVER_UNTIL[j] &&
+                    !s.start && !s.stopping && s.pid == 0 && s.workdir.len() == 0 && world_offline(j) {
+                    failures += 1
+                    if failed == config.NONE && may_remove(j) { failed = j }
+                }
+                continue
+            }
             if s.state == State.Stopped && !s.stopping { SERVERS[j].start = true }
         }
         live += 1
+        // A broken template can briefly open its port before exiting.
+        // Require a second of local readiness before clearing the delay.
+        if running(j) && (delegated(j) || now >= s.empty_since + 1000) {
+            stable += 1
+            SERVERS[j].prior_delay = 0
+        }
+        // Keep the slot ordering even if the last member is still booting.
+        // Wait for that worker instead of discarding a ready earlier game.
         if reservations == 0 && !s.stopping { last = j }
     }
     if across && now < DISCOVERY_UNTIL { return }
     let need = desired(g, load)
-    if live < need {
+    if stable > 0 && stable >= need { SERVERS[g.first].failure_delay = 0 }
+    // Use spare capacity first. If that replacement fails too, make
+    // room before launching any more copies of the broken template.
+    if live < need && (failed == config.NONE || live + failures <= need) {
         let free = if across { choose_open(g, &[false; MAX], true) } else { free_member(g) }
-        let i = match free { Some(v) => v, None => return }
-        // All owners apply the same placement rule to their latest
-        // snapshot. An owner may only act on its own selected slot.
-        if !owns(i) { return }
-        if !register(i, true) { SERVERS[g.first].scale_at = now + 5000 }
-    } else if live > need && last != config.NONE && owns(last) && !(uncertain && persistent(last)) {
+        if let Some(i) = free {
+            // Only the owner of the selected slot can register it.
+            if !owns(i) || register(i, true) { return }
+            if failed == config.NONE { SERVERS[g.first].scale_at = now + 5000; return }
+        }
+    }
+    if failed != config.NONE {
+        if !persist(failed, Change.Remove) { SERVERS[g.first].scale_at = now + 5000; return }
+        retire(failed)
+        let delay = failure_delay(g.cooldown_ms as u64, SERVERS[failed].prior_delay)
+        SERVERS[g.first].failure_delay = delay
+        SERVERS[g.first].scale_at = now + delay
+    } else if live > need && last != config.NONE && owns(last) && running(last) &&
+        now >= RECOVER_UNTIL[last] && !(uncertain && persistent(last)) {
         if !may_remove(last) || !persist(last, Change.Remove) { SERVERS[g.first].scale_at = now + 5000; return }
         retire(last)
         SERVERS[g.first].scale_at = now + g.cooldown_ms as u64
+    } else if failures > 0 {
+        // Ownership changed. Retain the registration and its files.
+        SERVERS[g.first].scale_at = now + 5000
     }
 }

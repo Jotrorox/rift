@@ -119,7 +119,7 @@ fn trails_join(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) -> Result
     }
     t.registries = 1
     t.player = j.player
-    t.tracked.clear()
+    clear_tracking(t)
     Ok(())
 }
 
@@ -141,7 +141,7 @@ fn trails_respawn(t: &mut State, r: &mut Reader) {
     r.out.extend(&r.bytes[death..end])
     if r.target == 764 { r.out.push(keep) }
     r.mark = r.at
-    t.tracked.clear()
+    clear_tracking(t)
 }
 
 // Change only trim_pattern.value[*].element.decal. A datapack can put

@@ -24,7 +24,9 @@ use str.utf8
 use translate
 use wire
 
-enum Failure { NoSeat, Retry, Denied, Gone, Lost, Kicked, Reconfigure }
+// NextMember permits another registered game. Retry moves on to the
+// next configured destination, for example after a group-wide mismatch.
+enum Failure { NoSeat, NextMember, Retry, Interrupted, Denied, Gone, Lost, Kicked, Reconfigure }
 
 fn reason(p: &mut Player, s: &[u8]) {
     p.failure.clear()
@@ -240,11 +242,18 @@ fn reply(step: Step, l: &Login, packet: &[u8]) -> bool {
 }
 
 async fn login(p: &mut Player, client: Option<&mut Link>, b: &mut Link, t: &mut translate.Route,
-    body: &mut mem.Buffer<u8>) -> Result<(), Failure> {
-    if begin_login(p, b, t, players.properties(p.slot)).is_err() || (await link.flush(b)).is_err() { return Err(Failure.Retry) }
+    body: &mut mem.Buffer<u8>, interruption: &mut Failure) -> Result<(), Failure> {
+    if begin_login(p, b, t, players.properties(p.slot)).is_err() { return Err(Failure.Retry) }
+    if (await link.flush(b)).is_err() { return Err(Failure.NextMember) }
     var l = Login { ids: [], forwarded: false, compressed: false, cookie: [] }
     loop {
-        if (await link.next(b, body)).is_err() { return Err(Failure.Retry) }
+        if let Err(fault) = await link.next(b, body) {
+            if let Fault.Invalid = fault {
+                reason(p, "The server sent an invalid login packet.")
+                return Err(Failure.Denied)
+            }
+            return Err(interruption)
+        }
         let step = match login_step(p, client, b, t, &mut l, mem.values(body), players.properties(p.slot)) {
             Ok(s) => s,
             Err(_) => {
@@ -253,9 +262,19 @@ async fn login(p: &mut Player, client: Option<&mut Link>, b: &mut Link, t: &mut 
             }
         }
         if let Some(c) = client {
+            // A timeout can interrupt a partial client write. After a
+            // complete write, compression survives a retry but a login
+            // plugin or cookie exchange belongs to this backend alone.
+            let previous: Failure = interruption
+            interruption = Failure.Gone
             if (await link.flush(c)).is_err() { return Err(Failure.Gone) }
+            interruption = match step {
+                Step.More => previous,
+                Step.Query(_) | Step.Cookie => Failure.Interrupted,
+                _ => Failure.Gone,
+            }
         }
-        if (await link.flush(b)).is_err() { return Err(Failure.Retry) }
+        if (await link.flush(b)).is_err() { return Err(interruption) }
         match step {
             Step.Success => return Ok(()),
             Step.Gone => return Err(Failure.Gone),
@@ -265,7 +284,7 @@ async fn login(p: &mut Player, client: Option<&mut Link>, b: &mut Link, t: &mut 
                 let c = match client { Some(c) => c, None => return Err(Failure.Denied) }
                 if (await link.next(c, body)).is_err() || !reply(step, &l, mem.values(body)) { return Err(Failure.Gone) }
                 if link.queue(b, mem.values(body)).is_err() || (await link.flush(b)).is_err() {
-                    return Err(Failure.Retry)
+                    return Err(interruption)
                 }
             }
         }
@@ -276,22 +295,23 @@ async fn connect(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Ro
     body: &mut mem.Buffer<u8>, to: usize) -> Result<Link, Failure> {
     p.trace.backend = to
     let dest = config.BACKENDS[to]
-    var version = policy.CURRENT.versions[to]
-    if version == 0 {
-        version = p.protocol
-        if policy.CURRENT.detect && policy.clients(to) != 0 {
-            version = await translate.detect(&dest, p.protocol)
-        }
-    }
+    // A configured version applies to the whole group. Status discovery
+    // is per address, so an incompatible member can have a compatible peer.
+    let declared = policy.CURRENT.versions[to]
+    let discover = declared == 0 && policy.CURRENT.detect && policy.clients(to) != 0
+    let version = if discover {
+        await translate.detect(&dest, p.protocol)
+    } else if declared != 0 { declared } else { p.protocol }
+    let mismatch = if discover { Failure.NextMember } else { Failure.Retry }
     if version != p.protocol && !translate.accepts(policy.clients(to), p.protocol, version) {
         reason(p, "This server runs a different, unsupported Minecraft version.")
         logger.attempt(&p.trace, "connect", "protocol_mismatch", "InvalidData", &p.failure)
-        return Err(Failure.Retry)
+        return Err(mismatch)
     }
     if version < 393 && policy.velocity() {
         reason(p, "This server is too old for Velocity forwarding.")
         logger.attempt(&p.trace, "connect", "protocol_mismatch", "InvalidData", &p.failure)
-        return Err(Failure.Retry)
+        return Err(mismatch)
     }
     if !translate.target(t, version) {
         reason(p, "Could not prepare the protocol translation.")
@@ -303,18 +323,19 @@ async fn connect(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Ro
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             logger.attempt(&p.trace, "connect", "connect_error", "IoError", os.strerror(e))
-            return Err(Failure.Retry)
+            return Err(Failure.NextMember)
         }
         Err(_) => {
             stats.CONNECT_TIMEOUTS += 1
             logger.attempt(&p.trace, "connect", "connect_timeout", "TimedOut", "The connection to the server timed out.")
-            return Err(Failure.Retry)
+            return Err(Failure.NextMember)
         }
     }
     var b = link.of(sock)
     bus.permission_login(&p.uuid)
     reason(p, "The server closed the connection during login.")
-    match await with_timeout(ms.ms(), login(p, client, &mut b, t, body)) {
+    var interruption = Failure.NextMember
+    match await with_timeout(ms.ms(), login(p, client, &mut b, t, body, &mut interruption)) {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
             logger.attempt(&p.trace, "login", "login_error", "ConnectionAborted", &p.failure)
@@ -326,7 +347,7 @@ async fn connect(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Ro
             b.close()
             reason(p, "The server did not finish login in time.")
             logger.attempt(&p.trace, "login", "login_timeout", "TimedOut", &p.failure)
-            return Err(Failure.Retry)
+            return Err(interruption)
         }
     }
     if translate.old_client(t) || translate.old_backend(t) {
@@ -420,7 +441,9 @@ async fn attach(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Rou
         Some(true) => { lease.managed_ready = true }
         Some(false) => {
             close(lease)
-            return Err(if managed.missed_admission(to) { Failure.NoSeat } else { Failure.Retry })
+            // A failed launch leaves the client free to try an existing
+            // sibling. Only a missed admission may allocate a new game.
+            return Err(if managed.missed_admission(to) { Failure.NoSeat } else { Failure.NextMember })
         }
         None => { close(lease); return Err(Failure.Gone) }
     }

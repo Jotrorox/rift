@@ -56,12 +56,15 @@ async fn initial(p: &mut Player, c: &mut Link, t: &mut translate.Route, body: &m
         reason(p, "You cannot join this server.")
         return Err(Failure.Denied)
     }
+    // A group and one of its members can both occur in the same list.
+    // Each backend gets at most one attempt.
+    var tried: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
     for i in 0..options.len() {
         let candidate = options[i]
         if !access(p, candidate) { continue }
-        var tried: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+        var existing_only = false
         let requested = if candidate == target { generation } else { 0 }
-        while let Some(to) = managed.choose_except(candidate, &tried, requested) {
+        while let Some(to) = managed.choose_except(candidate, &tried, requested, config.NONE, existing_only) {
             tried[to] = true
             match await attach(p, Some(c), t, body, to, requested) {
                 Ok((b, lease)) => {
@@ -70,6 +73,7 @@ async fn initial(p: &mut Player, c: &mut Link, t: &mut translate.Route, body: &m
                     return Ok(b)
                 }
                 Err(Failure.NoSeat) => {}
+                Err(Failure.NextMember) => { existing_only = true }
                 Err(Failure.Retry) => break,
                 Err(e) => return Err(e),
             }
@@ -110,18 +114,22 @@ async fn change(p: &mut Player, t: &mut translate.Route,
     body: &mut mem.Buffer<u8>, options: &[usize], recovery: bool, generation: u64 = 0) -> Result<(Link, Reservation), Failure> {
     let at = players.SLOTS[p.slot].backend
     reason(p, "You cannot join this server.")
+    var tried: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+    var attempted = false
     for i in 0..options.len() {
         var candidate = options[i]
         var requested = generation
         if !access(p, candidate) { continue }
         var redirected = false
-        var tried: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
-        while let Some(to) = managed.choose_except(candidate, &tried, requested, at) {
-            tried[to] = true
+        var existing_only = false
+        while let Some(to) = managed.choose_except(candidate, &tried, requested, at, existing_only) {
             if to == at {
-                reason(p, "You are already on this server.")
+                // The current game can be the last member left after a
+                // sibling failed. Preserve the actual transfer error.
+                if !attempted { reason(p, "You are already on this server.") }
                 break
             }
+            tried[to] = true
             if !access(p, to) { continue }
             let attempt = Attempt { source: config.instance_label(at), target: config.instance_label(to), cause: p.cause }
             // Ask about the actual member. Pin active games across a yielding
@@ -143,15 +151,19 @@ async fn change(p: &mut Player, t: &mut translate.Route,
                     candidate = a.backend
                     requested = a.generation
                     redirected = true
-                    tried = [false; config.MAX_BACKENDS]
+                    // A redirect may explicitly approve this same member.
+                    tried[to] = false
+                    existing_only = false
                     continue
                 }
             }
             match await attach(p, None, t, body, to, occupant, Some(attempt)) {
                 Ok(pair) => return Ok(pair),
                 Err(e) => {
+                    attempted = true
                     await report_transfer(p, false)
                     if let Failure.NoSeat = e { continue }
+                    if let Failure.NextMember = e { existing_only = true; continue }
                     if let Failure.Retry = e { break }
                     return Err(e)
                 }
@@ -335,6 +347,11 @@ async fn admitted(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>,
             t.close()
             return
         }
+        Err(Failure.Interrupted) => {
+            logger.failed(&p.trace, "login", "login_error", "ConnectionAborted", &p.failure)
+            t.close()
+            return await kick(p, c, "", &p.failure)
+        }
         Err(Failure.Denied) => {
             logger.failed(&p.trace, "login", "login_denied", "PermissionDenied", &p.failure)
             t.close()
@@ -362,7 +379,10 @@ async fn admitted(p: &mut Player, c: &mut Link, body: &mut mem.Buffer<u8>,
             continue
         }
         var fresh = translate.route(p.protocol)
-        match await replacement(p, c, &mut b, &mut t, &mut fresh, body, flow) {
+        players.SWITCHING += 1
+        let result = await replacement(p, c, &mut b, &mut t, &mut fresh, body, flow)
+        players.SWITCHING -= 1
+        match result {
             Ok(next) => {
                 b.close()
                 b = next

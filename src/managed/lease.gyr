@@ -1,4 +1,4 @@
-// The keeper speaks only on loopback. The session key is new on every
+// Keeper control is loopback-only. The session key is new on every
 // launch. Gyr's authenticated records separate requests from replies. A
 // read-only probe discovers the next sequence. Only a fresh sequence can
 // extend the lease or submit a command. A duplicate gets the same receipt.
@@ -46,7 +46,7 @@ fn phase() -> u8 {
 }
 
 fn apply_command(op: u8, data: &[u8]) -> bool {
-    if op == HEARTBEAT { return data.len() == 0 }
+    if op == HEARTBEAT { return set_login_proof(data) }
     if op == STOP || op == FORCE {
         if data.len() != 0 { return false }
         if phase() == READY || phase() == PENDING || phase() == ENDING { request_stop(0, true) }
@@ -81,9 +81,14 @@ fn receipt(message: &mut [u8], received: usize) -> usize {
     bytes.set_u64be(message, 1, NEXT_COMMAND)
     bytes.set_u32be(message, PREFIX, SERVERS[0].pid as u32)
     message[PREFIX + 4] = if seq == 0 || LAST_ACCEPTED { 1 } else { 0 }
+    var size = PREFIX + 5
+    if op == HEARTBEAT && n == PREFIX + 32 && LAST_ACCEPTED {
+        bytes.set_u16be(message, size, PROOF_PORT)
+        size += 2
+    }
     let error = &SERVERS[0].error
-    for j in 0..error.len() { message[PREFIX + 5 + j] = error[j] }
-    let size = PREFIX + 5 + error.len()
+    for j in 0..error.len() { message[size + j] = error[j] }
+    size += error.len()
     storage.seal(&SECRET, REPLY, &message[0..size], message).unwrap_or(0)
 }
 
@@ -118,7 +123,7 @@ async fn own_world(u: &mut udp.Udp) -> bool {
     let m = match file.lstat(&LIVE[0].directory) { Ok(m) => m, Err(_) => return false }
     if m.kind != file.Kind.Dir || !port_free(0) { return false }
     SERVERS[0].deadline = now_ms() + LIVE[0].policy.start_ms as u64
-    let clean = await run_child(0, Some(u))
+    let clean = await run_kept_game(u)
     await finish_limits(0)
     SERVERS[0].state = if clean { State.Stopped } else { State.Failed }
     // Return the real exit status, even to a controller that did not

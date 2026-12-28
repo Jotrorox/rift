@@ -87,8 +87,8 @@ end)
     return hooks + source
 
 
-def api(node, path, body=None, *, method=None, status=200, token="RIFT_ADMIN_TOKEN"):
-    client = node.admin_client()
+def api(node, path, body=None, *, method=None, status=200, token="RIFT_ADMIN_TOKEN", timeout=5):
+    client = node.admin_client(timeout=timeout)
     try:
         if method is None:
             method = "GET" if body is None else "POST"

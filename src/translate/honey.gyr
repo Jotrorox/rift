@@ -45,7 +45,7 @@ fn honey(t: &mut State, source: i32, to: i32, down: bool, raw: i32, body: &mut [
         }
     }
     wire.put_varint(out, mapped)
-    if !down { honey_input(&mut r, id) } else {
+    if !down { honey_input(t, &mut r, id) } else {
         match id {
             0 | 3 | 5 => honey_spawn(t, &mut r, id, cuts),
             7 => honey_stats(&mut r),
@@ -59,19 +59,7 @@ fn honey(t: &mut State, source: i32, to: i32, down: bool, raw: i32, body: &mut [
                     if r.bad { return Err(Fault.Invalid) }
                 }
             }
-            20 => {
-                skip(&mut r, 1)
-                let n = int16(&mut r)
-                if n > 32767 { return Err(Fault.Invalid) }
-                for _i in 0..n {
-                    slot(&mut r)
-                    if r.bad { return Err(Fault.Invalid) }
-                }
-            }
-            22 => {
-                skip(&mut r, 3)
-                slot(&mut r)
-            }
+            20 | 22 => inventory_entries(t, &mut r, id == 20),
             23 => {
                 item_id(&mut r)
                 let _ = vint(&mut r)
@@ -128,11 +116,9 @@ fn honey(t: &mut State, source: i32, to: i32, down: bool, raw: i32, body: &mut [
     Ok(())
 }
 
-fn honey_input(r: &mut Reader, id: i32) {
-    if id == 9 {
-        skip(r, 6)
-        let _ = vint(r)
-    } else if id == 38 { skip(r, 2) }
+fn honey_input(t: &mut State, r: &mut Reader, id: i32) {
+    if id == 9 { inventory_click(t, r); return }
+    if id == 38 { inventory_creative(t, r); return }
     slot(r)
     if id == 12 {
         let _ = flag(r)
@@ -156,7 +142,7 @@ fn dig_ack(r: &mut Reader) -> Result<(), Fault> {
 }
 
 fn honey_world(t: &mut State, r: &mut Reader, join: bool) {
-    t.tracked.clear()
+    clear_tracking(t)
     if join {
         t.player = int32(r)
         skip(r, 1)

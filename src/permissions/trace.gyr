@@ -1,26 +1,6 @@
 use encoding.json
 use fmt
 
-fn audit_events(o: &Options, out: &mut [u8; >..]) {
-    let s = current()
-    var indices: [usize; ..128] = []
-    for i in 0..s.log.len() {
-        let a = &s.log[i]
-        if a.revision <= o.since.unwrap_or(0) { continue }
-        if !event_actor(a, &o.actor) { continue }
-        if !event_subject(a, &o.subject) { continue }
-        indices.push(i)
-        if o.since.is_some() && indices.len() == o.limit { break }
-    }
-    fmt.push(out, "{{\"revision\":{},\"events\":[", s.revision)
-    let start = indices.len() - indices.len().min(o.limit)
-    for i in start..indices.len() {
-        if i > start { out.push(b',') }
-        event_json(&s.log[indices[i]], out)
-    }
-    out.extend("]}")
-}
-
 fn why_lost(i: usize, best: &Match, spec: usize, ctx: &Context) -> &flash [u8] {
     let e = &SCRATCH.entries[i]
     if !subset(&e.ctx, ctx) { return "inactive contexts" }

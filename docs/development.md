@@ -151,6 +151,23 @@ bundle. See [database connection settings](database.md).
 .venv/bin/python tests/database_gyr.py --binary ./rift --postgres --mariadb
 ```
 
+For [connection recovery](../tests/database_recovery.py), point the same
+variables at fresh, empty databases on `127.0.0.1` or `localhost`. This test
+disconnects an owner and a standby, checks admission during outages and
+verifies that an earlier owner cannot overwrite a takeover. Use the explicit
+local options `?sslmode=disable` and `?require_ssl=false` without a CA to
+also exercise connection loss on either side of `COMMIT`.
+Run the `--cluster` variant against separate empty databases to check that
+the player directory and Lua store catch up from Raft after an outage. On
+POSIX systems, `--checkpoint` uses another set of empty databases to verify
+that a live Raft checkpoint saves its server placements after recovery.
+Run `--move source` and `--move target` separately with fresh databases to
+test a game move while the old or new host has lost its database connection.
+
+```sh
+.venv/bin/python tests/database_recovery.py --binary ./rift --postgres --mariadb
+```
+
 To test SQL mirrors after restoring a Raft backup, point the same variables
 at a second set of empty databases. The [directory test](../tests/cluster_directory.py)
 checks each record against a player that logged in through the game socket.
@@ -297,7 +314,13 @@ the native host it starts the extracted CLI from another working directory,
 initializes and validates a configuration, then checks a Wasm component,
 a trusted LuaJIT plugin and SQLite together. On Unix it repeats that check
 through a symlink.
-The release workflow also exercises the Windows package on a Windows runner.
+The Windows CI job also runs the extracted proxy as three Raft voters. To
+repeat the storage checks from a Windows checkout, install
+`tests/requirements-quic.txt` with pip and run
+`python tests/cluster_storage.py --binary PATH/TO/rift.exe`. The test uses
+temporary directories and loopback ports. It checks exclusive locking, a
+full-cluster crash, corrupt checkpoints, backup, failed replacement and
+recovery into a new group.
 
 ## Release checks
 

@@ -27,6 +27,10 @@ fn reservations_are_exclusive_and_mailboxes_follow_sessions() {
     assert(players.move_to(slot, 1))
     players.joined(slot, 1)
     assert(players.count(0) == 0 && players.count(1) == 1)
+    // An undelivered packet and a queued transfer can still carry the
+    // old numeric slot after the player has moved away.
+    let pinned = players.backend_references()
+    assert(pinned[0] && pinned[1])
     var body: [u8; >..<] = []
     assert(matches_message(players.take(slot, &mut body).unwrap()))
     assert(str.eq(&body, "welcome"))
@@ -36,6 +40,12 @@ fn reservations_are_exclusive_and_mailboxes_follow_sessions() {
         _ => assert(false),
     }
     assert(str.eq(&body, &data))
+    assert(!players.backend_references()[0])
+    config.BACKENDS[0].retired = true
+    assert(!players.move_to(slot, 0) && !players.command_transfer(slot, 0))
+    config.BACKENDS[0].retired = false
+    assert(players.command_transfer(slot, 0))
+    assert(players.backend_references()[0])
     assert(players.kick(slot, "bye"))
     assert(!players.send(slot, "late"))
     body.clear()

@@ -8,6 +8,7 @@ use os.clock
 use os.file
 use os.process
 use os.sys
+use str
 use thread
 
 struct Launch { runner: [u8; ..4096], start: Start, destination: Option<Start>, replace: bool }
@@ -133,7 +134,7 @@ fn begin(s: &Session, start: &Start) -> bool {
     // A login may include DNS, connect, TLS, ownership and schema setup.
     // The worker bounds each database step. This additional deadline also
     // covers a stalled or mismatched worker that no longer reads its pipe.
-    var until = clock.monotonic_us() + s.timeout * 8 + 3000000
+    var until = clock.monotonic_us() + s.timeout * 12 + 3000000
     if n == 0 || !write_all(&s.feed, &header, until) || !write_all(&s.feed, &buf[0..n], until) { return false }
     var pages: usize = 0
     var deadline: u64 = 0
@@ -160,24 +161,41 @@ fn begin(s: &Session, start: &Start) -> bool {
             return false
         }
         thread.qput(Boot.Busy)
-        until = clock.monotonic_us() + s.timeout * 5 + 3000000
+        until = clock.monotonic_us() + s.timeout * 12 + 3000000
     }
 }
 
 fn call(s: &Session, j: Job, input: &[u8], out: &mut [u8; >..<]) -> bool {
-    let until = clock.monotonic_us() + s.timeout + 3000000
-    if !write_all(&s.feed, &ipc.request(j), until) || !write_all(&s.feed, input, until) { return false }
+    request(s, j, input, out, false, false) == Outcome.Success
+}
+
+fn request(s: &Session, j: Job, input: &[u8], out: &mut [u8; >..<], remote: bool, var paused: bool) -> Outcome {
+    // A live SQL write includes BEGIN, the guarded token rotation, the
+    // mutation and COMMIT. Bound the pipe even if the worker itself stalls.
+    // Reconnecting may need connect, login, MariaDB autocommit, two
+    // lock attempts, a previous-session lookup and a final token check.
+    let steps: u64 = if paused { 7 } else if remote { 4 } else { 1 }
+    var until = clock.monotonic_us() + steps * s.timeout + 3000000
+    if !write_all(&s.feed, &ipc.request(j), until) || !write_all(&s.feed, input, until) { return Outcome.Failed }
     var header: [u8; 5] = [0; 5]
-    if !read_all(&s.capture, &mut header, until) { return false }
-    let result = match ipc.result(&header, j.op) { Some(r) => r, None => return false }
-    if !result.ok { return false }
+    if !read_all(&s.capture, &mut header, until) { return Outcome.Failed }
+    if remote && str.eq(&header, &ipc.RECONNECTING) {
+        paused = true
+        if j.op == Op.Ping { thread.qput(Health { outcome: Outcome.Unavailable, pending: true }) }
+        // A fresh login, lock and receipt check may precede one retry.
+        until = clock.monotonic_us() + s.timeout * 11 + 3000000
+        if !read_all(&s.capture, &mut header, until) { return Outcome.Failed }
+    }
+    if remote && paused && str.eq(&header, &ipc.UNAVAILABLE) { return Outcome.Unavailable }
+    let result = match ipc.result(&header, j.op) { Some(r) => r, None => return Outcome.Failed }
+    if !result.ok { return Outcome.Failed }
     var block: [u8; ipc.BLOCK] = [0; ipc.BLOCK]
     while out.len() < result.size {
         let n = (result.size - out.len()).min(block.len())
-        if !read_all(&s.capture, &mut block[0..n], until) { return false }
+        if !read_all(&s.capture, &mut block[0..n], until) { return Outcome.Failed }
         out.extend(&block[0..n])
     }
-    true
+    Outcome.Success
 }
 
 #[thread]
@@ -197,15 +215,27 @@ fn worker() {
         return
     }
     thread.qput(Boot.Ready)
+    let remote = launch.start.settings.backend != Backend.SQLite && !launch.start.check && !launch.start.source
     var live = true
+    var paused = false
     loop {
         let job = thread.qget<Job>()
         if job.op == Op.Stop { break }
         var input: [u8; >..<] = []
         var out: [u8; >..<] = []
         receive(job.size, &mut input)
-        if job.op == Op.Copy { live = live && transfer(&s, &launch, &mut input, &mut out) } else { live = live && call(&s, job, &input, &mut out) }
-        reply(job, live, &out)
+        var result = Outcome.Failed
+        if live {
+            if job.op == Op.Copy {
+                if transfer(&s, &launch, &mut input, &mut out) { result = Outcome.Success }
+            } else if paused && job.op != Op.Ping {
+                // A request may have been queued just before a ping failed.
+                result = Outcome.Unavailable
+            } else { result = request(&s, job, &input, &mut out, remote, paused) }
+            paused = result == Outcome.Unavailable
+        }
+        live = result != Outcome.Failed
+        reply(job, result, &out)
     }
     close(s)
 }

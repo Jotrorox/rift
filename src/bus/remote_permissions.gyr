@@ -125,7 +125,7 @@ fn authorized_result(principal: usize, generation: u64, row: &Online, subject: &
     var contexts: [u8; >..] = []
     append_payload(proof, &mut contexts)
     release(proof)
-    if generation != epoch(principal) || !current_session(row) { return false }
+    if !valid_epoch(principal, generation) || !current_session(row) { return false }
     let p = principal_at(principal)
     if !can_publish(p, subject, "") || !str.starts_with(&p.name, "server.") || !str.eq(&p.name[7..p.name.len()], &row.backend) { return false }
     permissions.backend_seen(&p.name)
@@ -202,7 +202,7 @@ async fn confirmed_permission(principal: usize, subject: &[u8], data: &[u8], rep
     let operator_name = principal_at(principal).name
     for _ in 0..32 {
         if !await cluster.permission_turn() { break }
-        if generation != epoch(principal) || config.REVISION != configuration { return Err(ResultCode.Denied) }
+        if !valid_epoch(principal, generation) || config.REVISION != configuration { return Err(ResultCode.Denied) }
         let remote = remote_request(principal_at(principal), subject, data)
         var proof: usize = 0
         if let Some(row) = remote {
@@ -221,7 +221,7 @@ async fn confirmed_permission(principal: usize, subject: &[u8], data: &[u8], rep
             if proof != 0 { release(proof) }
             break
         }
-        if configuration != config.REVISION || generation != epoch(principal) ||
+        if configuration != config.REVISION || !valid_epoch(principal, generation) ||
             !can_publish(principal_at(principal), subject, if direct { "" } else { reply }) {
             if proof != 0 { release(proof) }
             cluster.cancel_permission()

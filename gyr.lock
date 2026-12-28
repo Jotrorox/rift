@@ -132,8 +132,8 @@ sha256 = "41cd04fa8f728d523adc62667e754caeabc74a2b7daee3219d90c048ded4a1f5"
 
 [[read]]
 path = "src/web/app.js"
-size = 78960
-sha256 = "ad47f8d2ffdf60d7c0bc52646d8d7812a208631ea2865179ba48782fc85fa286"
+size = 79938
+sha256 = "2e594672e3232718a7205dbd8befbd3bce9812b1968be4e24712cf3d6460fb04"
 
 [[read]]
 path = "src/web/editors.js"
@@ -167,5 +167,5 @@ sha256 = "3eb8778428a5e050bbe5867f6711b88c0b5836e86e113dfcfacc98b66acea7e9"
 
 [[read]]
 path = "wit/rift-plugin.wit"
-size = 23085
-sha256 = "73c150c23117fa20b34ea66c8f50ef6999819ee9121da6ebea635a039f7f9e2f"
+size = 23170
+sha256 = "a01af34d5450382700fe9346331da04c7cfe3d2be47a41f94ebfbc215ff5dc18"
