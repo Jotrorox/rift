@@ -17,6 +17,7 @@ from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import struct
@@ -218,13 +219,19 @@ return {{
         with self.log.open("ab") as log:
             self.process = subprocess.Popen([self.binary, *mode, "--config", self.config], cwd=self.root,
                                             env=self.env, stdout=log, stderr=log)
+        # The operator API opens before the listeners and managed servers.
+        # Peers can depend on each other to get past that stage, so callers
+        # wait for a cluster themselves. A lone proxy always finishes here.
+        alone = not re.search(r"\bcluster\s*=\s*\{", source)
         end = time.monotonic() + 10
         while self.process.poll() is None and time.monotonic() < end:
             try:
-                self.command("status")
-                return
+                status = self.command("status")
+                if not alone or status["admission"] != "startup":
+                    return
             except OSError:
-                time.sleep(0.02)
+                pass
+            time.sleep(0.02)
         raise AssertionError(self.log.read_text())
 
     def stop(self):

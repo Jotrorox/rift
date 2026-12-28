@@ -6,6 +6,7 @@ import hashlib
 import secrets
 import shutil
 import subprocess
+import time
 
 from bus_gyr import binary_argument, network
 from cluster_configuration import applied, source, start
@@ -87,9 +88,19 @@ async def installed(node, expected):
             (tree(node) / path).is_file() and (tree(node) / path).stat().st_size == size
             for path, (size, _) in expected.items())
 
-    await eventually(complete, bool, timeout=60, interval=.2)
-    actual = manifest(tree(node))
-    assert actual == expected, (node.name, actual, expected)
+    # A repaired checkpoint can stage the same tree again right after the
+    # first copy looks complete. Hash until one whole pass sees no change.
+    end = time.monotonic() + 60
+    while True:
+        await eventually(complete, bool, timeout=60, interval=.2)
+        try:
+            actual = manifest(tree(node))
+        except FileNotFoundError:
+            actual = None
+        if actual == expected:
+            return
+        assert time.monotonic() < end, (node.name, actual, expected)
+        await asyncio.sleep(.2)
 
 
 async def offline(node):

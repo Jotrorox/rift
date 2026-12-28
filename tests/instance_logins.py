@@ -397,7 +397,7 @@ async def broker_restart(nodes):
     third.start(restart[third])
     await converge(nodes[1:])
     for node in nodes[1:]:
-        checkpoint(node, records[node])
+        records[node] = checkpoint(node, records[node])
         async with node.client("INSTANCE") as client:
             await publish(client, "game.login", b"resumed")
             failure(await request(client, "game.other", b"{}"), 1)
@@ -413,9 +413,12 @@ async def broker_restart(nodes):
         await refused(alternate, game)
         assert not cache(alternate).exists()
 
+    # Each restart above also costs the third peer its quorum. It may have
+    # withdrawn the delegation by now, so damage the record that is known
+    # to have restored this same launch.
     crash(third)
     path = cache(third)
-    sealed = path.read_bytes()
+    sealed = records[third]
     path.write_bytes(sealed[:-1] + bytes([sealed[-1] ^ 1]))
     third.start(restart[third])
     await converge(nodes[1:])

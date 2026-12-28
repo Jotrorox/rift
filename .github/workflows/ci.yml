@@ -60,7 +60,8 @@ jobs:
       - name: Fill all 65,535 connection slots and verify reuse
         if: matrix.host == 'linux-x86_64'
         run: |
-          ulimit -Sn 98304
+          # The runner's hard limit is lower than the test's 70,000 files.
+          sudo prlimit --pid $$ --nofile=98304:98304
           python tests/connection_capacity.py --binary ./rift
       - name: Test cluster capacity, paged directories and the dashboard
         if: matrix.host == 'linux-x86_64'
