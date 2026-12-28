@@ -557,6 +557,15 @@ fn reject_deployment(reason: &[u8], peer: &[u8]) -> bool {
 // back the scratch configuration, and re-evaluates the committed source in
 // a fresh VM before publishing it locally.
 pub async fn deploy() -> bool {
+    let ok = await validate_deployment()
+    // One refusal ends the attempt while other peers can still be voting.
+    // Their late votes must not be compared with the restored settings,
+    // which would replace the reported reason and name a healthy peer.
+    RESPONSES = [0; bus.PEERS]
+    ok
+}
+
+async fn validate_deployment() -> bool {
     if REVISION == 0 || !recent_quorum() || control.DRAINING {
         return reject_deployment("The configuration log needs an elected leader and a quorum.", "")
     }
