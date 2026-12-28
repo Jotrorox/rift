@@ -92,7 +92,12 @@ def protections(binary, root, lobby, games):
         with run(binary, root, text) as proxy, ExitStack() as stack:
             for _ in range(80):
                 stack.enter_context(socket.create_connection(("127.0.0.1", proxy.ports["listening"]), timeout=2))
-            metrics = eventually(proxy.metrics, lambda m: m["rift_connections_total"] >= 80)
+            # Connections are counted before their session tasks reach the limiter.
+            metrics = eventually(proxy.metrics, lambda m: m["rift_connections_total"] >= 80 and
+                                 (m["rift_rate_limited_total"] > 0 or not limited))
+            if not limited:
+                time.sleep(.2)
+                metrics = proxy.metrics()
             assert (metrics["rift_rate_limited_total"] > 0) == limited, (hook, setting, metrics)
             assert metrics["rift_connections_rate_limited_total"] == metrics["rift_rate_limited_total"]
             assert metrics["rift_logins_rate_limited_total"] == 0
