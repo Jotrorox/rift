@@ -81,7 +81,9 @@ directory and installs the compiler and libraries together under
 from a local checkout. The [compiler patch](../scripts/gyr-compiler.patch)
 increases program analysis limits and permits up to 96 data stacks.
 It also recognizes zero-filled fixed arrays so the compiler can leave
-them in zero-initialized memory without materializing every element. Run
+them in zero-initialized memory without materializing every element. It also
+copies into growing arrays with vector instructions instead of one element
+at a time. Run
 `./scripts/bootstrap-gyr --path` to print the cached executable path.
 An override such as `make GYR=/absolute/path/to/gyr build` needs a compiler
 with the same changes.

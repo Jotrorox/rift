@@ -92,7 +92,7 @@ site: site-check
 
 unit: toolchain
 	"$(GYR)" test --locked $(STD) --host native $(NATIVE_WAKE) $(SUITES)
-	"$(PYTHON)" tests/pool_reuse.py --gyr "$(GYR)" $(STD)
+	"$(PYTHON)" tests/release_programs.py --gyr "$(GYR)" $(STD)
 
 session-test: toolchain
 	"$(PYTHON)" scripts/build-test-proxy.py --compiler "$(GYR)" $(STD) --output "$(SESSION_TEST)"

@@ -275,3 +275,37 @@
  	if (C->curinst)
  		e_store(E, e_global(E, C->curinst, sp), IMM(0), sp);
  }
+--- a/src/vectorize.c
++++ b/src/vectorize.c
+@@ -1183,6 +1183,13 @@
+ 	return t_simd(lane, L->vf, 0, NULL);
+ }
+ 
++/* Growing arrays live in mapped memory, which the stage simd loads and
++ * stores as it does RAM. The guard compares addresses, whatever the space. */
++static int lane_space(int space)
++{
++	return space == IRS_RAM || space == IRS_MAPPED;
++}
++
+ /* Is the body one the vector loop can do? Fills the accesses and the
+  * reductions; sets why when not. */
+ static int vec_ok(struct vl *L)
+@@ -1261,7 +1268,7 @@
+ 				return 0;
+ 			}
+ 			int kv = okind(L, &in->a[1], i);
+-			if ((kv != K_VAR && kv != K_UNI) || in->space != IRS_RAM) {
++			if ((kv != K_VAR && kv != K_UNI) || !lane_space(in->space)) {
+ 				L->why = "it stores other than a value of lanes";
+ 				return 0;
+ 			}
+@@ -1299,7 +1306,7 @@
+ 		}
+ 		switch (in->op) {
+ 		case IR_LOAD:
+-			if (okind(L, &in->a[0], i) != K_PTR || in->space != IRS_RAM) {
++			if (okind(L, &in->a[0], i) != K_PTR || !lane_space(in->space)) {
+ 				L->why = "it loads other than consecutive elements";
+ 				return 0;
+ 			}

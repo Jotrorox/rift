@@ -1,0 +1,70 @@
+// Copies into growing arrays run in vector registers, with single elements
+// for the rest: every length and offset around them must come out right.
+use std.fmt
+use std.mem
+
+#[noinline]
+fn add(b: &mut mem.Buffer<u8>, src: &[u8]) { mem.try_extend(b, src).unwrap() }
+
+#[noinline]
+fn add32(b: &mut mem.Buffer<u32>, src: &[u32]) { mem.try_extend(b, src).unwrap() }
+
+#[noinline]
+fn add64(b: &mut mem.Buffer<usize>, src: &[usize]) { mem.try_extend(b, src).unwrap() }
+
+#[noinline]
+fn zero(b: &mut mem.Buffer<u8>, n: usize) { mem.try_extend_zeroed(b, n).unwrap() }
+
+fn main() {
+    var src: [u8; 600] = [0; 600]
+    var w: [u32; 200] = [0; 200]
+    var q: [usize; 200] = [0; 200]
+    for i in 0..600 { src[i] = ((i * 167 + 13) % 256) as u8 }
+    for i in 0..200 {
+        w[i] = (i * 2654435 + 7) as u32
+        q[i] = i * 11400714819323 + 3
+    }
+    var cases: usize = 0
+    for n in 0..200 {
+        for off in 0..36 {
+            // Start at a varying length, then append, clear past the end and
+            // append again: neighbours must keep their values.
+            var b: mem.Buffer<u8> = mem.empty()
+            add(&mut b, &src[0..off])
+            add(&mut b, &src[off + 1..off + 1 + n])
+            zero(&mut b, n)
+            add(&mut b, &src[3..5])
+            let v = mem.values(&b)
+            assert(v.len() == off + n + n + 2)
+            for i in 0..off { assert(v[i] == src[i]) }
+            for i in 0..n { assert(v[off + i] == src[off + 1 + i]) }
+            for i in 0..n { assert(v[off + n + i] == 0) }
+            assert(v[off + n + n] == src[3] && v[off + n + n + 1] == src[4])
+            mem.release(b).unwrap()
+            cases += 1
+        }
+        for off in 0..9 {
+            if off + n > 200 { continue }
+            var b: mem.Buffer<u32> = mem.empty()
+            var c: mem.Buffer<usize> = mem.empty()
+            add32(&mut b, &w[0..off])
+            add64(&mut c, &q[0..off])
+            add32(&mut b, &w[off..off + n])
+            add64(&mut c, &q[off..off + n])
+            let v = mem.values(&b)
+            let u = mem.values(&c)
+            assert(v.len() == off + n && u.len() == off + n)
+            for i in 0..off + n { assert(v[i] == w[i] && u[i] == q[i]) }
+            mem.release(b).unwrap()
+            mem.release(c).unwrap()
+            cases += 1
+        }
+    }
+    // Growth moves what is there.
+    var g: mem.Buffer<u8> = mem.empty()
+    for k in 0..3000 { add(&mut g, &src[k % 97..k % 97 + 131]) }
+    let v = mem.values(&g)
+    for k in 0..3000 { for i in 0..131 { assert(v[k * 131 + i] == src[k % 97 + i]) } }
+    mem.release(g).unwrap()
+    fmt.println("ok: {} copies into growing arrays", cases)
+}
