@@ -111,6 +111,8 @@ class Proxy:
             assert response.getheader("Cache-Control") == "no-store"
             if route == "/" and expected == 200:
                 assert "frame-ancestors 'none'" in response.getheader("Content-Security-Policy")
+                # Safari and Firefox send a null origin on POST under no-referrer.
+                assert response.getheader("Referrer-Policy") == "same-origin"
             if expected == 204:
                 assert not data and not response.getheader("Content-Length")
                 assert not response.getheader("Transfer-Encoding")
@@ -189,6 +191,7 @@ def access(p):
     p.http("/api/status", service="status", expected=404)
     p.http("/api/command", service="status", method="POST", body="shutdown", expected=405)
     p.http("/api/status", headers={"Origin": "https://other.invalid"}, expected=403)
+    p.http("/api/status", headers={"Origin": "null"}, expected=403)
     p.http("/api/status", headers={"Sec-Fetch-Site": "cross-site"}, expected=403)
     p.http("/api/status", headers={"Host": "other.invalid"}, expected=403)
     p.http("/api/status", headers={"Origin": f"http://127.0.0.1:{p.ports['web']}"})
