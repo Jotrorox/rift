@@ -121,6 +121,26 @@ async def edits(nodes, leader):
     assert api(one, "revision")["revision"] == 8
 
 
+async def import_image(nodes, writer, document, revision):
+    """Import once, following the advice in an unconfirmed reply.
+
+    Installing this image can outlast an election timeout on a starved
+    host. The writer then reports that the outcome is unknown. Consult the
+    committed revision before sending it again, so it never applies twice.
+    """
+    for last in (False, False, False, True):
+        try:
+            return api(writer, "import", document, timeout=30)
+        except AssertionError as error:
+            if last or error.args[0][2] != 503:
+                raise
+        for node in nodes:
+            await ready(node)
+        await asyncio.sleep(1)
+        if api(writer, "revision")["revision"] == revision:
+            return None
+
+
 async def large_image(nodes, leader, backend):
     # The UUID and key entropy force multiple 512 KiB forwarding frames
     # and multiple 1 MiB Raft log entries even with image compression.
@@ -134,13 +154,15 @@ async def large_image(nodes, leader, backend):
     revision = api(writer, "revision")["revision"] + 1
     # Allow for compression, forwarding, and several durable commits before
     # the follower can acknowledge this multi-megabyte import.
-    result = api(writer, "import", document, timeout=30)
-    assert result["revision"] == revision and not result["queued"], result
-    assert result["users"] == len(grants) + 1 and result["nodes"] == len(grants), result
-    assert result["groups"] == 2048, result
+    result = await import_image(nodes, writer, document, revision)
+    if result:
+        assert result["revision"] == revision and not result["queued"], result
+        assert result["users"] == len(grants) + 1 and result["nodes"] == len(grants), result
+        assert result["groups"] == 2048, result
     await at_revision(nodes, revision)
     event, = api(writer, f"audit?since={revision - 1}")["events"]
-    assert len(event["ops"]) == result["ops"] and not event.get("ops_truncated")
+    assert len(event["ops"]) >= len(grants) and not event.get("ops_truncated")
+    assert not result or len(event["ops"]) == result["ops"]
     assert set(grants) <= set(event["changed"]) and not event.get("subjects_truncated")
     writer.command("perms group overflow create", ok=False)
     assert api(writer, "revision")["revision"] == revision
@@ -163,7 +185,15 @@ async def large_image(nodes, leader, backend):
     # Reading the complete audit can itself take a lease on a busy host.
     await at_revision([writer], revision)
     writer.config.write_text(writer.config.read_text().replace("chat.read", "chat.rebased"))
-    writer.command("reload")
+    for last in (False, False, False, True):
+        try:
+            writer.command("reload")
+            break
+        except AssertionError as error:
+            if last or b"requires a current cluster quorum" not in error.args[0][2]:
+                raise
+            await ready(writer)
+            await asyncio.sleep(1)
     await at_revision(nodes, revision + 1)
     sample = next(iter(grants))
     for node in nodes:

@@ -155,8 +155,11 @@ async def shrink(nodes, server):
             assert not held.kicked
             await active_claims(nodes, 1)
             links.isolated = owner
-            await eventually(lambda: leader.command("cluster"),
-                             lambda s: not next(p for p in s["peers"] if p["name"] == owner.name)["connected"])
+            # Either voter can require the owner's validation while it still
+            # considers that link connected.
+            for node in live:
+                await eventually(lambda: node.command("cluster"),
+                                 lambda s: not next(p for p in s["peers"] if p["name"] == owner.name)["connected"])
             shorter = text.replace("partition_grace_ms = 7200000,", "")
             assert edit(leader, shorter)["applied"]
             await applied(live, shorter, 123)
