@@ -316,7 +316,7 @@ def manual(nodes, first, lobby):
         bravo.command(line, ok=False)
     assert "queued" in alpha.command("console arena-2 say hello from ingress")
     until(lambda: alpha.command("logs arena-2"), lambda text: "received say hello from ingress" in text)
-    for line in ("console arena-2", "logs arena-2 extra", "console arena-2 " + "x" * 512,
+    for line in ("console arena-2", "logs arena-2 extra", "console arena-2 " + "x" * 4097,
                  "console arena-2 say no\nstop", "backup arena-2", "restore arena-2",
                  "remove arena-2 extra", "create arena-2", "group stop arena-2"):
         alpha.command(line, ok=False)

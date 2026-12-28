@@ -162,25 +162,25 @@ def long_name(binary, root):
 def slot_limit(binary, root):
     base = free_range(2)
     proxy = Proxy(binary, root, base, "", "g1", "service_groups=pools")
-    for count in (512, 513):
+    for count in (1024, 1025):
         pools = f"""local pools = {{}}
         for i=1,{count} do
           pools["g" .. i] = {{instances=0, port_range={{35000+i,35000+i}}, command={{"unused"}}}}
         end
         """
         proxy.path.write_text(pools + proxy.source)
-        proxy.check(count == 512, timeout=30)
-    # No game sockets are needed. All 512 registrations remain asleep.
-    spec = "service_groups={arena={instances=512,port_range={35500,36011},command={'unused'}}}"
+        proxy.check(count == 1024, timeout=30)
+    # No game sockets are needed. All 1,024 registrations remain asleep.
+    spec = "service_groups={arena={instances=1024,port_range={35500,36523},command={'unused'}}}"
     proxy = Proxy(binary, root, base, "", "arena", spec)
     for attempt in range(2):
         with proxy.running(startup_timeout=30):
-            assert len(proxy.request()["servers"]) == 512
+            assert len(proxy.request()["servers"]) == 1024
             if attempt == 0:
                 proxy.request("remove arena")
                 proxy.request("create arena")
-            assert proxy.state("arena-513")["instance_id"] == 513
-    print("ok 512 groups validate and a full 512-slot pool recovers a replacement on restart", flush=True)
+            assert proxy.state("arena-1025")["instance_id"] == 1025
+    print("ok 1024 groups validate and a full 1024-slot pool recovers a replacement on restart", flush=True)
 
 
 def backend_metrics(proxy):
