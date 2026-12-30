@@ -1122,16 +1122,29 @@ def deferred_capacity(binary):
             local held, rejected = {}, 0
             rift.on("login", function(ctx)
                 local ok, key = pcall(rift.defer)
-                if ok then held[#held + 1] = key; return end
+                if ok then
+                    held[#held + 1] = {ticket=key, name=ctx.name}
+                    return
+                end
                 assert(key:match("too many deferred decisions"))
                 rejected = rejected + 1
                 return {deny = "deferred capacity"}
             end)
             rift.on("http", function(ctx)
                 if ctx.path == "/release" then
-                    for i = #held, 1, -1 do
-                        assert(rift.resolve(held[i], {deny="released"}))
-                        held[i] = nil
+                    -- The login deadline includes the time spent filling all
+                    -- 4096 slots. Drain older batches first, out of order
+                    -- within each batch, so the oldest login need not wait
+                    -- for every other resolution round trip as well.
+                    local total, batch = #held, 128
+                    for first = 1, total, batch do
+                        for i = math.min(first + batch - 1, total), first, -1 do
+                            local entry = held[i]
+                            if not rift.resolve(entry.ticket, {deny="released " .. entry.name .. "!"}) then
+                                return {json={unresolved=entry.name, index=i}}
+                            end
+                            held[i] = nil
+                        end
                     end
                 end
                 return {json={waiting=#held, rejected=rejected}}
@@ -1169,10 +1182,12 @@ def deferred_capacity(binary):
         extra = connect(count + 1)
         assert b"deferred capacity" in denial(extra)
         assert counters() == {"waiting": count, "rejected": 1}
-        assert extension(admin, "tickets", "/release") == {"waiting": 0, "rejected": 1}
-        for reader in readers:
-            assert b"released" in denial(reader)
-    print("ok: 4096 simultaneous real deferred logins, overflow and reverse-order delivery")
+        released = extension(admin, "tickets", "/release")
+        assert released == {"waiting": 0, "rejected": 1}, released
+        for n, reader in enumerate(readers, 1):
+            reply = denial(reader)
+            assert f"released T{n}!".encode() in reply, (n, reply)
+    print("ok: 4096 simultaneous real deferred logins, overflow and out-of-order delivery by player")
 
 
 def worker_pool(binary):
