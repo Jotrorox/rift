@@ -2,7 +2,7 @@
 """Play a real world through two proxies using an intermediate protocol.
 
     python3 tests/pumpkin_matrix.py --binary ./rift
-    python3 tests/pumpkin_matrix.py --binary ./rift --pair 777 335
+    python3 tests/pumpkin_matrix.py --binary ./rift --pair 779 335
     python3 tests/pumpkin_matrix.py --binary ./rift --full
 
 The client uses C, the two proxies speak B to each other, and the second
@@ -74,9 +74,9 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=4, choices=range(1, 13))
     subset = parser.add_mutually_exclusive_group()
-    subset.add_argument("--full", action="store_true", help="all 1,722 routes, default is 42 long routes")
+    subset.add_argument("--full", action="store_true", help="all 1,892 routes, default is 44 long routes")
     subset.add_argument("--pair", type=int, action="append", nargs=2, metavar=("CLIENT", "BRIDGE"))
-    subset.add_argument("--versions", type=selection, action="append", help="e.g. 335,763-777")
+    subset.add_argument("--versions", type=selection, action="append", help="e.g. 335,763-779")
     args = parser.parse_args()
     if not __debug__ or not PUMPKIN:
         parser.error("use Python with assertions enabled on Linux x86-64 or macOS arm64")
