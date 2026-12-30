@@ -1,6 +1,7 @@
 // Offline conversion reads a stopped standalone installation. Build the
 // complete application image in memory, then use the same staged directory,
 // read-back and atomic publication as disaster recovery.
+use admin
 use bus
 use collections.vec
 use config
@@ -55,10 +56,11 @@ fn old_sources(root: &[u8], list: &mut [OldSource; ..HISTORY]) -> bool {
 }
 
 fn seed_records() -> bool {
-    let root = companion(&config.PATH, ".records")
+    if admin.memory_records() { return true }
+    let root = admin.record_path("")
     if missing(&root) { return true }
-    if file.is_link(&root) || !seed_audit(&companion(&root, "/audit.previous.jsonl")) ||
-        !seed_audit(&companion(&root, "/audit.jsonl")) { return false }
+    if file.is_link(&root) || !seed_audit(&admin.record_path("audit.previous.jsonl")) ||
+        !seed_audit(&admin.record_path("audit.jsonl")) { return false }
     var list: [OldSource; ..HISTORY] = []
     if !old_sources(&root, &mut list) { return false }
     vec.sort(&mut list, fn(a: OldSource, b: OldSource) -> bool { a.time < b.time })

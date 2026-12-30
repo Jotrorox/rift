@@ -634,6 +634,11 @@ async def run(nodes):
     # explicitly proposes its contents to the other proxies.
     right.config.write_text(source(nodes, 654))
     edit(left, first, 400)
+    # Even a matching HTTP file digest does not authorize replacing an
+    # unpublished edit on the submitting peer. Check the log as well as disk.
+    edit(right, first, 400)
+    await applied([leader, left], original, 123)
+    assert right.command("cluster configuration")["revision"] == fingerprint(original)
     assert right.config.read_text() == source(nodes, 654)
     right.command("reload")
     await applied(nodes, source(nodes, 654), 654)

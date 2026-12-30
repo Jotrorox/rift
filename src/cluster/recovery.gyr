@@ -44,6 +44,16 @@ fn read_survivor(store: &mut disk.Store) -> bool {
     true
 }
 
+// The replacement group cannot resume transactions from the old slots.
+// Keep committed templates, private stores and placements.
+fn abandon_transactions() {
+    UPLOAD = 0
+    PARTIAL = 0
+    PARTIAL_REFS = 0
+    clear_uploads()
+    JOB_MOVE = NO_RELOCATION
+}
+
 fn write_survivor(dir_name: &[u8]) -> bool {
     var image: [u8; >..<] = []
     // Deployed Lua may name the old group, peers and paths. Keep the
@@ -62,12 +72,7 @@ fn write_survivor(dir_name: &[u8]) -> bool {
         ORDER = 0
         start_queues()
     }
-    // Keep committed templates and placements, but abandon transactions
-    // whose original controllers and uploaders no longer exist.
-    UPLOAD = 0
-    PARTIAL = 0
-    PARTIAL_REFS = 0
-    JOB_MOVE = NO_RELOCATION
+    abandon_transactions()
     reset_audit_sequences()
     reset_leases()
     bus.restart_stream_epoch()

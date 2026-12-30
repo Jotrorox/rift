@@ -284,6 +284,7 @@ async def initialize(nodes):
     node, = nodes
     node.env["RIFT_PEER"] = node.name
     target = COUNTER + source(nodes, 97).replace('require("initial_" .. rift.peer)', "false")
+    target = target.replace("admin = { listen", 'admin = { records_directory = "ops-history", listen')
     before = target.split("  cluster = {")[0] + '  storage = {path="extensions.bin"},\n}\n'
     node.start(before)
     assert node.command("plugins run counter increment") == "count/1"
@@ -302,7 +303,7 @@ async def initialize(nodes):
     corrupt.write_bytes(old_data[:-1])
     invoke(node, *args, corrupt, success=False)
     assert not destination.exists()
-    audit = Path(str(node.config) + ".records") / "audit.jsonl"
+    audit = node.root / "ops-history" / "audit.jsonl"
     records = audit.read_bytes()
     audit.write_bytes(records + b'{"actor":')
     invoke(node, *args, old_store, success=False)
@@ -350,6 +351,22 @@ async def initialize(nodes):
     async with node.client():
         pass
     print("ok: offline conversion retains state, revision history and template trees across restarts", flush=True)
+
+
+async def initialize_memory(nodes):
+    node, = nodes
+    node.env["RIFT_PEER"] = node.name
+    target = source(nodes, 97).replace('require("initial_" .. rift.peer)', "false")
+    target = target.replace("admin = { listen", "admin = { records_directory = false, listen")
+    node.config.write_text(target)
+    stale = Path(str(node.config) + ".records")
+    stale.mkdir()
+    (stale / "audit.jsonl").write_text("stale data from a previous installation")
+    invoke(node, "cluster", "init", node.config)
+    launch(node)
+    await ready(node)
+    await applied(nodes, target, 97)
+    print("ok: memory-only records ignore stale on-disk history during cluster init", flush=True)
 
 
 async def initialize_sql(nodes):
@@ -536,7 +553,8 @@ async def offline_listener(nodes):
 if __name__ == "__main__":
     binary = binary_argument()
     for case, names in ((rolling, ["alpha", "bravo", "charlie"]), (enrollment, ["alpha", "bravo"]),
-                        (initialize, ["alpha"]), (initialize_sql, ["alpha"]), (durable_bootstrap, ["alpha"]),
+                        (initialize, ["alpha"]), (initialize_memory, ["alpha"]), (initialize_sql, ["alpha"]),
+                        (durable_bootstrap, ["alpha"]),
                         (staged_capacity, ["alpha"]),
                         (offline_listener, ["alpha", "bravo", "charlie"])):
         with network(binary, names) as peers:

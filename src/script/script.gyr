@@ -213,7 +213,9 @@ fn finish_candidate(rt: &Runtime, stage: bool, changing: bool, source: &[u8], va
             config.SOURCE.extend(source)
             config.pending_file(stamp)
         }
-        if config.REQUEST == config.Request.Probe {
+        // A save's If-Match may identify an unpublished local edit. Check
+        // the proposer just like its peers before asking Raft to commit.
+        if config.REQUEST == config.Request.Probe || (stage && config.REQUEST == config.Request.Write) {
             var scratch: [u8; >..] = []
             if read_source(&config.PATH, &mut scratch).is_none() ||
                 (!cluster.recognized(&scratch) && !config.equal(source, &scratch)) {

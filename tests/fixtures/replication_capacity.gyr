@@ -345,7 +345,29 @@ fn stress_full_window() {
     }
 }
 
+fn interrupted_private_upload() {
+    ALLOCATED = 2
+    var entry: [u8; >..] = []
+    bus.put_string(&mut entry, "counter")
+    entry.extend(&private_hash("counter"))
+    let zeros: [u8; 1024] = [0; 1024]
+    entry.extend(&zeros[0..16])
+    var size: [u8; 8] = [0; 8]
+    bytes.set_u32be(&mut size, 0, (PRIVATE_PART + 1) as u32)
+    entry.extend(&size)
+    for _ in 0..PRIVATE_PART / 1024 { entry.extend(&zeros) }
+    var r = bytes.reader(&entry)
+    assert(apply_private_piece(2, &mut r).unwrap().status == ACCEPTED_WRITE)
+    assert(pending_uploads() == 1)
+    // A checkpoint for the surviving singleton must not refer to slot 2.
+    ALLOCATED = 1
+    abandon_transactions()
+    assert(pending_uploads() == 0 && PARTIAL_PRIVATE.is_none())
+    ALLOCATED = 0
+}
+
 pub fn verify_replication() {
+    interrupted_private_upload()
     stress_empty_interests()
     stress_mailboxes()
     stress_manifest()
