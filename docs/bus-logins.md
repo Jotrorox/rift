@@ -88,6 +88,10 @@ subscriptions must remain under that instance's prefix. A manual principal
 of the same name is a configuration error. Omit the launch policy entirely
 if the game needs no broker login.
 
+[`permissions = true`](managed-servers.md#install-permissions) on the server
+implies the backend preset. It also starts a private loopback broker when
+`messaging` has no `listen` setting.
+
 Each launch gets a fresh token. On release the supervisor withdraws that
 identity and closes its sessions. A restart issues a different token.
 Changing grants on reload disconnects existing clients, which can reconnect

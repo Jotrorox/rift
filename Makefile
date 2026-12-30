@@ -18,6 +18,9 @@ RIFT := $(OUT)/rift$(SUFFIX)
 SESSION_TEST := $(OUT)/rift-session-test$(SUFFIX)
 COMPONENT := $(OUT)/rift-component$(SUFFIX)
 DATABASE := $(OUT)/rift-database$(SUFFIX)
+# The shaded jar that permissions = true installs. Build it with JDK 21 or
+# leave it out of a local archive.
+PLUGIN ?= $(wildcard java/paper/build/libs/RiftPerms-$(shell cat VERSION).jar)
 LUAJIT := $(OUT)/rift-luajit$(SUFFIX)
 SDK_OUT ?= $(abspath build/sdk)
 BACKEND_OUT ?= $(abspath sdk/backend/target)
@@ -163,7 +166,7 @@ stress: proxy
 	"$(PYTHON)" tests/stress.py --binary "$(RIFT)"
 
 package: build
-	"$(PYTHON)" scripts/package.py --binary "$(RIFT)" --component "$(COMPONENT)" --database "$(DATABASE)" --luajit "$(LUAJIT)" --host "$(HOST)" --dist "$(DIST)"
+	"$(PYTHON)" scripts/package.py --binary "$(RIFT)" --component "$(COMPONENT)" --database "$(DATABASE)" --luajit "$(LUAJIT)" $(if $(PLUGIN),--plugin "$(PLUGIN)") --host "$(HOST)" --dist "$(DIST)"
 
 source:
 	"$(PYTHON)" scripts/package.py --host source --dist "$(DIST)"

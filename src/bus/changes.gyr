@@ -8,6 +8,7 @@ use lua
 use lua.HostValue
 use os.clock
 use permissions
+use str
 
 static var CHANGE_RULE: Retention = DEFAULT_RETENTION
 static var CHANGE_REVISION: u64 = 0
@@ -20,7 +21,8 @@ fn changes_settings(m: &mut lua.VM, root: HostValue, table: HostValue) -> Result
         let _ = add_grant(&mut CHANGE_RULE.subjects, CHANGES)
     }
     if NEXT.listen.len() > 0 {
-        match lua.get_field(m, table, "changes_path")? {
+        let journal = if str.eq(lua.value_type(m, table)?, "table") { lua.get_field(m, table, "changes_path")? } else { HostValue.Nil }
+        match journal {
             HostValue.Bool(false) => {}
             HostValue.Nil => {
                 var name: [u8; >..] = []

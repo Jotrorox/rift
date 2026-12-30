@@ -27,6 +27,7 @@ from the extracted Linux distribution.
 
 ```sh
 install -m 0755 rift rift-component rift-database rift-luajit /usr/local/bin/
+install -m 0644 RiftPerms-*.jar /usr/local/bin/
 install -d -o root -g rift -m 0750 /etc/rift
 install -m 0644 examples/rift.service /etc/systemd/system/rift.service
 ```
@@ -36,6 +37,10 @@ the `rift` group. Put service variables such as `RIFT_FORWARDING_SECRET`
 and any operator tokens in `/etc/rift/environment`, owned by root with mode
 `0600`. Use one `NAME=value` assignment per line. The unit runs `rift check`
 with this environment before starting the proxy.
+
+The unit cannot write to `/etc/rift`. Configure [`messaging`](messaging.md)
+yourself before you set [`permissions = true`](managed-servers.md#install-permissions)
+on a managed server, since the automatic private broker keeps its files there.
 
 ```sh
 systemctl daemon-reload

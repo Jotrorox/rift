@@ -157,7 +157,7 @@ async fn main() {
         await timer.after(10.ms())
     }
     if !witness {
-        if !config.NODE_AGENT && (!bus.start() || !await gateway.bind()) {
+        if !config.NODE_AGENT && (!await bus.prepare_private() || !bus.start() || !await gateway.bind()) {
             await control.close_listeners()
             database.shutdown()
             cli.exit(1)

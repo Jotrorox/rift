@@ -20,25 +20,42 @@ static var EPOCHS: [u64; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
 static var ADVERTISED: [u8; ..255] = []
 static var HOST: [u8; ..255] = []
 
+fn backend_grants(p: &mut Principal) -> bool {
+    let sends: [&[u8]; 12] = [
+        "rift.perms.revision", "rift.perms.hello", "rift.perms.subject.get", "rift.perms.subject.batch",
+        "rift.perms.groups.get", "rift.perms.group.get", "rift.perms.context", "rift.perms.register",
+        "rift.perms.command", "rift.perms.apply", "rift.network.*", "rift.server.state",
+    ]
+    let receives: [&[u8]; 4] = ["rift.perms.update", "rift.perms.update.>", "rift.events.permissions", "rift.perms.changes"]
+    for grant in sends { if !add_grant(&mut p.publish, grant) { return false } }
+    for grant in receives { if !add_grant(&mut p.subscribe, grant) { return false } }
+    true
+}
+
+// What checks on a backend need at least. An operator who wrote a grant
+// list without the preset has left out /perms and network requests.
+fn replica_grants(p: &mut Principal) -> bool {
+    let sends: [&[u8]; 6] = [
+        "rift.perms.revision", "rift.perms.hello", "rift.perms.subject.get", "rift.perms.subject.batch",
+        "rift.perms.groups.get", "rift.perms.group.get",
+    ]
+    for grant in sends { if !add_grant(&mut p.publish, grant) { return false } }
+    add_grant(&mut p.subscribe, "rift.perms.update") && add_grant(&mut p.subscribe, "rift.perms.update.>")
+}
+
 fn read_grants(m: &mut lua.VM, t: HostValue, p: &mut Principal) -> Result<bool, lua.Error> {
     let v = lua.get_field(m, t, "preset")?
     if !nil(v) {
         if !str.eq(lua.value_bytes(m, v)?, "backend") || !str.starts_with(&p.name, "server.") || p.name.len() <= 7 {
             return Ok(bad("preset must be backend on a server.NAME principal"))
         }
-        let sends: [&[u8]; 12] = [
-            "rift.perms.revision", "rift.perms.hello", "rift.perms.subject.get", "rift.perms.subject.batch",
-            "rift.perms.groups.get", "rift.perms.group.get", "rift.perms.context", "rift.perms.register",
-            "rift.perms.command", "rift.perms.apply", "rift.network.*", "rift.server.state",
-        ]
-        let receives: [&[u8]; 4] = ["rift.perms.update", "rift.perms.update.>", "rift.events.permissions", "rift.perms.changes"]
-        for grant in sends { if !add_grant(&mut p.publish, grant) { return Ok(false) } }
-        for grant in receives { if !add_grant(&mut p.subscribe, grant) { return Ok(false) } }
+        if !backend_grants(p) { return Ok(false) }
     }
     Ok(grants(m, t, "publish", &mut p.publish)? && grants(m, t, "subscribe", &mut p.subscribe)?)
 }
 
 pub fn clear_candidates() {
+    WANTED = false
     for i in 0..config.MAX_BACKENDS {
         if PROPOSED[i].name.len() != 0 { PROPOSED[i] = ANONYMOUS }
     }
@@ -46,24 +63,30 @@ pub fn clear_candidates() {
 
 pub fn instance_settings(m: &mut lua.VM, t: HostValue, i: usize, name: &[u8], stage: bool = true) -> Result<bool, lua.Error> {
     let item = lua.get_field(m, t, "messaging")?
-    if nil(item) { return Ok(true) }
-    if let HostValue.Bool(false) = item { return Ok(true) }
-    let result = instance_grants(m, item, i, name)
+    let permissions = wants_permissions(m, t)?
+    if nil(item) && !permissions { return Ok(true) }
+    if let HostValue.Bool(false) = item {
+        return Ok(!permissions || bad("permissions = true needs the server's messaging, which is set to false"))
+    }
+    let result = instance_grants(m, item, i, name, permissions)
+    if permissions && stage { WANTED = true }
     // Validate shared launch settings on an ingress without provisioning
     // an automatic login or requiring an instance listener there.
     if !stage { PROPOSED[i] = ANONYMOUS }
     result
 }
 
-fn instance_grants(m: &mut lua.VM, item: HostValue, i: usize, name: &[u8]) -> Result<bool, lua.Error> {
+fn instance_grants(m: &mut lua.VM, item: HostValue, i: usize, name: &[u8], permissions: bool) -> Result<bool, lua.Error> {
     let allowed: [&[u8]; 3] = ["preset", "publish", "subscribe"]
-    if !fields(m, item, &allowed, "instance messaging")? { return Ok(false) }
+    if !nil(item) && !fields(m, item, &allowed, "instance messaging")? { return Ok(false) }
     if name.len() > NAME - 7 || !valid_name(name) { return Ok(bad("invalid instance name")) }
     let p = &mut PROPOSED[i]
     principal_rows(p, MANUAL_ROWS * 2 + INSTANCE_STAGE * INSTANCE_ROWS + i * 2)
     p.name.extend("server.")
     p.name.extend(name)
-    if !read_grants(m, item, p)? { return Ok(false) }
+    if nil(item) {
+        if !backend_grants(p) { return Ok(false) }
+    } else if !read_grants(m, item, p)? || permissions && !replica_grants(p) { return Ok(false) }
     var private: [u8; ..SUBJECT] = []
     private.extend("_INBOX.")
     private.extend(&p.name)

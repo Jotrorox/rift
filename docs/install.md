@@ -31,7 +31,9 @@ include a standalone proxy for each target, a source archive, the
 [RiftPerms Paper plugin](permissions-backends.md), the
 [standalone Java client](network-java.md) and a Maven repository ZIP.
 Use the full target archive when deploying a database or plugin worker.
-The full archive includes `rift-luajit` for trusted LuaJIT plugins.
+The full archive includes `rift-luajit` for trusted LuaJIT plugins and the
+`RiftPerms` jar that [`permissions = true`](managed-servers.md#install-permissions)
+copies to managed servers. Keep both beside `rift`.
 Daily and weekly prereleases are built only when that channel has new
 commits. A nightly uses the source tree's development version, so identify
 it by its tag and checksum.

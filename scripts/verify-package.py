@@ -10,10 +10,10 @@ import tarfile
 import tempfile
 import zipfile
 
-from package import VERSION, TARGETS, check_executable, entries, native
+from package import VERSION, TARGETS, check_executable, check_plugin, entries, native
 
 
-def verify(archive):
+def verify(archive, plugin=None):
     name = archive.name
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -28,6 +28,8 @@ def verify(archive):
     if target != "source":
         for exe in ("rift", "rift-component", "rift-database", "rift-luajit"):
             files[f"{label}/{exe}" + (".exe" if windows else "")] = None, 0o755
+        if plugin:
+            files[f"{label}/RiftPerms-{VERSION}.jar"] = plugin, 0o644
     with tempfile.TemporaryDirectory(prefix="rift-dist-") as directory:
         root = Path(directory) / label
 
@@ -64,6 +66,8 @@ def verify(archive):
         if target != "source":
             for program in ("rift", "rift-component", "rift-database", "rift-luajit"):
                 check_executable(root / (program + suffix), target, program)
+            if plugin:
+                check_plugin(root / f"RiftPerms-{VERSION}.jar")
         if target.removesuffix("-musl") == native():
             def request(*args):
                 return subprocess.run([root / ("rift" + suffix), *args], cwd=directory, check=True,
@@ -104,5 +108,7 @@ def verify(archive):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archives", type=Path, nargs="+")
-    for item in parser.parse_args().archives:
-        verify(item)
+    parser.add_argument("--plugin", type=Path, help="jar that every binary archive must contain")
+    args = parser.parse_args()
+    for item in args.archives:
+        verify(item, args.plugin)

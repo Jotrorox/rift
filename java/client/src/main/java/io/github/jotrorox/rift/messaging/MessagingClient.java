@@ -7,6 +7,7 @@ import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
@@ -27,6 +28,9 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 
 /**
  * A client for Rift's messaging bus over QUIC ({@code docs/messaging.md}): TLS 1.3 with
@@ -62,7 +66,7 @@ public final class MessagingClient implements AutoCloseable {
 
     record Settings(
             List<Address> addresses,
-            KeyStore trust,
+            X509TrustManager trust,
             String token,
             Duration connectTimeout,
             Duration minBackoff,
@@ -740,7 +744,7 @@ public final class MessagingClient implements AutoCloseable {
                         : serverName != null ? serverName : target.host();
                 addresses.add(new Address(target.host(), target.port(), name));
             }
-            Settings settings = new Settings(List.copyOf(addresses), keyStore(trusted), token, connectTimeout,
+            Settings settings = new Settings(List.copyOf(addresses), trustManager(trusted), token, connectTimeout,
                     minBackoff, maxBackoff);
             MessagingClient client = new MessagingClient(settings);
             client.connector.start();
@@ -756,6 +760,38 @@ public final class MessagingClient implements AutoCloseable {
                 return result;
             } catch (GeneralSecurityException e) {
                 throw new IOException("cannot read certificates from " + file + ": " + e.getMessage(), e);
+            }
+        }
+
+        /**
+         * Kwik reports every server key as RSA, for which the JDK demands the key encipherment
+         * usage. A TLS 1.3 key only signs, so pass the authentication type that the JDK's own
+         * TLS 1.3 client uses. Kwik still compares the certificate with the server name.
+         */
+        static X509TrustManager trustManager(List<X509Certificate> trusted) throws IOException {
+            try {
+                TrustManagerFactory factory = TrustManagerFactory.getInstance("PKIX");
+                factory.init(keyStore(trusted));
+                for (TrustManager manager : factory.getTrustManagers()) {
+                    if (manager instanceof X509TrustManager checks) {
+                        return new X509TrustManager() {
+                            @Override public void checkServerTrusted(X509Certificate[] chain, String type)
+                                    throws CertificateException {
+                                checks.checkServerTrusted(chain, "UNKNOWN");
+                            }
+                            @Override public void checkClientTrusted(X509Certificate[] chain, String type)
+                                    throws CertificateException {
+                                checks.checkClientTrusted(chain, type);
+                            }
+                            @Override public X509Certificate[] getAcceptedIssuers() {
+                                return checks.getAcceptedIssuers();
+                            }
+                        };
+                    }
+                }
+                throw new IOException("this Java runtime has no X.509 trust manager");
+            } catch (GeneralSecurityException e) {
+                throw new IOException("cannot build the trust manager: " + e.getMessage(), e);
             }
         }
 

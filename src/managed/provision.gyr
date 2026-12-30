@@ -99,10 +99,11 @@ fn validate_source(root: &[u8], destination: &[u8]) -> Result<(), Errno> {
 // A pooled worker cannot retain a data-stack slice across suspension.
 // The current layer and leaf paths live in the worker's own backend slot.
 struct CopyPaths {
+    source: [u8; ..1024],
     folder: [u8; ..1024],
     target: [u8; ..1024],
 }
-static var PATHS: [CopyPaths; MAX] = [CopyPaths { folder: [], target: [] }; MAX]
+static var PATHS: [CopyPaths; MAX] = [CopyPaths { source: [], folder: [], target: [] }; MAX]
 
 fn joined_path(out: &mut [u8; ..1024], parent: &[u8], name: &[u8]) -> Result<(), Errno> {
     // POSIX permits backslashes in filenames. os.path treats them as

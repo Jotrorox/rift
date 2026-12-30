@@ -6,6 +6,14 @@
   26.4.1. Their clients can join servers from 1.12 onwards, and older
   clients can join their servers. Online logins use the new X25519 key
   exchange.
+- Set [`permissions = true`](docs/managed-servers.md#install-permissions) on
+  a managed server or service group to install RiftPerms. Rift copies the
+  matching jar at each launch, supplies the server's login and grants, and
+  runs a private broker when no messaging listener is configured. Release
+  archives include the jar.
+- The Java client and RiftPerms accept broker certificates whose key may
+  only sign, such as those from `rift dev`. RiftPerms now logs why it
+  cannot connect.
 - [Service groups](docs/managed-servers.md) can grow inside their reserved
   port ranges without renaming existing games. Distributed groups can
   use spare ports on available hosts. Queued players keep their group seat

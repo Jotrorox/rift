@@ -190,7 +190,7 @@ async fn listen(var listener: quic.Listener, guard: locks.Locks) {
 
 pub fn start() -> bool {
     if LIVE.listen.len() == 0 { return true }
-    let addr = match config.address(&LIVE.listen) { Some(a) => a, None => return bad("cannot resolve listen address") }
+    let bound = match config.address(&LIVE.listen) { Some(a) => a, None => return bad("cannot resolve listen address") }
     var options = quic.DEFAULT_OPTIONS
     options.streams = LIVE.streams
     options.backlog = LIVE.clients
@@ -198,9 +198,18 @@ pub fn start() -> bool {
     options.idle_ms = 60000
     options.keepalive_ms = 15000
     options.retry = quic.Retry.Above(8)
+    let port = private_port()
+    var addr = bound
+    if port != 0 { addr.port = port }
     let l = match quic.listen(addr, &LIVE.certificate, &LIVE.key, "", &ALPN, options) {
         Ok(v) => v,
-        Err(_) => return bad("cannot open QUIC listener"),
+        Err(_) => {
+            if port == 0 { return bad("cannot open QUIC listener") }
+            match quic.listen(bound, &LIVE.certificate, &LIVE.key, "", &ALPN, options) {
+                Ok(v) => v,
+                Err(_) => return bad("cannot open QUIC listener"),
+            }
+        }
     }
     var guard = locks.empty()
     for target in 0..FILE_LANE + LIVE.retained.len() {
@@ -212,6 +221,7 @@ pub fn start() -> bool {
         }
     }
     remember_bound(quic.local_addr(&l))
+    remember_port(quic.local_addr(&l))
     logger.info(fmt.text(n = 1024, "messaging on {} (QUIC)", quic.local_addr(&l)).bytes())
     if let Err(busy) = spawn listen(l, guard) {
         quic.close_listener(busy.listener)

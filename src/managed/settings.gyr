@@ -405,9 +405,9 @@ fn check_remote_spec(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usiz
 
 fn read_launch(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usize, g: Group, d: &mut Spec, local: bool) -> Result<(), lua.Error> {
     if g.slots == 0 {
-        fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb reservation_mb storage isolation limits messaging keep_running keep_timeout_ms hosts")?
+        fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb reservation_mb storage isolation limits messaging permissions keep_running keep_timeout_ms hosts")?
     } else {
-        fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb reservation_mb storage isolation limits messaging keep_running keep_timeout_ms port_range hosts nodes placement balance instances scaling version translation")?
+        fields(m, t, "directory command autostart start_on_connect idle_timeout_ms start_timeout_ms stop_timeout_ms restart_delay_ms restart_retries stop_command env inherit_env template memory_mb reservation_mb storage isolation limits messaging permissions keep_running keep_timeout_ms port_range hosts nodes placement balance instances scaling version translation")?
     }
     d.name.extend(config.instance(i))
     if !bus.instance_settings(m, t, i, &d.name, local)? { return Err(invalid("invalid messaging grants", &d.name)) }
@@ -436,6 +436,7 @@ fn read_launch(m: &mut lua.VM, t: HostValue, templates: HostValue, i: usize, g: 
         name.extend(&template)
         d.recipe = read_recipe(m, item, name)?
     }
+    read_permissions(m, t, d)?
     let storage = value(m, t, "storage", "persistent")?
     if str.eq(&storage, "ephemeral") {
         if template.len() == 0 { return Err(invalid("ephemeral storage requires a template", &d.name)) }
@@ -571,6 +572,7 @@ fn same_group(a: Group, b: Group) -> bool {
 fn same(a: &Spec, b: &Spec, include_group: bool = true) -> bool {
     a.reservation_mb == b.reservation_mb && same_place(&a.place, &b.place) && same_limits(&a.limits, &b.limits) &&
         same_policy(a.policy, b.policy) && (!include_group || same_group(a.group, b.group)) && a.env_start == b.env_start && a.recipe.eula == b.recipe.eula &&
+        a.permissions == b.permissions && str.eq(&a.plugin, &b.plugin) &&
         str.eq(&a.name, &b.name) && str.eq(&a.address, &b.address) && str.eq(&a.directory, &b.directory) && str.eq(&a.pattern, &b.pattern) &&
         str.eq(&a.argv, &b.argv) && str.eq(&a.stop, &b.stop) && str.eq(&a.recipe.name, &b.recipe.name) &&
         str.eq(&a.recipe.jar, &b.recipe.jar) && str.eq(&a.recipe.layers, &b.recipe.layers) &&

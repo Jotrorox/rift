@@ -139,6 +139,16 @@ def check_executable(path, target, program):
                         "--verify", path, "--program", program], check=True)
 
 
+def check_plugin(path):
+    """The Paper plugin that permissions = true installs must match this release."""
+    with zipfile.ZipFile(path) as jar:
+        manifest = jar.read("plugin.yml").decode()
+        if "io/github/jotrorox/rift/permissions/paper/RiftPermsPlugin.class" not in jar.namelist():
+            raise ValueError(f"{path} is not the shaded RiftPerms jar")
+    if not re.search(rf"^version: '?{re.escape(VERSION)}'?$", manifest, re.MULTILINE):
+        raise ValueError(f"{path} belongs to another version")
+
+
 def locked_inputs(paths):
     """Keep the source archive rebuildable with all shipped lock files."""
     for root in (ROOT, ROOT / "components", ROOT / "database"):
@@ -156,13 +166,16 @@ def locked_inputs(paths):
                 raise ValueError(f"compile-time input changed since the last Gyr build: {path}")
 
 
-def entries(target, binary, component, database=None, luajit=None):
+def entries(target, binary, component, database=None, luajit=None, plugin=None):
     if target != "source":
         suffix = ".exe" if target.startswith("windows") else ""
         for name, path in (("rift", binary), ("rift-component", component), ("rift-database", database),
                            ("rift-luajit", luajit)):
             check_executable(path, target, name)
             yield name + suffix, path, 0o755
+        if plugin:
+            check_plugin(plugin)
+            yield f"RiftPerms-{VERSION}.jar", plugin, 0o644
     paths = {ROOT / file for file in FILES}
     for pattern in PATTERNS:
         paths.update(ROOT.glob(pattern))
@@ -200,6 +213,7 @@ def main():
     parser.add_argument("--component", type=Path)
     parser.add_argument("--database", type=Path)
     parser.add_argument("--luajit", type=Path)
+    parser.add_argument("--plugin", type=Path, help="shaded RiftPerms jar, required for a release archive")
     parser.add_argument("--host", choices=("native", "source", *TARGETS), default="native")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
@@ -216,7 +230,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.dist) as folder:
         tmp = Path(folder) / name
         with tmp.open("wb") as stream:
-            pack(stream, label, entries(target, args.binary, args.component, args.database, args.luajit), windows)
+            pack(stream, label, entries(target, args.binary, args.component, args.database, args.luajit, args.plugin), windows)
         with tmp.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         manifest = tmp.with_name(name + ".sha256")

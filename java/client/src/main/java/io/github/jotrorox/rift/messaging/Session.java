@@ -55,7 +55,7 @@ final class Session {
                     // The pinned Gyr QUIC stack negotiates this TLS 1.3 suite.
                     .cipherSuite(TlsConstants.CipherSuite.TLS_CHACHA20_POLY1305_SHA256)
                     .preferredGroups(List.of(TlsConstants.NamedGroup.x25519))
-                    .customTrustStore(settings.trust())
+                    .customTrustManager(settings.trust())
                     .connectTimeout(settings.connectTimeout())
                     .maxIdleTimeout(IDLE_TIMEOUT)
                     .build();

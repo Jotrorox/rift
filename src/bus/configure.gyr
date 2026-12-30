@@ -28,11 +28,12 @@ struct Settings {
     capacity: usize, subjects: usize, subscriptions_max: usize, payload: usize, clients: usize, per_user: usize, per_addr: usize,
     streams: usize, handshake_ms: usize, io_ms: usize,
     storage: [u8; ..MAX_PATH], changes: [u8; ..MAX_PATH], retained: [Retention; ..STORES], replicated: bool, transient: bool,
+    private: bool,    // the broker that Rift runs for its own servers
 }
 const DEFAULT: Settings = Settings {
     listen: [], advertise: [], server_name: [], certificate: [], key: [], ca: [], alternates: [], principals: [], subscriptions: [],
     capacity: 0, subjects: 0, subscriptions_max: 0, payload: 0, clients: 0, per_user: 0, per_addr: 0, streams: 0,
-    handshake_ms: 0, io_ms: 0, storage: [], changes: [], retained: [], replicated: false, transient: false,
+    handshake_ms: 0, io_ms: 0, storage: [], changes: [], retained: [], replicated: false, transient: false, private: false,
 }
 static var LIVE: Settings = DEFAULT
 static var NEXT: Settings = DEFAULT
@@ -171,7 +172,7 @@ fn filters(m: &mut lua.VM, list: HostValue) -> Result<bool, lua.Error> {
 }
 
 fn same_settings(a: &Settings, b: &Settings) -> bool {
-    if !str.eq(&a.ca, &b.ca) || a.alternates.len() != b.alternates.len() { return false }
+    if a.private != b.private || !str.eq(&a.ca, &b.ca) || a.alternates.len() != b.alternates.len() { return false }
     for i in 0..a.alternates.len() { if !str.eq(&a.alternates[i], &b.alternates[i]) { return false } }
     if !str.eq(&a.advertise, &b.advertise) || !str.eq(&a.server_name, &b.server_name) ||
         !same_retention(a, b) || !str.eq(&a.changes, &b.changes) || !str.eq(&a.listen, &b.listen) || !str.eq(&a.certificate, &b.certificate) || !str.eq(&a.key, &b.key) ||
@@ -274,7 +275,7 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     for filter in &NEXT.subscriptions {
         if filter.subject.len() > NEXT.subjects { return Ok(bad("subscription exceeds max_subject_bytes")) }
     }
-    if !validate_instances() || !changes_settings(m, t, table)? { return Ok(false) }
+    if !private_listener(m, table)? || !validate_instances() || !changes_settings(m, t, table)? { return Ok(false) }
     if INITIALIZED && !same_settings(&LIVE, &NEXT) && !config.require_restart(config.RESTART_MESSAGING) { return Ok(bad("changing messaging settings requires a restart")) }
     Ok(true)
 }

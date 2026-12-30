@@ -1,0 +1,124 @@
+// permissions = true puts the RiftPerms release that belongs to this proxy
+// into plugins/ at each launch. The server's login and grants come from the
+// bus. A copy that the operator installed is never replaced or removed.
+use config
+use fmt
+use hal.host.Errno
+use logger
+use lua
+use lua.HostValue
+use os.dir
+use os.file
+use os.path
+use os.sys
+use str
+
+const RIFT_VERSION: [u8] = comptime io.read_bytes("VERSION")
+const PERMISSIONS_JAR: &[u8] = "RiftPerms.jar"
+
+fn read_permissions(m: &mut lua.VM, t: HostValue, d: &mut Spec) -> Result<(), lua.Error> {
+    let v = lua.get_field(m, t, "permissions")?
+    match v {
+        HostValue.Nil | HostValue.Bool(false) => return Ok(()),
+        HostValue.Bool(true) => {}
+        _ => {
+            if !str.eq(lua.value_type(m, v)?, "table") { return Err(invalid("permissions expects true, false or { plugin = PATH }", &d.name)) }
+            fields(m, v, "plugin")?
+            let plugin = value(m, v, "plugin", "")?
+            if plugin.len() == 0 { return Err(invalid("permissions needs a plugin path", &d.name)) }
+            d.plugin = resolved(&plugin)?
+        }
+    }
+    d.permissions = true
+    if d.plugin.len() != 0 { return Ok(()) }
+    for p in &NEXT_ASSETS.packages {
+        if config.equal(&p.name, &d.recipe.name) && (config.equal(&p.kind, "vanilla") || config.equal(&p.kind, "fabric")) {
+            return Err(invalid("permissions = true needs Paper, Folia or Purpur", &d.name))
+        }
+    }
+    Ok(())
+}
+
+// Beside the real executable as in a release, or built in a checkout.
+fn find_plugin(d: &Spec, out: &mut [u8; ..1024]) -> bool {
+    out.clear()
+    if d.plugin.len() != 0 { out.extend(&d.plugin); return file.is_file(out) }
+    var exe: [u8; >..] = []
+    var real: [u8; >..] = []
+    if path.exe_path(&mut exe).is_err() || path.canonicalize(&mut real, &exe).is_err() { return false }
+    let folders: [&[u8]; 2] = ["/", "/java/paper/build/libs/"]
+    for folder in folders {
+        out.clear()
+        let root = path.dirname(&real)
+        if root.len() + folder.len() + RIFT_VERSION.len() + 14 > 1024 { return false }
+        out.extend(root)
+        out.extend(folder)
+        out.extend("RiftPerms-")
+        out.extend(str.trim(&RIFT_VERSION))
+        out.extend(".jar")
+        if file.is_file(out) { return true }
+    }
+    false
+}
+
+pub fn check_permissions() -> bool {
+    var out: [u8; ..1024] = []
+    for i in 0..config.NBACKENDS {
+        let d = &NEXT[i]
+        if d.name.len() == 0 || !d.permissions || d.place.owner.len() > 0 && !NEXT_EXPORT[i] || find_plugin(d, &mut out) { continue }
+        fmt.eprintln("rift: error: server {}: {}", &d.name, missing_plugin(d))
+        return false
+    }
+    true
+}
+
+fn missing_plugin(d: &Spec) -> &[u8] {
+    if d.plugin.len() != 0 { "cannot read the permissions plugin" } else { "the matching RiftPerms jar is missing beside the rift executable" }
+}
+
+fn own_copy(folder: &[u8]) -> Result<bool, Errno> {
+    var listing = dir.open(folder)?
+    var name: [u8; 256] = [0; 256]
+    let found: Result<bool, Errno> = loop {
+        let n = match dir.next(&mut listing, &mut name) {
+            Ok(Some(e)) => e.len,
+            Ok(None) => break Ok(false),
+            Err(e) => break Err(e),
+        }
+        if n > PERMISSIONS_JAR.len() && str.eq_ignore_case(&name[0..9], "RiftPerms") &&
+            str.eq_ignore_case(&name[n - 4..n], ".jar") { break Ok(true) }
+    }
+    let _ = dir.close(listing)
+    found
+}
+
+// The three paths live in the worker's backend slot across the copy.
+fn plan_plugin(i: usize) -> Result<bool, Errno> {
+    let d = &LIVE[i]
+    if !d.permissions { return Ok(false) }
+    let p = &mut PATHS[i]
+    if !find_plugin(d, &mut p.source) { record(i, missing_plugin(d)); return Err(DAMAGED) }
+    let folder = file_path(&SERVERS[i].workdir, "plugins")?
+    if absent(&folder) { dir.create_all(&folder)? }
+    // A confined game must not redirect this write outside its directory.
+    let kind = if d.limits.isolate { file.lstat(&folder)?.kind } else { file.stat(&folder)?.kind }
+    if kind != file.Kind.Dir { record(i, "plugins is not a directory"); return Err(DAMAGED) }
+    var name: &[u8] = path.basename(&p.source)
+    if str.ends_with(name, ".jar") {
+        if own_copy(&folder)? {
+            logger.info(fmt.text(n = 256, "server {}: keeping the RiftPerms jar already in plugins", &d.name).bytes())
+            return Ok(false)
+        }
+        name = PERMISSIONS_JAR
+    }
+    p.target = file_path(&folder, name)?
+    p.folder = file_path(&folder, ".rift-permissions")?
+    Ok(true)
+}
+
+async fn install_permissions(i: usize) -> Result<(), Errno> {
+    if !plan_plugin(i)? { return Ok(()) }
+    if !absent(&PATHS[i].folder) { file.remove(&PATHS[i].folder)? }
+    await copy_asset(i, &PATHS[i].source, &PATHS[i].folder)?
+    file.rename(&PATHS[i].folder, &PATHS[i].target)
+}

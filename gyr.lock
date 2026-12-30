@@ -142,8 +142,8 @@ sha256 = "955853c1f77860e001aab14e321fb285673be65c13aabf846a9ac30e3a40e0bd"
 
 [[read]]
 path = "src/web/editors.js"
-size = 37855
-sha256 = "c3402fccaf64c08fe18b51471fc6ca41089d0b0e7ba465ac3ef523945635cdb3"
+size = 37994
+sha256 = "d684c3e8df98399c8ccb26d9fc47b336a3cbcc585179e854a2820156d9f97edb"
 
 [[read]]
 path = "src/web/index.html"

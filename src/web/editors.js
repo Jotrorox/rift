@@ -240,6 +240,7 @@ window.createRiftEditors = function ({el, glyph, button, field, ask, group, bloc
       ["autostart", "Start automatically", "bool"], ["start_on_connect", "Start when needed", "bool"],
       ["keep_running", "Keep running during proxy restarts", "bool"], ["idle_timeout_ms", "Idle timeout (ms)", "number"],
       ["keep_timeout_ms", "Keeper timeout (ms)", "number"], ["start_timeout_ms", "Start timeout (ms)", "number"],
+      ["permissions", "Install RiftPerms", "bool"],
       ["messaging", "Instance messaging", "json", '{"preset":"backend"}'],
       ["command", "Launch command · one argument per line", "lines"], ["stop_command", "Stop command", "text", "stop"],
       ["stop_timeout_ms", "Stop timeout (ms)", "number"], ["restart_delay_ms", "Restart delay (ms)", "number"],
@@ -278,6 +279,7 @@ window.createRiftEditors = function ({el, glyph, button, field, ask, group, bloc
     let input, mode, extra, decode = raw => raw;
     const container = el("label", "editor-label", label);
     if (type === "lines" && value != null && (!Array.isArray(value) || value.some(x => typeof x !== "string" || x.includes("\n")))) type = "json";
+    if (type === "bool" && value != null && typeof value !== "boolean") type = "json";
     if (type === "ports" && value != null && !Array.isArray(value)) type = "json";
     if (type === "template") type = templateNames;
     if (Array.isArray(type) || type === "bool") {

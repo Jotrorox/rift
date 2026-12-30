@@ -9,7 +9,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /srv/rift \
     && chown 10001:10001 /srv/rift
-COPY --chmod=0755 rift rift-component rift-database rift-luajit /usr/local/bin/
+# The RiftPerms jar is optional in a checkout and part of each release.
+COPY --chmod=0755 rift rift-component rift-database rift-luajit RiftPerms-*.jar /usr/local/bin/
 USER 10001:10001
 WORKDIR /srv/rift
 ENV HOME=/srv/rift

@@ -64,6 +64,7 @@ QUIC = [
     ("bus_gyr",),
     ("broker_capacity",),
     ("instance_logins",),
+    ("managed_permissions",),
     ("cluster_gyr",),
     ("permissions_gyr_bus",),
     ("permissions_parity",),

@@ -250,7 +250,8 @@ async fn once(i: usize) -> bool {
         record(i, "backend port is occupied")
         return false
     }
-    let prepared = await provision(i)
+    var prepared = await provision(i)
+    if prepared.is_ok() && !CLOSING && !SERVERS[i].stopping { prepared = await install_permissions(i) }
     if CLOSING || SERVERS[i].stopping { return true }
     // Provisioning can outlive a permit. Keep the requested start but
     // never spawn a replacement with an expired allocation.

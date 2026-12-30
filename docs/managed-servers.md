@@ -64,6 +64,7 @@ Paths in configuration are relative to the Lua file unless absolute. The child r
 | `restart_delay_ms` | `5000` | Time between retry attempts |
 | `env` | `{}` | Up to 112 explicitly supplied string or integer values |
 | `inherit_env` | `true` | Use the default host variables, a list of names, or `false` for none |
+| `permissions` | `false` | [Install RiftPerms](#install-permissions) and give the server its permission login |
 
 Other timeouts and delays are integer milliseconds up to one day. Only the idle timeout may be zero.
 
@@ -76,6 +77,34 @@ Explicit `env` values override inherited values. Rift supplies `RIFT_SERVER_NAME
 Concurrent joins share a single startup. Each pending login holds a reservation until it connects or fails. If the client disconnects during startup, Rift releases its name and seat so it can reconnect while the server is still booting. Both pending and connected players prevent idle shutdown and operator removal.
 
 Rift checks that the port is free before launch and uses TCP acceptance as the readiness signal. A child that exits successfully after readiness has completed a run. A failed startup or abnormal exit consumes the retry budget. Use `start` to reset that budget after fixing the cause.
+
+## Install permissions
+
+Set one flag to let a Paper, Folia or Purpur server check [Rift permissions](permissions.md). It works on a named server, a service group and an existing directory alike.
+
+```lua
+managed_servers = {
+    survival = {
+        directory = "servers/survival",
+        command = { "java", "-Xmx2G", "-jar", "paper.jar", "nogui" },
+        permissions = true,
+    },
+},
+```
+
+At each launch Rift does the following.
+
+1. Copy `RiftPerms-VERSION.jar` from the folder of the `rift` executable to `plugins/RiftPerms.jar`. Release archives include this jar, so upgrading Rift also upgrades the plugin at the next start. In a source checkout Rift also accepts the jar that [the Java build](permissions-backends.md#paper) leaves in `java/paper/build/libs`.
+2. Issue a login for this launch with the grants of the [backend preset](bus-logins.md#backend-preset) and pass the address, certificate and token in the environment. Leave the connection settings in `plugins/RiftPerms/config.yml` empty.
+3. Without a [`messaging.listen`](messaging.md#connect-a-client) setting, run a private broker on a loopback port. Rift keeps its certificate, key and port in `rift.lua.broker/` beside the configuration, with access for its own account only. Set up `messaging` yourself if servers on other machines need the broker or the configuration directory is read-only.
+
+A jar named `RiftPerms-*.jar` that is already in `plugins/` stays in use, and Rift installs nothing beside it. Remove that file to switch to the managed copy. A server whose jar is missing fails to start with an error in `servers`, since it would otherwise run without its rules. `rift check --strict` reports this in advance. Turning the flag off leaves the files in place, so delete `plugins/RiftPerms.jar` yourself.
+
+With `keep_running = true` the game stays up while the proxy restarts, and the plugin reconnects on its own. This can take about 20 seconds. Players who join earlier get the plugin's `offline_policy`, which denies by default.
+
+Use `permissions = { plugin = "assets/librift_permissions_pumpkin.so" }` for another build, such as the [Pumpkin adapter](permissions-backends.md#pumpkin). Rift copies a library under its own name. Vanilla and Fabric downloads cannot load RiftPerms and are refused.
+
+An explicit `messaging` table on the server still decides its grants. If it omits the preset, Rift adds only the subjects that permission checks need, and `/perms` on the backend stays unavailable. The backend and the proxy must agree on player UUIDs, so configure [profile forwarding](authentication.md) as usual. On a [standalone game host](nodes.md) the flag is refused because `rift node` runs no broker.
 
 ## Keep a world online during a proxy restart
 

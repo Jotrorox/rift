@@ -14,6 +14,10 @@ For a disposable local network, [run `rift dev`](install.md#start-a-development-
 It creates a TLS broker, one backend identity and a dashboard for editing
 in-memory permissions. Each run prints the client settings.
 
+For a server that Rift starts, [`permissions = true`](managed-servers.md#install-permissions)
+installs the Paper plugin and connects it. The steps below are for backends
+that you start yourself.
+
 ## Connect a backend
 
 1. Configure [profile forwarding](authentication.md) so the proxy and game
@@ -62,6 +66,7 @@ members regardless of how many brokers appear in the connection list.
 
 [Managed instances](managed-servers.md) can request a per-launch bus login
 with `messaging = { preset = "backend" }` in their launch configuration.
+`permissions = true` includes this preset and installs the plugin.
 Rift passes the server name, group, assigned `RIFT_SERVER_PORT`, endpoints,
 TLS name, token and absolute path to the public PEM directly to the child.
 Leave the matching plugin settings unset so each instance uses its own

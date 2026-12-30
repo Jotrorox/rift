@@ -34,6 +34,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -129,12 +130,22 @@ public final class PermissionsClient implements RiftPermissions, AutoCloseable, 
     private boolean retryGroups;
     private boolean groupWarning;
     private final ConnectionListener connections = new ConnectionListener() {
+        private final Set<String> failures = new HashSet<>();
+
+        // The client retries for as long as it runs. Report each cause once.
+        @Override public void connectFailed(Throwable cause) {
+            if (!closed && failures.add(cause.toString())) log.warning("Cannot connect to Rift, retrying. " + cause);
+        }
         @Override public void disconnected(Throwable cause) {
             connection.incrementAndGet();
             preLogin.clear();
             requestRefresh();
         }
-        @Override public void connected() { requestRefresh(); }
+        @Override public void connected() {
+            if (!failures.isEmpty()) log.info("Connected to Rift.");
+            failures.clear();
+            requestRefresh();
+        }
     };
 
     private PermissionsClient(Builder b) {

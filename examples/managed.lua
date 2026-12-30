@@ -21,6 +21,8 @@ return {
             command = { "java", "-Xmx2G", "-jar", "paper.jar", "nogui" },
             start_on_connect = true,
             idle_timeout_ms = 300000,
+            -- Install the RiftPerms plugin and connect it to this proxy.
+            -- permissions = true,
             -- Optional on Linux and macOS. Leave the game running for
             -- up to a minute while the proxy restarts.
             -- keep_running = true,

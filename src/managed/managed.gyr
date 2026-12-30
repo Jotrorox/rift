@@ -79,10 +79,12 @@ struct Spec {
     reservation_mb: usize,
     recipe: Recipe,
     limits: Limits,
+    permissions: bool,      // install RiftPerms at each launch
+    plugin: [u8; ..1024],   // empty for the one shipped with Rift
 }
 
 const NONE: Spec = Spec {
-    name: [], address: [], directory: [], pattern: [], argv: [], env_start: 0, stop: [], recipe: NO_RECIPE, group: SOLO, place: ON_HOST, reservation_mb: 0, limits: UNLIMITED,
+    name: [], address: [], directory: [], pattern: [], argv: [], env_start: 0, stop: [], recipe: NO_RECIPE, group: SOLO, place: ON_HOST, reservation_mb: 0, limits: UNLIMITED, permissions: false, plugin: [],
     policy: Policy { autostart: false, wake: false, inherit: false, idle_ms: 0, keep_ms: 0, start_ms: 0, stop_ms: 0, retry_ms: 0, retries: 0, storage: Storage.Persistent },
 }
 

@@ -1,0 +1,126 @@
+// permissions = true on a managed server is enough on a proxy without a
+// messaging listener. Rift then runs a broker for its own children on a
+// loopback port and issues the certificate that they verify. Both survive
+// a restart, so a game that kept running finds the same broker again.
+use config
+use fmt
+use hal.host.Errno
+use logger
+use lua
+use lua.HostValue
+use os.clock
+use os.dir
+use os.file
+use os.socket
+use os.sys
+use quic
+use str
+use tls
+
+const FOLDER: &[u8] = ".broker"
+static var WANTED: bool = false
+
+fn wants_permissions(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    match lua.get_field(m, t, "permissions")? {
+        HostValue.Nil | HostValue.Bool(false) => Ok(false),
+        _ => Ok(true),
+    }
+}
+
+fn private_path(out: &mut [u8; ..MAX_PATH], name: &[u8]) -> bool {
+    if config.PATH.len() == 0 || config.PATH.len() + FOLDER.len() + name.len() + 1 > MAX_PATH { return false }
+    out.clear()
+    out.extend(&config.PATH)
+    out.extend(FOLDER)
+    if name.len() > 0 { out.push(b'/'); out.extend(name) }
+    true
+}
+
+// Only choose the settings here. Checking a configuration must not create
+// any files or keys.
+fn private_listener(m: &mut lua.VM, table: HostValue) -> Result<bool, lua.Error> {
+    if !WANTED || NEXT.listen.len() != 0 { return Ok(true) }
+    if let HostValue.Bool(false) = table { return Ok(bad("permissions = true on a server needs messaging, which is set to false")) }
+    if config.NODE_AGENT { return Ok(bad("permissions = true needs a full proxy peer on the game host, not rift node")) }
+    if !private_path(&mut NEXT.certificate, "server.pem") || !private_path(&mut NEXT.key, "key.pem") ||
+        !private_path(&mut NEXT.ca, "ca.pem") { return Ok(bad("the configuration path is too long for a private broker, set messaging.listen")) }
+    NEXT.listen.extend("127.0.0.1:0")
+    NEXT.private = true
+    Ok(true)
+}
+
+fn private_file(folder: &[u8], name: &[u8], bytes: &[u8]) -> Result<(), Errno> {
+    var full: [u8; ..1100] = []
+    if folder.len() + name.len() + 1 > 1100 { return Err(Errno { code: sys.ENAMETOOLONG }) }
+    full.extend(folder)
+    full.push(b'/')
+    full.extend(name)
+    file.write_atomic_mode(&full, bytes, 0x180)
+}
+
+// A new CA and a server certificate for this machine's loopback names. The
+// CA's own key is never written, so nothing else can be issued with it.
+pub async fn issue_identity(folder: &[u8], title: &[u8], seconds: i64) -> Result<bool, tls.Error> {
+    let ca = await tls.generate_p256()?
+    let now = (clock.realtime_ns() / 1000000000) as i64
+    let params = tls.CertificateParams {
+        common_name: title, dns: &[], ips: &[],
+        not_before: now - 300, not_after: now + seconds,
+        ca: true, server: false, client: false,
+    }
+    var der: [u8; 2048] = [0; 2048]
+    var pem: [u8; 4096] = [0; 4096]
+    let n = await tls.issue_p256(&params, &ca.public, &ca, None, &mut der)?
+    let m = tls.certificate_pem(&der[0..n], &mut pem)?
+    if private_file(folder, "ca.pem", &pem[0..m]).is_err() { return Ok(false) }
+    let issuer = match tls.x509_parse(&der[0..n]) { Some(c) => c, None => return Ok(false) }
+    let key = await tls.generate_p256()?
+    let names: [&[u8]; 1] = ["localhost"]
+    let v4: [u8; 4] = [127, 0, 0, 1]
+    let v6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let ips: [&[u8]; 2] = [&v4, &v6]
+    let leaf = tls.CertificateParams {
+        common_name: "localhost", dns: &names, ips: &ips,
+        not_before: params.not_before, not_after: params.not_after,
+        ca: false, server: true, client: false,
+    }
+    var cert: [u8; 2048] = [0; 2048]
+    let size = await tls.issue_p256(&leaf, &key.public, &ca, Some(&issuer), &mut cert)?
+    let out = tls.certificate_pem(&cert[0..size], &mut pem)?
+    if private_file(folder, "server.pem", &pem[0..out]).is_err() { return Ok(false) }
+    let pk = tls.p256_pkcs8(&key, &mut cert)?
+    let written = tls.pkcs8_pem(&cert[0..pk], &mut pem)?
+    Ok(private_file(folder, "key.pem", &pem[0..written]).is_ok())
+}
+
+// Runs once before the listener opens. An unusable or expired identity is
+// replaced, and the next launch of each game copies the new CA.
+pub async fn prepare_private() -> bool {
+    if !LIVE.private || quic.check_identity(&LIVE.certificate, &LIVE.key, &LIVE.ca).is_ok() { return true }
+    var folder: [u8; ..MAX_PATH] = []
+    if !private_path(&mut folder, "") || !file.is_dir(&folder) && dir.create_all(&folder).is_err() ||
+        file.chmod(&folder, 0x1C0).is_err() || !(await issue_identity(&folder, "Rift private broker", 315360000)).unwrap_or(false) {
+        return bad("cannot write the private broker's certificate beside the configuration, set messaging.listen, certificate and private_key")
+    }
+    true
+}
+
+// The port is only a preference. A busy one is replaced by a free one.
+fn private_port() -> u16 {
+    var name: [u8; ..MAX_PATH] = []
+    var text: [u8; 8] = [0; 8]
+    if !LIVE.private || !private_path(&mut name, "port") { return 0 }
+    var f = match file.open(&name) { Ok(f) => f, Err(_) => return 0 }
+    let n = file.read_all(&mut f, &mut text).unwrap_or(0)
+    let _ = file.close(f)
+    let port = str.parse_u64(str.trim(&text[0..n])).unwrap_or(0)
+    if port < 1024 || port > 65535 { 0 } else { port as u16 }
+}
+
+fn remember_port(addr: socket.SocketAddr) {
+    var folder: [u8; ..MAX_PATH] = []
+    if !LIVE.private || addr.port == private_port() || !private_path(&mut folder, "") { return }
+    if private_file(&folder, "port", fmt.text(n = 8, "{}\n", addr.port).bytes()).is_err() {
+        logger.warn("messaging: cannot save the private broker's port")
+    }
+}

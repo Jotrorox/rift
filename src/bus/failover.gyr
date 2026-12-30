@@ -55,7 +55,7 @@ fn failover_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
         // when the game belongs to a distributed group. Eligible hosts
         // always specify grants on the launch definition instead.
         if managed.candidate_launch(i) || PROPOSED[i].name.len() != 0 { return Ok(bad("managed games set messaging in their launch definition")) }
-        if !instance_grants(m, item, i, name)? { return Ok(false) }
+        if !instance_grants(m, item, i, name, false)? { return Ok(false) }
     }
     Ok(true)
 }

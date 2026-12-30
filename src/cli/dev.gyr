@@ -7,7 +7,6 @@ use control
 use encoding.hex
 use fmt
 use os
-use os.clock
 use os.dir
 use os.env
 use os.file
@@ -17,7 +16,6 @@ use os.stdio
 use os.sys
 use os.temp
 use str
-use tls
 use wire
 
 static var SESSION: [u8; ..960] = []
@@ -121,40 +119,6 @@ fn save(name: &[u8], bytes: &[u8]) -> bool {
     file.write_atomic_mode(&dev_path(name), bytes, 0x180).is_ok()
 }
 
-// The CA signing key stays in memory. The broker reads a separate leaf key.
-async fn certificates() -> Result<bool, tls.Error> {
-    let ca = await tls.generate_p256()?
-    let now = (clock.realtime_ns() / 1000000000) as i64
-    let params = tls.CertificateParams {
-        common_name: "Rift development CA", dns: &[], ips: &[],
-        not_before: now - 300, not_after: now + 2592000,
-        ca: true, server: false, client: false,
-    }
-    var der: [u8; 2048] = [0; 2048]
-    var pem: [u8; 4096] = [0; 4096]
-    let n = await tls.issue_p256(&params, &ca.public, &ca, None, &mut der)?
-    let m = tls.certificate_pem(&der[0..n], &mut pem)?
-    if !save("ca.pem", &pem[0..m]) { return Ok(false) }
-    let issuer = match tls.x509_parse(&der[0..n]) { Some(c) => c, None => return Ok(false) }
-    let key = await tls.generate_p256()?
-    let names: [&[u8]; 1] = ["localhost"]
-    let v4: [u8; 4] = [127, 0, 0, 1]
-    let v6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-    let ips: [&[u8]; 2] = [&v4, &v6]
-    let leaf = tls.CertificateParams {
-        common_name: "localhost", dns: &names, ips: &ips,
-        not_before: params.not_before, not_after: params.not_after,
-        ca: false, server: true, client: false,
-    }
-    var cert: [u8; 2048] = [0; 2048]
-    let size = await tls.issue_p256(&leaf, &key.public, &ca, Some(&issuer), &mut cert)?
-    let out = tls.certificate_pem(&cert[0..size], &mut pem)?
-    if !save("server.pem", &pem[0..out]) { return Ok(false) }
-    let pk = tls.p256_pkcs8(&key, &mut cert)?
-    let written = tls.pkcs8_pem(&cert[0..pk], &mut pem)?
-    Ok(save("key.pem", &pem[0..written]))
-}
-
 fn secret(i: usize) -> bool {
     let name = VARIABLES[i]
     var data: [u8; 1025] = [0; 1025]
@@ -217,7 +181,7 @@ pub async fn development(args: &mut Arguments) -> bool {
             return false
         }
     }
-    if !dev_directory(&opts.directory) || !(await certificates()).unwrap_or(false) || !write_config(&opts) {
+    if !dev_directory(&opts.directory) || !(await bus.issue_identity(&SESSION, "Rift development CA", 2592000)).unwrap_or(false) || !write_config(&opts) {
         fmt.eprintln("rift: error: could not prepare private development configuration and certificates under {}", &opts.directory)
         return false
     }

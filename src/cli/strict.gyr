@@ -229,6 +229,7 @@ pub fn strict_check() -> bool {
     if !cluster.strict_configuration() { ok = false }
     if !stores() { ok = false }
     if !managed.check_limits() { ok = false }
+    if !managed.check_permissions() { ok = false }
     if !ports() { ok = false }
     if ok { fmt.println("rift: strict checks passed") }
     ok
