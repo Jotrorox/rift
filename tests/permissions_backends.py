@@ -461,6 +461,11 @@ async def directory_control(args, slots):
                 node.start(source)
             status = await eventually(lambda: first.command("cluster"), lambda s: s["state"]["ready"])
             assert status["state"]["voters"] == [slots - 1, slots], status["state"]
+            # Quorum can precede listener startup on either voter. The
+            # observer needs the first broker and the player needs the last
+            # game port. The other slots are intentionally offline.
+            for node in (first, last):
+                await eventually(lambda: node.command("status"), lambda s: s["ready"])
             with closing(Player(last.game, "Builder", 774)) as player:
                 assert player.where() == "lobby"
                 async with first.client("RIFT_TEST_SERVICE") as observer:
