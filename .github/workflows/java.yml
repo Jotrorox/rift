@@ -3,14 +3,6 @@ name: Java distributions
 on:
   workflow_call:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - '.github/workflows/java.yml'
-      - 'java/**'
-      - 'scripts/java-maven.py'
-      - 'tests/test_java_maven.py'
-      - 'tests/fixtures/permissions/**'
-      - 'VERSION'
 
 permissions:
   contents: read
