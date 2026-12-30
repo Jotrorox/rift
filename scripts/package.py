@@ -63,7 +63,7 @@ FILES = (
     "tests/servers.json", "tests/requirements-quic.txt", "tests/fixtures/permissions/README.md",
     "tests/fixtures/README.md", "tests/fixtures/translate_registries.xz",
     "scripts/fetch_velocity.py", "tests/velocity.json", "tests/online_plugins.json",
-    "tests/real_client_tools.json", "tests/REAL_CLIENT.md",
+    "tests/real_client_tools.json", "tests/REAL_CLIENT.md", "tests/fixtures/real-client/GameplayProbe.java",
     "tests/fixtures/online-plugin/plugin.yml", "tests/fixtures/online-plugin/RiftOnlineProbe.java",
 )
 PATTERNS = (

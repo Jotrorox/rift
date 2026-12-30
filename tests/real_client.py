@@ -401,6 +401,7 @@ import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.InsnList;
 import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.InsnNode;
 import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.JumpInsnNode;
 import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.LabelNode;
+import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.LdcInsnNode;
 import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.MethodInsnNode;
 import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.MethodNode;
 import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.TypeInsnNode;
@@ -450,13 +451,34 @@ public final class HeadlessAgent implements ClassFileTransformer {
     @Override
     public byte[] transform(ClassLoader loader, String name, Class<?> redefined, ProtectionDomain domain,
                             byte[] bytes) {
+        // 26.4 loads an OpenGL driver through SDL before creating the device.
+        // HeadlessMC already supplies the GL functions and has no native driver.
+        if ("com/mojang/renderpearl/backend/opengl/GlBackend".equals(name)) {
+            return silenceMethods(name, bytes, "loadLibrary", "unloadLibrary");
+        }
+        if ("com/mojang/renderpearl/api/device/DeviceLimits".equals(name)) {
+            // The stub GL driver reports zero texel buffer elements. 26.4
+            // sizes its chunk staging buffer from this limit.
+            ClassNode node = new ClassNode();
+            new ClassReader(bytes).accept(node, 0);
+            for (MethodNode method : node.methods) {
+                if (method.name.equals("maxTexelBufferElements") && method.desc.equals("()I")) {
+                    method.instructions.clear();
+                    method.instructions.add(new LdcInsnNode(1 << 24));
+                    method.instructions.add(new InsnNode(Opcodes.IRETURN));
+                }
+            }
+            ClassWriter writer = new ClassWriter(0);
+            node.accept(writer);
+            return writer.toByteArray();
+        }
         if (name == null || loader == null || name.startsWith("org/lwjgl/") || name.startsWith("java")
                 || name.startsWith("io/github/headlesshq/") || name.startsWith("ca/weblite/")
                 || name.startsWith("com/mojang/text2speech/")) {
             return null;
         }
         if (contains(bytes, OBJC)) {
-            return silenceMacos(name, bytes);
+            return silenceMethods(name, bytes);
         }
         if (Boolean.getBoolean("rift.headless.monitor") && contains(bytes, MONITORS)) {
             return createMissingMonitors(name, bytes);
@@ -515,12 +537,13 @@ public final class HeadlessAgent implements ClassFileTransformer {
         }
     }
 
-    private static byte[] silenceMacos(String name, byte[] bytes) {
+    private static byte[] silenceMethods(String name, byte[] bytes, String... names) {
         try {
             ClassNode node = new ClassNode();
             new ClassReader(bytes).accept(node, 0);
             List<String> silenced = new ArrayList<>();
             for (MethodNode method : node.methods) {
+                if (names.length > 0 && !java.util.Arrays.asList(names).contains(method.name)) continue;
                 if (method.name.startsWith("<") || !method.desc.endsWith(")V")
                         || (method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
                     continue;
@@ -540,7 +563,7 @@ public final class HeadlessAgent implements ClassFileTransformer {
             }
             ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             node.accept(writer);
-            System.out.println("[rift-headless] macOS integration disabled in " + name + ": " + silenced);
+            System.out.println("[rift-headless] disabled in " + name + ": " + silenced);
             return writer.toByteArray();
         } catch (Throwable error) {
             System.out.println("[rift-headless] could not patch " + name + ": " + error);
@@ -623,7 +646,7 @@ public final class HeadlessAgent implements ClassFileTransformer {
     }
 }
 """
-HELPERS_VERSION = 5
+HELPERS_VERSION = 8
 
 
 def helpers():
@@ -1251,7 +1274,7 @@ def needs_gate(prepared):
 
 def join(version, host, port, name=None, stay=20, log_dir=None, join_timeout=240, on_joined=None,
          expect_chat=(), heap="1G", strict=False, keep_game_dir=False, before_stop=None, relay=True,
-         corrupt=None, corrupt_after=3.0):
+         corrupt=None, corrupt_after=3.0, probe=None):
     """Start a headless vanilla `version` client, join host:port, stay `stay` seconds.
 
     The client connects through a local observing Relay (see there; pass
@@ -1277,6 +1300,8 @@ def join(version, host, port, name=None, stay=20, log_dir=None, join_timeout=240
     connect = ("127.0.0.1", observer.port) if observer else (host, int(port))
     write_options(game_dir, data_version(prepared))
     cmd = command(prepared, game_dir, name, *connect, heap)
+    if probe:
+        cmd.insert(1, f"-javaagent:{probe}")
     (game_dir / "command.txt").write_text(" ".join(cmd) + "\n")
     expected = list(expect_chat)
     entries, joined_at, deadline, last_atlas = [], None, None, None
@@ -1923,20 +1948,29 @@ class Relay:
         if state == "encrypted":
             session["raw"] = True
             return raw
-        payload = self.decode(frame, session)
+        # 26.4 switches the two directions separately. The client sends its
+        # acknowledgement in the previous format before enabling compression.
+        payload = frame if not clientbound and "plain_ack" in session else self.decode(frame, session)
         packet_id, offset = read_varint_from(payload, 0)
         body = payload[offset:]
         if not clientbound:
             if state == "handshake":
                 return self.handshake(body, raw, session)
+            if packet_id == session.get("plain_ack"):
+                del session["plain_ack"]
             if self.joined_at is not None and body in self.pending:
                 self.pending.remove(body)
                 self.answered += 1
             return raw
         if state == "login":
             if packet_id == 0x03:
-                session["compression"], _ = read_varint_from(body, 0)
-            elif packet_id == 0x02:
+                threshold, _ = read_varint_from(body, 0)
+                session["announced" if self.protocol >= 778 else "compression"] = threshold
+            elif packet_id in (0x02, 0x06) and self.protocol >= 778 and body[-1] & 2:
+                if session["compression"] < 0:
+                    session["plain_ack"] = 3 if packet_id == 2 else 5
+                    session["compression"] = session["announced"]
+            if packet_id == 0x02:
                 session["state"] = self.state = "configuration" if self.protocol >= 764 else "play"
             elif packet_id == 0x01:
                 session["state"] = self.state = "encrypted"

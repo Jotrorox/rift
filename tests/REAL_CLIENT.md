@@ -44,6 +44,22 @@ a chosen root. `--negative` adds direct version-mismatch and packet-decoder
 controls so you can check that the harness catches failures. These controls
 use a dedicated local test server.
 
+## Verify world state through a transfer
+
+With JDK 25 and the Python dependencies in `tests/requirements-quic.txt`,
+run both 26.4 and 26.4.1 clients through the local proxy.
+
+```sh
+python3 tests/real_client_play.py --accept-eula --binary ./rift
+```
+
+Each client joins a vanilla 26.4 lobby and transfers to a 26.4.1 arena.
+A read-only Java probe runs on the client thread. It checks loaded chunks,
+a distinct block, an inventory item and a nearby entity in each world.
+It also checks the title and emerald slot of a Rift menu on both sides
+of the transfer. The log records each observation under `[rift-gameplay]`.
+Rendering is headless, so these checks do not assess pixels or layout.
+
 ## Check an existing route
 
 For a translated route, configure a compatible backend and specify the
