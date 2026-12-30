@@ -15,7 +15,7 @@ import time
 import uuid
 
 from minecraft import (Client, PROTOCOLS, ROOT, client_settings, connection_options,
-                       process, read_varint, string, unused_port, varint, wait_ready)
+                       process, read_varint, string, varint, wait_listener)
 from network_wire import Backend, NetworkClient, identity, read_string
 
 OVERWORLD = string("minecraft:overworld")
@@ -467,7 +467,6 @@ def check(binary, protocols, backend_protocol=None):
             backends[name] = WorldBackend(name, entity, threshold=threshold)
             stack.callback(backends[name].close)
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="rift-world-")))
-        port = unused_port()
         backends["survival"].expected_protocol = backend_protocol
         addresses = []
         for key, backend in backends.items():
@@ -476,13 +475,13 @@ def check(binary, protocols, backend_protocol=None):
                 spec = f"{{address={spec},version={backend.expected_protocol}}}"
             addresses.append(f"{key}={spec}")
         config = directory / "rift.lua"
-        config.write_text(COMMANDS + "return {authentication={allow_offline_hooks=true},listeners={public='127.0.0.1:" + str(port)
-                          + "'},backends={" + ",".join(addresses) + "},routes={public='lobby'},"
+        config.write_text(COMMANDS + "return {authentication={allow_offline_hooks=true},listeners={public='127.0.0.1:0'},"
+                          + "backends={" + ",".join(addresses) + "},routes={public='lobby'},"
                           + "translation={enabled=true,detect=false},"
                           + "network={hubs={'lobby'},bungeecord=true,commands={lobby=true,queue=true}}}")
         log = directory / "rift.log"
         proxy = stack.enter_context(process([str(binary), "--config", str(config)], directory, "rift.log"))
-        wait_ready(proxy, lambda: "rift: listening on" in log.read_text(), log)
+        port = wait_listener(proxy, log)
         for protocol in protocols:
             try:
                 with WorldClient(port, protocol, backend_protocol) as client:

@@ -20,8 +20,8 @@ import threading
 import time
 import uuid
 
-from minecraft import (Client, PROTOCOLS, ROOT, client_settings, empty_chat_update, login_start, process,
-                       read_varint, string, teleport_acknowledgement, unused_port, varint, wait_ready)
+from minecraft import (Client, PROTOCOLS, ROOT, bound_loopback, client_settings, empty_chat_update, login_start,
+                       process, read_varint, string, teleport_acknowledgement, varint, wait_listener)
 
 PROTOCOL = 774
 # Independent client mappings, shared by fake-peer and real-server acceptance.
@@ -331,15 +331,19 @@ class NetworkClient(Client):
 
 @contextmanager
 def network(binary, backends, initial=("lobby",), hubs=("lobby",), access="", on_kick=None, commands=""):
-    with tempfile.TemporaryDirectory(prefix="rift-network-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="rift-network-") as tmp, ExitStack() as reservations:
         directory = Path(tmp)
-        port = unused_port()
         config = directory / "network.lua"
-        addresses = ",".join(f"['{name}']='127.0.0.1:{backend.port if isinstance(backend, Backend) else backend}'"
+
+        def backend_port(backend):
+            if backend is None:
+                return reservations.enter_context(bound_loopback()).getsockname()[1]
+            return backend.port if isinstance(backend, Backend) else backend
+
+        addresses = ",".join(f"['{name}']='127.0.0.1:{backend_port(backend)}'"
                              for name, backend in backends.items())
         names = lambda values: ",".join(repr(item) for item in values)
-        config.write_text("return {listeners={public='127.0.0.1:" + str(port)
-                          + "'},backends={" + addresses + "},routes={public='lobby'},"
+        config.write_text("return {listeners={public='127.0.0.1:0'},backends={" + addresses + "},routes={public='lobby'},"
                           # The backends are byte fixtures that answer no status request.
                           + "translation={detect=false},"
                           + "limits={connect_timeout_ms=1500},network={initial={" + names(initial) + "},hubs={" + names(hubs)
@@ -349,7 +353,9 @@ def network(binary, backends, initial=("lobby",), hubs=("lobby",), access="", on
         log = directory / "proxy.log"
         with process([str(binary), "--config", str(config)], directory, "proxy.log") as proxy:
             try:
-                wait_ready(proxy, lambda: "rift: listening on" in log.read_text(), log)
+                port = wait_listener(proxy, log)
+                # Bound but non-listening sockets can time out on macOS.
+                reservations.close()
                 yield port
                 assert proxy.poll() is None, log.read_text()
             except Exception:
@@ -370,9 +376,8 @@ def check(binary):
         config_ban = backend("config_ban", 55, config_ban="Explicit configuration ban")
         failed = backend("failed", 66, login_fail=True)
         stalled = backend("stalled", 77, login_stall=True)
-        closed = unused_port()
         targets = dict(lobby=lobby, survival=survival, backup=backup, banned=banned,
-                       config_ban=config_ban, offline=closed, failed=failed, stalled=stalled)
+                       config_ban=config_ban, offline=None, failed=failed, stalled=stalled)
         access = "survival={allow={'Alice'},deny={'Eve'}},backup={deny={'Eve'}}"
         with network(binary, targets, access=access) as port:
             with NetworkClient(port) as client:

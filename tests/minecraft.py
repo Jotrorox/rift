@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import socket
 import shutil
 import struct
@@ -756,9 +757,16 @@ def java_binary(major):
     return os.environ.get(f"RIFT_JAVA_{major}") or "java"
 
 
-def unused_port():
+@contextmanager
+def bound_loopback():
+    """Reserve a port while other listeners bind. Close it before testing connection refusal."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
+        yield sock
+
+
+def unused_port():
+    with bound_loopback() as sock:
         return sock.getsockname()[1]
 
 
@@ -792,10 +800,18 @@ def wait_ready(proc, ready, log, timeout=180):
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             raise RuntimeError(f"process exited ({proc.returncode}): {log}\n{log.read_text()[-4000:]}")
-        if ready():
-            return
+        if result := ready():
+            return result
         time.sleep(0.1)
     raise TimeoutError(f"startup timed out: {log}\n{log.read_text()[-4000:]}")
+
+
+def wait_listener(proxy, log, timeout=180):
+    """Read the port Rift bound for a single loopback listener on port zero."""
+    def listener():
+        return re.search(r"rift: listening on 127\.0\.0\.1:(\d+)", log.read_text())
+
+    return int(wait_ready(proxy, listener, log, timeout)[1])
 
 
 def _sha256(path):

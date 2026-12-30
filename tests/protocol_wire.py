@@ -10,13 +10,12 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import random
-import re
 import socket
 import tempfile
 import time
 import uuid
 
-from minecraft import Client, PROTOCOLS, ROOT, connection_options, login_start, process, string, varint, wait_ready
+from minecraft import Client, PROTOCOLS, ROOT, connection_options, login_start, process, string, varint, wait_listener
 
 PLAYER_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 PAYLOAD = random.Random(2026).randbytes(40000) + b"Minecraft compression" * 4000
@@ -132,10 +131,7 @@ def check(binary):
         log = Path(raw) / "proxy.log"
         command = [str(binary), "127.0.0.1:0", f"127.0.0.1:{backend.getsockname()[1]}", "--translation", "off", "--backend-status"]
         with process(command, log.parent, log.name) as proxy:
-            def listener():
-                return re.search(r"rift: listening on 127\.0\.0\.1:(\d+)", log.read_text())
-            wait_ready(proxy, listener, log, timeout=10)
-            port = int(listener()[1])
+            port = wait_listener(proxy, log, timeout=10)
             with ThreadPoolExecutor(max_workers=1) as pool:
                 for protocol in VERSIONS:
                     for threshold in (-1, 0, 64, 256):

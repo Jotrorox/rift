@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from managed_gyr import Proxy, command, free_range
-from minecraft import ROOT, process, string, unused_port, wait_ready
+from minecraft import ROOT, process, string, wait_listener
 from network_wire import Backend, NetworkClient, identity, nbt_text, read_string
 from proxy import Player
 
@@ -121,7 +121,6 @@ def barrier(client, record):
 def network(binary, backends, enabled=True, omit=False, draining=()):
     with tempfile.TemporaryDirectory(prefix="rift-bungeecord-") as tmp:
         directory = Path(tmp)
-        port = unused_port()
         addresses = ",".join(f"{name}='127.0.0.1:{backend.port}'"
                              for name, backend in backends.items())
         option = "" if omit else "bungeecord=" + str(enabled).lower() + ","
@@ -130,8 +129,7 @@ def network(binary, backends, enabled=True, omit=False, draining=()):
         # No initial/hubs list: compatibility must activate protocol handling
         # and transfer capability independently of the built-in commands.
         drained = ",".join(repr(name) for name in draining)
-        config.write_text("return {listeners={public='127.0.0.1:" + str(port)
-                          + "'},backends={" + addresses + ",dns='localhost:25565',"
+        config.write_text("return {listeners={public='127.0.0.1:0'},backends={" + addresses + ",dns='localhost:25565',"
                           + "ipv6='[::1]:25566'},routes={public='lobby'},"
                           # The backends are byte fixtures that answer no status request.
                           + "translation={detect=false},"
@@ -141,8 +139,7 @@ def network(binary, backends, enabled=True, omit=False, draining=()):
         log = directory / "proxy.log"
         with process([str(binary), "--config", str(config)], directory, "proxy.log") as proxy:
             try:
-                wait_ready(proxy, lambda: "rift: listening on" in log.read_text(), log)
-                yield port
+                yield wait_listener(proxy, log)
                 assert proxy.poll() is None, log.read_text()
             except Exception:
                 print(log.read_text(), flush=True)

@@ -15,7 +15,8 @@ import time
 from unittest.mock import patch
 
 from command_choices import check_choices
-from minecraft import PROTOCOLS, connection_options, login_start, read_varint, status, string, unused_port, varint
+from minecraft import (Client, PROTOCOLS, bound_loopback, connection_options, login_start, read_varint,
+                       status, string, unused_port, varint)
 from network_gyr import WorldBackend, bungee_ids, settings_id, world
 from network_wire import Backend, NetworkClient, chat_session, identity, read_string
 from operations import config, running, wait
@@ -575,17 +576,21 @@ def diagnostics(binary):
 
     # Explicit port allows testing the error-only threshold without looking
     # for the usual informational 'listening' line.
-    with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory() as directory, bound_loopback() as lobby:
         path = Path(directory) / "rift.lua"
         port = unused_port()
-        path.write_text(config({"lobby": unused_port()}).replace("127.0.0.1:0", f"127.0.0.1:{port}", 1))
+        path.write_text(config({"lobby": lobby.getsockname()[1]}).replace("127.0.0.1:0", f"127.0.0.1:{port}", 1))
         proxy = subprocess.Popen([binary, "--config", path], cwd=directory, stderr=subprocess.PIPE,
                                  env=os.environ | {"RIFT_LOG_LEVEL": "error"})
         try:
             def joined():
                 try:
-                    with NetworkClient(port) as client:
-                        client.until("disconnect")
+                    with Client(port, 2) as client:
+                        # The proxy has bound its listeners. Release the backend
+                        # before Login Start so the dial gets a refusal.
+                        lobby.close()
+                        client.send(0, login_start("Alice", identity("Alice"), 774))
+                        assert client.receive()[0] == 0  # Login Disconnect
                         return True
                 except ConnectionRefusedError:
                     return False

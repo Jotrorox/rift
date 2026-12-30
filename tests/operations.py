@@ -21,7 +21,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
-from minecraft import Client, ROOT, login_start, read_varint, status, string, unused_port, varint
+from minecraft import Client, ROOT, bound_loopback, login_start, read_varint, status, string, varint
 from network_gyr import world
 from network_wire import NetworkClient
 from prometheus import parse_metrics
@@ -360,9 +360,10 @@ def check_listing(binary):
 def check_health(binary):
     hp = """health={interval_ms=100,timeout_ms=100,unhealthy_threshold=2,healthy_threshold=2},
             fallbacks={lobby={'other'}}, """
-    with servers("other") as (_, ports):
-        ports["lobby"] = unused_port()
+    with servers("other") as (_, ports), bound_loopback() as reserved:
+        ports["lobby"] = reserved.getsockname()[1]
         with running(binary, config(ports, hp), True) as r:
+            reserved.close()
             key = 'backend_healthy{backend="lobby"}'
             r.sample(key, 0)
             assert status(r.port)["description"] == "other"
