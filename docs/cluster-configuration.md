@@ -229,6 +229,11 @@ peer returns 409 until it restarts.
 Follow the [rolling restart procedure](clustering.md#rolling-restarts).
 Wait for each restarted peer to report `pending_restart = false` and
 `installed = index` in `rift admin cluster configuration` before continuing.
+Before submitting another edit, check `rift admin cluster` on the submitting
+peer for an elected leader and `state.ready = true`. A connected peer can
+still be catching up. If the editor reports that it needs a leader and a
+quorum, wait for that readiness check and reread the committed revision
+before resubmitting the edit.
 A peer can keep serving its previous revision during this process. A
 pending restart is reported in `reload_error` and does not set `failed`.
 

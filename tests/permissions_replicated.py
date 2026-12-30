@@ -452,6 +452,12 @@ async def deployment(nodes):
         await ready(member)
     await at_revision(nodes, 6)
     await applied(nodes, relaxed, 97)
+    # The last peer to restart must be able to submit a new deployment
+    # immediately after catch-up, without replaying the permission policy.
+    next_source = relaxed.replace("max_players = 97", "max_players = 98")
+    assert edit(successor, next_source)["applied"]
+    await applied(nodes, next_source, 98)
+    await at_revision(nodes, 6)
     for member in nodes:
         assert not member.command("cluster configuration")["pending_permissions"]
         assert member.command(f"perms check {ID} chat.rolled").endswith(" = true")
