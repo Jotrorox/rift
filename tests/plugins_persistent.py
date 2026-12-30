@@ -813,6 +813,11 @@ def identity_gate(binary):
             bad = "config_json=[[%s]]," % json.dumps({"invalid": str(attempts)})
             cfg.write_text(safe.replace("trusted=true,", "trusted=true, " + bad))
             wait("hook login requires authentication.online_mode")
+            # The worker logs the error before the proxy finishes rollback.
+            # HTTP callbacks are unavailable until the reload completes.
+            eventually(lambda: operator(admin, "/api/metrics.json")["samples"],
+                       lambda samples: any(s["metric"] == "rift_reload_failures_total" and s["value"] == 1
+                                           for s in samples))
             assert inventory(admin)["filter"]["restarts"] == 0
             assert extension(admin, "filter", "/") == "running"
             # Every allowed identity-policy change creates a fresh worker.
