@@ -274,6 +274,7 @@ fn stack(m: &mut lua.VM, t: HostValue, p: &players.Player, anvil_text: &[u8], ou
         } else {
             wire.put_varint(&mut data, ids.tooltip)
             components += 1
+            if protocol >= 778 { data.push(0) } // split lines
             data.push(if tooltip { 0 } else { 1 })
             data.push(2)
             wire.put_varint(&mut data, ids.attributes)

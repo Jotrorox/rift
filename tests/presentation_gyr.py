@@ -281,7 +281,7 @@ class Viewer(Client):
             else:
                 assert read_varint(body) == 3
                 assert read_varint(body) == 1
-                assert read_varint(body) == 3
+                assert read_varint(body) == (5 if v < 770 else 4)
                 assert read_varint(body) == 0
                 assert read_varint(body) == (5 if v < 774 else 6)
                 assert plain(nbt(body)) == "Run"
@@ -290,6 +290,17 @@ class Viewer(Client):
                 assert plain(nbt(body)) == "Click"
                 assert read_varint(body) == (18 if v < 768 or 770 <= v < 774 else 19 if v == 768 or v == 769 else 21)
                 assert body.read(1) == b"\1"
+                if v < 770:
+                    assert read_varint(body) == (14 if v < 768 else 15)  # hide additional tooltip
+                    assert read_varint(body) == (12 if v < 768 else 13)  # empty attributes
+                    assert body.read(2) == b"\0\0"
+                else:
+                    assert read_varint(body) == (15 if v < 774 else 18)  # tooltip_display
+                    if v >= 778:
+                        assert body.read(1) == b"\0"  # split lines
+                    assert body.read(2) == b"\0\2"  # show tooltip, hide two components
+                    assert read_varint(body) == (13 if v < 774 else 16)
+                    assert read_varint(body) == {774: 42, 775: 44, 776: 44, 777: 47, 778: 48, 779: 48}.get(v, 35)
             assert not body.read()
         if v < 768:
             body = io.BytesIO(self.expect(self.slot_id))
@@ -411,7 +422,7 @@ rift.command("pick", function(p)
         id="selector", type="hopper", title={mini="<red>Choose"}, state={marker="secret"},
         layout={"  *  "}, keys={["*"]={
             id="run", item="stone", name=rift.mini("<green>Run"), lore={"Click"}, count=3,
-            details=true, glint=true, close=true, payload={marker="secret"}
+            glint=true, close=true, payload={marker="secret"}
         }}
     }))
     return true
