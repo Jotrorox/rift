@@ -1112,7 +1112,7 @@ def deferred_capacity(binary):
     """Stress the entire deferred ticket space without login backend resources."""
     from bench import handshake, login_start
     from minecraft import read_varint
-    count = 4096
+    count, batch = 4096, 128
     with ExitStack() as cleanup:
         root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
         cfg = root / "rift.lua"
@@ -1132,27 +1132,23 @@ def deferred_capacity(binary):
             end)
             rift.on("http", function(ctx)
                 if ctx.path == "/release" then
-                    -- The login deadline includes the time spent filling all
-                    -- 4096 slots. Drain older batches first, out of order
-                    -- within each batch, so the oldest login need not wait
-                    -- for every other resolution round trip as well.
-                    local total, batch = #held, 128
-                    for first = 1, total, batch do
-                        for i = math.min(first + batch - 1, total), first, -1 do
-                            local entry = held[i]
-                            if not rift.resolve(entry.ticket, {deny="released " .. entry.name .. "!"}) then
-                                return {json={unresolved=entry.name, index=i}}
-                            end
-                            held[i] = nil
+                    for i = #held, tonumber(ctx.body) + 1, -1 do
+                        local entry = held[i]
+                        if not rift.resolve(entry.ticket, {deny="released " .. entry.name .. "!"}) then
+                            return {json={unresolved=entry.name, index=i}}
                         end
+                        held[i] = nil
                     end
                 end
                 return {json={waiting=#held, rejected=rejected}}
             end)
         ''')
+        # The first ticket must survive both filling and draining the queue.
+        # Use the plugin's default budget here since a per-login override is
+        # capped at 10 seconds, which slow CI runners can spend on setup alone.
         cfg.write_text(config(25566, '''
             tickets = {path="plugins/tickets/init.lua", trusted=true,
-                       http=true, deadlines={login=10000,http=10000}}
+                       http=true, timeout_ms=60000, deadlines={http=10000}}
         ''').replace("return {", """return {shutdown_timeout_ms=100,login_rate_limit=false,
             limits={max_players=5000,max_connections=5000,max_connections_per_address=5000,
                     handshake_timeout_ms=30000},""", 1))
@@ -1176,14 +1172,16 @@ def deferred_capacity(binary):
         readers = []
         for n in range(1, count + 1):
             readers.append(connect(n))
-            if n % 128 == 0:
+            if n % batch == 0:
                 eventually(counters, lambda s: s["waiting"] == n, timeout=3)
         print(f"filled {count} in {time.monotonic() - start:.2f} seconds")
         extra = connect(count + 1)
         assert b"deferred capacity" in denial(extra)
         assert counters() == {"waiting": count, "rejected": 1}
-        released = extension(admin, "tickets", "/release")
-        assert released == {"waiting": 0, "rejected": 1}, released
+        # Resolve in reverse order, keeping each HTTP call within its own deadline.
+        for remaining in reversed(range(0, count, batch)):
+            released = extension(admin, "tickets", "/release", str(remaining).encode())
+            assert released == {"waiting": remaining, "rejected": 1}, released
         for n, reader in enumerate(readers, 1):
             reply = denial(reader)
             assert f"released T{n}!".encode() in reply, (n, reply)
