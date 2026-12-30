@@ -118,7 +118,7 @@ jobs:
         with:
           name: rift-linux-x86_64
           path: dist/
-      - name: Test CLI, live component hooks and 50 wire protocols
+      - name: Test CLI, live component hooks and 52 wire protocols
         shell: pwsh
         run: |
           $archive = Get-ChildItem dist/*-windows-x86_64.zip

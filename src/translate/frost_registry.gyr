@@ -1,0 +1,235 @@
+use link.Fault
+use str
+use wire
+
+const FROST_DEFAULTS: [u8] = comptime io.read_bytes("data/translation/frost.nbt")
+static FROST_REGISTRIES: [&[u8]; 2] = ["minecraft:block_sound_set", "minecraft:dispense_behavior"]
+// Items and mobs of a 26.4 client refer to these from the start.
+static FROST_ENTRIES: [(&[u8], &[u8]); 4] = [
+    ("minecraft:worldgen/biome", "minecraft:ice_caves"),
+    ("minecraft:sulfur_cube_archetype", "minecraft:cold"),
+    ("minecraft:jukebox_song", "minecraft:flurry"),
+    ("minecraft:block_transformer", "minecraft:honeycomb"),
+]
+
+fn frost_group(key: &[u8]) -> u8 {
+    for i in 0..FROST_REGISTRIES.len() {
+        if str.eq(key, FROST_REGISTRIES[i]) { return 1 << (i as u8) }
+    }
+    0
+}
+
+fn frost_config(t: &mut State, source: i32, to: i32, down: bool, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if down && id > (if source == 778 { 21 } else { 20 }) { return Err(Fault.Invalid) }
+    // The commands of the configuration phase only serve its dialogs.
+    if down && id == 21 { return Ok(()) }
+    if !down || id != 3 && id != 7 && id != 12 && id != 14 {
+        out.extend(packet)
+        return Ok(())
+    }
+    if to == 778 && (id == 3 || id == 14) {
+        for i in 0..FROST_REGISTRIES.len() {
+            if t.registries & (1 << (i as u8)) == 0 {
+                if !registry_default(out, FROST_REGISTRIES[i], false, &FROST_DEFAULTS) { return Err(Fault.Invalid) }
+                cuts.push(out.len())
+            }
+        }
+        t.registries = if id == 3 { 0 } else { 3 }
+    }
+    var r = reader(body, source, to, out)
+    if id == 7 {
+        let reg = string(&mut r)
+        if r.bad { return Err(Fault.Invalid) }
+        let group = frost_group(reg)
+        if group != 0 && to == 777 { return Ok(()) }
+        t.registries |= group
+        out.push(7)
+        frost_registry(t, &mut r, reg)
+    } else {
+        out.push(id as u8)
+        if id == 3 { r.at = r.end } else if id == 12 { frost_transfer(&mut r) } else { frost_tags(t, &mut r) }
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn frost_registry(t: &mut State, r: &mut Reader, reg: &[u8]) {
+    let biomes = str.eq(reg, "minecraft:worldgen/biome")
+    let damage = str.eq(reg, "minecraft:damage_type")
+    let dimensions = str.eq(reg, "minecraft:dimension_type")
+    let first: usize = if biomes { 0 } else { FROST_BIOMES }
+    let last: usize = if biomes { FROST_BIOMES } else if damage { FROST_KEYS.len() } else { FROST_BIOMES }
+    for i in first..last { t.registry_indices[i] = 0 }
+    var extra: &[u8] = ""
+    if r.target == 778 {
+        for i in 0..FROST_ENTRIES.len() { if str.eq(reg, FROST_ENTRIES[i].0) { extra = FROST_ENTRIES[i].1 } }
+    }
+    let start = r.at
+    let n = count(r)
+    if biomes { t.registry_indices[FROST_BIOME_COUNT] = n.min(65535) as u16 }
+    let prefix = if extra.len() != 0 { reserve(r, start) } else { 0 }
+    var seen = extra.len() == 0
+    for i in 0..n {
+        let key = string(r)
+        if r.bad { return }
+        seen = seen || str.eq(key, extra)
+        if i < 65535 {
+            for j in first..last {
+                if str.eq(key, FROST_KEYS[j]) { t.registry_indices[j] = (i + 1) as u16 }
+            }
+        }
+        if flag(r) {
+            if dimensions {
+                frost_sky(r, str.eq(key, "minecraft:overworld") || str.eq(key, "minecraft:overworld_caves"))
+            } else { frost_names(r) }
+        }
+        if r.bad { return }
+    }
+    if extra.len() == 0 { return }
+    flush_to(r, r.at)
+    if !seen {
+        if !registry_default(r.out, extra, false, &FROST_DEFAULTS) { r.bad = true }
+        if biomes && n < 65535 { t.registry_indices[2] = (n + 1) as u16 }
+    }
+    finish_count(r, prefix, if seen { n } else { n + 1 })
+}
+
+// The overworld's sky ends at the horizon since 26.4.
+fn frost_sky(r: &mut Reader, overworld: bool) {
+    if byte(r) != 10 { r.bad = true }
+    var root: Fields = []
+    var attributes: Fields = []
+    fields(r, &mut root)
+    let list = field(r, &root, "attributes")
+    if list.kind != 10 || r.bad { return }
+    children(r, list, &mut attributes)
+    let known = field(r, &attributes, "minecraft:visual/has_sky_occluder")
+    if r.target == 777 {
+        if known.kind != 0 {
+            flush_to(r, known.start)
+            r.mark = known.stop
+        }
+    } else if known.kind == 0 && overworld {
+        flush_to(r, list.value)
+        put_flag(r.out, "minecraft:visual/has_sky_occluder", true)
+    }
+}
+
+// Registries name their sounds. One that the client has never heard of can
+// still be played by its name, as long as the resource pack has it.
+fn frost_names(r: &mut Reader) { walk_nbt(r, false, true, &mut r.mark, r.out) }
+
+fn frost_name(r: &Reader, value: &[u8], start: usize, pos: usize, mark: &mut usize, out: &mut [u8; >..]) {
+    if r.target == 777 && str.eq(value, "minecraft:entity.chicken_picky.step") {
+        out.extend(&r.bytes[mark..pos])
+        put_nbt_string(out, "minecraft:entity.chicken.step")
+        mark = r.at
+    } else if r.target == 777 && str.eq(value, "minecraft:music_disc.flurry") ||
+        r.target == 778 && str.eq(value, "minecraft:intentionally_empty") {
+        out.extend(&r.bytes[mark..start])
+        out.push(10)
+        out.extend(&r.bytes[start + 1..pos])
+        name_field(out, "sound_id", value)
+        out.push(0)
+        mark = r.at
+    }
+}
+
+// Water and lava stopped having a second fluid for their flow.
+fn frost_fluids(r: &mut Reader) {
+    let start = r.at
+    let n = count(r)
+    let prefix = reserve(r, start)
+    var kept: usize = 0
+    for _i in 0..n {
+        let pos = r.at
+        let id = vint(r)
+        if r.bad || id < 0 || id >= (if r.source == 778 { 3 } else { 5 }) {
+            r.bad = true
+            return
+        }
+        if r.target == 778 {
+            if id & 1 != 0 { replace(r, pos, &[]) } else {
+                replace_id(r, pos, id / 2)
+                kept += 1
+            }
+        } else if id == 0 { kept += 1 } else {
+            replace(r, pos, &[(id * 2) as u8, (id * 2 - 1) as u8])
+            kept += 2
+        }
+    }
+    finish_count(r, prefix, kept)
+}
+
+fn frost_fluid_tags(r: &mut Reader) {
+    let start = r.at
+    let n = count(r)
+    let prefix = reserve(r, start)
+    var swimmable = r.target == 777
+    for _i in 0..n {
+        let key = string(r)
+        swimmable = swimmable || str.eq(key, "minecraft:swimmable")
+        frost_fluids(r)
+        if r.bad { return }
+    }
+    flush_to(r, r.at)
+    if !swimmable {
+        wire.put_string(r.out, "minecraft:swimmable")
+        r.out.extend(&[1, 1])
+    }
+    finish_count(r, prefix, if swimmable { n } else { n + 1 })
+}
+
+fn frost_potion_tags(r: &mut Reader) {
+    for _i in 0..count(r) {
+        let _ = string(r)
+        for _j in 0..count(r) {
+            frost_potion(r)
+            if r.bad { return }
+        }
+        if r.bad { return }
+    }
+}
+
+fn frost_tags(t: &State, r: &mut Reader) {
+    let start = r.at
+    let n = count(r)
+    let prefix = reserve(r, start)
+    var kept: usize = 0
+    var wood = r.target == 777
+    for _i in 0..n {
+        let pos = r.at
+        let reg = string(r)
+        if r.bad { return }
+        if frost_group(reg) != 0 {
+            wood = wood || str.eq(reg, FROST_REGISTRIES[0])
+            if r.target == 777 {
+                let outer = r.suppress
+                r.suppress = true
+                tag_list(r, reg, &[])
+                r.suppress = outer
+                replace(r, pos, &[])
+                continue
+            }
+        }
+        if str.eq(reg, "minecraft:fluid") { frost_fluid_tags(r) } else if str.eq(reg, "minecraft:potion") { frost_potion_tags(r) } else if r.target == 777 {
+            tag_list(r, reg, &FROST_TAGS_777)
+        } else if str.eq(reg, "minecraft:worldgen/biome") || str.eq(reg, "minecraft:damage_type") {
+            tag_list(r, reg, &FROST_DYNAMIC, &t.registry_indices)
+        } else { tag_list(r, reg, &FROST_TAGS_778) }
+        if r.bad { return }
+        kept += 1
+    }
+    if !wood {
+        flush_to(r, r.at)
+        wire.put_string(r.out, FROST_REGISTRIES[0])
+        r.out.push(1)
+        wire.put_string(r.out, "minecraft:sounds_wooden")
+        r.out.push(5)
+        let ids: [i32; 5] = [136, 81, 119, 22, 8]
+        for id in &ids { wire.put_varint(r.out, id) }
+        kept += 1
+    }
+    finish_count(r, prefix, kept)
+}

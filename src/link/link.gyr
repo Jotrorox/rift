@@ -20,6 +20,9 @@ pub affine struct Link {
     end: usize,
     pub tx: mem.Buffer<u8>,      // framed and encrypted, to be flushed
     pub threshold: i32,          // -1: no compression
+    plain_in: bool,              // the next frame still precedes compression
+    plain_out: bool,
+    unpacked: i32,               // threshold of the frame popped last
     enc: Cipher,
     dec: Cipher,
 }
@@ -41,7 +44,8 @@ pub fn of(sock: tcp.TcpStream, client: bool = false) -> Link {
     let _ = tcp.set_nodelay(&sock, true)
     Link {
         sock: sock, client: client, rx: mem.empty<u8>(), start: 0, end: 0,
-        tx: mem.empty<u8>(), threshold: -1, enc: clear(), dec: clear(),
+        tx: mem.empty<u8>(), threshold: -1, plain_in: false, plain_out: false, unpacked: -1,
+        enc: clear(), dec: clear(),
     }
 }
 
@@ -57,6 +61,21 @@ pub fn encrypt(l: &mut Link, secret: &[u8; 16]) {
     l.dec = Cipher { on: true, key: aes128.new(secret), iv: copy16(secret) }
     // Nothing the client sent may precede its encryption response's answer,
     // so there is nothing buffered that would still need decrypting.
+}
+
+// Since 26.4 each direction has a key and an initial vector of its own.
+pub fn encrypt_pair(l: &mut Link, out: &[u8; 16], out_iv: &[u8; 16], into: &[u8; 16], into_iv: &[u8; 16]) {
+    l.enc = Cipher { on: true, key: aes128.new(out), iv: copy16(out_iv) }
+    l.dec = Cipher { on: true, key: aes128.new(into), iv: copy16(into_iv) }
+}
+
+// Compression starts in both directions at once, except that the peer's
+// acknowledgement precedes it. On the proxy's own connection to a server
+// that acknowledgement is the next packet out instead of the next one in.
+pub fn compress(l: &mut Link, threshold: i32, acknowledging: bool) {
+    l.threshold = threshold
+    l.plain_out = acknowledging
+    l.plain_in = !acknowledging
 }
 
 pub fn buffered(l: &Link) -> usize { l.end - l.start }
@@ -197,6 +216,11 @@ fn frame(l: &mut Link, packet: &[u8], marker: bool) -> Result<(), Fault> {
 pub fn queue(l: &mut Link, packet: &[u8]) -> Result<(), Fault> {
     if packet.len() == 0 || packet.len() > MAX_PACKET { return Err(Fault.Invalid) }
     if l.threshold < 0 { return frame(l, packet, false) }
+    if l.plain_out {
+        frame(l, packet, false)?
+        l.plain_out = false
+        return Ok(())
+    }
     if packet.len() < l.threshold as usize { return frame(l, packet, true) }
     var compressed: [u8; >..] = []
     wire.put_varint(&mut compressed, packet.len() as i32)
@@ -224,10 +248,13 @@ pub fn pop(l: &mut Link, body: &mut mem.Buffer<u8>, limit: usize = MAX_PACKET, t
         Some(f) => f,
         None => return Ok(false),
     }
-    if l.threshold < 0 && n > limit { return Err(Fault.Invalid) }
+    let threshold: i32 = if l.plain_in { -1 } else { l.threshold }
+    if threshold < 0 && n > limit { return Err(Fault.Invalid) }
     if at + n > l.end { return Ok(false) }
-    unpack(&mem.values(&l.rx)[at..at + n], l.threshold, body, limit, terrain)?
+    unpack(&mem.values(&l.rx)[at..at + n], threshold, body, limit, terrain)?
     l.start = at + n
+    l.unpacked = threshold
+    l.plain_in = false
     Ok(true)
 }
 
@@ -257,7 +284,7 @@ fn copy16(s: &[u8; 16]) -> [u8; 16] {
 // Reuse an inspected frame when the two sides negotiated the same
 // compression threshold. Only the destination stream's encryption changes.
 pub fn relay(to: &mut Link, source: &Link, start: usize, packet: &[u8]) -> Result<(), Fault> {
-    if to.threshold != source.threshold { return queue(to, packet) }
+    if to.threshold != source.unpacked || to.plain_out { return queue(to, packet) }
     let at = mem.len(&to.tx)
     if !wire.append(&mut to.tx, &mem.values(&source.rx)[start..source.start]) { return Err(Fault.Invalid) }
     encrypt_tail(to, at)

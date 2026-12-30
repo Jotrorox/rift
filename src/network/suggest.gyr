@@ -26,7 +26,7 @@ fn units(text: &[u8]) -> i32 {
 }
 
 fn completion_id(protocol: i32) -> i32 {
-    if protocol == 761 { 0x0d } else if protocol >= 764 && protocol <= 769 { 0x10 } else { 0x0f }
+    if protocol == 761 { 0x0d } else if (protocol >= 764 && protocol <= 769 || protocol >= 778) { 0x10 } else { 0x0f }
 }
 
 fn matches(name: &[u8], prefix: &[u8]) -> bool {

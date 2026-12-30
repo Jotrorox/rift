@@ -1,6 +1,6 @@
 # Protocol translation
 
-Players on Java Edition 1.12 through 26.3 can join servers across the
+Players on Java Edition 1.12 through 26.4.1 can join servers across the
 supported release range. Rift keeps the client on its own protocol during
 the first login, fallbacks and `/server` switches. Players on earlier
 releases need a backend with the same protocol number.
@@ -98,10 +98,10 @@ displayed version name stays intact.
 
 Connections using the same protocol bypass the translator. This includes
 release aliases such as 1.21.7 and 1.21.8. The [release table](../src/translate/versions.gyr)
-lists accepted names from 1.8.9 through 26.3. The first eight protocols
+lists accepted names from 1.8.9 through 26.4.1. The first eight protocols
 through 1.11.2 require a matching backend.
 
-The table covers the other 42 protocols. Each row highlights changes in
+The table covers the other 44 protocols. Each row highlights changes in
 that part of the range. Rift combines the necessary conversions in order,
 in **both directions**, including between rows. A 1.20.1 client on a
 1.21.8 server, for example, gets the registry inside Join Game and older
@@ -121,6 +121,7 @@ item stacks in its inventory. The server sees a 1.21.8 connection.
 | 1.21–1.21.3 | 767, 768 | Enchantments, painting variants, recipe displays, player movement and inventory data. See [1.20.5 through 1.21.4](translation-trials.md). |
 | 1.21.4–1.21.11 | 769, 770, 771, 772, 773, 774 | Configuration registries and tags, dimension and biome attributes, timelines, chunk palettes, block states, entity metadata, commands, packed motion, rotations, inventory, nested item components, recipes, particles, sounds and world border timing. |
 | 26.1–26.3 | 775, 776, 777 | World clocks, interactions, session UUIDs, world settings, block palettes and bed rendering, light masks, attributes, entity movement and metadata, registries, item templates, particles, chat masks, teleport acknowledgements and team colors. |
+| 26.4–26.4.1 | 778, 779 | Login encryption and delayed compression, packed teleports and head turns, seedless worlds, explosions, block sound and dispenser registries, command argument types, item components, sounds, particles, tags and game rule updates. |
 
 ## What players get
 
@@ -234,6 +235,23 @@ their names and follow the ordinary mapping on return.
   component as a single speed and use their built-in randomization.
   In the other direction Rift repeats the single speed on all three axes
   and selects the default randomization.
+* A 26.3 or earlier client sees quartz, diorite and concrete shapes for
+  the calcite, snow brick and packed ice brick blocks of 26.4. Icicles
+  look like pointed dripstone and ice crystals like amethyst clusters.
+  A frostbite appears as a zombie and an ice ball as a snowball. 26.4
+  sends knockback in a packet of its own, which these clients receive as a
+  silent explosion.
+* 26.4 sends the biome of every block and no longer the seed's hash.
+  Earlier versions send one biome for each cube of four blocks. Rift
+  converts between the two, so grass and sky colors can change a few
+  blocks away from the real border.
+* A 26.4 client on an older server receives the vanilla block sound sets,
+  dispenser behaviors, ice cave biome and other entries it expects. Rift
+  fills in the tags that only 26.4 defines unless a data pack supplies
+  them. An older client completes commands from a 26.4 server with the
+  closest argument type it knows. The server still checks the command.
+* 26.4.1 numbers the game rules that an operator's client changes.
+  Otherwise it behaves like 26.4.
 * Each conversion stage tracks the first 512 entities requiring
   type-specific metadata changes inline. Crowded worlds can use up to 96
   additional 4 KiB pages per stage from the shared 128 MiB pool, for a

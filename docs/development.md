@@ -83,7 +83,7 @@ make fmt-check docs-check check test quic
 | `make luajit` | Build only the pinned interpreter for trusted LuaJIT plugins. Cross builds use Zig or MinGW |
 | `make unit` | Gyr tests in `tests` and all module test directories under `src` |
 | `make wire` | Independent local peers, Lua and Wasm guests, forwarding, packet conversion, operator APIs, process supervision and recovery |
-| `make matrix` | All 1,722 cross-version sessions, including terrain sections, biome palettes, heightmaps and lighting |
+| `make matrix` | All 1,892 cross-version sessions, including terrain sections, biome palettes, heightmaps and lighting |
 | `make quic` | Mutual TLS, Raft membership and recovery, shared settings, streams, jobs, permissions, remote decisions and [remote game startup](managed-peers.md) |
 | `make capacity` | Exercise 4,096 deferred plugin logins, 8,192 subscriptions and 32,768 timers across 32 plugins, 1,048,576 records per store, all 255 voter IDs, full admission and player indexes, 762 concurrent QUIC connections on one proxy, a 31-process voting mesh, a 64 MiB journal, backup and recovery, and a 131,073-account SQL import. Run separately from timing-sensitive suites |
 | `make dashboard` | Use Node.js 24 and npm to exercise the proxy's embedded operator and status pages in jsdom |
@@ -199,13 +199,13 @@ The default run checks login, world data, settings, movement, inventory,
 blocks, sound, particles, text, keep-alives and plugin messages. Add `--deep` for
 a terrain column, or isolate one direction with `--pair CLIENT BACKEND`.
 Use `--concurrent` to hold all pairs open and verify independent traffic
-in both directions. The full concurrent run uses 1,722 clients and
-1,722 backend sockets in each process. Allow at least 4,096 open files.
+in both directions. The full concurrent run uses 1,892 clients and
+1,892 backend sockets in each process. Allow at least 4,096 open files.
 The runner checks that all player reservations, translation stages and
 retained buffers have been released after the last disconnect.
 
 ```sh
-python3 tests/translate_matrix.py --binary ./rift --pair 335 777 --deep
+python3 tests/translate_matrix.py --binary ./rift --pair 335 779 --deep
 python3 tests/translate_matrix.py --binary ./rift --versions 761-766
 python3 tests/translate_matrix.py --binary ./rift --deep --concurrent
 ```
@@ -230,7 +230,7 @@ encrypted login tests. Use `make session-test` for that binary alone. It
 is excluded from releases.
 
 Run the [Pumpkin harness](../tests/pumpkin.py) with the full version sweep
-to play on all 42 protocols from 1.12 onwards. Each client acknowledges a
+to play on all 44 protocols from 1.12 onwards. Each client acknowledges a
 teleport, receives at least nine distinct terrain columns and answers two
 keep-alives. Four clients then move together between servers with
 compression on and off. Killing their current server tests recovery on
@@ -245,7 +245,7 @@ python3 tests/pumpkin.py --binary ./rift --all-versions
 For the extended transfer test, pass `--all-transfers`. Each group of up to
 four clients visits both servers, switches three times and recovers after
 the second server crashes. The harness restarts that server between groups
-until all 42 protocols have completed the sequence.
+until all 44 protocols have completed the sequence.
 
 The [live backup test](../tests/pumpkin_backup.py) keeps a 1.12.2 player in
 a real Pumpkin world while Rift takes a snapshot. It changes a diamond
@@ -266,23 +266,23 @@ can trigger a timeout. Use `--versions` to run a smaller group.
 
 ```sh
 python3 tests/pumpkin_crowd.py --binary ./rift
-python3 tests/pumpkin_crowd.py --binary ./rift --versions 335,763-765,777
+python3 tests/pumpkin_crowd.py --binary ./rift --versions 335,763-765,779
 ```
 
 To send the same world through an intermediate protocol, use the
 [two-proxy test](../tests/pumpkin_matrix.py). The first number in a pair
 is the client protocol. The second selects the protocol between the
 proxies. The second proxy always talks to Pumpkin at its native version.
-For example, the last command below sends a 26.3 world through 1.12
-and back to a 26.3 client.
+For example, the last command below sends a 26.4.1 world through 1.12
+and back to a 26.4.1 client.
 
 ```sh
 python3 tests/pumpkin_matrix.py --binary ./rift
-python3 tests/pumpkin_matrix.py --binary ./rift --pair 777 335
+python3 tests/pumpkin_matrix.py --binary ./rift --pair 779 335
 ```
 
-By default the test covers 42 routes, with each version in both roles.
-Use `--full` for all 1,722 pairs, or `--versions 335,763-777` for a
+By default the test covers 44 routes, with each version in both roles.
+Use `--full` for all 1,892 pairs, or `--versions 335,763-779` for a
 subset. This can take tens of minutes because each real session waits
 for two server heartbeats. Use `--jobs` to change the number of active
 players from the default of four.

@@ -1,5 +1,10 @@
 use wire
 
+// Both 26.3 and 26.4 use the newer layouts on the wire.
+fn poplar_up(r: &Reader) -> bool { r.target == 777 && r.source < 777 }
+
+fn poplar_down(r: &Reader) -> bool { r.source == 777 && r.target < 777 }
+
 fn poplar_wire_id(id: i32) -> i32 {
     if id < 37 { id } else if id < 82 { id + 1 } else if id < 121 { id + 2 } else { id + 3 }
 }

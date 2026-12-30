@@ -14,14 +14,15 @@ import struct
 import threading
 import time
 
-from minecraft import Client, PROTOCOLS, login_start, read_varint, status, string, varint
+from minecraft import Client, PROTOCOLS, connection_options, login_start, read_varint, status, string, varint
 from network_gyr import world
 from proxy import Backend, offline, proxy
 
 
 def disc(version):
     # Music Disc Mall moves between each of these releases.
-    return varint({769: 1227, 770: 1238, 771: 1256, 772: 1257, 773: 1305, 774: 1317, 775: 1318, 776: 1348, 777: 1469}[version])
+    return varint({769: 1227, 770: 1238, 771: 1256, 772: 1257, 773: 1305, 774: 1317, 775: 1318, 776: 1348, 777: 1469,
+                   778: 1495, 779: 1495}[version])
 
 
 def stack(version):
@@ -48,7 +49,7 @@ def creative(version):
     if version == 769:
         return b"\0\x24\1" + disc(version) + b"\2\0\0" + blob + varint(62) + nested
     return (b"\0\x24\1" + disc(version) + b"\2\0\0"
-            + varint(len(blob)) + blob + varint(77 if version == 777 else 75 if version >= 775 else 73 if version == 774 else 66)
+            + varint(len(blob)) + blob + varint(78 if version >= 778 else 77 if version == 777 else 75 if version >= 775 else 73 if version == 774 else 66)
             + varint(len(nested)) + nested)
 
 
@@ -149,11 +150,12 @@ class VersionedBackend(Backend):
             login = profile + string(name) + (b"\0" if protocol >= 759 else b"")
             if protocol >= 776:
                 login += bytes(range(16))
+            login += connection_options(protocol, peer.threshold)
             peer.send(2, login)
             if protocol >= 764:
                 assert peer.receive() == (3, b"")
                 if self.conduct is not None:
-                    peer.send(20 if protocol == 777 else 19, string("Server rules"))
+                    peer.send(20 if protocol >= 777 else 19, string("Server rules"))
                     try:
                         self.response = peer.receive()
                     except (EOFError, ConnectionResetError):
@@ -162,7 +164,7 @@ class VersionedBackend(Backend):
                         self.conduct.set()
                     return
                 peer.send(7, biome(protocol))
-                peer.send(14 if protocol == 777 else 13, tags(protocol))
+                peer.send(14 if protocol >= 777 else 13, tags(protocol))
                 peer.send(3)
                 while (reply := peer.receive()) != (3, b""):
                     assert reply[0] == 0, reply
@@ -170,13 +172,13 @@ class VersionedBackend(Backend):
                 peer.send(PROTOCOLS[protocol]["join"], world(protocol, 42, modern_mode=0)[0])
                 peer.send(*warning(protocol))
                 peer.send(*motion(protocol))
-                peer.send(19 if protocol == 769 else 18, b"\0\0\2" + stack(protocol) * 2 + b"\0")
+                peer.send(19 if protocol == 769 or protocol >= 778 else 18, b"\0\0\2" + stack(protocol) * 2 + b"\0")
                 assert peer.receive() == creative_packet(protocol)
                 if (self.visitor >= 775) != (protocol >= 775):
                     peer.send(*world_time(protocol))
                     for expected in interactions(protocol):
                         assert peer.receive() == expected
-                if self.visitor == 777 and 775 <= protocol < 777:
+                if self.visitor >= 777 and 775 <= protocol < 777:
                     assert peer.receive() == (41, b"\0" + DIG_TARGET + b"\1\0")
                     for _ in range(4):
                         assert peer.receive() == (13, b"")
@@ -285,7 +287,9 @@ def join(client, protocol, name):
         if protocol == 775:
             assert body == expected
         else:
-            assert len(body) == len(expected) + 16 and body[:-16] == expected
+            options = connection_options(protocol, client.threshold)
+            body, rest = body[:len(expected) + 16], body[len(expected) + 16:]
+            assert len(body) == len(expected) + 16 and body[:-16] == expected and rest == options
             session_id = body[-16:]
             assert session_id == bytes(range(16)) or (
                 session_id[6] >> 4 == 4 and session_id[8] >> 6 == 2
@@ -311,19 +315,19 @@ def biome(protocol):
 
 
 def warning(protocol):
-    packet = 93 if protocol == 777 else 91 if protocol >= 775 else 89 if protocol >= 773 else 85 if protocol == 769 else 84
+    packet = 94 if protocol >= 778 else 93 if protocol == 777 else 91 if protocol >= 775 else 89 if protocol >= 773 else 85 if protocol == 769 else 84
     return packet, varint(300 if protocol >= 774 else 15)
 
 
 def creative_packet(protocol):
-    return (57 if protocol == 777 else 56 if protocol >= 775 else 54 if protocol <= 770 else 55), creative(protocol)
+    return (57 if protocol >= 777 else 56 if protocol >= 775 else 54 if protocol <= 770 else 55), creative(protocol)
 
 
 def motion(protocol):
     # Shared-scale packed movement replaced signed shorts in 1.21.9.
     if protocol < 773:
         return (95 if protocol == 769 else 94), b"\x2a" + struct.pack(">hhh", 8000, -8000, 4000)
-    return (103 if protocol == 777 else 101 if protocol >= 775 else 99), b"\x2a" + bytes.fromhex("f1ffbffe0003")
+    return (104 if protocol >= 778 else 103 if protocol == 777 else 101 if protocol >= 775 else 99), b"\x2a" + bytes.fromhex("f1ffbffe0003")
 
 
 def world_time(protocol):
@@ -333,7 +337,7 @@ def world_time(protocol):
         return packet, struct.pack(">qq?", game, day, True)
     clocks = b"".join(varint(clock) + varint(day) + struct.pack(">ff", 0, 1)
                       for clock in (0, 1))
-    return (115 if protocol == 777 else 113), struct.pack(">q", game) + b"\2" + clocks
+    return (116 if protocol >= 778 else 115 if protocol == 777 else 113), struct.pack(">q", game) + b"\2" + clocks
 
 
 def interactions(protocol):
@@ -361,7 +365,7 @@ def play_modern(client, version, backend, switched=False):
         assert b"minecraft:visual/sky_color" in registry and b"#abcdef" in registry and b"#123456" in registry
     if backend.version <= 775 < version:
         assert b"minecraft:sulfur_caves" in registry
-    if version == 777 and backend.version < 777:
+    if backend.version < 777 <= version:
         assert b"minecraft:dappled_forest" in registry
     if backend.version == 769 and version > 769:
         for name in ("cat_variant", "chicken_variant", "cow_variant", "frog_variant",
@@ -382,12 +386,16 @@ def play_modern(client, version, backend, switched=False):
         for name in ("cat_sound_variant", "chicken_sound_variant", "cow_sound_variant", "pig_sound_variant", "world_clock"):
             pid, registry = client.receive()
             assert pid == 7 and registry.startswith(string("minecraft:" + name)), (name, pid, registry[:80])
-    if version == 777 and backend.version < 777:
+    if backend.version < 777 <= version:
         for name in ("worldgen/block_state_provider", "block_transformer", "decorated_pot_pattern"):
             pid, registry = client.receive()
             assert pid == 7 and registry.startswith(string("minecraft:" + name))
+    if backend.version < 778 <= version:
+        for name in ("block_sound_set", "dispense_behavior"):
+            pid, registry = client.receive()
+            assert pid == 7 and registry.startswith(string("minecraft:" + name)), (name, pid, registry[:80])
     pid, data = client.receive()
-    assert pid == (14 if version == 777 else 13)
+    assert pid == (14 if version >= 777 else 13)
     stream = io.BytesIO(data)
     categories = {}
     for _ in range(read_varint(stream)):
@@ -426,19 +434,19 @@ def play_modern(client, version, backend, switched=False):
     assert client.receive() == motion(version)
     if version == 774 and backend.version < 774:
         client.send(40, b"\x07" + bytes(10))  # Spear stab has no older server action.
-    assert client.receive() == (19 if version == 769 else 18, b"\0\0\2" + stack(version) * 2 + b"\0")
+    assert client.receive() == (19 if version == 769 or version >= 778 else 18, b"\0\0\2" + stack(version) * 2 + b"\0")
     client.send(*creative_packet(version))
     if (version >= 775) != (backend.version >= 775):
         assert client.receive() == world_time(version)
         for action in interactions(version):
             client.send(*action)
-    if version == 777 and 775 <= backend.version < 777:
+    if version >= 777 and 775 <= backend.version < 777:
         client.send(41, b"\0" + DIG_TARGET + b"\1\0")
         client.send(41, b"\1" + DIG_TARGET + b"\4\0")
         for tick in range(4):
             client.send(13)
             event = 2020 if tick == 3 else 2019
-            assert client.receive() == (47, struct.pack(">i", event) + DIG_TARGET + struct.pack(">i?", 4, False))
+            assert client.receive() == (48 if version >= 778 else 47, struct.pack(">i", event) + DIG_TARGET + struct.pack(">i?", 4, False))
         client.send(41, b"\3" + DIG_TARGET + b"\4\1")
     pid, nonce = client.receive()
     assert pid == PROTOCOLS[version]["keepalive"]
@@ -502,7 +510,7 @@ def detection(binary):
         assert server.probes == [771] and server.logins == [771, 771]
 
 
-MODERN = ((769, 770, 771, 772, 773, 774, 775, 776, 777),)
+MODERN = ((769, 770, 771, 772, 773, 774, 775, 776, 777, 778, 779),)
 
 CLASSIC = (
     (335, 338, 340), (393, 401, 404), (477, 480, 485, 490, 498, 573, 575, 578),
@@ -567,14 +575,15 @@ def conduct(binary):
     # Older clients cannot consent. Only forward an explicit acceptance
     # from a protocol version that can present the server's own text.
     for version, protocol in ((769, 774), (770, 774), (772, 774), (773, 774),
-                              (769, 777), (772, 777), (773, 777), (777, 774)):
+                              (769, 777), (772, 777), (773, 777), (777, 774),
+                              (772, 779), (774, 778), (779, 774)):
         server = VersionedBackend(protocol)
         server.conduct = threading.Event()
         with network(binary, server) as port:
             with Client(port, 2, version) as client:
                 join(client, version, "Reader")
                 if version >= 773:
-                    assert client.receive() == (20 if version == 777 else 19, string("Server rules"))
+                    assert client.receive() == (20 if version >= 777 else 19, string("Server rules"))
                     client.send(9)
                 else:
                     try:

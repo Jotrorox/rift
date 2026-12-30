@@ -186,6 +186,13 @@ fn screen_ids(protocol: i32) -> ScreenIds {
             payload: 22, confirm: -1, recipe: 39, placement: -1, trade: 52, beacon: 53,
             bundle: 3, creative: 57, custom: 68,
         },
+        778 | 779 => ScreenIds {
+            open: 61, close: 18, slot: 21, content: 19, data: 20, cursor: 99,
+            ack: -1, mount: 43, book: 60, sign: 62, respawn: 85, show: 144,
+            clear: 143, click: 18, client_close: 19, button: 17, slot_state: 20, rename: 49,
+            payload: 22, confirm: -1, recipe: 39, placement: -1, trade: 52, beacon: 53,
+            bundle: 3, creative: 57, custom: 68,
+        },
         _ => ScreenIds {
             open: -1, close: -1, slot: -1, content: -1, data: -1, cursor: -1,
             ack: -1, mount: -1, book: -1, sign: -1, respawn: -1, show: -1,
@@ -264,6 +271,11 @@ fn item_ids(protocol: i32) -> ItemIds {
             name: 6, lore: 11, glint: 21, attributes: 16, model: 17, item_model: 10,
             tooltip: 18, hide: -1, hide_all: -1, dyed: 47, profile: 72, anvil: 8,
             hopper: 16, dispenser: 6,
+        },
+        778 | 779 => ItemIds {
+            name: 6, lore: 11, glint: 21, attributes: 16, model: 17, item_model: 10,
+            tooltip: 18, hide: -1, hide_all: -1, dyed: 48, profile: 73, anvil: 9,
+            hopper: 17, dispenser: 6,
         },
         _ => ItemIds {
             name: -1, lore: -1, glint: -1, attributes: -1, model: -1, item_model: -1,

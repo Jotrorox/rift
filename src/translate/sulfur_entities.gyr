@@ -163,7 +163,7 @@ fn sulfur_metadata_value(r: &mut Reader, kind: i32) {
         39 => skip(r, 12),
         40 => skip(r, 16),
         41 => profile(r),
-        43 => if r.source == 777 { let _ = vint(r) } else { r.bad = true },
+        43 => if r.source >= 777 { let _ = vint(r) } else { r.bad = true },
         _ => if kind >= 19 && kind <= 38 || kind == 42 { let _ = vint(r) } else { r.bad = true },
     }
 }

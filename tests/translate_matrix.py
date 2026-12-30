@@ -3,7 +3,7 @@
 
     python3 tests/translate_matrix.py --binary ./rift
     python3 tests/translate_matrix.py --binary ./rift --smoke
-    python3 tests/translate_matrix.py --binary ./rift --pair 335 777
+    python3 tests/translate_matrix.py --binary ./rift --pair 335 779
     python3 tests/translate_matrix.py --binary ./rift --versions 735-763,765
     python3 tests/translate_matrix.py --binary ./rift --deep
     python3 tests/translate_matrix.py --binary ./rift --deep --concurrent
@@ -40,7 +40,7 @@ from translate_wild import nbt_value, take
 VERSIONS = (335, 338, 340, 393, 401, 404, 477, 480, 485, 490, 498, 573, 575,
             578, 735, 736, 751, 753, 754, 755, 756, 757, 758, 759, 760, 761,
             762, 763, 764, 765, 766, 767, 768, 769, 770, 771, 772, 773, 774,
-            775, 776, 777)
+            775, 776, 777, 778, 779)
 NETHER = "minecraft:the_nether"
 OVERWORLD = "minecraft:overworld"
 WORLDS = (OVERWORLD, NETHER, "minecraft:the_end")
@@ -144,9 +144,9 @@ def join_body(v, entity, *, filtered_trims=False):
     else:
         head += b"\1" + WORLD_LIST + b"\x14\x08\4\0\1\0"
         head += string(OVERWORLD) if v < 766 else varint(0)
-        head += string(OVERWORLD) + SEED
+        head += string(OVERWORLD) + (SEED if v < 778 else b"")
         head += b"\1\0" if v >= 777 else b"\1\xff"
-        head += b"\0\1"
+        head += b"\0\1" if v < 778 else b"\1"
     if v >= 759:
         head += b"\1" + DEATH
     if v >= 763:
@@ -238,7 +238,7 @@ def check_join(data, client, backend, entity, dimensions, world):
     assert struct.unpack(">i", take(src, 4))[0] == entity, "player entity"
     view = 8 if backend >= 477 else 64
     simulation = 4 if backend >= 757 else view
-    seed = SEED if backend >= 573 else bytes(8)
+    seed = SEED if 573 <= backend < 778 else bytes(8)
     if client < 735:
         assert take(src, 1) == b"\x09" and take(src, 4) == bytes(4)
         if client < 477:
@@ -277,7 +277,9 @@ def check_join(data, client, backend, entity, dimensions, world):
         assert read_string(src) == OVERWORLD
     else:
         assert dimensions[read_varint(src)] == OVERWORLD
-    assert read_string(src) == OVERWORLD and take(src, 8) == seed
+    assert read_string(src) == OVERWORLD
+    if client < 778:
+        assert take(src, 8) == seed
     if client < 764:
         assert (take(src, 1)[0] if client < 751 else read_varint(src)) == 20
         assert read_varint(src) == view
@@ -288,7 +290,9 @@ def check_join(data, client, backend, entity, dimensions, world):
         assert read_varint(src) == 1 and read_varint(src) == 0
     else:
         assert take(src, 2) == b"\1\xff"
-    assert take(src, 2) == b"\0\1", "debug and flat"
+    if client < 778:
+        assert take(src, 1) == b"\0", "debug"
+    assert take(src, 1) == b"\1", "flat"
     if client >= 759:
         assert take(src, 1) == bytes([backend >= 759])
         if backend >= 759:
@@ -311,11 +315,11 @@ check_large = lru_cache(256)(protodef.validate)
 
 
 def receive(peer):
-    before = peer.compressed_packets
+    before, threshold = peer.compressed_packets, peer.reading
     pid, received = peer.receive()
-    if peer.threshold is not None:
+    if threshold is not None:
         size = len(varint(pid)) + len(received)
-        assert peer.compressed_packets - before == (size >= peer.threshold), ("compression", pid, size)
+        assert peer.compressed_packets - before == (size >= threshold), ("compression", pid, size)
     check = check_large if len(received) >= 1024 else protodef.validate
     check(peer.protocol, peer.phase, peer.direction, pid, received)
     return pid, received
@@ -345,11 +349,13 @@ def login(front, peer, c, b, name, hostname, port):
         success += bytes([b == 767])
     if b >= 776:
         success += session.bytes
+    if b >= 778:
+        success += b"\2"  # Compress once this is acknowledged.
     peer.send(2, success)
     expect(front, 3, varint(THRESHOLD))
     front.threshold = THRESHOLD
     src = io.BytesIO(expect(front, 2))
-    assert peer.sent_compressed_packets == front.compressed_packets == 1
+    assert (peer.sent_compressed_packets, front.compressed_packets) == (b < 778, c < 778)
     if c < 735:
         assert read_string(src) == str(player_id)
     else:
@@ -362,6 +368,8 @@ def login(front, peer, c, b, name, hostname, port):
     if c >= 776:
         actual = uuid.UUID(bytes=take(src, 16))
         assert actual == session if b >= 776 else actual.version == 4
+    if c >= 778:
+        assert take(src, 1) == b"\2"
     assert not src.read()
     if c >= 764:
         front.send(3)
@@ -524,14 +532,14 @@ def configure(front, peer, c, b):
 
 # Additional play packets emitted when the backend's difficulty moved out
 # of Join Game or when its configuration must be delivered to an old client.
-DIFFICULTY = {477: 13, 573: 14, 735: 13, 755: 14, 759: 11, 762: 12, 764: 11, 770: 10}
+DIFFICULTY = {477: 13, 573: 14, 735: 13, 755: 14, 759: 11, 762: 12, 764: 11, 770: 10, 778: 11}
 PLAY_TAGS = {393: 85, 477: 91, 573: 92, 735: 91, 755: 102,
              757: 103, 759: 104, 760: 107, 761: 106, 762: 110}
 RECIPES = {393: 84, 477: 90, 573: 91, 735: 90, 755: 101, 757: 102, 759: 103,
            760: 106, 761: 105, 762: 109, 764: 111, 765: 115, 766: 119,
-           768: 126, 773: 131, 775: 133, 777: 136}
-GAME_EVENT = {765: 32, 766: 34, 768: 35, 770: 34, 773: 38, 777: 39}
-ATTRIBUTES = {766: 117, 768: 124, 773: 129, 775: 131, 777: 134}
+           768: 126, 773: 131, 775: 133, 777: 136, 778: 137}
+GAME_EVENT = {765: 32, 766: 34, 768: 35, 770: 34, 773: 38, 777: 39, 778: 40}
+ATTRIBUTES = {766: 117, 768: 124, 773: 129, 775: 131, 777: 134, 778: 135}
 REACH = {766: (6, 7), 767: (6, 9), 771: (6, 10), 776: (8, 13)}
 WAIT_FOR_CHUNKS = b"\x0d" + bytes(4)
 
@@ -539,16 +547,16 @@ WAIT_FOR_CHUNKS = b"\x0d" + bytes(4)
 # product of each block's properties up to diamond_block. Before 1.13 the
 # state is the numeric block ID shifted left by the four metadata bits.
 SLOT = {335: 22, 393: 23, 477: 22, 573: 23, 735: 22, 751: 21, 755: 22,
-        759: 19, 761: 18, 762: 20, 764: 21, 770: 20}
+        759: 19, 761: 18, 762: 20, 764: 21, 770: 20, 778: 21}
 CREATIVE = {335: 27, 393: 36, 477: 38, 735: 39, 751: 40, 759: 42, 760: 43,
             764: 46, 765: 47, 766: 50, 768: 52, 769: 54, 771: 55, 775: 56, 777: 57}
-BLOCK = {335: 11, 573: 12, 735: 11, 755: 12, 759: 9, 762: 10, 764: 9, 770: 8}
+BLOCK = {335: 11, 573: 12, 735: 11, 755: 12, 759: 9, 762: 10, 764: 9, 770: 8, 778: 9}
 SOUND = {335: 72, 338: 73, 393: 77, 477: 81, 573: 82, 735: 81, 755: 92, 757: 93,
          760: 96, 761: 94, 762: 98, 764: 100, 765: 102, 766: 104, 768: 111,
-         770: 110, 773: 115, 775: 117, 777: 119}
+         770: 110, 773: 115, 775: 117, 777: 119, 778: 120}
 PARTICLES = {335: 34, 393: 36, 477: 35, 573: 36, 735: 35, 751: 34, 755: 36, 759: 33,
              760: 35, 761: 34, 762: 38, 764: 39, 766: 41, 768: 42, 770: 41, 773: 46,
-             775: 47, 777: 48}
+             775: 47, 777: 48, 778: 49}
 PORTAL = {335: 24, 393: 35, 477: 40, 735: 42, 755: 45, 757: 44, 759: 48, 762: 51,
           763: 49, 765: 51, 766: 54, 768: 55, 769: 56, 770: 57, 773: 58, 775: 60,
           776: 67, 777: 70}
@@ -556,17 +564,17 @@ MOVE = {335: 15, 338: 14, 393: 17, 477: 18, 735: 19, 755: 18, 759: 20, 760: 21,
         761: 20, 762: 21, 764: 23, 765: 24, 766: 27, 768: 29, 771: 30, 775: 31}
 TICK = {768: 11, 771: 12, 775: 13}
 CENTER = {477: 64, 573: 65, 735: 64, 755: 73, 759: 72, 760: 75, 761: 74,
-          762: 78, 764: 80, 765: 82, 766: 84, 768: 88, 770: 87, 773: 92, 775: 94, 777: 96}
+          762: 78, 764: 80, 765: 82, 766: 84, 768: 88, 770: 87, 773: 92, 775: 94, 777: 96, 778: 97}
 DIAMOND = {335: 264, 393: 476, 401: 481, 477: 529, 735: 581, 751: 578, 755: 686,
            759: 722, 761: 739, 762: 760, 763: 764, 765: 801, 766: 804, 767: 805, 768: 827,
-           769: 836, 770: 845, 771: 862, 773: 898, 775: 899, 776: 926, 777: 1012}
+           769: 836, 770: 845, 771: 862, 773: 898, 775: 899, 776: 926, 777: 1012, 778: 1035}
 DIAMOND_BLOCK = {335: 912, 393: 3049, 401: 3050, 477: 3353, 735: 3355, 755: 3412, 759: 3610,
                  761: 4224, 762: 4272, 763: 4276, 768: 4328, 769: 4331, 770: 4340,
                  773: 5108, 775: 5309, 777: 6865}
 PIG = {335: 352, 393: 416, 477: 481, 573: 496, 735: 610, 751: 611, 755: 762, 757: 775,
        759: 845, 761: 916, 762: 966, 763: 982, 765: 1023, 766: 1069, 767: 1072,
        768: 1092, 769: 1098, 770: 1112, 771: 1137, 772: 1138, 773: 1169, 774: 1214,
-       775: 1264, 776: 1268, 777: 1272}
+       775: 1264, 776: 1268, 777: 1272, 778: 893}
 POSE = struct.pack(">dddff", -16.375, 68.25, -96.5, 121.5, -17.25)
 TELEPORT = varint(0x4305)
 
@@ -650,7 +658,8 @@ def teleport(front, peer, c, b):
     if c >= 768:
         front.send(at_version(TICK, c))
     expect(peer, 0, TELEPORT + (POSE if b >= 777 else b""))
-    expect(peer, at_version(MOVE, b), POSE + b"\0")
+    if min(c, b) < 777:
+        expect(peer, at_version(MOVE, b), POSE + b"\0")
     if b >= 768:
         expect(peer, at_version(TICK, b), b"")
 
@@ -734,7 +743,9 @@ def play_preamble(front, c, b, entity):
         if c < 764:
             check_tags(expect(front, at_version(PLAY_TAGS, c)), c, b)
         commands = expect(front, PROTOCOLS[c]["commands"])
-        assert read_varint(io.BytesIO(commands)) >= 2 and b"minecraft:ask_server" in commands
+        nodes = protodef.decoder(c, "play", "clientbound").packet(PROTOCOLS[c]["commands"], commands)[1]["nodes"]
+        asks = {"type": "ask_server", "words": None} if c >= 778 else "minecraft:ask_server"
+        assert len(nodes) >= 2 and asks in [node["extraNodeData"].get("suggestionType") for node in nodes[1:]], nodes
     if c < 764 <= b:
         if c >= 761:
             check_features(expect(front, 103 if c == 761 else 107))
@@ -746,7 +757,7 @@ def play_preamble(front, c, b, entity):
 # floor in the section at Y=64. Its other sections are air, making the
 # total section count, the dimension's bottom and palette order observable.
 LIGHT = {477: 36, 573: 37, 735: 36, 751: 35, 755: 37}
-PLAINS = {335: 1, 761: 38, 763: 39, 769: 40, 777: 41}
+PLAINS = {335: 1, 761: 38, 763: 39, 769: 40, 777: 41, 778: 42}
 SPARSE = {751: (168, "minecraft:bamboo_jungle"), 755: (175, "minecraft:lush_caves")}
 CHUNK_XZ = struct.pack(">ii", -2, -7)
 LIGHT_XZ = varint(-2 & 0xFFFFFFFF) + varint(-7 & 0xFFFFFFFF)
@@ -1174,14 +1185,14 @@ def main():
     subset.add_argument("--pair", nargs=2, type=int, action="append", metavar=("CLIENT", "BACKEND"))
     subset.add_argument("--versions", type=selection, action="append", metavar="A-B,C",
                         help="cross all versions in one group, repeat for independent groups")
-    subset.add_argument("--smoke", action="store_true", help="42 long sessions with all client and backend versions")
+    subset.add_argument("--smoke", action="store_true", help="44 long sessions with all client and backend versions")
     parser.add_argument("--keep-going", action="store_true", help="report failures and continue with other pairs")
     parser.add_argument("--deep", action="store_true", help="include full chunk columns, light and batch flow control")
     parser.add_argument("--concurrent", action="store_true", help="hold all players online and check bidirectional isolation")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run without -O so validation is enabled")
-    assert set(VERSIONS) == {p for p in PROTOCOLS if 335 <= p <= 777}
+    assert set(VERSIONS) == {p for p in PROTOCOLS if 335 <= p <= 779}
     try:
         cases = pairs(args)
     except ValueError as exc:

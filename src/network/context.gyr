@@ -62,7 +62,8 @@ fn modern_spawn(protocol: i32, data: &[u8], r: &mut wire.Reader, join: bool) -> 
     // resource key identifies the player's actual dimension.
     if protocol < 766 { let _ = text_field(data, r, 32767) } else { let _ = wire.varint(data, r) }
     let (a, b) = text_field(data, r, 32767)
-    let _ = wire.take(data, r, 8)
+    // 26.4 no longer tells the client about the seed or a debug world.
+    if protocol < 778 { let _ = wire.take(data, r, 8) }
     let mode = if protocol >= 777 {
         let current = wire.varint(data, r)
         let _ = wire.varint(data, r)
@@ -72,7 +73,7 @@ fn modern_spawn(protocol: i32, data: &[u8], r: &mut wire.Reader, join: bool) -> 
         let _ = wire.u8_(data, r)
         current as i32
     }
-    let _ = boolean(data, r)
+    if protocol < 778 { let _ = boolean(data, r) }
     let _ = boolean(data, r)
     if boolean(data, r) {
         let _ = text_field(data, r, 32767)

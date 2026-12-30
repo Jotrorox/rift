@@ -32,6 +32,7 @@ fn tab_ids(protocol: i32) -> TabIds {
         773 | 774 => (0x44, 0x78),
         775 | 776 => (0x46, 0x7a),
         777 => (0x47, 0x7d),
+        778 | 779 => (0x48, 0x7e),
         _ => (-1, -1),
     }
     TabIds { info: info, remove: if protocol >= 761 { info - 1 } else { -1 }, header: header }

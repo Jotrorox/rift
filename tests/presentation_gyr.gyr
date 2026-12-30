@@ -216,7 +216,7 @@ fn presentation_registry_spans_round_trip() {
     assert(catalog.item_name(477, -1).is_none())
     let (id, damage) = catalog.legacy_item("red_wool").unwrap()
     assert(id == 35 && damage == 14)
-    let versions: [i32; 14] = [335, 393, 404, 477, 573, 735, 756, 762, 765, 766, 768, 772, 775, 777]
+    let versions: [i32; 16] = [335, 393, 404, 477, 573, 735, 756, 762, 765, 766, 768, 772, 775, 777, 778, 779]
     for v in versions {
         let proto: i32 = v
         for i in 0..2300 {
@@ -237,7 +237,7 @@ fn presentation_menus_are_transactional_and_track_component_owner() {
     let slot = players.reserve(name, [0; 16]).unwrap()
     players.joined(slot, 0)
     assert(presentation_config("return {}"))
-    let versions: [i32; 14] = [335, 393, 404, 477, 573, 735, 756, 762, 765, 766, 768, 772, 775, 777]
+    let versions: [i32; 16] = [335, 393, 404, 477, 573, 735, 756, 762, 765, 766, 768, 772, 775, 777, 778, 779]
     for n in versions {
         players.SLOTS[slot].protocol = n
         assert(presentation.menu(&mut m, slot, "{\"id\":\"test\",\"type\":\"hopper\",\"layout\":[\"# \\u2665 #\"],\"keys\":{\"#\":{\"item\":\"stone\"},\"♥\":{\"item\":\"red_wool\",\"id\":\"go\",\"name\":{\"mini\":\"<gold>go\"},\"glint\":true,\"model\":10,\"lore\":[\"hello\"]}}}", 3))
@@ -365,14 +365,16 @@ fn presentation_rich_arguments_and_plugin_styles() {
 
 #[test]
 fn presentation_item_substitutes_use_protocol_registries() {
-    let bed = catalog.item_id(777, "straw_bed").unwrap()
+    let bed = catalog.item_id(778, "straw_bed").unwrap()
     let (mapped, _) = translate.menu_item(776, bed).unwrap()
     assert(mapped == catalog.item_id(776, "yellow_bed").unwrap())
     let (legacy, damage) = translate.menu_item(340, bed).unwrap()
     let (yellow, data) = catalog.legacy_item("yellow_bed").unwrap()
     assert(legacy == yellow && damage == data)
-    let (disc, _) = translate.menu_item(766, catalog.item_id(777, "music_disc_creator").unwrap()).unwrap()
+    let (disc, _) = translate.menu_item(766, catalog.item_id(778, "music_disc_creator").unwrap()).unwrap()
     assert(disc != catalog.item_id(766, "barrier").unwrap())
+    let (native, _) = translate.menu_item(779, bed).unwrap()
+    assert(native == bed)
 }
 
 #[test]

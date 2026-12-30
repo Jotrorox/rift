@@ -11,7 +11,7 @@ pub struct Ids {
 }
 
 pub const NONE: Ids = Ids { protocol: 0, disconnect: -1, start_configuration: -1, system_chat: -1, configuration_ack: -1, command: -1, settings: -1 }
-static TABLE: [Ids; 50] = [
+static TABLE: [Ids; 52] = [
     Ids { protocol: 47, disconnect: 64, start_configuration: -1, system_chat: 2, configuration_ack: -1, command: 1, settings: 21 },
     Ids { protocol: 107, disconnect: 26, start_configuration: -1, system_chat: 15, configuration_ack: -1, command: 2, settings: 4 },
     Ids { protocol: 108, disconnect: 26, start_configuration: -1, system_chat: 15, configuration_ack: -1, command: 2, settings: 4 },
@@ -62,6 +62,8 @@ static TABLE: [Ids; 50] = [
     Ids { protocol: 775, disconnect: 32, start_configuration: 118, system_chat: 121, configuration_ack: 16, command: 7, settings: 14 },
     Ids { protocol: 776, disconnect: 32, start_configuration: 118, system_chat: 121, configuration_ack: 16, command: 7, settings: 14 },
     Ids { protocol: 777, disconnect: 32, start_configuration: 120, system_chat: 124, configuration_ack: 16, command: 7, settings: 14 },
+    Ids { protocol: 778, disconnect: 33, start_configuration: 121, system_chat: 125, configuration_ack: 16, command: 7, settings: 14 },
+    Ids { protocol: 779, disconnect: 33, start_configuration: 121, system_chat: 125, configuration_ack: 16, command: 7, settings: 14 },
 ]
 
 pub fn find(protocol: i32) -> Option<Ids> {

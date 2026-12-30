@@ -1,0 +1,120 @@
+// 26.4 orders the argument types by name, splits Brigadier's string into
+// three of them and gives custom suggestions a type of their own.
+use str
+use wire
+
+static FROST_PARSERS_UP: [i32; 62] = [
+    4, 15, 11, 24, 29, 20, 12, 18, 1, 5, 61, 60, 3, 2, 28, 25,
+    55, 22, 6, 51, 33, 34, 36, 35, 37, 38, 39, 40, 0, 47, 49, 48,
+    53, 54, 26, 27, 44, 17, 13, 23, 16, 10, 19, 58, 45, 45, 43, 43,
+    46, 56, 57, 21, 32, 31, 30, 7, 8, 50, 9, 14, 52, 59,
+]
+// Registry arguments become the variants that never look up a registry
+// that the older client may not have.
+static FROST_PARSERS_DOWN: [i32; 63] = [
+    28, 8, 13, 12, 0, 9, 18, 55, 56, 58, 41, 2, 6, 38, 59, 1,
+    40, 37, 7, 42, 5, 51, 17, 39, 3, 15, 34, 35, 14, 4, 54, 53,
+    52, 20, 21, 23, 22, 24, 25, 26, 27, 5, 5, 47, 36, 45, 48, 29,
+    31, 30, 57, 19, 60, 32, 33, 16, 49, 50, 43, 61, 11, 10, 5,
+]
+static FROST_SUGGESTIONS: [&[u8]; 4] = [
+    "minecraft:ask_server", "minecraft:available_sounds", "minecraft:summonable_entities", "minecraft:post_effects",
+]
+
+fn frost_commands(r: &mut Reader) {
+    let n = count(r, 65536)
+    for _i in 0..n {
+        let flags = byte(r)
+        let kind = flags & 3
+        if r.bad || kind == 3 || flags > 63 {
+            r.bad = true
+            return
+        }
+        for _j in 0..count(r) {
+            node(r, n)
+            if r.bad { return }
+        }
+        if flags & 8 != 0 { node(r, n) }
+        if kind != 0 { let _ = string(r) }
+        if kind == 2 {
+            if r.target == 778 { frost_parser_up(r) } else { frost_parser_down(r) }
+        }
+        if flags & 16 != 0 { frost_suggestion(r) }
+        if r.bad { return }
+    }
+    node(r, n)
+}
+
+fn frost_parser_up(r: &mut Reader) {
+    let start = r.at
+    let id = vint(r)
+    if id < 0 || id >= 62 {
+        r.bad = true
+        return
+    }
+    if id == 5 {
+        let mode = vint(r)
+        if mode < 0 || mode > 2 { r.bad = true }
+        replace(r, start, &[if mode == 0 { 62 } else if mode == 1 { 42 } else { 20 }])
+        return
+    }
+    replace_id(r, start, FROST_PARSERS_UP[id as usize])
+    // A time has optional bounds. The loot arguments name the parameters
+    // they are checked with, and the generic set has all of them.
+    if id == 43 || id >= 52 && id <= 57 { replace(r, r.at, &[1]) }
+    properties(r, id, 1)
+}
+
+fn frost_parser_down(r: &mut Reader) {
+    let start = r.at
+    let id = vint(r)
+    if id < 0 || id >= 63 {
+        r.bad = true
+        return
+    }
+    if id == 41 {
+        let _ = string(r)
+        if flag(r) { nbt(r) }
+    }
+    if id == 20 || id == 41 || id == 42 || id == 62 {
+        replace(r, start, &[5, if id == 62 { 0 } else if id == 42 { 1 } else { 2 }])
+        return
+    }
+    let old = FROST_PARSERS_DOWN[id as usize]
+    replace_id(r, start, old)
+    let pos = r.at
+    if id == 58 {
+        let flags = byte(r)
+        if flags > 3 { r.bad = true }
+        let least = if flags & 1 != 0 { int32(r) as u32 } else { 0 }
+        if flags & 2 != 0 { skip(r, 4) }
+        replace(r, pos, &[(least >> 24) as u8, (least >> 16) as u8, (least >> 8) as u8, least as u8])
+    } else if old >= 52 && old <= 57 {
+        let parameters = vint(r)
+        if parameters < 0 || parameters >= 32 { r.bad = true }
+        replace(r, pos, &[])
+    } else { properties(r, old, 1) }
+}
+
+fn frost_suggestion(r: &mut Reader) {
+    let start = r.at
+    if r.target == 778 {
+        let name = string(r)
+        var id: u8 = 0
+        for i in 0..4 { if str.eq(name, FROST_SUGGESTIONS[i]) { id = i as u8 } }
+        replace(r, start, &[id])
+        return
+    }
+    let id = vint(r)
+    if id < 0 || id > 4 { r.bad = true }
+    if id == 4 {
+        for _i in 0..count(r) {
+            let _ = string(r)
+            if r.bad { return }
+        }
+    }
+    if r.bad { return }
+    var name: [u8; >..] = []
+    wire.put_string(&mut name, FROST_SUGGESTIONS[if id == 4 { 0 } else { id as usize }])
+    replace(r, start, &name)
+}

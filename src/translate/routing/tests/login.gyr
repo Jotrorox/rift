@@ -12,11 +12,12 @@ fn login_sample(v: i32, out: &mut [u8; >..]) {
     if v >= 759 { out.extend(&[1, 1, 65, 1, 66, 1, 1, 67]) }
     if v == 766 || v == 767 { out.push(if v == 766 { 0 } else { 1 }) }
     if v >= 776 { for i in 0..16 { out.push(255 - i as u8) } }
+    if v >= 778 { out.push(2) }
 }
 
 #[test]
 fn login_success_preserves_every_available_field_across_format_boundaries() {
-    let versions: [i32; 13] = [335, 578, 735, 758, 759, 763, 764, 766, 767, 768, 775, 776, 777]
+    let versions: [i32; 15] = [335, 578, 735, 758, 759, 763, 764, 766, 767, 768, 775, 776, 777, 778, 779]
     for source in &versions {
         var packet: [u8; >..] = []
         login_sample(source, &mut packet)
@@ -36,10 +37,12 @@ fn login_success_preserves_every_available_field_across_format_boundaries() {
                     assert(out[result.suffix] == (if source >= 767 { 1 } else { 0 }))
                 }
                 if to >= 776 {
-                    if source >= 776 { assert(wire.equal(&out[result.suffix..out.len()], &packet[fields.suffix..packet.len()])) } else {
+                    if source >= 776 { assert(wire.equal(&out[result.suffix..result.suffix + 16], &packet[fields.suffix..fields.suffix + 16])) } else {
                         assert(out[result.suffix + 6] >> 4 == 4 && out[result.suffix + 8] >> 6 == 2)
                     }
                 }
+                // Each connection negotiates its own compression.
+                assert(fields.options == (if source >= 778 { 2 } else { 0 }) && result.options == 0)
             }
         }
     }

@@ -75,6 +75,8 @@ fn walk_nbt(r: &mut Reader, named: bool, registry: bool, mark: &mut usize, out: 
                 if effects && !r.bad { overworld = str.eq(value, "minecraft:overworld") }
                 if dimension_tag && !r.bad {
                     infiniburn(r, value, pos, mark, out)
+                } else if registry && frost_pair(r.source, r.target) {
+                    if compound && !r.bad { frost_name(r, value, start, pos, mark, out) }
                 } else if registry && r.source >= 776 && r.target == 775 && !r.bad && str.eq(value, "minecraft:music.overworld.sulfur_caves") {
                     out.extend(&r.bytes[mark..pos])
                     put_nbt_string(out, "minecraft:music.overworld.dripstone_caves")

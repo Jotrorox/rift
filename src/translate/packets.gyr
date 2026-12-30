@@ -174,7 +174,7 @@ fn advancements(r: &mut Reader) {
             let _ = vint(r)
             if int32(r) & 1 != 0 { let _ = string(r) }
             position = r.at
-            if r.source != 777 { skip(r, 8) }
+            if r.source < 777 { skip(r, 8) }
         }
         if r.source < 764 { advancement_keys(r) }
         for _j in 0..count(r) {
@@ -184,7 +184,7 @@ fn advancements(r: &mut Reader) {
         if r.source >= 763 { let _ = flag(r) }
         // Position moved from the optional display to the end of
         // the advancement itself in 26.3.
-        if r.source == 777 {
+        if poplar_down(r) {
             let start = r.at
             skip(r, 8)
             if r.bad { return }
@@ -194,7 +194,7 @@ fn advancements(r: &mut Reader) {
             }
             flush_to(r, start)
             r.mark = r.at
-        } else if r.target == 777 {
+        } else if r.source >= 777 { skip(r, 8) } else if r.target == 777 {
             if displayed {
                 flush_to(r, position)
                 if r.bad { return }
@@ -257,9 +257,12 @@ fn particle(r: &mut Reader) {
             r.bad = true
             return
         }
-        let common = if r.source == 775 { shift(&SULFUR_PARTICLE_TYPE_UP, id) } else if r.source == 777 { shift(&POPLAR_PARTICLE_TYPE_DOWN, id) } else { id }
-        let mapped = if r.target == 775 { shift(&SULFUR_PARTICLE_TYPE_DOWN, common) } else if r.target == 777 { shift(&POPLAR_PARTICLE_TYPE_UP, common) } else { common }
+        let native = if r.source == 778 { shift(&FROST_PARTICLE_TYPE_DOWN, id) } else { id }
+        let common = if r.source == 775 { shift(&SULFUR_PARTICLE_TYPE_UP, id) } else if r.source >= 777 { shift(&POPLAR_PARTICLE_TYPE_DOWN, native) } else { id }
+        let frost = frost_pair(r.source, r.target)
+        let mapped = if frost { if r.target == 778 { shift(&FROST_PARTICLE_TYPE_UP, id) } else { native } } else if r.target == 775 { shift(&SULFUR_PARTICLE_TYPE_DOWN, common) } else if r.target == 777 { shift(&POPLAR_PARTICLE_TYPE_UP, common) } else { common }
         replace_id(r, start, mapped)
+        if frost && frost_particle(r, native) { return }
         if r.source >= 776 && common >= 7 && common <= 10 {
             let p = r.at
             skip(r, if common == 7 || common == 10 { 4 } else { 8 })
@@ -368,7 +371,7 @@ fn display(r: &mut Reader, depth: usize) {
             }
             4 => item_id(r),
             5 => stack_template(r, depth + 1),
-            6 => if r.source == 777 {
+            6 => if frost_pair(r.source, r.target) { holder_set(r, Registry.Item) } else if r.source == 777 {
                 let pos = r.at
                 let direct = vint(r)
                 if direct == 0 {

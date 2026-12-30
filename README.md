@@ -6,8 +6,8 @@ proxy and move them between worlds without reconnecting. Rift includes a
 Lua interpreter and an operator dashboard. It can start games on demand,
 locally or on another Rift host.
 
-Rift speaks **50 Java Edition protocols from 1.8.9 through 26.3**.
-Clients on 1.12 through 26.3 can join backends across that range. Earlier
+Rift speaks **52 Java Edition protocols from 1.8.9 through 26.4.1**.
+Clients on 1.12 through 26.4.1 can join backends across that range. Earlier
 clients need a matching backend protocol. See the [translation guide](docs/translation.md)
 for configuration, version aliases and how older clients display newer content.
 
@@ -101,7 +101,7 @@ or use the guides included with every archive.
 
 ```sh
 make check test                 # Gyr tests and independent Python socket suites
-make matrix                     # All 1,722 cross-version paths with world data
+make matrix                     # All 1,892 cross-version paths with world data
 make quic                       # Requires tests/requirements-quic.txt
 make dashboard                  # Exercise the live dashboard and scoped accounts
 make sdk-backend                # Rust and C backend clients against a running proxy

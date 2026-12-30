@@ -79,6 +79,7 @@ fn inserted(source: i32, target: i32, id: i32, size: i32, at: i32, fallback: i32
 fn remap(r: &Reader, kind: Registry, id: i32) -> i32 {
     if clocks_pair(r.source, r.target) { return clocks_id(r.source, kind, id) }
     if spring_pair(r.source, r.target) { return spring_id(r.source, kind, id) }
+    if frost_pair(r.source, r.target) { return frost_id(r.source, kind, id) }
     if r.source == 777 || r.target == 777 { return poplar_id(r.source, r.target, kind, id) }
     if r.source >= 766 && r.source <= 769 && r.target >= 766 && r.target <= 769 { return trials_id(r.source, r.target, kind, id) }
     if caves_pair(r.source, r.target) { return caves_id(r.source, kind, id) }
@@ -128,6 +129,14 @@ fn registry_id(r: &mut Reader, kind: Registry, holder: bool = false) -> i32 {
     }
     let base: i32 = if holder { 1 } else { 0 }
     let id = raw - base
+    if holder && id == FROST_SILENCE && kind == Registry.Sound && r.source == 777 && r.target == 778 {
+        // The empty sound is gone. An unknown one is just as quiet.
+        var silence: [u8; ..32] = [0, 29]
+        silence.extend("minecraft:intentionally_empty")
+        silence.push(0)
+        replace(r, start, &silence)
+        return id
+    }
     let mapped = remap(r, kind, id)
     if mapped < 0 { r.bad = true } else if mapped != id { replace_id(r, start, mapped + base) }
     id

@@ -1,14 +1,14 @@
 # Network protocol
 
-Rift speaks 50 Minecraft Java Edition protocols, covering 66 release labels
-from 1.8.9 through 26.3. Each connection has its own framing, compression,
+Rift speaks 52 Minecraft Java Edition protocols, covering 68 release labels
+from 1.8.9 through 26.4.1. Each connection has its own framing, compression,
 encryption and protocol state. A backend switch keeps the player's existing
 client connection.
 
 The [release table](../src/translate/versions.gyr) maps version strings to
 protocol numbers and defines the [supported translation pairs](translation.md).
-Rift translates in both directions between all 42 protocols from 1.12
-through 26.3. The eight earlier protocols require a matching backend.
+Rift translates in both directions between all 44 protocols from 1.12
+through 26.4.1. The eight earlier protocols require a matching backend.
 When the backend and client differ, configure the backend's `version` or
 enable detection. Rift rejects unsupported pairs before relaying play packets.
 
@@ -51,6 +51,8 @@ exercises each protocol with scripted peers.
 | 26.1–26.1.2 | 775 | Changed clientbound and serverbound IDs |
 | 26.2 | 776 | Login session UUID and Join Game online-mode flag |
 | 26.3 | 777 | VarInt game modes, additional command parsers and new packet IDs |
+| 26.4 | 778 | X25519 login, compression after the login acknowledgement, numeric command suggestions and no world seed |
+| 26.4.1 | 779 | Numbered game rules in one serverbound packet |
 
 ## Login and forwarding
 

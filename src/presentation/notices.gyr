@@ -20,7 +20,7 @@ static NOTICE_TEXT: [NoticeText; 66] = [
     NoticeText { name: "login.invalid_name", text: "Invalid player name.", args: "" },
     NoticeText { name: "login.unavailable", text: "The server is currently unavailable. Please try again later.", args: "" },
     NoticeText { name: "login.already_connected", text: "This player is already connected.", args: "" },
-    NoticeText { name: "login.unsupported_version", text: "Unsupported Minecraft version. Rift supports Java 1.8.9–26.3.", args: "" },
+    NoticeText { name: "login.unsupported_version", text: "Unsupported Minecraft version. Rift supports Java 1.8.9–26.4.1.", args: "" },
     NoticeText { name: "login.transfer_version", text: "Transfer requires Minecraft 1.20.5 or newer.", args: "" },
     NoticeText { name: "login.version", text: "This server does not accept your Minecraft version.", args: "" },
     NoticeText { name: "login.no_version", text: "No server on this network supports your Minecraft version.", args: "" },

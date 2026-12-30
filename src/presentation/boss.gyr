@@ -50,7 +50,7 @@ fn publish_bars(slot: usize, page: mem.Buffer<Bar>) {
 fn boss_id(protocol: i32) -> i32 {
     if protocol < 107 { -1 } else if protocol < 759 {
         if protocol >= 573 && protocol <= 578 || protocol >= 755 { 13 } else { 12 }
-    } else if protocol <= 761 { 10 } else if protocol <= 763 { 11 } else if protocol <= 769 { 10 } else { 9 }
+    } else if protocol <= 761 { 10 } else if protocol <= 763 { 11 } else if protocol <= 769 || protocol >= 778 { 10 } else { 9 }
 }
 
 fn choice(m: &lua.VM, v: HostValue, names: &[&[u8]]) -> Option<u8> {

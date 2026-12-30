@@ -182,6 +182,7 @@ fn signed_hex(digest: [u8; 20]) -> [u8; ..41] {
 // when it does, with the UUID and the profile's properties as Velocity
 // forwards them. Some(why) for a kick, which the client reads encrypted.
 pub async fn verify(protocol: i32, c: &mut Link, body: &mut mem.Buffer<u8>, props: &mut mem.Buffer<u8>, name: &[u8; ..16], uuid: &mut [u8; 16], profile_key: &[u8]) -> Option<[u8; ..200]> {
+    if protocol >= EXCHANGE { return await verify_exchange(protocol, c, body, props, name, uuid) }
     var token: [u8; 16] = [0; 16]
     if sys.try_random(&mut token).is_err() { return says(FAILED) }
     if request(protocol, c, &token).is_err() || (await link.flush(c)).is_err() { return says(FAILED) }

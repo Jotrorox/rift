@@ -76,6 +76,11 @@ size = 3709
 sha256 = "ffec11a4510fddc2311e3206bffa20febee3ccf3c450b5c427cb169adf43b344"
 
 [[read]]
+path = "data/translation/frost.nbt"
+size = 55419
+sha256 = "127259a0acb935bde32e4698b8e6d52297f002cc87a299891b693218b42531a7"
+
+[[read]]
 path = "data/translation/nether.nbt"
 size = 30478
 sha256 = "f7654e21ad42acd73381d8ca8b8d27bee7eb3854ac50baff51d91da6a0d0c490"

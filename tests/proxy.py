@@ -8,6 +8,7 @@ Also covers the Lua file and its hooks,
 that differ between the two sides.
 """
 import argparse
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -18,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -27,7 +29,7 @@ import uuid
 
 from network_gyr import world
 
-from minecraft import Client, PROTOCOLS, empty_chat_update, login_start, read_varint, status, string, varint
+from minecraft import Client, PROTOCOLS, connection_options, empty_chat_update, login_start, read_varint, status, string, varint
 
 SECRET = b"a test secret"
 MODERN = [number for number in PROTOCOLS if number >= 764]
@@ -126,6 +128,7 @@ class Backend:
             return
         peer.send(2, profile + string(name) + (b"\0" if protocol >= 759 else b"")
                   + (uuid.UUID(int=2).bytes if protocol >= 776 else b"")
+                  + connection_options(protocol, peer.threshold)
                   + (b"\0" if protocol in (766, 767) else b""))
         assert peer.receive() == (3, b"")
         self.players.append(name)
@@ -481,7 +484,7 @@ def check_forwarding(binary):
 class Cfb8:
     """AES-128 in CFB8, written out so that it shares nothing with the proxy's."""
 
-    def __init__(self, key, decrypt):
+    def __init__(self, key, decrypt, vector=None):
         self.sbox = self.make_sbox()
         words = [list(key[i:i + 4]) for i in range(0, 16, 4)]
         rcon = 1
@@ -493,7 +496,7 @@ class Cfb8:
                 rcon = self.double(rcon)
             words.append([a ^ b for a, b in zip(words[i - 4], word)])
         self.keys = [sum(words[i:i + 4], []) for i in range(0, 44, 4)]
-        self.register, self.decrypt = bytes(key), decrypt
+        self.register, self.decrypt = bytes(vector or key), decrypt
 
     @staticmethod
     def double(x):
@@ -539,9 +542,10 @@ class Cfb8:
 class Encrypted:
     """A socket and its reader, encrypted as a Minecraft client's."""
 
-    def __init__(self, sock, reader, key):
+    def __init__(self, sock, reader, key, vector=None, incoming=None, incoming_vector=None):
         self.sock, self.reader = sock, reader
-        self.encrypt, self.decrypt = Cfb8(key, False), Cfb8(key, True)
+        self.encrypt = Cfb8(key, False, vector)
+        self.decrypt = Cfb8(incoming or key, True, incoming_vector)
 
     def sendall(self, data):
         self.sock.sendall(self.encrypt(data))
@@ -566,12 +570,85 @@ def rsa_encrypt(public_key, data):
                                "-inkey", str(path)], input=data, capture_output=True, check=True).stdout
 
 
+def hkdf(salt, secret, info, size):
+    key = hmac.digest(salt, secret, "sha256")
+    assert size <= 32
+    return hmac.digest(key, info + b"\1", "sha256")[:size]
+
+
+def x25519(scalar, point):
+    """RFC 7748, written out so that it shares nothing with the proxy's."""
+    prime = 2**255 - 19
+    k = int.from_bytes(scalar, "little") & ~7 & (1 << 255) - 1 | 1 << 254
+    x = int.from_bytes(point, "little") & (1 << 255) - 1
+    x2, z2, x3, z3 = 1, 0, x, 1
+    for bit in range(254, -1, -1):
+        swap = k >> bit & 1
+        if swap:
+            x2, z2, x3, z3 = x3, z3, x2, z2
+        a, b, c, d = x2 + z2, x2 - z2, x3 + z3, x3 - z3
+        aa, bb, da, cb = a * a, b * b, d * a, c * b
+        x3, z3 = (da + cb) ** 2 % prime, x * (da - cb) ** 2 % prime
+        x2, z2 = aa * bb % prime, (aa - bb) * (aa + 121665 * (aa - bb)) % prime
+        if swap:
+            x2, z2, x3, z3 = x3, z3, x2, z2
+    return (x2 * pow(z2, -1, prime) % prime).to_bytes(32, "little")
+
+
+def java_random(seed, count):
+    """The bytes of java.util.Random.nextBytes."""
+    state, out = (seed ^ 0x5DEECE66D) & (1 << 48) - 1, b""
+    while len(out) < count:
+        state = (state * 0x5DEECE66D + 11) & (1 << 48) - 1
+        out += struct.pack("<I", state >> 16)
+    return out[:count]
+
+
+def exchange_login(client, name, protocol, body, spoil):
+    """The login of 26.4: an X25519 exchange, a proof and then a plain switch."""
+    data = io.BytesIO(body)
+    salt = data.read(8)
+    server_id, key = (data.read(read_varint(data)) for _ in range(2))
+    assert server_id == b"server" and data.read() == b"\1"
+    prefix = bytes.fromhex("302a300506032b656e032100")
+    assert key.startswith(prefix) and len(key) == 44
+    private = os.urandom(32)
+    public = prefix + x25519(private, b"\t" + bytes(31))
+    # Minecraft's constant salt follows the one of this login.
+    base = salt + bytes.fromhex("2c57d311d9daf28773382f892c0a48fc5e4ac355533c9a90")
+    joint = x25519(private, key[12:])
+    about = b";a=" + server_id + b";b=" + name.encode()
+    numbered = about + b";protocol=" + str(protocol).encode()
+    incoming = hkdf(base, joint, b"a_to_b" + numbered, 16)
+    outgoing = hkdf(base, joint, b"b_to_a" + numbered, 16)
+    digest = hmac.digest(hkdf(base, joint, b"authenticate" + about, 32), key + b"+" + public, "sha256")
+    client.server_hash = base64.b32hexencode(digest).decode()[:40]
+    proof = hmac.digest(hkdf(base, joint, b"verify" + about, 32), b"+".join(
+        (struct.pack(">i", protocol), salt, b"\1", server_id, key, name.encode(), public)), "sha256")
+    sent = bytes(32) if spoil == "token" else proof
+    client.send(1, varint(len(public)) + public + sent)
+    packet_id, body = client.receive()
+    if packet_id != 6:
+        return (packet_id, body), client  # refused before the switch
+    assert body == b"\1" and spoil is None
+    client.send(5)
+    seed = 1
+    for byte in struct.unpack("32b", proof):
+        seed = seed * 31 + byte & 0xFFFFFFFF
+    vectors = java_random(seed - (seed >> 31 << 32), 32)
+    client.socket = client.reader = Encrypted(client.socket, client.reader, outgoing, vectors[16:],
+                                              incoming, vectors[:16])
+    return client.receive(), client
+
+
 def online_login(port, name, protocol, spoil=None, *, intent=2):
     """What the encrypted client is told first: (packet ID, body), and the client."""
     client = Client(port, intent, protocol)
     client.send(0, login_start(name, uuid.uuid4(), protocol))
     packet_id, body = client.receive()
     assert packet_id == 1, (packet_id, body)
+    if protocol >= 778:
+        return exchange_login(client, name, protocol, body, spoil)
     data = io.BytesIO(body)
     server_id, key, token = (data.read(read_varint(data)) for _ in range(3))
     assert server_id == b"" and len(token) == 16
@@ -629,6 +706,7 @@ def check_online(binary):
                 login += b"\0"
             if protocol >= 776:
                 login += uuid.UUID(int=2).bytes
+            login += connection_options(protocol, client.threshold)
             assert client.receive() == (2, login), protocol
             client.socket.close()
         expected = string("127.0.0.1") + b"\7" * 16 + string("Notch") + properties
@@ -649,18 +727,19 @@ def check_online(binary):
         assert player.where() == "games"
         player.echo(BIG[:5000])
         client.socket.close()
-        for name, why in (("Cracked", b"could not be verified"), ("Liar", b"could not be verified"),
-                          ("Outage", b"cannot be reached")):
-            (packet_id, body), client = online_login(port, name, 774)
-            assert packet_id == 0 and why in body, (name, packet_id, body)
+        for protocol in (774, 779):
+            for name, why in (("Cracked", b"could not be verified"), ("Liar", b"could not be verified"),
+                              ("Outage", b"cannot be reached")):
+                (packet_id, body), client = online_login(port, name, protocol)
+                assert packet_id == 0 and why in body, (protocol, name, packet_id, body)
+                client.socket.close()
+            count = len(asked)
+            (packet_id, body), client = online_login(port, "Notch", protocol, spoil="token")
+            assert packet_id == 0 and b"could not be verified" in body and len(asked) == count
             client.socket.close()
-        count = len(asked)
-        (packet_id, body), client = online_login(port, "Notch", 774, spoil="token")
-        assert packet_id == 0 and b"could not be verified" in body and len(asked) == count
-        client.socket.close()
     # Across the 26.2 boundary the additional UUID is a session identifier.
     # It must never replace a verified identity or truncate its signed data.
-    for front, back in ((775, 776), (776, 775)):
+    for front, back in ((775, 776), (776, 775), (776, 778), (778, 776)):
         address = f'"127.0.0.1:{lobby.port}"'
         config = configuration(lobby, extra=extra).replace(address, f'{{ address = {address}, version = {back} }}')
         with proxy(binary, config, RIFT_TEST_SESSION_URL=url) as (port, _):
@@ -669,9 +748,15 @@ def check_online(binary):
             client.threshold = read_varint(io.BytesIO(body))
             packet_id, data = client.receive()
             assert lobby.protocols[-1] == back and packet_id == 2, (front, back, packet_id)
+            if options := connection_options(front, client.threshold):
+                assert data.endswith(options), (front, back)
+                data = data[:-len(options)]
             if front >= 776:
                 session_id = uuid.UUID(bytes=data[-16:])
-                assert session_id.version == 4 and session_id != user, session_id
+                if back >= 776:
+                    assert session_id == uuid.UUID(int=2), session_id
+                else:
+                    assert session_id.version == 4 and session_id != user, session_id
                 data = data[:-16]
             assert data == user.bytes + string("Notch") + properties, (front, back)
             assert lobby.forwarded[-1][1:] == expected

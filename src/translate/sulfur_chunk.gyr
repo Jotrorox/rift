@@ -73,12 +73,12 @@ fn sulfur_palette(r: &mut Reader, base: i32, beds: &mut [u32; >..]) {
         if r.target == 775 && bed_state(remap(r, Registry.BlockState, state)) { for i in 0..4096 { beds.push(bed_index(base, i)) } }
         return
     }
-    if bits > 8 && bits != (if r.source == 777 { 16 } else { 15 }) {
+    if bits > 8 && bits != (if r.source >= 777 { 16 } else { 15 }) {
         r.bad = true
         return
     }
     let width: usize = if bits < 4 { 4 } else { bits }
-    let packed: usize = if r.target == 777 { 16 } else { 15 }
+    let packed: usize = if r.target >= 777 { 16 } else { 15 }
     if bits > 8 && !r.bad { r.bytes[pos] = packed as u8 }
     let per_word = 64 / width
     var bed: [bool; 256] = [false; 256]
@@ -153,7 +153,7 @@ fn sulfur_chunk(t: &State, r: &mut Reader) {
             return
         }
         sulfur_palette(r, t.window + section * 16, &mut beds)
-        let _ = palette(r, false)
+        if frost_pair(r.source, r.target) { frost_biomes(t, r) } else { let _ = palette(r, false) }
         section += 1
     }
     if r.bad { return }
@@ -177,5 +177,5 @@ fn sulfur_chunk(t: &State, r: &mut Reader) {
         r.out.extend(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 25, 0])
     }
     finish_count(r, prefix, kept + beds.len())
-    if r.source == 777 || r.target == 777 { poplar_light(r) } else { r.at = r.end }
+    if poplar_up(r) || poplar_down(r) { poplar_light(r) } else { r.at = r.end }
 }

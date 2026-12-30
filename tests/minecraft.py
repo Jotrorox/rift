@@ -41,7 +41,7 @@ PUMPKIN = {("Darwin", "arm64"): "pumpkin-macos-arm64", ("Linux", "x86_64"): "pum
     (platform.system(), platform.machine()))
 # Only packet IDs used by this client. Keep these explicit: an upstream protocol
 # change must fail visibly, not silently reduce the test to a status check.
-# 26.2/26.3 IDs are checked against Mojang's pinned server artifacts.
+# 26.2 and newer IDs are checked against Mojang's pinned server artifacts.
 PROTOCOLS = {
     47: dict(  # 1.8.9
         known_packs=-1, join=0x1, respawn=0x7, position=0x8,
@@ -420,6 +420,18 @@ PROTOCOLS = {
         border=0x2C, payload=0x18, commands=0x10, batch_finished=0x0B,
         keepalive_reply=0x1C, loaded=0x2C, batch_reply=0x0B, configuration_ack=0x10,
         command=0x07, signed_command=0x08, chat=0x09, chat_session=0x0A),
+    778: dict(  # 26.4
+        known_packs=0x0F, join=0x33, position=0x4A, chunk=0x2F,
+        keepalive=0x2E, disconnect=0x21, start_configuration=0x79, system_chat=0x7D,
+        border=0x2D, payload=0x19, commands=0x11, batch_finished=0x0C,
+        keepalive_reply=0x1C, loaded=0x2C, batch_reply=0x0B, configuration_ack=0x10,
+        command=0x07, signed_command=0x08, chat=0x09, chat_session=0x0A),
+    779: dict(  # 26.4.1
+        known_packs=0x0F, join=0x33, position=0x4A, chunk=0x2F,
+        keepalive=0x2E, disconnect=0x21, start_configuration=0x79, system_chat=0x7D,
+        border=0x2D, payload=0x19, commands=0x11, batch_finished=0x0C,
+        keepalive_reply=0x1C, loaded=0x2C, batch_reply=0x0B, configuration_ack=0x10,
+        command=0x07, signed_command=0x08, chat=0x09, chat_session=0x0A),
 }
 
 
@@ -492,8 +504,8 @@ def teleport_acknowledgement(body, protocol):
     if protocol < 768:
         assert len(data.read(33)) == 33  # Position, rotation and relative flags.
     reply = varint(read_varint(data))
-    if protocol == 777:
-        # 26.3 also requires the accepted position and rotation. These fixtures
+    if protocol >= 777:
+        # 26.3 and newer also require the accepted position and rotation. These fixtures
         # send an absolute spawn teleport; fail if that assumption changes.
         position = data.read(24)
         data.read(24)  # Velocity.
@@ -503,7 +515,44 @@ def teleport_acknowledgement(body, protocol):
     return reply
 
 
+def connection_options(protocol, threshold):
+    """The end of a login success since 26.4: what the connection switches on."""
+    if protocol < 778:
+        return b""
+    return b"\0" if threshold is None or threshold < 0 else b"\2"
+
+
 class Client:
+    # Up to 26.3 an announced threshold applies at once. A 26.4 server still
+    # sends its login success without compression, and the client its answer.
+    # The option in the login success then turns on compression after it.
+    login = announced = None
+    reading = writing = None
+
+    @property
+    def threshold(self):
+        return self.announced
+
+    @threshold.setter
+    def threshold(self, value):
+        self.announced = value
+        if self.login is None:
+            self.reading = self.writing = value
+
+    def options(self, side, packet_id, body):
+        """Follow the login success and its acknowledgement of a 26.4 peer."""
+        if side == "server" and packet_id == 2 and body[-1] & 2:
+            assert self.announced is not None, "compression without a threshold"
+            self.login = "compressed"
+            if self.role == "server":
+                self.writing = self.announced
+            else:
+                self.reading = self.announced
+        elif side == "client" and packet_id == 3:
+            if self.login == "compressed":
+                self.reading = self.writing = self.announced
+            self.login = None
+
     def __init__(self, port, state, protocol=774, hostname="localhost", *, preamble=b"", advertised_port=None):
         self.socket = socket.create_connection(("127.0.0.1", port), timeout=20)
         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -512,6 +561,9 @@ class Client:
         self.compressed_packets = 0
         self.sent_compressed_packets = 0
         self.deadline = time.monotonic() + 120
+        self.role = "client"
+        if protocol >= 778 and state != 1:
+            self.login = "plain"
         if preamble:
             self.socket.sendall(preamble)
         self.send(0, varint(protocol) + string(hostname) +
@@ -526,10 +578,12 @@ class Client:
 
     def frame(self, packet_id, body=b""):
         packet = varint(packet_id) + body
-        if self.threshold is not None:
-            self.sent_compressed_packets += len(packet) >= self.threshold
+        if self.writing is not None:
+            self.sent_compressed_packets += len(packet) >= self.writing
             packet = (varint(len(packet)) + zlib.compress(packet)
-                      if len(packet) >= self.threshold else b"\0" + packet)
+                      if len(packet) >= self.writing else b"\0" + packet)
+        if self.login:
+            self.options(self.role, packet_id, body)
         return varint(len(packet)) + packet
 
     def send(self, packet_id, body=b""):
@@ -549,7 +603,7 @@ class Client:
         data = self.reader.read(length)
         if len(data) != length:
             raise EOFError("truncated packet")
-        if self.threshold is not None:
+        if self.reading is not None:
             framed = io.BytesIO(data)
             uncompressed = read_varint(framed)
             data = framed.read()
@@ -559,8 +613,23 @@ class Client:
                 assert len(data) == uncompressed
                 self.compressed_packets += 1
         packet = io.BytesIO(data)
-        packet_id = read_varint(packet)
-        return packet_id, packet.read()
+        packet_id, body = read_varint(packet), packet.read()
+        if self.role is None:
+            self.accepted(body)
+        elif self.login:
+            self.options("client" if self.role == "server" else "server", packet_id, body)
+        return packet_id, body
+
+    role = None
+
+    def accepted(self, handshake):
+        """The first packet of a scripted server's connection."""
+        self.role = "server"
+        data = io.BytesIO(handshake)
+        protocol = read_varint(data)
+        data.read(read_varint(data) + 2)
+        if protocol >= 778 and read_varint(data) != 1:
+            self.login = "plain"
 
 
 def status(port, protocol=774, hostname="localhost", ping=123456789012345):

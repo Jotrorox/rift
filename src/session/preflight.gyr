@@ -47,7 +47,7 @@ fn snapshot(p: &Player) -> Player {
         protocol: p.protocol, ids: p.ids, phase: Phase.Login, transfer_arrival: false, listener: p.listener,
         host: p.host, port: p.port, peer: p.peer, peer_port: p.peer_port, name: p.name,
         uuid: p.uuid, world_id: p.world_id, key: p.key, key_start: p.key_start, key_end: p.key_end,
-        settings: p.settings, brand: p.brand, slot: p.slot, negotiated: false, admitted: false, identified: true, forced: false, cause: players.Cause.Command, attempt: None, receipt: None, signed_chat: p.signed_chat, playing: false, announced: p.announced,
+        settings: p.settings, brand: p.brand, slot: p.slot, negotiated: false, threshold: -1, admitted: false, identified: true, forced: false, cause: players.Cause.Command, attempt: None, receipt: None, signed_chat: p.signed_chat, playing: false, announced: p.announced,
         switch_reason: mem.empty<u8>(), notice: Notice.Failed, failure: [],
     }
 }

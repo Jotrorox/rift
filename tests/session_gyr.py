@@ -15,7 +15,7 @@ import time
 from unittest.mock import patch
 
 from command_choices import check_choices
-from minecraft import PROTOCOLS, login_start, read_varint, status, string, unused_port, varint
+from minecraft import PROTOCOLS, connection_options, login_start, read_varint, status, string, unused_port, varint
 from network_gyr import WorldBackend, bungee_ids, settings_id, world
 from network_wire import Backend, NetworkClient, chat_session, identity, read_string
 from operations import config, running, wait
@@ -58,6 +58,7 @@ class ChatWorld(WorldBackend):
             profile += b"\0"
         if protocol >= 776:
             profile += bytes(15) + b"\2"
+        profile += connection_options(protocol, None)
         peer.send(2, profile)
         if protocol >= 764:
             finish = 3 if protocol >= 766 else 2
@@ -90,7 +91,7 @@ def moderation_matrix(binary):
         stack.enter_context(patch("network_wire.login_start", profile_login))
         source = config({"lobby": lobby.port}, moderation_options(True))
         rift = stack.enter_context(running(binary, source))
-        for protocol in range(759, 778):
+        for protocol in range(759, 780):
             ids = PROTOCOLS[protocol]
             with NetworkClient(rift.port, name=f"Chat{protocol}", protocol=protocol) as client:
                 client.read_timeout = 4

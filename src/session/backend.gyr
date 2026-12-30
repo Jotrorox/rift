@@ -65,11 +65,30 @@ fn begin_login(p: &Player, b: &mut Link, t: &mut translate.Route, props: &[u8], 
     link.queue(b, &h)
 }
 
-fn success(c: &mut Link, t: &translate.Route, packet: &[u8], profile: &wire.LoginProfile, props: &[u8]) -> Result<(), Fault> {
-    if !config.ONLINE && t.client == t.backend { return link.queue(c, packet) }
+// Since 26.4 an announced threshold only takes effect with an option of a
+// later packet, in the order that link.compress describes.
+const OPTIONS: i32 = 778
+const ENCRYPT: u8 = 1
+const COMPRESS: u8 = 2
+
+fn success(p: &Player, c: &mut Link, t: &translate.Route, packet: &[u8], profile: &wire.LoginProfile, props: &[u8]) -> Result<(), Fault> {
+    if !config.ONLINE && t.client == t.backend && t.client < OPTIONS { return link.queue(c, packet) }
     var data: [u8; >..] = []
-    translate.write_profile(t.backend, t.client, packet, profile, config.ONLINE, props, &mut data)?
-    link.queue(c, &data)
+    let compress = t.client >= OPTIONS && p.threshold >= 0
+    translate.write_profile(t.backend, t.client, packet, profile, config.ONLINE, props, &mut data, if compress { COMPRESS } else { 0 })?
+    link.queue(c, &data)?
+    if compress { link.compress(c, p.threshold, false) }
+    Ok(())
+}
+
+// The proxy has no keys to share with a server. A server asking for
+// encryption here has skipped the exchange that must come first.
+fn enable(b: &mut Link, login: &Login, options: u8) -> Result<(), Fault> {
+    if options & ENCRYPT != 0 || options > 3 { return Err(Fault.Invalid) }
+    if options & COMPRESS == 0 || b.threshold >= 0 { return Ok(()) }
+    if !login.compressed { return Err(Fault.Invalid) }
+    if login.threshold >= 0 { link.compress(b, login.threshold, true) }
+    Ok(())
 }
 
 enum Step { More, Success, Gone, Refused, Query(i32), Cookie }
@@ -78,6 +97,7 @@ struct Login {
     ids: [i32; ..64],
     forwarded: bool,
     compressed: bool,
+    threshold: i32,
     cookie: [u8; ..256],
 }
 
@@ -149,8 +169,9 @@ fn login_step(p: &mut Player, client: Option<&mut Link>, b: &mut Link, t: &mut t
             }
             if let Some(c) = client {
                 p.world_id = id
-                success(c, t, packet, &fields, props)?
+                success(p, c, t, packet, &fields, props)?
             }
+            enable(b, login, fields.options)?
             Ok(Step.Success)
         }
         3 => {
@@ -161,11 +182,12 @@ fn login_step(p: &mut Player, client: Option<&mut Link>, b: &mut Link, t: &mut t
             if let Some(c) = client {
                 if !p.negotiated {
                     link.queue(c, packet)?
-                    c.threshold = value
+                    if t.client >= OPTIONS { p.threshold = value } else { c.threshold = value }
                     p.negotiated = true
                 }
             }
-            b.threshold = value
+            login.threshold = value
+            if t.backend < OPTIONS { b.threshold = value }
             Ok(Step.More)
         }
         4 => {
@@ -188,6 +210,12 @@ fn login_step(p: &mut Player, client: Option<&mut Link>, b: &mut Link, t: &mut t
             wire.put_string(&mut reply, &packet[a..d])
             reply.push(0)
             link.queue(b, &reply)?
+            Ok(Step.More)
+        }
+        6 => {
+            if t.backend < OPTIONS || packet.len() != 2 { return Err(Fault.Invalid) }
+            enable(b, login, packet[1])?
+            link.queue(b, &[5])?
             Ok(Step.More)
         }
         _ => Err(Fault.Invalid),
@@ -221,7 +249,7 @@ async fn login(p: &mut Player, client: Option<&mut Link>, b: &mut Link, t: &mut 
     body: &mut mem.Buffer<u8>, interruption: &mut Failure) -> Result<(), Failure> {
     if begin_login(p, b, t, players.properties(p.slot), client.is_some()).is_err() { return Err(Failure.Retry) }
     if (await link.flush(b)).is_err() { return Err(Failure.NextMember) }
-    var l = Login { ids: [], forwarded: false, compressed: false, cookie: [] }
+    var l = Login { ids: [], forwarded: false, compressed: false, threshold: -1, cookie: [] }
     loop {
         if let Err(fault) = await link.next(b, body) {
             if let Fault.Invalid = fault {

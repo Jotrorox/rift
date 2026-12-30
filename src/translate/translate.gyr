@@ -129,6 +129,14 @@ fn edit(t: &mut State, packet: &mut [u8], clientbound: bool, phase: u8, out: &mu
     if lo >= 766 && hi <= 769 { return trials(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
     if lo == 769 && hi == 770 { return spring(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
     if clocks_pair(source, to) { return clocks(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
+    if frost_pair(source, to) { return frost(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
+    if source >= 778 {
+        if clientbound || phase == CONFIG {
+            out.extend(packet)
+            return Ok(())
+        }
+        return frost_rules(source, id, packet, body, to, out)
+    }
     if family(source) == 775 { return sulfur(t, source, to, clientbound, phase, id, packet, body, out, cuts) }
     if (source < 773) != (to < 773) {
         return copper(t, source, to, clientbound, phase, id, packet, body, out, cuts)

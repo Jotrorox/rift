@@ -35,7 +35,7 @@ fn inventory_reset(source: i32, id: i32, down: bool) -> bool {
             766 | 767 => 15,
             768 | 769 | 770 => 17,
             771 | 772 | 773 | 774 => 18,
-            775 | 776 | 777 => 19,
+            775 | 776 | 777 | 778 | 779 => 19,
             _ => 10,
         }
         return id == close
@@ -54,7 +54,8 @@ fn inventory_reset(source: i32, id: i32, down: bool) -> bool {
     if source <= 772 { return id == 17 || id == 52 || id == 43 || id == 75 }
     if source <= 774 { return id == 17 || id == 57 || id == 48 || id == 80 }
     if source <= 776 { return id == 17 || id == 59 || id == 49 || id == 82 }
-    id == 17 || id == 60 || id == 50 || id == 84
+    if source == 777 { return id == 17 || id == 60 || id == 50 || id == 84 }
+    id == 18 || id == 61 || id == 51 || id == 85
 }
 
 fn release_standins(t: &mut State) {

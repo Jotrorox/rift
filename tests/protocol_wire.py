@@ -16,7 +16,7 @@ import tempfile
 import time
 import uuid
 
-from minecraft import Client, PROTOCOLS, ROOT, login_start, process, string, varint, wait_ready
+from minecraft import Client, PROTOCOLS, ROOT, connection_options, login_start, process, string, varint, wait_ready
 
 PLAYER_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 PAYLOAD = random.Random(2026).randbytes(40000) + b"Minecraft compression" * 4000
@@ -46,6 +46,7 @@ def backend_session(listener, protocol, threshold):
         success = identity + string("Interop") + (b"\0" if protocol >= 759 else b"")
         if protocol >= 776:
             success += uuid.UUID(int=2).bytes  # Backend session UUID, added in 26.2.
+        success += connection_options(protocol, peer.threshold)
         if protocol in (766, 767):
             success += b"\0"  # Strict error handling, only present in these versions.
         peer.send(2, success)

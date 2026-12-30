@@ -37,6 +37,7 @@ pub struct LoginProfile {
     pub name: [u8; ..16],
     pub properties: usize,
     pub suffix: usize,
+    pub options: u8,
 }
 
 // Validate every field, including optional properties, before forwarding
@@ -53,7 +54,7 @@ pub fn login_profile(protocol: i32, packet: &[u8], name: &[u8]) -> Option<LoginP
     }
     let (a, b) = string(packet, &mut r, 16)
     if r.bad || a == b || !utf8.valid(&packet[a..b]) || (name.len() != 0 && !equal(&packet[a..b], name)) { return None }
-    var result = LoginProfile { id: id, name: [], properties: r.at, suffix: r.at }
+    var result = LoginProfile { id: id, name: [], properties: r.at, suffix: r.at, options: 0 }
     result.name.extend(&packet[a..b])
     if protocol >= 759 {
         let count = varint(packet, &mut r)
@@ -66,6 +67,7 @@ pub fn login_profile(protocol: i32, packet: &[u8], name: &[u8]) -> Option<LoginP
         result.suffix = r.at
         if (protocol == 766 || protocol == 767) && u8_(packet, &mut r) > 1 { return None }
         if protocol >= 776 { let _ = take(packet, &mut r, 16) }
+        if protocol >= 778 { result.options = u8_(packet, &mut r) }
     }
     if r.bad || left(packet, &r) != 0 { None } else { Some(result) }
 }

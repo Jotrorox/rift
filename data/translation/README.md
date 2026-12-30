@@ -85,6 +85,16 @@ finish, preserving custom server entries. The
 [tests](../../src/translate/clocks/tests/translate_poplar.gyr) cover registry
 ordering, dynamic biome tags, movement paths and the 16-bit block palette.
 
+[frost.nbt](frost.nbt) holds the 26.4 defaults from the vanilla server's
+own data. Its named root contains the complete block sound set and dispense
+behavior registries, the ice cave biome, the cold sulfur cube archetype,
+the Flurry jukebox song and the honeycomb block transformer. The
+[26.4 converter](../../src/translate/frost_registry.gyr) appends whatever a
+server leaves out, and the [ID tables](../../src/translate/frost_ids.gyr)
+and [tags](../../src/translate/frost_tags.gyr) come from the reports of the
+same release. The [tests](../../src/translate/clocks/tests/translate_frost.gyr)
+cover registries, items, movement, explosions, commands and settings.
+
 ## Spring to Life registries
 
 [spring.nbt](spring.nbt) contains the eight registries added in 1.21.5,

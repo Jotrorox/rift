@@ -9,7 +9,7 @@ use wire
 fn strict(v: i32) -> bool { v == 766 || v == 767 }
 
 pub fn write_profile(source: i32, to: i32, src: &[u8], fields: &wire.LoginProfile,
-    online: bool, props: &[u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    online: bool, props: &[u8], out: &mut [u8; >..], options: u8 = 0) -> Result<(), Fault> {
     out.push(2)
     if to < 735 { wire.put_string(out, &auth.dashed(&fields.id)) } else { out.extend(&fields.id) }
     wire.put_string(out, &fields.name)
@@ -24,13 +24,15 @@ pub fn write_profile(source: i32, to: i32, src: &[u8], fields: &wire.LoginProfil
     if strict(to) {
         out.push(if strict(source) { src[fields.suffix] } else if source > 767 { 1 } else { 0 })
     } else if to >= 776 {
-        if source >= 776 { out.extend(&src[fields.suffix..src.len()]) } else {
+        if source >= 776 { out.extend(&src[fields.suffix..fields.suffix + 16]) } else {
             var id: [u8; 16] = [0; 16]
             if sys.try_random(&mut id).is_err() { return Err(Fault.Invalid) }
             id[6] = (id[6] & 15) | 64
             id[8] = (id[8] & 63) | 128
             out.extend(&id)
         }
+        // What the client switches on once it has acknowledged this.
+        if to >= 778 { out.push(options) }
     }
     Ok(())
 }
@@ -38,7 +40,7 @@ pub fn write_profile(source: i32, to: i32, src: &[u8], fields: &wire.LoginProfil
 fn login_packet(client: i32, backend: i32, down: bool, packet: &[u8], out: &mut [u8; >..]) -> Result<(), Fault> {
     if down && packet.len() > 0 && packet[0] == 2 {
         let fields = match wire.login_profile(backend, packet, "") { Some(p) => p, None => return Err(Fault.Invalid) }
-        return write_profile(backend, client, packet, &fields, false, "", out)
+        return write_profile(backend, client, packet, &fields, false, "", out, fields.options)
     }
     out.extend(packet)
     Ok(())

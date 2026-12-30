@@ -364,12 +364,13 @@ python3 tests/permissions_backends.py --binary ./rift --java --sdk sdk/backend/t
   --pumpkin adapters/pumpkin/target/debug/examples/probe
 ```
 
-To test the shaded plugin against Paper 26.3, use a JDK 25 or newer and
+To test the shaded plugin against Paper 26.3 or 26.4.1, use a JDK 25 or newer and
 an existing Paper runtime containing `server.jar`, `libraries/`, `versions/`,
 `cache/` and an accepted `eula.txt`. The test copies those files to a
 temporary directory, starts a loopback world and uses a separate Bukkit
 plugin to check forwarded identities, contexts and live permission edits.
-It leaves the source server and its worlds unchanged.
+It leaves the source server and its worlds unchanged. Add `--protocol 779`
+for 26.4.1.
 
 ```sh
 python3 tests/permissions_paper.py --binary ./rift \

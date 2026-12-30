@@ -76,7 +76,7 @@ Use one of `server_jar = "assets/server.jar"` for a file or `software = { ... }`
 | `fabric` | Launcher for the Minecraft release with stable loader and installer versions | HTTPS and an optional SHA-256 pin |
 | `url` | Exact `url` field | Required SHA-256 pin |
 
-Catalogs default to `version = "latest"`. That follows the provider's release schedule and can download a version newer than Rift supports. For a live network, set an explicit [supported release](translation.md#choosing-a-backend-version) such as `version = "26.3"` in both the template's `software` table and the corresponding backend or service group. The download setting alone does not configure protocol translation.
+Catalogs default to `version = "latest"`. That follows the provider's release schedule and can download a version newer than Rift supports. For a live network, set an explicit [supported release](translation.md#choosing-a-backend-version) such as `version = "26.4.1"` in both the template's `software` table and the corresponding backend or service group. The download setting alone does not configure protocol translation.
 
 In **Definitions → Templates**, choose a provider to see release suggestions. You can also type a release if the catalog is unavailable. Save a custom mirror before requesting suggestions from it.
 

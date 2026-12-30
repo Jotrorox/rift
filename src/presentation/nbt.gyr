@@ -188,7 +188,7 @@ fn skip_payload(data: &[u8], r: &mut wire.Reader, tag: u8, depth: usize) {
     }
 }
 
-fn skip_tag(data: &[u8], r: &mut wire.Reader) {
+pub fn skip_tag(data: &[u8], r: &mut wire.Reader) {
     let tag = wire.u8_(data, r)
     skip_payload(data, r, tag, 0)
 }

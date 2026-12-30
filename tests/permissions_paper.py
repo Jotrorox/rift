@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise RiftPerms on a disposable copy of a configured Paper 26.3 runtime.
+"""Exercise RiftPerms on a disposable copy of a configured Paper runtime.
 
 Supply an existing Paper installation with a populated libraries directory,
 cache, versions and its own accepted eula.txt. Nothing in that tree is changed.
@@ -120,7 +120,7 @@ def check_player(node):
         for line, choice in [("/rp c", "check"), ("/rp check Bu", "Builder"),
                              ("/rp check Builder rift.chat.c", "rift.chat.color")]:
             player.send(settings_id(PROTOCOL) + 1, varint(63) + string(line))
-            _, payload = player.until("packet", 15)
+            _, payload = player.until("packet", 16 if PROTOCOL >= 778 else 15)
             data = io.BytesIO(payload)
             assert read_varint(data) == 63
             assert read_varint(data) == line.rfind(" ") + 1
@@ -175,4 +175,7 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--server-dir", type=Path, required=True)
     parser.add_argument("--plugin", type=Path, required=True)
-    run(parser.parse_args())
+    parser.add_argument("--protocol", type=int, default=PROTOCOL, help="the server's own protocol, 777 for 26.3 or 779 for 26.4.1")
+    options = parser.parse_args()
+    PROTOCOL = options.protocol
+    run(options)

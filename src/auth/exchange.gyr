@@ -1,0 +1,186 @@
+// The login encryption of 26.4 and newer. An X25519 exchange replaces the
+// secret that clients used to encrypt with the server's RSA key. The keys
+// also depend on the salt, both names and the protocol number, and every
+// login has a key pair of its own.
+use crypto.hkdf
+use exec.full.with_timeout
+use link
+use link.Link
+use mem
+use os.sys
+use policy
+use str
+use tls
+use wire
+
+const EXCHANGE: i32 = 778
+const SERVER: &[u8] = "server"
+// SubjectPublicKeyInfo of an X25519 key, up to the 32 bytes of the key.
+const SPKI: [u8; 12] = [48, 42, 48, 5, 6, 3, 43, 101, 110, 3, 33, 0]
+// Minecraft's own salt, which follows the one of this login.
+const SALT: [u8; 24] = [
+    0x2c, 0x57, 0xd3, 0x11, 0xd9, 0xda, 0xf2, 0x87, 0x73, 0x38, 0x2f, 0x89, 0x2c, 0x0a, 0x48, 0xfc,
+    0x5e, 0x4a, 0xc3, 0x55, 0x53, 0x3c, 0x9a, 0x90,
+]
+
+pub struct Exchange {
+    pub outgoing: [u8; 16],
+    pub outgoing_iv: [u8; 16],
+    pub incoming: [u8; 16],
+    pub incoming_iv: [u8; 16],
+    pub hash: [u8; ..41],
+    pub proof: [u8; 32],
+}
+
+fn encoded(key: &[u8; 32]) -> [u8; ..44] {
+    var out: [u8; ..44] = []
+    out.extend(&SPKI)
+    out.extend(key)
+    out
+}
+
+fn decoded(der: &[u8]) -> Option<[u8; 32]> {
+    if der.len() != 44 || !str.eq(&der[0..12], &SPKI) { return None }
+    var key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = der[12 + i] }
+    Some(key)
+}
+
+fn labelled(what: &[u8], name: &[u8], protocol: i32) -> [u8; ..80] {
+    var info: [u8; ..80] = []
+    info.extend(what)
+    info.extend(";a=")
+    info.extend(SERVER)
+    info.extend(";b=")
+    info.extend(name)
+    if protocol != 0 {
+        info.extend(";protocol=")
+        var place: i32 = 1000000000
+        while place > protocol { place /= 10 }
+        while place > 0 {
+            info.push(b'0' + (protocol / place % 10) as u8)
+            place /= 10
+        }
+    }
+    info
+}
+
+// Java's Random, which both sides seed with a hash of the proof.
+fn random_bytes(seed: &mut u64) -> [u8; 16] {
+    var out: [u8; 16] = [0; 16]
+    for i in 0..4 {
+        seed = (seed *% 0x5deece66d +% 11) & 0xffffffffffff
+        let word = (seed >> 16) as u32
+        for j in 0..4 { out[i * 4 + j] = (word >> (8 * j) as u32) as u8 }
+    }
+    out
+}
+
+fn random_seed(proof: &[u8; 32]) -> u64 {
+    var hash: u32 = 1
+    for b in proof { hash = hash *% 31 +% (b as i8 as i32 as u32) }
+    ((hash as i32 as i64 as u64) ^ 0x5deece66d) & 0xffffffffffff
+}
+
+const DIGITS: &[u8] = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
+
+// The first 25 bytes make exactly 40 digits of five bits.
+fn base32(digest: &[u8; 32]) -> [u8; ..41] {
+    var out: [u8; ..41] = []
+    for i in 0..40 {
+        let at = i * 5
+        let pair = ((digest[at / 8] as u32) << 8) | digest[at / 8 + 1] as u32
+        out.push(DIGITS[((pair >> (11 - at % 8) as u32) & 31) as usize])
+    }
+    out
+}
+
+fn derive(protocol: i32, salt: &[u8; 8], name: &[u8], joint: &[u8; 32], server: &[u8; 32], client: &[u8; 32]) -> Exchange {
+    var salts: [u8; ..32] = []
+    salts.extend(salt)
+    salts.extend(&SALT)
+    let base = hkdf.hkdf_extract(&salts, joint)
+    var x = Exchange { outgoing: [0; 16], outgoing_iv: [0; 16], incoming: [0; 16], incoming_iv: [0; 16], hash: [], proof: [0; 32] }
+    var signing: [u8; 32] = [0; 32]
+    var proving: [u8; 32] = [0; 32]
+    let _ = hkdf.hkdf_expand(&base, &labelled("a_to_b", name, protocol), &mut x.outgoing)
+    let _ = hkdf.hkdf_expand(&base, &labelled("b_to_a", name, protocol), &mut x.incoming)
+    let _ = hkdf.hkdf_expand(&base, &labelled("authenticate", name, 0), &mut signing)
+    let _ = hkdf.hkdf_expand(&base, &labelled("verify", name, 0), &mut proving)
+    let a = encoded(server)
+    let b = encoded(client)
+
+    var signed = hkdf.hmac_new(&signing)
+    hkdf.hmac_update(&mut signed, &a)
+    hkdf.hmac_update(&mut signed, "+")
+    hkdf.hmac_update(&mut signed, &b)
+    x.hash = base32(&hkdf.hmac_finish(&mut signed))
+
+    var proof = hkdf.hmac_new(&proving)
+    let version = protocol as u32
+    hkdf.hmac_update(&mut proof, &[(version >> 24) as u8, (version >> 16) as u8, (version >> 8) as u8, version as u8, b'+'])
+    hkdf.hmac_update(&mut proof, salt)
+    hkdf.hmac_update(&mut proof, &[b'+', 1, b'+'])     // the session server is asked
+    hkdf.hmac_update(&mut proof, SERVER)
+    hkdf.hmac_update(&mut proof, "+")
+    hkdf.hmac_update(&mut proof, &a)
+    hkdf.hmac_update(&mut proof, "+")
+    hkdf.hmac_update(&mut proof, name)
+    hkdf.hmac_update(&mut proof, "+")
+    hkdf.hmac_update(&mut proof, &b)
+    x.proof = hkdf.hmac_finish(&mut proof)
+
+    var seed = random_seed(&x.proof)
+    x.outgoing_iv = random_bytes(&mut seed)
+    x.incoming_iv = random_bytes(&mut seed)
+    x
+}
+
+// The client's key and its proof that both sides derived the same keys.
+// None for a malformed key, a low-order point or a proof that differs.
+pub fn agree(protocol: i32, salt: &[u8; 8], name: &[u8], secret: &[u8; 32], packet: &[u8]) -> Option<Exchange> {
+    var r = wire.reader()
+    if wire.varint(packet, &mut r) != 1 { return None }
+    let (a, b) = wire.string(packet, &mut r, 512)
+    let (c, d) = wire.take(packet, &mut r, 32)
+    if r.bad || r.at != packet.len() { return None }
+    let client = match decoded(&packet[a..b]) { Some(key) => key, None => return None }
+    let joint = tls.x25519(secret, &client)
+    if tls.x25519_is_zero(&joint) { return None }
+    let x = derive(protocol, salt, name, &joint, &tls.x25519_base(secret), &client)
+    if hkdf.ct_eq(&x.proof, &packet[c..d]) { Some(x) } else { None }
+}
+
+// The connection stays plain until the client has confirmed that it will
+// switch. A refusal by the session server can therefore still be read.
+async fn verify_exchange(protocol: i32, c: &mut Link, body: &mut mem.Buffer<u8>, props: &mut mem.Buffer<u8>, name: &[u8; ..16], uuid: &mut [u8; 16]) -> Option<[u8; ..200]> {
+    var secret: [u8; 32] = [0; 32]
+    var salt: [u8; 8] = [0; 8]
+    if sys.try_random(&mut secret).is_err() || sys.try_random(&mut salt).is_err() { return says(FAILED) }
+    var hello: [u8; ..128] = [1]
+    hello.extend(&salt)
+    hello.push(SERVER.len() as u8)
+    hello.extend(SERVER)
+    hello.push(44)
+    hello.extend(&encoded(&tls.x25519_base(&secret)))
+    hello.push(1)      // and do ask the session server
+    if (await link.send(c, &hello)).is_err() { return says(FAILED) }
+    let ms = policy.CURRENT.auth_ms as u64
+    match await with_timeout(ms.ms(), link.next(c, body, 128)) {
+        Ok(Ok(_)) => {}
+        _ => return says(FAILED),
+    }
+    let keys = match agree(protocol, &salt, name, &secret, mem.values(body)) {
+        Some(x) => x,
+        None => return says(FAILED),
+    }
+    if let Some(why) = await ask(name, &keys.hash, uuid, props) { return Some(why) }
+    if (await link.send(c, &[6, 1])).is_err() { return says(FAILED) }
+    match await with_timeout(ms.ms(), link.next(c, body, 8)) {
+        Ok(Ok(_)) => {}
+        _ => return says(FAILED),
+    }
+    if !str.eq(mem.values(body), &[5]) || link.buffered(c) > 0 { return says(FAILED) }
+    link.encrypt_pair(c, &keys.outgoing, &keys.outgoing_iv, &keys.incoming, &keys.incoming_iv)
+    None
+}

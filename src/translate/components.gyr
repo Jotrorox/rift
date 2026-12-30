@@ -7,6 +7,7 @@ fn component_id(r: &mut Reader) -> i32 {
     let pos = r.at
     let id = vint(r)
     if clocks_pair(r.source, r.target) { return clocks_component(r, pos, id) }
+    if frost_pair(r.source, r.target) { return frost_component(r, pos, id) }
     if r.source >= 775 { return sulfur_component(r, pos, id) }
     if id < 0 || id >= (if r.source == 774 { 104 } else { 96 }) {
         r.bad = true
@@ -84,7 +85,7 @@ fn component_keys(r: &mut Reader, hashed: bool) {
         if hashed { skip(r, 4) }
         if r.bad { return }
         if kind < 0 { replace(r, p, &[]) } else { kept += 1 }
-        if kind == 140 && r.target == 777 && !r.suppress {
+        if kind == 140 && poplar_up(r) && !r.suppress {
             flush_to(r, r.at)
             r.out.push(41)
             r.out.extend(&r.bytes[payload..r.at])
@@ -133,7 +134,7 @@ fn components(r: &mut Reader, patch: bool, untrusted: bool, depth: usize, captur
             } else if kind == -160 { let _ = vint(r) } else if kind == -161 {
                 let _ = flag(r)
                 let _ = string(r)
-            } else if kind == -162 { holder_set(r, Registry.Plain) } else if kind <= -300 { poplar_omitted(r, -300 - kind) } else if kind == -60 {
+            } else if kind == -162 { holder_set(r, Registry.Plain) } else if kind == -200 { nbt(r) } else if kind <= -300 { poplar_omitted(r, -300 - kind) } else if kind == -60 {
                 let _ = vint(r)
                 nbt(r)
             } else { weapon_component(r, -kind) }
@@ -153,7 +154,7 @@ fn components(r: &mut Reader, patch: bool, untrusted: bool, depth: usize, captur
                 r.end = end
             } else { component(r, kind, depth + 1) }
             adds += 1
-            if !r.bad && !r.suppress && r.target == 777 && kind == 140 {
+            if !r.bad && !r.suppress && poplar_up(r) && kind == 140 {
                 flush_to(r, r.at)
                 r.out.push(41)
                 r.out.extend(&r.bytes[payload..r.at])
@@ -174,7 +175,7 @@ fn components(r: &mut Reader, patch: bool, untrusted: bool, depth: usize, captur
         if depth == 0 { standin_component(r, kind, false) }
         if r.bad { return }
         if kind < 0 { replace(r, p, &[]) } else { dels += 1 }
-        if !r.suppress && r.target == 777 && kind == 140 {
+        if !r.suppress && poplar_up(r) && kind == 140 {
             flush_to(r, r.at)
             r.out.push(41)
             dels += 1
@@ -233,7 +234,12 @@ fn holder_set(r: &mut Reader, kind: Registry) {
 
 fn trim_material(r: &mut Reader) {
     if vint(r) != 0 { return }
-    if r.source == 777 || r.target == 777 { return poplar_trim(r) }
+    if poplar_up(r) || poplar_down(r) { return poplar_trim(r) }
+    if r.source >= 777 {
+        let _ = string(r)
+        nbt(r)
+        return
+    }
     let _ = string(r)
     for _i in 0..count(r) {
         let _ = string(r)
@@ -292,10 +298,10 @@ fn consume_effect(r: &mut Reader) {
         3 => {
             skip(r, 4)
             let start = r.at
-            if r.source == 777 {
+            if r.source >= 777 {
                 let _ = flag(r)
-                replace(r, start, &[])
-            } else if r.target == 777 { replace(r, start, &[0]) }
+                if poplar_down(r) { replace(r, start, &[]) }
+            } else if poplar_up(r) { replace(r, start, &[0]) }
         }
         4 => sound_event(r),
         _ => { r.bad = true }
@@ -353,11 +359,13 @@ fn component(r: &mut Reader, kind: i32, depth: usize) {
         return
     }
     let clocks = clocks_pair(r.source, r.target)
+    let frost = frost_pair(r.source, r.target)
     if clocks && clocks_either(kind) {
         if clocks_holder(r, kind) { return }
         if kind == 86 || kind == 108 || kind == 199 { let _ = vint(r); return }
     }
     if kind == 278 { return stack_template(r, depth) }
+    if kind >= 400 { return frost_kept(r, kind - 400) }
     if kind >= 100 {
         sulfur_value(r, kind - 100)
         return
@@ -411,6 +419,7 @@ fn component(r: &mut Reader, kind: i32, depth: usize) {
             skip(r, count(r) * 4)
         }
         15 => {
+            if frost { frost_lines(r) }
             let _ = flag(r)
             component_keys(r, false)
         }
@@ -425,7 +434,7 @@ fn component(r: &mut Reader, kind: i32, depth: usize) {
                 let pos = r.at
                 let animation = vint(r)
                 if r.source == 774 && r.target < 774 && animation == 11 { replace_id(r, pos, 5) }
-                sound_event(r)
+                if frost { frost_sound(r) } else { sound_event(r) }
                 let _ = flag(r)
             }
             for _i in 0..count(r) {
@@ -455,7 +464,7 @@ fn component(r: &mut Reader, kind: i32, depth: usize) {
         }
         28 => { // equippable
             let _ = vint(r)
-            sound_event(r)
+            if frost { frost_sound(r) } else { sound_event(r) }
             if flag(r) { let _ = string(r) }
             if flag(r) { let _ = string(r) }
             if flag(r) { holder_set(r, Registry.Entity) }
@@ -476,7 +485,7 @@ fn component(r: &mut Reader, kind: i32, depth: usize) {
                 replace(r, p, &[])
             } else {
                 let _ = flag(r)
-                sound_event(r)
+                if frost { frost_sound(r) } else { sound_event(r) }
             }
         }
         29 => holder_set(r, Registry.Item),
@@ -505,7 +514,7 @@ fn component(r: &mut Reader, kind: i32, depth: usize) {
             }
         }
         42 => {
-            if flag(r) { let _ = vint(r) }
+            if flag(r) { if frost { frost_potion(r) } else { let _ = vint(r) } }
             if flag(r) { skip(r, 4) }
             for _i in 0..count(r) {
                 mob_effect(r)
@@ -541,10 +550,10 @@ fn component(r: &mut Reader, kind: i32, depth: usize) {
                 if kind == 52 {
                     skip(r, 8)
                     let start = r.at
-                    if r.source == 777 {
+                    if r.source >= 777 {
                         let _ = vint(r)
-                        replace(r, start, &[])
-                    } else if r.target == 777 { replace(r, start, &[0]) }
+                        if poplar_down(r) { replace(r, start, &[]) }
+                    } else if poplar_up(r) { replace(r, start, &[0]) }
                     nbt(r)
                 } else {
                     nbt(r)
@@ -580,7 +589,11 @@ fn component(r: &mut Reader, kind: i32, depth: usize) {
             }
         }
         65 => {
-            if r.source == 777 || r.target == 777 { return poplar_pot(r, depth) }
+            if poplar_up(r) || poplar_down(r) { return poplar_pot(r, depth) }
+            if r.source >= 777 {
+                for _i in 0..4 { if flag(r) { stack_template(r, depth) } }
+                return
+            }
             for _i in 0..count(r, 4) { item_id(r) }
         }
         67 => {

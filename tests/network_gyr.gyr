@@ -145,6 +145,35 @@ fn unknown_parsers_and_malformed_nodes_preserve_the_original_tree() {
 }
 
 #[test]
+fn argument_types_sorted_by_name_keep_their_properties() {
+    enable_network_commands()
+    // A bounded time, a pattern with a template and a list of suggestions.
+    let nodes: [u8; 35] = [
+        2, 0, 1, 116, 58, 3, 0, 0, 0, 1, 0, 0, 0, 9,
+        2, 0, 1, 112, 41, 1, 97, 1, 10, 0,
+        18, 0, 1, 119, 62, 4, 2, 1, 97, 1, 98,
+    ]
+    for v in [778 as i32, 779] {
+        var packet: [u8; >..] = [17, 4, 0, 3, 1, 2, 3]
+        packet.extend(&nodes)
+        packet.push(0)
+        var out: [u8; >..] = []
+        assert(network.command_tree(v, &packet, &mut out))
+        assert(str.contains(&out, &nodes))
+        // The proxy's own arguments are greedy strings that it completes.
+        assert(str.contains(&out, &[22, 0, 4, 110, 97, 109, 101, 20, 0]))
+        for i in 0..packet.len() {
+            var partial: [u8; >..] = []
+            assert(!network.command_tree(v, &packet[0..i], &mut partial) && partial.len() == 0)
+        }
+    }
+    var out: [u8; >..] = []
+    assert(!network.command_tree(778, &[17, 2, 0, 1, 1, 2, 0, 1, 65, 63, 0], &mut out))
+    assert(!network.command_tree(778, &[17, 2, 0, 1, 1, 18, 0, 1, 65, 62, 5, 0], &mut out))
+    assert(out.len() == 0)
+}
+
+#[test]
 fn restricted_redirects_only_shadow_matching_root_children() {
     enable_network_commands()
     var tree: [u8; >..] = []
@@ -277,7 +306,7 @@ fn registry_lengths_and_nesting_are_bounded() {
 
 #[test]
 fn both_reserved_channels_are_filtered_in_configuration_and_play() {
-    let protocols: [i32; 4] = [47, 764, 765, 777]
+    let protocols: [i32; 5] = [47, 764, 765, 777, 779]
     let aliases: [&[u8]; 2] = ["BungeeCord", "bungeecord:main"]
     for protocol in protocols {
         let id: u8 = if protocol == 47 { 23 } else if protocol == 764 { 15 } else if protocol == 765 { 16 } else { 22 }
@@ -291,7 +320,7 @@ fn both_reserved_channels_are_filtered_in_configuration_and_play() {
                 _ => assert(false),
             }
             if protocol >= 764 {
-                packet[0] = if protocol == 777 { 2 } else { 1 }
+                packet[0] = if protocol >= 777 { 2 } else { 1 }
                 match network.inspect(protocol, &packet, true) {
                     network.Incoming.Drop => {}
                     _ => assert(false),
@@ -410,10 +439,11 @@ fn modified_utf8_surrogates_are_round_tripped_and_malformed_requests_ignored() {
 fn spawn_info(packet: &mut [u8; >..], protocol: i32, mode: u8, world: &[u8]) {
     if protocol < 766 { wire.put_string(packet, "minecraft:overworld") } else { packet.push(2) }
     wire.put_string(packet, world)
-    for _i in 0..8 { packet.push(0) }
+    if protocol < 778 { for _i in 0..8 { packet.push(0) } }
     packet.push(mode)
-    if protocol == 777 { wire.put_varint(packet, -1) } else { packet.push(255) }
-    packet.extend(&[0, 0, 1]) // debug, flat, has death location
+    if protocol >= 777 { wire.put_varint(packet, -1) } else { packet.push(255) }
+    if protocol < 778 { packet.push(0) } // debug
+    packet.extend(&[0, 1]) // flat, has death location
     wire.put_string(packet, "minecraft:the_end")
     for _i in 0..8 { packet.push(0) }
     packet.push(0) // portal cooldown
@@ -422,10 +452,10 @@ fn spawn_info(packet: &mut [u8; >..], protocol: i32, mode: u8, world: &[u8]) {
 
 #[test]
 fn modern_world_keys_modes_and_game_events_are_versioned() {
-    let joins: [u8; 14] = [41, 41, 43, 43, 44, 44, 43, 43, 43, 48, 48, 49, 49, 50]
-    let respawns: [u8; 14] = [67, 69, 71, 71, 76, 76, 75, 75, 75, 80, 80, 82, 82, 84]
-    let events: [u8; 14] = [32, 32, 34, 34, 35, 35, 34, 34, 34, 38, 38, 38, 38, 39]
-    let starts: [u8; 14] = [101, 103, 105, 105, 112, 112, 111, 111, 111, 116, 116, 118, 118, 120]
+    let joins: [u8; 16] = [41, 41, 43, 43, 44, 44, 43, 43, 43, 48, 48, 49, 49, 50, 51, 51]
+    let respawns: [u8; 16] = [67, 69, 71, 71, 76, 76, 75, 75, 75, 80, 80, 82, 82, 84, 85, 85]
+    let events: [u8; 16] = [32, 32, 34, 34, 35, 35, 34, 34, 34, 38, 38, 38, 38, 39, 40, 40]
+    let starts: [u8; 16] = [101, 103, 105, 105, 112, 112, 111, 111, 111, 116, 116, 118, 118, 120, 121, 121]
     for i, join in joins {
         let v = 764 + i as i32
         var out: [u8; >..] = []
@@ -635,8 +665,8 @@ fn signed_chat_envelopes_keep_an_independent_acknowledgement() {
 
 #[test]
 fn transfer_packet_ids_and_varint_port_follow_the_client_phase() {
-    let ids: [i32; 12] = [115, 115, 122, 122, 122, 122, 122, 127, 127, 129, 129, 132]
-    for v in 765..778 {
+    let ids: [i32; 14] = [115, 115, 122, 122, 122, 122, 122, 127, 127, 129, 129, 132, 133, 133]
+    for v in 765..780 {
         for play in [false, true] {
             var packet: [u8; >..] = []
             if v == 765 {
@@ -646,11 +676,12 @@ fn transfer_packet_ids_and_varint_port_follow_the_client_phase() {
             }
             assert(network.transfer_packet(v as i32, play, "other.test", 25565, &mut packet))
             var r = wire.reader()
-            let id: i32 = if play { ids[v as usize - 766] } else if v == 777 { 12 } else { 11 }
+            let id: i32 = if play { ids[v as usize - 766] } else if v >= 777 { 12 } else { 11 }
             assert(wire.varint(&packet, &mut r) == id)
             let (a, b) = wire.string(&packet, &mut r, 255)
             assert(equal(&packet[a..b], "other.test"))
             assert(wire.varint(&packet, &mut r) == 25565)
+            if v >= 778 { assert(wire.varint(&packet, &mut r) == 0) } // options for the next server
             assert(!r.bad && r.at == packet.len())
         }
     }

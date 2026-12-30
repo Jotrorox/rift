@@ -14,8 +14,8 @@ import tempfile
 import time
 import uuid
 
-from minecraft import (Client, PROTOCOLS, ROOT, client_settings, process,
-                       read_varint, string, unused_port, varint, wait_ready)
+from minecraft import (Client, PROTOCOLS, ROOT, client_settings, connection_options,
+                       process, read_varint, string, unused_port, varint, wait_ready)
 from network_wire import Backend, NetworkClient, identity, read_string
 
 OVERWORLD = string("minecraft:overworld")
@@ -87,8 +87,8 @@ def nether_codec(protocol):
 def world(protocol, entity, source=None, *, modern_mode=1):
     """Return a destination Join Game and its exact expected Respawn."""
     source = source or protocol
-    # 1.14 has no hashed seed. A 1.15 client requires an eight-byte field.
-    seed = bytes(8) if source < 573 <= protocol else SEED
+    # Neither 1.14 nor 26.4 sends the hashed seed that clients in between need.
+    seed = bytes(8) if source < 573 <= protocol or source >= 778 else SEED
     join = struct.pack(">i", entity)
     if protocol < 735:
         # Hardcore + creative, difficulty where applicable, player limit.
@@ -116,8 +116,11 @@ def world(protocol, entity, source=None, *, modern_mode=1):
         join += spawn + b"\x14\2" + (b"\2" if protocol >= 757 else b"") + b"\0\1\0\1" + suffix
         return join, spawn + modes + b"\0\1\0" + suffix
     join += b"\0\1" + OVERWORLD + bytes([20, 2, 2, 0, 1, 0])
-    join += (OVERWORLD if protocol < 766 else b"\0") + OVERWORLD + seed
-    join += bytes([modern_mode, 0 if protocol == 777 else 255, 0, 1, 0, 0])
+    join += (OVERWORLD if protocol < 766 else b"\0") + OVERWORLD
+    if protocol >= 778:  # neither a seed nor a debug world
+        join += bytes([modern_mode, 0, 1, 0, 0])
+    else:
+        join += seed + bytes([modern_mode, 0 if protocol == 777 else 255, 0, 1, 0, 0])
     join += b"\x3f" if protocol >= 768 else b""
     join += bytes((protocol >= 776) + (protocol >= 766))
     return join, None
@@ -154,9 +157,10 @@ def compression_probe(threshold):
 def command_tree(protocol):
     # A nonzero root, an existing conflicting "server" literal, and a
     # redirect to the original literal must survive index-preserving edits.
-    parser = string("brigadier:string") if protocol < 759 else b"\x05"
+    # Greedy text is a type of its own since 26.4, without a mode.
+    parser = string("brigadier:string") + b"\2" if protocol < 759 else b"\5\2" if protocol < 778 else b"\x14"
     return (b"\5\5\0" + string("server") + b"\x01\1\2" + string("backend")
-            + b"\x06\0" + string("value") + parser + b"\2"
+            + b"\x06\0" + string("value") + parser
             + b"\0\3\0\1\4\x09\0\0" + string("alias") + b"\3")
 
 
@@ -174,10 +178,13 @@ def check_tree(data, protocol):
             if protocol < 759:
                 assert read_string(stream) == "brigadier:string"
             else:
-                assert read_varint(stream) == 5
-            assert read_varint(stream) == 2
+                assert read_varint(stream) == (5 if protocol < 778 else 20)
+            if protocol < 778:
+                assert read_varint(stream) == 2
             if flags & 16:
-                suggest = read_string(stream)
+                # A registry of suggestions: the server's come first.
+                suggest = (read_string(stream) if protocol < 778
+                           else ("minecraft:ask_server",)[read_varint(stream)])
         nodes.append((flags, name, children, redirect, suggest))
     root = read_varint(stream)
     assert root == 3 and not stream.read(), (root, stream.tell(), len(data))
@@ -233,6 +240,7 @@ class WorldBackend(Backend):
         login += string(name) + (b"\0" if protocol >= 759 else b"")
         if protocol >= 776:
             login += uuid.UUID(int=42).bytes
+        login += connection_options(protocol, peer.threshold)
         if protocol in (766, 767):
             login += b"\0"
         peer.send(2, login)
@@ -433,7 +441,7 @@ class WorldClient(NetworkClient):
         if protocol < 761:
             return
         request = settings_id(protocol) + 1
-        response = 13 if protocol == 761 else 16 if 764 <= protocol <= 769 else 15
+        response = 13 if protocol == 761 else 16 if 764 <= protocol <= 769 or protocol >= 778 else 15
         # Another client can still be leaving the previous session when
         # we arrive. Request a unique, case-insensitive partial match.
         for text, value in (("/server su", "survival"), ("/queue l", "leave"),

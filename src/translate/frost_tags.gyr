@@ -1,0 +1,59 @@
+// Tags that only one side of the 26.4 boundary defines. A data pack that
+// already provides one of the names takes precedence.
+static FROST_TAGS_778: [Tag; 30] = [
+    Tag { registry: "minecraft:block", key: "minecraft:face_occluding_ice_blocks", entries: &[326, 738, 737] },
+    Tag { registry: "minecraft:block", key: "minecraft:ice_cave_ore_replaceables", entries: &[1126, 614] },
+    Tag { registry: "minecraft:block", key: "minecraft:ice_crevasse_replaceables", entries: &[1, 2, 4, 6, 1266, 1085, 1126, 614] },
+    Tag { registry: "minecraft:block", key: "minecraft:jukebox_containers", entries: &[245, 527, 1222, 1223, 1224, 1225, 1226, 1227, 1228, 1229] },
+    Tag { registry: "minecraft:block", key: "minecraft:large_icicle_replaceable", entries: &[1126, 1, 1266, 614] },
+    Tag { registry: "minecraft:block", key: "minecraft:melts_icicle_above", entries: &[739] },
+    Tag { registry: "minecraft:block", key: "minecraft:pathfinding/avoid_in_air", entries: &[450] },
+    Tag { registry: "minecraft:block", key: "minecraft:pathfinding/damage_cautious", entries: &[213, 1247, 1248, 1249] },
+    Tag { registry: "minecraft:block", key: "minecraft:pathfinding/damaging", entries: &[332, 961] },
+    Tag { registry: "minecraft:block", key: "minecraft:pathfinding/drop_down", entries: &[373, 371, 375, 376, 372, 369, 370, 991, 992, 377, 379, 374, 378, 584, 1198, 1199, 1200, 1201, 1202, 1203, 1204, 1205, 428, 1260] },
+    Tag { registry: "minecraft:block", key: "minecraft:pathfinding/leaves", entries: &[97, 94, 95, 101, 100, 98, 96, 106, 107, 102, 99, 103, 104, 105] },
+    Tag { registry: "minecraft:block", key: "minecraft:pathfinding/open", entries: &[0, 894, 895] },
+    Tag { registry: "minecraft:block", key: "minecraft:pathfinding/powder_snow", entries: &[1140] },
+    Tag { registry: "minecraft:block", key: "minecraft:pathfinding/rails", entries: &[267, 136, 137, 539] },
+    Tag { registry: "minecraft:block", key: "minecraft:pathfinding/sticky", entries: &[1013] },
+    Tag { registry: "minecraft:block", key: "minecraft:triggers_ambient_ice_block_sounds", entries: &[326] },
+    Tag { registry: "minecraft:block", key: "minecraft:triggers_ambient_ice_crystal_sounds", entries: &[614] },
+    Tag { registry: "minecraft:block", key: "minecraft:wall_side_shape_override", entries: &[1013] },
+    Tag { registry: "minecraft:block_sound_set", key: "minecraft:sounds_wooden", entries: &[136, 81, 119, 22, 8] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:does_not_break_brittle_ice", entries: &[57, 133] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:immune_to_freezing", entries: &[107, 126, 120, 133, 152, 121, 16, 100, 157, 20, 156, 159, 160, 155, 39, 69, 158, 57, 151, 102] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:immune_to_poison", entries: &[120, 133, 152, 121, 16, 100, 157, 20, 156, 159, 160, 155, 39, 69, 158, 57, 151, 102, 91, 129, 22] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:immune_to_regeneration", entries: &[120, 133, 152, 121, 16, 100, 157, 20, 156, 159, 160, 155, 39, 69, 158, 57, 151, 102] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:immune_to_weakness", entries: &[100] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:immune_to_wither", entries: &[151, 152] },
+    Tag { registry: "minecraft:item", key: "minecraft:frostbite_preferred_weapons", entries: &[1156] },
+    Tag { registry: "minecraft:item", key: "minecraft:jukebox_containers", entries: &[416, 875, 1665, 1666, 1667, 1668, 1669, 1670, 1671, 1672] },
+    Tag { registry: "minecraft:item", key: "minecraft:knocks_back_players_even_with_zero_damage", entries: &[1155] },
+    Tag { registry: "minecraft:item", key: "minecraft:sheep_wool_dyes", entries: &[1223, 1224, 1225, 1226, 1227, 1228, 1229, 1230, 1231, 1232, 1233, 1234, 1235, 1236, 1237, 1238] },
+    Tag { registry: "minecraft:item", key: "minecraft:sulfur_cube_archetype/cold", entries: &[808] },
+]
+static FROST_TAGS_777: [Tag; 2] = [
+    Tag { registry: "minecraft:entity_type", key: "minecraft:freeze_immune_entity_types", entries: &[131, 105, 124, 149] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:ignores_poison_and_regen", entries: &[118, 131, 150, 119, 16, 98, 155, 20, 154, 157, 158, 153, 39, 68, 156, 149, 100] },
+]
+
+// Biomes and damage types have the backend's own indices.
+static FROST_KEYS: [&[u8]; 9] = [
+    "minecraft:deep_dark",
+    "minecraft:dripstone_caves",
+    "minecraft:ice_caves",
+    "minecraft:lush_caves",
+    "minecraft:sulfur_caves",
+    "minecraft:arrow",
+    "minecraft:thrown",
+    "minecraft:trident",
+    "minecraft:wind_charge",
+]
+const FROST_BIOMES: usize = 5
+static FROST_DYNAMIC: [Tag; 5] = [
+    Tag { registry: "minecraft:damage_type", key: "minecraft:cannot_hurt_perching_ender_dragon", entries: &[5, 6, 7, 8] },
+    Tag { registry: "minecraft:damage_type", key: "minecraft:no_hurt_sound", entries: &[] },
+    Tag { registry: "minecraft:worldgen/biome", key: "minecraft:generated_in_below_zero_retrogen", entries: &[3, 0, 1, 4, 2] },
+    Tag { registry: "minecraft:worldgen/biome", key: "minecraft:is_cave", entries: &[3, 0, 1, 4, 2] },
+    Tag { registry: "minecraft:worldgen/biome", key: "minecraft:spawns_cold_variants_underground", entries: &[2] },
+]

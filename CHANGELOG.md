@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [Protocol translation](docs/translation.md) covers Minecraft 26.4 and
+  26.4.1. Their clients can join servers from 1.12 onwards, and older
+  clients can join their servers. Online logins use the new X25519 key
+  exchange.
 - [Service groups](docs/managed-servers.md) can grow inside their reserved
   port ranges without renaming existing games. Distributed groups can
   use spare ports on available hosts. Queued players keep their group seat
@@ -168,7 +172,7 @@ its owner and explicitly export it on that peer. This replaces the old
 standalone remote controller. A remote game server can still be an ordinary
 TCP backend. Keep the proxy, workers and cluster peers on the same release.
 
-The translator connects the 42 protocols from 1.12 through 26.3 in both
+The translator connects the 44 protocols from 1.12 through 26.4.1 in both
 directions. The eight older protocols still work with matching backends.
 Review the [content substitutions and limitations](docs/translation.md#what-players-get)
 before moving a live world.

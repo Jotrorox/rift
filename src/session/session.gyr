@@ -58,6 +58,7 @@ affine struct Player {
     brand: [u8; ..512],
     slot: usize,
     negotiated: bool,
+    threshold: i32,    // announced to a 26.4 client before it takes effect
     admitted: bool,
     identified: bool,
     forced: bool,    // true only in a privileged transfer preflight
@@ -105,7 +106,7 @@ async fn serve_player(sock: tcp.TcpStream, listener: usize, id: u64) {
         protocol: 0, ids: ids.NONE, phase: Phase.Status, transfer_arrival: false, listener: listener,
         host: [], port: 0, peer: [], peer_port: 0, name: [], uuid: [0; 16], world_id: [0; 16],
         key: [], key_start: 0, key_end: 0, settings: [], brand: [],
-        slot: config.NONE, negotiated: false, admitted: false, identified: false, forced: false, cause: players.Cause.Command, attempt: None, receipt: None, signed_chat: policy.CURRENT.signed_chat, playing: false, announced: false,
+        slot: config.NONE, negotiated: false, threshold: -1, admitted: false, identified: false, forced: false, cause: players.Cause.Command, attempt: None, receipt: None, signed_chat: policy.CURRENT.signed_chat, playing: false, announced: false,
         switch_reason: mem.empty<u8>(), notice: Notice.Failed, failure: [],
     }
     if let Some(ticket) = await admit_address(&mut p, &mut c) {

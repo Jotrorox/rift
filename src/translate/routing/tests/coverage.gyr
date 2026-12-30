@@ -2,10 +2,10 @@ use translate
 
 #[test]
 fn every_declared_protocol_pair_allocates_and_releases_the_expected_route() {
-    let versions: [i32; 50] = [
+    let versions: [i32; 52] = [
         47, 107, 108, 109, 110, 210, 315, 316, 335, 338, 340, 393, 401, 404, 477, 480, 485, 490, 498, 573,
         575, 578, 735, 736, 751, 753, 754, 755, 756, 757, 758, 759, 760, 761, 762, 763, 764, 765, 766,
-        767, 768, 769, 770, 771, 772, 773, 774, 775, 776, 777,
+        767, 768, 769, 770, 771, 772, 773, 774, 775, 776, 777, 778, 779,
     ]
     let stages = translate.live_stages()
     let bytes = translate.retained_bytes()
@@ -22,8 +22,8 @@ fn every_declared_protocol_pair_allocates_and_releases_the_expected_route() {
                 assert(route.backend == backend && translate.live_stages() > stages)
                 assert(translate.old_client(&route) == (client < 764 && backend >= 764))
                 assert(translate.old_backend(&route) == (client >= 764 && backend < 764))
-                if client.min(backend) == 335 && client.max(backend) == 777 {
-                    assert(translate.live_stages() == stages + 26)
+                if client.min(backend) == 335 && client.max(backend) == 779 {
+                    assert(translate.live_stages() == stages + 28)
                 }
                 translated += 1
             } else {
@@ -34,7 +34,7 @@ fn every_declared_protocol_pair_allocates_and_releases_the_expected_route() {
         route.close()
         assert(translate.live_stages() == stages && translate.retained_bytes() == bytes)
     }
-    assert(native == 50 && translated == 1722)
+    assert(native == 52 && translated == 1892)
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn relative_directions_and_release_families_use_protocol_aliases() {
     let all = translate.client_pattern("all").unwrap()
     let none = translate.client_pattern("none").unwrap()
     assert(older | newer == all && none == 0)
-    assert(translate.accepts(none, 47, 47) && !translate.accepts(all, 47, 777))
+    assert(translate.accepts(none, 47, 47) && !translate.accepts(all, 47, 779))
     assert(!translate.accepts(all, 335, 999) && !translate.accepts(none, 999, 999))
     assert(translate.accepts(older, 765, 766) && !translate.accepts(older, 766, 765))
     assert(translate.accepts(newer, 766, 765) && !translate.accepts(newer, 765, 766))

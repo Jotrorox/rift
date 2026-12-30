@@ -5,6 +5,7 @@ use config
 use permissions
 use players
 use policy
+use presentation
 use str
 use wire
 
@@ -76,6 +77,45 @@ fn properties(protocol: i32, data: &[u8], r: &mut wire.Reader) -> bool {
     !r.bad
 }
 
+// 26.4 sorts the argument types by name. Its strings are three types
+// without a mode, and more arguments carry properties.
+fn frost_properties(data: &[u8], r: &mut wire.Reader) -> bool {
+    let id = wire.varint(data, r)
+    if r.bad || id < 0 || id > 62 { return false }
+    match id {
+        11 | 15 | 24 | 29 | 58 => {
+            let flags = wire.u8_(data, r)
+            if flags > 3 { return false }
+            let width: usize = if id == 11 || id == 29 { 8 } else { 4 }
+            if flags & 1 != 0 { let _ = wire.take(data, r, width) }
+            if flags & 2 != 0 { let _ = wire.take(data, r, width) }
+        }
+        12 | 48 => { if wire.u8_(data, r) > (if id == 12 { 3 } else { 1 }) { return false } }
+        43 | 44 | 45 | 46 => { let _ = text_field(data, r, 32767) }
+        7 | 8 | 30 | 31 | 32 | 50 => { let _ = wire.varint(data, r) }
+        41 => {
+            let _ = text_field(data, r, 32767)
+            if boolean(data, r) { presentation.skip_tag(data, r) }
+        }
+        _ => {}
+    }
+    !r.bad
+}
+
+fn frost_suggestions(data: &[u8], r: &mut wire.Reader) -> bool {
+    let id = wire.varint(data, r)
+    if r.bad || id < 0 || id > 4 { return false }
+    if id == 4 {
+        let words = wire.varint(data, r)
+        if r.bad || words < 0 || words as usize > wire.left(data, r) { return false }
+        for _i in 0..words as usize {
+            let _ = text_field(data, r, 32767)
+            if r.bad { return false }
+        }
+    }
+    true
+}
+
 fn literal(out: &mut [u8; >..], name: &[u8], child: i32) {
     out.push(5) // executable literal
     if child < 0 {
@@ -94,6 +134,11 @@ fn argument(out: &mut [u8; >..], protocol: i32, name: &[u8], suggestions: bool) 
     out.push(if ask { 0x16 } else { 0x06 })
     out.push(0)
     wire.put_string(out, name)
+    if protocol >= 778 {
+        out.push(20)
+        if ask { out.push(0) } // ask the server
+        return
+    }
     if protocol < 759 { wire.put_string(out, "brigadier:string") } else { out.push(5) }
     out.push(2)
     if ask { wire.put_string(out, "minecraft:ask_server") }
@@ -122,8 +167,13 @@ fn nodes(protocol: i32, data: &[u8], r: &mut wire.Reader, count: i32, list: &mut
             let _ = text_field(data, r, 32767)
             if r.bad { return false }
             if kind == 2 {
-                if !properties(protocol, data, r) { return false }
-                if flags & 16 != 0 { let _ = text_field(data, r, 32767) }
+                if protocol >= 778 {
+                    if !frost_properties(data, r) { return false }
+                    if flags & 16 != 0 && !frost_suggestions(data, r) { return false }
+                } else {
+                    if !properties(protocol, data, r) { return false }
+                    if flags & 16 != 0 { let _ = text_field(data, r, 32767) }
+                }
             }
         }
         if r.bad { return false }

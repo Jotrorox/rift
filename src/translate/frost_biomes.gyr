@@ -1,0 +1,106 @@
+// 26.4 sends the biome of every block. Earlier clients take one for each
+// cube of four blocks and blur the borders themselves.
+use wire
+
+// The registry size decides the width of biomes without a palette.
+const FROST_BIOME_COUNT: usize = 30
+
+fn frost_biomes(t: &State, r: &mut Reader) {
+    let down = r.source == 778
+    let start = r.at
+    let bits = byte(r) as usize
+    if bits == 0 {
+        let _ = vint(r)
+        return
+    }
+    if bits > 16 { r.bad = true }
+    var palette: [i32; 256] = [0; 256]
+    let indirect = bits <= (if down { 8 } else { 3 })
+    let n: usize = if indirect { count(r, 1 << bits) } else { 0 }
+    for i in 0..n { palette[i] = vint(r) }
+    if r.bad || indirect && n == 0 {
+        r.bad = true
+        return
+    }
+    let per_word = 64 / bits
+    let data = r.at
+    skip(r, ((if down { 4095 } else { 63 }) / per_word + 1) * 8)
+    if r.bad { return }
+    // One value for each cube. An earlier client places it in the middle.
+    var cells: [i32; 64] = [0; 64]
+    var found: [i32; ..64] = []
+    var slots: [u8; 64] = [0; 64]
+    for i in 0..cells.len() {
+        let y = i >> 4
+        let z = (i >> 2) & 3
+        let x = i & 3
+        let index: usize = if down { ((y * 4 + 2) << 8) | ((z * 4 + 2) << 4) | (x * 4 + 2) } else { i }
+        let at = data + index / per_word * 8
+        var word: u64 = 0
+        for j in 0..8 { word = (word << 8) | r.bytes[at + j] as u64 }
+        let value = ((word >> ((index % per_word * bits) as u64)) & ((1 << (bits as u64)) - 1)) as usize
+        if indirect && value >= n {
+            r.bad = true
+            return
+        }
+        cells[i] = if indirect { palette[value] } else { value as i32 }
+        var slot: usize = 0
+        while slot < found.len() && found[slot] != cells[i] { slot += 1 }
+        if slot == found.len() { found.push(cells[i]) }
+        slots[i] = slot as u8
+    }
+    var out: [u8; >..] = []
+    if found.len() == 1 {
+        out.push(0)
+        wire.put_varint(&mut out, found[0])
+        replace(r, start, &out)
+        return
+    }
+    let direct = down && found.len() > 8
+    let width = caves_bits(if direct { t.registry_indices[FROST_BIOME_COUNT] as usize } else { found.len() })
+    if width == 0 {
+        r.bad = true
+        return
+    }
+    out.push(width as u8)
+    if !direct {
+        wire.put_varint(&mut out, found.len() as i32)
+        for i in 0..found.len() { wire.put_varint(&mut out, found[i]) }
+    }
+    let entries: usize = if down { 64 } else { 4096 }
+    let each = 64 / width
+    var i: usize = 0
+    while i < entries {
+        var word: u64 = 0
+        for j in 0..each.min(entries - i) {
+            let k = i + j
+            let cell: usize = if down { k } else { ((k >> 10) << 4) | (((k >> 6) & 3) << 2) | ((k >> 2) & 3) }
+            let value: u64 = if direct { cells[cell] as u64 } else { slots[cell] as u64 }
+            if value >> (width as u64) != 0 {
+                r.bad = true
+                return
+            }
+            word |= value << ((j * width) as u64)
+        }
+        put_bits(&mut out, (word >> 32) as u32)
+        put_bits(&mut out, word as u32)
+        i += each
+    }
+    replace(r, start, &out)
+}
+
+// The biomes of loaded chunks change through a command.
+fn frost_biome_update(t: &State, r: &mut Reader) {
+    for _i in 0..count(r) {
+        skip(r, 8)
+        let start = r.at
+        let size = count(r)
+        let pos = reserve(r, start)
+        let end = r.end
+        r.end = r.at + size
+        while !r.bad && r.at < r.end { frost_biomes(t, r) }
+        if r.bad { return }
+        finish_size(r, pos)
+        r.end = end
+    }
+}

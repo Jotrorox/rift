@@ -196,7 +196,7 @@ fn stack(m: &mut lua.VM, t: HostValue, p: &players.Player, anvil_text: &[u8], ou
     let (id, damage) = match requested {
         Some(pair) => pair,
         None => {
-            let newest = match catalog.item_id(777, short) { Some(n) => n, None => return Ok(false) }
+            let newest = match catalog.item_id(778, short) { Some(n) => n, None => return Ok(false) }
             translate.menu_item(protocol, newest).unwrap_or((1, 0))
         }
     }

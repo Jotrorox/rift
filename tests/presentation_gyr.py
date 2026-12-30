@@ -17,7 +17,7 @@ import time
 import uuid
 import zlib
 
-from minecraft import (Client, PROTOCOLS, client_settings, login_start,
+from minecraft import (Client, PROTOCOLS, client_settings, connection_options, login_start,
                        read_varint, status, string, varint)
 from network_gyr import world
 from network_wire import NetworkClient
@@ -33,7 +33,7 @@ WINDOWS = {
     762: (48, 20, 11, 101), 764: (49, 21, 13, 104), 765: (49, 21, 13, 106),
     766: (51, 21, 14, 109), 768: (53, 21, 16, 116), 770: (52, 20, 16, 115),
     771: (52, 20, 17, 115), 773: (57, 20, 17, 120), 775: (59, 20, 18, 122),
-    777: (60, 20, 18, 125),
+    777: (60, 20, 18, 125), 778: (61, 21, 18, 126),
 }
 
 
@@ -118,6 +118,7 @@ class Lobby(Backend):
             login += string(name) + (b"\0" if v >= 759 else b"")
             if v >= 776:
                 login += uuid.UUID(int=42).bytes
+            login += connection_options(v, peer.threshold)
             if v in (766, 767):
                 login += b"\0"
             peer.send(2, login)
@@ -207,7 +208,7 @@ class Viewer(Client):
         first = {
             47: 69, 335: 71, 338: 72, 393: 75, 477: 79, 573: 80, 735: 79,
             755: 89, 757: 90, 760: 93, 761: 91, 762: 95, 764: 97, 765: 99,
-            766: 101, 768: 108, 770: 107, 773: 112, 775: 114, 777: 116,
+            766: 101, 768: 108, 770: 107, 773: 112, 775: 114, 777: 116, 778: 117,
         }
         heading = first[max(k for k in first if k <= v)]
         timing = self.expect(heading if v < 755 else heading + 1)
@@ -224,7 +225,7 @@ class Viewer(Client):
             assert plain(self.message()) == "Unsupported"
             return
         boss = (13 if 573 <= v <= 578 or 755 <= v <= 758 else 12 if v < 759 else
-                10 if v <= 761 or 764 <= v < 770 else 11 if v < 764 else 9)
+                10 if v <= 761 or 764 <= v < 770 or v >= 778 else 11 if v < 764 else 9)
         bar = io.BytesIO(self.expect(boss))
         ident = bar.read(16)
         assert read_varint(bar) == 0
@@ -244,7 +245,7 @@ class Viewer(Client):
         if v < 477:
             assert read_string(data) == "minecraft:hopper"
         else:
-            assert read_varint(data) == (15 if v < 765 else 16)
+            assert read_varint(data) == (15 if v < 765 else 16 if v < 778 else 17)
         assert plain(component(data, v)) == "Choose"
         assert data.read() == (b"\5" if v < 477 else b"")
         version = None
@@ -297,7 +298,7 @@ class Viewer(Client):
                 assert read_varint(body) == version
             assert body.read() == (b"\xff\xff\xff\xff" if v < 404 else b"\xff\xff\0")
         else:
-            cursor = 90 if v < 770 else 89 if v < 773 else 94 if v < 775 else 96 if v < 777 else 98
+            cursor = 90 if v < 770 else 89 if v < 773 else 94 if v < 775 else 96 if v < 777 else 98 if v < 778 else 99
             assert self.expect(cursor) == b"\0"
         return window, version
 
@@ -317,7 +318,7 @@ class Viewer(Client):
         if v < 771:
             assert plain(self.message()) == "Unsupported"
             return
-        show, click = (133 if v < 773 else 138 if v < 775 else 140 if v < 777 else 143,
+        show, click = (133 if v < 773 else 138 if v < 775 else 140 if v < 777 else 143 if v < 778 else 144,
                        65 if v < 775 else 68)
         raw = self.expect(show)
         assert b"secret" not in raw and raw[0] == 0
@@ -527,7 +528,7 @@ return {
 
 def tab_entry(viewer, who, display, weight=0):
     v = viewer.protocol
-    ids = {765: 60, 766: 62, 768: 64, 770: 63, 773: 68, 775: 70, 777: 71}
+    ids = {765: 60, 766: 62, 768: 64, 770: 63, 773: 68, 775: 70, 777: 71, 778: 72}
     data = io.BytesIO(viewer.expect(ids[max(i for i in ids if i <= v)]))
     ordered = v >= 768 and weight != 0
     assert data.read(2) == (b"\x69\1" if ordered else b"\x29\1")

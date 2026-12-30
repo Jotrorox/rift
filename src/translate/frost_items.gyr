@@ -1,0 +1,54 @@
+use wire
+
+// Component IDs follow 26.3 up to its new dispenser behavior. Types that
+// 26.3 introduced are kept whole and have shapes above 400.
+fn frost_component(r: &mut Reader, pos: usize, raw: i32) -> i32 {
+    if raw < 0 || raw >= (if r.source == 777 { 122 } else { 123 }) {
+        r.bad = true
+        return 0
+    }
+    if r.source == 778 && raw == 45 { return -200 }
+    let id = if r.source == 778 && raw > 45 { raw - 1 } else { raw }
+    replace_id(r, pos, if r.target == 778 && id >= 45 { id + 1 } else { id })
+    if id == 41 || id == 43 || id == 44 || id >= 84 && id < 88 || id >= 117 { return 400 + id }
+    let common = id - (if id >= 88 { 6 } else if id >= 48 { 2 } else if id >= 45 { 3 } else if id == 42 { 1 } else { 0 })
+    if common == 78 { 278 } else { sulfur_shape(if common > 78 { common - 1 } else { common }) }
+}
+
+fn frost_kept(r: &mut Reader, id: i32) {
+    if id != 87 { return poplar_omitted(r, id) }
+    holder_set(r, Registry.Entity)
+    skip(r, 4)
+}
+
+// Whether a tooltip separates its lines.
+fn frost_lines(r: &mut Reader) {
+    let start = r.at
+    if r.target == 778 { replace(r, start, &[0]) } else {
+        let _ = flag(r)
+        replace(r, start, &[])
+    }
+}
+
+fn frost_potion(r: &mut Reader) {
+    let start = r.at
+    let id = vint(r)
+    if r.target == 777 && id >= 46 { replace_id(r, start, id - 30) }
+}
+
+// Snowballs break into pieces of their own item, and two bubble currents
+// have a new number. True when all options are done.
+fn frost_particle(r: &mut Reader, id: i32) -> bool {
+    let up = r.target == 778
+    if id == 64 && up {
+        replace(r, r.at, &[131, 9, 1, 0, 0])  // one item 1155 without components
+        return true
+    }
+    if id != 83 && id != 84 { return false }
+    let start = r.at
+    if up { replace(r, start, &[if id == 83 { 63 } else { 0 }, 0, 0, 0]) } else {
+        skip(r, 4)
+        replace(r, start, &[])
+    }
+    true
+}

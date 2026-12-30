@@ -1,0 +1,427 @@
+use presentation.catalog
+use str
+use translate
+use wire
+
+// A client of 26.4 on a server of 26.3, and the reverse.
+fn frost_up() -> translate.State { translate.new(778, 777) }
+
+fn frost_down() -> translate.State { translate.new(777, 778) }
+
+fn check_frost_configuration(t: &mut translate.State, down: bool, packet: &[u8], expected: &[u8]) {
+    var out: [u8; >..] = []
+    translate.rewrite(t, packet, down, translate.CONFIG, &mut out).unwrap()
+    assert(str.eq(&out, expected))
+}
+
+#[test]
+fn translation_frost_items() {
+    // Every item of 26.3 keeps its name, and every new one has a stand-in.
+    var up = frost_up()
+    var down = frost_down()
+    var older: [u8; >..] = [18, 0, 0]
+    var newer: [u8; >..] = [19, 0, 0]
+    wire.put_varint(&mut older, 1658)
+    wire.put_varint(&mut newer, 1658)
+    for id in 0..1658 {
+        older.push(1)
+        newer.push(1)
+        wire.put_varint(&mut older, id)
+        wire.put_varint(&mut newer, catalog.remap_item(777, 778, id).unwrap())
+        older.extend(&[0, 0])
+        newer.extend(&[0, 0])
+    }
+    older.push(0)
+    newer.push(0)
+    check_translation(&mut up, true, &older, &newer)
+    check_translation(&mut down, true, &newer, &older)
+    for id in 0..1686 {
+        if catalog.remap_item(778, 777, id).is_some() { continue }
+        var packet: [u8; >..] = [21, 0, 0, 0, 0, 1]
+        wire.put_varint(&mut packet, id)
+        packet.extend(&[0, 0])
+        var out: [u8; >..] = []
+        translate.rewrite(&mut down, &packet, true, translate.PLAY, &mut out).unwrap()
+        var r = wire.reader()
+        for _i in 0..6 { let _ = wire.varint(&out, &mut r) }
+        let name = catalog.item_name(777, wire.varint(&out, &mut r)).unwrap()
+        assert(!r.bad && !str.eq(name, "air"))
+    }
+    assert(catalog.item_id(779, "ice_ball").unwrap() == catalog.item_id(778, "ice_ball").unwrap())
+}
+
+#[test]
+fn translation_frost_components() {
+    var up = frost_up()
+    var down = frost_down()
+    // Later components shift, and a tooltip gains a flag.
+    check_translation(&mut up, true, &[98, 1, 1, 1, 0, 18, 1, 1, 45], &[99, 1, 1, 1, 0, 18, 0, 1, 1, 46])
+    check_translation(&mut down, true, &[99, 1, 1, 1, 0, 18, 1, 1, 1, 46], &[98, 1, 1, 1, 0, 18, 1, 1, 45])
+    // Sounds of food became optional.
+    let food: [u8; 13] = [98, 1, 1, 1, 0, 24, 63, 0, 0, 0, 1, 191, 5]
+    var older: [u8; >..] = []
+    older.extend(&food)
+    older.extend(&[1, 0])
+    check_translation(&mut up, true, &older, &[99, 1, 1, 1, 0, 24, 63, 0, 0, 0, 1, 1, 245, 3, 1, 0])
+    check_translation(&mut down, true, &[99, 1, 1, 1, 0, 24, 63, 0, 0, 0, 1, 1, 245, 3, 1, 0], &older)
+    check_translation(&mut down, true, &[99, 1, 1, 1, 0, 24, 63, 0, 0, 0, 1, 0, 1, 0], &[98, 1, 1, 1, 0, 24, 63, 0, 0, 0, 1, 224, 8, 1, 0])
+    check_translation(&mut up, true, &[98, 1, 1, 1, 0, 24, 63, 0, 0, 0, 1, 224, 8, 1, 0], &[99, 1, 1, 1, 0, 24, 63, 0, 0, 0, 1, 0, 1, 0])
+    // A potion of freezing turns into one of slowness.
+    check_translation(&mut down, true, &[99, 1, 1, 1, 0, 54, 1, 46, 0, 0, 0], &[98, 1, 1, 1, 0, 53, 1, 16, 0, 0, 0])
+    check_translation(&mut up, true, &[98, 1, 1, 1, 0, 53, 1, 16, 0, 0, 0], &[99, 1, 1, 1, 0, 54, 1, 16, 0, 0, 0])
+    // No older client can show how an item is dispensed.
+    check_translation(&mut down, true, &[99, 1, 1, 2, 0, 45, 10, 1, 0, 1, 97, 1, 0, 18, 0, 1, 0], &[98, 1, 1, 1, 0, 18, 1, 0])
+    reject_translation(&mut down, true, &[99, 1, 1, 1, 0, 123])
+    reject_translation(&mut up, true, &[98, 1, 1, 1, 0, 122])
+}
+
+fn frost_join(v: i32) -> [u8; >..] {
+    var packet: [u8; >..] = [if v == 777 { 50 } else { 51 }]
+    packet.extend(&[0, 0, 0, 7, 0, 1])
+    wire.put_string(&mut packet, "minecraft:overworld")
+    packet.extend(&[20, 10, 6, 0, 1, 0, 0])
+    wire.put_string(&mut packet, "minecraft:overworld")
+    if v == 777 { packet.extend(&[0, 0, 0, 0, 0, 0, 0, 0]) }
+    packet.extend(&[1, 0])
+    if v == 777 { packet.push(0) }
+    packet.extend(&[1, 0, 0, 63, 1, 0])
+    packet
+}
+
+#[test]
+fn translation_frost_world() {
+    var up = frost_up()
+    var down = frost_down()
+    let old = frost_join(777)
+    let new = frost_join(778)
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    for n in 1..new.len() { reject_translation(&mut down, true, &new[0..n]) }
+}
+
+#[test]
+fn translation_frost_entities() {
+    var up = frost_up()
+    var down = frost_down()
+    var older: [u8; >..] = [1, 42]
+    var newer: [u8; >..] = [1, 42]
+    for i in 0..16 {
+        older.push(i as u8)
+        newer.push(i as u8)
+    }
+    older.extend(&[157, 1])
+    newer.extend(&[159, 1])
+    for _i in 0..29 {
+        older.push(0)
+        newer.push(0)
+    }
+    check_translation(&mut up, true, &older, &newer)
+    check_translation(&mut down, true, &newer, &older)
+    // Zombies show that they freeze, before the fields of their villager.
+    check_translation(&mut up, true, &[101, 42, 18, 8, 1, 19, 8, 1, 255], &[102, 42, 18, 8, 1, 20, 8, 1, 255])
+    check_translation(&mut down, true, &[102, 42, 18, 8, 1, 19, 8, 1, 20, 8, 1, 255], &[101, 42, 18, 8, 1, 19, 8, 1, 255])
+    check_translation(&mut up, true, &[78, 1, 42], &[79, 1, 42])
+    check_translation(&mut up, true, &[101, 42, 19, 8, 1, 255], &[102, 42, 19, 8, 1, 255])
+    // Steps tell whether they start at once.
+    check_translation(&mut up, true, &[54, 42, 1, 0, 1, 0, 2, 0, 3], &[55, 42, 1, 0, 1, 0, 2, 0, 3])
+    check_translation(&mut up, true, &[54, 42, 3, 1, 0, 1, 0, 2, 0, 3], &[55, 42, 3, 0, 1, 0, 1, 0, 2, 0, 3])
+    check_translation(&mut down, true, &[56, 42, 3, 1, 1, 0, 1, 0, 2, 0, 3, 9, 8], &[55, 42, 3, 1, 0, 1, 0, 2, 0, 3, 9, 8])
+    // Freezing has no counterpart, and its removal neither.
+    check_translation(&mut down, true, &[136, 1, 42, 40, 0, 100, 0], &[])
+    check_translation(&mut down, true, &[80, 42, 40], &[])
+    check_translation(&mut down, true, &[80, 42, 1], &[79, 42, 1])
+}
+
+#[test]
+fn translation_frost_position_sync() {
+    var up = frost_up()
+    var down = frost_down()
+    var older: [u8; >..] = [35, 42, 1, 1]
+    var newer: [u8; >..] = [36, 42, 1, 1]
+    for i in 0..24 {
+        older.push(i as u8)
+        newer.push(i as u8)
+    }
+    older.push(3)
+    newer.extend(&[3, 0])
+    older.extend(&[66, 1, 2, 3, 65, 4, 5, 6, 1])
+    newer.extend(&[66, 1, 2, 3, 65, 4, 5, 6, 66, 1, 2, 3, 1])
+    check_translation(&mut up, true, &older, &newer)
+    check_translation(&mut down, true, &newer, &older)
+}
+
+#[test]
+fn translation_frost_explosions() {
+    var up = frost_up()
+    var down = frost_down()
+    let old_join = frost_join(777)
+    let new_join = frost_join(778)
+    var joined: [u8; >..] = []
+    translate.rewrite(&mut up, &old_join, true, translate.PLAY, &mut joined).unwrap()
+    var entered: [u8; >..] = []
+    translate.rewrite(&mut down, &new_join, true, translate.PLAY, &mut entered).unwrap()
+    // The push of half a block per tick is a packet of its own.
+    var older: [u8; >..] = [36]
+    var newer: [u8; >..] = [37]
+    for i in 0..32 {
+        older.push(i as u8)
+        newer.push(i as u8)
+    }
+    older.push(1)
+    older.extend(&[0, 0, 0, 0, 0, 0, 0, 0, 63, 224, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    older.extend(&[30, 192, 5, 0, 1])
+    newer.extend(&[1, 30, 1, 246, 3, 0])
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &older, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == newer.len())
+    assert(str.eq(&out[0..newer.len()], &newer))
+    assert(str.eq(&out[newer.len()..out.len()], &[2, 7, 249, 255, 127, 255, 127, 253]))
+    // An explosion without a sound must not name one.
+    older[older.len() - 1] = 0
+    var silent: [u8; >..] = []
+    var ends: [usize; >..] = []
+    translate.batch(&mut up, &older, true, translate.PLAY, &mut silent, &mut ends).unwrap()
+    assert(silent[33] == 1 && silent[34] == 30 && silent[35] == 0 && silent[36] == 0 && ends[0] == 37)
+    // And back. Only the player's own push has a use.
+    var quiet: [u8; >..] = [36]
+    for i in 0..32 { quiet.push(i as u8) }
+    quiet.extend(&[0, 30, 192, 5, 0, 1])
+    check_translation(&mut down, true, &newer, &quiet)
+    check_translation(&mut down, true, &[2, 8, 249, 255, 127, 255, 127, 253], &[])
+    var push: [u8; >..] = []
+    translate.rewrite(&mut down, &[2, 7, 249, 255, 127, 255, 127, 253], true, translate.PLAY, &mut push).unwrap()
+    assert(push[0] == 36 && push[33] == 1 && push[42] == 63 && push[43] == 224)
+    reject_translation(&mut down, true, &[2, 7, 249, 255, 127])
+}
+
+#[test]
+fn translation_frost_events_and_particles() {
+    var up = frost_up()
+    var down = frost_down()
+    // The shot of a dispenser at (1, 2, 3) became an ordinary sound.
+    check_translation(&mut up, true, &[47, 0, 0, 3, 234, 0, 0, 0, 64, 0, 0, 48, 2, 0, 0, 0, 0, 0], &[
+        120, 235, 2, 4, 0, 0, 0, 12, 0, 0, 0, 20, 0, 0, 0, 28, 63, 128, 0, 0, 63, 153, 153, 154, 0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    check_translation(&mut up, true, &[47, 0, 0, 3, 233, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[48, 0, 0, 3, 233, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    check_translation(&mut down, true, &[48, 0, 0, 4, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[47, 0, 0, 4, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    var older: [u8; >..] = [48, 64]
+    var newer: [u8; >..] = [49, 58, 131, 9, 1, 0, 0]
+    for _i in 0..52 {
+        older.push(0)
+        newer.push(0)
+    }
+    check_translation(&mut up, true, &older, &newer)
+    var bubbles: [u8; >..] = [48, 84]
+    var column: [u8; >..] = [49, 84, 0, 0, 0, 0]
+    for _i in 0..52 {
+        bubbles.push(0)
+        column.push(0)
+    }
+    check_translation(&mut up, true, &bubbles, &column)
+    check_translation(&mut down, true, &column, &bubbles)
+}
+
+#[test]
+fn translation_frost_jukebox_menu() {
+    var up = frost_up()
+    var down = frost_down()
+    check_translation(&mut up, true, &[60, 1, 8, 8, 0, 1, 97], &[61, 1, 9, 8, 0, 1, 97])
+    check_translation(&mut down, true, &[61, 1, 9, 8, 0, 1, 97], &[60, 1, 8, 8, 0, 1, 97])
+    // A jukebox opens as a chest, which has no buttons to update.
+    check_translation(&mut down, true, &[61, 2, 8, 8, 0, 1, 97], &[60, 2, 2, 8, 0, 1, 97])
+    check_translation(&mut down, true, &[20, 2, 0, 0, 1], &[])
+    check_translation(&mut down, true, &[20, 3, 0, 0, 1], &[19, 3, 0, 0, 1])
+    reject_translation(&mut down, true, &[61, 1, 26, 8, 0, 1, 97])
+}
+
+#[test]
+fn translation_frost_commands() {
+    var up = frost_up()
+    var down = frost_down()
+    var older: [u8; >..] = [16, 5, 0, 4, 1, 2, 3, 4]
+    var newer: [u8; >..] = [17, 5, 0, 4, 1, 2, 3, 4]
+    fn node(flags: u8, old: &[u8], new: &[u8]) {
+        older.extend(&[flags, 0, 1, 97])
+        newer.extend(&[flags, 0, 1, 97])
+        older.extend(old)
+        newer.extend(new)
+    }
+    var ask: [u8; >..] = [5, 2]
+    wire.put_string(&mut ask, "minecraft:ask_server")
+    node(22, &ask, &[20, 0])                                       // greedy string
+    node(6, &[5, 0], &[62])                                        // word
+    node(6, &[3, 1, 0, 0, 0, 9], &[24, 1, 0, 0, 0, 9])             // integer
+    node(6, &[43, 0, 0, 0, 5], &[58, 1, 0, 0, 0, 5])               // time
+    older.push(0)
+    newer.push(0)
+    check_translation(&mut up, true, &older, &newer)
+    check_translation(&mut down, true, &newer, &older)
+    // Lists of words are asked for, and a pattern is any text.
+    var listed: [u8; >..] = [17, 2, 0, 1, 1, 22, 0, 1, 97, 41, 1, 97, 0, 4, 2, 1, 98, 1, 99, 0]
+    var asked: [u8; >..] = [16, 2, 0, 1, 1, 22, 0, 1, 97, 5, 2]
+    wire.put_string(&mut asked, "minecraft:ask_server")
+    asked.push(0)
+    check_translation(&mut down, true, &listed, &asked)
+    listed[9] = 63
+    reject_translation(&mut down, true, &listed)
+}
+
+#[test]
+fn translation_frost_transfers() {
+    var up = frost_up()
+    var down = frost_down()
+    check_frost_configuration(&mut up, true, &[12, 1, 97, 5], &[12, 1, 97, 5, 0])
+    check_frost_configuration(&mut down, true, &[12, 1, 97, 5, 1, 1, 98, 1, 99], &[12, 1, 97, 5])
+    check_translation(&mut up, true, &[132, 1, 1, 97, 5], &[133, 1, 1, 97, 5, 0])
+    check_translation(&mut down, true, &[133, 1, 1, 97, 5, 0], &[132, 1, 1, 97, 5])
+}
+
+#[test]
+fn translation_frost_registries_and_tags() {
+    var up = frost_up()
+    var biomes: [u8; >..] = [7]
+    wire.put_string(&mut biomes, "minecraft:worldgen/biome")
+    biomes.push(1)
+    wire.put_string(&mut biomes, "minecraft:forest")
+    biomes.push(0)
+    var registry: [u8; >..] = []
+    translate.rewrite(&mut up, &biomes, true, translate.CONFIG, &mut registry).unwrap()
+    assert(str.contains(&registry, "minecraft:worldgen/biome\x02\x10minecraft:forest"))
+    assert(str.contains(&registry, "minecraft:ice_caves"))
+    var tags: [u8; >..] = [14, 2]
+    wire.put_string(&mut tags, "minecraft:fluid")
+    tags.push(1)
+    wire.put_string(&mut tags, "minecraft:water")
+    tags.extend(&[2, 1, 2])
+    wire.put_string(&mut tags, "minecraft:item")
+    tags.push(0)
+    var data: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &tags, true, translate.CONFIG, &mut data, &mut cuts).unwrap()
+    // Registries that a 26.3 server does not know come before the tags.
+    assert(cuts.len() == 2 && data[0] == 7 && data[cuts[0]] == 7 && data[cuts[1]] == 14)
+    assert(str.contains(&data[0..cuts[0]], "minecraft:block_sound_set"))
+    assert(str.contains(&data[cuts[0]..cuts[1]], "minecraft:dispense_behavior"))
+    // Flowing water is water.
+    assert(str.contains(&data[cuts[1]..data.len()], "minecraft:water\x01\x01"))
+    var finish: [u8; >..] = []
+    translate.rewrite(&mut up, &[3], true, translate.CONFIG, &mut finish).unwrap()
+    assert(str.eq(&finish, &[3]))
+
+    var down = frost_down()
+    check_frost_configuration(&mut down, true, &data[0..cuts[0]], &[])
+    check_frost_configuration(&mut down, true, &data[cuts[0]..cuts[1]], &[])
+    check_frost_configuration(&mut down, true, &[21, 1, 0, 0, 0], &[])
+    var back: [u8; >..] = []
+    translate.rewrite(&mut down, &data[cuts[1]..data.len()], true, translate.CONFIG, &mut back).unwrap()
+    assert(str.contains(&back, "minecraft:water\x02\x02\x01") && str.contains(&back, "minecraft:swimmable"))
+    assert(!str.contains(&back, "minecraft:block_sound_set"))
+}
+
+#[test]
+fn translation_frost_game_rules() {
+    // 26.4.1 names game rules by number. Nothing else differs from 26.4.
+    var newer = translate.new(779, 778)
+    var older = translate.new(778, 779)
+    var named: [u8; >..] = [58, 1]
+    wire.put_string(&mut named, "minecraft:keep_inventory")
+    wire.put_string(&mut named, "true")
+    let numbered: [u8; 8] = [58, 1, 18, 4, 116, 114, 117, 101]
+    check_translation(&mut newer, false, &numbered, &named)
+    check_translation(&mut older, false, &named, &numbered)
+    reject_translation(&mut newer, false, &[58, 1, 59, 0])
+    check_translation(&mut newer, true, &[133, 1, 1, 97, 5, 0], &[133, 1, 1, 97, 5, 0])
+    check_translation(&mut newer, false, &[57, 0, 1, 2, 3], &[57, 0, 1, 2, 3])
+}
+
+#[test]
+fn translation_frost_reaches_the_oldest_and_newest_versions() {
+    let versions: [i32; 6] = [335, 754, 763, 777, 778, 779]
+    let newest: [i32; 2] = [778, 779]
+    for v in versions {
+        for w in newest { assert(translate.supports(v, w) && translate.supports(w, v)) }
+    }
+    assert(!translate.supports(316, 779) && !translate.supports(780, 779))
+}
+
+fn frost_words(out: &mut [u8; >..], word: u64, n: usize) {
+    for _i in 0..n { for j in 0..8 { out.push((word >> ((7 - j) * 8) as u64) as u8) } }
+}
+
+// One loaded chunk whose sections have these biomes, sent by /fillbiome.
+fn frost_biome_packet(out: &mut [u8; >..], id: u8, sections: &[u8]) {
+    out.extend(&[id, 1, 0, 0, 0, 6, 255, 255, 255, 253])
+    wire.put_varint(out, sections.len() as i32)
+    out.extend(sections)
+}
+
+fn check_frost_biomes(t: &mut translate.State, id: u8, sections: &[u8], expected: &[u8]) {
+    var packet: [u8; >..] = []
+    var wanted: [u8; >..] = []
+    frost_biome_packet(&mut packet, id, sections)
+    frost_biome_packet(&mut wanted, 27 - id, expected)
+    check_translation(t, true, &packet, &wanted)
+}
+
+fn reject_frost_biomes(t: &mut translate.State, id: u8, sections: &[u8]) {
+    var packet: [u8; >..] = []
+    frost_biome_packet(&mut packet, id, sections)
+    reject_translation(t, true, &packet)
+}
+
+#[test]
+fn translation_frost_biomes() {
+    var up = frost_up()
+    var down = frost_down()
+    // Biome 5 fills the western half of a section, 9 the other. Uniform
+    // sections before and after it are the same in every version.
+    var older: [u8; >..] = [0, 7, 1, 2, 5, 9]
+    frost_words(&mut older, 0xCCCCCCCCCCCCCCCC, 1)
+    older.extend(&[0, 7])
+    var newer: [u8; >..] = [0, 7, 1, 2, 5, 9]
+    frost_words(&mut newer, 0xFF00FF00FF00FF00, 64)
+    newer.extend(&[0, 7])
+    check_frost_biomes(&mut down, 14, &newer, &older)
+    check_frost_biomes(&mut up, 13, &older, &newer)
+    // A thin layer that no cube centre touches disappears.
+    var layer: [u8; >..] = [1, 2, 5, 9]
+    frost_words(&mut layer, 0xFFFFFFFFFFFFFFFF, 4)
+    frost_words(&mut layer, 0, 60)
+    check_frost_biomes(&mut down, 14, &layer, &[0, 5])
+    // Indices beyond the palette and missing words are errors.
+    reject_frost_biomes(&mut down, 14, &older)
+    var beyond: [u8; >..] = [2, 3, 5, 9, 7]
+    frost_words(&mut beyond, 0xFFFFFFFFFFFFFFFF, 128)
+    reject_frost_biomes(&mut down, 14, &beyond)
+}
+
+#[test]
+fn translation_frost_many_biomes() {
+    var up = frost_up()
+    var down = frost_down()
+    // The registry of 67 biomes makes a plain biome number seven bits wide.
+    var registry: [u8; >..] = [7]
+    wire.put_string(&mut registry, "minecraft:worldgen/biome")
+    registry.push(67)
+    for i in 0..67 {
+        wire.put_string(&mut registry, if i == 0 { "minecraft:ice_caves" } else { "test:biome" })
+        registry.push(0)
+    }
+    check_frost_configuration(&mut down, true, &registry, &registry)
+    // Sixteen biomes in columns of four by four blocks.
+    var newer: [u8; >..] = [4, 16]
+    for i in 0..16 { newer.push(i as u8 + 40) }
+    for i in 0..256 {
+        let row = ((i & 15) >> 2) as u64 * 4
+        frost_words(&mut newer, (row * 0x1111111111111111) + 0x3333222211110000, 1)
+    }
+    var older: [u8; >..] = [7]
+    for i in 0..8 {
+        var word: u64 = 0
+        for j in 0..9 { if i * 9 + j < 64 { word |= (((i * 9 + j) & 15) as u64 + 40) << ((j * 7) as u64) } }
+        frost_words(&mut older, word, 1)
+    }
+    check_frost_biomes(&mut down, 14, &newer, &older)
+    check_frost_biomes(&mut up, 13, &older, &newer)
+}
