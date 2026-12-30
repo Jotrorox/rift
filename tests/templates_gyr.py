@@ -33,6 +33,7 @@ class ArtifactServer(BaseHTTPRequestHandler):
     def do_GET(self):
         srv = self.server
         srv.calls[self.path] += 1
+        srv.headers_by_path[self.path] = self.headers
         item = srv.catalog.get(self.path)
         if item is None:
             self.send_error(404)
@@ -71,6 +72,7 @@ def mirror(root=None):
     with ThreadingHTTPServer(("127.0.0.1", 0), ArtifactServer) as server:
         server.release = threading.Event()
         server.calls = Counter()
+        server.headers_by_path = {}
         server.catalog = {}
         if root:
             identities(root, ["tls"])
@@ -439,6 +441,11 @@ def check_catalogs(binary, root):
                 row = complete(p, kind)
                 assert row["sha256"] == PIN and row["size"] == len(JAR), row
                 assert row["resolved_version"] == "1.21.10" and row["build"] == build, row
+            version = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
+            for path in ("/v3/projects/paper", "/artifact"):
+                headers = m.headers_by_path[path]
+                assert headers["User-Agent"].startswith(f"Rift/{version} "), headers
+                assert headers.get("Accept") == (None if path == "/artifact" else "application/json")
             calls = m.calls.copy()
             generated = start(p, "world") / "config/paper-global.yml"
             assert generated.stat().st_mode & 0o777 == 0o600

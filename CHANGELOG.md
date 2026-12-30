@@ -1,6 +1,13 @@
 # Changes
 
-## Unreleased
+## 1.0.0-rc.1
+
+This is the first release candidate for the Gyr proxy. If you run the Rust
+proxy, keep your current installation and state intact. Start the candidate
+in a separate directory and follow the [deployment changes](#deployment-changes)
+before moving any players.
+
+### Changes since the first Gyr builds
 
 - [Protocol translation](docs/translation.md) covers Minecraft 26.4 and
   26.4.1. Their clients can join servers from 1.12 onwards, and older
@@ -11,6 +18,14 @@
   matching jar at each launch, supplies the server's login and grants, and
   runs a private broker when no messaging listener is configured. Release
   archives include the jar.
+- RiftPerms reconnects sooner after a proxy restart when its only broker
+  is on `127.0.0.1`. Remote and multi-broker connections keep their existing
+  timeouts. A failed restart preserves the private broker port that a
+  running game needs to reconnect.
+- Clustered saves check for unpublished edits on the submitting peer
+  before committing a change. `cluster init` imports the configured
+  operator history, and recovery discards unfinished private store uploads
+  from the old cluster.
 - The Java client and RiftPerms accept broker certificates whose key may
   only sign, such as those from `rift dev`. RiftPerms now logs why it
   cannot connect.
@@ -111,7 +126,7 @@
   Permission stores can hold 65,536 groups and 4,096 tracks.
   The integration catalog includes five optional Spigot builds.
 
-## 1.0.0-gyr
+### Gyr migration
 
 The Gyr implementation replaces the previous proxy and its build system.
 The version identifies the new distribution. Start with a new configuration

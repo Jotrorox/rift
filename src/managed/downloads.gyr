@@ -18,8 +18,6 @@ static var DOCUMENT: [u8; METADATA_LIMIT] = [0; METADATA_LIMIT]
 static var DOCUMENT_SIZE: usize = 0
 static var DOWNLOAD_BUFFER: [u8; 65536] = [0; 65536]
 static var HEAD_BYTES: [u8; 16384] = [0; 16384]
-const REQUEST_HEADERS: &[u8] = "User-Agent: Rift/1.0.0-gyr (+https://github.com/Jotrorox/rift)\r\nConnection: close\r\nAccept-Encoding: identity\r\n"
-const JSON_HEADERS: &[u8] = "User-Agent: Rift/1.0.0-gyr (+https://github.com/Jotrorox/rift)\r\nConnection: close\r\nAccept-Encoding: identity\r\nAccept: application/json\r\n"
 
 struct Payload {
     hash: sha256.Soft,
@@ -68,8 +66,10 @@ fn read_redirect(h: &http.MessageHead, p: &mut Payload) -> Result<(), Errno> {
 
 async fn read_download<T: Stream>(s: &mut T, u: &outbound.Url, target: Option<&mut file.File>, p: &mut Payload) -> Result<(), Errno> {
     let artifact = target.is_some()
-    let headers = if artifact { REQUEST_HEADERS } else { JSON_HEADERS }
-    if (await http.request_head(s, http.Get, &u.authority, &u.path, "", headers, Some(0))).is_err() {
+    let accept = if artifact { "" } else { "Accept: application/json\r\n" }
+    let headers = fmt.text(n = 256, "User-Agent: Rift/{} (+https://github.com/Jotrorox/rift)\r\nConnection: close\r\nAccept-Encoding: identity\r\n{}",
+        str.trim(&RIFT_VERSION), accept)
+    if (await http.request_head(s, http.Get, &u.authority, &u.path, "", headers.bytes(), Some(0))).is_err() {
         return Err(install_failed("could not write software request"))
     }
     var reader = http.reader()

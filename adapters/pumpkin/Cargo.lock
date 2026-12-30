@@ -2671,7 +2671,7 @@ dependencies = [
 
 [[package]]
 name = "rift-messaging"
-version = "1.0.0-gyr"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "quinn",
@@ -2681,7 +2681,7 @@ dependencies = [
 
 [[package]]
 name = "rift-permissions"
-version = "1.0.0-gyr"
+version = "1.0.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2689,7 +2689,7 @@ dependencies = [
 
 [[package]]
 name = "rift-permissions-client"
-version = "1.0.0-gyr"
+version = "1.0.0-rc.1"
 dependencies = [
  "log",
  "quinn",
@@ -2702,7 +2702,7 @@ dependencies = [
 
 [[package]]
 name = "rift-permissions-pumpkin"
-version = "1.0.0-gyr"
+version = "1.0.0-rc.1"
 dependencies = [
  "hashbrown 0.17.1",
  "hyper",

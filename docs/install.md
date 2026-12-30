@@ -9,6 +9,11 @@ configuration and translation data are embedded.
 
 ## Use a distribution
 
+**Upgrading from the Rust proxy** requires a new configuration and separate
+state. Keep the old binaries, configuration, plugins and data together for
+rollback. Run `rift init` in an empty directory and follow the
+[migration notes](../CHANGELOG.md#deployment-changes) before starting a cluster.
+
 Select the archive for your operating system and CPU.
 
 | Host | Archive suffix | Programs |
@@ -45,9 +50,9 @@ download. Use the actual filename in place of the sample below. The local
 package command also produces an individual `.sha256` file for each archive.
 
 ```sh
-sha256sum rift-1.0.0-gyr-linux-x86_64.tar.gz
+sha256sum rift-1.0.0-rc.1-linux-x86_64.tar.gz
 # On macOS
-shasum -a 256 rift-1.0.0-gyr-macos-aarch64.tar.gz
+shasum -a 256 rift-1.0.0-rc.1-macos-aarch64.tar.gz
 ```
 
 On Windows use `Get-FileHash -Algorithm SHA256` in PowerShell. Extract into a

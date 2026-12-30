@@ -37,8 +37,8 @@ sha256 = "8c24d520050ddfc4b053cc064f079d19ea6ae234058d421f276983d8a9aeb324"
 
 [[read]]
 path = "VERSION"
-size = 10
-sha256 = "0653d78fc91bad233cd3a1c68b155d4698acae9d9b7640786e647b2cb426f35d"
+size = 11
+sha256 = "8e3ccfbe492191dbb919be7b4ef3d93bd88f92b1d99532b25ba19c5ad9f1f722"
 
 [[read]]
 path = "components/src/bridge.lua"
