@@ -209,7 +209,7 @@ fn separate_identity(i: usize, folder: &[u8]) -> bool {
         if other.name.len() == 0 { continue }
         if j != i && overlaps(folder, &other.directory) ||
             other.policy.keep_ms > 0 && overlaps(folder, &sidecar(&other.directory, "")) ||
-            uses_assets(folder, &other.recipe) || contains(&other.recipe.map, folder) { return false }
+            contains_source(folder, other) || contains(&other.recipe.map, folder) { return false }
         var layers = str.split(&other.recipe.layers, 0)
         while let Some(s) = layers.next() { if contains(s, folder) { return false } }
         var plugins = str.split(&other.recipe.plugins, 0)

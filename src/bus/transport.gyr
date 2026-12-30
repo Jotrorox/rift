@@ -221,7 +221,6 @@ pub fn start() -> bool {
         }
     }
     remember_bound(quic.local_addr(&l))
-    remember_port(quic.local_addr(&l))
     logger.info(fmt.text(n = 1024, "messaging on {} (QUIC)", quic.local_addr(&l)).bytes())
     if let Err(busy) = spawn listen(l, guard) {
         quic.close_listener(busy.listener)

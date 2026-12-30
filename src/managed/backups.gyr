@@ -117,8 +117,8 @@ fn check_backups(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
                 }
             }
             for j in 0..config.NBACKENDS {
-                if j != i && contains(folder, &NEXT[j].directory) || uses_assets(folder, &NEXT[j].recipe) {
-                    return Err(invalid("restore directory contains another server or template", &item.name))
+                if j != i && contains(folder, &NEXT[j].directory) || contains_source(folder, &NEXT[j]) {
+                    return Err(invalid("restore directory contains another server, template or plugin source", &item.name))
                 }
             }
         }

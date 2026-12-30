@@ -88,7 +88,7 @@ fn files_root(i: usize, writing: bool) -> Result<[u8; ..1024], Errno> {
     }
     if private_storage(&root) || overlaps(&root, &file_template_root()) { return Err(INVALID) }
     for j in 0..config.NBACKENDS {
-        if uses_assets(&root, &LIVE[j].recipe) { return Err(INVALID) }
+        if contains_source(&root, &LIVE[j]) { return Err(INVALID) }
         if j != i && LIVE[j].directory.len() > 0 && (contains(&root, &LIVE[j].directory) ||
             guarded(j) && contains(&root, &control_file(j, ""))) { return Err(INVALID) }
     }

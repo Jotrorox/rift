@@ -11,7 +11,6 @@ use lua.HostValue
 use os.clock
 use os.dir
 use os.file
-use os.socket
 use os.sys
 use quic
 use str
@@ -38,10 +37,10 @@ fn private_path(out: &mut [u8; ..MAX_PATH], name: &[u8]) -> bool {
 
 // Only choose the settings here. Checking a configuration must not create
 // any files or keys.
-fn private_listener(m: &mut lua.VM, table: HostValue) -> Result<bool, lua.Error> {
+fn private_listener(m: &mut lua.VM, root: HostValue, table: HostValue) -> Result<bool, lua.Error> {
     if !WANTED || NEXT.listen.len() != 0 { return Ok(true) }
     if let HostValue.Bool(false) = table { return Ok(bad("permissions = true on a server needs messaging, which is set to false")) }
-    if config.NODE_AGENT { return Ok(bad("permissions = true needs a full proxy peer on the game host, not rift node")) }
+    if !nil(lua.get_field(m, root, "node")?) { return Ok(bad("permissions = true needs a full proxy peer on the game host, not rift node")) }
     if !private_path(&mut NEXT.certificate, "server.pem") || !private_path(&mut NEXT.key, "key.pem") ||
         !private_path(&mut NEXT.ca, "ca.pem") { return Ok(bad("the configuration path is too long for a private broker, set messaging.listen")) }
     NEXT.listen.extend("127.0.0.1:0")
@@ -105,7 +104,7 @@ pub async fn prepare_private() -> bool {
     true
 }
 
-// The port is only a preference. A busy one is replaced by a free one.
+// The port can change only when no surviving game needs the old address.
 fn private_port() -> u16 {
     var name: [u8; ..MAX_PATH] = []
     var text: [u8; 8] = [0; 8]
@@ -117,9 +116,13 @@ fn private_port() -> u16 {
     if port < 1024 || port > 65535 { 0 } else { port as u16 }
 }
 
-fn remember_port(addr: socket.SocketAddr) {
+// A kept game's launch binding includes the broker address. Persist the
+// selected port only after the managed controller accepts those bindings.
+pub fn remember_port() {
+    if !LIVE.private { return }
+    let addr = match config.address(instance_address()) { Some(a) => a, None => return }
     var folder: [u8; ..MAX_PATH] = []
-    if !LIVE.private || addr.port == private_port() || !private_path(&mut folder, "") { return }
+    if addr.port == private_port() || !private_path(&mut folder, "") { return }
     if private_file(&folder, "port", fmt.text(n = 8, "{}\n", addr.port).bytes()).is_err() {
         logger.warn("messaging: cannot save the private broker's port")
     }

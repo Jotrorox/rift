@@ -102,7 +102,9 @@ A jar named `RiftPerms-*.jar` that is already in `plugins/` stays in use, and Ri
 
 With `keep_running = true` the game stays up while the proxy restarts, and the plugin reconnects on its own. When its only broker is on `127.0.0.1`, RiftPerms uses a three-second idle timeout and retries after 200 milliseconds, backing off to two seconds. Remote brokers and lists of failover addresses keep their usual timeouts. Until the plugin reconnects, players get the plugin's `offline_policy`, which denies by default.
 
-Use `permissions = { plugin = "assets/librift_permissions_pumpkin.so" }` for another build, such as the [Pumpkin adapter](permissions-backends.md#pumpkin). Rift copies a library under its own name. Vanilla and Fabric downloads cannot load RiftPerms and are refused.
+If another program takes the private broker's port while a game is still running, free the port and restart Rift. The failed restart preserves the saved port so the game can reconnect. When no game needs the old address, Rift can select and save a free port.
+
+Use `permissions = { plugin = "assets/librift_permissions_pumpkin.so" }` for another build, such as the [Pumpkin adapter](permissions-backends.md#pumpkin). Keep that source outside disposable games, directories that a backup restore can replace and keeper directories. Rift copies a library under its own name. Vanilla and Fabric downloads cannot load RiftPerms and are refused.
 
 An explicit `messaging` table on the server still decides its grants. If it omits the preset, Rift adds only the subjects that permission checks need, and `/perms` on the backend stays unavailable. The backend and the proxy must agree on player UUIDs, so configure [profile forwarding](authentication.md) as usual. On a [standalone game host](nodes.md) the flag is refused because `rift node` runs no broker.
 

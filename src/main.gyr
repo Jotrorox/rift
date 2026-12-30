@@ -168,7 +168,10 @@ async fn main() {
             database.shutdown()
             cli.exit(1)
         }
-        if !config.NODE_AGENT { bus.resume_keepers() }
+        if !config.NODE_AGENT {
+            bus.remember_port()
+            bus.resume_keepers()
+        }
     }
     control.READY = true
     admin.track_deployment()

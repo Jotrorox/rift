@@ -612,6 +612,12 @@ fn uses_assets(folder: &[u8], recipe: &Recipe) -> bool {
     false
 }
 
+// A custom permissions plugin is a launch input even on a server that
+// does not use a template. Protect it wherever a game tree can be replaced.
+fn contains_source(folder: &[u8], server: &Spec) -> bool {
+    contains(folder, &server.plugin) || uses_assets(folder, &server.recipe)
+}
+
 fn overlaps(a: &[u8], b: &[u8]) -> bool { contains(a, b) || contains(b, a) }
 
 // Credentials must not enter any game tree, template copy or archive.
@@ -627,7 +633,7 @@ fn check_keeper_path(d: &Spec) -> Result<(), lua.Error> {
         let other = &NEXT[j]
         if other.name.len() == 0 { continue }
         let recipe = &other.recipe
-        if overlaps(&p, &other.directory) || uses_assets(&p, recipe) || contains(&recipe.map, &p) {
+        if overlaps(&p, &other.directory) || contains_source(&p, other) || contains(&recipe.map, &p) {
             return Err(invalid("keeper directory overlaps another server or template", &d.name))
         }
         var layers = str.split(&recipe.layers, 0)
@@ -655,8 +661,8 @@ fn distinct(i: usize) -> Result<(), lua.Error> {
     }
     for j in 0..config.NBACKENDS {
         if !config.present(j) { continue }
-        if disposable && uses_assets(&d.directory, &NEXT[j].recipe) {
-            return Err(invalid("template source is inside a disposable directory", &d.name))
+        if disposable && contains_source(&d.directory, &NEXT[j]) {
+            return Err(invalid("template or plugin source is inside a disposable directory", &d.name))
         }
         if i == j { continue }
         let addr = config.BACKENDS[j].addr

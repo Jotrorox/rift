@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import subprocess
 import sys
 import time
 
@@ -100,6 +101,8 @@ async def flag(node, jar):
     broker = node.root / "solo.lua.broker"
     (node.root / "lobby/plugins").mkdir()
     (node.root / "lobby/plugins/Other.jar").write_bytes(b"operator")
+    (node.root / "lobby/plugins/RiftPermsBridge.jar").write_bytes(b"bridge")
+    (node.root / "lobby/plugins/RiftPerms-old.jar").mkdir()
 
     # Checking a configuration must neither create keys nor touch a server.
     node.check(source, True)
@@ -113,9 +116,19 @@ async def flag(node, jar):
     node.check(configuration(node, first, more=vanilla.replace("vanilla", "paper"),
                              lobby="template='game',permissions=true"), True)
 
+    # A custom plugin is a launch asset even if the server has no template.
+    custom = configuration(node, first, lobby="permissions={plugin='shared/plugin.jar'}")
+    disposable = custom.replace("arena={", "arena={template='game',storage='disposable',").replace(
+        "return {", "return {templates={game={directory='base'}},")
+    backups = custom.replace("return {", "return {backups={directory='backups',interval_ms=0},")
+    for protected in (disposable, backups):
+        node.check(protected, True)
+        node.check(protected.replace("shared/plugin.jar", "servers/arena/plugin.jar"), False)
+
     node.start(source)
     lobby, arena = launched(node, "lobby"), launched(node, "servers/arena")
-    assert lobby["plugins"] == ["Other.jar", "RiftPerms.jar"] and arena["plugins"] == ["RiftPerms.jar"]
+    others = ["Other.jar", "RiftPermsBridge.jar", "RiftPerms-old.jar"]
+    assert lobby["plugins"] == sorted(others + ["RiftPerms.jar"]) and arena["plugins"] == ["RiftPerms.jar"]
     assert (node.root / "lobby/plugins/RiftPerms.jar").read_bytes() == jar.read_bytes()
     assert (node.root / "lobby/plugins/Other.jar").read_bytes() == b"operator"
     assert arena["RIFT_SERVER_GROUP"] == "arena" and lobby["RIFT_BUS_TOKEN"] != arena["RIFT_BUS_TOKEN"]
@@ -143,7 +156,7 @@ async def flag(node, jar):
         time.sleep(.03)
     node.command("start lobby")
     own = launched(node, "lobby", pid)
-    assert own["plugins"] == ["Other.jar", "RiftPerms-0.9.jar"], own["plugins"]
+    assert own["plugins"] == sorted(others + ["RiftPerms-0.9.jar"]), own["plugins"]
 
     # A restarted proxy keeps its certificate and its port.
     files = {p.name: p.read_bytes() for p in broker.iterdir()}
@@ -161,6 +174,7 @@ async def flag(node, jar):
         node.start(source)
         moved = launched(node, "lobby", after["pid"])
         assert moved["RIFT_BUS_ADDRESS"] != address
+        assert (broker / "port").read_text().strip() == moved["RIFT_BUS_ADDRESS"].rpartition(":")[2]
         await ask(node, moved)
         node.stop()
 
@@ -173,6 +187,16 @@ async def kept(node):
     lobby = launched(node, "lobby")
     await ask(node, lobby)
     node.stop()
+    # The kept process is bound to the original broker address. An
+    # unsuccessful reattachment must leave it available for a retry.
+    port = node.root / "solo.lua.broker/port"
+    original = port.read_bytes()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy:
+        busy.bind((HOST, int(original)))
+        failed = subprocess.run([node.binary, "--config", node.config], cwd=node.root, env=node.env,
+                                capture_output=True, timeout=10)
+        assert failed.returncode != 0 and b"cannot claim kept server" in failed.stderr, failed.stderr
+        assert port.read_bytes() == original
     node.start(source)
     assert launched(node, "lobby")["pid"] == lobby["pid"]
     await ask(node, lobby)

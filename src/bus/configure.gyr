@@ -275,7 +275,7 @@ pub fn configure(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
     for filter in &NEXT.subscriptions {
         if filter.subject.len() > NEXT.subjects { return Ok(bad("subscription exceeds max_subject_bytes")) }
     }
-    if !private_listener(m, table)? || !validate_instances() || !changes_settings(m, t, table)? { return Ok(false) }
+    if !private_listener(m, t, table)? || !validate_instances() || !changes_settings(m, t, table)? { return Ok(false) }
     if INITIALIZED && !same_settings(&LIVE, &NEXT) && !config.require_restart(config.RESTART_MESSAGING) { return Ok(bad("changing messaging settings requires a restart")) }
     Ok(true)
 }

@@ -80,12 +80,13 @@ fn own_copy(folder: &[u8]) -> Result<bool, Errno> {
     var listing = dir.open(folder)?
     var name: [u8; 256] = [0; 256]
     let found: Result<bool, Errno> = loop {
-        let n = match dir.next(&mut listing, &mut name) {
-            Ok(Some(e)) => e.len,
+        let item = match dir.next(&mut listing, &mut name) {
+            Ok(Some(e)) => e,
             Ok(None) => break Ok(false),
             Err(e) => break Err(e),
         }
-        if n > PERMISSIONS_JAR.len() && str.eq_ignore_case(&name[0..9], "RiftPerms") &&
+        let n = item.len
+        if item.kind == dir.Kind.File && n > 14 && str.eq_ignore_case(&name[0..10], "RiftPerms-") &&
             str.eq_ignore_case(&name[n - 4..n], ".jar") { break Ok(true) }
     }
     let _ = dir.close(listing)
