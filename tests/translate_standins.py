@@ -39,6 +39,8 @@ CASES = (
     (768, 769, 376, "Resin Clump"),
     (769, 770, 970, "Blue Egg"),
     (769, 777, 1235, "Straw Bed"),
+    (769, 778, 1259, "Straw Bed"),
+    (769, 779, 1259, "Straw Bed"),
     (770, 771, 816, "Red Harness"),
     (771, 772, 1256, "Music Disc Lava Chicken"),
     (772, 773, 916, "Copper Sword"),
@@ -118,6 +120,9 @@ def substitute(front, peer, c, b, item, name):
         # The client reports an empty slot and a full carried stack. Only
         # the final backend receives a prediction with component hashes.
         header = b"\0\1" + slot + b"\0\0\1" + slot + b"\0"
+        # Two stone. Count and item ID swap order in a hashed prediction.
+        front.send(at_version(CLICK, c), header + b"\2\1\0\0")
+        expect(peer, at_version(CLICK, b), header + b"\1\1\2\0\0")
         carried = issue()
         expected = header + b"\1" + varint(item) + b"\1\0\0"
         front.send(at_version(CLICK, c), header + carried)

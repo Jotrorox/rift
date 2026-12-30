@@ -152,10 +152,12 @@ fn traverse(r: &mut Route, begin: usize, end: usize, down: bool, phase: u8, pack
         }
         var t = read_step(&r.steps, slot)
         // When an old client supplies a complete carried stack, keep it
-        // inside the route until every stage can inspect it. Only the last
-        // stage sends hashes. These flags are never read from the wire.
+        // inside the route until the last inventory conversion. The final
+        // 26.4 -> 26.4.1 patch only edits game rules and passes clicks
+        // through unchanged, so it must already receive hashes.
         t.full_carried = carried
-        carried = !down && i + 1 < count && (carried || t.client == 769 && t.backend == 770)
+        let rules_only = i + 2 == count && t.backend == 778 && r.backend == 779
+        carried = !down && i + 1 < count && !rules_only && (carried || t.client == 769 && t.backend == 770)
         t.forward_carried = carried
         // Track the affected slot numbers through this packet only.
         // Another stage may project a substitute's name or components
