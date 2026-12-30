@@ -195,14 +195,22 @@ async def raft(nodes, backend):
     result = via.command(f"perms user {ID} permission set build.delete false")
     assert "Updated permissions at revision 5" in result, result
     await committed(followers, 5)
-    # Force a checkpoint while the original leader is down.
+    # Force a checkpoint containing revision 5 while the original leader
+    # is down. Other log entries also advance compaction. Stop once the
+    # grant is covered and don't issue writes while quorum is stale.
+    grant_index = writer.metrics()["rift_cluster_raft_applied"]
     for i in range(70):
-        assert writer.command(f"cluster set marker rev-{i}")["queued"]
-        if i % 10 == 9:
-            await eventually(lambda: writer.command("cluster get marker"), lambda s: s["value"] == f"rev-{i}")
+        progress = await eventually(writer.metrics, lambda m: m["rift_cluster_raft_ready"])
+        if progress["rift_cluster_raft_compacted"] >= grant_index:
+            break
+        value = f"rev-{i}"
+        assert writer.command(f"cluster set marker {value}")["queued"]
+        await eventually(lambda: writer.command("cluster get marker"), lambda s: s["value"] == value, interval=.01)
+    await eventually(writer.metrics, lambda m: m["rift_cluster_raft_compacted"] >= grant_index)
     leader.start(original.replace("bootstrap = true", "bootstrap = false"))
     await ready(leader)
     await committed(nodes, 5)
+    assert leader.metrics()["rift_cluster_raft_compacted"] >= grant_index
     for node in nodes:
         assert node.command(f"perms check {ID} chat.changed").endswith(" = true")
         assert node.command(f"perms check {ID} build.delete").endswith(" = false")
