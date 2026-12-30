@@ -9,6 +9,7 @@ import io.github.jotrorox.rift.permissions.RiftPermissionsProvider;
 import io.github.jotrorox.rift.permissions.client.PermissionsClient;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.logging.Level;
 import org.bukkit.command.PluginCommand;
@@ -59,6 +60,13 @@ public class RiftPermsPlugin extends JavaPlugin {
                     .trust(config.certificate())
                     .token(token);
             for (var peer : config.peers()) connection.addAddress(peer.host(), peer.port());
+            // A kept server can outlive its local broker. Detect a lost QUIC
+            // session quickly without shortening deadlines across the network.
+            if (config.peers().isEmpty() && config.host().equals("127.0.0.1")) {
+                connection.idleTimeout(Duration.ofSeconds(3))
+                        .connectTimeout(Duration.ofSeconds(2))
+                        .reconnectDelay(Duration.ofMillis(200), Duration.ofSeconds(2));
+            }
             bus = connection.build();
             var permissionsBuilder = PermissionsClient.builder()
                     .messaging(bus)

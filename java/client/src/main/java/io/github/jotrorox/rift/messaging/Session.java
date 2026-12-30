@@ -57,7 +57,7 @@ final class Session {
                     .preferredGroups(List.of(TlsConstants.NamedGroup.x25519))
                     .customTrustManager(settings.trust())
                     .connectTimeout(settings.connectTimeout())
-                    .maxIdleTimeout(IDLE_TIMEOUT)
+                    .maxIdleTimeout(settings.idleTimeout())
                     .build();
             Session session = new Session(connection, readers, timers);
             connection.setConnectionListener(event -> session.closed.complete(

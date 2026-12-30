@@ -100,7 +100,7 @@ At each launch Rift does the following.
 
 A jar named `RiftPerms-*.jar` that is already in `plugins/` stays in use, and Rift installs nothing beside it. Remove that file to switch to the managed copy. A server whose jar is missing fails to start with an error in `servers`, since it would otherwise run without its rules. `rift check --strict` reports this in advance. Turning the flag off leaves the files in place, so delete `plugins/RiftPerms.jar` yourself.
 
-With `keep_running = true` the game stays up while the proxy restarts, and the plugin reconnects on its own. This can take about 20 seconds. Players who join earlier get the plugin's `offline_policy`, which denies by default.
+With `keep_running = true` the game stays up while the proxy restarts, and the plugin reconnects on its own. When its only broker is on `127.0.0.1`, RiftPerms uses a three-second idle timeout and retries after 200 milliseconds, backing off to two seconds. Remote brokers and lists of failover addresses keep their usual timeouts. Until the plugin reconnects, players get the plugin's `offline_policy`, which denies by default.
 
 Use `permissions = { plugin = "assets/librift_permissions_pumpkin.so" }` for another build, such as the [Pumpkin adapter](permissions-backends.md#pumpkin). Rift copies a library under its own name. Vanilla and Fabric downloads cannot load RiftPerms and are refused.
 

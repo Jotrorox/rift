@@ -97,6 +97,7 @@ def configure(node, port):
 
 
 def check_player(node):
+    previous = backend_commands(node)
     with NetworkClient(node.game, name="Builder", chat=False, protocol=PROTOCOL) as player:
         player.deadline = time.monotonic() + 60
         while True:
@@ -132,7 +133,7 @@ def check_player(node):
         answer = component(io.BytesIO(raw), PROTOCOL)
         assert "Builder build.place = true" in plain(answer), answer
         assert b"green" in raw, answer
-        assert backend_commands(node) == [200]
+        assert backend_commands(node) == previous + [200]
         node.command(f"perms user {ID} permission set build.place false")
         expect(False)
         node.command(f"perms user {ID} permission unset build.place")
@@ -156,7 +157,17 @@ def run(args):
             with process(command, root, log.name, server=True, env=env) as server:
                 wait_ready(server, lambda: status_ready(port, PROTOCOL) and "Done (" in log.read_text(), log)
                 check_player(node)
-                assert "rift.chat.color [server.lobby RiftPerms]" in node.command("perms registered")
+                registration = "rift.chat.color [server.lobby RiftPerms]"
+                assert registration in node.command("perms registered")
+                # Keep the same Paper JVM and plugin alive across a broker restart.
+                node.stop()
+                node.start(config)
+                started = time.monotonic()
+                while registration not in node.command("perms registered"):
+                    assert time.monotonic() - started < 8, "RiftPerms did not re-register after proxy restart"
+                    time.sleep(0.1)
+                print(f"RiftPerms registered again in {time.monotonic() - started:.2f}s")
+                check_player(node)
             cache = json.loads((root / "plugins/RiftPerms/replica.json").read_text())
             assert any(row["uuid"] == ID.hex and row["revision"] == cache["revision"] for row in cache["subjects"])
             print("Passed Paper permission discovery and snapshot persistence.")

@@ -69,6 +69,7 @@ public final class MessagingClient implements AutoCloseable {
             X509TrustManager trust,
             String token,
             Duration connectTimeout,
+            Duration idleTimeout,
             Duration minBackoff,
             Duration maxBackoff) {
         @Override public String toString() { return "Settings[addresses=" + addresses + "]"; }
@@ -556,6 +557,7 @@ public final class MessagingClient implements AutoCloseable {
         private Path certificateFile;
         private String token;
         private Duration connectTimeout = Duration.ofSeconds(10);
+        private Duration idleTimeout = Session.IDLE_TIMEOUT;
         private Duration minBackoff = Duration.ofSeconds(1);
         private Duration maxBackoff = Duration.ofSeconds(30);
 
@@ -703,6 +705,20 @@ public final class MessagingClient implements AutoCloseable {
         }
 
         /**
+         * Limit how long QUIC waits for a silent peer. The default is 15 seconds.
+         *
+         * @param timeout the negotiated idle timeout ceiling, at least one second
+         * @return this builder
+         */
+        public Builder idleTimeout(Duration timeout) {
+            if (timeout.compareTo(Duration.ofSeconds(1)) < 0) {
+                throw new IllegalArgumentException("idle timeout must be at least one second");
+            }
+            this.idleTimeout = timeout;
+            return this;
+        }
+
+        /**
          * @param min the first reconnect delay
          * @param max the longest delay after repeated failures
          * @return this builder
@@ -745,7 +761,7 @@ public final class MessagingClient implements AutoCloseable {
                 addresses.add(new Address(target.host(), target.port(), name));
             }
             Settings settings = new Settings(List.copyOf(addresses), trustManager(trusted), token, connectTimeout,
-                    minBackoff, maxBackoff);
+                    idleTimeout, minBackoff, maxBackoff);
             MessagingClient client = new MessagingClient(settings);
             client.connector.start();
             return client;
