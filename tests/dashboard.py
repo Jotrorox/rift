@@ -78,6 +78,9 @@ def cluster(binary):
             peer.start(shared)
             initial.write_text("return false")
         asyncio.run(applied(nodes, shared, 123))
+        # A peer can apply the deployment before it binds its game listener.
+        # Wait for the peer hosting the visitors before the first login.
+        await_condition(lambda: nodes[1].command("status")["ready"])
         alpha.config.write_text(shared + "-- uncommitted local edit\n")
         with ExitStack() as visitors:
             for i in range(81):

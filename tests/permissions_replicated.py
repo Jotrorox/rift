@@ -142,6 +142,16 @@ async def import_image(nodes, writer, document, revision):
 
 
 async def large_image(nodes, leader, backend):
+    async def check_grant(node, uid, key):
+        # Installing or auditing this image on another voter can outlast
+        # the quorum lease observed by at_revision. Retry only the explicit
+        # availability refusal. An incorrect permission must fail immediately.
+        client = console(node)
+        unavailable = "Replicated permissions are unavailable until this proxy has a current quorum."
+        reply = await eventually(lambda: client.request(f"perms check {uid} {key}", success=None),
+                                 lambda r: r.get("error") != unavailable)
+        assert reply.get("ok") and reply["message"].endswith(" = true"), reply
+
     # The UUID and key entropy force multiple 512 KiB forwarding frames
     # and multiple 1 MiB Raft log entries even with image compression.
     rng = random.Random(1902)
@@ -175,8 +185,8 @@ async def large_image(nodes, leader, backend):
     assert api(writer, f"audit?since={revision - 1}")["events"] == [event]
     for node in nodes:
         for uid in (next(iter(grants)), next(reversed(grants))):
-            assert node.command(f"perms check {uid} {grants[uid]}").endswith(" = true")
-        assert node.command(f"perms check {ID} built.bot").endswith(" = true")
+            await check_grant(node, uid, grants[uid])
+        await check_grant(node, ID, "built.bot")
         profile = api(node, f"users/{ID}/compiled?rift%3Azone=north+shore&rift%3Azone=south")
         assert profile["meta"]["meta"]["full"] == "a" * 1024
         assert "full" not in api(node, f"users/{ID}/compiled?rift%3Azone=south")["meta"]["meta"]
@@ -197,8 +207,8 @@ async def large_image(nodes, leader, backend):
     await at_revision(nodes, revision + 1)
     sample = next(iter(grants))
     for node in nodes:
-        assert node.command(f"perms check {ID} chat.rebased").endswith(" = true")
-        assert node.command(f"perms check {sample} {grants[sample]}").endswith(" = true")
+        await check_grant(node, ID, "chat.rebased")
+        await check_grant(node, sample, grants[sample])
 
 
 async def history_catchup(nodes, backend):
