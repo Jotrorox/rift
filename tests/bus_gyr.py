@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 import errno
 import http.client
 from ipaddress import ip_address
+from itertools import cycle
 import json
 import os
 from pathlib import Path
@@ -41,20 +42,22 @@ OK = b"\x02"
 BIG = bytes(range(256)) * 2048
 CLUSTER_MEMBERS = 255
 
+# Nodes start in stages and can restart on the same addresses. A later
+# bind(0) for a game backend or an outbound connection must not take a
+# dormant listener's port. Stay below managed_gyr.free_range (12000+) and
+# draw without replacement across separate game, admin and web allocations.
+_TCP_RANGE = range(10000, 12000)
+_TCP_PORTS = cycle(secrets.SystemRandom().sample(_TCP_RANGE, len(_TCP_RANGE)))
+
 
 def addresses(n, kind=socket.SOCK_STREAM):
     sockets = [socket.socket(socket.AF_INET, kind) for _ in range(n)]
     try:
         for s in sockets:
-            if kind != socket.SOCK_DGRAM:
-                s.bind((HOST, 0))
-                continue
-            # A peer can open many outbound QUIC routes before the last
-            # listener starts. Keep the fixture ports outside the usual
-            # ephemeral ranges so those dials cannot claim a later port.
             for attempt in range(100):
+                port = next(_TCP_PORTS) if kind == socket.SOCK_STREAM else 12000 + secrets.randbelow(18000)
                 try:
-                    s.bind((HOST, 12000 + secrets.randbelow(18000)))
+                    s.bind((HOST, port))
                     break
                 except OSError as exc:
                     if exc.errno != errno.EADDRINUSE or attempt == 99:
